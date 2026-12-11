@@ -653,11 +653,25 @@ means. It is decision 9, and the plan's row 17 builds it.
 in `runtime/index.ts`; `package/vue.ts`; and by a second reader `reference/index.ts`, the host's queue and
 `tools/claims.mjs`.
 
-### 5.8. A kernel holds only what it made
+### 5.8. What comes from outside is copied at the host
 
-Section 5.3 says what a value is. It does not say whose object it is. Today a kernel takes the object it is handed,
-freezes it where it is, and trusts it from then on. That object is not the kernel's. Whoever made it may go on using
-it, and the freeze lands on them, later and somewhere else. That is the ground for this section: who owns the object.
+Section 5.3 says what a value is. It does not say whose object it is, and it cannot see every object that is not one.
+Today a kernel takes the object it is handed, freezes it where it is, and trusts it from then on.
+
+**A kernel cannot tell a Proxy.** A `Proxy` over a plain object answers every question as the object would. Its
+prototype is plain, its keys and properties are its target's, and freezing it freezes the target. So it passes every
+check section 5.3 makes, and the state keeps the `Proxy`. That is no contrived value. It is how JavaScript holds
+state: Vue's reactive objects, MobX's observables, Valtio's and Solid's stores, and the drafts Immer hands out are
+each a `Proxy` over a plain object. Run at pull request 260's `846ac1b` through `package/index.ts`, 2026-12-11:
+
+- A reactive form is sent as it is. It is taken, the state holds Vue's reactive proxy, the very object the form is,
+  and the next write to the form throws.
+- A revocable `Proxy` over a plain object, which is what a draft is, is sent, and then revoked, as a draft is when its
+  edit ends. It is taken. Reading the state then throws `Cannot perform 'get' on a proxy that has been revoked`, and
+  goes on throwing. The next event is taken, and the system carries on with a field nobody can read.
+
+Nothing can refuse these, since there is nothing to see. Only a copy leaves them out, and until there is one, "data is
+values" is false of whatever a reactive library made.
 
 **Sending a form freezes the form.** Run at `617422e` through `package/index.ts`: a component's reactive form is
 unwrapped and sent as an event's field, the step is kept, and the next write to the form throws `'set' on proxy: trap
@@ -666,22 +680,13 @@ and not the send. apack does not meet this today: the kernel it installs freezes
 calls to `Object.freeze` in `legacy`'s built `kernel.js`, none on what a caller hands in). It would meet it on the day
 it moves.
 
-**Sometimes it is a library's object.** A grid edits the rows it was given, a form library writes its own values, and
-a reactive object is written by whatever is bound to it. Where such an object reaches a kernel, in an event or as what
-work gave, and is frozen in place, the next write to it is the library's own. It throws inside code the author did not
-write and cannot change, with an error that names neither the state nor the send. Stores that freeze in place, Immer
-and Redux Toolkit over it, are reported for this. That is said from memory: no such library was run against this
-package. It is not every library. A query cache does not write to what it gave, and freezing its result breaks
-nothing. How often what work gives is an object something else keeps was not counted, and row 18 counts it before it
-builds. Whatever in JavaScript promises that what was handed over is apart from what was kept makes a copy:
-`postMessage`, IndexedDB, `history.pushState`, `structuredClone`. A kernel promises that of an event, an ask's
-arguments, what a start is given and what work gave.
-
-**A lesser reason: a value that answers differently each time it is asked divides the kernels.** A `Proxy` over a
-plain object that answers honestly three times and then throws from `getPrototypeOf` is kept by `core/` and refused by
-`reference/`, at ten of twelve ways a value comes in (pull request 260 at `846ac1b`). No application sends such a
-value. It is a reviewer's finding, and row 4 closes it by holding each kernel to reading once. A copy makes the same
-thing true without a kernel being held to it. That is a convenience, and the decision does not stand on it.
+**Sometimes it is a library's object.** A grid edits the rows it was given, and a form library writes its own values.
+Where such an object reaches a kernel, in an event or as what work gave, and is frozen in place, the next write to it
+is the library's own. It throws inside code the author did not write and cannot change, with an error that names
+neither the state nor the send. Stores that freeze in place, Immer and Redux Toolkit over it, are reported for this.
+That is said from memory: no such library was run against this package. It is not every library: a query cache does
+not write to what it gave. Whatever in JavaScript promises that what was handed over is apart from what was kept makes
+a copy: `postMessage`, IndexedDB, `history.pushState`, `structuredClone`.
 
 **Most values are nobody else's.** What a handler gives, it built for the kernel. What work gives is most often just
 read from a server and held by nothing. Frozen where they are, nobody is harmed and nothing is allocated, and a copy
@@ -689,30 +694,39 @@ makes each of them twice. That is the case for freezing in place, and it is a go
 that is held elsewhere from one that is not. It can tell where a value came from: what a handler gives comes from code
 written inside the model, for the kernel, and what comes from outside was made by code that knows nothing of a kernel.
 
-**The rule.** What comes into a kernel from outside is copied once into a value the kernel makes, frozen as it is
-made, and the object handed in is never written. From outside is: an event, an ask's arguments, what a start is given,
-what work gave, reported or failed with, how an acquire or a release ended, and an origin. What a handler gives is
-frozen where it is, as row 4 has it: a change, an answer, what `prepare` hands on, what it raises or tells, and a
-definition's data. A value a kernel made or froze before is known and is passed on as it is, at any depth.
+**The rule.** What comes from outside is copied once, by the host, into a value the host makes, before any kernel is
+handed it, and the object handed in is never written. From outside is: an event, an ask's arguments, what a start is
+given, what work gave, reported or failed with, what a hold reported, the rows a view gave, and an origin. The copy is
+made when the value is handed over and not when its turn comes: an input waits its turn, and what it was when it was
+sent is what is taken. What a handler gives never leaves a kernel, and is frozen where it is, as row 4 has it.
 
-- Each object that comes from outside is read once: its prototype, its own keys, each own property. A value that would
-  answer differently the next time is not asked a next time.
-- What a state holds is what a kernel made or what a handler gave it. No object that code outside the model made is
-  among it.
-- An object that comes from outside is left as it was, taken or refused.
-- Everything section 5.3 refuses is still refused, with the same words and the same path, whichever way it came. What
-  a handler or a reader is handed is frozen through, as now.
+- Each plain object and array that comes from outside is read once: its prototype, its own keys, each own property. No
+  getter is called: a property read through one is carried over as it is, for the kernel to refuse.
+- What is not plain is not copied and not refused by the host. It is left where it was in the copy, and the kernel
+  refuses it as it does today, with the same words and the same path. So does a value that holds itself, which the
+  copy holds as it was held.
+- A kernel is handed plain objects the host made, and what it refuses. No `Proxy` over a plain object reaches a state.
+- The object that came from outside is left as it was, taken or refused: it is not frozen.
+- A value a kernel froze, sent back in, is passed on as it is and not copied. A handler that compares what an event
+  carries against what its data holds, with `===`, finds it. `contract/` keeps the set of what a kernel froze, as it
+  keeps the set of what is defined, and each kernel adds to it.
 
-**The wider form, and when.** Copying what a handler gives as well would make one rule of two: `freeze` goes, with its
-two passes, a kernel holds only what it made with nothing left to hold it to, and this section's title is true as it
-is written. Nothing else is for it. No real use was found where freezing a handler's value in place harms anyone, and
-a copy makes that value twice on the step every application takes most. One rule is worth a cost too small to measure
-and is not worth one that can be measured. So row 18 builds the wider form only if it measures a step that touches one
-field, on a running system, as no slower than it was by more than one run differs from the next. Otherwise the rule
-above is what is built.
+**Why the host, and not each kernel or a binding.** Every value from outside reaches a kernel through one call,
+`kernel.step` in `host/index.ts`, and the host makes each input that call is given. The kernels take a value in 89
+places between them, 56 in `core/` and 33 in `reference/`, and a copy there is 89 chances to forget one, for what one
+door does. A copy in a binding alone was looked at and fails on what was run: both programs above send through no
+binding, and the Vue binding's own `unwrap` replaces only this package's mirrors, so a reactive form goes through it
+as it is. Each binding would also have to remember. Copying what a handler gives was looked at too: a handler builds
+it for the kernel, a copy makes it twice on the step every application takes most, and no real use was found that
+freezing it in place harms.
 
-**What it costs.** The copy as one function, beside row 4's `freeze` at `846ac1b`, in processor time, two rounds on a
-machine doing other work, 2026-12-11:
+**A value that answers differently each time it is asked.** Pull request 260 found one that divides the kernels, a
+`Proxy` that answers honestly three times and then throws. Under a host no kernel is handed one any longer, since what
+a kernel is handed the host made. Row 4's holding of each kernel to reading once stays, for a kernel that is used
+bare.
+
+**What it costs.** It was not measured as it would be built. What was measured is a copy as one function, beside row
+4's `freeze` at `846ac1b`, in processor time, two rounds on a machine doing other work, 2026-12-11:
 
 | Value | Frozen in place | Copied | Copied over frozen |
 |---|---|---|---|
@@ -722,47 +736,34 @@ machine doing other work, 2026-12-11:
 | `{ list: <10,000 kept>, n }`, a new top alone, 200,000 times | 200 to 235 ms | 210 to 290 ms | 1.1 to 1.2 |
 | One item added to a kept list of 10,000, 300 times | 1,030 to 1,360 ms | 480 to 540 ms | 0.4 to 0.5 |
 
-It is the same order: both are linear in what is new. On small values the two are within what one run differs from the
-next, and on a large array the copy is about twice as fast, since it is one pass where there are two. The fourth row
-is the step that touches one field, where only the wider form copies anything: 1.1 to 1.2 is inside what the rounds
-differ by, so it is not known to cost anything and not known to cost nothing.
+A copy costs about what `freeze` costs. So a value from outside, copied by the host and then frozen by a kernel, would
+cost about twice what it does now, for that value alone: a step that touches a field and is handed nothing new costs
+what it did. Where the copy met nothing a kernel would refuse, it can freeze what it made and add it to the set of
+what is frozen, and the kernel then walks nothing; that would cost about what there is today, and less on a large
+array. Row 18 measures both and builds the second if the first is slower.
 
 **Memory is the real cost.** A value that comes from outside is there twice until what was handed in is let go. What
 work gives is the largest value most applications keep, a table of rows read from a server, and the one most often
 held by nothing else: so this is where the rule costs most and mends least. Row 18 measures the most that is held and
 says it in its pull request.
 
-**What changes its meaning.** One thing: `sys.read(h).data.kept === whatWasSent` is true today and would be false. Of
-the 76 places the checks ask `Object.isFrozen`, most ask it of what a handler or a reader is handed, which stays true;
-a few ask it of an object that was handed in (`checks/core/deep.test.mjs:254` is one) and may change. They were not
-all sorted. No claim is reworded: `step.input-frozen` stays true as it is written, and `data.frozen` is of what a
-handler returns, which is frozen where it is as now. The wider form alone rewords `data.frozen`, to say that the
-kernel's copy is frozen and that what the handler returned is left as it was. apack relies on none of this, by the
-count above.
+**What changes its meaning.** One thing: `sys.read(h).data.kept === whatWasSent` is true today, of an object made
+outside, and would be false. Of the 76 places the checks ask `Object.isFrozen`, most ask it of what a handler or a
+reader is handed, which stays true; a few ask it of an object that was handed in (`checks/core/deep.test.mjs:254` is
+one, of a kernel used bare, which does not change). They were not all sorted. No claim is reworded.
+`step.input-frozen` and `data.frozen` stay true as they are written, since both kernels take a value as they did.
+apack relies on none of this: the kernel it installs freezes only containers of its own.
 
-**A way to get it right.** `core/` calls `freeze` in 56 places and `reference/` in 33. Those that take what comes from
-outside become a call that gives the value to keep, and one that dropped what it was given would keep the caller's
-object and say nothing. So what a copy gives has a type of its own, which what `freeze` has frozen has too, and the
-configuration's fields take that type and nothing else makes it: a value not yet taken does not compile there.
+**What the decision stands on, and what it does not yet.** It stands on the two programs above and on the form. It was
+taken ahead of its counts: the 76 places are not sorted, and no host has taken a step with a copy in it. That MobX,
+Valtio, Solid and Immer hold state behind a `Proxy` over a plain object is from memory, and the revocable `Proxy`
+stood in for a draft: none of those libraries was run. A handler can still give a `Proxy` it reached from a module,
+and that was not run either.
 
-**The smaller change, and what would choose it.** A copy in the binding alone, with no kernel changed, mends the one
-failure that was run, the form, and costs least of all. It is not chosen because each binding would have to remember
-it, and because a send that does not go through a binding, and what work gives, would still be frozen in place. That
-second reason rests on how bad the failure is and not on how often it happens. If row 18's count finds no work, in
-apack or the exemplars, whose result something else keeps, it stops and reports, and the smaller change is the owner's
-to take.
+It is decision 10, and the plan's row 18 builds it, after rows 1 and 4.
 
-**What the decision stands on, and what it does not yet.** It was taken ahead of its counts. The 76 places are not
-sorted, apack's sends were not searched for an object the sender goes on to write, what apack's work gives was not
-sorted by who else keeps it, and no kernel has taken a step with a copy in it. Row 18 does each of those before it
-builds anything, and what it finds may widen the rule, as above, or send it back.
-
-It is decision 10, and the plan's row 18 builds it, after rows 4, 6 and 7 and before row 10, which measures the walk
-this replaces for what comes from outside.
-
-**Run for this:** the program that freezes a form, and the timing above. **Not run:** either kernel with the copy in
-it, and any library whose object a freeze would break. The timing is of the function alone and not of a system taking
-steps.
+**Run for this:** the three programs, and the timing above. **Not run:** a host with the copy in it. The timing is of
+a function alone and not of a system taking steps.
 
 ## 6. Milestone 2: one way
 
@@ -1294,9 +1295,10 @@ worth reading, and it is section 8's first item.
 | A binding fixed to one run, the next run given a new component by `:key` | A component cannot key itself. Counted in apack: children are begun again under panels that stay, and one panel binds seven states, so each such panel becomes a shell and an inner component and loses what it held. It reverses `package.binding-follows-its-address` | A count of apack showing no component bound to a child that is begun again under it |
 | A `send` an author fixes to the run shown now, for a closure | It has to be remembered, and forgetting it says nothing. What a kept `send` mostly races is another edit of the same run, which a run does not tell apart | A use where a revision in the event cannot serve |
 | A whole-state watch that fires on every step | Tracking fields apart keeps `state.value` and `data` identity-stable across steps, so shallow `watch(bound.state, cb)` fires only on start, stop or target change; a whole-state watch uses `{ deep: true }` or a field getter. Counted in apack: 0 uses across 144 `useState` sites | A counted real use in apack that needs a shallow whole-state watch |
-| Freezing in place an object that comes from outside | The object may be somebody else's. The sender's own state, or a library's, stops taking writes, later and somewhere else, with an error that names neither the state nor the send ([section 5.8](#58-a-kernel-holds-only-what-it-made)). What a handler gives is still frozen where it is | A measured step, on a running system, that the copy makes slower by more than one run differs from the next, in a use apack has |
-| A copy in the binding alone, with no kernel changed | Each binding would have to remember it, and a send that goes through no binding, and what work gives, would still be frozen in place (section 5.8). The second reason is how bad that failure is, not a count of it | Row 18's count finding no work, in apack or the exemplars, whose result something else keeps |
-| Copying what a handler gives | A handler builds it for the kernel, so a copy makes it twice on the commonest step, and no real use was found that freezing it in place harms (section 5.8) | Row 18 measuring a step that touches one field as no slower with it. Then it is built, for the one rule it makes |
+| Freezing in place an object that comes from outside | A kernel cannot tell a `Proxy` over a plain object, so a state keeps a reactive library's, and one that is revoked leaves a field nobody can read ([section 5.8](#58-what-comes-from-outside-is-copied-at-the-host), run). The object may also be somebody else's, whose next write throws somewhere else | Nothing I can see |
+| A copy in the binding alone, with no host changed | Run: what fails arrives through a send that goes through no binding, and the Vue binding passes a reactive form on as it is. Each binding would have to remember (section 5.8) | Nothing. The host's door is one place and every binding goes through it |
+| A copy inside each kernel | Every value from outside reaches a kernel through one call in the host. The kernels take a value in 89 places between them (section 5.8) | A way a value from outside reaches a kernel that is not through the host |
+| Copying what a handler gives | A handler builds it for the kernel and it never leaves one. A copy makes it twice on the commonest step, and no real use was found that freezing it in place harms (section 5.8) | A real use where a handler gives an object something else writes to, or a `Proxy` |
 | `take(event)` inside work | It hides a state inside a function, so `at` and the graph say nothing of what can be done now | Nothing. Waiting for an event is a state |
 | A replay after a write conflict (pull request 236) | No store apack uses can produce one | A store that aborts for a reason running again cures |
 | Parallel regions | The paper's own choice: one path, and composition for what runs side by side | A real fork and join that a coordinator state says badly |
@@ -1369,15 +1371,14 @@ of one lineage.
    5.7](#57-a-click-reaches-the-state-it-was-shown-or-nothing) has the rule. It costs one optional field on two
    inputs, one reader and one claim, and changes the meaning of nothing that exists. Taken 2026-12-10, after the other
    eight.
-10. **A kernel holds only what it made, of what comes from outside.** An event, an ask's arguments, what a start is
-    given and what work gave are copied once into a value the kernel makes, and the object handed in is never written.
-    What a handler gives is frozen where it is, as now. The ground is whose object it is. [Section
-    5.8](#58-a-kernel-holds-only-what-it-made) has the rule, what was measured and what was not. It changes what one
-    thing means, that a value kept is the very object that was sent, and rewords no claim. It has a wider form, which
-    copies what a handler gives too and rewords `data.frozen`, and which row 18 builds only if it measures the
-    commonest step as no slower. Taken 2026-12-11, after the other nine and ahead of its counts, which row 18 makes
-    first. One of them, how often what work gives is kept by something else, may send it back to the owner for the
-    smaller change section 5.8 names.
+10. **What comes from outside is copied at the host.** An event, an ask's arguments, what a start is given and what
+    work gave are copied once into a value the host makes, before a kernel is handed it, and the object handed in is
+    never written. What a handler gives is frozen where it is, and neither kernel takes a value differently. The
+    ground is that a kernel cannot tell a `Proxy` over a plain object, which is how reactive libraries hold state, so
+    only a copy keeps one out of a state; and that the object may be somebody else's. [Section
+    5.8](#58-what-comes-from-outside-is-copied-at-the-host) has the rule, what was run and what was not. It changes
+    what one thing means, that a value kept is the very object that was sent, and rewords no claim. Taken 2026-12-11,
+    after the other nine and ahead of its counts, which row 18 makes first.
 
 Also settled: `graph/` is kept and frozen. It has a consumer, apack's pack build (`validate-graphs.ts`,
 `validate-machine-handlers.ts`). It reads declared tables, removing `awaits` deletes its reader that follows
@@ -1403,7 +1404,7 @@ list.
 | 2 | **Values are plain and defects are loud.** [5.3](#53-data-is-values) and [5.4](#54-a-defect-is-loud) | Every row of this document's first table passes but the last three, which are steps 4 and 5's. A.6 and A.11 are refused, naming the path. A piece of work that throws is not refused. Before the refusal is on for apack: the three items of 5.3 |
 | 3 | **One way to answer.** [6.1](#61-the-configuration-is-data), [6.3](#63-one-form-for-each-thing-meant) and [6.6](#66-a-ledger-of-forms): `awaits`, `onExit` and `effect` go, `done` becomes optional, `forward` is kept as data, what work was given goes into its entry in the same pass over `reference/` and the models that removes `WorkEntry.awaits`, and pull requests 237 to 239 are cut to replacements | The ledger of forms is a step of `npm run check`. One apack file with `async` answers is rewritten declared, held to "no real use gets worse" above |
 | 4 | The binding a field at a time, with `Bound.send`. It touches `package/` alone and goes once step 1's first pull request is in, whose failed commit `Bound.send` passes on | Appendix A.3 gives no needless run |
-| 5 | The rest of [section 7](#7-milestone-3-locality), the draft after 2 and 15 | Each row a claim with a measurement in the check |
+| 5 | The rest of [section 7](#7-milestone-3-locality), the draft after 2 | Each row a claim with a measurement in the check |
 | 6 | [6.4](#64-what-is-held-finished) | `open-files.ts` rewritten on it |
 | 7 | The runtime takes `calls`, after 1. Then [section 8](#8-the-dividend)'s first item for one system, once step 3 has removed `awaits` | The package's options are unchanged. A race seeded in an exemplar is found, and replayed from what the failure gave. A run that was not complete says so |
 | 8 | apack moves, after 1 to 3, 6, 7, 11, 12, 14 and 15, with its measures written first, with its adapter over elmdb's version 3 ([5.5](#55-what-leaves-waits-for-the-disk-on-apacks-store-too)), and after the key press of [section 6.1](#what-apack-holds-today) has a design. That design is apack's to write, in `@apackdev/sdk/fe`, and has no step here | As the README has it. The three items of 5.3 are done. The adapter passes the testing kit's cases for a store, and the reading of the delay on apack's store is in the adapter's pull request |
@@ -1413,7 +1414,7 @@ list.
 | 12 | 5.5, second half, before 8: the host asks for the sync, the bounds, a store that says what it is. All in this package, on the simulated store | The crash check and the sync counts pass under every schedule. No test or exemplar gains a line |
 | 13 | [Section 9](#9-the-paper): the paper, version 0.2 | Every "demonstrated" names a program in the published artifact, at one pinned commit |
 | 14 | [5.7](#57-a-click-reaches-the-state-it-was-shown-or-nothing): what a component sends names the run it was shown. After 1 and 4 | A click on a state that was stopped and started again at its address reaches nothing, on SQLite through the binding with the sync held. A handle reaches the one there now, as before |
-| 15 | [5.8](#58-a-kernel-holds-only-what-it-made): a kernel holds only what it made. After 2 and 3, and before the draft of 5 | A form sent through the binding takes a write afterwards. A value that counts how often it is asked is asked once for each thing, the same in both kernels. No step that touches one field of kept state costs more than it did |
+| 15 | [5.8](#58-what-comes-from-outside-is-copied-at-the-host): what comes from outside is copied at the host. After 1 and 2, and before 8 | A reactive form and a revoked draft, sent as they are, leave no `Proxy` in a state, and the form takes a write afterwards. A value a kernel froze, sent back in, is the same object to a handler. No step that is handed nothing new costs more than it did |
 
 ## 14. What was run, what was read, and what was not verified
 
@@ -1426,6 +1427,8 @@ list.
 **Run**, at `617422e` and at pull request 260's `846ac1b`, Node 24, 2026-12-11, for section 5.8:
 
 - a program through `package/index.ts` that sends a reactive form's contents and then writes to the form;
+- two more at `846ac1b`: one sends a reactive form as it is and reads what the state holds, and one sends a revocable
+  `Proxy`, revokes it, reads the state and sends again;
 - the copy as one function beside `core/value.ts`'s `freeze`, on the five values of 5.8's table, two rounds.
 
 **Run**, at apack `1b6afd4107`, TypeScript 5.9.3, 2026-12-10:
@@ -1518,17 +1521,18 @@ step's prefix.
 - whether the host's queues and the watermark's scan cost anything that matters;
 - that `@apackdev/orderings` can drive a system built by the runtime as it drives the bare host was read in `sim/` and
   the library's types by another reader, and not run;
-- 5.8's copy was timed as one function and never put in a kernel: no system took a step with it, the machine was doing
-  other work, and the two rounds differ by up to four parts in ten on the small event. The 76 places the checks ask
-  `Object.isFrozen` were counted and not sorted, and apack's sends were not searched for an object the sender goes on
-  to write;
+- 5.8's copy was timed as one function and never put in a host: no system took a step with it, the machine was doing
+  other work, and the two rounds differ by up to four parts in ten on the small event. That a value copied and then
+  frozen costs about twice is from that table and not from a run. The 76 places the checks ask `Object.isFrozen` were
+  counted and not sorted;
+- that MobX, Valtio, Solid and Immer hold state behind a `Proxy` over a plain object is from memory. Vue alone was
+  run, and a revocable `Proxy` stood in for a draft;
 - that stores which freeze in place break a library's own object is from memory of what is reported of Immer and Redux
-  Toolkit. Nothing was run, and no report was read for this. Which libraries write to what they gave was not looked
-  up: a grid and a form library are named from memory, and a query cache is said not to from the same;
-- how often what work gives is an object something else keeps. It was not counted in apack or anywhere, and it is what
-  chooses between 5.8's rule and a copy in the binding alone;
-- that copying what a handler gives costs anything on a running system, or nothing. No real use was looked for where
-  freezing a handler's value in place does harm, beyond the one search of the kernel apack installs.
+  Toolkit, and which libraries write to what they gave was not looked up;
+- that every value from outside reaches a kernel through the one call in the host is from a search of `host/`,
+  `runtime/`, `package/` and `sim/` for that call, and from reading where the host makes an input. `explore`, which is
+  not built, was not considered;
+- a handler that gives a `Proxy` it reached from a module, which the rule does not copy, was not run.
 
 ## Appendix A: the programs
 
