@@ -1038,6 +1038,16 @@ value is read once, it stays, and its case passes unchanged.
   they were handed in. A value handed in twice in one event is one object in the state.
 - Every refusal of row 4's `data.plain-values` case, unchanged, sent bare to a kernel and sent through the host.
 - A type test: a value not yet taken is not assignable where the configuration holds one.
+- An object with an own key named `__proto__`, as `JSON.parse` gives one: the copy has that own key with that value,
+  and the copy's prototype is what the original's was. Taken today, at `846ac1b`, where nothing is copied.
+- An object nested 20,000 deep is taken, in both kernels alike, and neither overflows its stack. Taken today.
+- A `Proxy` whose trap throws while it is being taken: nothing is kept, the refusal is the one a value that is not
+  plain gets, the system stays open and takes the next input. One whose trap sends an event while it is being taken:
+  that event is taken after the one being handed over, and each is taken once.
+- A plain object made in another realm, by `vm.runInNewContext`: refused as not plain data, with the words it is
+  refused with today. This row does not change that, and the pull request says so.
+- A value one kernel made, handed to the other in one process: it is taken, by a copy, and reads the same. That it is
+  no longer the same object is said in `docs/`.
 
 **Mutants** the cases must kill: keep the array handed in and copy only objects; count an object handed in as the
 kernel's own; read the prototype twice; freeze what was handed in; drop symbol keys; make a value met twice into two;
@@ -1068,6 +1078,12 @@ exports changes.
 
 **Pitfalls.**
 
+- Copying a property by assignment. `copy[key] = value` with a key named `__proto__` sets the copy's prototype and
+  keeps no key. Each property is defined, not assigned.
+- A recursion as deep as the value. `reference/` says `take` in its own words, and those words must not overflow where
+  `core/` does not: the two would then differ on a deep value.
+- Running a trap halfway through a hand-over. Whatever the host has changed by then, a trap that sends or throws finds
+  it. `take` is called before the host touches anything of its own for that input.
 - A place that takes a value and goes on using what it was handed. The type is what stops it; do not cast past it.
 - Copying kept state on every step. What is the kernel's is known and passed on, and the eighth case and the
   measurement are what show it.
@@ -1081,7 +1097,8 @@ exports changes.
 
 **Not in scope.** How `define` freezes a definition's own tables, which hold functions and are not values: only its
 data is taken. A `Map`, a `Set` or a `Date` taken by copying it, which decision 3 refuses. What RFC section 10 lists.
-Any change to apack.
+Any change to apack. Taking a plain object from another realm, which is refused today and stays refused. A way to hand
+a kernel a large value without a copy, which is a new form and is not proposed.
 
 **Unsure.** Whether `Kernel` gaining `take`, and the type of a taken value, change a type `package/index.ts` gives
 out. If either does, stop and report. Whether a value `take` refused at hand-over, and that was written while it

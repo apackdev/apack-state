@@ -1550,6 +1550,10 @@ step's prefix.
   Toolkit, and which libraries write to what they gave was not looked up;
 - how many handlers, in apack or anywhere, read anything but their arguments. One was written for the program and none
   was looked for;
+- what `take` does with an own key named `__proto__`, a value nested very deep, a trap that sends or throws, and a
+  value another kernel made. Run at `846ac1b`, 2026-12-11, for what happens today: an own `__proto__` key and an
+  object nested 20,000 deep are taken, and a plain object from another realm is refused as not plain data. Row 18 has
+  a case for each;
 - when the host makes an input wait. One way was run, a send from inside a subscriber. Whether a store that takes time
   makes others was not looked at;
 - that the host can call a kernel's `take` at every place it is handed a value was not tried, nor what `Kernel`
