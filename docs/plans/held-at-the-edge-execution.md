@@ -969,7 +969,9 @@ wraps a `Kernel` gains `run` with it, `checks/differential/host.test.mjs` among 
 
 RFC 5.8 and decision 10. It needs row 4, whose refusals it keeps word for word, and rows 6 and 7, which touch every
 layer and remove places a value is taken. It goes before row 10. It changes what a kernel does with every value, so
-the order is the rule's: the claim, the failing case, `reference/`, then `core/`.
+the order is the rule's: the claim, the failing case, `reference/`, then `core/`. The decision has two forms, and
+**Measure** below says which is built: this row is written for the whole rule, and **The narrower form** says what
+differs.
 
 **Before anything is built**, in the pull request's description:
 
@@ -1005,7 +1007,7 @@ the order is the rule's: the claim, the failing case, `reference/`, then `core/`
 was handed in is never written. One is reworded, by decision 10: `data.frozen` says the kernel's copy of what a
 handler returns is frozen whether or not the change is made, and that what the handler returned is left as it was.
 `step.input-frozen` is not reworded and stays held. If row 4 left a claim that a value is read once, it stays, and its
-case passes unchanged.
+case passes unchanged. The narrower form adds the claim in other words and rewords none, as below.
 
 **Cases**, in `conformance/` for both kernels unless one says otherwise:
 
@@ -1029,10 +1031,26 @@ case passes unchanged.
 kernel's own; read the prototype twice; freeze what was handed in; drop symbol keys; make a value met twice into two;
 copy what is the kernel's already; let `core/` read a key `reference/` does not.
 
-**Measure**, before and after, both kernels, in the pull request: a step that touches one field beside 10,000 kept
-items; a step that hands the kept list back; a step that adds one item to it; a small event; and the most memory held
-while a result of work of 10,000 objects is taken. If a step that touches one field costs more than it did by more
-than one run differs from the next, stop and report.
+**Measure**, before and after, both kernels, on a running system and not a function alone, in the pull request: a step
+that touches one field beside 10,000 kept items; a step that hands the kept list back; a step that adds one item to
+it; a small event; and the most memory held while a result of work of 10,000 objects is taken, which is reported as
+the cost the decision accepts. Measure the whole rule first. If a step that touches one field costs more than it did,
+by more than one run differs from the next, do not stop: build the narrower form and measure again. If the narrower
+form is slower on that step too, stop and report.
+
+**The narrower form** of decision 10, built only on that measurement:
+
+- What comes from outside is copied, by the rule above: an event, an ask's arguments, what a start is given, what work
+  gave, reported or failed with, how an acquire or a release ended, and an origin.
+- What a handler gives is frozen where it is, as row 4 has it: a change, an answer, what `prepare` hands on, what it
+  raises or tells, and a definition's data. `freeze` stays in both kernels for those and for nothing else, and what it
+  has frozen has the same type a copy has, so the configuration's fields still take nothing that was not taken.
+- The new claim says "what comes from outside" where it says "whatever comes in". `data.frozen` is not reworded. Row
+  4's claim that a value is read once stays held at every way a value comes in, and is what holds a handler's values.
+- The cases that count how often an object is asked, and those that ask whether it was frozen afterwards, are for the
+  ways that come from outside. The others are unchanged. The mutants gain one: copy nothing that work gave.
+- The pull request says which form it built, and shows the measurement that decided it, both forms beside what there
+  was before.
 
 **Must stay true.** Every case of rows 0a to 17 passes with no assertion changed, but those the count above named,
 each shown before and after. What a handler and a reader are handed is frozen through. Nothing `package/index.ts`

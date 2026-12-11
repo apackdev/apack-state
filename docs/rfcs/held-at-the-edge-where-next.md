@@ -655,9 +655,9 @@ in `runtime/index.ts`; `package/vue.ts`; and by a second reader `reference/index
 
 ### 5.8. A kernel holds only what it made
 
-Section 5.3 says what a value is. It does not say whose object it is. Today a kernel takes the caller's own object,
-freezes it where it is, and trusts it from then on. Row 4 built the refusals on that, and two things follow from it
-that no refusal mends.
+Section 5.3 says what a value is. It does not say whose object it is. Today a kernel takes the object it is handed,
+freezes it where it is, and trusts it from then on. That object is not the kernel's. Whoever made it may go on using
+it, and the freeze lands on them, later and somewhere else. That is the ground for this section: who owns the object.
 
 **Sending a form freezes the form.** Run at `617422e` through `package/index.ts`: a component's reactive form is
 unwrapped and sent as an event's field, the step is kept, and the next write to the form throws `'set' on proxy: trap
@@ -666,11 +666,19 @@ and not the send. apack does not meet this today: the kernel it installs freezes
 calls to `Object.freeze` in `legacy`'s built `kernel.js`, none on what a caller hands in). It would meet it on the day
 it moves.
 
-**A value that answers differently each time it is asked divides the kernels.** A `Proxy` over a plain object that
-answers honestly three times and then throws from `getPrototypeOf` is kept by `core/` and refused by `reference/`, at
-ten of twelve ways a value comes in (pull request 260 at `846ac1b`). `core/` looks at a value once and remembers it,
-and `reference/` looks again. Each such liar found so far was mended by itself. The cause is that a kernel keeps an
-object somebody else made, so it has to ask that object what it is, and has to decide how many times.
+**It is as often a library's object as the sender's.** What work gives is commonly something a library keeps: a query
+cache's result, a grid's rows, a form library's values. Frozen in place, the next write to it is the library's own,
+and it throws inside code the author did not write and cannot change, with an error that names neither the state nor
+the send. Stores that freeze in place, Immer and Redux Toolkit over it, are reported for this. That is said from
+memory: no such library was run against this package. Whatever in JavaScript promises that what was handed over is
+apart from what was kept makes a copy: `postMessage`, IndexedDB, `history.pushState`, `structuredClone`. A kernel
+promises that of an event, an ask's arguments, what a start is given and what work gave.
+
+**A lesser reason: a value that answers differently each time it is asked divides the kernels.** A `Proxy` over a
+plain object that answers honestly three times and then throws from `getPrototypeOf` is kept by `core/` and refused by
+`reference/`, at ten of twelve ways a value comes in (pull request 260 at `846ac1b`). No application sends such a
+value. It is a reviewer's finding, and row 4 closes it by holding each kernel to reading once. A copy makes the same
+thing true without a kernel being held to it. That is a convenience, and the decision does not stand on it.
 
 **The rule.** Whatever comes into a kernel is copied once into a value the kernel makes, frozen as it is made, and the
 object handed in is never written. That is every way a value comes in: an event, an ask's arguments, what a start is
@@ -688,6 +696,20 @@ depth, so a change written `{ ...data, n: 1 }` copies one level, as it is walked
 - Everything section 5.3 refuses is still refused, with the same words and the same path. What a handler or a reader
   is handed is frozen through, as now.
 
+**Where the ground holds, and where it is not shown.** It holds for what comes from outside: an event, an ask's
+arguments, what a start is given, what work gave, reported or failed with, how an acquire or a release ended, and an
+origin. Each is an object somebody else may own. It is not shown for what a handler gives: a change, an answer, what
+`prepare` hands on, what it raises or tells, and a definition's data. A handler builds that for the kernel, so a copy
+makes it twice, on the step every application takes most, and no real use was found where freezing it in place hurts
+anyone. Those are copied for one reason, which is that there is then one rule: `freeze` goes, and a type catches the
+place that forgot. That is worth a cost too small to measure and is not worth one that can be measured.
+
+So the decision has a narrower form, named here so that it is not argued again later: **what comes from outside is
+copied, and what a handler gives is frozen where it is, as row 4 has it.** The narrower form keeps `freeze` and its
+two passes for a handler's values, and a kernel then holds what it made or what its author gave it, which is less than
+this section's title. Row 18 measures the step that touches one field, and builds the narrower form if the whole rule
+makes that step slower.
+
 **What it costs.** The copy as one function, beside row 4's `freeze` at `846ac1b`, in processor time, two rounds on a
 machine doing other work, 2026-12-11:
 
@@ -700,8 +722,13 @@ machine doing other work, 2026-12-11:
 | One item added to a kept list of 10,000, 300 times | 1,030 to 1,360 ms | 480 to 540 ms | 0.4 to 0.5 |
 
 It is the same order: both are linear in what is new. On small values the two are within what one run differs from the
-next, and on a large array the copy is about twice as fast, since it is one pass where there are two. What it does
-cost is memory: a large result of work is there twice until the first is let go.
+next, and on a large array the copy is about twice as fast, since it is one pass where there are two. The fourth row
+is the step that touches one field, and it is the one the narrower form is there for: 1.1 to 1.2 is inside what the
+rounds differ by, so it is not known to cost anything and not known to cost nothing.
+
+**Memory is the real cost.** A value taken is there twice until what was handed in is let go. Applications do keep
+large results, a table of rows read from a server, and for the time it takes to copy one the process holds both. Row
+18 measures the most that is held and says it in its pull request.
 
 **What changes its meaning.** One thing: `sys.read(h).data.kept === whatWasSent` is true today and would be false. Of
 the 76 places the checks ask `Object.isFrozen`, most ask it of what a handler or a reader is handed, which stays true;
@@ -715,11 +742,17 @@ the value to keep, and one that drops what it is given would keep the caller's o
 goes, leaving no form that gives nothing back, and what the copy gives has a type of its own that the configuration's
 fields take and nothing else makes: a value not yet taken does not compile there.
 
+**What the decision stands on, and what it does not yet.** It was taken ahead of its counts. The 76 places are not
+sorted, apack's sends were not searched for an object the sender goes on to write, and no kernel has taken a step with
+a copy in it. Row 18 does each of those before it builds anything, and what it finds may narrow the decision, as
+above, or stop it.
+
 It is decision 10, and the plan's row 18 builds it, after rows 4, 6 and 7 and before row 10, which measures the walk
 this replaces.
 
 **Run for this:** the program that freezes a form, and the timing above. **Not run:** either kernel with the copy in
-it. The timing is of the function alone and not of a system taking steps.
+it, and any library whose object a freeze would break. The timing is of the function alone and not of a system taking
+steps.
 
 ## 6. Milestone 2: one way
 
@@ -1251,7 +1284,7 @@ worth reading, and it is section 8's first item.
 | A binding fixed to one run, the next run given a new component by `:key` | A component cannot key itself. Counted in apack: children are begun again under panels that stay, and one panel binds seven states, so each such panel becomes a shell and an inner component and loses what it held. It reverses `package.binding-follows-its-address` | A count of apack showing no component bound to a child that is begun again under it |
 | A `send` an author fixes to the run shown now, for a closure | It has to be remembered, and forgetting it says nothing. What a kept `send` mostly races is another edit of the same run, which a run does not tell apart | A use where a revision in the event cannot serve |
 | A whole-state watch that fires on every step | Tracking fields apart keeps `state.value` and `data` identity-stable across steps, so shallow `watch(bound.state, cb)` fires only on start, stop or target change; a whole-state watch uses `{ deep: true }` or a field getter. Counted in apack: 0 uses across 144 `useState` sites | A counted real use in apack that needs a shallow whole-state watch |
-| Freezing in place the object a caller hands in | The caller's own state stops taking writes, with an error that does not name the send. A kernel that keeps another's object has to ask it what it is, and a value that answers differently each time divides the kernels ([section 5.8](#58-a-kernel-holds-only-what-it-made)) | A measured step, on a running system, that the copy makes slower by more than one run differs from the next, in a use apack has |
+| Freezing in place an object that comes from outside | The object is somebody else's. The sender's own state, or a library's, stops taking writes, later and somewhere else, with an error that names neither the state nor the send ([section 5.8](#58-a-kernel-holds-only-what-it-made)). What a handler gives may still be frozen where it is, if row 18 takes the decision's narrower form | A measured step, on a running system, that the copy makes slower by more than one run differs from the next, in a use apack has, for a value that comes from outside |
 | `take(event)` inside work | It hides a state inside a function, so `at` and the graph say nothing of what can be done now | Nothing. Waiting for an event is a state |
 | A replay after a write conflict (pull request 236) | No store apack uses can produce one | A store that aborts for a reason running again cures |
 | Parallel regions | The paper's own choice: one path, and composition for what runs side by side | A real fork and join that a coordinator state says badly |
@@ -1325,9 +1358,12 @@ of one lineage.
    inputs, one reader and one claim, and changes the meaning of nothing that exists. Taken 2026-12-10, after the other
    eight.
 10. **A kernel holds only what it made.** Whatever comes in is copied once into a value the kernel makes, and the
-    object handed in is never written. [Section 5.8](#58-a-kernel-holds-only-what-it-made) has the rule, what was
-    measured and what was not. It changes what one thing means, that a value kept is the very object that was sent,
-    and rewords one claim, `data.frozen`. Taken 2026-12-11, after the other nine.
+    object handed in is never written. The ground is whose object it is, and it holds for what comes from outside.
+    [Section 5.8](#58-a-kernel-holds-only-what-it-made) has the rule, what was measured and what was not. It changes
+    what one thing means, that a value kept is the very object that was sent, and rewords one claim, `data.frozen`. It
+    has a narrower form, which row 18 builds if the whole rule makes the commonest step slower: what comes from
+    outside is copied, what a handler gives is frozen where it is, and no claim is reworded. Taken 2026-12-11, after
+    the other nine and ahead of its counts, which row 18 makes first.
 
 Also settled: `graph/` is kept and frozen. It has a consumer, apack's pack build (`validate-graphs.ts`,
 `validate-machine-handlers.ts`). It reads declared tables, removing `awaits` deletes its reader that follows
@@ -1471,7 +1507,11 @@ step's prefix.
 - 5.8's copy was timed as one function and never put in a kernel: no system took a step with it, the machine was doing
   other work, and the two rounds differ by up to four parts in ten on the small event. The 76 places the checks ask
   `Object.isFrozen` were counted and not sorted, and apack's sends were not searched for an object the sender goes on
-  to write.
+  to write;
+- that stores which freeze in place break a library's own object is from memory of what is reported of Immer and Redux
+  Toolkit. Nothing was run, and no report was read for this;
+- that copying what a handler gives costs anything on a running system, or nothing. No real use was looked for where
+  freezing a handler's value in place does harm beyond the one search of apack's kernel.
 
 ## Appendix A: the programs
 
