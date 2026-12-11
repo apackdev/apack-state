@@ -1,8 +1,7 @@
 # Held at the edge: where apack-state and the paper go next
 
 Status: proposed, 2026-12-10. Its ten decisions are taken by the owner, nine on 2026-12-10 and the tenth on
-2026-12-11.
-[Section 12](#12-what-was-decided) lists them and what each costs.
+2026-12-11. [Section 12](#12-what-was-decided) lists them and what each costs.
 
 Everything under "Measured" was run for this document on `master` at `5e1a62d`, on Node 24.16.0.
 [Appendix A](#appendix-a-the-programs) holds each program. What was read and not run, and what could not be
