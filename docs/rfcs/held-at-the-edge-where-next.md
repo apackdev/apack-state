@@ -1,6 +1,7 @@
 # Held at the edge: where apack-state and the paper go next
 
-Status: proposed, 2026-12-10. Its nine decisions are taken, by the owner on 2026-12-10.
+Status: proposed, 2026-12-10. Its ten decisions are taken by the owner, nine on 2026-12-10 and the tenth on
+2026-12-11.
 [Section 12](#12-what-was-decided) lists them and what each costs.
 
 Everything under "Measured" was run for this document on `master` at `5e1a62d`, on Node 24.16.0.
@@ -653,6 +654,74 @@ means. It is decision 9, and the plan's row 17 builds it.
 in `runtime/index.ts`; `package/vue.ts`; and by a second reader `reference/index.ts`, the host's queue and
 `tools/claims.mjs`.
 
+### 5.8. A kernel holds only what it made
+
+Section 5.3 says what a value is. It does not say whose object it is. Today a kernel takes the caller's own object,
+freezes it where it is, and trusts it from then on. Row 4 built the refusals on that, and two things follow from it
+that no refusal mends.
+
+**Sending a form freezes the form.** Run at `617422e` through `package/index.ts`: a component's reactive form is
+unwrapped and sent as an event's field, the step is kept, and the next write to the form throws `'set' on proxy: trap
+returned falsish for property 'title'`. The component's own state has stopped taking edits, and the error names Vue
+and not the send. apack does not meet this today: the kernel it installs freezes only containers of its own (five
+calls to `Object.freeze` in `legacy`'s built `kernel.js`, none on what a caller hands in). It would meet it on the day
+it moves.
+
+**A value that answers differently each time it is asked divides the kernels.** A `Proxy` over a plain object that
+answers honestly three times and then throws from `getPrototypeOf` is kept by `core/` and refused by `reference/`, at
+ten of twelve ways a value comes in (pull request 260 at `846ac1b`). `core/` looks at a value once and remembers it,
+and `reference/` looks again. Each such liar found so far was mended by itself. The cause is that a kernel keeps an
+object somebody else made, so it has to ask that object what it is, and has to decide how many times.
+
+**The rule.** Whatever comes into a kernel is copied once into a value the kernel makes, frozen as it is made, and the
+object handed in is never written. That is every way a value comes in: an event, an ask's arguments, what a start is
+given, what work gave or reported or failed with, how an acquire or a release ended, an origin, a handler's change, an
+answer, and what a handler raises or tells. A value the kernel made before is known and is passed on as it is, at any
+depth, so a change written `{ ...data, n: 1 }` copies one level, as it is walked one level today.
+
+- Each object handed in is read once: its prototype, its own keys, each own property. A value that would answer
+  differently the next time is not asked a next time, so both kernels read the same thing by doing the same thing
+  once, and "read once" is how a value is taken, not a claim two kernels are held to.
+- What a state holds is the kernel's own objects all the way down. No `Proxy` is among them, and nothing outside
+  holds a way to them that can write.
+- The caller's object is left as it was, taken or refused. The two passes `core/value.ts` makes today, one to read
+  everything and one to freeze, are there so that a refused value is left unfrozen; a copy leaves it so without them.
+- Everything section 5.3 refuses is still refused, with the same words and the same path. What a handler or a reader
+  is handed is frozen through, as now.
+
+**What it costs.** The copy as one function, beside row 4's `freeze` at `846ac1b`, in processor time, two rounds on a
+machine doing other work, 2026-12-11:
+
+| Value | Frozen in place | Copied | Copied over frozen |
+|---|---|---|---|
+| A small event, 200,000 times | 650 to 690 ms | 470 to 750 ms | 0.7 to 1.2 |
+| A new array of 10,000 numbers, 300 times | 590 ms | 300 to 310 ms | 0.5 |
+| A new array of 10,000 new objects, 100 times | 1,190 to 1,340 ms | 1,110 to 1,310 ms | 0.8 to 1.1 |
+| `{ list: <10,000 kept>, n }`, a new top alone, 200,000 times | 200 to 235 ms | 210 to 290 ms | 1.1 to 1.2 |
+| One item added to a kept list of 10,000, 300 times | 1,030 to 1,360 ms | 480 to 540 ms | 0.4 to 0.5 |
+
+It is the same order: both are linear in what is new. On small values the two are within what one run differs from the
+next, and on a large array the copy is about twice as fast, since it is one pass where there are two. What it does
+cost is memory: a large result of work is there twice until the first is let go.
+
+**What changes its meaning.** One thing: `sys.read(h).data.kept === whatWasSent` is true today and would be false. Of
+the 76 places the checks ask `Object.isFrozen`, most ask it of what a handler or a reader is handed, which stays true;
+a few ask it of the caller's own object (`checks/core/deep.test.mjs:254` is one) and would change. They were not all
+sorted. The claim `data.frozen` says what a handler returns "is frozen whether or not the change is made"; it would
+say the kernel's copy is, and that what the handler returned is left alone. `step.input-frozen` stays true as it is
+written. apack relies on neither, by the count above.
+
+**A way to get it right.** `core/` calls `freeze` in 56 places and `reference/` in 33. Each becomes a call that gives
+the value to keep, and one that drops what it is given would keep the caller's object and say nothing. So `freeze`
+goes, leaving no form that gives nothing back, and what the copy gives has a type of its own that the configuration's
+fields take and nothing else makes: a value not yet taken does not compile there.
+
+It is decision 10, and the plan's row 18 builds it, after rows 4, 6 and 7 and before row 10, which measures the walk
+this replaces.
+
+**Run for this:** the program that freezes a form, and the timing above. **Not run:** either kernel with the copy in
+it. The timing is of the function alone and not of a system taking steps.
+
 ## 6. Milestone 2: one way
 
 Done when the configuration holds no function, every form of the door is used by an exemplar and none says what
@@ -1183,6 +1252,7 @@ worth reading, and it is section 8's first item.
 | A binding fixed to one run, the next run given a new component by `:key` | A component cannot key itself. Counted in apack: children are begun again under panels that stay, and one panel binds seven states, so each such panel becomes a shell and an inner component and loses what it held. It reverses `package.binding-follows-its-address` | A count of apack showing no component bound to a child that is begun again under it |
 | A `send` an author fixes to the run shown now, for a closure | It has to be remembered, and forgetting it says nothing. What a kept `send` mostly races is another edit of the same run, which a run does not tell apart | A use where a revision in the event cannot serve |
 | A whole-state watch that fires on every step | Tracking fields apart keeps `state.value` and `data` identity-stable across steps, so shallow `watch(bound.state, cb)` fires only on start, stop or target change; a whole-state watch uses `{ deep: true }` or a field getter. Counted in apack: 0 uses across 144 `useState` sites | A counted real use in apack that needs a shallow whole-state watch |
+| Freezing in place the object a caller hands in | The caller's own state stops taking writes, with an error that does not name the send. A kernel that keeps another's object has to ask it what it is, and a value that answers differently each time divides the kernels ([section 5.8](#58-a-kernel-holds-only-what-it-made)) | A measured step, on a running system, that the copy makes slower by more than one run differs from the next, in a use apack has |
 | `take(event)` inside work | It hides a state inside a function, so `at` and the graph say nothing of what can be done now | Nothing. Waiting for an event is a state |
 | A replay after a write conflict (pull request 236) | No store apack uses can produce one | A store that aborts for a reason running again cures |
 | Parallel regions | The paper's own choice: one path, and composition for what runs side by side | A real fork and join that a coordinator state says badly |
@@ -1211,10 +1281,10 @@ Two that are merged, which reviews of this document asked about:
 
 ## 12. What was decided
 
-All nine are the owner's, taken 2026-12-10. Decisions 2 and 4 to 7 are what the four RFCs (pull requests 241 to
-244) converged on the same day, and decision 4 was widened after a later review found that refusing a cycle was
-not enough. That agreement is not a review by anyone independent: the four were written by
-agents of one lineage.
+All ten are the owner's, nine taken 2026-12-10 and the tenth 2026-12-11. Decisions 2 and 4 to 7 are what the four RFCs
+(pull requests 241 to 244) converged on the same day, and decision 4 was widened after a later review found that
+refusing a cycle was not enough. That agreement is not a review by anyone independent: the four were written by agents
+of one lineage.
 
 1. **The configuration is data.** It costs `awaits`, and with it a sequence of work inside one ask, which is written
    as states until declared phases are built. [Section 6.1](#61-the-configuration-is-data) has what the decision finds
@@ -1255,6 +1325,10 @@ agents of one lineage.
    5.7](#57-a-click-reaches-the-state-it-was-shown-or-nothing) has the rule. It costs one optional field on two
    inputs, one reader and one claim, and changes the meaning of nothing that exists. Taken 2026-12-10, after the other
    eight.
+10. **A kernel holds only what it made.** Whatever comes in is copied once into a value the kernel makes, and the
+    object handed in is never written. [Section 5.8](#58-a-kernel-holds-only-what-it-made) has the rule, what was
+    measured and what was not. It changes what one thing means, that a value kept is the very object that was sent,
+    and rewords one claim, `data.frozen`. Taken 2026-12-11, after the other nine.
 
 Also settled: `graph/` is kept and frozen. It has a consumer, apack's pack build (`validate-graphs.ts`,
 `validate-machine-handlers.ts`). It reads declared tables, removing `awaits` deletes its reader that follows
@@ -1280,16 +1354,17 @@ list.
 | 2 | **Values are plain and defects are loud.** [5.3](#53-data-is-values) and [5.4](#54-a-defect-is-loud) | Every row of this document's first table passes but the last three, which are steps 4 and 5's. A.6 and A.11 are refused, naming the path. A piece of work that throws is not refused. Before the refusal is on for apack: the three items of 5.3 |
 | 3 | **One way to answer.** [6.1](#61-the-configuration-is-data), [6.3](#63-one-form-for-each-thing-meant) and [6.6](#66-a-ledger-of-forms): `awaits`, `onExit` and `effect` go, `done` becomes optional, `forward` is kept as data, what work was given goes into its entry in the same pass over `reference/` and the models that removes `WorkEntry.awaits`, and pull requests 237 to 239 are cut to replacements | The ledger of forms is a step of `npm run check`. One apack file with `async` answers is rewritten declared, held to "no real use gets worse" above |
 | 4 | The binding a field at a time, with `Bound.send`. It touches `package/` alone and goes once step 1's first pull request is in, whose failed commit `Bound.send` passes on | Appendix A.3 gives no needless run |
-| 5 | The rest of [section 7](#7-milestone-3-locality), the draft after 2 | Each row a claim with a measurement in the check |
+| 5 | The rest of [section 7](#7-milestone-3-locality), the draft after 2 and 15 | Each row a claim with a measurement in the check |
 | 6 | [6.4](#64-what-is-held-finished) | `open-files.ts` rewritten on it |
 | 7 | The runtime takes `calls`, after 1. Then [section 8](#8-the-dividend)'s first item for one system, once step 3 has removed `awaits` | The package's options are unchanged. A race seeded in an exemplar is found, and replayed from what the failure gave. A run that was not complete says so |
-| 8 | apack moves, after 1 to 3, 6, 7, 11, 12 and 14, with its measures written first, with its adapter over elmdb's version 3 ([5.5](#55-what-leaves-waits-for-the-disk-on-apacks-store-too)), and after the key press of [section 6.1](#what-apack-holds-today) has a design. That design is apack's to write, in `@apackdev/sdk/fe`, and has no step here | As the README has it. The three items of 5.3 are done. The adapter passes the testing kit's cases for a store, and the reading of the delay on apack's store is in the adapter's pull request |
+| 8 | apack moves, after 1 to 3, 6, 7, 11, 12, 14 and 15, with its measures written first, with its adapter over elmdb's version 3 ([5.5](#55-what-leaves-waits-for-the-disk-on-apacks-store-too)), and after the key press of [section 6.1](#what-apack-holds-today) has a design. That design is apack's to write, in `@apackdev/sdk/fe`, and has no step here | As the README has it. The three items of 5.3 are done. The adapter passes the testing kit's cases for a store, and the reading of the delay on apack's store is in the adapter's pull request |
 | 9 | [6.5](#65-one-application-through-the-package) and [6.7](#67-a-manual-for-someone-building) | The workspace runs from the manual's examples. A seeded race in it is found and replayed |
 | 10 | The router binding, on the binding of 4, from pull request 246. After 1 to 3, so that it does not take from them | Its cases pass on a send that returns a promise and a binding that tracks fields. Its use is shown by its cases, which mount a component under a router |
 | 11 | [5.5](#55-what-leaves-waits-for-the-disk-on-apacks-store-too), first half, after 1 and before 8: the claim, the crash check, and a store's cases in the testing kit | The crash check fails on a store wired as apack's is today, a `transact` with no watermark, and names the output that left |
 | 12 | 5.5, second half, before 8: the host asks for the sync, the bounds, a store that says what it is. All in this package, on the simulated store | The crash check and the sync counts pass under every schedule. No test or exemplar gains a line |
 | 13 | [Section 9](#9-the-paper): the paper, version 0.2 | Every "demonstrated" names a program in the published artifact, at one pinned commit |
 | 14 | [5.7](#57-a-click-reaches-the-state-it-was-shown-or-nothing): what a component sends names the run it was shown. After 1 and 4 | A click on a state that was stopped and started again at its address reaches nothing, on SQLite through the binding with the sync held. A handle reaches the one there now, as before |
+| 15 | [5.8](#58-a-kernel-holds-only-what-it-made): a kernel holds only what it made. After 2 and 3, and before the draft of 5 | A form sent through the binding takes a write afterwards. A value that counts how often it is asked is asked once for each thing, the same in both kernels. No step that touches one field of kept state costs more than it did |
 
 ## 14. What was run, what was read, and what was not verified
 
@@ -1298,6 +1373,11 @@ list.
 - the eight programs of appendix A.1 to A.6, A.10 and A.11, each through `package/index.ts`;
 - the program of appendix A.12 over `exemplars/*.ts`;
 - `npm run check`, 12 steps of 12 passing.
+
+**Run**, at `617422e` and at pull request 260's `846ac1b`, Node 24, 2026-12-11, for section 5.8:
+
+- a program through `package/index.ts` that sends a reactive form's contents and then writes to the form;
+- the copy as one function beside `core/value.ts`'s `freeze`, on the five values of 5.8's table, two rounds.
 
 **Run**, at apack `1b6afd4107`, TypeScript 5.9.3, 2026-12-10:
 
@@ -1387,8 +1467,12 @@ step's prefix.
 - that a `Date` reaches a window as text is from the encoder. The app was not run to look at one;
 - that the types can refuse a field typed as a `Map` or a `Date` was not tried at the door;
 - whether the host's queues and the watermark's scan cost anything that matters;
-- that `@apackdev/orderings` can drive a system built by the runtime as it drives the bare host was read in
-  `sim/` and the library's types by another reader, and not run.
+- that `@apackdev/orderings` can drive a system built by the runtime as it drives the bare host was read in `sim/` and
+  the library's types by another reader, and not run;
+- 5.8's copy was timed as one function and never put in a kernel: no system took a step with it, the machine was doing
+  other work, and the two rounds differ by up to four parts in ten on the small event. The 76 places the checks ask
+  `Object.isFrozen` were counted and not sorted, and apack's sends were not searched for an object the sender goes on
+  to write.
 
 ## Appendix A: the programs
 

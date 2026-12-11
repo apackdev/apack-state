@@ -11,7 +11,8 @@ Section numbers below are the RFC's. "Appendix A.n" is a program printed in it.
 
 - **Read first:** `CLAUDE.md`, the RFC sections the pull request names, and `docs/design.md` for the form touched.
 - **Target `master`.** Never touch `legacy`. Start after pull request 244 is merged.
-- **The nine decisions of RFC section 12 are taken**, by the owner on 2026-12-10. No row waits on one.
+- **The ten decisions of RFC section 12 are taken** by the owner, nine on 2026-12-10 and the tenth on 2026-12-11. No
+  row waits on one.
 - **One pull request does one row of the table below.** If the work needs something a later row owns, stop and
   report. Do not widen the scope and do not add a form, an option or an export the row does not name.
 - **What RFC section 10 lists as not built is not proposed again by argument.** Each row says what would change it:
@@ -64,7 +65,7 @@ Stop, and report the question with what was found, when:
 | 7 | `effect` goes into `holds`, one constructor | 5 | `door/`, `graph/`, `contract/`, `reference/`, `core/`, `conformance/`, `type-tests/`, `exemplars/`, `docs/` |
 | 8 | The ledger of forms | 6, 7 | `tools/`, `exemplars/`, and every layer a removed form is in |
 | 9 | The binding, a field at a time | 1 | `package/` |
-| 10 | A cost follows what is touched | 4 | `runtime/`, `door/`, `checks/` |
+| 10 | A cost follows what is touched | 4, 18 | `runtime/`, `door/`, `checks/` |
 | 11 | What is held, finished: design only | 8 | `docs/` |
 | 12 | The runtime takes `calls` | 1 | `runtime/`, `package/` |
 | 13 | `explore`, for one system | 2, 6, 12 | `tools/`, a new `explore/`, `package.json` |
@@ -72,6 +73,7 @@ Stop, and report the question with what was found, when:
 | 15 | The gate is checked on a store that syncs later | 1 | `sim/`, `models/`, `checks/`, `tools/`, `package/testing.ts` |
 | 16 | The host asks for the sync, and a store says what it is | 15 | `host/`, `runtime/`, `sim/`, `models/`, `checks/`, `package/`, `type-tests/` |
 | 17 | A click reaches the state it was shown | 1, 9 | `contract/`, `reference/`, `core/`, `conformance/`, `host/`, `runtime/`, `package/`, `type-tests/` |
+| 18 | A kernel holds only what it made | 4, 6, 7 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `conformance/`, `type-tests/`, `exemplars/`, `docs/` |
 
 The last column names the layers whose source changes. Every row also adds its cases under `checks/`, and a row
 that adds a claim also changes `tools/claims.mjs`.
@@ -104,6 +106,7 @@ section 8, the paper, and apack's move. Three more are owed before apack moves a
 | 11 | 15 |
 | 12 | 16 |
 | 14 | 17 |
+| 15 | 18 |
 | 8, 9, 13 | none: apack's move, the workspace and manual, the paper |
 | none | 0a: one feature run whole, kept passing by every row after it |
 
@@ -558,7 +561,8 @@ commit fails (row 1) reaches the caller.
 
 ## 10. A cost follows what is touched
 
-RFC 7. Appendix A.4, A.5. After row 4, because the draft relies on values having no cycle.
+RFC 7. Appendix A.4, A.5. After row 4, because the draft relies on values having no cycle, and after row 18, because
+what it measures is how a value is taken, which that row replaces.
 
 **Scope.** Three costs become claims with a measurement in the check: a changed address is matched by its own
 depth and not against every root ever started; `both` checks the peers a state names and not every name ever
@@ -960,6 +964,97 @@ send by place once it is shown nothing; compare the run a reader is shown and no
 
 **Verify.** `npm run check` passes with the new claim held, and no case that existed before the row is changed. What
 wraps a `Kernel` gains `run` with it, `checks/differential/host.test.mjs` among them.
+
+## 18. A kernel holds only what it made
+
+RFC 5.8 and decision 10. It needs row 4, whose refusals it keeps word for word, and rows 6 and 7, which touch every
+layer and remove places a value is taken. It goes before row 10. It changes what a kernel does with every value, so
+the order is the rule's: the claim, the failing case, `reference/`, then `core/`.
+
+**Before anything is built**, in the pull request's description:
+
+- Every place `checks/`, `conformance/` and `exemplars/` ask `Object.isFrozen`, or compare with `===` a value that was
+  handed in against one read back, sorted into those that stay true and those that change, each of the second kind
+  named. The same search over apack, with the commit it was read at.
+- Every place apack sends, asks or answers with an object the sender goes on to write, counted with the search used.
+- If either count finds a real use that the copy makes worse, stop and report it. Do not build.
+
+**The rule.**
+
+- Whatever comes into a kernel is copied once into a value the kernel makes, frozen as it is made: an event, an ask's
+  arguments, what a start is given, what work gave, reported or failed with, how an acquire or a release ended, an
+  origin, a handler's change, an answer, what `prepare` hands on, what a handler raises or tells, and the data of a
+  definition.
+- Each object handed in is read once, in this order: its prototype, its own keys, then each own property in the order
+  of the keys, going into an object as it is met. Nothing of it is read a second time, and nothing of it is written:
+  it is not frozen, taken or refused.
+- A value the kernel made is passed on as it is, at any depth, and is not read.
+- The copy has what was handed in: every own property that holds a value, under a text key or a symbol, listed or not
+  and still listed or not; a prototype that is `null` where it was `null`; an array's length and its holes. A value
+  met twice is one value in the copy. One that holds itself, one read through a getter, and one that is not plain are
+  refused, with row 4's words and row 4's path.
+- `freeze` goes from both kernels. What takes a value gives the value to keep, and gives it a type of its own that the
+  configuration's fields take and nothing else makes.
+- `reference/` says this as a plain recursion in its own words. It is not `core/`'s code moved.
+- What the door's draft makes is taken as any change is: what the draft did not touch is the kernel's already and is
+  passed on.
+- `Bound.send` goes on unwrapping what it is given before it sends. A reactive object read through its traps inside an
+  effect would make that effect depend on every field of it.
+
+**The claims.** One is added: a kernel holds only values it made, what comes in is read once for each thing, and what
+was handed in is never written. One is reworded, by decision 10: `data.frozen` says the kernel's copy of what a
+handler returns is frozen whether or not the change is made, and that what the handler returned is left as it was.
+`step.input-frozen` is not reworded and stays held. If row 4 left a claim that a value is read once, it stays, and its
+case passes unchanged.
+
+**Cases**, in `conformance/` for both kernels unless one says otherwise:
+
+- An object that counts how often its prototype, its keys and each property are asked for, at every way a value comes
+  in: each is asked for once, and the counts are the same in both kernels. The same object coming in twice, as an
+  event and then in a change that keeps it, is asked once each time it is handed in and not at all once it is the
+  kernel's.
+- At every way a value comes in, the object handed in is not frozen afterwards, when it was taken and when it was
+  refused, and a write to it afterwards changes nothing a reader is shown.
+- Through the package and the binding, on row 0a's feature: a reactive form is sent, and the next write to the form is
+  taken by the form.
+- A `Proxy` over a plain object is taken, and what the state holds is no `Proxy`. One that answers honestly until it
+  is taken and throws afterwards changes nothing and throws at nobody.
+- A value the kernel made, at the top of a change and three levels down in it, is the same object afterwards (`===`).
+- A symbol key, a key that is not listed, a hole in an array and a `null` prototype are in what a reader is shown as
+  they were handed in. A value handed in twice in one event is one object in the state.
+- Every refusal of row 4's `data.plain-values` case, unchanged.
+- A type test: a value not yet taken is not assignable where the configuration holds one.
+
+**Mutants** the cases must kill: keep the array handed in and copy only objects; count an object handed in as the
+kernel's own; read the prototype twice; freeze what was handed in; drop symbol keys; make a value met twice into two;
+copy what is the kernel's already; let `core/` read a key `reference/` does not.
+
+**Measure**, before and after, both kernels, in the pull request: a step that touches one field beside 10,000 kept
+items; a step that hands the kept list back; a step that adds one item to it; a small event; and the most memory held
+while a result of work of 10,000 objects is taken. If a step that touches one field costs more than it did by more
+than one run differs from the next, stop and report.
+
+**Must stay true.** Every case of rows 0a to 17 passes with no assertion changed, but those the count above named,
+each shown before and after. What a handler and a reader are handed is frozen through. Nothing `package/index.ts`
+exports changes.
+
+**Pitfalls.**
+
+- A place that takes a value and goes on using what it was handed. The type is what stops it; do not cast past it.
+- Copying kept state on every step. What is the kernel's is known and passed on, and the fifth case and the
+  measurement are what show it.
+- Holding what was handed in alive. What records that an object was met is dropped when the copy is made.
+- Making the two kernels agree by giving them one function. They agree because each reads once.
+
+**Not in scope.** How `define` freezes a definition's own tables, which hold functions and are not values: only its
+data is taken as a value. A `Map`, a `Set` or a `Date` taken by copying it, which decision 3 refuses. Any change to
+apack.
+
+**Unsure.** Whether the type of a taken value can stay inside each kernel or has to be `contract/`'s. If it has to
+change a type `package/index.ts` gives out, stop and report.
+
+**Verify.** `npm run check -- --all` passes with the new claim held. No call that freezes a value in place is left in
+`reference/` or `core/`. `checks/real/import/feature.ts` compiles and its cases pass unchanged.
 
 ## The adapter over elmdb: apack's, specified here
 
