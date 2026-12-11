@@ -976,6 +976,9 @@ lands before apack moves. It changes what a host does with a value and not how a
   those that change, each of the second kind named. The same search over apack, with the commit it was read at.
 - Every place the host makes an input from a value it was handed, listed with its line, so that the list below is
   shown to be all of them.
+- Every way the host makes an input wait its turn, listed, with the case below that covers each.
+- Every handler in apack and in the exemplars that reads anything but its arguments, a store in a module among them,
+  counted and named. This row builds nothing for them. The count is for the decision RFC 5.8 leaves open.
 - If the first finds a real use that the copy makes worse, stop and report it. Do not build.
 
 **The rule.**
@@ -1013,8 +1016,9 @@ value is read once stay held, and their cases pass unchanged.
   was given, and the write is taken by whoever made it.
 - The same for an ask's arguments, what a start is given, what work reports, what a hold reports, and the rows a view
   gives.
-- An event is sent while the store holds an earlier step, and its object is written before its turn: the write is
-  taken, and the state shows what was sent.
+- An event is sent from inside a subscriber, while the step that called it is being published, and its object is
+  written before its turn: the write is taken by the object, and the state shows what was sent. The same for each
+  other way the host makes an input wait, from the list above.
 - An object that counts how often its prototype, its keys and each property are asked for: each is asked for once,
   whichever kernel the host has.
 - An object handed in is not frozen afterwards, when it was taken and when it was refused.
@@ -1032,11 +1036,10 @@ it is.
 
 **Measure**, before and after, both kernels, on a running system, in the pull request: a step taking a small event; a
 step taking an event that carries one item read from a kept list of 10,000; a step that is handed nothing new and
-touches one field; taking a result of work of 10,000 objects; and the most memory held while that result is taken,
-which is reported as the cost the decision accepts. If the small event's step, or the result of work, is slower than
-it was by more than one run differs from the next, let the copy freeze what it made and add it to the set of what is
-frozen, where it met nothing a kernel would refuse, so that the kernel does not walk it again, and measure again. If
-it is still slower, stop and report. A step that is handed nothing new must cost what it did.
+touches one field; taking a result of work of 10,000 objects; and the most memory held while that result is taken. A
+step that is handed nothing new must cost what it did. What taking a result of work costs, in time and in memory, is
+reported as the cost the decision accepts. If the small event's step is slower than it was by more than one run
+differs from the next, stop and report the figures.
 
 **Must stay true.** Every case of the rows merged before this one passes with no assertion changed, but those the
 count above named, each shown before and after. What a handler and a reader are handed is frozen through. Neither
@@ -1052,9 +1055,11 @@ kernel takes a value differently, and `conformance/` passes unchanged. Nothing `
   again.
 - Holding what was handed in alive. What records that an object was met is dropped when the copy is made.
 
-**Not in scope.** How either kernel takes a value. Copying what a handler gives, a copy in a binding alone, and a copy
-inside each kernel, which RFC section 10 lists. A `Map`, a `Set` or a `Date` taken by copying it, which decision 3
-refuses. Any change to apack.
+**Not in scope.** How either kernel takes a value. What a handler gives, where a `Proxy` still reaches a state: RFC
+5.8 leaves that open, and this row counts for it and builds nothing. Letting the copy freeze what it made so that a
+kernel skips its walk: the host would then decide what is plain, a third place for that rule. A copy in a binding
+alone and a copy inside each kernel, which RFC section 10 lists. A `Map`, a `Set` or a `Date` taken by copying it,
+which decision 3 refuses. Any change to apack.
 
 **Unsure.** Whether the set of what a kernel froze can be `contract/`'s without changing a type `package/index.ts`
 gives out. If it cannot, stop and report. Whether a reactive object read by the copy inside an effect can be read
