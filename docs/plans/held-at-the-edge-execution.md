@@ -65,7 +65,7 @@ Stop, and report the question with what was found, when:
 | 7 | `effect` goes into `holds`, one constructor | 5 | `door/`, `graph/`, `contract/`, `reference/`, `core/`, `conformance/`, `type-tests/`, `exemplars/`, `docs/` |
 | 8 | The ledger of forms | 6, 7 | `tools/`, `exemplars/`, and every layer a removed form is in |
 | 9 | The binding, a field at a time | 1 | `package/` |
-| 10 | A cost follows what is touched | 4, 18 | `runtime/`, `door/`, `checks/` |
+| 10 | A cost follows what is touched | 4 | `runtime/`, `door/`, `checks/` |
 | 11 | What is held, finished: design only | 8 | `docs/` |
 | 12 | The runtime takes `calls` | 1 | `runtime/`, `package/` |
 | 13 | `explore`, for one system | 2, 6, 12 | `tools/`, a new `explore/`, `package.json` |
@@ -73,7 +73,7 @@ Stop, and report the question with what was found, when:
 | 15 | The gate is checked on a store that syncs later | 1 | `sim/`, `models/`, `checks/`, `tools/`, `package/testing.ts` |
 | 16 | The host asks for the sync, and a store says what it is | 15 | `host/`, `runtime/`, `sim/`, `models/`, `checks/`, `package/`, `type-tests/` |
 | 17 | A click reaches the state it was shown | 1, 9 | `contract/`, `reference/`, `core/`, `conformance/`, `host/`, `runtime/`, `package/`, `type-tests/` |
-| 18 | A kernel holds only what it made | 4, 6, 7 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `conformance/`, `type-tests/`, `exemplars/`, `docs/` |
+| 18 | A kernel holds only what it made | 17, and 1 to 16 merged | `contract/`, `reference/`, `core/`, `door/`, `host/`, `conformance/`, `type-tests/`, `exemplars/`, `docs/` |
 
 The last column names the layers whose source changes. Every row also adds its cases under `checks/`, and a row
 that adds a claim also changes `tools/claims.mjs`.
@@ -561,8 +561,7 @@ commit fails (row 1) reaches the caller.
 
 ## 10. A cost follows what is touched
 
-RFC 7. Appendix A.4, A.5. After row 4, because the draft relies on values having no cycle, and after row 18, because
-what it measures is how a value is taken, which that row replaces.
+RFC 7. Appendix A.4, A.5. After row 4, because the draft relies on values having no cycle.
 
 **Scope.** Three costs become claims with a measurement in the check: a changed address is matched by its own
 depth and not against every root ever started; `both` checks the peers a state names and not every name ever
@@ -967,9 +966,11 @@ wraps a `Kernel` gains `run` with it, `checks/differential/host.test.mjs` among 
 
 ## 18. A kernel holds only what it made
 
-RFC 5.8 and decision 10. It needs row 4, whose refusals it keeps word for word, and rows 6 and 7, which touch every
-layer and remove places a value is frozen. It goes before row 10. It changes what a kernel does with every value, so
-the order is the rule's: the claim, the failing case, `reference/`, then `core/`, then the host.
+RFC 5.8 and decision 10. It is the last of these rows: it goes after row 17, with rows 1 to 16 merged, and before
+apack moves. It keeps row 4's refusals word for word. Rows 6 and 7 have by then removed places a value is frozen, so
+there are fewer to change, and row 10 has pinned what the walk and the draft cost, which this row measures again. It
+changes what a kernel does with every value, so the order is the rule's: the claim, the failing case, `reference/`,
+then `core/`, then the host.
 
 **Before anything is built**, in the pull request's description:
 
@@ -980,6 +981,9 @@ the order is the rule's: the claim, the failing case, `reference/`, then `core/`
   line.
 - Every handler in apack and in the exemplars that reads anything but its arguments, a store in a module among them,
   counted and named.
+- Every claim row 10 holds with a measurement in its check, listed with the figure it pins. Rows 8 to 17 may have
+  added cases that ask whether a sent object is frozen, or is the same object: the first search above is over the tree
+  as it then is.
 - If the first finds a real use that the change makes worse, stop and report it. Do not build.
 
 **The rule.**
@@ -1057,9 +1061,11 @@ take nothing that work gave; take nothing a handler gave; let `core/` read a key
 **Measure**, before and after, both kernels, on a running system and not a function alone, in the pull request: a step
 that touches one field beside 10,000 kept items; a step that hands the kept list back; a step that adds one item to
 it; a small event; an event that carries one item read from the kept list; taking a result of work of 10,000 objects;
-and the most memory held while that result is taken, which is reported as the cost the decision accepts. If a step
-that touches one field costs more than it did, by more than one run differs from the next, do not stop: build the
-narrower form below and measure again. If that is slower on that step too, stop and report.
+and the most memory held while that result is taken, which is reported as the cost the decision accepts. Each of row
+10's measured claims is run again, before and after: one that no longer holds is a stop, and one whose figure moved
+without ceasing to hold is shown with both figures. If a step that touches one field costs more than it did, by more
+than one run differs from the next, do not stop: build the narrower form below and measure again. If that is slower on
+that step too, stop and report.
 
 **The narrower form**, built only on that measurement:
 

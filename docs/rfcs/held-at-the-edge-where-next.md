@@ -776,8 +776,10 @@ counts: the 76 places are not sorted, and neither kernel nor a host has taken a 
 Valtio, Solid and Immer hold state behind a `Proxy` over a plain object is from memory, and the revocable `Proxy`
 stood in for a draft: none of those libraries was run.
 
-It is decision 10, and the plan's row 18 builds it, after rows 4, 6 and 7 and before row 10, which measures the walk
-this replaces.
+It is decision 10, and the plan's row 18 builds it, last of the plan's rows and before apack moves. Nothing runs on
+this package until apack does, so nothing is harmed in the meantime, and apack must not move onto a kernel that
+freezes what it is handed: it has about 150 uses of `useState`, by section 5.7's count, and the programs above are
+what it would meet. Going last costs one thing, that row 10's measurements of the walk are taken again.
 
 **Run for this:** the five programs, and the timing above. **Not run:** either kernel, or a host, with `take` in it.
 The timing is of a function alone and not of a system taking steps.
@@ -1423,7 +1425,7 @@ list.
 | 2 | **Values are plain and defects are loud.** [5.3](#53-data-is-values) and [5.4](#54-a-defect-is-loud) | Every row of this document's first table passes but the last three, which are steps 4 and 5's. A.6 and A.11 are refused, naming the path. A piece of work that throws is not refused. Before the refusal is on for apack: the three items of 5.3 |
 | 3 | **One way to answer.** [6.1](#61-the-configuration-is-data), [6.3](#63-one-form-for-each-thing-meant) and [6.6](#66-a-ledger-of-forms): `awaits`, `onExit` and `effect` go, `done` becomes optional, `forward` is kept as data, what work was given goes into its entry in the same pass over `reference/` and the models that removes `WorkEntry.awaits`, and pull requests 237 to 239 are cut to replacements | The ledger of forms is a step of `npm run check`. One apack file with `async` answers is rewritten declared, held to "no real use gets worse" above |
 | 4 | The binding a field at a time, with `Bound.send`. It touches `package/` alone and goes once step 1's first pull request is in, whose failed commit `Bound.send` passes on | Appendix A.3 gives no needless run |
-| 5 | The rest of [section 7](#7-milestone-3-locality), the draft after 2 and 15 | Each row a claim with a measurement in the check |
+| 5 | The rest of [section 7](#7-milestone-3-locality), the draft after 2 | Each row a claim with a measurement in the check |
 | 6 | [6.4](#64-what-is-held-finished) | `open-files.ts` rewritten on it |
 | 7 | The runtime takes `calls`, after 1. Then [section 8](#8-the-dividend)'s first item for one system, once step 3 has removed `awaits` | The package's options are unchanged. A race seeded in an exemplar is found, and replayed from what the failure gave. A run that was not complete says so |
 | 8 | apack moves, after 1 to 3, 6, 7, 11, 12, 14 and 15, with its measures written first, with its adapter over elmdb's version 3 ([5.5](#55-what-leaves-waits-for-the-disk-on-apacks-store-too)), and after the key press of [section 6.1](#what-apack-holds-today) has a design. That design is apack's to write, in `@apackdev/sdk/fe`, and has no step here | As the README has it. The three items of 5.3 are done. The adapter passes the testing kit's cases for a store, and the reading of the delay on apack's store is in the adapter's pull request |
@@ -1433,7 +1435,7 @@ list.
 | 12 | 5.5, second half, before 8: the host asks for the sync, the bounds, a store that says what it is. All in this package, on the simulated store | The crash check and the sync counts pass under every schedule. No test or exemplar gains a line |
 | 13 | [Section 9](#9-the-paper): the paper, version 0.2 | Every "demonstrated" names a program in the published artifact, at one pinned commit |
 | 14 | [5.7](#57-a-click-reaches-the-state-it-was-shown-or-nothing): what a component sends names the run it was shown. After 1 and 4 | A click on a state that was stopped and started again at its address reaches nothing, on SQLite through the binding with the sync held. A handle reaches the one there now, as before |
-| 15 | [5.8](#58-a-kernel-holds-only-what-it-made): a kernel holds only what it made. After 2 and 3, and before the draft of 5 | A reactive form, a revoked draft and a handler's store leave no `Proxy` in a state, and each takes a write afterwards. An input written while it waits is taken as it was sent. A value a kernel made, sent back in, is the same object to a handler. No step that touches one field costs more than it did |
+| 15 | [5.8](#58-a-kernel-holds-only-what-it-made): a kernel holds only what it made. After 1 to 7 and 10 to 14, and before 8 | A reactive form, a revoked draft and a handler's store leave no `Proxy` in a state, and each takes a write afterwards. An input written while it waits is taken as it was sent. A value a kernel made, sent back in, is the same object to a handler. No step that touches one field costs more than it did, and step 5's measured claims still hold |
 
 ## 14. What was run, what was read, and what was not verified
 
