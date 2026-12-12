@@ -618,6 +618,36 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       },
       'secret',
     ],
+    [
+      'Extract over `keyof Record<string, unknown>` preserves literal form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Extra<S> = S extends { readonly magic: true } ? { [K in Extract<'secret', keyof Record<string, unknown>>]?: S } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'non-distributive conditional with `never` checkType takes trueType (catches real form)',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Extra<S> = S extends { readonly magic: true } ? { [K in 'secret']?: Exclude<'a', 'a'> extends 'a' ? S : Refused<'no'> } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
   ]
 
   for (const [label, files, expectedKey] of cases) {
@@ -729,12 +759,16 @@ export interface AnswerScope extends Scope {
           'type Empty = {}',
           'type OnlyIf<B> = B extends true ? { readonly dead?: () => void } : {}',
           'type Extra<S> = S extends { extra: true } ? Pick<{ readonly on?: unknown; readonly phantom?: (s: S) => void }, keyof Empty> : {}',
+          'type OmitAll<S> = S extends { extra: true } ? Omit<{ readonly ghost1?: S }, keyof Record<string, unknown>> : {}',
+          "type NeverRemap<S> = S extends { readonly magic: true } ? { [K in 'on' as Exclude<K, 'on'> extends 'x' ? never : 'ghost2']?: S } : {}",
+          "type DistNever<K> = K extends 'x' ? 'ghost3' : never",
+          "type NeverDist<S> = S extends { readonly magic: true } ? { [K in 'on' as DistNever<Exclude<K, 'on'>>]?: S } : {}",
           'type CallsKey<S>',
         ].join('\n'),
       )
       .replace(
         '& CallsKey<S>',
-        "& CallsKey<S> & Extra<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
+        "& CallsKey<S> & Extra<S> & OmitAll<S> & NeverRemap<S> & NeverDist<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
       ),
   })
   deepStrictEqual(concreteDeadBranches, [])
@@ -891,6 +925,17 @@ export const exemplars = [{ name: 'fake', run: async (one: unknown) => { void on
   ok(
     shadowedImportParam.some((p) => p.includes("named exemplar 'one.ts' is not wired in exemplars/index.ts")),
     shadowedImportParam.join('; '),
+  )
+
+  const destructuringPropLabelOnly = checkTree({
+    'exemplars/index.ts': `
+import { run as one } from './one.ts'
+export const exemplars = [{ name: 'fake', run: async () => { const { one: x } = { one: 1 }; void x } }]
+`,
+  })
+  ok(
+    destructuringPropLabelOnly.some((p) => p.includes("named exemplar 'one.ts' is not wired in exemplars/index.ts")),
+    destructuringPropLabelOnly.join('; '),
   )
 
   // Spread local array IS supported

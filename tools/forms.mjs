@@ -557,6 +557,35 @@ export function doorForms(root) {
     return out
   }
 
+  const isNakedTypeParam = (node, typeEnv) => {
+    let cur = node
+    while (cur !== undefined && ts.isParenthesizedTypeNode(cur)) cur = cur.type
+    return (
+      cur !== undefined &&
+      ts.isTypeReferenceNode(cur) &&
+      ts.isIdentifier(cur.typeName) &&
+      typeEnv.has(cur.typeName.text)
+    )
+  }
+
+  const isWideStringType = (node, typeEnv) => {
+    if (node === undefined) return false
+    if (ts.isParenthesizedTypeNode(node)) return isWideStringType(node.type, typeEnv)
+    if (
+      node.kind === ts.SyntaxKind.StringKeyword ||
+      node.kind === ts.SyntaxKind.UnknownKeyword ||
+      node.kind === ts.SyntaxKind.AnyKeyword
+    ) {
+      return true
+    }
+    if (!usesTypeEnv(node, typeEnv)) {
+      const checked = checker.getTypeFromTypeNode(node)
+      if ((checked.flags & (ts.TypeFlags.String | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true
+      if (checked.isUnion() && checked.types.some((t) => (t.flags & ts.TypeFlags.String) !== 0)) return true
+    }
+    return false
+  }
+
   const isNonFormAstType = (node, typeEnv, depth = 0) => {
     if (node === undefined || depth > 32) return false
     if (!usesTypeEnv(node, typeEnv)) return isNonFormCheckedType(checker.getTypeFromTypeNode(node))
@@ -566,7 +595,10 @@ export function doorForms(root) {
       const checkSet = extractStringLiterals(node.checkType, typeEnv, depth + 1)
       const extSet = extractStringLiterals(node.extendsType, typeEnv, depth + 1)
       if (checkSet !== undefined && extSet !== undefined) {
-        if (checkSet.size > 0 && [...checkSet].every((k) => extSet.has(k))) {
+        if (checkSet.size === 0) {
+          return isNakedTypeParam(node.checkType, typeEnv) ? true : isNonFormAstType(node.trueType, typeEnv, depth + 1)
+        }
+        if ([...checkSet].every((k) => extSet.has(k))) {
           return isNonFormAstType(node.trueType, typeEnv, depth + 1)
         }
         if ([...checkSet].every((k) => !extSet.has(k))) {
@@ -644,7 +676,12 @@ export function doorForms(root) {
       const checkSet = extractStringLiterals(node.checkType, typeEnv, depth + 1)
       const extSet = extractStringLiterals(node.extendsType, typeEnv, depth + 1)
       if (checkSet !== undefined && extSet !== undefined) {
-        if (checkSet.size > 0 && [...checkSet].every((k) => extSet.has(k))) {
+        if (checkSet.size === 0) {
+          return isNakedTypeParam(node.checkType, typeEnv)
+            ? new Set()
+            : extractStringLiterals(node.trueType, typeEnv, depth + 1)
+        }
+        if ([...checkSet].every((k) => extSet.has(k))) {
           return extractStringLiterals(node.trueType, typeEnv, depth + 1)
         }
         if ([...checkSet].every((k) => !extSet.has(k))) {
@@ -659,6 +696,15 @@ export function doorForms(root) {
       return undefined
     }
     if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
+      if (!usesTypeEnv(node, typeEnv)) {
+        const checked = checker.getTypeFromTypeNode(node)
+        if ((checked.flags & ts.TypeFlags.Never) !== 0) return new Set()
+        if (checked.isStringLiteral()) return new Set([checked.value])
+        if (checked.isUnion() && checked.types.every((t) => t.isStringLiteral())) {
+          return new Set(checked.types.map((t) => t.value))
+        }
+        return undefined
+      }
       const keyofKeys = (target, env, d) => {
         if (target === undefined || d > 32) return undefined
         if (ts.isParenthesizedTypeNode(target)) return keyofKeys(target.type, env, d + 1)
@@ -668,10 +714,12 @@ export function doorForms(root) {
           if (
             (checkedTarget.flags &
               (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess)) ===
-            0
+              0 &&
+            checker.getIndexInfosOfType(checkedTarget).length === 0
           ) {
             return new Set(checkedTarget.getProperties().map((p) => p.name))
           }
+          return undefined
         }
         if (ts.isUnionTypeNode(target)) {
           let acc
@@ -707,6 +755,7 @@ export function doorForms(root) {
       }
       if (refName === 'Exclude' && node.typeArguments?.length === 2) {
         const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1)
+        if (base !== undefined && isWideStringType(node.typeArguments[1], typeEnv)) return new Set()
         const drop = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1)
         if (base !== undefined && drop !== undefined) {
           return new Set([...base].filter((k) => !drop.has(k)))
@@ -715,6 +764,7 @@ export function doorForms(root) {
       }
       if (refName === 'Extract' && node.typeArguments?.length === 2) {
         const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1)
+        if (base !== undefined && isWideStringType(node.typeArguments[1], typeEnv)) return new Set(base)
         const keep = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1)
         if (base !== undefined && keep !== undefined) {
           return new Set([...base].filter((k) => keep.has(k)))
@@ -777,6 +827,7 @@ export function doorForms(root) {
       return
     }
     if (refName === 'Omit' && typeArguments?.length === 2) {
+      if (isWideStringType(typeArguments[1], typeEnv)) return
       const subKeys = new Set()
       activeSites.add(refNode)
       collectAst(typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1, includeNonForm)
@@ -1122,7 +1173,7 @@ export function wiredExemplars(root) {
       const isDeclName =
         (ts.isVariableDeclaration(parent) && parent.name === node) ||
         (ts.isFunctionDeclaration(parent) && parent.name === node) ||
-        (ts.isBindingElement(parent) && parent.name === node)
+        (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node))
       if (
         !isPropKeyName &&
         !isMemberName &&
