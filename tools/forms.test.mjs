@@ -331,6 +331,30 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       },
       'sneaky',
     ],
+    [
+      'Omit wrapping conditional helper not matching FullShape',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            'type Secret<S> = S extends { secret: unknown } ? { readonly secret?: () => void; readonly dropMe?: () => void } : {}\ntype CallsKey<S>',
+          )
+          .replace('& CallsKey<S>', "& CallsKey<S> & Omit<Secret<S>, 'dropMe'>"),
+      },
+      'secret',
+    ],
+    [
+      'generic mapped conditional type with string-literal key argument',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            'type MakeKey<S, K extends string> = S extends { secret: unknown } ? { readonly [P in K]?: () => void } : {}\ntype CallsKey<S>',
+          )
+          .replace('& CallsKey<S>', "& CallsKey<S> & MakeKey<S, 'sneaky'>"),
+      },
+      'sneaky',
+    ],
   ]
 
   for (const [label, files, expectedKey] of cases) {
@@ -340,6 +364,17 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       `${label}: ${problems.join('; ') || 'no problems'}`,
     )
   }
+
+  // Omit must not falsely flag the omitted key itself
+  const omitDropsOmittedKey = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        'type Secret<S> = S extends { secret: unknown } ? { readonly dropMe?: () => void } : {}\ntype CallsKey<S>',
+      )
+      .replace('& CallsKey<S>', "& CallsKey<S> & Omit<Secret<S>, 'dropMe'>"),
+  })
+  deepStrictEqual(omitDropsOmittedKey, [])
 
   // Aliased Refused<...> and aliased undefined on Typed must NOT be reported as accepted forms
   const aliasedNonForms = checkTree({
@@ -389,6 +424,23 @@ test('adding a member to AnswerScope directly or via extends, or leaving a stale
   ok(
     extendedScope.some((p) => p.includes("door form 'delegate' (on AnswerScope in door/index.ts) has no row")),
     extendedScope.join('; '),
+  )
+
+  // Conditional member on AnswerScope whose true branch does not fire on __AnswerScope is still caught
+  const conditionalScope = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export interface AnswerScope extends Scope {',
+        'export interface AnswerScope<Q = { answer: number }> extends Scope {',
+      )
+      .replace(
+        'readonly forward: (to: string) => unknown',
+        'readonly forward: (to: string) => unknown\n  readonly delegate?: Q extends { extra: true } ? () => unknown : undefined',
+      ),
+  })
+  ok(
+    conditionalScope.some((p) => p.includes("door form 'delegate' (on AnswerScope in door/index.ts) has no row")),
+    conditionalScope.join('; '),
   )
 
   const staleKey = checkTree(
@@ -803,6 +855,109 @@ export const run = async () => {}
   ok(
     siblingBlockProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
     siblingBlockProblems.join('; '),
+  )
+
+  // Parameter shadowing outer empty binding inside a form arrow/method must not be rejected as empty
+  const paramShadowsOuterEmptyInFormFn = `
+const r = {}
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r,
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const run = async () => void r
+`
+  deepStrictEqual(checkTree({ 'exemplars/one.ts': paramShadowsOuterEmptyInFormFn }), [])
+
+  // Answers builder lexical scope: block-shadowed handler and parameter-shadowed handler must not credit forward;
+  // block-local two-phase answer variable inside builder body must credit forward.
+  const builderBlockShadow = `
+const handleA = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: (_answer) => {
+    const handleA = () => 42
+    return { A: handleA }
+  },
+})
+export const run = async () => void handleA
+`
+  const builderBlockShadowProblems = checkTree({ 'exemplars/one.ts': builderBlockShadow })
+  ok(
+    builderBlockShadowProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
+    builderBlockShadowProblems.join('; '),
+  )
+
+  const builderParamShadow = `
+const answer = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: (answer) => ({ A: answer }),
+})
+export const run = async () => void answer
+`
+  const builderParamShadowProblems = checkTree({ 'exemplars/one.ts': builderParamShadow })
+  ok(
+    builderParamShadowProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
+    builderParamShadowProblems.join('; '),
+  )
+
+  const builderLocalAnswer = `
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: (answer) => {
+    const a = answer({ prepare: (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer'), work: () => 1 })
+    return { A: a }
+  },
+})
+export const run = async () => {}
+`
+  deepStrictEqual(checkTree({ 'exemplars/one.ts': builderLocalAnswer }), [])
+
+  // for-of, catch, and hoisted function declarations shadow scope-bound forward
+  const forCatchHoistShadows = `
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: {
+    A: (_a, { forward }) => {
+      void forward
+      for (const forward of [() => 1]) {
+        return forward()
+      }
+      return 0
+    },
+    B: (_a, { forward }) => {
+      void forward
+      try {
+        throw () => 1
+      } catch (forward: unknown) {
+        return (forward as () => number)()
+      }
+    },
+    C: (_a, { forward }) => {
+      void forward
+      return forward()
+      function forward() {
+        return 1
+      }
+    },
+  },
+})
+export const run = async () => {}
+`
+  const forCatchHoistProblems = checkTree({ 'exemplars/one.ts': forCatchHoistShadows })
+  ok(
+    forCatchHoistProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
+    forCatchHoistProblems.join('; '),
   )
 })
 
