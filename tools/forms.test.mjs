@@ -387,6 +387,38 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       },
       'sneaky',
     ],
+    [
+      'indexed access type inside conditional branch not matching FullShape',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type MysteryTable = { readonly x: { readonly mystery?: () => void } }',
+              "type MysteryKey<S> = S extends { readonly __mystery: true } ? MysteryTable['x'] : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & MysteryKey<S>'),
+      },
+      'mystery',
+    ],
+    [
+      'generic mapped type with `as` key remapping inside conditional branch',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Filter<T> = { readonly [K in keyof T as K extends 'skip' ? never : K]?: T[K] }",
+              'type PhantomKey<S> = S extends { extra: true } ? Filter<{ phantom: (s: S) => void; skip: number }> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & PhantomKey<S>'),
+      },
+      'phantom',
+    ],
   ]
 
   for (const [label, files, expectedKey] of cases) {
@@ -409,13 +441,14 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
   deepStrictEqual(omitDropsOmittedKey, [])
 
   // Generic interface instantiated with undefined or Refused must NOT report its member as an accepted form
-  // (directly, through a nested generic alias Wrap<T>, or through a generic mapped type MappedBox<V>)
+  // (directly, through a nested generic alias Wrap<T>, through Opt<T> = T | undefined, or through MappedBox<V>)
   const genericInterfaceNonForm = checkTree({
     'door/index.ts': miniDoor
       .replace(
         'type CallsKey<S>',
         [
-          'interface Extra<T> { readonly nope?: T }',
+          'type Opt<T> = T | undefined',
+          'interface Extra<T> { readonly nope?: T; readonly optNope?: Opt<T> }',
           'type Wrap<T> = Extra<T>',
           "type MappedBox<V> = { readonly [K in 'nope2']?: V }",
           'type CallsKey<S>',
@@ -1128,6 +1161,74 @@ export const run = async () => {}
     thisParamDecoyProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
     thisParamDecoyProblems.join('; '),
   )
+
+  // Arbitrary decoy calls inside plain `answers: { ... }` or `answers: (answer) => ...` must NOT count as two-phase
+  const decoyCallInPlainAnswers = `
+const decoyHelper = (_x: unknown) => () => 1
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: { A: decoyHelper({ prepare: (_a: unknown, { forward }: any) => forward('peer') }) },
+})
+export const run = async () => {}
+`
+  const decoyCallProblems = checkTree({ 'exemplars/one.ts': decoyCallInPlainAnswers })
+  ok(
+    decoyCallProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
+    decoyCallProblems.join('; '),
+  )
+
+  const decoyCallInBuilderAnswers = `
+const decoyHelper = (_x: unknown) => () => 1
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: (_answer) => ({ A: decoyHelper({ prepare: (_a: unknown, { forward }: any) => forward('peer') }) }),
+})
+export const run = async () => {}
+`
+  const decoyBuilderProblems = checkTree({ 'exemplars/one.ts': decoyCallInBuilderAnswers })
+  ok(
+    decoyBuilderProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
+    decoyBuilderProblems.join('; '),
+  )
+
+  // Lexical mutation checks:
+  // 1) inner shadowed reassignment of `forward` must NOT invalidate outer `forward`
+  // 2) unrelated reassignment of `let a` in another function must NOT invalidate `const a = answer(...)`
+  // 3) compound assignment `on ??= { GO: () => {} }` marks `on` non-empty
+  const lexicalMutations = `
+let on: any = undefined
+on ??= { GO: () => {} }
+export const s = state()({
+  on,
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: (answer) => {
+    const a = answer({
+      prepare: (_a: unknown, { forward }: { forward: (t: string) => unknown }) => {
+        const inner = () => {
+          let forward = 1
+          forward = 2
+          return forward
+        }
+        void inner
+        return forward('peer')
+      },
+      work: () => 1,
+    })
+    return { A: a }
+  },
+})
+export const run = async () => {
+  let a = 1
+  a = 2
+  void a
+}
+`
+  deepStrictEqual(checkTree({ 'exemplars/one.ts': lexicalMutations }), [])
 })
 
 test('forbidden grid cell, undefined cell, shared cell without differs, duplicate meanings, and graph/tables.ts drift fail', () => {
