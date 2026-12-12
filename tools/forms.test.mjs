@@ -393,12 +393,50 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
   deepStrictEqual(omitDropsOmittedKey, [])
 
   // Generic interface instantiated with undefined or Refused must NOT report its member as an accepted form
+  // (directly, through a nested generic alias Wrap<T>, or through a generic mapped type MappedBox<V>)
   const genericInterfaceNonForm = checkTree({
     'door/index.ts': miniDoor
-      .replace('type CallsKey<S>', 'interface Extra<T> { readonly nope?: T }\ntype CallsKey<S>')
-      .replace('& CallsKey<S>', "& CallsKey<S> & Extra<undefined> & Extra<Refused<'no'>>"),
+      .replace(
+        'type CallsKey<S>',
+        [
+          'interface Extra<T> { readonly nope?: T }',
+          'type Wrap<T> = Extra<T>',
+          "type MappedBox<V> = { readonly [K in 'nope2']?: V }",
+          'type CallsKey<S>',
+        ].join('\n'),
+      )
+      .replace(
+        '& CallsKey<S>',
+        "& CallsKey<S> & Extra<undefined> & Wrap<undefined> & Wrap<Refused<'no'>> & MappedBox<undefined> & MappedBox<Refused<'no'>>",
+      ),
   })
   deepStrictEqual(genericInterfaceNonForm, [])
+
+  // Typed declared as an interface with a conditional member is still walked
+  const interfaceTypedConditional = checkTree({
+    'door/index.ts': `
+declare const REFUSED: unique symbol
+export interface Refused<T extends string> { readonly [REFUSED]: T }
+export interface Typed<S> {
+  readonly data?: unknown
+  readonly initial?: string
+  readonly states?: unknown
+  readonly on?: unknown
+  readonly run?: unknown
+  readonly calls?: unknown
+  readonly secret?: S extends { extra: true } ? () => void : undefined
+}
+export interface Scope { readonly raise: () => void }
+export interface AnswerScope extends Scope {
+  readonly refuse: () => unknown
+  readonly forward: (to: string) => unknown
+}
+`,
+  })
+  ok(
+    interfaceTypedConditional.some((p) => p.includes("door form 'secret' (on Typed in door/index.ts) has no row")),
+    interfaceTypedConditional.join('; '),
+  )
 
   // Mapped type with `as` key remapping to `never` must NOT falsely flag the dropped key
   const mappedAsNever = checkTree({
@@ -525,6 +563,17 @@ export const exemplars = [{ name: 'one', run: async () => void (null as unknown 
   ok(
     typeOnlyImport.some((p) => p.includes("named exemplar 'one.ts' is not wired in exemplars/index.ts")),
     typeOnlyImport.join('; '),
+  )
+
+  const valueImportOnlyInTypeof = checkTree({
+    'exemplars/index.ts': `
+import { run as one } from './one.ts'
+export const exemplars = [{ name: 'one', run: async () => void (null as unknown as typeof one) }]
+`,
+  })
+  ok(
+    valueImportOnlyInTypeof.some((p) => p.includes("named exemplar 'one.ts' is not wired in exemplars/index.ts")),
+    valueImportOnlyInTypeof.join('; '),
   )
 
   // Spread local array IS supported
@@ -1000,6 +1049,32 @@ export const run = async () => {}
   ok(
     forCatchHoistProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
     forCatchHoistProblems.join('; '),
+  )
+
+  // Reassigning scope or an aliased forward binding invalidates it
+  const reassignedScopeAndAlias = `
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: {
+    A: (_a, scope: any) => {
+      scope = { forward: () => 1 }
+      return scope.forward()
+    },
+    B: (_a, { forward }: any) => {
+      let f = forward
+      f = () => 1
+      return f()
+    },
+  },
+})
+export const run = async () => {}
+`
+  const reassignedProblems = checkTree({ 'exemplars/one.ts': reassignedScopeAndAlias })
+  ok(
+    reassignedProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
+    reassignedProblems.join('; '),
   )
 })
 

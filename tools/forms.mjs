@@ -341,14 +341,31 @@ export function doorForms(root) {
   let programAnswerScopeDecl
   if (doorSource !== undefined) {
     for (const stmt of doorSource.statements) {
-      if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === 'Typed') programTypedDecl = stmt
-      else if (
+      if ((ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)) && stmt.name.text === 'Typed') {
+        programTypedDecl = stmt
+      } else if (
         (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) &&
         stmt.name.text === 'AnswerScope'
       ) {
         programAnswerScopeDecl = stmt
       }
     }
+  }
+
+  /** Whether a type AST subtree references any type parameter currently bound in `typeEnv`. */
+  const usesTypeEnv = (node, typeEnv) => {
+    if (node === undefined || typeEnv.size === 0) return false
+    let found = false
+    const scan = (n) => {
+      if (found) return
+      if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName) && typeEnv.has(n.typeName.text)) {
+        found = true
+        return
+      }
+      ts.forEachChild(n, scan)
+    }
+    scan(node)
+    return found
   }
 
   const isNonFormAstType = (node, typeEnv, depth = 0) => {
@@ -419,7 +436,7 @@ export function doorForms(root) {
       activeSites.delete(refNode)
       return
     }
-    if (ts.isTypeReferenceNode(refNode)) {
+    if (ts.isTypeReferenceNode(refNode) && !usesTypeEnv(refNode, typeEnv)) {
       addCheckedKeys(checker.getTypeFromTypeNode(refNode), targetSet, excludedNames)
     }
     if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && typeArguments?.length === 1) {
@@ -492,8 +509,9 @@ export function doorForms(root) {
       return
     }
     if (ts.isMappedTypeNode(node)) {
-      const checkedMapped = checker.getTypeFromTypeNode(node)
-      addCheckedKeys(checkedMapped, targetSet, excludedNames)
+      const hasEnvRef = usesTypeEnv(node, typeEnv)
+      const checkedMapped = hasEnvRef ? undefined : checker.getTypeFromTypeNode(node)
+      if (checkedMapped !== undefined) addCheckedKeys(checkedMapped, targetSet, excludedNames)
       if (node.type === undefined || !isNonFormAstType(node.type, typeEnv)) {
         if (node.nameType === undefined) {
           if (node.typeParameter.constraint !== undefined) {
@@ -504,7 +522,7 @@ export function doorForms(root) {
               }
             }
           }
-        } else if (checkedMapped.getProperties().length === 0) {
+        } else if (checkedMapped === undefined || checkedMapped.getProperties().length === 0) {
           const litKeys = extractStringLiterals(node.nameType, typeEnv)
           if (litKeys !== undefined) {
             for (const k of litKeys) {
@@ -537,7 +555,13 @@ export function doorForms(root) {
       }
     }
   }
-  collectAst(programTypedDecl?.type, keys, STRUCTURAL_KEYS)
+  if (programTypedDecl !== undefined) {
+    collectAst(
+      ts.isTypeAliasDeclaration(programTypedDecl) ? programTypedDecl.type : programTypedDecl,
+      keys,
+      STRUCTURAL_KEYS,
+    )
+  }
   if (programAnswerScopeDecl !== undefined) {
     collectAst(
       ts.isTypeAliasDeclaration(programAnswerScopeDecl) ? programAnswerScopeDecl.type : programAnswerScopeDecl,
@@ -646,7 +670,7 @@ export function wiredExemplars(root) {
   const wired = new Set()
   const visitedArrays = new Set()
   const scanExpr = (node) => {
-    if (node === undefined) return
+    if (node === undefined || ts.isTypeNode(node)) return
     if (ts.isSpreadElement(node)) {
       const spread = unwrapExpr(node.expression)
       if (
@@ -832,6 +856,44 @@ const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
     }
   }
 
+  /** Collects any identifier name directly reassigned inside `fn.body` (e.g. `scope = ...`, `f = ...`, `({ f } = ...)`). */
+  const collectAssignedNames = (rootNode) => {
+    const out = new Set()
+    const collectTarget = (lhs) => {
+      const target = unwrapExpr(lhs)
+      if (target === undefined) return
+      if (ts.isIdentifier(target)) out.add(target.text)
+      else if (ts.isObjectLiteralExpression(target)) {
+        for (const p of target.properties) {
+          if (ts.isShorthandPropertyAssignment(p)) out.add(p.name.text)
+          else if (ts.isPropertyAssignment(p)) collectTarget(p.initializer)
+          else if (ts.isSpreadAssignment(p)) collectTarget(p.expression)
+        }
+      } else if (ts.isArrayLiteralExpression(target)) {
+        for (const el of target.elements) {
+          if (ts.isSpreadElement(el)) collectTarget(el.expression)
+          else collectTarget(el)
+        }
+      }
+    }
+    const scan = (n) => {
+      if (n === undefined) return
+      if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        n.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+      ) {
+        collectTarget(n.left)
+      }
+      ts.forEachChild(n, scan)
+    }
+    scan(rootNode)
+    return out
+  }
+  const reassigned = collectAssignedNames(fn.body)
+  shadowNames(reassigned, initialScopeVars, initialDirect)
+  if (initialScopeVars.size === 0 && initialDirect.size === 0) return
+
   const walk = (node, scopeVars, direct) => {
     if (node === undefined) return
     if (ts.isFunctionLike(node) && node !== fn) {
@@ -863,13 +925,16 @@ const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
             if (init !== undefined && ts.isIdentifier(init) && innerScopeVars.has(init.text)) {
               if (ts.isIdentifier(d.name)) {
                 innerDirect.delete(d.name.text)
-                innerScopeVars.add(d.name.text)
+                if (reassigned.has(d.name.text)) innerScopeVars.delete(d.name.text)
+                else innerScopeVars.add(d.name.text)
               } else if (ts.isObjectBindingPattern(d.name)) {
                 shadowNames(boundNamesOf(d.name), innerScopeVars, innerDirect)
                 for (const el of d.name.elements) {
                   if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue
                   const prop = el.propertyName !== undefined ? propNameOf(el.propertyName) : el.name.text
-                  if (prop !== undefined && callForms.has(prop)) innerDirect.set(el.name.text, prop)
+                  if (prop !== undefined && callForms.has(prop) && !reassigned.has(el.name.text)) {
+                    innerDirect.set(el.name.text, prop)
+                  }
                 }
               } else {
                 shadowNames(boundNamesOf(d.name), innerScopeVars, innerDirect)
@@ -883,7 +948,8 @@ const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
               ts.isIdentifier(d.name)
             ) {
               innerScopeVars.delete(d.name.text)
-              innerDirect.set(d.name.text, init.name.text)
+              if (reassigned.has(d.name.text)) innerDirect.delete(d.name.text)
+              else innerDirect.set(d.name.text, init.name.text)
             } else if (
               init !== undefined &&
               ts.isIdentifier(init) &&
@@ -891,7 +957,8 @@ const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
               ts.isIdentifier(d.name)
             ) {
               innerScopeVars.delete(d.name.text)
-              innerDirect.set(d.name.text, innerDirect.get(init.text))
+              if (reassigned.has(d.name.text)) innerDirect.delete(d.name.text)
+              else innerDirect.set(d.name.text, innerDirect.get(init.text))
             } else {
               shadowNames(boundNamesOf(d.name), innerScopeVars, innerDirect)
             }
