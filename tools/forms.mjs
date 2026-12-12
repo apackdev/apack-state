@@ -559,6 +559,7 @@ export function doorForms(root) {
 
   const isNonFormAstType = (node, typeEnv, depth = 0) => {
     if (node === undefined || depth > 32) return false
+    if (!usesTypeEnv(node, typeEnv)) return isNonFormCheckedType(checker.getTypeFromTypeNode(node))
     if (ts.isParenthesizedTypeNode(node)) return isNonFormAstType(node.type, typeEnv, depth + 1)
     if (ts.isUnionTypeNode(node)) return node.types.every((t) => isNonFormAstType(t, typeEnv, depth + 1))
     if (ts.isConditionalTypeNode(node)) {
@@ -658,10 +659,45 @@ export function doorForms(root) {
       return undefined
     }
     if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
-      const sub = new Set()
-      collectAst(node.type, sub, new Set(), typeEnv, depth + 1, true)
-      if (sub.size > 0) return sub
-      return undefined
+      const keyofKeys = (target, env, d) => {
+        if (target === undefined || d > 32) return undefined
+        if (ts.isParenthesizedTypeNode(target)) return keyofKeys(target.type, env, d + 1)
+        if (!usesTypeEnv(target, env)) {
+          const checkedTarget = checker.getTypeFromTypeNode(target)
+          if ((checkedTarget.flags & ts.TypeFlags.Never) !== 0) return new Set()
+          if (
+            (checkedTarget.flags &
+              (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess)) ===
+            0
+          ) {
+            return new Set(checkedTarget.getProperties().map((p) => p.name))
+          }
+        }
+        if (ts.isUnionTypeNode(target)) {
+          let acc
+          for (const m of target.types) {
+            const sub = keyofKeys(m, env, d + 1)
+            if (sub === undefined) return undefined
+            acc = acc === undefined ? new Set(sub) : new Set([...acc].filter((k) => sub.has(k)))
+          }
+          return acc ?? new Set()
+        }
+        if (ts.isIntersectionTypeNode(target)) {
+          const out = new Set()
+          for (const m of target.types) {
+            const sub = keyofKeys(m, env, d + 1)
+            if (sub === undefined) return undefined
+            for (const k of sub) out.add(k)
+          }
+          return out
+        }
+        if (ts.isTypeLiteralNode(target) && target.members.length === 0) return new Set()
+        const sub = new Set()
+        collectAst(target, sub, new Set(), env, d + 1, true)
+        if (sub.size > 0) return sub
+        return undefined
+      }
+      return keyofKeys(node.type, typeEnv, depth + 1)
     }
     if (ts.isTypeReferenceNode(node)) {
       const refName = ts.isIdentifier(node.typeName) ? node.typeName.text : undefined
@@ -728,8 +764,11 @@ export function doorForms(root) {
       activeSites.delete(refNode)
       return
     }
+    let sym = checker.getSymbolAtLocation(nameNode)
+    if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
     if (ts.isTypeReferenceNode(refNode) && !usesTypeEnv(refNode, typeEnv)) {
       addCheckedKeys(checker.getTypeFromTypeNode(refNode), targetSet, excludedNames, includeNonForm)
+      if (!sym?.declarations?.some((d) => ts.isInterfaceDeclaration(d))) return
     }
     if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && typeArguments?.length === 1) {
       activeSites.add(refNode)
@@ -770,8 +809,6 @@ export function doorForms(root) {
       }
       return
     }
-    let sym = checker.getSymbolAtLocation(nameNode)
-    if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
     activeSites.add(refNode)
     for (const decl of sym?.declarations ?? []) {
       if (ts.isTypeAliasDeclaration(decl)) {
@@ -816,47 +853,46 @@ export function doorForms(root) {
       return
     }
     if (ts.isMappedTypeNode(node)) {
-      const hasEnvRef = usesTypeEnv(node, typeEnv)
-      const checkedMapped = hasEnvRef ? undefined : checker.getTypeFromTypeNode(node)
-      if (checkedMapped !== undefined) addCheckedKeys(checkedMapped, targetSet, excludedNames, includeNonForm)
-      if (checkedMapped === undefined || checkedMapped.getProperties().length === 0) {
-        const srcKeys =
-          node.typeParameter.constraint !== undefined
-            ? extractStringLiterals(node.typeParameter.constraint, typeEnv)
-            : undefined
-        if (node.nameType === undefined) {
-          if (srcKeys !== undefined) {
-            for (const k of srcKeys) {
-              const mappedEnv = new Map(typeEnv)
-              mappedEnv.set(node.typeParameter.name.text, {
-                node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
-                env: typeEnv,
-              })
-              if (!includeNonForm && node.type !== undefined && isNonFormAstType(node.type, mappedEnv)) continue
-              if (!excludedNames.has(k)) targetSet.add(k)
-            }
-          }
-        } else if (srcKeys !== undefined) {
+      if (!usesTypeEnv(node, typeEnv)) {
+        addCheckedKeys(checker.getTypeFromTypeNode(node), targetSet, excludedNames, includeNonForm)
+        return
+      }
+      const srcKeys =
+        node.typeParameter.constraint !== undefined
+          ? extractStringLiterals(node.typeParameter.constraint, typeEnv)
+          : undefined
+      if (node.nameType === undefined) {
+        if (srcKeys !== undefined) {
           for (const k of srcKeys) {
-            const remappedEnv = new Map(typeEnv)
-            remappedEnv.set(node.typeParameter.name.text, {
+            const mappedEnv = new Map(typeEnv)
+            mappedEnv.set(node.typeParameter.name.text, {
               node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
               env: typeEnv,
             })
-            if (!includeNonForm && node.type !== undefined && isNonFormAstType(node.type, remappedEnv)) continue
-            const outKeys = extractStringLiterals(node.nameType, remappedEnv)
-            if (outKeys !== undefined) {
-              for (const outK of outKeys) {
-                if (!excludedNames.has(outK)) targetSet.add(outK)
-              }
+            if (!includeNonForm && node.type !== undefined && isNonFormAstType(node.type, mappedEnv)) continue
+            if (!excludedNames.has(k)) targetSet.add(k)
+          }
+        }
+      } else if (srcKeys !== undefined) {
+        for (const k of srcKeys) {
+          const remappedEnv = new Map(typeEnv)
+          remappedEnv.set(node.typeParameter.name.text, {
+            node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
+            env: typeEnv,
+          })
+          if (!includeNonForm && node.type !== undefined && isNonFormAstType(node.type, remappedEnv)) continue
+          const outKeys = extractStringLiterals(node.nameType, remappedEnv)
+          if (outKeys !== undefined) {
+            for (const outK of outKeys) {
+              if (!excludedNames.has(outK)) targetSet.add(outK)
             }
           }
-        } else if (includeNonForm || node.type === undefined || !isNonFormAstType(node.type, typeEnv)) {
-          const litKeys = extractStringLiterals(node.nameType, typeEnv)
-          if (litKeys !== undefined) {
-            for (const k of litKeys) {
-              if (!excludedNames.has(k)) targetSet.add(k)
-            }
+        }
+      } else if (includeNonForm || node.type === undefined || !isNonFormAstType(node.type, typeEnv)) {
+        const litKeys = extractStringLiterals(node.nameType, typeEnv)
+        if (litKeys !== undefined) {
+          for (const k of litKeys) {
+            if (!excludedNames.has(k)) targetSet.add(k)
           }
         }
       }
@@ -1282,6 +1318,7 @@ const isMutatedInScope = (name, scopeRoot, includePropWrites) => {
     if (mutated || n === undefined) return
     if (!isRoot) {
       if (ts.isBlock(n) && declaresInBlock(n.statements)) return
+      if (ts.isCaseBlock(n) && n.clauses.some((c) => declaresInBlock(c.statements))) return
       if (ts.isFunctionLike(n)) {
         if (ts.isFunctionExpression(n) && n.name?.text === name) return
         for (const p of n.parameters) {
@@ -1604,32 +1641,57 @@ const scanAnswersForScopeCalls = (answersProp, callForms, at, hits, outerScope) 
       inspectAnswersTable(resolveLocal(body, fnScope), fnScope, initialBuilderVars)
       return
     }
+    const extendBuilderVars = (curBuilders, scopeRoot, statements) => {
+      const blockBuilders = new Set(curBuilders)
+      for (const stmt of statements) {
+        if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined) {
+          blockBuilders.delete(stmt.name.text)
+        } else if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            const init = unwrapExpr(d.initializer)
+            if (
+              ts.isIdentifier(d.name) &&
+              init !== undefined &&
+              ts.isIdentifier(init) &&
+              blockBuilders.has(init.text) &&
+              !isMutatedInScope(d.name.text, scopeRoot, false)
+            ) {
+              blockBuilders.add(d.name.text)
+            } else {
+              for (const b of boundNamesOf(d.name)) blockBuilders.delete(b)
+            }
+          }
+        }
+      }
+      return blockBuilders
+    }
     const walkReturns = (node, curScope, curBuilders) => {
       if (ts.isFunctionLike(node) && node !== ownerFn) return
       if (ts.isBlock(node)) {
         const blockScope = extendBlockScope(curScope, node, node.statements)
-        const blockBuilders = new Set(curBuilders)
-        for (const stmt of node.statements) {
-          if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined) {
-            blockBuilders.delete(stmt.name.text)
-          } else if (ts.isVariableStatement(stmt)) {
-            for (const d of stmt.declarationList.declarations) {
-              const init = unwrapExpr(d.initializer)
-              if (
-                ts.isIdentifier(d.name) &&
-                init !== undefined &&
-                ts.isIdentifier(init) &&
-                blockBuilders.has(init.text) &&
-                !isMutatedInScope(d.name.text, node, false)
-              ) {
-                blockBuilders.add(d.name.text)
-              } else {
-                for (const b of boundNamesOf(d.name)) blockBuilders.delete(b)
-              }
+        const blockBuilders = extendBuilderVars(curBuilders, node, node.statements)
+        for (const stmt of node.statements) walkReturns(stmt, blockScope, blockBuilders)
+        return
+      }
+      if (ts.isCaseBlock(node)) {
+        const allStmts = node.clauses.flatMap((c) => c.statements)
+        const blockScope = extendBlockScope(curScope, node, allStmts)
+        const blockBuilders = extendBuilderVars(curBuilders, node, allStmts)
+        for (const clause of node.clauses) walkReturns(clause, blockScope, blockBuilders)
+        return
+      }
+      if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+        const inner = new Map(curScope)
+        const innerBuilders = new Set(curBuilders)
+        if (node.initializer !== undefined && ts.isVariableDeclarationList(node.initializer)) {
+          for (const d of node.initializer.declarations) {
+            for (const b of boundNamesOf(d.name)) {
+              inner.set(b, null)
+              innerBuilders.delete(b)
             }
           }
         }
-        for (const stmt of node.statements) walkReturns(stmt, blockScope, blockBuilders)
+        ts.forEachChild(node, (child) => walkReturns(child, inner, innerBuilders))
         return
       }
       if (ts.isCatchClause(node)) {
@@ -1776,6 +1838,22 @@ export function exemplarDeclarations(root, forms = FORMS) {
       if (ts.isSourceFile(node) || ts.isBlock(node)) {
         const inner = extendBlockScope(scope, node, node.statements)
         for (const stmt of node.statements) visit(stmt, inner)
+        return
+      }
+      if (ts.isCaseBlock(node)) {
+        const allStmts = node.clauses.flatMap((c) => c.statements)
+        const inner = extendBlockScope(scope, node, allStmts)
+        for (const clause of node.clauses) visit(clause, inner)
+        return
+      }
+      if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+        const inner = new Map(scope)
+        if (node.initializer !== undefined && ts.isVariableDeclarationList(node.initializer)) {
+          for (const d of node.initializer.declarations) {
+            for (const b of boundNamesOf(d.name)) inner.set(b, null)
+          }
+        }
+        ts.forEachChild(node, (child) => visit(child, inner))
         return
       }
       if (ts.isFunctionLike(node)) {

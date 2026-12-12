@@ -601,6 +601,23 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       },
       'secret',
     ],
+    [
+      'Omit with `keyof (A | B)` keeps keys not shared by both union arms',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type A = { readonly on: unknown; readonly secret: unknown }',
+              'type B = { readonly on: unknown }',
+              'type Extra<S> = S extends { extra: true } ? Omit<{ readonly on?: unknown; readonly secret?: (s: S) => void }, keyof (A | B)> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
   ]
 
   for (const [label, files, expectedKey] of cases) {
@@ -702,6 +719,25 @@ export interface AnswerScope extends Scope {
       .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
   })
   deepStrictEqual(excludeExtractDropsSkipped, [])
+
+  // Pick over keyof Empty and concrete dead conditional/remapped branches must NOT falsely flag dead keys
+  const concreteDeadBranches = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        [
+          'type Empty = {}',
+          'type OnlyIf<B> = B extends true ? { readonly dead?: () => void } : {}',
+          'type Extra<S> = S extends { extra: true } ? Pick<{ readonly on?: unknown; readonly phantom?: (s: S) => void }, keyof Empty> : {}',
+          'type CallsKey<S>',
+        ].join('\n'),
+      )
+      .replace(
+        '& CallsKey<S>',
+        "& CallsKey<S> & Extra<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
+      ),
+  })
+  deepStrictEqual(concreteDeadBranches, [])
 
   // Aliased Refused<...> and aliased undefined on Typed must NOT be reported as accepted forms
   const aliasedNonForms = checkTree({
@@ -1480,6 +1516,103 @@ export const run = async () => {
 }
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': lexicalMutations }), [])
+
+  // CaseBlock and ForOf lexical scoping in walkReturns, visit, and isMutatedInScope:
+  // 1) switch/case and for-of shadowing inside answers builder must NOT credit outer forward handler
+  const switchShadowInBuilder = `
+const handleA = (_a: unknown, { forward }: any) => forward('peer')
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: (_answer) => {
+    switch (1) {
+      case 1:
+        const handleA = () => 42
+        return { A: handleA }
+    }
+  },
+})
+export const run = async () => void handleA
+`
+  ok(
+    checkTree({ 'exemplars/one.ts': switchShadowInBuilder }).some((p) =>
+      p.includes("form 'forward': no wired exemplar declares it"),
+    ),
+  )
+
+  const forOfShadowInBuilder = `
+const handleA = (_a: unknown, { forward }: any) => forward('peer')
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: (_answer) => {
+    for (const handleA of [() => 42]) {
+      return { A: handleA }
+    }
+    return {}
+  },
+})
+export const run = async () => void handleA
+`
+  ok(
+    checkTree({ 'exemplars/one.ts': forOfShadowInBuilder }).some((p) =>
+      p.includes("form 'forward': no wired exemplar declares it"),
+    ),
+  )
+
+  // 2) switch/case shadowing in visit must NOT credit outer forward handler
+  const switchShadowInVisit = `
+const handleA = (_a: unknown, { forward }: any) => forward('peer')
+export const run = async () => {
+  switch (1) {
+    case 1:
+      const handleA = () => 42
+      state()({
+        on: { GO: () => {} },
+        calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+        run: (r) => r({ work: () => 1 }),
+        answers: { A: handleA },
+      })
+      break
+  }
+}
+void handleA
+`
+  ok(
+    checkTree({ 'exemplars/one.ts': switchShadowInVisit }).some((p) =>
+      p.includes("form 'forward': no wired exemplar declares it"),
+    ),
+  )
+
+  // 3) shadowed switch/case mutation must NOT invalidate outer forward; for-of shadowing outer empty on must pass
+  const switchCaseMutAndForOfOn = `
+const on = {}
+export const run = async () => {
+  for (const on of [{ GO: () => {} }]) {
+    state()({
+      on,
+      calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+      run: (r) => r({ work: () => 1 }),
+      answers: {
+        A: (x: number, { forward }: any) => {
+          switch (x) {
+            case 1:
+              let forward = 1
+              forward = 2
+              void forward
+              break
+          }
+          return forward('peer')
+        },
+      },
+    })
+  }
+}
+void on
+`
+  deepStrictEqual(checkTree({ 'exemplars/one.ts': switchCaseMutAndForOfOn }), [])
 })
 
 test('forbidden grid cell, undefined cell, shared cell without differs, duplicate meanings, and graph/tables.ts drift fail', () => {
