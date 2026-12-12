@@ -352,13 +352,19 @@ export function doorForms(root) {
     }
   }
 
-  /** Whether a type AST subtree references any type parameter currently bound in `typeEnv`. */
+  let activeFreeParams = new Set()
+
+  /** Whether a type AST subtree references any type parameter bound in `typeEnv` or free on the enclosing root type. */
   const usesTypeEnv = (node, typeEnv) => {
-    if (node === undefined || typeEnv.size === 0) return false
+    if (node === undefined || (typeEnv.size === 0 && activeFreeParams.size === 0)) return false
     let found = false
     const scan = (n) => {
       if (found) return
-      if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName) && typeEnv.has(n.typeName.text)) {
+      if (
+        ts.isTypeReferenceNode(n) &&
+        ts.isIdentifier(n.typeName) &&
+        (typeEnv.has(n.typeName.text) || activeFreeParams.has(n.typeName.text))
+      ) {
         found = true
         return
       }
@@ -382,52 +388,136 @@ export function doorForms(root) {
     return nextEnv
   }
 
-  /** Looks up the AST type node (and lexical `typeEnv`) of property `keyName` on `objNode`. */
-  const lookupPropertyType = (objNode, keyName, typeEnv, depth = 0) => {
-    if (objNode === undefined || depth > 32) return undefined
-    if (ts.isParenthesizedTypeNode(objNode)) return lookupPropertyType(objNode.type, keyName, typeEnv, depth + 1)
-    if (ts.isIntersectionTypeNode(objNode)) {
-      for (const m of objNode.types) {
-        const hit = lookupPropertyType(m, keyName, typeEnv, depth + 1)
-        if (hit !== undefined) return hit
+  /** Collects every AST type node (and lexical `typeEnv`) of property `keyName` across branches/members of `objNode`. */
+  const lookupPropertyTypes = (objNode, keyName, typeEnv, depth = 0, out = [], seen = new Set()) => {
+    if (objNode === undefined || depth > 32) return out
+    if (ts.isParenthesizedTypeNode(objNode)) {
+      return lookupPropertyTypes(objNode.type, keyName, typeEnv, depth + 1, out, seen)
+    }
+    if (ts.isConditionalTypeNode(objNode)) {
+      lookupPropertyTypes(objNode.trueType, keyName, typeEnv, depth + 1, out, seen)
+      lookupPropertyTypes(objNode.falseType, keyName, typeEnv, depth + 1, out, seen)
+      return out
+    }
+    if (ts.isIntersectionTypeNode(objNode) || ts.isUnionTypeNode(objNode)) {
+      for (const m of objNode.types) lookupPropertyTypes(m, keyName, typeEnv, depth + 1, out, seen)
+      return out
+    }
+    if (ts.isInterfaceDeclaration(objNode)) {
+      for (const clause of objNode.heritageClauses ?? []) {
+        for (const expr of clause.types) {
+          if (seen.has(expr)) continue
+          const refName = ts.isIdentifier(expr.expression) ? expr.expression.text : undefined
+          if (refName !== undefined && typeEnv.has(refName)) {
+            const bound = typeEnv.get(refName)
+            seen.add(expr)
+            lookupPropertyTypes(bound.node, keyName, bound.env, depth + 1, out, seen)
+            seen.delete(expr)
+            continue
+          }
+          if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && expr.typeArguments?.length === 1) {
+            seen.add(expr)
+            lookupPropertyTypes(expr.typeArguments[0], keyName, typeEnv, depth + 1, out, seen)
+            seen.delete(expr)
+            continue
+          }
+          let sym = checker.getSymbolAtLocation(expr.expression)
+          if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+          seen.add(expr)
+          for (const decl of sym?.declarations ?? []) {
+            if (ts.isTypeAliasDeclaration(decl)) {
+              lookupPropertyTypes(
+                decl.type,
+                keyName,
+                bindTypeParams(decl, expr.typeArguments, typeEnv),
+                depth + 1,
+                out,
+                seen,
+              )
+            } else if (ts.isInterfaceDeclaration(decl)) {
+              lookupPropertyTypes(
+                decl,
+                keyName,
+                bindTypeParams(decl, expr.typeArguments, typeEnv),
+                depth + 1,
+                out,
+                seen,
+              )
+            }
+          }
+          seen.delete(expr)
+        }
       }
-      return undefined
     }
     if (ts.isTypeLiteralNode(objNode) || ts.isInterfaceDeclaration(objNode)) {
       for (const member of objNode.members) {
         if ((ts.isPropertySignature(member) || ts.isMethodSignature(member)) && propNameOf(member.name) === keyName) {
-          return { node: ts.isPropertySignature(member) ? member.type : member, env: typeEnv }
+          out.push({ node: ts.isPropertySignature(member) ? member.type : member, env: typeEnv })
         }
       }
-      return undefined
+      return out
     }
     if (ts.isTypeReferenceNode(objNode)) {
+      if (seen.has(objNode)) return out
       const refName = ts.isIdentifier(objNode.typeName) ? objNode.typeName.text : undefined
       if (refName !== undefined && typeEnv.has(refName)) {
         const bound = typeEnv.get(refName)
-        return lookupPropertyType(bound.node, keyName, bound.env, depth + 1)
+        seen.add(objNode)
+        lookupPropertyTypes(bound.node, keyName, bound.env, depth + 1, out, seen)
+        seen.delete(objNode)
+        return out
       }
       if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && objNode.typeArguments?.length === 1) {
-        return lookupPropertyType(objNode.typeArguments[0], keyName, typeEnv, depth + 1)
+        seen.add(objNode)
+        lookupPropertyTypes(objNode.typeArguments[0], keyName, typeEnv, depth + 1, out, seen)
+        seen.delete(objNode)
+        return out
+      }
+      if (refName === 'Omit' && objNode.typeArguments?.length === 2) {
+        const omitted = extractStringLiterals(objNode.typeArguments[1], typeEnv, depth + 1) ?? new Set()
+        if (!omitted.has(keyName)) {
+          seen.add(objNode)
+          lookupPropertyTypes(objNode.typeArguments[0], keyName, typeEnv, depth + 1, out, seen)
+          seen.delete(objNode)
+        }
+        return out
+      }
+      if (refName === 'Pick' && objNode.typeArguments?.length === 2) {
+        const picked = extractStringLiterals(objNode.typeArguments[1], typeEnv, depth + 1)
+        if (picked === undefined || picked.has(keyName)) {
+          seen.add(objNode)
+          lookupPropertyTypes(objNode.typeArguments[0], keyName, typeEnv, depth + 1, out, seen)
+          seen.delete(objNode)
+        }
+        return out
+      }
+      if (refName === 'Record' && objNode.typeArguments?.length === 2) {
+        const litKeys = extractStringLiterals(objNode.typeArguments[0], typeEnv, depth + 1)
+        if (litKeys === undefined || litKeys.has(keyName)) {
+          out.push({ node: objNode.typeArguments[1], env: typeEnv })
+        }
+        return out
       }
       let sym = checker.getSymbolAtLocation(objNode.typeName)
       if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+      seen.add(objNode)
       for (const decl of sym?.declarations ?? []) {
         if (ts.isTypeAliasDeclaration(decl)) {
-          const hit = lookupPropertyType(
+          lookupPropertyTypes(
             decl.type,
             keyName,
             bindTypeParams(decl, objNode.typeArguments, typeEnv),
             depth + 1,
+            out,
+            seen,
           )
-          if (hit !== undefined) return hit
         } else if (ts.isInterfaceDeclaration(decl)) {
-          const hit = lookupPropertyType(decl, keyName, bindTypeParams(decl, objNode.typeArguments, typeEnv), depth + 1)
-          if (hit !== undefined) return hit
+          lookupPropertyTypes(decl, keyName, bindTypeParams(decl, objNode.typeArguments, typeEnv), depth + 1, out, seen)
         }
       }
+      seen.delete(objNode)
     }
-    return undefined
+    return out
   }
 
   const isNonFormAstType = (node, typeEnv, depth = 0) => {
@@ -443,8 +533,8 @@ export function doorForms(root) {
       if (idxKeys !== undefined && idxKeys.size > 0) {
         let allMatched = true
         for (const k of idxKeys) {
-          const hit = lookupPropertyType(node.objectType, k, typeEnv, depth + 1)
-          if (hit === undefined || !isNonFormAstType(hit.node, hit.env, depth + 1)) {
+          const hits = lookupPropertyTypes(node.objectType, k, typeEnv, depth + 1)
+          if (hits.length === 0 || !hits.every((hit) => isNonFormAstType(hit.node, hit.env, depth + 1))) {
             allMatched = false
             break
           }
@@ -617,8 +707,9 @@ export function doorForms(root) {
       const idxKeys = extractStringLiterals(node.indexType, typeEnv, depth + 1)
       if (idxKeys !== undefined) {
         for (const k of idxKeys) {
-          const hit = lookupPropertyType(node.objectType, k, typeEnv, depth + 1)
-          if (hit !== undefined) collectAst(hit.node, targetSet, excludedNames, hit.env, depth + 1)
+          for (const hit of lookupPropertyTypes(node.objectType, k, typeEnv, depth + 1)) {
+            collectAst(hit.node, targetSet, excludedNames, hit.env, depth + 1)
+          }
         }
       }
       return
@@ -692,6 +783,7 @@ export function doorForms(root) {
     }
   }
   if (programTypedDecl !== undefined) {
+    activeFreeParams = new Set((programTypedDecl.typeParameters ?? []).map((p) => p.name.text))
     collectAst(
       ts.isTypeAliasDeclaration(programTypedDecl) ? programTypedDecl.type : programTypedDecl,
       keys,
@@ -699,12 +791,14 @@ export function doorForms(root) {
     )
   }
   if (programAnswerScopeDecl !== undefined) {
+    activeFreeParams = new Set((programAnswerScopeDecl.typeParameters ?? []).map((p) => p.name.text))
     collectAst(
       ts.isTypeAliasDeclaration(programAnswerScopeDecl) ? programAnswerScopeDecl.type : programAnswerScopeDecl,
       calls,
       answerScopeExcluded,
     )
   }
+  activeFreeParams = new Set()
 
   return { keys, calls }
 }

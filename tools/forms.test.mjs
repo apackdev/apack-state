@@ -419,6 +419,94 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       },
       'phantom',
     ],
+    [
+      'indexed access directly on Typed<S> referencing S',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type Table<S> = { readonly extra: S extends { secret: true } ? { readonly sneaky?: () => void } : {} }',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', "& CallsKey<S> & Table<S>['extra']"),
+      },
+      'sneaky',
+    ],
+    [
+      'remapped mapped type directly on Typed<S> mixing static and conditional keys',
+      {
+        'door/index.ts': miniDoor.replace(
+          '& CallsKey<S>',
+          "& CallsKey<S> & { readonly [K in 'on' | 'sneaky' as K extends 'on' ? 'on' : S extends { secret: true } ? 'sneaky' : never]?: () => void }",
+        ),
+      },
+      'sneaky',
+    ],
+    [
+      'indexed access over conditional object type',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type A = { readonly branch: { readonly sneaky?: () => void } }',
+              "type Helper<S> = (S extends { secret: true } ? A : { readonly branch: {} })['branch']",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Helper<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'indexed access over intersection where later member adds form',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Helper<S> = ({ readonly branch: {} } & { readonly branch: S extends { secret: true } ? { readonly sneaky?: () => void } : {} })['branch']",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Helper<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'indexed access over union object type',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Helper<S> = ({ readonly branch: {} } | { readonly branch: S extends { secret: true } ? { readonly sneaky?: () => void } : {} })['branch']",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Helper<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'indexed access over interface extending base interface',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'interface Base<S> { readonly x: S extends { secret: true } ? { readonly sneaky?: () => void } : {} }',
+              'interface Sub<S> extends Base<S> {}',
+              "type Helper<S> = Sub<S>['x']",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Helper<S>'),
+      },
+      'sneaky',
+    ],
   ]
 
   for (const [label, files, expectedKey] of cases) {
@@ -563,7 +651,7 @@ test('adding a member to AnswerScope directly or via extends, or leaving a stale
     conditionalScope.join('; '),
   )
 
-  // AnswerScope declared as a type alias (not an interface) still works
+  // AnswerScope declared as a type alias (not an interface) still works, including indexed access referencing Q
   const aliasAnswerScope = checkTree({
     'door/index.ts': miniDoor.replace(
       /export interface AnswerScope extends Scope \{[\s\S]*?\}/,
@@ -571,6 +659,20 @@ test('adding a member to AnswerScope directly or via extends, or leaving a stale
     ),
   })
   deepStrictEqual(aliasAnswerScope, [])
+
+  const indexedAnswerScope = checkTree({
+    'door/index.ts': miniDoor.replace(
+      /export interface AnswerScope extends Scope \{[\s\S]*?\}/,
+      [
+        'type ExtraCall<Q> = { readonly c: Q extends { secret: true } ? { readonly secretCall: () => void } : {} }',
+        "export type AnswerScope<Q = { answer: number }> = Scope & {\n  readonly refuse: () => unknown\n  readonly forward: (to: string) => unknown\n} & ExtraCall<Q>['c']",
+      ].join('\n'),
+    ),
+  })
+  ok(
+    indexedAnswerScope.some((p) => p.includes("door form 'secretCall' (on AnswerScope in door/index.ts) has no row")),
+    indexedAnswerScope.join('; '),
+  )
 
   const staleKey = checkTree(
     {},
