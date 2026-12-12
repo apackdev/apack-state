@@ -165,6 +165,12 @@ export const FORMS = {
 
 const propNameOf = (name) => {
   if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text
+  if (ts.isComputedPropertyName(name)) {
+    const inner = unwrapExpr(name.expression)
+    if (inner !== undefined && (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner))) {
+      return inner.text
+    }
+  }
   return undefined
 }
 
@@ -457,6 +463,35 @@ export function doorForms(root) {
       }
       return out
     }
+    if (ts.isMappedTypeNode(objNode)) {
+      const srcKeys =
+        objNode.typeParameter.constraint !== undefined
+          ? extractStringLiterals(objNode.typeParameter.constraint, typeEnv, depth + 1)
+          : undefined
+      if (objNode.type !== undefined) {
+        if (objNode.nameType === undefined) {
+          if (srcKeys === undefined || srcKeys.has(keyName)) {
+            const mappedEnv = new Map(typeEnv)
+            mappedEnv.set(objNode.typeParameter.name.text, {
+              node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(keyName)),
+              env: typeEnv,
+            })
+            out.push({ node: objNode.type, env: mappedEnv })
+          }
+        } else if (srcKeys !== undefined) {
+          for (const k of srcKeys) {
+            const mappedEnv = new Map(typeEnv)
+            mappedEnv.set(objNode.typeParameter.name.text, {
+              node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
+              env: typeEnv,
+            })
+            const outKeys = extractStringLiterals(objNode.nameType, mappedEnv, depth + 1)
+            if (outKeys?.has(keyName)) out.push({ node: objNode.type, env: mappedEnv })
+          }
+        }
+      }
+      return out
+    }
     if (ts.isTypeReferenceNode(objNode)) {
       if (seen.has(objNode)) return out
       const refName = ts.isIdentifier(objNode.typeName) ? objNode.typeName.text : undefined
@@ -525,6 +560,16 @@ export function doorForms(root) {
     if (ts.isParenthesizedTypeNode(node)) return isNonFormAstType(node.type, typeEnv, depth + 1)
     if (ts.isUnionTypeNode(node)) return node.types.every((t) => isNonFormAstType(t, typeEnv, depth + 1))
     if (ts.isConditionalTypeNode(node)) {
+      const checkSet = extractStringLiterals(node.checkType, typeEnv, depth + 1)
+      const extSet = extractStringLiterals(node.extendsType, typeEnv, depth + 1)
+      if (checkSet !== undefined && extSet !== undefined) {
+        if (checkSet.size > 0 && [...checkSet].every((k) => extSet.has(k))) {
+          return isNonFormAstType(node.trueType, typeEnv, depth + 1)
+        }
+        if ([...checkSet].every((k) => !extSet.has(k))) {
+          return isNonFormAstType(node.falseType, typeEnv, depth + 1)
+        }
+      }
       return isNonFormAstType(node.trueType, typeEnv, depth + 1) && isNonFormAstType(node.falseType, typeEnv, depth + 1)
     }
     if (isUndefinedTypeNode(node) || isRefusedTypeNode(node)) return true
@@ -718,23 +763,24 @@ export function doorForms(root) {
       const hasEnvRef = usesTypeEnv(node, typeEnv)
       const checkedMapped = hasEnvRef ? undefined : checker.getTypeFromTypeNode(node)
       if (checkedMapped !== undefined) addCheckedKeys(checkedMapped, targetSet, excludedNames)
-      if (node.nameType === undefined) {
-        if (node.type === undefined || !isNonFormAstType(node.type, typeEnv)) {
-          if (node.typeParameter.constraint !== undefined) {
-            const litKeys = extractStringLiterals(node.typeParameter.constraint, typeEnv)
-            if (litKeys !== undefined) {
-              for (const k of litKeys) {
-                if (!excludedNames.has(k)) targetSet.add(k)
-              }
-            }
-          }
-        }
-      } else if (checkedMapped === undefined || checkedMapped.getProperties().length === 0) {
+      if (checkedMapped === undefined || checkedMapped.getProperties().length === 0) {
         const srcKeys =
           node.typeParameter.constraint !== undefined
             ? extractStringLiterals(node.typeParameter.constraint, typeEnv)
             : undefined
-        if (srcKeys !== undefined) {
+        if (node.nameType === undefined) {
+          if (srcKeys !== undefined) {
+            for (const k of srcKeys) {
+              const mappedEnv = new Map(typeEnv)
+              mappedEnv.set(node.typeParameter.name.text, {
+                node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
+                env: typeEnv,
+              })
+              if (node.type !== undefined && isNonFormAstType(node.type, mappedEnv)) continue
+              if (!excludedNames.has(k)) targetSet.add(k)
+            }
+          }
+        } else if (srcKeys !== undefined) {
           for (const k of srcKeys) {
             const remappedEnv = new Map(typeEnv)
             remappedEnv.set(node.typeParameter.name.text, {
@@ -1138,6 +1184,8 @@ const isMutatedInScope = (name, scopeRoot, includePropWrites) => {
       (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
     ) {
       checkTarget(n.operand)
+    } else if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+      checkTarget(n.initializer)
     }
     ts.forEachChild(n, (child) => scan(child, false))
   }

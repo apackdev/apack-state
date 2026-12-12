@@ -507,6 +507,36 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       },
       'sneaky',
     ],
+    [
+      'indexed access over MappedTypeNode referencing S',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Table<S> = { readonly [K in 'x']: S extends { secret: true } ? { readonly sneaky?: () => void } : {} }",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', "& CallsKey<S> & Table<S>['x']"),
+      },
+      'sneaky',
+    ],
+    [
+      'computed string-literal property name inside conditional branch',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Extra<S> = S extends { extra: true } ? { readonly ['sneaky']?: () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'sneaky',
+    ],
   ]
 
   for (const [label, files, expectedKey] of cases) {
@@ -583,6 +613,15 @@ export interface AnswerScope extends Scope {
     ),
   })
   deepStrictEqual(mappedAsNever, [])
+
+  // Unremapped mapped type resolving a key to Refused must NOT falsely flag that key (static or referencing S)
+  const mappedRefusedKey = checkTree({
+    'door/index.ts': miniDoor.replace(
+      '& CallsKey<S>',
+      "& CallsKey<S> & { readonly [K in 'on' | 'banned']?: K extends 'banned' ? Refused<'no'> : unknown } & { readonly [K in 'on' | 'banned2']?: K extends 'banned2' ? Refused<'no'> : S }",
+    ),
+  })
+  deepStrictEqual(mappedRefusedKey, [])
 
   // Aliased Refused<...> and aliased undefined on Typed must NOT be reported as accepted forms
   const aliasedNonForms = checkTree({
@@ -1217,6 +1256,12 @@ export const s = state()({
       let f = forward
       f = () => 1
       return f()
+    },
+    C: (_a, { forward }: any) => {
+      for (forward of [() => 1]) {
+        return forward()
+      }
+      return 0
     },
   },
 })
