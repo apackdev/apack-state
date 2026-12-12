@@ -537,6 +537,70 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       },
       'sneaky',
     ],
+    [
+      'mapped key with `keyof T & string` inside conditional branch',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type WithKey<T> = { readonly [K in keyof T & string]?: T[K] }',
+              'type Extra<S> = S extends { extra: true } ? WithKey<{ readonly secret: (s: S) => void }> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'mapped key with `Exclude<keyof T, ...>` inside conditional branch',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type WithoutSkip<T> = { readonly [K in Exclude<keyof T, 'skip'>]?: T[K] }",
+              'type Extra<S> = S extends { extra: true } ? WithoutSkip<{ readonly secret: (s: S) => void; readonly skip: number }> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'mapped key with `Extract<keyof T, ...>` inside conditional branch',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type OnlySecret<T> = { readonly [K in Extract<keyof T, 'secret'>]?: T[K] }",
+              'type Extra<S> = S extends { extra: true } ? OnlySecret<{ readonly secret: (s: S) => void; readonly skip: number }> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'mapped key with `keyof KeyMap` where property type is undefined',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type KeyMap = { readonly secret: undefined }',
+              'type Extra<S> = S extends { x: true } ? { readonly [K in keyof KeyMap]?: (s: S) => void } : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
   ]
 
   for (const [label, files, expectedKey] of cases) {
@@ -622,6 +686,22 @@ export interface AnswerScope extends Scope {
     ),
   })
   deepStrictEqual(mappedRefusedKey, [])
+
+  // Exclude and Extract inside generic mapped types must NOT falsely flag excluded/unextracted keys
+  const excludeExtractDropsSkipped = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        [
+          "type WithoutSkip<T> = { readonly [K in Exclude<keyof T, 'skip'>]?: T[K] }",
+          "type OnlyOn<T> = { readonly [K in Extract<keyof T, 'on'>]?: T[K] }",
+          'type Extra<S> = S extends { extra: true } ? WithoutSkip<{ readonly on: (s: S) => void; readonly skip: number }> & OnlyOn<{ readonly on: (s: S) => void; readonly skip2: number }> : {}',
+          'type CallsKey<S>',
+        ].join('\n'),
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+  })
+  deepStrictEqual(excludeExtractDropsSkipped, [])
 
   // Aliased Refused<...> and aliased undefined on Typed must NOT be reported as accepted forms
   const aliasedNonForms = checkTree({
@@ -764,6 +844,17 @@ export const exemplars = [{ name: 'one', run: async () => void (null as unknown 
   ok(
     valueImportOnlyInTypeof.some((p) => p.includes("named exemplar 'one.ts' is not wired in exemplars/index.ts")),
     valueImportOnlyInTypeof.join('; '),
+  )
+
+  const shadowedImportParam = checkTree({
+    'exemplars/index.ts': `
+import { run as one } from './one.ts'
+export const exemplars = [{ name: 'fake', run: async (one: unknown) => { void one } }]
+`,
+  })
+  ok(
+    shadowedImportParam.some((p) => p.includes("named exemplar 'one.ts' is not wired in exemplars/index.ts")),
+    shadowedImportParam.join('; '),
   )
 
   // Spread local array IS supported
@@ -1230,6 +1321,19 @@ export const s = state()({
       function forward() {
         return 1
       }
+    },
+    D: (_a, { forward }) => {
+      const helper = () => forward()
+      const forward = () => 1
+      return helper()
+    },
+    E: (a: number, { forward }) => {
+      switch (a) {
+        case 1:
+          const forward = () => 1
+          return forward()
+      }
+      return 0
     },
   },
 })

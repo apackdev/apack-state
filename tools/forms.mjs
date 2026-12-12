@@ -317,15 +317,17 @@ export function doorForms(root) {
     return sym !== undefined ? checker.getDeclaredTypeOfSymbol(sym) : undefined
   }
 
-  const addCheckedKeys = (type, targetSet, excludedNames) => {
+  const addCheckedKeys = (type, targetSet, excludedNames, includeNonForm = false) => {
     if (type === undefined) return
     if (type.isUnionOrIntersection()) {
-      for (const part of type.types) addCheckedKeys(part, targetSet, excludedNames)
+      for (const part of type.types) addCheckedKeys(part, targetSet, excludedNames, includeNonForm)
     }
     for (const prop of type.getProperties()) {
       if (excludedNames.has(prop.name)) continue
-      const propType = checker.getTypeOfSymbol(prop)
-      if (isNonFormCheckedType(propType)) continue
+      if (!includeNonForm) {
+        const propType = checker.getTypeOfSymbol(prop)
+        if (isNonFormCheckedType(propType)) continue
+      }
       targetSet.add(prop.name)
     }
   }
@@ -621,6 +623,22 @@ export function doorForms(root) {
       }
       return out
     }
+    if (ts.isIntersectionTypeNode(node)) {
+      let acc
+      for (const member of node.types) {
+        if (
+          member.kind === ts.SyntaxKind.StringKeyword ||
+          member.kind === ts.SyntaxKind.UnknownKeyword ||
+          member.kind === ts.SyntaxKind.AnyKeyword
+        ) {
+          continue
+        }
+        const sub = extractStringLiterals(member, typeEnv, depth + 1)
+        if (sub === undefined) return undefined
+        acc = acc === undefined ? new Set(sub) : new Set([...acc].filter((k) => sub.has(k)))
+      }
+      return acc
+    }
     if (ts.isConditionalTypeNode(node)) {
       const checkSet = extractStringLiterals(node.checkType, typeEnv, depth + 1)
       const extSet = extractStringLiterals(node.extendsType, typeEnv, depth + 1)
@@ -641,13 +659,42 @@ export function doorForms(root) {
     }
     if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
       const sub = new Set()
-      collectAst(node.type, sub, new Set(), typeEnv, depth + 1)
+      collectAst(node.type, sub, new Set(), typeEnv, depth + 1, true)
       if (sub.size > 0) return sub
       return undefined
     }
-    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && typeEnv.has(node.typeName.text)) {
-      const bound = typeEnv.get(node.typeName.text)
-      return extractStringLiterals(bound.node, bound.env, depth + 1)
+    if (ts.isTypeReferenceNode(node)) {
+      const refName = ts.isIdentifier(node.typeName) ? node.typeName.text : undefined
+      if (refName !== undefined && typeEnv.has(refName)) {
+        const bound = typeEnv.get(refName)
+        return extractStringLiterals(bound.node, bound.env, depth + 1)
+      }
+      if (refName === 'Exclude' && node.typeArguments?.length === 2) {
+        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1)
+        const drop = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1)
+        if (base !== undefined && drop !== undefined) {
+          return new Set([...base].filter((k) => !drop.has(k)))
+        }
+        return undefined
+      }
+      if (refName === 'Extract' && node.typeArguments?.length === 2) {
+        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1)
+        const keep = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1)
+        if (base !== undefined && keep !== undefined) {
+          return new Set([...base].filter((k) => keep.has(k)))
+        }
+        return undefined
+      }
+      if (usesTypeEnv(node, typeEnv)) {
+        let sym = checker.getSymbolAtLocation(node.typeName)
+        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+        for (const decl of sym?.declarations ?? []) {
+          if (ts.isTypeAliasDeclaration(decl)) {
+            return extractStringLiterals(decl.type, bindTypeParams(decl, node.typeArguments, typeEnv), depth + 1)
+          }
+        }
+        return undefined
+      }
     }
     if (usesTypeEnv(node, typeEnv)) return undefined
     const checked = checker.getTypeFromTypeNode(node)
@@ -661,30 +708,39 @@ export function doorForms(root) {
   const PASS_THROUGH_WRAPPERS = new Set(['Partial', 'Readonly', 'Required'])
   const activeSites = new Set()
 
-  const collectNamedRef = (refNode, nameNode, typeArguments, targetSet, excludedNames, typeEnv, depth) => {
+  const collectNamedRef = (
+    refNode,
+    nameNode,
+    typeArguments,
+    targetSet,
+    excludedNames,
+    typeEnv,
+    depth,
+    includeNonForm = false,
+  ) => {
     if (activeSites.has(refNode) || depth > 64) return
     const refName = ts.isIdentifier(nameNode) ? nameNode.text : undefined
     if (refName === 'Refused') return
     if (refName !== undefined && typeEnv.has(refName)) {
       const bound = typeEnv.get(refName)
       activeSites.add(refNode)
-      collectAst(bound.node, targetSet, excludedNames, bound.env, depth + 1)
+      collectAst(bound.node, targetSet, excludedNames, bound.env, depth + 1, includeNonForm)
       activeSites.delete(refNode)
       return
     }
     if (ts.isTypeReferenceNode(refNode) && !usesTypeEnv(refNode, typeEnv)) {
-      addCheckedKeys(checker.getTypeFromTypeNode(refNode), targetSet, excludedNames)
+      addCheckedKeys(checker.getTypeFromTypeNode(refNode), targetSet, excludedNames, includeNonForm)
     }
     if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && typeArguments?.length === 1) {
       activeSites.add(refNode)
-      collectAst(typeArguments[0], targetSet, excludedNames, typeEnv, depth + 1)
+      collectAst(typeArguments[0], targetSet, excludedNames, typeEnv, depth + 1, includeNonForm)
       activeSites.delete(refNode)
       return
     }
     if (refName === 'Omit' && typeArguments?.length === 2) {
       const subKeys = new Set()
       activeSites.add(refNode)
-      collectAst(typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1)
+      collectAst(typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1, includeNonForm)
       activeSites.delete(refNode)
       const omitted = extractStringLiterals(typeArguments[1], typeEnv) ?? new Set()
       for (const k of subKeys) {
@@ -695,7 +751,7 @@ export function doorForms(root) {
     if (refName === 'Pick' && typeArguments?.length === 2) {
       const subKeys = new Set()
       activeSites.add(refNode)
-      collectAst(typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1)
+      collectAst(typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1, includeNonForm)
       activeSites.delete(refNode)
       const picked = extractStringLiterals(typeArguments[1], typeEnv)
       for (const k of subKeys) {
@@ -704,7 +760,7 @@ export function doorForms(root) {
       return
     }
     if (refName === 'Record' && typeArguments?.length === 2) {
-      if (!isNonFormAstType(typeArguments[1], typeEnv)) {
+      if (includeNonForm || !isNonFormAstType(typeArguments[1], typeEnv)) {
         const litKeys = extractStringLiterals(typeArguments[0], typeEnv)
         if (litKeys !== undefined) {
           for (const k of litKeys) {
@@ -720,40 +776,40 @@ export function doorForms(root) {
     for (const decl of sym?.declarations ?? []) {
       if (ts.isTypeAliasDeclaration(decl)) {
         const nextEnv = bindTypeParams(decl, typeArguments, typeEnv)
-        collectAst(decl.type, targetSet, excludedNames, nextEnv, depth + 1)
+        collectAst(decl.type, targetSet, excludedNames, nextEnv, depth + 1, includeNonForm)
       } else if (ts.isInterfaceDeclaration(decl)) {
         const nextEnv = bindTypeParams(decl, typeArguments, typeEnv)
-        collectAst(decl, targetSet, excludedNames, nextEnv, depth + 1)
+        collectAst(decl, targetSet, excludedNames, nextEnv, depth + 1, includeNonForm)
       }
     }
     activeSites.delete(refNode)
   }
 
-  const collectAst = (node, targetSet, excludedNames, typeEnv = new Map(), depth = 0) => {
+  const collectAst = (node, targetSet, excludedNames, typeEnv = new Map(), depth = 0, includeNonForm = false) => {
     if (node === undefined || depth > 64) return
     if (ts.isParenthesizedTypeNode(node)) {
-      collectAst(node.type, targetSet, excludedNames, typeEnv, depth + 1)
+      collectAst(node.type, targetSet, excludedNames, typeEnv, depth + 1, includeNonForm)
       return
     }
     if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      for (const member of node.types) collectAst(member, targetSet, excludedNames, typeEnv, depth + 1)
+      for (const member of node.types) collectAst(member, targetSet, excludedNames, typeEnv, depth + 1, includeNonForm)
       return
     }
     if (ts.isConditionalTypeNode(node)) {
-      collectAst(node.trueType, targetSet, excludedNames, typeEnv, depth + 1)
-      collectAst(node.falseType, targetSet, excludedNames, typeEnv, depth + 1)
+      collectAst(node.trueType, targetSet, excludedNames, typeEnv, depth + 1, includeNonForm)
+      collectAst(node.falseType, targetSet, excludedNames, typeEnv, depth + 1, includeNonForm)
       return
     }
     if (ts.isIndexedAccessTypeNode(node)) {
       if (!usesTypeEnv(node, typeEnv)) {
-        addCheckedKeys(checker.getTypeFromTypeNode(node), targetSet, excludedNames)
+        addCheckedKeys(checker.getTypeFromTypeNode(node), targetSet, excludedNames, includeNonForm)
         return
       }
       const idxKeys = extractStringLiterals(node.indexType, typeEnv, depth + 1)
       if (idxKeys !== undefined) {
         for (const k of idxKeys) {
           for (const hit of lookupPropertyTypes(node.objectType, k, typeEnv, depth + 1)) {
-            collectAst(hit.node, targetSet, excludedNames, hit.env, depth + 1)
+            collectAst(hit.node, targetSet, excludedNames, hit.env, depth + 1, includeNonForm)
           }
         }
       }
@@ -762,7 +818,7 @@ export function doorForms(root) {
     if (ts.isMappedTypeNode(node)) {
       const hasEnvRef = usesTypeEnv(node, typeEnv)
       const checkedMapped = hasEnvRef ? undefined : checker.getTypeFromTypeNode(node)
-      if (checkedMapped !== undefined) addCheckedKeys(checkedMapped, targetSet, excludedNames)
+      if (checkedMapped !== undefined) addCheckedKeys(checkedMapped, targetSet, excludedNames, includeNonForm)
       if (checkedMapped === undefined || checkedMapped.getProperties().length === 0) {
         const srcKeys =
           node.typeParameter.constraint !== undefined
@@ -776,7 +832,7 @@ export function doorForms(root) {
                 node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
                 env: typeEnv,
               })
-              if (node.type !== undefined && isNonFormAstType(node.type, mappedEnv)) continue
+              if (!includeNonForm && node.type !== undefined && isNonFormAstType(node.type, mappedEnv)) continue
               if (!excludedNames.has(k)) targetSet.add(k)
             }
           }
@@ -787,7 +843,7 @@ export function doorForms(root) {
               node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
               env: typeEnv,
             })
-            if (node.type !== undefined && isNonFormAstType(node.type, remappedEnv)) continue
+            if (!includeNonForm && node.type !== undefined && isNonFormAstType(node.type, remappedEnv)) continue
             const outKeys = extractStringLiterals(node.nameType, remappedEnv)
             if (outKeys !== undefined) {
               for (const outK of outKeys) {
@@ -795,7 +851,7 @@ export function doorForms(root) {
               }
             }
           }
-        } else if (node.type === undefined || !isNonFormAstType(node.type, typeEnv)) {
+        } else if (includeNonForm || node.type === undefined || !isNonFormAstType(node.type, typeEnv)) {
           const litKeys = extractStringLiterals(node.nameType, typeEnv)
           if (litKeys !== undefined) {
             for (const k of litKeys) {
@@ -807,13 +863,22 @@ export function doorForms(root) {
       return
     }
     if (ts.isTypeReferenceNode(node)) {
-      collectNamedRef(node, node.typeName, node.typeArguments, targetSet, excludedNames, typeEnv, depth)
+      collectNamedRef(node, node.typeName, node.typeArguments, targetSet, excludedNames, typeEnv, depth, includeNonForm)
       return
     }
     if (ts.isInterfaceDeclaration(node)) {
       for (const clause of node.heritageClauses ?? []) {
         for (const expr of clause.types) {
-          collectNamedRef(expr, expr.expression, expr.typeArguments, targetSet, excludedNames, typeEnv, depth + 1)
+          collectNamedRef(
+            expr,
+            expr.expression,
+            expr.typeArguments,
+            targetSet,
+            excludedNames,
+            typeEnv,
+            depth + 1,
+            includeNonForm,
+          )
         }
       }
     }
@@ -822,7 +887,7 @@ export function doorForms(root) {
         if (ts.isPropertySignature(member) || ts.isMethodSignature(member)) {
           const name = propNameOf(member.name)
           if (name === undefined || excludedNames.has(name)) continue
-          if (ts.isPropertySignature(member) && isNonFormAstType(member.type, typeEnv)) continue
+          if (!includeNonForm && ts.isPropertySignature(member) && isNonFormAstType(member.type, typeEnv)) continue
           targetSet.add(name)
         }
       }
@@ -945,18 +1010,71 @@ export function wiredExemplars(root) {
 
   const wired = new Set()
   const visitedArrays = new Set()
-  const scanExpr = (node) => {
+  const collectBlockShadowNames = (stmts, into) => {
+    for (const stmt of stmts) {
+      if (ts.isVariableStatement(stmt)) {
+        for (const d of stmt.declarationList.declarations) {
+          for (const b of boundNamesOf(d.name)) into.add(b)
+        }
+      } else if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined) {
+        into.add(stmt.name.text)
+      }
+    }
+  }
+  const scanExpr = (node, shadowed = new Set()) => {
     if (node === undefined || ts.isTypeNode(node)) return
+    if (ts.isFunctionLike(node)) {
+      const inner = new Set(shadowed)
+      if (ts.isFunctionExpression(node) && node.name !== undefined && ts.isIdentifier(node.name)) {
+        inner.add(node.name.text)
+      }
+      for (const p of node.parameters) {
+        for (const b of boundNamesOf(p.name)) inner.add(b)
+      }
+      scanExpr(node.body, inner)
+      return
+    }
+    if (ts.isBlock(node)) {
+      const inner = new Set(shadowed)
+      collectBlockShadowNames(node.statements, inner)
+      for (const stmt of node.statements) scanExpr(stmt, inner)
+      return
+    }
+    if (ts.isCaseBlock(node)) {
+      const inner = new Set(shadowed)
+      for (const clause of node.clauses) collectBlockShadowNames(clause.statements, inner)
+      for (const clause of node.clauses) scanExpr(clause, inner)
+      return
+    }
+    if (ts.isCatchClause(node)) {
+      const inner = new Set(shadowed)
+      if (node.variableDeclaration !== undefined) {
+        for (const b of boundNamesOf(node.variableDeclaration.name)) inner.add(b)
+      }
+      scanExpr(node.block, inner)
+      return
+    }
+    if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+      const inner = new Set(shadowed)
+      if (node.initializer !== undefined && ts.isVariableDeclarationList(node.initializer)) {
+        for (const d of node.initializer.declarations) {
+          for (const b of boundNamesOf(d.name)) inner.add(b)
+        }
+      }
+      ts.forEachChild(node, (child) => scanExpr(child, inner))
+      return
+    }
     if (ts.isSpreadElement(node)) {
       const spread = unwrapExpr(node.expression)
       if (
         spread !== undefined &&
         ts.isIdentifier(spread) &&
+        !shadowed.has(spread.text) &&
         localArrays.has(spread.text) &&
         !visitedArrays.has(spread.text)
       ) {
         visitedArrays.add(spread.text)
-        scanExpr(localArrays.get(spread.text))
+        scanExpr(localArrays.get(spread.text), shadowed)
         return
       }
     }
@@ -965,11 +1083,21 @@ export function wiredExemplars(root) {
       const parent = node.parent
       const isPropKeyName = ts.isPropertyAssignment(parent) && parent.name === node
       const isMemberName = ts.isPropertyAccessExpression(parent) && parent.name === node
-      if (!isPropKeyName && !isMemberName && importedByLocal.has(node.text)) {
+      const isDeclName =
+        (ts.isVariableDeclaration(parent) && parent.name === node) ||
+        (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+        (ts.isBindingElement(parent) && parent.name === node)
+      if (
+        !isPropKeyName &&
+        !isMemberName &&
+        !isDeclName &&
+        !shadowed.has(node.text) &&
+        importedByLocal.has(node.text)
+      ) {
         wired.add(importedByLocal.get(node.text))
       }
     }
-    ts.forEachChild(node, scanExpr)
+    ts.forEachChild(node, (child) => scanExpr(child, shadowed))
   }
   scanExpr(exemplarsInit)
 
@@ -1241,17 +1369,22 @@ const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
       walk(node.body, innerScopeVars, innerDirect)
       return
     }
-    if (ts.isBlock(node)) {
+    const walkStatements = (statements, scopeVars, direct, scopeRoot) => {
       const innerScopeVars = new Set(scopeVars)
       const innerDirect = new Map(direct)
-      // Hoist function declarations across the block so earlier calls see the shadowed binding
-      for (const stmt of node.statements) {
+      // Pre-shadow every block-scoped function and variable declaration across the entire block/case-block so earlier
+      // closures never resolve to an outer binding that is shadowed later in the same block.
+      for (const stmt of statements) {
         if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined) {
           innerScopeVars.delete(stmt.name.text)
           innerDirect.delete(stmt.name.text)
+        } else if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            shadowNames(boundNamesOf(d.name), innerScopeVars, innerDirect)
+          }
         }
       }
-      for (const stmt of node.statements) {
+      for (const stmt of statements) {
         if (ts.isVariableStatement(stmt)) {
           for (const d of stmt.declarationList.declarations) {
             walk(d.initializer, innerScopeVars, innerDirect)
@@ -1259,14 +1392,14 @@ const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
             if (init !== undefined && ts.isIdentifier(init) && innerScopeVars.has(init.text)) {
               if (ts.isIdentifier(d.name)) {
                 innerDirect.delete(d.name.text)
-                if (isMutatedInScope(d.name.text, node, false)) innerScopeVars.delete(d.name.text)
+                if (isMutatedInScope(d.name.text, scopeRoot, false)) innerScopeVars.delete(d.name.text)
                 else innerScopeVars.add(d.name.text)
               } else if (ts.isObjectBindingPattern(d.name)) {
                 shadowNames(boundNamesOf(d.name), innerScopeVars, innerDirect)
                 for (const el of d.name.elements) {
                   if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue
                   const prop = el.propertyName !== undefined ? propNameOf(el.propertyName) : el.name.text
-                  if (prop !== undefined && callForms.has(prop) && !isMutatedInScope(el.name.text, node, false)) {
+                  if (prop !== undefined && callForms.has(prop) && !isMutatedInScope(el.name.text, scopeRoot, false)) {
                     innerDirect.set(el.name.text, prop)
                   }
                 }
@@ -1282,7 +1415,7 @@ const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
               ts.isIdentifier(d.name)
             ) {
               innerScopeVars.delete(d.name.text)
-              if (isMutatedInScope(d.name.text, node, false)) innerDirect.delete(d.name.text)
+              if (isMutatedInScope(d.name.text, scopeRoot, false)) innerDirect.delete(d.name.text)
               else innerDirect.set(d.name.text, init.name.text)
             } else if (
               init !== undefined &&
@@ -1291,7 +1424,7 @@ const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
               ts.isIdentifier(d.name)
             ) {
               innerScopeVars.delete(d.name.text)
-              if (isMutatedInScope(d.name.text, node, false)) innerDirect.delete(d.name.text)
+              if (isMutatedInScope(d.name.text, scopeRoot, false)) innerDirect.delete(d.name.text)
               else innerDirect.set(d.name.text, innerDirect.get(init.text))
             } else {
               shadowNames(boundNamesOf(d.name), innerScopeVars, innerDirect)
@@ -1301,6 +1434,30 @@ const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
         }
         walk(stmt, innerScopeVars, innerDirect)
       }
+    }
+    if (ts.isBlock(node)) {
+      walkStatements(node.statements, scopeVars, direct, node)
+      return
+    }
+    if (ts.isCaseBlock(node)) {
+      const allStatements = []
+      for (const clause of node.clauses) allStatements.push(...clause.statements)
+      const innerScopeVars = new Set(scopeVars)
+      const innerDirect = new Map(direct)
+      for (const stmt of allStatements) {
+        if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined) {
+          innerScopeVars.delete(stmt.name.text)
+          innerDirect.delete(stmt.name.text)
+        } else if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            shadowNames(boundNamesOf(d.name), innerScopeVars, innerDirect)
+          }
+        }
+      }
+      for (const clause of node.clauses) {
+        if (ts.isCaseClause(clause)) walk(clause.expression, innerScopeVars, innerDirect)
+      }
+      walkStatements(allStatements, scopeVars, direct, node)
       return
     }
     if (ts.isCatchClause(node)) {
