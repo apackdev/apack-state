@@ -355,6 +355,22 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       },
       'sneaky',
     ],
+    [
+      'generic interface extending Partial<T> inside conditional branch',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'interface Box<T> extends Partial<T> {}',
+              'type Cond<S> = S extends { extra: unknown } ? Box<{ readonly sneaky: () => void }> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Cond<S>'),
+      },
+      'sneaky',
+    ],
   ]
 
   for (const [label, files, expectedKey] of cases) {
@@ -375,6 +391,23 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       .replace('& CallsKey<S>', "& CallsKey<S> & Omit<Secret<S>, 'dropMe'>"),
   })
   deepStrictEqual(omitDropsOmittedKey, [])
+
+  // Generic interface instantiated with undefined or Refused must NOT report its member as an accepted form
+  const genericInterfaceNonForm = checkTree({
+    'door/index.ts': miniDoor
+      .replace('type CallsKey<S>', 'interface Extra<T> { readonly nope?: T }\ntype CallsKey<S>')
+      .replace('& CallsKey<S>', "& CallsKey<S> & Extra<undefined> & Extra<Refused<'no'>>"),
+  })
+  deepStrictEqual(genericInterfaceNonForm, [])
+
+  // Mapped type with `as` key remapping to `never` must NOT falsely flag the dropped key
+  const mappedAsNever = checkTree({
+    'door/index.ts': miniDoor.replace(
+      '& CallsKey<S>',
+      "& CallsKey<S> & { readonly [K in 'drop' | 'on' as K extends 'drop' ? never : K]?: () => void }",
+    ),
+  })
+  deepStrictEqual(mappedAsNever, [])
 
   // Aliased Refused<...> and aliased undefined on Typed must NOT be reported as accepted forms
   const aliasedNonForms = checkTree({
@@ -442,6 +475,15 @@ test('adding a member to AnswerScope directly or via extends, or leaving a stale
     conditionalScope.some((p) => p.includes("door form 'delegate' (on AnswerScope in door/index.ts) has no row")),
     conditionalScope.join('; '),
   )
+
+  // AnswerScope declared as a type alias (not an interface) still works
+  const aliasAnswerScope = checkTree({
+    'door/index.ts': miniDoor.replace(
+      /export interface AnswerScope extends Scope \{[\s\S]*?\}/,
+      'export type AnswerScope = Scope & {\n  readonly refuse: () => unknown\n  readonly forward: (to: string) => unknown\n}',
+    ),
+  })
+  deepStrictEqual(aliasAnswerScope, [])
 
   const staleKey = checkTree(
     {},

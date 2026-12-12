@@ -247,11 +247,9 @@ export function doorForms(root) {
   let scopeDecl
   for (const stmt of src.statements) {
     const exported = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false
-    if (ts.isTypeAliasDeclaration(stmt)) {
+    if (ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)) {
       if (exported) exportsFound.add(stmt.name.text)
       if (stmt.name.text === 'Typed') typedDecl = stmt
-    } else if (ts.isInterfaceDeclaration(stmt)) {
-      if (exported) exportsFound.add(stmt.name.text)
       if (stmt.name.text === 'AnswerScope') answerScopeDecl = stmt
       if (stmt.name.text === 'Scope') scopeDecl = stmt
     }
@@ -260,7 +258,7 @@ export function doorForms(root) {
     return { error: 'door/index.ts declares no Typed type', keys: new Set(), calls: new Set() }
   }
   if (answerScopeDecl === undefined) {
-    return { error: 'door/index.ts declares no AnswerScope interface', keys: new Set(), calls: new Set() }
+    return { error: 'door/index.ts declares no AnswerScope type', keys: new Set(), calls: new Set() }
   }
 
   const keys = new Set()
@@ -395,6 +393,89 @@ export function doorForms(root) {
 
   const PASS_THROUGH_WRAPPERS = new Set(['Partial', 'Readonly', 'Required'])
   const activeSites = new Set()
+
+  const bindTypeParams = (decl, typeArguments, callerEnv) => {
+    const nextEnv = new Map()
+    const params = decl.typeParameters ?? []
+    const args = typeArguments ?? []
+    for (let i = 0; i < params.length; i++) {
+      if (args[i] !== undefined) {
+        nextEnv.set(params[i].name.text, { node: args[i], env: callerEnv })
+      } else if (params[i].default !== undefined) {
+        nextEnv.set(params[i].name.text, { node: params[i].default, env: nextEnv })
+      }
+    }
+    return nextEnv
+  }
+
+  const collectNamedRef = (refNode, nameNode, typeArguments, targetSet, excludedNames, typeEnv, depth) => {
+    if (activeSites.has(refNode) || depth > 64) return
+    const refName = ts.isIdentifier(nameNode) ? nameNode.text : undefined
+    if (refName === 'Refused') return
+    if (refName !== undefined && typeEnv.has(refName)) {
+      const bound = typeEnv.get(refName)
+      activeSites.add(refNode)
+      collectAst(bound.node, targetSet, excludedNames, bound.env, depth + 1)
+      activeSites.delete(refNode)
+      return
+    }
+    if (ts.isTypeReferenceNode(refNode)) {
+      addCheckedKeys(checker.getTypeFromTypeNode(refNode), targetSet, excludedNames)
+    }
+    if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && typeArguments?.length === 1) {
+      activeSites.add(refNode)
+      collectAst(typeArguments[0], targetSet, excludedNames, typeEnv, depth + 1)
+      activeSites.delete(refNode)
+      return
+    }
+    if (refName === 'Omit' && typeArguments?.length === 2) {
+      const subKeys = new Set()
+      activeSites.add(refNode)
+      collectAst(typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1)
+      activeSites.delete(refNode)
+      const omitted = extractStringLiterals(typeArguments[1], typeEnv) ?? new Set()
+      for (const k of subKeys) {
+        if (!omitted.has(k)) targetSet.add(k)
+      }
+      return
+    }
+    if (refName === 'Pick' && typeArguments?.length === 2) {
+      const subKeys = new Set()
+      activeSites.add(refNode)
+      collectAst(typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1)
+      activeSites.delete(refNode)
+      const picked = extractStringLiterals(typeArguments[1], typeEnv)
+      for (const k of subKeys) {
+        if (picked === undefined || picked.has(k)) targetSet.add(k)
+      }
+      return
+    }
+    if (refName === 'Record' && typeArguments?.length === 2) {
+      if (!isNonFormAstType(typeArguments[1], typeEnv)) {
+        const litKeys = extractStringLiterals(typeArguments[0], typeEnv)
+        if (litKeys !== undefined) {
+          for (const k of litKeys) {
+            if (!excludedNames.has(k)) targetSet.add(k)
+          }
+        }
+      }
+      return
+    }
+    let sym = checker.getSymbolAtLocation(nameNode)
+    if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+    activeSites.add(refNode)
+    for (const decl of sym?.declarations ?? []) {
+      if (ts.isTypeAliasDeclaration(decl)) {
+        const nextEnv = bindTypeParams(decl, typeArguments, typeEnv)
+        collectAst(decl.type, targetSet, excludedNames, nextEnv, depth + 1)
+      } else if (ts.isInterfaceDeclaration(decl)) {
+        const nextEnv = bindTypeParams(decl, typeArguments, typeEnv)
+        collectAst(decl, targetSet, excludedNames, nextEnv, depth + 1)
+      }
+    }
+    activeSites.delete(refNode)
+  }
+
   const collectAst = (node, targetSet, excludedNames, typeEnv = new Map(), depth = 0) => {
     if (node === undefined || depth > 64) return
     if (ts.isParenthesizedTypeNode(node)) {
@@ -411,110 +492,37 @@ export function doorForms(root) {
       return
     }
     if (ts.isMappedTypeNode(node)) {
-      addCheckedKeys(checker.getTypeFromTypeNode(node), targetSet, excludedNames)
-      if (
-        node.typeParameter.constraint !== undefined &&
-        (node.type === undefined || !isNonFormAstType(node.type, typeEnv))
-      ) {
-        const litKeys = extractStringLiterals(node.typeParameter.constraint, typeEnv)
-        if (litKeys !== undefined) {
-          for (const k of litKeys) {
-            if (!excludedNames.has(k)) targetSet.add(k)
+      const checkedMapped = checker.getTypeFromTypeNode(node)
+      addCheckedKeys(checkedMapped, targetSet, excludedNames)
+      if (node.type === undefined || !isNonFormAstType(node.type, typeEnv)) {
+        if (node.nameType === undefined) {
+          if (node.typeParameter.constraint !== undefined) {
+            const litKeys = extractStringLiterals(node.typeParameter.constraint, typeEnv)
+            if (litKeys !== undefined) {
+              for (const k of litKeys) {
+                if (!excludedNames.has(k)) targetSet.add(k)
+              }
+            }
           }
-        }
-      }
-      return
-    }
-    if (ts.isTypeReferenceNode(node)) {
-      if (activeSites.has(node)) return
-      const refName = ts.isIdentifier(node.typeName) ? node.typeName.text : undefined
-      if (refName === 'Refused') return
-      if (refName !== undefined && typeEnv.has(refName)) {
-        const bound = typeEnv.get(refName)
-        activeSites.add(node)
-        collectAst(bound.node, targetSet, excludedNames, bound.env, depth + 1)
-        activeSites.delete(node)
-        return
-      }
-      addCheckedKeys(checker.getTypeFromTypeNode(node), targetSet, excludedNames)
-      if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && node.typeArguments?.length === 1) {
-        activeSites.add(node)
-        collectAst(node.typeArguments[0], targetSet, excludedNames, typeEnv, depth + 1)
-        activeSites.delete(node)
-        return
-      }
-      if (refName === 'Omit' && node.typeArguments?.length === 2) {
-        const subKeys = new Set()
-        activeSites.add(node)
-        collectAst(node.typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1)
-        activeSites.delete(node)
-        const omitted = extractStringLiterals(node.typeArguments[1], typeEnv) ?? new Set()
-        for (const k of subKeys) {
-          if (!omitted.has(k)) targetSet.add(k)
-        }
-        return
-      }
-      if (refName === 'Pick' && node.typeArguments?.length === 2) {
-        const subKeys = new Set()
-        activeSites.add(node)
-        collectAst(node.typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1)
-        activeSites.delete(node)
-        const picked = extractStringLiterals(node.typeArguments[1], typeEnv)
-        for (const k of subKeys) {
-          if (picked === undefined || picked.has(k)) targetSet.add(k)
-        }
-        return
-      }
-      if (refName === 'Record' && node.typeArguments?.length === 2) {
-        if (!isNonFormAstType(node.typeArguments[1], typeEnv)) {
-          const litKeys = extractStringLiterals(node.typeArguments[0], typeEnv)
+        } else if (checkedMapped.getProperties().length === 0) {
+          const litKeys = extractStringLiterals(node.nameType, typeEnv)
           if (litKeys !== undefined) {
             for (const k of litKeys) {
               if (!excludedNames.has(k)) targetSet.add(k)
             }
           }
         }
-        return
       }
-      let sym = checker.getSymbolAtLocation(node.typeName)
-      if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
-      activeSites.add(node)
-      for (const decl of sym?.declarations ?? []) {
-        if (ts.isTypeAliasDeclaration(decl)) {
-          const nextEnv = new Map()
-          const params = decl.typeParameters ?? []
-          const args = node.typeArguments ?? []
-          for (let i = 0; i < params.length; i++) {
-            if (args[i] !== undefined) {
-              nextEnv.set(params[i].name.text, { node: args[i], env: typeEnv })
-            } else if (params[i].default !== undefined) {
-              nextEnv.set(params[i].name.text, { node: params[i].default, env: nextEnv })
-            }
-          }
-          collectAst(decl.type, targetSet, excludedNames, nextEnv, depth + 1)
-        } else if (ts.isInterfaceDeclaration(decl)) {
-          collectAst(decl, targetSet, excludedNames, new Map(), depth + 1)
-        }
-      }
-      activeSites.delete(node)
+      return
+    }
+    if (ts.isTypeReferenceNode(node)) {
+      collectNamedRef(node, node.typeName, node.typeArguments, targetSet, excludedNames, typeEnv, depth)
       return
     }
     if (ts.isInterfaceDeclaration(node)) {
-      addCheckedKeys(checker.getTypeAtLocation(node), targetSet, excludedNames)
       for (const clause of node.heritageClauses ?? []) {
         for (const expr of clause.types) {
-          if (activeSites.has(expr)) continue
-          let sym = checker.getSymbolAtLocation(expr.expression)
-          if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
-          activeSites.add(expr)
-          for (const decl of sym?.declarations ?? []) {
-            if (ts.isInterfaceDeclaration(decl)) {
-              collectAst(decl, targetSet, excludedNames, new Map(), depth + 1)
-            } else if (ts.isTypeAliasDeclaration(decl)) {
-              collectAst(decl.type, targetSet, excludedNames, new Map(), depth + 1)
-            }
-          }
-          activeSites.delete(expr)
+          collectNamedRef(expr, expr.expression, expr.typeArguments, targetSet, excludedNames, typeEnv, depth + 1)
         }
       }
     }
