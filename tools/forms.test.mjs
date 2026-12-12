@@ -371,6 +371,22 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       },
       'sneaky',
     ],
+    [
+      'generic homomorphic mapped type (Flat<T>) referencing S inside conditional branch',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type Flat<T> = { readonly [K in keyof T]: T[K] }',
+              'type SneakyKey<S> = S extends { readonly sneaky: unknown } ? Flat<{ readonly sneaky: (s: S) => void }> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & SneakyKey<S>'),
+      },
+      'sneaky',
+    ],
   ]
 
   for (const [label, files, expectedKey] of cases) {
@@ -1075,6 +1091,42 @@ export const run = async () => {}
   ok(
     reassignedProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
     reassignedProblems.join('; '),
+  )
+
+  // Explicit TypeScript `this: void` parameter shifts scope from parameters[1] to parameters[2]
+  const thisParamValid = `
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: {
+    A(this: void, _args: { text: string }, { forward }: { forward: (t: string) => unknown }) {
+      return forward('peer')
+    },
+  },
+})
+export const run = async () => {}
+`
+  deepStrictEqual(checkTree({ 'exemplars/one.ts': thisParamValid }), [])
+
+  const thisParamArgsDecoy = `
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: {
+    A(this: void, { forward }: { forward: () => number }, _scope: unknown) {
+      void _scope
+      return forward()
+    },
+  },
+})
+export const run = async () => {}
+`
+  const thisParamDecoyProblems = checkTree({ 'exemplars/one.ts': thisParamArgsDecoy })
+  ok(
+    thisParamDecoyProblems.some((p) => p.includes("form 'forward': no wired exemplar declares it")),
+    thisParamDecoyProblems.join('; '),
   )
 })
 

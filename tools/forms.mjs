@@ -396,6 +396,12 @@ export function doorForms(root) {
       }
       return out
     }
+    if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
+      const sub = new Set()
+      collectAst(node.type, sub, new Set(), typeEnv, depth + 1)
+      if (sub.size > 0) return sub
+      return undefined
+    }
     if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && typeEnv.has(node.typeName.text)) {
       const bound = typeEnv.get(node.typeName.text)
       return extractStringLiterals(bound.node, bound.env, depth + 1)
@@ -832,7 +838,9 @@ const isEmptyFormMember = (prop, localValues) => {
 }
 
 const scanScopedCallsInFunction = (fn, callForms, at, hits) => {
-  const scopeParam = fn.parameters[1]
+  const firstIsThis =
+    fn.parameters[0] !== undefined && ts.isIdentifier(fn.parameters[0].name) && fn.parameters[0].name.text === 'this'
+  const scopeParam = fn.parameters[firstIsThis ? 2 : 1]
   if (scopeParam === undefined) return
   const initialScopeVars = new Set()
   const initialDirect = new Map() // local identifier -> callForm name
