@@ -513,6 +513,17 @@ const applyEntry = (found: Entry, now: Value | undefined): void => {
   }
 }
 
+const syncEntry = (system: System, found: Entry, ref: string): void => {
+  const now = readValue(system, ref)
+  if (now !== undefined) {
+    const nowRun = shownRun(system, { ref })
+    if (nowRun !== undefined) {
+      for (const r of found.readers) r.run = nowRun
+    }
+  }
+  applyEntry(found, now)
+}
+
 const reading = (
   system: System,
   ref: string,
@@ -522,11 +533,11 @@ const reading = (
   readonly view: Value | undefined
   readonly done: () => void
 } => {
-  // If an entry already exists for `ref` while an in-flight step has not yet updated it (Pass 2 of a sibling
-  // address or an early `system.subscribe`), sync it to `shown` BEFORE mutating any box tables or adding `reader`
-  // so a throwing or unmounting sync watcher on an existing reader can never leak `reader` or orphan the entry.
+  // If an entry already exists for `ref` while an in-flight step has not yet updated it (inside a sync watcher on a
+  // sibling address or an early `system.subscribe`), sync its readers' runs and mirror to `shown` BEFORE mutating
+  // any box tables or adding `reader` so a throwing or unmounting watcher can never leak `reader` or orphan it.
   const existing = boxes.get(system)?.at.get(ref)
-  if (existing !== undefined) applyEntry(existing, readValue(system, ref))
+  if (existing !== undefined) syncEntry(system, existing, ref)
   let all = boxes.get(system)
   if (all === undefined) {
     const at: Boxes['at'] = new Map()
@@ -534,14 +545,7 @@ const reading = (
       for (const changed of refs) {
         const found = at.get(changed)
         if (found === undefined) continue
-        const now = readValue(system, changed)
-        if (now !== undefined) {
-          const nowRun = shownRun(system, { ref: changed })
-          if (nowRun !== undefined) {
-            for (const r of found.readers) r.run = nowRun
-          }
-        }
-        applyEntry(found, now)
+        syncEntry(system, found, changed)
       }
     })
     all = { at, stop }
@@ -621,10 +625,8 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       let done: (() => void) | undefined
       if (!disposed) {
         onScopeDispose(() => {
-          if (done !== undefined) {
-            const live = shownRun(system, { ref })
-            if (live !== undefined) reader.run = live
-          }
+          const live = shownRun(system, { ref })
+          if (live !== undefined) reader.run = live
           disposed = true
           done?.()
           done = undefined
@@ -639,7 +641,9 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       // A component that is being taken down still reads what it last drew. Use `view` (plain field, not `box.value`)
       // so calling `useState(name)` inside an active effect never tracks `box`.
       const last = shallowRef<Value | undefined>(attached.view)
-      watch(attached.box, (now) => now !== undefined && (last.value = now), { flush: 'sync' })
+      if (!disposed) {
+        watch(attached.box, (now) => now !== undefined && (last.value = now), { flush: 'sync' })
+      }
       const state = computed(() => {
         if (last.value === undefined) throw new Error(`${ref} is read by a component, and no state has run there`)
         return last.value
@@ -669,21 +673,33 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     let currentRef = ''
     let currentBox: ShallowRef<Value | undefined> | undefined
     let currentDone: (() => void) | undefined
+    let hasTarget = false
     let disposed = scope !== undefined && !scope.active
     let switchGen = 0
     const switchTo = (ref: string): ShallowRef<Value | undefined> | undefined => {
       if (disposed) return currentBox
-      if (currentDone !== undefined && currentRef === ref) return currentBox
+      if (currentDone !== undefined && currentRef === ref) {
+        switchGen += 1
+        return currentBox
+      }
       const gen = ++switchGen
       const nextReader: Reader = { run: undefined }
       const next = reading(system, ref, nextReader)
       // If a sync watcher fired while syncing `ref` disposed this binding or redirected it elsewhere,
       // release the superseded attachment without clobbering `currentRef`/`currentReader`/`currentDone`.
+      // When disposed during the very first attachment (no target recorded yet), still record `ref` and its shown
+      // run so a later send targets that address instead of `''`.
       if (disposed || gen !== switchGen) {
+        if (disposed && !hasTarget && gen === switchGen) {
+          hasTarget = true
+          currentRef = ref
+          currentReader = nextReader
+        }
         next.done()
         return currentBox
       }
       const prevDone = currentDone
+      hasTarget = true
       currentRef = ref
       currentReader = nextReader
       currentBox = next.box
@@ -699,7 +715,12 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         detached.stop()
       }
     }
-    if (!disposed) {
+    if (disposed) {
+      const ref = peekRef()
+      hasTarget = true
+      currentRef = ref
+      currentReader.run = shownRun(system, { ref })
+    } else {
       onScopeDispose(() => {
         if (currentDone !== undefined) {
           const live = shownRun(system, { ref: currentRef })

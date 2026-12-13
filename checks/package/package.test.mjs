@@ -4286,8 +4286,8 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     await sameKid.got.send({ type: 'INC' })
     equal(sameKid.got.state.value?.data.n, 1, `${kname}: same-step restart with identical data advances shown run`)
 
-    // 1c. B-2 Scenario A: a sync watch on the PARENT calling the CHILD's Bound.send when the parent's step restarts
-    // the child in one step must see the child's new run (all boxes' runs updated before any watcher fires).
+    // 1c. B-2 Scenario A: a sync watch on the PARENT calling the CHILD's Bound.send (or stopping the child's scope
+    // before sending) when the parent's step restarts the child in one step must see the child's new run.
     const scenAH = sys.start('scenA', syncRestartHost)
     const scenATop = mount(() => useState('scenA'))
     const scenAKid = mount(() => useState(() => scenATop.got.child('one')))
@@ -4299,8 +4299,8 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         (ver) => {
           if (ver === 2) scenASends.push(scenAKid.got.send({ type: 'INC' }))
           if (ver === 3) {
-            // Even if the parent's sync watcher unmounts BOTH child readers before calling their Bound.send, Pass 1
-            // has already updated EVERY reader's per-binding run to run 3 before the parent's watcher ran.
+            // Even if the parent's sync watcher unmounts BOTH child readers before calling their Bound.send,
+            // onScopeDispose syncs each reader's run from `shown` before freezing it at run 3.
             scenAKid.scope.stop()
             scenAKid2.scope.stop()
             scenASends.push(scenAKid.got.send({ type: 'INC' }))
@@ -4319,7 +4319,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       `${kname}: B-2 Scenario A: parent sync watch calling child Bound.send reaches restarted child run 2`,
     )
     // Retain the child's mirror view in an outer scope before the parent's sync watcher unmounts scenAKid & scenAKid2:
-    // Pass 2 must skip the now-empty entry so the stopped mirror is not mutated or re-triggered.
+    // the shared subscriber skips the now-deleted entry so the stopped mirror is not mutated or re-triggered.
     const retainedKidView = scenAKid.got.state.value
     const retainedSeen = []
     const retainedScope = effectScope()
@@ -4342,11 +4342,11 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     equal(
       [retainedKidView?.data.ver, retainedSeen],
       [2, [2]],
-      `${kname}: Pass 2 skips entries whose last reader unmounted during Pass 2 (stopped mirror stays frozen)`,
+      `${kname}: unmounted child entry is not mutated when subscriber reaches it (stopped mirror stays frozen)`,
     )
 
-    // 1c-2. Mounting a second binding during Pass 2 (Scenario A) when a child stops in that step must sync the shared
-    // entry to `shown` so the new binding never captures a torn pre-step view beside an undefined run.
+    // 1c-2. Mounting a second binding during a sibling's sync watcher (Scenario A) when a child stops in that step
+    // must sync the shared entry to `shown` so the new binding never captures a torn pre-step view beside an undefined run.
     const tornH = sys.start('tornA', syncRestartHost)
     await sys.send(sys.at('tornA/one'), { type: 'INC' })
     const tornTop = mount(() => useState('tornA'))
@@ -4369,12 +4369,20 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       )
     })
     await sys.send(tornH, { type: 'SET', show: false, ver: 1 })
-    equal(tornHandle2Immediate, undefined, `${kname}: handle-form mounted in Pass 2 on stop sees undefined immediately`)
-    equal(tornHandle2.got.state.value, undefined, `${kname}: handle-form mounted in Pass 2 stays undefined after stop`)
+    equal(
+      tornHandle2Immediate,
+      undefined,
+      `${kname}: handle-form mounted in sibling sync watch on stop sees undefined immediately`,
+    )
+    equal(
+      tornHandle2.got.state.value,
+      undefined,
+      `${kname}: handle-form mounted in sibling sync watch stays undefined after stop`,
+    )
     throws(
       () => tornNamed2.got.state.value,
       /no state has run there/,
-      `${kname}: named-form mounted in Pass 2 on stop never captures run 1's stale snapshot`,
+      `${kname}: named-form mounted in sibling sync watch on stop never captures run 1's stale snapshot`,
     )
     equal(tornNamed1.got.state.value.data.n, 1, `${kname}: existing named reader still shows its last snapshot`)
     tornNamed2.scope.stop()
@@ -4606,8 +4614,8 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       1,
       `${kname}: B-1: second reader never shown a run sends by place even while first reader stays mounted (first reader click ignored)`,
     )
-    // Both freshMounted and freshCoMounted have now observed run 2 via Pass 1; after fresh stops and restarts behind
-    // the gate, BOTH must remember run 2 (kills breaking after the first reader in Pass 1).
+    // Both freshMounted and freshCoMounted have now observed run 2 via the shared subscriber; after fresh stops and
+    // restarts behind the gate, BOTH must remember run 2 (kills breaking after the first reader in syncEntry).
     await sys.send(ph, { type: 'KEYS', keys: ['k1'] })
     hold()
     const addCoFresh3P = sys.send(ph, { type: 'KEYS', keys: ['k1', 'fresh'] })
@@ -4620,7 +4628,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     equal(
       freshCoMounted.got.state.value?.data.n,
       0,
-      `${kname}: Pass 1 updated every co-mounted reader to run 2 so neither sends by place to run 3`,
+      `${kname}: shared subscriber updated every co-mounted reader to run 2 so neither sends by place to run 3`,
     )
     freshCoMounted.scope.stop()
 
@@ -4856,6 +4864,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       const reHostH = rawSys.start('reHost', syncRestartHost)
       const reAH = rawSys.start('reA', itemDef)
       const reCH = rawSys.start('reC', itemDef)
+      const reEmptyH = rawSys.start('', itemDef)
       const reHostM = reMount(() => reUseState('reHost'))
       const reB1 = reMount(() => reUseState(() => reHostM.got.child('one')))
       const target1 = ref(reAH)
@@ -4863,6 +4872,9 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       let freshA
       let mode = 'dispose'
       let stopTarget
+      let stoppedNamedBound
+      let stoppedHandleScope
+      let stoppedHandleBound
       let threwCount = 0
 
       reHostM.scope.run(() => {
@@ -4871,11 +4883,18 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
           (ver) => {
             if (ver === 2 && mode === 'dispose') target1.value = reHostM.got.child('one')
             if (ver === 3 && mode === 'redirect') target1.value = reHostM.got.child('one')
-            if (ver === 4 && mode === 'stopMount') {
+            if (ver === 4 && mode === 'redirectBack') target1.value = reHostM.got.child('one')
+            if (ver === 5 && mode === 'stopMount') {
               stopTarget = effectScope()
-              stopTarget.run(() => reApp.runWithContext(() => reUseState('reHost/one')))
+              stoppedNamedBound = stopTarget.run(() => reApp.runWithContext(() => reUseState('reHost/one')))
             }
-            if (ver === 5 && mode === 'throwMount') {
+            if (ver === 6 && mode === 'stopHandleMount') {
+              stoppedHandleScope = effectScope()
+              stoppedHandleBound = stoppedHandleScope.run(() =>
+                reApp.runWithContext(() => reUseState(() => reHostM.got.child('one'))),
+              )
+            }
+            if (ver === 7 && mode === 'throwMount') {
               const s = effectScope()
               try {
                 s.run(() => reApp.runWithContext(() => reUseState('reHost/one')))
@@ -4901,11 +4920,19 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
               target1.value = reCH
               void h2.got.state.value
             }
-            if (ver === 4 && mode === 'stopMount') {
-              // Stopping a fresh scope mounted during applyEntry must not leak
+            if (ver === 4 && mode === 'redirectBack') {
+              target1.value = reAH
+              void h3.got.state.value
+            }
+            if (ver === 5 && mode === 'stopMount') {
+              // Stopping a fresh named scope mounted during syncEntry must not leak subscriptions or watchers
               stopTarget?.stop()
             }
-            if (ver === 5 && mode === 'throwMount') {
+            if (ver === 6 && mode === 'stopHandleMount') {
+              // Stopping a fresh handle-form scope during initial syncEntry must record reHost/one (not '')
+              stoppedHandleScope?.stop()
+            }
+            if (ver === 7 && mode === 'throwMount') {
               throw new Error('watcher boom')
             }
           },
@@ -4930,24 +4957,91 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       )
       freshA.scope.stop()
 
-      // (ii) Re-entrant redirect during switchTo
+      // (ii) Re-entrant redirect A -> B -> C during switchTo (kills removing `|| gen !== switchGen`)
       mode = 'redirect'
       target1.value = reAH
       const h2 = reMount(() => reUseState(() => target1.value))
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 3 })
-      await h2.got.send({ type: 'INC' })
-      equal(rawSys.read(reCH)?.data.n, 1, `${kname}: re-entrant redirect during switchTo stays on inner target reC`)
+      await rawSys.send(reCH, { type: 'INC' })
+      equal(
+        h2.got.state.value?.data.n,
+        1,
+        `${kname}: re-entrant A -> B -> C keeps state attached to inner target reC (kills removing gen check)`,
+      )
       h2.scope.stop()
+      await h2.got.send({ type: 'INC' })
+      equal(
+        rawSys.read(reCH)?.data.n,
+        2,
+        `${kname}: disposing h2 after A -> B -> C freezes reC + reC run (never clobbered by B)`,
+      )
 
-      // (iii-a) Stopping the mounting scope inside applyEntry during named useState
-      mode = 'stopMount'
+      // (ii-b) Re-entrant redirect A -> B -> A during switchTo (kills omitting `switchGen += 1` on same-ref fast return)
+      mode = 'redirectBack'
+      target1.value = reAH
+      const h3 = reMount(() => reUseState(() => target1.value))
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 4 })
-      equal(stopTarget?.active, false, `${kname}: mounting scope was stopped mid-applyEntry`)
+      await rawSys.send(reAH, { type: 'INC' })
+      equal(
+        h3.got.state.value?.data.n,
+        3,
+        `${kname}: re-entrant A -> B -> A invalidates outer switchTo(B) and keeps h3 attached to reA`,
+      )
+      h3.scope.stop()
 
-      // (iii-b) Throwing watcher inside applyEntry during named useState
-      mode = 'throwMount'
+      // (iii-a) Stopping the mounting scope inside syncEntry during named useState must not leak a watcher on box
+      mode = 'stopMount'
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 5 })
-      equal(threwCount, 1, `${kname}: throwing watcher during applyEntry unwound cleanly`)
+      equal(stopTarget?.active, false, `${kname}: mounting named scope was stopped mid-syncEntry`)
+      equal(stoppedNamedBound.state.value.data.ver, 5, `${kname}: stopped named binding captured ver 5`)
+
+      // Stop reHost/one (freezing ver 5's mirror) then restart at ver 6 (creating a new mirror and firing box watch):
+      // stoppedNamedBound must stay frozen at ver 5 (no leaked unscoped watch on attached.box).
+      // (iii-b) Simultaneously test stopping a fresh handle-form scope during initial syncEntry records reHost/one (not '').
+      await rawSys.send(reHostH, { type: 'SET', show: false, ver: 5 })
+      mode = 'stopHandleMount'
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 6 })
+      equal(stoppedHandleScope?.active, false, `${kname}: mounting handle scope was stopped mid-syncEntry`)
+      equal(
+        stoppedNamedBound.state.value.data.ver,
+        5,
+        `${kname}: named binding stopped mid-reading leaked no unscoped watch (stays frozen at ver 5, not ver 6)`,
+      )
+      await stoppedHandleBound.send({ type: 'INC' })
+      equal(
+        rawSys.read(reEmptyH)?.data.n,
+        0,
+        `${kname}: handle-form stopped during initial syncEntry never falls back to empty-string address ''`,
+      )
+      equal(
+        rawSys.read(reHostM.got.child('one'))?.data.n,
+        1,
+        `${kname}: handle-form stopped during initial syncEntry recorded reHost/one and its shown run`,
+      )
+
+      // (iii-c) Mounting named-form and handle-form bindings inside an already-inactive EffectScope leaks nothing
+      // and records the target address + shown run instead of ''
+      const deadScope = effectScope()
+      let deadHandle
+      let deadNamed
+      deadScope.run(() => {
+        deadScope.stop()
+        deadHandle = reApp.runWithContext(() => reUseState(() => reAH))
+        deadNamed = reApp.runWithContext(() => reUseState('reA'))
+      })
+      await deadHandle.send({ type: 'INC' })
+      equal(rawSys.read(reAH)?.data.n, 4, `${kname}: handle-form mounted in inactive scope sends to reA, not ''`)
+      equal(rawSys.read(reEmptyH)?.data.n, 0, `${kname}: inactive-scope handle-form leaves '' untouched`)
+      equal(
+        deadNamed.state.value.data.n,
+        3,
+        `${kname}: named-form mounted in inactive scope keeps initial snapshot frozen`,
+      )
+
+      // (iii-d) Throwing watcher inside syncEntry during named useState
+      mode = 'throwMount'
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 7 })
+      equal(threwCount, 1, `${kname}: throwing watcher during syncEntry unwound cleanly`)
 
       reB1.scope.stop()
       reHostM.scope.stop()
@@ -4957,6 +5051,114 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         reTraces.filter((tr) => tr.about === 'ignored'),
         [],
         `${kname}: zero ended-run traces in re-entrancy scenarios`,
+      )
+    }
+
+    // 3e. syncEntry in reading() must advance existing readers' runs BEFORE firing their sync watchers:
+    // if an existing reader R1 was mounted while stopped, sees run 1 via another reader R2's reading(), and R1's sync
+    // watcher throws (aborting system.subscribe before it reaches seHost/one), R1 still remembers run 1.
+    {
+      let seHeld = false
+      let seCommit = 0
+      let seDurable = 0
+      const seWatchers = new Set()
+      const seStore = {
+        watermark: true,
+        step(run) {
+          let okStep = false
+          try {
+            run((fn) => fn())
+            okStep = true
+          } finally {
+            if (okStep && seHeld) seCommit += 1
+          }
+          return { kind: 'committed', commit: seCommit }
+        },
+        committed: () => seCommit,
+        durable: () => seDurable,
+        watch: (w) => {
+          seWatchers.add(w)
+          return () => void seWatchers.delete(w)
+        },
+      }
+      const seFaults = []
+      const seSys = makeSys({
+        clock: manualClock(),
+        store: seStore,
+        onFault: (err) => void seFaults.push(err),
+      })
+      t.after(() => seSys.close())
+      const seApp = createApp({ render: () => null })
+      const { provide: seProvide, useState: seUseState } = vueBinding()
+      seProvide(seApp, seSys)
+      const seMount = (read) => {
+        const scope = effectScope()
+        t.after(() => scope.stop())
+        const got = scope.run(() => seApp.runWithContext(read))
+        return { got, scope }
+      }
+      const seHostDef = state()({
+        data: { ver: 0 },
+        initial: 'off',
+        states: {
+          off: {},
+          on: {
+            starts: (start) => ({
+              one: start({
+                from: ['ver'],
+                args: (d) => ({ ver: d.ver }),
+                state: syncRestartChild,
+              }),
+            }),
+          },
+        },
+        on: { SET: (e) => ({ at: e.show ? 'on' : 'off', data: { ver: e.ver } }) },
+      })
+      const seH = seSys.start('seHost', seHostDef)
+      const seTop = seMount(() => seUseState('seHost'))
+      const seR1 = seMount(() => seUseState(() => seTop.got.child('one')))
+      let seR1Threw = false
+      seR1.scope.run(() => {
+        watch(
+          () => seR1.got.state.value?.data.ver,
+          (ver) => {
+            if (ver === 1) {
+              seR1Threw = true
+              throw new Error('R1 watcher boom after seeing run 1')
+            }
+          },
+          { flush: 'sync' },
+        )
+      })
+      seTop.scope.run(() => {
+        watch(
+          () => seTop.got.state.value.data.ver,
+          (ver) => {
+            // Uncaught throw from R1's sync watcher inside reading()'s syncEntry aborts reading()'s
+            // system.subscribe loop before it reaches 'seHost/one' (caught by host and routed to onFault).
+            if (ver === 1) seMount(() => seUseState('seHost/one'))
+          },
+          { flush: 'sync' },
+        )
+      })
+      await seSys.send(seH, { type: 'SET', show: true, ver: 1 })
+      equal(seR1Threw, true, `${kname}: R1 observed run 1 and threw inside reading()'s syncEntry`)
+      equal(seFaults.length, 1, `${kname}: R1's uncaught throw aborted system.subscribe via onFault`)
+      equal(seR1.got.state.value?.data.ver, 1, `${kname}: R1 was shown run 1`)
+      await seSys.send(seH, { type: 'SET', show: false, ver: 1 })
+      equal(seR1.got.state.value, undefined, `${kname}: seHost/one stopped`)
+      seHeld = true
+      const startRun2P = seSys.send(seH, { type: 'SET', show: true, ver: 2 })
+      const staleR1P = seR1.got.send({ type: 'INC' })
+      seHeld = false
+      seDurable = seCommit
+      for (const w of seWatchers) w.durable(seDurable)
+      await startRun2P
+      await staleR1P
+      equal(
+        seSys.read(seTop.got.child('one'))?.data.n,
+        0,
+        `${kname}: R1 remembered run 1 even though its sync watcher aborted system.subscribe (did not send by place to run 2)`,
       )
     }
 
