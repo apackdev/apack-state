@@ -3581,94 +3581,108 @@ test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.
         equal(typeof failure.error.message, 'string')
       },
     ],
-    [
-      'C-4: Error with non-string message (5 then second) and mutating name (N1 then N2) reads each once',
-      () => {
-        let nameReads = 0
-        let msgReads = 0
-        const err = new Error('initial')
-        Object.defineProperty(err, 'name', {
-          get() {
-            nameReads += 1
-            return nameReads === 1 ? 'N1' : 'N2'
+    ...(() => {
+      const counts = { name: 0, msg: 0 }
+      return [
+        [
+          'C-4: Error with non-string message (5 then second) and mutating name (N1 then N2) reads each once',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            const err = new Error('initial')
+            Object.defineProperty(err, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'N1' : 'N2'
+              },
+              configurable: true,
+            })
+            Object.defineProperty(err, 'message', {
+              get() {
+                counts.msg += 1
+                return counts.msg === 1 ? 5 : 'second'
+              },
+              configurable: true,
+            })
+            throw err
           },
-          configurable: true,
-        })
-        Object.defineProperty(err, 'message', {
-          get() {
-            msgReads += 1
-            return msgReads === 1 ? 5 : 'second'
+          (failure) => {
+            equal(counts.name, 1)
+            equal(counts.msg, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'N1')
+            equal(failure.error.message, '')
+            equal(failure.error.stack, undefined)
+            equal(failure.message, 'N1: 5')
           },
-          configurable: true,
-        })
-        throw err
-      },
-      (failure) => {
-        equal(failure.kind, 'failed')
-        equal(failure.error.name, 'N1')
-        equal(failure.error.message, '')
-        equal(failure.message, 'N1: 5')
-      },
-    ],
-    [
-      'C-4: Error whose first message read throws and name mutates reads each once',
-      () => {
-        let nameReads = 0
-        let msgReads = 0
-        const err = new Error('initial')
-        Object.defineProperty(err, 'name', {
-          get() {
-            nameReads += 1
-            return nameReads === 1 ? 'N1' : 'N2'
+        ],
+        [
+          'C-4: Error whose first message read throws and name mutates reads each once',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            const err = new Error('initial')
+            Object.defineProperty(err, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'N1' : 'N2'
+              },
+              configurable: true,
+            })
+            Object.defineProperty(err, 'message', {
+              get() {
+                counts.msg += 1
+                if (counts.msg === 1) throw new Error('msg boom')
+                return 'second'
+              },
+              configurable: true,
+            })
+            throw err
           },
-          configurable: true,
-        })
-        Object.defineProperty(err, 'message', {
-          get() {
-            msgReads += 1
-            if (msgReads === 1) throw new Error('msg boom')
-            return 'second'
+          (failure) => {
+            equal(counts.name, 1)
+            equal(counts.msg, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'N1')
+            equal(failure.error.message, '')
+            equal(failure.error.stack, undefined)
+            equal(failure.message, 'N1')
           },
-          configurable: true,
-        })
-        throw err
-      },
-      (failure) => {
-        equal(failure.kind, 'failed')
-        equal(failure.error.name, 'N1')
-        equal(failure.error.message, '')
-        equal(failure.message, 'N1')
-      },
-    ],
-    [
-      'C-4: Error whose message returns itself does not re-read name or message',
-      () => {
-        let nameReads = 0
-        let msgReads = 0
-        const err = new Error('initial')
-        Object.defineProperty(err, 'name', {
-          get() {
-            nameReads += 1
-            return nameReads === 1 ? 'SelfErr' : 'N2'
+        ],
+        [
+          'C-4: Error whose message returns itself does not re-read name or message',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            const err = new Error('initial')
+            Object.defineProperty(err, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'SelfErr' : 'N2'
+              },
+              configurable: true,
+            })
+            Object.defineProperty(err, 'message', {
+              get() {
+                counts.msg += 1
+                return counts.msg === 1 ? err : 'second'
+              },
+              configurable: true,
+            })
+            throw err
           },
-          configurable: true,
-        })
-        Object.defineProperty(err, 'message', {
-          get() {
-            msgReads += 1
-            return msgReads === 1 ? err : 'second'
+          (failure) => {
+            equal(counts.name, 1)
+            equal(counts.msg, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'SelfErr')
+            equal(failure.error.message, '')
+            equal(failure.error.stack, undefined)
+            equal(failure.message, 'SelfErr: [Circular]')
           },
-          configurable: true,
-        })
-        throw err
-      },
-      (failure) => {
-        equal(failure.kind, 'failed')
-        equal(failure.error.name, 'SelfErr')
-        equal(failure.error.message, '')
-        equal(failure.message, 'SelfErr: [Circular]')
-      },
-    ],
+        ],
+      ]
+    })(),
     [
       'thrown cyclic plain object becomes { name: Thrown, message }',
       () => {

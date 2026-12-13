@@ -55,7 +55,7 @@ import {
   type WorkFailure,
   type WorkOutcome,
 } from '../contract/index.ts'
-import { compile, type Declaration, type Node, nothingOf, type Sort } from './definition.ts'
+import { compile, type Declaration, isCompiledDef, type Node, nothingOf, type Sort } from './definition.ts'
 import { gate } from './gate.ts'
 import { ascending, drop, each, empty, get, isMap, type Key, type PMap, put } from './map.ts'
 import { freeze, lists, plain, Refused, table, thenable } from './value.ts'
@@ -3771,7 +3771,7 @@ const snapshot = (config: Config): Readonly<Record<string, Value>> => {
  * it reaches, once. A map counts its entries and not the nodes it keeps them in, which depend on how keys hash.
  */
 const sizeOf = (value: unknown, seen: Set<object>): number => {
-  if (value === null || typeof value !== 'object' || seen.has(value) || defined(value)) return 0
+  if (value === null || typeof value !== 'object' || seen.has(value) || defined(value) || isCompiledDef(value)) return 0
   seen.add(value)
   let size = 0
   if (isMap(value)) {

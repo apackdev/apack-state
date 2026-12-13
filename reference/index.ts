@@ -66,8 +66,6 @@ interface Running {
   /** Which run of the address this is. */
   readonly run: number
   readonly def: Def
-  /** Each state's declared field names, read once when the definition was checked at start. */
-  readonly fields: ReadonlyMap<Def, readonly string[]>
   readonly path: readonly string[]
   readonly entered: readonly number[]
   readonly data: Data
@@ -348,6 +346,8 @@ interface Working {
   readonly calling: Calling[]
   /** The reads this step ended to ask again, each as `[entry, name, key]`: they are read at once, and do not wait. */
   readonly again: Set<string>
+  /** Declarations whose reload in `again` left an unbegun key without ending anything live, carried to the next step. */
+  readonly deferredDirty: Map<string, true | readonly string[]>
   /** The last identifier made before this step: what is newer was begun in it, and a reload leaves it be. */
   readonly since: number
   /** The system as the step began: what a circle the step makes changed is told against it. */
@@ -602,7 +602,6 @@ const wrong = (
   writes?: string,
   seen = new Set<Def>(),
   names: Names = { sorts: new Map(), above: new Map() },
-  collected: Map<Def, readonly string[]> = new Map(),
 ): string | undefined => {
   if (!table(def)) return `${where} is not a definition`
   if (decl(def, 'write') !== undefined) {
@@ -612,7 +611,6 @@ const wrong = (
   const called = uncallable(def, where)
   if (called !== undefined) return called
   const fields = fieldsOf(def)
-  collected.set(def, fields)
   for (const field of fields) {
     if (field === '__proto__') return `${where} declares a field named __proto__`
     if (above.includes(field)) return `${where} declares the field ${field}, which a state above it declares`
@@ -644,7 +642,7 @@ const wrong = (
     // A state may start one of its own kind, so a definition is checked once however often it is reached
     if (seen.has(starts.state)) continue
     seen.add(starts.state)
-    const found = wrong(starts.state, [], `${where}'s ${name}`, undefined, seen, undefined, collected)
+    const found = wrong(starts.state, [], `${where}'s ${name}`, undefined, seen)
     if (found !== undefined) return found
   }
   const states = decl(def, 'states')
@@ -658,18 +656,91 @@ const wrong = (
     return `${where} starts in ${initial}, which is not one of its states`
   for (const name of inner) {
     if (name.includes('.') || name === '') return `${where} has a state named \`${name}\``
-    const found = wrong(
-      own(states, name) as Def,
-      [...above, ...fields],
-      `${where}.${name}`,
-      writes,
-      seen,
-      { sorts: names.sorts, above: below },
-      collected,
-    )
+    const found = wrong(own(states, name) as Def, [...above, ...fields], `${where}.${name}`, writes, seen, {
+      sorts: names.sorts,
+      above: below,
+    })
     if (found !== undefined) return found
   }
   return undefined
+}
+
+/** Snapshot copies of definitions read once at `start`, skipped by `sizeOf` just like `defined(def)`. */
+const copiedDefs = new WeakSet<object>()
+
+const copyTable = (value: unknown): unknown => {
+  if (!table(value)) return value
+  const out: Record<string, unknown> = Object.create(null)
+  for (const key of Object.keys(value)) out[key] = value[key]
+  return Object.freeze(out)
+}
+
+const copyEntryTable = (value: unknown, seen: Map<object, Def>, starts: boolean): unknown => {
+  if (!table(value)) return value
+  const out: Record<string, unknown> = Object.create(null)
+  for (const key of Object.keys(value)) {
+    const entry = value[key]
+    if (!table(entry)) {
+      out[key] = entry
+      continue
+    }
+    const copy: Record<string, unknown> = Object.create(null)
+    for (const field of Object.keys(entry)) {
+      const held = entry[field]
+      copy[field] =
+        starts && field === 'state'
+          ? copyDef(held, seen)
+          : field === 'from' && Array.isArray(held)
+            ? Object.freeze(Array.from({ length: held.length }, (_, i) => held[i]))
+            : held
+    }
+    out[key] = Object.freeze(copy)
+  }
+  return Object.freeze(out)
+}
+
+/**
+ * Snapshots a definition's own enumerable tables once at `start` so late-throwing Proxies on `def` or its
+ * declaration tables (`data`, `states`, `arms`, `calls`, `loads`, etc.) are read once inside `checkDef` and never
+ * re-read during `place`, `finish`, or later steps.
+ */
+const copyDef = (def: unknown, seen = new Map<object, Def>()): Def => {
+  if (!table(def)) return def as Def
+  const already = seen.get(def)
+  if (already !== undefined) return already
+  const out: Record<string, unknown> = Object.create(null)
+  seen.set(def, out as Def)
+  copiedDefs.add(out)
+  for (const key of Object.keys(def)) {
+    const value = def[key]
+    if (key === 'on' || key === 'internal' || key === 'data' || key === 'write' || key === 'run') {
+      out[key] = copyTable(value)
+    } else if (
+      key === 'answers' ||
+      key === 'arms' ||
+      key === 'calls' ||
+      key === 'holds' ||
+      key === 'follows' ||
+      key === 'loads'
+    ) {
+      out[key] = copyEntryTable(value, seen, false)
+    } else if (key === 'starts') {
+      out[key] = copyEntryTable(value, seen, true)
+    } else if (key === 'states') {
+      if (!table(value)) {
+        out[key] = value
+      } else {
+        const inner: Record<string, unknown> = Object.create(null)
+        for (const name of Object.keys(value)) inner[name] = copyDef(value[name], seen)
+        out[key] = Object.freeze(inner)
+      }
+    } else if (key === 'postpones' && Array.isArray(value)) {
+      out[key] = Object.freeze(Array.from({ length: value.length }, (_, i) => value[i]))
+    } else {
+      out[key] = value
+    }
+  }
+  return Object.freeze(out) as Def
 }
 
 // ---- Data ----
@@ -860,7 +931,7 @@ const thenable = (value: unknown): boolean =>
 const visible = (r: Running, depth: number): Data => {
   const defs = defsOn(r.def, r.path)
   const data: Record<string, unknown> = {}
-  for (let d = 0; d <= depth; d++) for (const field of must(r.fields.get(must(defs[d])))) data[field] = r.data[field]
+  for (let d = 0; d <= depth; d++) for (const field of fieldsOf(must(defs[d]))) data[field] = r.data[field]
   return Object.freeze(data)
 }
 
@@ -1235,7 +1306,7 @@ const place = (
   const add = (def: Def): void => {
     const depth = defs.length
     defs.push(def)
-    for (const field of must(r.fields.get(def))) {
+    for (const field of fieldsOf(def)) {
       declared.add(field)
       if (depth > keep) touched.add(field)
       const value = lists(give, field) ? give[field] : depth <= keep ? r.data[field] : must(decl(def, 'data'))[field]
@@ -1259,8 +1330,7 @@ const place = (
   if (held !== undefined)
     throw new Refused(`${held.where} is left only by its write's done, and its write has not settled`)
 
-  for (const state of defsOn(r.def, r.path).slice(keep + 1))
-    for (const field of must(r.fields.get(state))) touched.add(field)
+  for (const state of defsOn(r.def, r.path).slice(keep + 1)) for (const field of fieldsOf(state)) touched.add(field)
 
   const entered = r.entered.slice(0, keep + 1)
   while (entered.length < defs.length) entered.push(nextId(w))
@@ -1287,14 +1357,13 @@ const place = (
     def = child
     const into = [...now.path, name as string]
     const fields: Record<string, unknown> = { ...now.data }
-    const defFields = must(r.fields.get(def))
-    for (const field of defFields) {
+    for (const field of fieldsOf(def)) {
       declared.add(field)
       const value = lists(give, field) ? give[field] : must(decl(def, 'data'))[field]
       if (value === given) throw new Refused(`${whereOf(r.ref, into)} is entered without its field ${field}`)
       fields[field] = value
     }
-    w.changes.push({ ref: r.ref, fields: [...defFields], moved: true })
+    w.changes.push({ ref: r.ref, fields: fieldsOf(def), moved: true })
     setRunning(w, { ...now, path: into, entered: [...now.entered, nextId(w)], data: Object.freeze(fields) }, r.ref)
     const move = enter(w, r.ref, into.length)
     if (move !== undefined) moved.push(move)
@@ -1380,7 +1449,7 @@ const make = (w: Working, ref: string, { at, give }: Taken): void => {
   if (at === undefined) {
     const fields = Object.keys(give)
     if (fields.length === 0) return
-    const declared = defsOn(r.def, r.path).flatMap((d) => must(r.fields.get(d)))
+    const declared = defsOn(r.def, r.path).flatMap(fieldsOf)
     const data: Record<string, unknown> = { ...r.data }
     for (const field of fields) {
       if (!declared.includes(field))
@@ -2551,12 +2620,7 @@ const released = (w: Working, id: number, failed: WorkFailure | undefined): void
 /** Who starts a state: an input for an owner, or a state, under whose runs the new one's work is owed. */
 type Starter =
   | { readonly owner: string | undefined }
-  | {
-      readonly starter: string
-      readonly line: readonly number[]
-      readonly owner: string | undefined
-      readonly fields: ReadonlyMap<Def, readonly string[]>
-    }
+  | { readonly starter: string; readonly line: readonly number[]; readonly owner: string | undefined }
 
 /**
  * A running state that `ref` is under, or that is under `ref`: the two would share addresses. Every state runs
@@ -2565,9 +2629,10 @@ type Starter =
 const shares = (w: Working, ref: string): string | undefined =>
   Object.keys(w.cfg.running).find((other) => ref.startsWith(`${other}/`) || other.startsWith(`${ref}/`))
 
-const checkDef = (state: Def, ref: string, fields: Map<Def, readonly string[]>): string | undefined => {
+const checkDef = (state: Def, ref: string): Def | string => {
   try {
-    return wrong(state, [], ref, undefined, new Set(), undefined, fields)
+    const copied = copyDef(state)
+    return wrong(copied, [], ref) ?? copied
   } catch (error) {
     return `${ref} could not be read: ${textOf(error)}`
   }
@@ -2576,8 +2641,8 @@ const checkDef = (state: Def, ref: string, fields: Map<Def, readonly string[]>):
 const start = (w: Working, ref: string, state: Def, give: Data, by: Starter, givenIsTable: boolean): void => {
   const draining = w.cfg.stopping.some((stopping) => stopping.owner !== undefined && stopping.owner === by.owner)
   const shared = 'starter' in by ? undefined : shares(w, ref)
-  const fields: ReadonlyMap<Def, readonly string[]> = 'starter' in by ? by.fields : new Map()
-  const problem =
+  let resolved: Def = state
+  let problem =
     w.cfg.running[ref] !== undefined
       ? `${ref}: a state runs there already`
       : shared !== undefined
@@ -2589,9 +2654,12 @@ const start = (w: Working, ref: string, state: Def, give: Data, by: Starter, giv
             ? `${ref} was not built by define`
             : !givenIsTable
               ? `${ref} is given what is not its fields`
-              : 'starter' in by
-                ? undefined
-                : checkDef(state, ref, fields as Map<Def, readonly string[]>)
+              : undefined
+  if (problem === undefined && !('starter' in by)) {
+    const checked = checkDef(state, ref)
+    if (typeof checked === 'string') problem = checked
+    else resolved = checked
+  }
   if (problem !== undefined) {
     w.handled.push({ ref, kind: 'start', name: 'start', outcome: 'refused' })
     return defect(w, `${problem}, so nothing was started`, { ref, inStep: true })
@@ -2601,8 +2669,7 @@ const start = (w: Working, ref: string, state: Def, give: Data, by: Starter, giv
     const starting: Running = {
       ref,
       run,
-      def: state,
-      fields,
+      def: resolved,
       path: [],
       entered: [],
       data: Object.freeze({}),
@@ -2784,7 +2851,7 @@ const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl 
   } catch (error) {
     unasked(w, d, where, error)
     threw?.()
-    return setDecl(w, d, { values })
+    return setDecl(w, d, { values, dirty: true })
   }
 }
 
@@ -2872,14 +2939,7 @@ const begin = (w: Working, d: Decl, item: Wanted[number]): void => {
   if (d.kind === 'starts') {
     const ref = childRef(d.ref, d.name, item.key)
     const there = w.cfg.running[ref]?.run
-    start(
-      w,
-      ref,
-      (declared as Starts).state,
-      item.args as Data,
-      { starter: d.ref, line: r.line, owner: r.owner, fields: r.fields },
-      true,
-    )
+    start(w, ref, (declared as Starts).state, item.args as Data, { starter: d.ref, line: r.line, owner: r.owner }, true)
     const child = w.cfg.running[ref]
     // One that could not be started is not asked for again until what it is asked from changes
     // One that ran there already is another's: what another declaration of this state started, or an input
@@ -2933,8 +2993,22 @@ const end = (w: Working, d: Decl, live: Live): void => {
  * reload, for `begin` to start anew. `end` ends what is no longer asked for. Each is done only when the one
  * before it has nothing left and the step has nothing queued, so a key a later handler restores was never ended.
  */
+const declId = (d: Decl): string => JSON.stringify([d.entry, d.kind, d.name])
+
+const addDeferred = (w: Working, d: Decl, key?: string): void => {
+  const id = declId(d)
+  const prev = w.deferredDirty.get(id)
+  if (prev === true) return
+  if (key === undefined) {
+    w.deferredDirty.set(id, true)
+    return
+  }
+  w.deferredDirty.set(id, prev === undefined ? [key] : prev.includes(key) ? prev : [...prev, key])
+}
+
 const reconcile = (w: Working, phase: 'begin' | 'again' | 'end'): boolean => {
   let did = false
+  if (phase === 'begin') w.deferredDirty.clear()
   if (phase === 'again') {
     // Each read is asked again once for what was asked of it, however many handlers asked
     const asked = new Set<string>()
@@ -2949,13 +3023,23 @@ const reconcile = (w: Working, phase: 'begin' | 'again' | 'end'): boolean => {
       const d = key === undefined ? evaluate(w, found, true, threw) : askAgain(w, found, key, threw)
       // One that could not be asked goes on as it was, which is not launched again
       if (!went) continue
+      let endedAny = false
       for (const live of d.live) {
         // What this step launched, and what waits for a slot, has not begun to run, so it reads what a reload would
         if ((key !== undefined && live.key !== key) || live.id > w.since) continue
         if (w.cfg.waiting.some((one) => one.id === live.id)) continue
         w.again.add(JSON.stringify([d.entry, d.name, live.key]))
         end(w, d, live)
+        endedAny = true
         did = true
+      }
+      if (!endedAny) {
+        if (key !== undefined) {
+          if (d.wanted.some((item) => item.key === key) && !d.live.some((live) => live.key === key))
+            addDeferred(w, d, key)
+        } else if (d.wanted.some((item) => !d.live.some((live) => live.key === item.key))) {
+          addDeferred(w, d)
+        }
       }
     }
   }
@@ -3368,6 +3452,7 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
     reloads: [...cfg.reloads],
     calling: [],
     again: new Set(),
+    deferredDirty: new Map(),
     since: cfg.ids,
     begun: cfg,
     doing: undefined,
@@ -3502,8 +3587,15 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
     // step left owed included: that waits for the next step.
     if (w.halted || w.refusing || w.handled.length === 0) break
     if (!reconcile(w, 'begin') && !reconcile(w, 'again') && !reconcile(w, 'end')) {
-      if (w.cfg.decls.some((d) => d.dirty !== undefined))
-        w.cfg = { ...w.cfg, decls: w.cfg.decls.map((d) => (d.dirty === undefined ? d : { ...d, dirty: undefined })) }
+      if (w.cfg.decls.some((d) => d.dirty !== w.deferredDirty.get(declId(d)))) {
+        w.cfg = {
+          ...w.cfg,
+          decls: w.cfg.decls.map((d) => {
+            const next = w.deferredDirty.get(declId(d))
+            return d.dirty === next ? d : { ...d, dirty: next }
+          }),
+        }
+      }
       break
     }
   }
@@ -3524,7 +3616,15 @@ const snapshot = (config: Config): Readonly<Record<string, Value>> => {
 
 /** How much a value keeps: each field of each plain object and each place of each list it reaches, once. */
 const sizeOf = (value: unknown, seen: Set<object>): number => {
-  if (value === null || typeof value !== 'object' || seen.has(value) || defined(value) || !plain(value)) return 0
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    seen.has(value) ||
+    defined(value) ||
+    copiedDefs.has(value) ||
+    !plain(value)
+  )
+    return 0
   seen.add(value)
   let size = 0
   for (const key of Reflect.ownKeys(value)) {

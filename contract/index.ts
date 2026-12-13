@@ -626,13 +626,13 @@ const isExtensible = (value: object): boolean => {
 }
 
 const errorText = (error: unknown): string => {
-  if (error instanceof Error) {
-    try {
+  try {
+    if (error instanceof Error) {
       const m: unknown = error.message
       if (typeof m === 'string') return m
-    } catch {
-      return '[unprintable]'
     }
+  } catch {
+    // Proxy prototype/message trap threw
   }
   try {
     return String(error)

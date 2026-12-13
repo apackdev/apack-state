@@ -171,6 +171,41 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
     }
   }
 
+  const nativeStackGet = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get
+  const nativeStackStr = nativeStackGet === undefined ? '' : Function.prototype.toString.call(nativeStackGet)
+
+  const isDataField = (obj: object, key: string): boolean => {
+    try {
+      let cur: object | null = obj
+      for (let d = 0; cur !== null && d < 64; d++) {
+        const desc = Object.getOwnPropertyDescriptor(cur, key)
+        if (desc !== undefined) return 'value' in desc
+        cur = Object.getPrototypeOf(cur)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const isNativeStackGetter = (obj: object): boolean => {
+    try {
+      let cur: object | null = obj
+      for (let d = 0; cur !== null && d < 64; d++) {
+        const desc = Object.getOwnPropertyDescriptor(cur, 'stack')
+        if (desc !== undefined) {
+          if (desc.get === undefined) return false
+          if (desc.get === nativeStackGet) return true
+          return nativeStackStr !== '' && Function.prototype.toString.call(desc.get) === nativeStackStr
+        }
+        cur = Object.getPrototypeOf(cur)
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+
   const normaliseError = (
     thrown: unknown,
     seen = new Set<object>(),
@@ -210,11 +245,13 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         } catch {
           // ignore throwing message getter
         }
-        try {
-          const s: unknown = thrown.stack
-          if (typeof s === 'string') stack = s
-        } catch {
-          // ignore throwing stack getter
+        if ((isDataField(thrown, 'name') && isDataField(thrown, 'message')) || !isNativeStackGetter(thrown)) {
+          try {
+            const s: unknown = thrown.stack
+            if (typeof s === 'string') stack = s
+          } catch {
+            // ignore throwing stack getter
+          }
         }
         try {
           const c: unknown = (thrown as { readonly code?: unknown }).code

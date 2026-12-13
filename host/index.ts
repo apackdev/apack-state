@@ -381,6 +381,41 @@ const safeText = (value: unknown): string => {
 
 const MAX_CAUSE_DEPTH = 16
 
+const NATIVE_STACK_GET = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get
+const NATIVE_STACK_STR = NATIVE_STACK_GET === undefined ? '' : Function.prototype.toString.call(NATIVE_STACK_GET)
+
+const isDataField = (obj: object, key: string): boolean => {
+  try {
+    let cur: object | null = obj
+    for (let d = 0; cur !== null && d < 64; d++) {
+      const desc = Object.getOwnPropertyDescriptor(cur, key)
+      if (desc !== undefined) return 'value' in desc
+      cur = Object.getPrototypeOf(cur)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+const isNativeStackGetter = (obj: object): boolean => {
+  try {
+    let cur: object | null = obj
+    for (let d = 0; cur !== null && d < 64; d++) {
+      const desc = Object.getOwnPropertyDescriptor(cur, 'stack')
+      if (desc !== undefined) {
+        if (desc.get === undefined) return false
+        if (desc.get === NATIVE_STACK_GET) return true
+        return NATIVE_STACK_STR !== '' && Function.prototype.toString.call(desc.get) === NATIVE_STACK_STR
+      }
+      cur = Object.getPrototypeOf(cur)
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 /**
  * Makes whatever work threw plain data before the kernel keeps it: an `Error` becomes `{ name, message, stack? }`
  * with `code` where text or number and `cause` made plain the same way; a plain value with no cycle is kept as-is;
@@ -428,11 +463,13 @@ const normaliseThrown = (
       } catch {
         // Ignore throwing getter on error message
       }
-      try {
-        const rawStack: unknown = thrown.stack
-        if (typeof rawStack === 'string') stack = rawStack
-      } catch {
-        // Ignore throwing getter on error stack
+      if ((isDataField(thrown, 'name') && isDataField(thrown, 'message')) || !isNativeStackGetter(thrown)) {
+        try {
+          const rawStack: unknown = thrown.stack
+          if (typeof rawStack === 'string') stack = rawStack
+        } catch {
+          // Ignore throwing getter on error stack
+        }
       }
       try {
         const rawCode: unknown = (thrown as { readonly code?: unknown }).code

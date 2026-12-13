@@ -2283,6 +2283,36 @@ export const data: readonly Case[] = [
           equal(cb.read('s')?.data['n'], 1, `C-1 N=${N}: accepted start updates n to 1`)
         }
       }
+      // C-1 errorText safety: throwing a Proxy whose getPrototypeOf throws inside ownKeys must still throw TypeError from define()
+      {
+        const hostileErr = new Proxy(
+          {},
+          {
+            getPrototypeOf() {
+              throw new Error('RAW_PROTO_BOOM')
+            },
+          },
+        )
+        let caught: unknown
+        try {
+          define({
+            data: new Proxy(
+              { n: 0 },
+              {
+                ownKeys() {
+                  throw hostileErr
+                },
+              },
+            ),
+          })
+        } catch (err) {
+          caught = err
+        }
+        ok(
+          caught instanceof TypeError && caught.message.includes('could not be read'),
+          `C-1 hostile thrown error from ownKeys throws TypeError: ${String(caught)}`,
+        )
+      }
 
       // 19. C-3: progress updates Proxy returning an endless generator for entries / Symbol.iterator is bounded and refused
       {
@@ -2351,14 +2381,28 @@ export const data: readonly Case[] = [
         )
       }
 
-      // 21. C-8: runtime enforcement of the 5 unconstrained generic union/intersection shapes (T | Date, T | Map | null, (T | Date)[], T & { d: Date }, ask args: T | Date)
+      // 21. C-8: runtime enforcement of the 5 unconstrained generic union/intersection shapes (state data changes for the 4 state-data shapes, plus ask args)
       {
+        let handlerRan = 0
         const genState = define({
           data: { cur: null as unknown, xs: [] as unknown[], x: null as unknown },
           on: {
-            SET_CUR: (e) => ({ data: { cur: (e as unknown as { v: unknown }).v } }),
-            SET_XS: (e) => ({ data: { xs: (e as unknown as { v: unknown }).v } }),
-            SET_X: (e) => ({ data: { x: (e as unknown as { v: unknown }).v } }),
+            SET_CUR_DATE: () => {
+              handlerRan += 1
+              return { data: { cur: new Date(0) } }
+            },
+            SET_CUR_MAP: () => {
+              handlerRan += 1
+              return { data: { cur: new Map() } }
+            },
+            SET_XS_DATE: () => {
+              handlerRan += 1
+              return { data: { xs: [new Date(0)] } }
+            },
+            SET_X_DATE: () => {
+              handlerRan += 1
+              return { data: { x: { ok: 1, d: new Date(0) } } }
+            },
           },
           answers: {
             F: () => 1,
@@ -2367,30 +2411,10 @@ export const data: readonly Case[] = [
         const gb = bench(kernel)
         gb.start('gs', genState)
         const shapeCases: readonly [string, () => ReturnType<typeof gb.step>, string, string][] = [
-          [
-            'T | Date',
-            () => gb.step({ kind: 'event', to: 'gs', event: { type: 'SET_CUR', v: new Date(0) } as never }),
-            'event.v',
-            'not plain data (Date)',
-          ],
-          [
-            'T | Map<string, number> | null',
-            () => gb.step({ kind: 'event', to: 'gs', event: { type: 'SET_CUR', v: new Map() } as never }),
-            'event.v',
-            'not plain data (Map)',
-          ],
-          [
-            '(T | Date)[]',
-            () => gb.step({ kind: 'event', to: 'gs', event: { type: 'SET_XS', v: [new Date(0)] } as never }),
-            'event.v[0]',
-            'not plain data (Date)',
-          ],
-          [
-            'T & { d: Date }',
-            () => gb.step({ kind: 'event', to: 'gs', event: { type: 'SET_X', v: { ok: 1, d: new Date(0) } } as never }),
-            'event.v.d',
-            'not plain data (Date)',
-          ],
+          ['T | Date', () => gb.event('gs', 'SET_CUR_DATE'), 'data.cur', 'not plain data (Date)'],
+          ['T | Map<string, number> | null', () => gb.event('gs', 'SET_CUR_MAP'), 'data.cur', 'not plain data (Map)'],
+          ['(T | Date)[]', () => gb.event('gs', 'SET_XS_DATE'), 'data.xs[0]', 'not plain data (Date)'],
+          ['T & { d: Date }', () => gb.event('gs', 'SET_X_DATE'), 'data.x.d', 'not plain data (Date)'],
           ['ask args: T | Date', () => gb.ask('gs', 'F', 'c8-ask', new Date(0)), 'args', 'not plain data (Date)'],
         ]
         for (const [label, runCase, pathPart, kindPart] of shapeCases) {
@@ -2401,6 +2425,7 @@ export const data: readonly Case[] = [
             `C-8 ${label}: refused with path and kind: ${d.message}`,
           )
         }
+        equal(handlerRan, 4, 'C-8: all 4 state-data handlers actually executed and had their returned data refused')
       }
     },
   },
