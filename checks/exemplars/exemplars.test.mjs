@@ -581,6 +581,68 @@ test('the host the exemplars run on normalises non-plain, cyclic, and hostile th
             equal(f.message, 'proto-m1')
           },
         ],
+        [
+          'C-4: cross-realm Error with mutating getters reads name and message once without triggering cross-realm native stack',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            const err = vm.runInNewContext('new Error("x")')
+            Object.defineProperty(err, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'CrossN1' : 'CrossN2'
+              },
+              configurable: true,
+            })
+            Object.defineProperty(err, 'message', {
+              get() {
+                counts.msg += 1
+                return counts.msg === 1 ? 'cross-m1' : 'cross-m2'
+              },
+              configurable: true,
+            })
+            throw err
+          },
+          (f) => {
+            equal(counts.name, 1)
+            equal(counts.msg, 1)
+            equal(f.kind, 'failed')
+            equal(f.error.name, 'CrossN1')
+            equal(f.error.message, 'cross-m1')
+            equal(f.error.stack, undefined)
+            equal(f.message, 'cross-m1')
+          },
+        ],
+        [
+          'C-4: Error with empty name and non-string message formats summary without leading colon',
+          () => {
+            const err = new Error('ignored')
+            Object.defineProperty(err, 'name', { value: '', configurable: true })
+            Object.defineProperty(err, 'message', { value: 5, configurable: true })
+            throw err
+          },
+          (f) => {
+            equal(f.kind, 'failed')
+            equal(f.error.name, '')
+            equal(f.error.message, '')
+            equal(f.message, '5')
+          },
+        ],
+        [
+          'C-4: Error with non-empty name and non-string message whose stringification is empty formats summary as name',
+          () => {
+            const err = new Error('ignored')
+            Object.defineProperty(err, 'name', { value: 'EmptyMsgErr', configurable: true })
+            Object.defineProperty(err, 'message', { value: { toString: () => '' }, configurable: true })
+            throw err
+          },
+          (f) => {
+            equal(f.kind, 'failed')
+            equal(f.error.name, 'EmptyMsgErr')
+            equal(f.error.message, '')
+            equal(f.message, 'EmptyMsgErr')
+          },
+        ],
       ]
     })(),
     [

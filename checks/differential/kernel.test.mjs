@@ -3622,6 +3622,92 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
           }
         },
       ],
+      [
+        'holds.h inner entry',
+        () => {
+          let armed = false
+          const hEntry = new Proxy(
+            { acquire: sharedAcquire, release: sharedRelease },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('HOLD_INNER_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { holds: { h: hEntry } } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'follows.f inner entry',
+        () => {
+          let armed = false
+          const fEntry = new Proxy(
+            { feature: 'feat', view: 'v', updated: sharedUpdated },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('FOLLOW_INNER_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { follows: { f: fEntry } } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'starts.c.state.data inner',
+        () => {
+          let armed = false
+          const childData = new Proxy(
+            { x: 0 },
+            {
+              ownKeys(t) {
+                if (armed) throw new Error('CHILD_DATA_LATE_KEYS')
+                return Reflect.ownKeys(t)
+              },
+              get(t, k, r) {
+                if (armed) throw new Error('CHILD_DATA_LATE_GET')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          const child = define({ data: childData, on: { PING: sharedPing } })
+          return {
+            def: define({
+              data: { n: 0 },
+              on: { PING: sharedPing },
+              starts: {
+                c: {
+                  from: ['n'],
+                  args: (d) => (d.n > 0 ? {} : undefined),
+                  state: child,
+                },
+              },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
     ]
     for (const [label, make] of lateCases) {
       const pairs = [make(), make()]

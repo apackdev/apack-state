@@ -2500,27 +2500,31 @@ export const data: readonly Case[] = [
           `C-1 define(): getOwnPropertyDescriptor TypeError includes cause: ${(descErr as TypeError).message}`,
         )
 
-        let protoCalls = 0
-        const secondProtoProxy = new Proxy(
-          { x: 1 },
-          {
-            getPrototypeOf(t) {
-              if (++protoCalls >= 2) throw new Error('PROTO2_BOOM')
-              return Reflect.getPrototypeOf(t)
+        for (let N = 1; N <= 4; N++) {
+          let protoCalls = 0
+          const nthProtoProxy = new Proxy(
+            { x: 1 },
+            {
+              getPrototypeOf(t) {
+                if (++protoCalls >= N) throw new Error(`PROTO_${N}_BOOM`)
+                return Reflect.getPrototypeOf(t)
+              },
             },
-          },
-        )
-        let protoErr: unknown
-        try {
-          define({ data: { box: secondProtoProxy } })
-        } catch (err) {
-          protoErr = err
+          )
+          let protoErr: unknown
+          try {
+            define({ data: { box: nthProtoProxy } })
+          } catch (err) {
+            protoErr = err
+          }
+          ok(protoErr instanceof TypeError, `C-1 define(): N=${N} getPrototypeOf throw throws TypeError`)
+          if (N >= 2 && N <= 3) {
+            ok(
+              (protoErr as TypeError).message.includes(`PROTO_${N}_BOOM`),
+              `C-1 define(): N=${N} getPrototypeOf TypeError includes cause: ${(protoErr as TypeError).message}`,
+            )
+          }
         }
-        ok(protoErr instanceof TypeError, 'C-1 define(): 2nd getPrototypeOf throw in readThrough throws TypeError')
-        ok(
-          (protoErr as TypeError).message.includes('PROTO2_BOOM'),
-          `C-1 define(): 2nd getPrototypeOf TypeError includes cause: ${(protoErr as TypeError).message}`,
-        )
       }
     },
   },

@@ -1341,7 +1341,7 @@ const place = (
   // What is left is taken down while the state is still on the path it leaves, so that its exits see it there
   leave(w, r.ref, leaving, false)
   setRunning(w, { ...r, path, entered, data: Object.freeze(data), moves: starting ? 0 : r.moves + 1 }, r.ref)
-  dirtyDecls(w, r.ref, Object.keys(give), keep)
+  dirtyDecls(w, r.ref, Object.keys(give))
   const moved: SetupMove[] = []
   for (let depth = keep + 1; depth < defs.length; depth++) {
     const move = enter(w, r.ref, depth)
@@ -1461,7 +1461,7 @@ const make = (w: Working, ref: string, { at, give }: Taken): void => {
       data[field] = value
     }
     setRunning(w, { ...r, data: Object.freeze(data) }, ref)
-    dirtyDecls(w, ref, fields, r.entered.length - 1)
+    dirtyDecls(w, ref, fields)
     w.changes.push({ ref, fields, moved: false })
     return
   }
@@ -2824,14 +2824,10 @@ const unasked = (w: Working, d: Decl, where: string, error: unknown): void =>
  * throws, or gives what cannot be asked for, is a defect: what it has live goes on, and it is not asked again
  * for the same values.
  */
-/** Marks declarations kept at depths `<= keep` on `ref` whose `from` lists any of `fields` as needing re-check. */
-const dirtyDecls = (w: Working, ref: string, fields: readonly string[], keep: number): void => {
-  if (fields.length === 0 || keep < 0) return
-  const r = w.cfg.running[ref]
-  if (r === undefined) return
-  const kept = new Set(r.entered.slice(0, keep + 1))
+/** Marks declarations on `ref` whose `from` lists any of `fields` as needing re-check. */
+const dirtyDecls = (w: Working, ref: string, fields: readonly string[]): void => {
   for (const d of w.cfg.decls) {
-    if (d.ref !== ref || d.dirty === true || !kept.has(d.entry)) continue
+    if (d.ref !== ref || d.dirty === true) continue
     const from = declarationOf(w, d).declared.from
     if (from !== undefined && from.some((f) => fields.includes(f))) setDecl(w, d, { dirty: true })
   }
