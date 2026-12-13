@@ -59,14 +59,26 @@ export interface Hold {
     report a defect, create the `HoldEntry` in `status: 'failed'` (with `failure` set and `hasArgs: false`), record
     `hold.id` in `Working.enteredHolds`, and emit `{ kind: 'dropHold', hold: id, reason: 'failed', failure }` so `use`
     rejects with `HOLD_FAILED` rather than `HOLD_UNKNOWN` and a later valid data change can recover the hold.
-  - Inside the `drain` / `reconcile` loop of a step (`reference/index.ts:3426-3432`): reconcile holds ONLY for states
-    whose `data` changed since the hold's `args` was last evaluated (checked by tracking whether the state's data
-    changed in the current step / iteration). This prevents a throwing `args` from spamming a defect on every unrelated
-    step in the system (`reconcile.args-that-throw`), and avoids re-evaluating holds on untouched states.
-  - If `args(data)` throws or returns non-plain/cycle/thenable during reconciliation, report one defect for that change
-    and leave the hold's existing status and `args` untouched.
+  - Inside the `drain` / `reconcile` loop of a step (`reference/index.ts:3426-3432`): reconcile a hold ONLY when
+    `r.data !== hold.lastData` (an O(1) reference check against the frozen `r.data` object persisted on `HoldEntry` in
+    `Cfg`, updated whenever `hold.args(r.data)` is evaluated). Persisting `lastData` in `Cfg` solves two problems at
+    once:
+    1. **Budget-halted steps (`w.halted === true`):** if step 1 mutates `r.data` and hits `limits.budget` before
+       `reconcile` runs (`reference/index.ts:3430`), `hold.lastData` still points to pre-step `r.data`, so step 2 sees
+       `r.data !== hold.lastData` and finishes the owed hold reconciliation (matching `starts`/`follows`/`loads`).
+    2. **Throwing `args` (`reconcile.args-that-throw`):** once `reconcile` evaluates a throwing or non-plain
+       `args(r.data)`, it updates `hold.lastData = r.data`, reports one defect, and leaves the hold's existing status
+       and `args` untouched — so subsequent unrelated steps that do not change `r.data` never re-throw or spam defects.
   - Compare `nextArgs` against the hold's current target (`hasPending ? pendingArgs : args` when `hasArgs`, otherwise
     always changed) using the kernel's structural equality `same`.
+- **Same-step `launch` vs hold-reconciliation ordering:** Because `enter()`, `dispatch()`, and `launchAnswer()` emit
+  `launch` outputs before the post-`drain` `reconcile` loop (`reference/index.ts:1175, 1449, 2015, 3426-3432`) and
+  `host/`'s default `direct` `Calls` runs `work` synchronously inside `act(launch)` (`host/index.ts:468-475,
+  1061-1064`), `host/` applies all hold-state transitions (`acquire` creation/`'acquiring'`, `reacquireHold`, `release`
+  transition to `'reacquiring'`/`'releasing'`, `dropHold`) for a step's output batch before invoking
+  `calls('work', ...)` on any `launch` in that same batch. Kernel output order stays unchanged while synchronous `use()`
+  on a same-step `launch` always observes the step's post-reconcile `Holding.state` (e.g. seeing recovery from
+  `'failed'` or queueing on `'reacquiring'`).
 - **Same-step mutations, `run()` rollback, and `step.withdraws-what-it-ends`.** `Working` (ephemeral to `step()`,
   never in `Cfg`) tracks four rollback-safe records — represented as append-only arrays truncated by saved length inside
   `run()`'s rollback boundary (`reference/index.ts:1861-1915`, matching `w.withdrawn`) so a rolled-back handler that
@@ -79,8 +91,11 @@ export interface Hold {
     (e.g. recovery from an earlier step's `'failed'` with `gen > 1`) and cancelled before the step ends. When such a
     pre-existing hold is left in the same step, `unsent` strips only `acquire(hold, gen)` and **keeps**
     `dropHold(hold, 'leave')` so the host deletes the pre-existing `Holding` with no leak.
-  - `updatedHere` (`{ hold, preStepArgs, preStepHasArgs }`): recorded whenever a `held` hold emits `updateHold` in this
-    step (and popped/truncated on rollback or revert).
+  - `updatedHere` (`{ hold, preStepArgs, preStepHasArgs }`): recorded whenever **any** `updateHold` is emitted in this
+    step — both `held -> updating` during `reconcile` AND `acquiring -> updating` inside `acquired()` (with
+    `preStepArgs = hold.args`, `preStepHasArgs = true`), so if `declared.acquired` leaves or edits `data` in the same
+    step, `leave()` / `reconcile` withdraws or rewrites the unsent `updateHold` cleanly (popped/truncated on rollback or
+    revert).
   - **Same-step `args` changes:**
     - If `args` changes in the same step that emitted `acquire(hold, gen)` (`begunHere`): update `HoldEntry.args =
       nextArgs` and rewrite the unsent `acquire` output's `input` in place (no `pendingArgs`, no `reacquireHold`).
@@ -124,7 +139,7 @@ is in flight for a given hold slot at any time.
 
 | Status | With `update` declared | Without `update` declared |
 |---|---|---|
-| `acquiring` | Keep `acquire` running; store `pendingArgs = nextArgs`, `hasPending = true` (overwriting any earlier queued value). When `acquired` lands `ok`, if `!same(pendingArgs, args)` start `updateHold(pendingArgs)`; if reverted to `args`, skip `update` and enter `held`. | Emit `reacquireHold(hold, gen)` and `abort(hold)`, set `pendingArgs = nextArgs`, `hasPending = true`, enter `reacquiring-abort`. When `acquired` lands `ok`, emit `release(gen, reason: 'reacquire')` and enter `reacquiring-release`; when `acquired` fails, allocate `gen + 1` and emit `acquire(pendingArgs)` immediately. |
+| `acquiring` | Keep `acquire` running; store `pendingArgs = nextArgs`, `hasPending = true` (overwriting any earlier queued value). When `acquired` lands `ok`: if `!same(pendingArgs, args)` record `updatedHere` and emit `updateHold(pendingArgs)` (entering `updating`); if reverted to `args`, skip `update` and enter `held`. When `acquired` lands `failed` while `hasPending === true`: if `!same(pendingArgs, args)` (superseded by new `pendingArgs`), clear pending, allocate `gen + 1`, set `args = pendingArgs`, stay in `acquiring`, and emit `acquire(gen + 1, pendingArgs)` (host transitions `'failed' -> 'acquiring'` on `acquire(gen + 1)`); if reverted to `args`, clear pending, enter `failed` and run `declared.failed` / defect. | Emit `reacquireHold(hold, gen)` and `abort(hold)`, set `pendingArgs = nextArgs`, `hasPending = true`, enter `reacquiring-abort`. When `acquired` lands `ok`, emit `release(gen, reason: 'reacquire')` and enter `reacquiring-release`; when `acquired` fails, allocate `gen + 1` and emit `acquire(pendingArgs)` immediately. |
 | `held` | Allocate `updateId`, record `updatedHere`, store `args = nextArgs`, enter `updating`, emit `updateHold(hold, gen, updateId, fn, nextArgs)`. | Store `pendingArgs = nextArgs`, `hasPending = true`, enter `reacquiring-release`, emit `release(hold, gen, fn, reason: 'reacquire')`. Once `released` lands `ok`, allocate `gen + 1`, set `args = pendingArgs`, clear pending, enter `acquiring`, emit `acquire`. |
 | `updating` | Store `pendingArgs = nextArgs`, `hasPending = true` (skipping any earlier unstarted update). If `!updateAborted`, emit `abort(updateId)` and set `updateAborted = true`. Wait for `updated(updateId)` before starting replacement `updateHold`. | Unreachable. |
 | `reacquiring-abort` / `reacquiring-release` | Overwrite `pendingArgs = nextArgs`, `hasPending = true` (reachable after an overtaken `update` timeout transitions to `reacquiring-release`). | Overwrite `pendingArgs = nextArgs`, `hasPending = true` (coalescing intermediate values while old generation finishes). |
@@ -176,8 +191,11 @@ are released in acquisition order.
    - An **un-aborted** update's failure runs `failed(failure, scope)` or reports a defect if undeclared, leaving the
      hold in `status: 'held'` with `args = attemptedArgs` so unrelated steps do not loop-retry it.
    - During `reacquiring-release`, if `release` fails or times out, do **not** launch `acquire(gen + 1)` on top of a
-     failed teardown: move to `status: 'failed'`, emit `dropHold(hold, 'failed', failure)` (so host rejects queued
-     `reacquiring` `use` waiters with `HOLD_FAILED`), report the defect, and run `failed` if declared.
+     failed teardown: move to `status: 'failed'`, set `args = pendingArgs`, `hasArgs = true`, `hasPending = false`,
+     `pendingArgs = undefined`, `lastData = r.data` (so the next unrelated `data` edit, including inside
+     `declared.failed`, does not re-attempt `pendingArgs` on top of the un-released handle), emit
+     `dropHold(hold, 'failed', failure)` (so host rejects queued `reacquiring` `use` waiters with `HOLD_FAILED`),
+     report the defect, and run `failed` if declared.
 4. **Durability gate.** `updateHold`, `reacquireHold` and `dropHold` are kernel outputs and wait at the durability gate
    like `acquire` and `release`.
 
@@ -373,8 +391,9 @@ tests advance time deterministically; `Infinity` opts out explicitly):
          concurrently on the wedged handle. Clears `updateId`/`updateAborted`, keeps `pendingArgs`, transitions to
          `reacquiring-release`, and emits `release(hold, gen, fn, reason: 'reacquire')` so `release` closes the wedged
          handle and (only if `release` succeeds) acquires a fresh `gen + 1` with `pendingArgs`.
-       - `reacquiring-release`: moves to `failed` and emits `dropHold(hold, 'failed', failure)` — never acquires on top
-         of an un-released handle.
+       - `reacquiring-release`: moves to `failed` with `args = pendingArgs`, `hasArgs = true`, `hasPending = false`,
+         `pendingArgs = undefined`, `lastData = r.data`, and emits `dropHold(hold, 'failed', failure)` — never acquires
+         on top of an un-released handle.
        - `reacquiring-abort`: proceeds to `acquire(gen + 1, pendingArgs)` (any late resolution of `gen` is released by
          the host as above).
 - **What `drain` returns:** `drain(owner)` and `stop()` keep their existing return type `Promise<readonly string[]>`.
@@ -383,18 +402,20 @@ tests advance time deterministically; `Infinity` opts out explicitly):
   `runtime/index.ts:335`). It kicks off outside teardown with no further kernel steps using `Holding`'s explicit
   in-flight flags (`acquiringGen`, `updateInFlight`, `hasKept`, `releaseQueued`, `releaseStarted`):
   - Aborts every `acquire`, `update`, `work` and `borrow` signal and rejects all `use` waiters with `HOLD_LEFT`.
-  - If `releaseStarted || releaseQueued`: set `Holding.state = 'releasing'` (so an in-progress `reacquire` release
-    cleans up `Holding`) and do nothing extra — never double-releasing or overwriting an active `borrowTimer` /
-    `releaseTimer`.
-  - If `acquiringGen !== undefined`: arm `acquireTimer` for `releaseTimeoutMs` only if `acquireTimer === undefined`; if
-    `acquire` lands `ok`, set `releaseStarted = true` and call `release(kept)` bounded by `releaseTimeoutMs`.
-  - If `updateInFlight !== undefined`: arm `updateTimer` for `releaseTimeoutMs` only if `updateTimer === undefined`;
-    once `update` settles, wait for any active borrows (setting `releaseQueued = true`, bounded by `borrowTimeoutMs`),
-    then clear `releaseQueued`, set `releaseStarted = true`, and call `release(kept)` bounded by `releaseTimeoutMs`
-    (never running `update` and `release` concurrently).
-  - If `hasKept && !releaseStarted && !releaseQueued`: wait for any active borrows (setting `releaseQueued = true`,
-    bounded by `borrowTimeoutMs`), then clear `releaseQueued`, set `releaseStarted = true`, and call `release(kept)`
-    bounded by `releaseTimeoutMs`.
+  - Dispatches each `Holding` through four **mutually exclusive** branches:
+    1. `if (releaseStarted || releaseQueued)`: set `Holding.state = 'releasing'` (so an in-progress `reacquire` release
+       cleans up `Holding`) and do nothing extra — never double-releasing or overwriting an active `borrowTimer` /
+       `releaseTimer`.
+    2. `else if (acquiringGen !== undefined)`: arm `acquireTimer` for `releaseTimeoutMs` only if `acquireTimer ===
+       undefined`; if `acquire` lands `ok`, set `releaseStarted = true` and call `release(kept)` bounded by
+       `releaseTimeoutMs`.
+    3. `else if (updateInFlight !== undefined)`: arm `updateTimer` for `releaseTimeoutMs` only if `updateTimer ===
+       undefined`; once `update` settles **or `updateTimer` fires**, wait for any active borrows (setting
+       `releaseQueued = true`, bounded by `borrowTimeoutMs`), then clear `releaseQueued`, set `releaseStarted = true`,
+       and call `release(kept)` bounded by `releaseTimeoutMs` (never running `update` and `release` concurrently, and
+       never leaking `kept` if `update` hangs).
+    4. `else if (hasKept)`: wait for any active borrows (setting `releaseQueued = true`, bounded by `borrowTimeoutMs`),
+       then clear `releaseQueued`, set `releaseStarted = true`, and call `release(kept)` bounded by `releaseTimeoutMs`.
   - Per RFC section 5.6, `settled()` awaits completion of those releases after `close()`.
 
 ## 6. What each looks like in the configuration (and what stays outside)
@@ -429,6 +450,8 @@ interface HoldEntry {
   readonly args: unknown
   /** False only when entry `args` failed before any valid value existed. */
   readonly hasArgs: boolean
+  /** The frozen `r.data` object last passed to `hold.args`, so halted steps catch up and throwing `args` fire once. */
+  readonly lastData: Data
   /** Latest plain `args` queued while `acquiring`, `updating` or `reacquiring-*`. */
   readonly pendingArgs: unknown
   /** Distinguishes `pendingArgs === undefined` from no queued update. */
@@ -515,7 +538,8 @@ export interface WorkFailure {
 ```ts
 interface Borrow {
   readonly work: number
-  readonly controller: AbortController
+  /** Uses `host/index.ts:33-34`'s `Aborts` alias (not DOM `AbortController`, absent under `lib: ["es2022"]`). */
+  readonly controller: Aborts
 }
 
 interface Holding {
@@ -546,8 +570,12 @@ interface Holding {
 }
 ```
 
-- Every non-plain object (`kept`, `AbortController`, waiter closures, timer cancel handles) lives exclusively in
+- Every non-plain object (`kept`, `Aborts` controllers, waiter closures, timer cancel handles) lives exclusively in
   `host/`'s `holdings: Map<number, Holding>`, outside `Cfg` and outside every snapshot.
+- In `host/`'s `go` dispatch loop, hold-lifecycle state transitions (`acquire` creation/`'acquiring'`, `reacquireHold`,
+  `release` transition to `'reacquiring'`/`'releasing'`, `dropHold`) for a step's output batch are applied before
+  invoking `calls('work', ...)` for any `launch` in that same batch so synchronous `direct` `Calls` never observe a
+  pre-reconcile `Holding.state`.
 - `live` event-reporting checks match the exact `(hold, gen)` pair so stale callbacks from `gen - 1` cannot report
   under `gen`.
 - **`Calls` port (`host/index.ts:94-99`) and `sim/index.ts:27`:** `Calls` widens its `kind` parameter from
