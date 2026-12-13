@@ -743,6 +743,111 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'x_secret',
     ],
     [
+      'Omit with conditional key omitted on only one branch preserves form key',
+      {
+        'door/index.ts': miniDoor.replace(
+          '& CallsKey<S>',
+          "& CallsKey<S> & Omit<{ readonly secret?: number }, S extends { readonly data: unknown } ? 'secret' : never>",
+        ),
+      },
+      'secret',
+    ],
+    [
+      'Record<Exclude<...>> with conditional drop on only one branch preserves form key',
+      {
+        'door/index.ts': miniDoor.replace(
+          '& CallsKey<S>',
+          "& CallsKey<S> & Record<Exclude<'secret', S extends { readonly data: unknown } ? 'secret' : never>, number | undefined>",
+        ),
+      },
+      'secret',
+    ],
+    [
+      'Omit over `keyof Hide<S>` where Hide<S> is conditional preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            'type Hide<S> = S extends { readonly data: unknown } ? { readonly secret: number } : {}\ntype CallsKey<S>',
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Omit<{ readonly secret?: number }, keyof Hide<S>>'),
+      },
+      'secret',
+    ],
+    [
+      'Record<Extract<...>> with conditional wide branch preserves form key',
+      {
+        'door/index.ts': miniDoor.replace(
+          '& CallsKey<S>',
+          "& CallsKey<S> & Partial<Record<Extract<'secret', S extends { readonly data: unknown } ? 'on' : string>, number>>",
+        ),
+      },
+      'secret',
+    ],
+    [
+      'Pick over intersection with conditional wide branch preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            'type Base = { readonly on?: unknown; readonly secret?: number }\ntype CallsKey<S>',
+          )
+          .replace(
+            '& CallsKey<S>',
+            "& CallsKey<S> & Pick<Base, keyof Base & (S extends { readonly data: unknown } ? 'on' : string)>",
+          ),
+      },
+      'secret',
+    ],
+    [
+      'Extract over `keyof Dead` (never) preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type Dead = never',
+              "type Extra<S> = S extends { readonly magic: true } ? { readonly [K in Extract<'secret', keyof (Dead | (S extends { readonly x: 1 } ? never : never))>]?: S } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'non-string concrete checkType (`number extends "a"`) is not mistaken for `never`',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type Num = number',
+              "type Extra<S> = { readonly [K in 'secret']?: Num extends 'a' ? Refused<'no'> : S }",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'Omit with distributive conditional whose naked param may be `never` preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Dist<K> = K extends 'a' ? 'secret' : 'secret'",
+              "type Extra<S> = Omit<{ readonly secret?: number }, Dist<S extends { readonly data: unknown } ? 'a' : never>>",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
       'non-distributive conditional with `never` checkType takes trueType (catches real form)',
       {
         'door/index.ts': miniDoor
@@ -870,6 +975,7 @@ export interface AnswerScope extends Scope {
           'type Extra<S> = S extends { extra: true } ? Pick<{ readonly on?: unknown; readonly phantom?: (s: S) => void }, keyof Empty> : {}',
           'type OmitAll<S> = S extends { extra: true } ? Omit<{ readonly ghost1?: S }, keyof Record<string, unknown>> : {}',
           'type OmitAllGeneric<S> = S extends { extra: true } ? Omit<{ readonly ghost1g?: () => void }, keyof Record<string, S>> : {}',
+          'type OmitBothBranches<S> = Omit<{ readonly ghost5?: () => void }, S extends { readonly data: unknown } ? "ghost5" : string>',
           'type BaseIdx<S> = { readonly [k: string]: S | undefined; readonly dummy?: S }',
           "type ExcludeIdx<S> = S extends { extra: true } ? { readonly [K in Exclude<'dummy' | 'ghost4', keyof BaseIdx<S>>]?: () => void } : {}",
           "type NeverRemap<S> = S extends { readonly magic: true } ? { [K in 'on' as Exclude<K, 'on'> extends 'x' ? never : 'ghost2']?: S } : {}",
@@ -880,7 +986,7 @@ export interface AnswerScope extends Scope {
       )
       .replace(
         '& CallsKey<S>',
-        "& CallsKey<S> & Extra<S> & OmitAll<S> & OmitAllGeneric<S> & ExcludeIdx<S> & NeverRemap<S> & NeverDist<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
+        "& CallsKey<S> & Extra<S> & OmitAll<S> & OmitAllGeneric<S> & OmitBothBranches<S> & ExcludeIdx<S> & NeverRemap<S> & NeverDist<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
       ),
   })
   deepStrictEqual(concreteDeadBranches, [])

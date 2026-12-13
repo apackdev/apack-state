@@ -511,13 +511,11 @@ export function doorForms(root) {
         return out
       }
       if (refName === 'Omit' && objNode.typeArguments?.length === 2) {
-        if (isWideStringType(objNode.typeArguments[1], typeEnv, depth + 1)) return out
-        const omitted = extractStringLiterals(objNode.typeArguments[1], typeEnv, depth + 1) ?? new Set()
-        if (!omitted.has(keyName)) {
-          seen.add(objNode)
-          lookupPropertyTypes(objNode.typeArguments[0], keyName, typeEnv, depth + 1, out, seen)
-          seen.delete(objNode)
-        }
+        const omitted = extractStringLiterals(objNode.typeArguments[1], typeEnv, depth + 1, 'must')
+        if (omitted === undefined || omitted.has(keyName)) return out
+        seen.add(objNode)
+        lookupPropertyTypes(objNode.typeArguments[0], keyName, typeEnv, depth + 1, out, seen)
+        seen.delete(objNode)
         return out
       }
       if (refName === 'Pick' && objNode.typeArguments?.length === 2) {
@@ -569,239 +567,70 @@ export function doorForms(root) {
     )
   }
 
-  const hasStringIndexRef = (refNode, nameNode, typeArguments, typeEnv, wideOnly, depth, seen) => {
-    if (seen.has(refNode) || depth > 32) return false
-    const refName = ts.isIdentifier(nameNode) ? nameNode.text : undefined
-    if (refName !== undefined && typeEnv.has(refName)) {
-      const bound = typeEnv.get(refName)
-      seen.add(refNode)
-      try {
-        return hasStringIndex(bound.node, bound.env, wideOnly, depth + 1, seen)
-      } finally {
-        seen.delete(refNode)
-      }
-    }
-    if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && typeArguments?.length === 1) {
-      return hasStringIndex(typeArguments[0], typeEnv, wideOnly, depth + 1, seen)
-    }
-    if (refName === 'Record' && typeArguments?.length === 2) {
-      const keyNode = typeArguments[0]
-      if (wideOnly) return isWideStringType(keyNode, typeEnv, depth + 1, seen)
-      if (isWideStringType(keyNode, typeEnv, depth + 1, seen)) return true
-      if (keyNode.kind === ts.SyntaxKind.NumberKeyword || keyNode.kind === ts.SyntaxKind.SymbolKeyword) return false
-      return extractStringLiterals(keyNode, typeEnv, depth + 1) === undefined
-    }
-    if (refName === 'Omit' && typeArguments?.length === 2) {
-      if (isWideStringType(typeArguments[1], typeEnv, depth + 1, seen)) return false
-      return hasStringIndex(typeArguments[0], typeEnv, wideOnly, depth + 1, seen)
-    }
-    if (refName === 'Pick' && typeArguments?.length === 2) {
-      if (wideOnly) {
-        return (
-          isWideStringType(typeArguments[1], typeEnv, depth + 1, seen) &&
-          hasStringIndex(typeArguments[0], typeEnv, true, depth + 1, seen)
-        )
-      }
-      if (!hasStringIndex(typeArguments[0], typeEnv, false, depth + 1, seen)) return false
-      return extractStringLiterals(typeArguments[1], typeEnv, depth + 1) === undefined
-    }
-    let sym = checker.getSymbolAtLocation(nameNode)
-    if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
-    seen.add(refNode)
-    try {
-      for (const decl of sym?.declarations ?? []) {
-        if (
-          ts.isTypeAliasDeclaration(decl) &&
-          hasStringIndex(decl.type, bindTypeParams(decl, typeArguments, typeEnv), wideOnly, depth + 1, seen)
-        ) {
-          return true
-        }
-        if (
-          ts.isInterfaceDeclaration(decl) &&
-          hasStringIndex(decl, bindTypeParams(decl, typeArguments, typeEnv), wideOnly, depth + 1, seen)
-        ) {
-          return true
-        }
-      }
-    } finally {
-      seen.delete(refNode)
-    }
-    return false
+  const isNonStringKeyNode = (node) => {
+    let cur = node
+    while (cur !== undefined && ts.isParenthesizedTypeNode(cur)) cur = cur.type
+    return (
+      cur !== undefined &&
+      (cur.kind === ts.SyntaxKind.NumberKeyword ||
+        cur.kind === ts.SyntaxKind.SymbolKeyword ||
+        cur.kind === ts.SyntaxKind.BigIntKeyword)
+    )
   }
 
-  const hasStringIndex = (node, typeEnv, wideOnly, depth = 0, seen = new Set()) => {
-    if (node === undefined || depth > 32 || seen.has(node)) return false
-    if (ts.isParenthesizedTypeNode(node)) return hasStringIndex(node.type, typeEnv, wideOnly, depth + 1, seen)
-    if (node.kind === ts.SyntaxKind.AnyKeyword || node.kind === ts.SyntaxKind.NeverKeyword) return true
-    if (!ts.isInterfaceDeclaration(node) && !usesTypeEnv(node, typeEnv)) {
-      const checked = checker.getTypeFromTypeNode(node)
-      if ((checked.flags & (ts.TypeFlags.Any | ts.TypeFlags.Never)) !== 0) return true
-      const infos = checker.getIndexInfosOfType(checked)
+  const checkedToLiterals = (checked, mode) => {
+    if ((checked.flags & ts.TypeFlags.Never) !== 0) return new Set()
+    if ((checked.flags & (ts.TypeFlags.String | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return undefined
+    if (checked.isStringLiteral()) return new Set([checked.value])
+    if (checked.isUnion()) {
       if (
-        wideOnly
-          ? infos.some((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0)
-          : infos.some(
-              (info) =>
-                (info.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) ===
-                0,
-            )
-      ) {
-        return true
-      }
-      if (!ts.isTypeReferenceNode(node)) return false
-    }
-    const memberHasIndex = (m) => {
-      if (!ts.isIndexSignatureDeclaration(m)) return false
-      const keyNode = m.parameters[0]?.type
-      if (keyNode === undefined) return false
-      if (wideOnly) return isWideStringType(keyNode, typeEnv, depth + 1, seen)
-      return keyNode.kind !== ts.SyntaxKind.NumberKeyword && keyNode.kind !== ts.SyntaxKind.SymbolKeyword
-    }
-    if (ts.isTypeLiteralNode(node)) return node.members.some(memberHasIndex)
-    if (ts.isInterfaceDeclaration(node)) {
-      if (node.members.some(memberHasIndex)) return true
-      for (const clause of node.heritageClauses ?? []) {
-        if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue
-        for (const expr of clause.types) {
-          if (hasStringIndexRef(expr, expr.expression, expr.typeArguments, typeEnv, wideOnly, depth + 1, seen)) {
-            return true
-          }
-        }
-      }
-      return false
-    }
-    if (ts.isIntersectionTypeNode(node)) {
-      return node.types.some((m) => hasStringIndex(m, typeEnv, wideOnly, depth + 1, seen))
-    }
-    if (ts.isUnionTypeNode(node)) {
-      if (node.types.length === 0) return false
-      return wideOnly
-        ? node.types.every((m) => hasStringIndex(m, typeEnv, true, depth + 1, seen))
-        : node.types.some((m) => hasStringIndex(m, typeEnv, false, depth + 1, seen))
-    }
-    if (ts.isConditionalTypeNode(node)) {
-      const checkSet = extractStringLiterals(node.checkType, typeEnv, depth + 1)
-      const extSet = extractStringLiterals(node.extendsType, typeEnv, depth + 1)
-      const extWide = extSet === undefined && isWideStringType(node.extendsType, typeEnv, depth + 1, seen)
-      if (checkSet !== undefined && (extSet !== undefined || extWide)) {
-        if (checkSet.size === 0) {
-          return isNakedTypeParam(node.checkType, typeEnv)
-            ? true
-            : hasStringIndex(node.trueType, typeEnv, wideOnly, depth + 1, seen)
-        }
-        if (extWide || [...checkSet].every((k) => extSet.has(k))) {
-          return hasStringIndex(node.trueType, typeEnv, wideOnly, depth + 1, seen)
-        }
-        if ([...checkSet].every((k) => !extSet.has(k))) {
-          return hasStringIndex(node.falseType, typeEnv, wideOnly, depth + 1, seen)
-        }
-      }
-      return wideOnly
-        ? hasStringIndex(node.trueType, typeEnv, true, depth + 1, seen) &&
-            hasStringIndex(node.falseType, typeEnv, true, depth + 1, seen)
-        : hasStringIndex(node.trueType, typeEnv, false, depth + 1, seen) ||
-            hasStringIndex(node.falseType, typeEnv, false, depth + 1, seen)
-    }
-    if (ts.isMappedTypeNode(node)) {
-      if (node.nameType === undefined) {
-        const constraint = node.typeParameter.constraint
-        if (constraint === undefined) return false
-        if (wideOnly) return isWideStringType(constraint, typeEnv, depth + 1, seen)
-        if (isWideStringType(constraint, typeEnv, depth + 1, seen)) return true
-        if (constraint.kind === ts.SyntaxKind.NumberKeyword || constraint.kind === ts.SyntaxKind.SymbolKeyword) {
-          return false
-        }
-        return extractStringLiterals(constraint, typeEnv, depth + 1) === undefined
-      }
-      const cSet =
-        node.typeParameter.constraint !== undefined
-          ? extractStringLiterals(node.typeParameter.constraint, typeEnv, depth + 1)
-          : undefined
-      if (cSet !== undefined && cSet.size === 0) return false
-      if (wideOnly) return isWideStringType(node.nameType, typeEnv, depth + 1, seen)
-      if (isWideStringType(node.nameType, typeEnv, depth + 1, seen)) return true
-      if (node.nameType.kind === ts.SyntaxKind.NumberKeyword || node.nameType.kind === ts.SyntaxKind.SymbolKeyword) {
-        return false
-      }
-      return extractStringLiterals(node.nameType, typeEnv, depth + 1) === undefined
-    }
-    if (ts.isTypeReferenceNode(node)) {
-      return hasStringIndexRef(node, node.typeName, node.typeArguments, typeEnv, wideOnly, depth + 1, seen)
-    }
-    return false
-  }
-
-  const isWideStringType = (node, typeEnv, depth = 0, seen = new Set()) => {
-    if (node === undefined || depth > 32 || seen.has(node)) return false
-    if (ts.isParenthesizedTypeNode(node)) return isWideStringType(node.type, typeEnv, depth + 1, seen)
-    if (
-      node.kind === ts.SyntaxKind.StringKeyword ||
-      node.kind === ts.SyntaxKind.UnknownKeyword ||
-      node.kind === ts.SyntaxKind.AnyKeyword
-    ) {
-      return true
-    }
-    if (ts.isUnionTypeNode(node)) return node.types.some((m) => isWideStringType(m, typeEnv, depth + 1, seen))
-    if (ts.isIntersectionTypeNode(node)) {
-      return node.types.length > 0 && node.types.every((m) => isWideStringType(m, typeEnv, depth + 1, seen))
-    }
-    if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
-      return hasStringIndex(node.type, typeEnv, true, depth + 1, seen)
-    }
-    if (ts.isTypeReferenceNode(node)) {
-      const refName = ts.isIdentifier(node.typeName) ? node.typeName.text : undefined
-      if (refName === 'PropertyKey') return true
-      if (refName !== undefined && typeEnv.has(refName)) {
-        const bound = typeEnv.get(refName)
-        seen.add(node)
-        try {
-          return isWideStringType(bound.node, bound.env, depth + 1, seen)
-        } finally {
-          seen.delete(node)
-        }
-      }
-      if (refName === 'Extract' && node.typeArguments?.length === 2) {
-        return (
-          isWideStringType(node.typeArguments[0], typeEnv, depth + 1, seen) &&
-          isWideStringType(node.typeArguments[1], typeEnv, depth + 1, seen)
-        )
-      }
-      if (refName === 'Exclude' && node.typeArguments?.length === 2) {
-        return (
-          isWideStringType(node.typeArguments[0], typeEnv, depth + 1, seen) &&
-          !isWideStringType(node.typeArguments[1], typeEnv, depth + 1, seen)
-        )
-      }
-      if (usesTypeEnv(node, typeEnv)) {
-        let sym = checker.getSymbolAtLocation(node.typeName)
-        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
-        seen.add(node)
-        try {
-          for (const decl of sym?.declarations ?? []) {
-            if (
-              ts.isTypeAliasDeclaration(decl) &&
-              isWideStringType(decl.type, bindTypeParams(decl, node.typeArguments, typeEnv), depth + 1, seen)
-            ) {
-              return true
-            }
-          }
-        } finally {
-          seen.delete(node)
-        }
-        return false
-      }
-    }
-    if (!usesTypeEnv(node, typeEnv)) {
-      const checked = checker.getTypeFromTypeNode(node)
-      if ((checked.flags & (ts.TypeFlags.String | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true
-      if (
-        checked.isUnion() &&
         checked.types.some((t) => (t.flags & (ts.TypeFlags.String | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
       ) {
-        return true
+        return undefined
       }
+      if (checked.types.every((t) => t.isStringLiteral())) return new Set(checked.types.map((t) => t.value))
+      if (mode === 'must') {
+        return new Set(checked.types.filter((t) => t.isStringLiteral()).map((t) => t.value))
+      }
+      return undefined
     }
-    return false
+    return mode === 'may' ? undefined : new Set()
+  }
+
+  const intersectLiteralSets = (a, b) => {
+    if (a === undefined && b === undefined) return undefined
+    if (a === undefined) return new Set(b)
+    if (b === undefined) return new Set(a)
+    return new Set([...a].filter((k) => b.has(k)))
+  }
+
+  const unionLiteralSets = (a, b) => {
+    if (a === undefined || b === undefined) return undefined
+    return new Set([...a, ...b])
+  }
+
+  const subtractLiteralSets = (base, drop, mode) => {
+    if (drop === undefined) return new Set()
+    if (base === undefined) return mode === 'may' || drop.size === 0 ? undefined : new Set()
+    return new Set([...base].filter((k) => !drop.has(k)))
+  }
+
+  const combineConditionalSets = (tSet, fSet, mode) =>
+    mode === 'may' ? unionLiteralSets(tSet, fSet) : intersectLiteralSets(tSet, fSet)
+
+  const evalConditionalBranch = (node, typeEnv, depth) => {
+    const checkMay = extractStringLiterals(node.checkType, typeEnv, depth + 1, 'may')
+    if (checkMay === undefined) return undefined
+    if (checkMay.size === 0) return isNakedTypeParam(node.checkType, typeEnv) ? 'never' : 'true'
+    if (isNakedTypeParam(node.checkType, typeEnv)) {
+      const checkMust = extractStringLiterals(node.checkType, typeEnv, depth + 1, 'must')
+      if (checkMust !== undefined && checkMust.size === 0) return 'maybe-never'
+    }
+    const extMust = extractStringLiterals(node.extendsType, typeEnv, depth + 1, 'must')
+    if (extMust === undefined || [...checkMay].every((k) => extMust.has(k))) return 'true'
+    const extMay = extractStringLiterals(node.extendsType, typeEnv, depth + 1, 'may')
+    if (extMay !== undefined && [...checkMay].every((k) => !extMay.has(k))) return 'false'
+    return undefined
   }
 
   const isNonFormAstType = (node, typeEnv, depth = 0) => {
@@ -810,20 +639,10 @@ export function doorForms(root) {
     if (ts.isParenthesizedTypeNode(node)) return isNonFormAstType(node.type, typeEnv, depth + 1)
     if (ts.isUnionTypeNode(node)) return node.types.every((t) => isNonFormAstType(t, typeEnv, depth + 1))
     if (ts.isConditionalTypeNode(node)) {
-      const checkSet = extractStringLiterals(node.checkType, typeEnv, depth + 1)
-      const extSet = extractStringLiterals(node.extendsType, typeEnv, depth + 1)
-      const extWide = extSet === undefined && isWideStringType(node.extendsType, typeEnv, depth + 1)
-      if (checkSet !== undefined && (extSet !== undefined || extWide)) {
-        if (checkSet.size === 0) {
-          return isNakedTypeParam(node.checkType, typeEnv) ? true : isNonFormAstType(node.trueType, typeEnv, depth + 1)
-        }
-        if (extWide || [...checkSet].every((k) => extSet.has(k))) {
-          return isNonFormAstType(node.trueType, typeEnv, depth + 1)
-        }
-        if ([...checkSet].every((k) => !extSet.has(k))) {
-          return isNonFormAstType(node.falseType, typeEnv, depth + 1)
-        }
-      }
+      const branch = evalConditionalBranch(node, typeEnv, depth)
+      if (branch === 'never') return true
+      if (branch === 'true') return isNonFormAstType(node.trueType, typeEnv, depth + 1)
+      if (branch === 'false') return isNonFormAstType(node.falseType, typeEnv, depth + 1)
       return isNonFormAstType(node.trueType, typeEnv, depth + 1) && isNonFormAstType(node.falseType, typeEnv, depth + 1)
     }
     if (isUndefinedTypeNode(node) || isRefusedTypeNode(node)) return true
@@ -861,153 +680,302 @@ export function doorForms(root) {
     return isNonFormCheckedType(checker.getTypeFromTypeNode(node))
   }
 
-  const extractStringLiterals = (node, typeEnv, depth = 0) => {
-    if (node === undefined || depth > 32) return undefined
+  const keyofNamedRef = (refNode, nameNode, typeArguments, env, d, mode, seen) => {
+    if (d > 32 || seen.has(refNode)) return mode === 'may' ? undefined : new Set()
+    const refName = ts.isIdentifier(nameNode) ? nameNode.text : undefined
+    if (refName !== undefined && env.has(refName)) {
+      const bound = env.get(refName)
+      seen.add(refNode)
+      try {
+        return keyofKeys(bound.node, bound.env, d + 1, mode, seen)
+      } finally {
+        seen.delete(refNode)
+      }
+    }
+    if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && typeArguments?.length === 1) {
+      return keyofKeys(typeArguments[0], env, d + 1, mode, seen)
+    }
+    if (refName === 'Record' && typeArguments?.length === 2) {
+      const keyNode = typeArguments[0]
+      if (isNonStringKeyNode(keyNode)) return new Set()
+      return extractStringLiterals(keyNode, env, d + 1, mode, seen)
+    }
+    if (refName === 'Omit' && typeArguments?.length === 2) {
+      const flip = mode === 'may' ? 'must' : 'may'
+      const base = keyofKeys(typeArguments[0], env, d + 1, mode, seen)
+      const drop = extractStringLiterals(typeArguments[1], env, d + 1, flip, seen)
+      return subtractLiteralSets(base, drop, mode)
+    }
+    if (refName === 'Pick' && typeArguments?.length === 2) {
+      const base = keyofKeys(typeArguments[0], env, d + 1, mode, seen)
+      const keep = extractStringLiterals(typeArguments[1], env, d + 1, mode, seen)
+      return intersectLiteralSets(base, keep)
+    }
+    let sym = checker.getSymbolAtLocation(nameNode)
+    if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+    const decls = (sym?.declarations ?? []).filter(
+      (decl) => ts.isTypeAliasDeclaration(decl) || ts.isInterfaceDeclaration(decl),
+    )
+    if (decls.length === 0) return mode === 'may' ? undefined : new Set()
+    const out = new Set()
+    seen.add(refNode)
+    try {
+      for (const decl of decls) {
+        const nextEnv = bindTypeParams(decl, typeArguments, env)
+        const sub = ts.isTypeAliasDeclaration(decl)
+          ? keyofKeys(decl.type, nextEnv, d + 1, mode, seen)
+          : keyofKeys(decl, nextEnv, d + 1, mode, seen)
+        if (sub === undefined) return undefined
+        for (const k of sub) out.add(k)
+      }
+    } finally {
+      seen.delete(refNode)
+    }
+    return out
+  }
+
+  const keyofKeys = (target, env, d, mode, seen = new Set()) => {
+    if (target === undefined || d > 32) return mode === 'may' ? undefined : new Set()
+    if (ts.isParenthesizedTypeNode(target)) return keyofKeys(target.type, env, d + 1, mode, seen)
+    if (target.kind === ts.SyntaxKind.NeverKeyword || target.kind === ts.SyntaxKind.AnyKeyword) return undefined
+    if (target.kind === ts.SyntaxKind.UnknownKeyword) return new Set()
+    if (!ts.isInterfaceDeclaration(target) && !usesTypeEnv(target, env)) {
+      let skipChecked = false
+      if (ts.isTypeReferenceNode(target)) {
+        let sym = checker.getSymbolAtLocation(target.typeName)
+        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+        if (sym?.declarations?.some((decl) => ts.isInterfaceDeclaration(decl))) skipChecked = true
+      }
+      if (!skipChecked) {
+        const checkedTarget = checker.getTypeFromTypeNode(target)
+        if ((checkedTarget.flags & (ts.TypeFlags.Never | ts.TypeFlags.Any)) !== 0) return undefined
+        if ((checkedTarget.flags & ts.TypeFlags.Unknown) !== 0) return new Set()
+        if ((checkedTarget.flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess)) !== 0) {
+          return mode === 'may' ? undefined : new Set()
+        }
+        const infos = checker.getIndexInfosOfType(checkedTarget)
+        if (infos.some((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0)) return undefined
+        if (
+          mode === 'may' &&
+          infos.some(
+            (info) =>
+              (info.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) === 0,
+          )
+        ) {
+          return undefined
+        }
+        return new Set(checkedTarget.getProperties().map((p) => p.name))
+      }
+    }
+    if (ts.isUnionTypeNode(target)) {
+      if (target.types.length === 0) return new Set()
+      let acc
+      for (const m of target.types) {
+        const sub = keyofKeys(m, env, d + 1, mode, seen)
+        acc = intersectLiteralSets(acc, sub)
+      }
+      return acc
+    }
+    if (ts.isIntersectionTypeNode(target)) {
+      const out = new Set()
+      for (const m of target.types) {
+        const sub = keyofKeys(m, env, d + 1, mode, seen)
+        if (sub === undefined) return undefined
+        for (const k of sub) out.add(k)
+      }
+      return out
+    }
+    if (ts.isConditionalTypeNode(target)) {
+      const branch = evalConditionalBranch(target, env, d)
+      if (branch === 'never') return undefined
+      if (branch === 'true') return keyofKeys(target.trueType, env, d + 1, mode, seen)
+      if (branch === 'false') return keyofKeys(target.falseType, env, d + 1, mode, seen)
+      return combineConditionalSets(
+        keyofKeys(target.trueType, env, d + 1, mode, seen),
+        keyofKeys(target.falseType, env, d + 1, mode, seen),
+        mode,
+      )
+    }
+    if (ts.isTypeLiteralNode(target) || ts.isInterfaceDeclaration(target)) {
+      const out = new Set()
+      for (const m of target.members) {
+        if (ts.isIndexSignatureDeclaration(m)) {
+          const keyNode = m.parameters[0]?.type
+          if (keyNode !== undefined && !isNonStringKeyNode(keyNode)) {
+            const idxKeys = extractStringLiterals(keyNode, env, d + 1, mode, seen)
+            if (idxKeys === undefined) return undefined
+            for (const k of idxKeys) out.add(k)
+          }
+          continue
+        }
+        if (ts.isPropertySignature(m) || ts.isMethodSignature(m)) {
+          const name = propNameOf(m.name)
+          if (name !== undefined) out.add(name)
+        }
+      }
+      if (ts.isInterfaceDeclaration(target)) {
+        for (const clause of target.heritageClauses ?? []) {
+          if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue
+          for (const expr of clause.types) {
+            const sub = keyofNamedRef(expr, expr.expression, expr.typeArguments, env, d + 1, mode, seen)
+            if (sub === undefined) return undefined
+            for (const k of sub) out.add(k)
+          }
+        }
+      }
+      return out
+    }
+    if (ts.isMappedTypeNode(target)) {
+      const constraint = target.typeParameter.constraint
+      if (constraint === undefined) return mode === 'may' ? undefined : new Set()
+      if (target.nameType === undefined) {
+        if (isNonStringKeyNode(constraint)) return new Set()
+        return extractStringLiterals(constraint, env, d + 1, mode, seen)
+      }
+      const srcKeys = extractStringLiterals(constraint, env, d + 1, mode, seen)
+      if (srcKeys === undefined) {
+        if (mode === 'may') return undefined
+        if (isNonStringKeyNode(target.nameType)) return new Set()
+        const remappedEnv = new Map(env)
+        remappedEnv.set(target.typeParameter.name.text, {
+          node: ts.factory.createKeywordTypeNode(ts.SyntaxKind.StringKeyword),
+          env,
+        })
+        return extractStringLiterals(target.nameType, remappedEnv, d + 1, 'must', seen)
+      }
+      const out = new Set()
+      for (const k of srcKeys) {
+        const remappedEnv = new Map(env)
+        remappedEnv.set(target.typeParameter.name.text, {
+          node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
+          env,
+        })
+        const mapped = extractStringLiterals(target.nameType, remappedEnv, d + 1, mode, seen)
+        if (mapped === undefined) return undefined
+        for (const mk of mapped) out.add(mk)
+      }
+      return out
+    }
+    if (ts.isIndexedAccessTypeNode(target)) {
+      if (mode === 'must') return new Set()
+      const idxKeys = extractStringLiterals(target.indexType, env, d + 1, 'may', seen)
+      if (idxKeys === undefined) return undefined
+      const out = new Set()
+      for (const k of idxKeys) {
+        const hits = lookupPropertyTypes(target.objectType, k, env, d + 1)
+        if (hits.length === 0) return undefined
+        for (const hit of hits) {
+          const sub = keyofKeys(hit.node, hit.env, d + 1, 'may', seen)
+          if (sub === undefined) return undefined
+          for (const mk of sub) out.add(mk)
+        }
+      }
+      return out
+    }
+    if (ts.isTypeReferenceNode(target)) {
+      return keyofNamedRef(target, target.typeName, target.typeArguments, env, d + 1, mode, seen)
+    }
+    return mode === 'may' ? undefined : new Set()
+  }
+
+  const extractStringLiterals = (node, typeEnv, depth = 0, mode = 'may', seen = new Set()) => {
+    if (node === undefined || depth > 32) return mode === 'may' ? undefined : new Set()
     if (node.kind === ts.SyntaxKind.NeverKeyword) return new Set()
-    if (ts.isParenthesizedTypeNode(node)) return extractStringLiterals(node.type, typeEnv, depth + 1)
+    if (
+      node.kind === ts.SyntaxKind.StringKeyword ||
+      node.kind === ts.SyntaxKind.UnknownKeyword ||
+      node.kind === ts.SyntaxKind.AnyKeyword
+    ) {
+      return undefined
+    }
+    if (ts.isParenthesizedTypeNode(node)) return extractStringLiterals(node.type, typeEnv, depth + 1, mode, seen)
     if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) return new Set([node.literal.text])
+    if (ts.isTemplateLiteralTypeNode(node)) {
+      if (node.templateSpans.length === 0) return new Set([node.head.text])
+      return mode === 'may' ? undefined : new Set()
+    }
     if (ts.isUnionTypeNode(node)) {
       const out = new Set()
       for (const member of node.types) {
-        const sub = extractStringLiterals(member, typeEnv, depth + 1)
+        const sub = extractStringLiterals(member, typeEnv, depth + 1, mode, seen)
         if (sub === undefined) return undefined
         for (const k of sub) out.add(k)
       }
       return out
     }
     if (ts.isIntersectionTypeNode(node)) {
+      if (!usesTypeEnv(node, typeEnv)) return checkedToLiterals(checker.getTypeFromTypeNode(node), mode)
       let acc
       for (const member of node.types) {
-        if (isWideStringType(member, typeEnv, depth + 1)) {
-          continue
-        }
-        const sub = extractStringLiterals(member, typeEnv, depth + 1)
-        if (sub === undefined) return undefined
-        acc = acc === undefined ? new Set(sub) : new Set([...acc].filter((k) => sub.has(k)))
+        const sub = extractStringLiterals(member, typeEnv, depth + 1, mode, seen)
+        acc = intersectLiteralSets(acc, sub)
       }
       return acc
     }
     if (ts.isConditionalTypeNode(node)) {
-      const checkSet = extractStringLiterals(node.checkType, typeEnv, depth + 1)
-      const extSet = extractStringLiterals(node.extendsType, typeEnv, depth + 1)
-      const extWide = extSet === undefined && isWideStringType(node.extendsType, typeEnv, depth + 1)
-      if (checkSet !== undefined && (extSet !== undefined || extWide)) {
-        if (checkSet.size === 0) {
-          return isNakedTypeParam(node.checkType, typeEnv)
-            ? new Set()
-            : extractStringLiterals(node.trueType, typeEnv, depth + 1)
-        }
-        if (extWide || [...checkSet].every((k) => extSet.has(k))) {
-          return extractStringLiterals(node.trueType, typeEnv, depth + 1)
-        }
-        if ([...checkSet].every((k) => !extSet.has(k))) {
-          return extractStringLiterals(node.falseType, typeEnv, depth + 1)
-        }
-      }
-      const tSet = extractStringLiterals(node.trueType, typeEnv, depth + 1)
-      const fSet = extractStringLiterals(node.falseType, typeEnv, depth + 1)
-      if (tSet !== undefined || fSet !== undefined) {
-        return new Set([...(tSet ?? []), ...(fSet ?? [])])
-      }
-      return undefined
+      if (!usesTypeEnv(node, typeEnv)) return checkedToLiterals(checker.getTypeFromTypeNode(node), mode)
+      const branch = evalConditionalBranch(node, typeEnv, depth)
+      if (branch === 'never' || (branch === 'maybe-never' && mode === 'must')) return new Set()
+      if (branch === 'true') return extractStringLiterals(node.trueType, typeEnv, depth + 1, mode, seen)
+      if (branch === 'false') return extractStringLiterals(node.falseType, typeEnv, depth + 1, mode, seen)
+      return combineConditionalSets(
+        extractStringLiterals(node.trueType, typeEnv, depth + 1, mode, seen),
+        extractStringLiterals(node.falseType, typeEnv, depth + 1, mode, seen),
+        mode,
+      )
     }
     if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
-      if (!usesTypeEnv(node, typeEnv)) {
-        const checked = checker.getTypeFromTypeNode(node)
-        if ((checked.flags & ts.TypeFlags.Never) !== 0) return new Set()
-        if (checked.isStringLiteral()) return new Set([checked.value])
-        if (checked.isUnion() && checked.types.every((t) => t.isStringLiteral())) {
-          return new Set(checked.types.map((t) => t.value))
-        }
-        return undefined
-      }
-      const keyofKeys = (target, env, d) => {
-        if (target === undefined || d > 32) return undefined
-        if (ts.isParenthesizedTypeNode(target)) return keyofKeys(target.type, env, d + 1)
-        if (!usesTypeEnv(target, env)) {
-          const checkedTarget = checker.getTypeFromTypeNode(target)
-          if ((checkedTarget.flags & ts.TypeFlags.Never) !== 0) return new Set()
-          if (
-            (checkedTarget.flags &
-              (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess)) ===
-              0 &&
-            checker.getIndexInfosOfType(checkedTarget).length === 0
-          ) {
-            return new Set(checkedTarget.getProperties().map((p) => p.name))
-          }
-          return undefined
-        }
-        if (ts.isUnionTypeNode(target)) {
-          let acc
-          for (const m of target.types) {
-            if (hasStringIndex(m, env, true, d + 1)) continue
-            const sub = keyofKeys(m, env, d + 1)
-            if (sub === undefined) return undefined
-            acc = acc === undefined ? new Set(sub) : new Set([...acc].filter((k) => sub.has(k)))
-          }
-          return acc
-        }
-        if (ts.isIntersectionTypeNode(target)) {
-          const out = new Set()
-          for (const m of target.types) {
-            const sub = keyofKeys(m, env, d + 1)
-            if (sub === undefined) return undefined
-            for (const k of sub) out.add(k)
-          }
-          return out
-        }
-        if (ts.isTypeLiteralNode(target) && target.members.length === 0) return new Set()
-        if (hasStringIndex(target, env, false, d)) return undefined
-        const sub = new Set()
-        collectAst(target, sub, new Set(), env, d + 1, true)
-        if (sub.size > 0) return sub
-        return undefined
-      }
-      return keyofKeys(node.type, typeEnv, depth + 1)
+      return keyofKeys(node.type, typeEnv, depth + 1, mode, seen)
     }
     if (ts.isTypeReferenceNode(node)) {
       const refName = ts.isIdentifier(node.typeName) ? node.typeName.text : undefined
+      if (refName === 'PropertyKey') return undefined
       if (refName !== undefined && typeEnv.has(refName)) {
+        if (seen.has(node)) return mode === 'may' ? undefined : new Set()
         const bound = typeEnv.get(refName)
-        return extractStringLiterals(bound.node, bound.env, depth + 1)
+        seen.add(node)
+        try {
+          return extractStringLiterals(bound.node, bound.env, depth + 1, mode, seen)
+        } finally {
+          seen.delete(node)
+        }
       }
       if (refName === 'Exclude' && node.typeArguments?.length === 2) {
-        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1)
-        if (base !== undefined && isWideStringType(node.typeArguments[1], typeEnv, depth + 1)) return new Set()
-        const drop = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1)
-        if (base !== undefined && drop !== undefined) {
-          return new Set([...base].filter((k) => !drop.has(k)))
-        }
-        return undefined
+        const flip = mode === 'may' ? 'must' : 'may'
+        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1, mode, seen)
+        const drop = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1, flip, seen)
+        return subtractLiteralSets(base, drop, mode)
       }
       if (refName === 'Extract' && node.typeArguments?.length === 2) {
-        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1)
-        if (base !== undefined && isWideStringType(node.typeArguments[1], typeEnv, depth + 1)) return new Set(base)
-        const keep = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1)
-        if (keep !== undefined && isWideStringType(node.typeArguments[0], typeEnv, depth + 1)) return new Set(keep)
-        if (base !== undefined && keep !== undefined) {
-          return new Set([...base].filter((k) => keep.has(k)))
-        }
-        return undefined
+        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1, mode, seen)
+        const keep = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1, mode, seen)
+        return intersectLiteralSets(base, keep)
       }
       if (usesTypeEnv(node, typeEnv)) {
+        if (seen.has(node)) return mode === 'may' ? undefined : new Set()
         let sym = checker.getSymbolAtLocation(node.typeName)
         if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
-        for (const decl of sym?.declarations ?? []) {
-          if (ts.isTypeAliasDeclaration(decl)) {
-            return extractStringLiterals(decl.type, bindTypeParams(decl, node.typeArguments, typeEnv), depth + 1)
+        seen.add(node)
+        try {
+          for (const decl of sym?.declarations ?? []) {
+            if (ts.isTypeAliasDeclaration(decl)) {
+              return extractStringLiterals(
+                decl.type,
+                bindTypeParams(decl, node.typeArguments, typeEnv),
+                depth + 1,
+                mode,
+                seen,
+              )
+            }
           }
+        } finally {
+          seen.delete(node)
         }
-        return undefined
+        return mode === 'may' ? undefined : new Set()
       }
     }
-    if (usesTypeEnv(node, typeEnv)) return undefined
-    const checked = checker.getTypeFromTypeNode(node)
-    if (checked.isStringLiteral()) return new Set([checked.value])
-    if (checked.isUnion() && checked.types.every((t) => t.isStringLiteral())) {
-      return new Set(checked.types.map((t) => t.value))
-    }
-    return undefined
+    if (usesTypeEnv(node, typeEnv)) return mode === 'may' ? undefined : new Set()
+    return checkedToLiterals(checker.getTypeFromTypeNode(node), mode)
   }
 
   const PASS_THROUGH_WRAPPERS = new Set(['Partial', 'Readonly', 'Required'])
@@ -1046,12 +1014,12 @@ export function doorForms(root) {
       return
     }
     if (refName === 'Omit' && typeArguments?.length === 2) {
-      if (isWideStringType(typeArguments[1], typeEnv)) return
+      const omitted = extractStringLiterals(typeArguments[1], typeEnv, depth + 1, 'must')
+      if (omitted === undefined) return
       const subKeys = new Set()
       activeSites.add(refNode)
       collectAst(typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1, includeNonForm)
       activeSites.delete(refNode)
-      const omitted = extractStringLiterals(typeArguments[1], typeEnv) ?? new Set()
       for (const k of subKeys) {
         if (!omitted.has(k)) targetSet.add(k)
       }
