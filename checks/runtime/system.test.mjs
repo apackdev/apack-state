@@ -944,7 +944,7 @@ for (const [name, kernel] of kernels) {
 
   test(`${name}: liveRoots drops stopped roots eagerly on subscribe and lazily in admit`, async (t) => {
     // Eager cleanup (h.subscribe -> liveRoots.delete(ref)): after root 'p' stops and settles, starting root 'p/kid'
-    // with child 'g' must not probe kernel.read(config, 'p') in admit('p/kid/g').
+    // (which admits 'p/kid' and its child 'p/kid/kid/g1') must not probe kernel.read(config, 'p').
     let readsOfP = 0
     let counting = false
     const spyKernel = {
@@ -972,8 +972,8 @@ for (const [name, kernel] of kernels) {
     equal(defects, [], 'no defects on eager liveRoots cleanup')
 
     // Lazy cleanup (admit -> liveRoots.delete(prefix)): when root 'p' stop is committed in config but held at the
-    // durability gate (subscribe has not run yet), the first admit('p/kid/g1') probes 'p' once and prunes it, so a
-    // second child 'p/kid/g2' admitted before publication does not probe 'p' again.
+    // durability gate (subscribe has not run yet), starting 'p/kid' runs admit('p/kid'), which probes 'p' once and
+    // prunes it so admitting 'p/kid/kid/g1' and later 'p/kid/kid/g2' before publication does not probe 'p' again.
     let commit = 0
     let durable = 0
     let held = false
@@ -1098,15 +1098,21 @@ for (const [name, kernel] of kernels) {
         sentWhilePending = true
         // Called inside subscribe while host is mid-turn: sys.start queues 'p' in pendingByRef before kernel takes it.
         const hp = sys.start('p', parentWithKid)
-        // Immediately sending to p/kid before 'p' is in begun must pass named() via pendingByRef with zero defects.
+        // Sending to declared child p/kid while 'p' is pending must pass named() via pendingByRef + mayStart.
         void sys.send(sys.child(hp, 'kid'), { type: 'PING' })
+        // Sending to an undeclared child p/ghost while 'p' is pending must still fail named() (kills skipping mayStart).
+        void sys.send(sys.at('p/ghost'), { type: 'PING' })
       }
     })
     await sys.send(ht, { type: 'GO' })
     off()
     await sys.settled()
-    equal(sentWhilePending, true, 'subscribe callback ran and queued pending start + child send')
-    equal(defects, [], 'sending to a child of a pending start reports no unnamed-address defect')
+    equal(sentWhilePending, true, 'subscribe callback ran and queued pending start + child sends')
+    equal(
+      defects,
+      ['p/ghost was sent PING, and no state was ever started there or could be'],
+      'declared child of a pending start produces no defect while an undeclared child still reports unnamed-address',
+    )
   })
 
   test(`${name}: both names the earliest currently-running declarer after a stop and restart`, async (t) => {
