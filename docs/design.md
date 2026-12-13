@@ -850,11 +850,12 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
     no net among them; where that net declares no such arguments, as those two do not, none of its members declares
     them, and none is refused.
 - **A change may be an edit of a draft**: `{ data: (draft) => { draft.runs[id].status = 'done' } }`, wherever a
-  change goes and with a move into a state that needs nothing given. The door copies the plain objects and arrays of
-  the data, through every own key, runs the edit, and gives the kernel the top-level fields that changed, each
-  sharing every part the edit did not touch with the value it had. The copy and the comparison walk a list and never
-  the stack. An edit that gives something back, a promise included, or removes a field, fails its handler. In a move,
-  what the edit made of a field of a state the move leaves is gone with that state. A draft's fields are typed
+  change goes and with a move into a state that needs nothing given. The door wraps plain objects and arrays lazily
+  along each accessed path, runs the edit, and finishes from the paths written without walking untouched subtrees,
+  giving the kernel the top-level fields that changed, each sharing every untouched part with the value it had. A value
+  reached twice is a value, not a cell: an edit through one place changes that place alone. Every walk uses a list and
+  never the stack. An edit that gives something back, a promise included, or removes a field, fails its handler. In a
+  move, what the edit made of a field of a state the move leaves is gone with that state. A draft's fields are typed
   writable at every depth, so a list that was read, which is not, is not assigned into one; a change given as fields
   takes it, as `Givable` says, so the two forms sit side by side. An object that was read is assigned, since a
   read-only object goes wherever a writable one does, and it is frozen: changing it in that edit fails the handler,

@@ -622,13 +622,67 @@ export const runtime =
       )
     }
 
-    /** The names each state running here says are peers, by its address. */
-    const listing = new Map<string, readonly string[]>()
-    /** The definition each state a caller started runs, by its address: one the kernel took, and none it refused. */
+    /** The peers each tracked running state declares, by its address (only for states that declare at least one). */
+    const listedPeers = new Map<string, readonly string[]>()
+    /** Reverse index: for each peer name, the addresses of tracked states that declare it as a peer, in insertion order. */
+    const namedAsPeer = new Map<string, Set<string>>()
+    /** The definition each state a caller started ran with, by its address: kept for `named` after stops too. */
     const begun = new Map<string, object>()
-    /** Each start a caller made that the kernel has not taken yet, which may yet run where it names. */
-    const pending = new Set<readonly [string, object]>()
+    /** Currently running root states started by a caller, kept apart from stopped roots in `begun`. */
+    const liveRoots = new Map<string, object>()
+    /** Pending starts not yet taken by the kernel, indexed by address so `named` looks up by prefix. */
+    const pendingByRef = new Map<string, Set<readonly [string, object]>>()
     const running = (ref: string): boolean => h.ahead(ref) !== undefined
+
+    const removeListed = (ref: string): void => {
+      const prev = listedPeers.get(ref)
+      if (prev === undefined) return
+      listedPeers.delete(ref)
+      for (const peerName of prev) {
+        const claimers = namedAsPeer.get(peerName)
+        if (claimers === undefined) continue
+        claimers.delete(ref)
+        if (claimers.size === 0) namedAsPeer.delete(peerName)
+      }
+    }
+
+    const setListed = (ref: string, next: readonly string[]): void => {
+      const prev = listedPeers.get(ref)
+      if (next.length === 0) {
+        if (prev !== undefined) removeListed(ref)
+        return
+      }
+      if (prev !== undefined && prev.length === next.length && prev.every((name, i) => name === next[i])) return
+      if (prev !== undefined) {
+        const nextSet = new Set(next)
+        for (const peerName of prev) {
+          if (nextSet.has(peerName)) continue
+          const claimers = namedAsPeer.get(peerName)
+          if (claimers === undefined) continue
+          claimers.delete(ref)
+          if (claimers.size === 0) namedAsPeer.delete(peerName)
+        }
+      }
+      listedPeers.set(ref, next)
+      for (const peerName of next) {
+        let claimers = namedAsPeer.get(peerName)
+        if (claimers === undefined) {
+          claimers = new Set()
+          namedAsPeer.set(peerName, claimers)
+        }
+        claimers.add(ref)
+      }
+    }
+
+    // Eagerly drop stopped states from the live root and peer indexes once their stop leaves the gate.
+    h.subscribe((refs) => {
+      for (const ref of refs) {
+        if (running(ref)) continue
+        liveRoots.delete(ref)
+        removeListed(ref)
+      }
+    })
+
     /**
      * A name is a state of this system or a peer of it, never both: a state does not run under a name a peer has,
      * or one a running state's definition says is a peer, and its definition names no running state as a peer.
@@ -636,9 +690,16 @@ export const runtime =
      */
     const both = (ref: string, state: unknown): string | undefined => {
       if (peers.has(ref)) return `${ref} is a peer of this system, and a name is a state of it or a peer, not both`
-      for (const [other, listed] of listing) {
-        if (other !== ref && running(other) && listed.includes(ref)) {
-          return `${other} says ${ref} is a peer, and a name is a state of this system or a peer, not both`
+      const claimers = namedAsPeer.get(ref)
+      if (claimers !== undefined) {
+        for (const other of claimers) {
+          if (!running(other)) {
+            removeListed(other)
+            continue
+          }
+          if (other !== ref) {
+            return `${other} says ${ref} is a peer, and a name is a state of this system or a peer, not both`
+          }
         }
       }
       for (const name of typeof state === 'object' && state !== null ? peersOf(state) : []) {
@@ -655,13 +716,23 @@ export const runtime =
       const refused = both(ref, state)
       if (refused !== undefined) throw new Error(refused)
       const start = [ref, state] as const
-      pending.add(start)
+      let bucket = pendingByRef.get(ref)
+      if (bucket === undefined) {
+        bucket = new Set()
+        pendingByRef.set(ref, bucket)
+      }
+      bucket.add(start)
       // A start the kernel refuses leaves what runs there, and what this system knows of it, as they were
       h.start(ref, state, given[0] as Data | undefined, owner, (started) => {
-        pending.delete(start)
+        const held = pendingByRef.get(ref)
+        if (held !== undefined) {
+          held.delete(start)
+          if (held.size === 0) pendingByRef.delete(ref)
+        }
         if (!started) return
         begun.set(ref, state)
-        listing.set(ref, peersOf(state))
+        liveRoots.set(ref, state)
+        setListed(ref, peersOf(state))
       })
     }
     /**
@@ -671,13 +742,27 @@ export const runtime =
      * else is taken. What it gives is that state, or nothing where it may run.
      */
     const admit = (ref: string): readonly string[] => {
-      // A state a caller started is under none that runs: it was held to this as it was started
-      const top = [...begun.keys()].find((one) => ref.startsWith(`${one}/`) && running(one))
-      if (top === undefined) return []
-      const state = startedAt(begun.get(top), top, ref.slice(top.length + 1), h.ahead)
+      // A state a caller started is under none that runs: it was held to this as it was started.
+      // Match only prefixes of `ref` by its `/` segments (O(depth of ref), independent of total roots).
+      let top: string | undefined
+      let topState: object | undefined
+      for (let slash = ref.indexOf('/'); slash !== -1; slash = ref.indexOf('/', slash + 1)) {
+        const prefix = ref.slice(0, slash)
+        const found = liveRoots.get(prefix)
+        if (found === undefined) continue
+        if (!running(prefix)) {
+          liveRoots.delete(prefix)
+          continue
+        }
+        top = prefix
+        topState = found
+        break
+      }
+      if (top === undefined || topState === undefined) return []
+      const state = startedAt(topState, top, ref.slice(top.length + 1), h.ahead)
       const refused = both(ref, state)
       if (refused === undefined) {
-        listing.set(ref, typeof state === 'object' && state !== null ? peersOf(state) : [])
+        setListed(ref, typeof state === 'object' && state !== null ? peersOf(state) : [])
         return []
       }
       defect({ message: `${refused}, so ${top}, which it runs under, is stopped`, ref })
@@ -690,10 +775,20 @@ export const runtime =
      * it is taken. A send or a stop to such an address while nothing runs there is no defect, since a handle names a
      * place and what ran there may have stopped or may not have started yet.
      */
-    const named = (ref: string): boolean =>
-      [...begun, ...pending].some(
-        ([top, state]) => ref === top || (ref.startsWith(`${top}/`) && mayStart(state, ref.slice(top.length + 1))),
-      )
+    const named = (ref: string): boolean => {
+      if (begun.has(ref) || pendingByRef.has(ref)) return true
+      for (let slash = ref.indexOf('/'); slash !== -1; slash = ref.indexOf('/', slash + 1)) {
+        const top = ref.slice(0, slash)
+        const rest = ref.slice(slash + 1)
+        const started = begun.get(top)
+        if (started !== undefined && mayStart(started, rest)) return true
+        const queued = pendingByRef.get(top)
+        if (queued !== undefined) {
+          for (const [, state] of queued) if (mayStart(state, rest)) return true
+        }
+      }
+      return false
+    }
     /** A program's send or stop to an address no state could ever have run at is a defect that names it. */
     const unnamed = (ref: string, what: () => string): boolean => {
       // A closed system takes nothing, and says so as it does for any address
