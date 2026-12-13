@@ -4222,6 +4222,48 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     await k1Mounted.got.send({ type: 'INC' })
     equal(k1Mounted.got.state.value?.data.n, 1, `${kname}: click after run 2 is shown increments run 2`)
 
+    // 1a. Synchronous watcher firing on start (from stopped) or same-step restart already sees the new run
+    const syncRestartChild = state()({
+      data: { ver: given, n: 0 },
+      on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+    })
+    const syncRestartHost = state()({
+      data: { show: true, ver: 1 },
+      starts: (start) => ({
+        one: start({
+          from: ['show', 'ver'],
+          args: (d) => (d.show ? { ver: d.ver } : undefined),
+          state: syncRestartChild,
+        }),
+      }),
+      on: {
+        SET: (e) => ({ data: { show: e.show, ver: e.ver } }),
+      },
+    })
+    const srH = sys.start('sr', syncRestartHost)
+    const srTop = mount(() => useState('sr'))
+    const srKid = mount(() => useState(() => srTop.got.child('one')))
+    const srSends = []
+    srKid.scope.run(() => {
+      watch(
+        () => srKid.got.state.value?.data.ver,
+        (ver) => {
+          if (ver === 2 || ver === 3) srSends.push(srKid.got.send({ type: 'INC' }))
+        },
+        { flush: 'sync' },
+      )
+    })
+    // Same-step restart (mirror already exists): sync watcher on ver === 2 sends to run 2 immediately
+    await sys.send(srH, { type: 'SET', show: true, ver: 2 })
+    await Promise.all(srSends)
+    srSends.length = 0
+    equal(srKid.got.state.value?.data.n, 1, `${kname}: sync watcher on same-step restart sends to the new run`)
+    // Stop then start (mirror recreated): sync watcher on ver === 3 sends to run 3 immediately
+    await sys.send(srH, { type: 'SET', show: false, ver: 2 })
+    await sys.send(srH, { type: 'SET', show: true, ver: 3 })
+    await Promise.all(srSends)
+    equal(srKid.got.state.value?.data.n, 1, `${kname}: sync watcher on start after stop sends to the new run`)
+
     // 1b. Same-step restart with identical visible snapshot data still advances the box's run
     const sameChild = state()({
       data: { ver: given, n: 0 },

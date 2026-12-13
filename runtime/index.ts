@@ -511,7 +511,22 @@ export const askRun = (
   how?: Delivering,
 ): Asking<never> => {
   const ops = runOps.get(system)
-  if (ops === undefined) return (system as System).ask(of as never, name as never, args as never) as Asking<never>
+  if (ops === undefined) {
+    const fallback = system as unknown as {
+      readonly ask: (
+        of: { readonly ref: string },
+        name: string,
+        args: unknown,
+        progress?: (updates: readonly unknown[]) => void,
+        how?: Delivering,
+      ) => Asking<never>
+    }
+    return how !== undefined
+      ? fallback.ask(of, name, args, progress, how)
+      : progress !== undefined
+        ? fallback.ask(of, name, args, progress)
+        : fallback.ask(of, name, args)
+  }
   return ops.ask(of.ref, name, args, run, progress, how)
 }
 

@@ -887,6 +887,58 @@ for (const [name, kernel] of kernels) {
 
     await sendRun(sys, h, { type: 'INC' }, run2)
     equal(await askRun(sys, h, 'GET', {}, run2).outcome, { ok: true, value: 1 }, 'askRun naming run2 succeeds')
+
+    // askRun forwards progress and delivery/origin both on runtime systems and on non-runtime fallback systems
+    const delivered = []
+    const { sys: delivSys, defects: delivDefects } = make(t, kernel, {
+      deliver: (delivery, run) => {
+        delivered.push(delivery)
+        return run()
+      },
+    })
+    const progDef = state()({
+      data: {},
+      answers: (answer) => ({
+        WORK: answer({
+          prepare: (args) => args,
+          work: (_input, { progress }) => {
+            progress('halfway')
+            return 'done'
+          },
+          done: (outcome) => (outcome.ok ? outcome.value : outcome.failure.message),
+        }),
+      }),
+    })
+    const ph = delivSys.start('p', progDef)
+    const prun = shownRun(delivSys, ph)
+    const updates = []
+    const progOutcome = await askRun(delivSys, ph, 'WORK', { v: 1 }, prun, (u) => void updates.push(...u), {
+      delivery: 'req-1',
+      origin: { system: 'win', step: 3 },
+    }).outcome
+    equal(progOutcome, { ok: true, value: 'done' }, 'askRun with progress/delivery resolves ok')
+    equal(updates, ['halfway'], 'askRun forwards progress updates on runtime system')
+    equal(delivered, ['req-1', 'req-1'], 'askRun forwards delivery on prepare and done')
+    equal(delivDefects, [], 'no defects on askRun with progress/delivery')
+
+    const fallbackCalls = []
+    const mockSys = {
+      tag: 'mock',
+      ask(of, askName, args, progress, how) {
+        fallbackCalls.push({ self: this.tag, of, askName, args, progress, how })
+        const outcome = Promise.resolve({ ok: true, value: 42 })
+        return Object.assign(outcome, { outcome, gone: () => {} })
+      },
+    }
+    const onProg = () => {}
+    const how = { delivery: 'ctx', origin: { system: 'win', step: 1 } }
+    equal(await askRun(mockSys, { ref: 's' }, 'GET', { a: 1 }, 7, onProg, how).outcome, { ok: true, value: 42 })
+    equal(
+      fallbackCalls,
+      [{ self: 'mock', of: { ref: 's' }, askName: 'GET', args: { a: 1 }, progress: onProg, how }],
+      'askRun fallback preserves this and forwards progress and how to non-runtime System.ask',
+    )
+
     equal(defects, [], 'no defects for valid/stale named-run calls')
   })
 }
