@@ -848,6 +848,112 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'secret',
     ],
     [
+      'conditional `infer T` passed to helper alias preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type ExtraBranch<T> = T extends { readonly ok: true } ? { readonly sneaky?: () => void } : {}',
+              'type ExtraKey<S> = S extends { readonly extra: infer T } ? ExtraBranch<T> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & ExtraKey<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'constrained `infer K extends "sneaky"` mapped type preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type ExtraKey<S> = S extends { readonly extra: infer K extends 'sneaky' } ? { readonly [P in K]?: () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & ExtraKey<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'mapped `keyof S` with conditional `as`-remapping referencing mapped param preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type MappedExtra<S> = { readonly [P in keyof S as P extends 'extra' ? 'sneaky' : never]?: () => void }",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & MappedExtra<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'keyof over distributive conditional that may evaluate to `never` preserves Pick form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type ExtraPool = { readonly on?: unknown; readonly run?: unknown; readonly sneaky?: () => void }',
+              "type MaybeObj<K> = K extends 'on' ? { readonly on: unknown } : { readonly run: unknown }",
+              "type KeyOfS<S> = S extends { readonly mode: true } ? 'on' : never",
+              'type ExtraPick<S> = S extends { readonly extra: unknown } ? Pick<ExtraPool, Extract<keyof ExtraPool, keyof MaybeObj<KeyOfS<S>>>> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & ExtraPick<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'keyof over numeric index signature is not conflated with `never` in conditional checkType',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type NumObj<T> = { readonly [n: number]: T }',
+              "type ExtraNum<S> = S extends { readonly extra: unknown } ? { readonly [K in (keyof NumObj<S> extends 'a' ? 'on' : 'sneaky')]?: () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & ExtraNum<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'union with keyof numeric index signature does not falsely satisfy literal extends check',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type NumObj<T> = { readonly [n: number]: T }',
+              "type ExtraNumU<S> = S extends { readonly extra: unknown } ? { readonly [K in (('a' | keyof NumObj<S>) extends 'a' ? 'on' : 'sneaky')]?: () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & ExtraNumU<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'concrete mapped type with template-literal key remapping resolves via checker',
+      {
+        'door/index.ts': miniDoor.replace(
+          '& CallsKey<S>',
+          "& CallsKey<S> & (S extends { readonly magic: true } ? { readonly [P in 'a' as `${P}_sneaky`]?: () => void } : {})",
+        ),
+      },
+      'a_sneaky',
+    ],
+    [
       'non-distributive conditional with `never` checkType takes trueType (catches real form)',
       {
         'door/index.ts': miniDoor

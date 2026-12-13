@@ -362,19 +362,37 @@ export function doorForms(root) {
 
   let activeFreeParams = new Set()
 
-  /** Whether a type AST subtree references any type parameter bound in `typeEnv` or free on the enclosing root type. */
+  /** Whether a type AST subtree references any type parameter bound in `typeEnv` or free outside `node`. */
   const usesTypeEnv = (node, typeEnv) => {
-    if (node === undefined || (typeEnv.size === 0 && activeFreeParams.size === 0)) return false
+    if (node === undefined) return false
+    const rootFile = node.pos >= 0 ? node.getSourceFile() : undefined
     let found = false
     const scan = (n) => {
       if (found) return
-      if (
-        ts.isTypeReferenceNode(n) &&
-        ts.isIdentifier(n.typeName) &&
-        (typeEnv.has(n.typeName.text) || activeFreeParams.has(n.typeName.text))
-      ) {
-        found = true
-        return
+      if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName)) {
+        if (typeEnv.has(n.typeName.text) || activeFreeParams.has(n.typeName.text)) {
+          found = true
+          return
+        }
+        if (n.pos >= 0) {
+          const sym = checker.getSymbolAtLocation(n.typeName)
+          if (sym !== undefined && (sym.flags & ts.SymbolFlags.TypeParameter) !== 0) {
+            const isLocal =
+              rootFile !== undefined &&
+              sym.declarations?.some(
+                (d) =>
+                  ts.isTypeParameterDeclaration(d) &&
+                  d.pos >= 0 &&
+                  d.getSourceFile() === rootFile &&
+                  d.pos >= node.pos &&
+                  d.end <= node.end,
+              )
+            if (!isLocal) {
+              found = true
+              return
+            }
+          }
+        }
       }
       ts.forEachChild(n, scan)
     }
@@ -559,23 +577,11 @@ export function doorForms(root) {
   const isNakedTypeParam = (node, typeEnv) => {
     let cur = node
     while (cur !== undefined && ts.isParenthesizedTypeNode(cur)) cur = cur.type
-    return (
-      cur !== undefined &&
-      ts.isTypeReferenceNode(cur) &&
-      ts.isIdentifier(cur.typeName) &&
-      typeEnv.has(cur.typeName.text)
-    )
-  }
-
-  const isNonStringKeyNode = (node) => {
-    let cur = node
-    while (cur !== undefined && ts.isParenthesizedTypeNode(cur)) cur = cur.type
-    return (
-      cur !== undefined &&
-      (cur.kind === ts.SyntaxKind.NumberKeyword ||
-        cur.kind === ts.SyntaxKind.SymbolKeyword ||
-        cur.kind === ts.SyntaxKind.BigIntKeyword)
-    )
+    if (cur === undefined || !ts.isTypeReferenceNode(cur) || !ts.isIdentifier(cur.typeName)) return false
+    if (typeEnv.has(cur.typeName.text) || activeFreeParams.has(cur.typeName.text)) return true
+    if (cur.pos < 0) return false
+    const sym = checker.getSymbolAtLocation(cur.typeName)
+    return sym !== undefined && (sym.flags & ts.SymbolFlags.TypeParameter) !== 0
   }
 
   const checkedToLiterals = (checked, mode) => {
@@ -696,9 +702,7 @@ export function doorForms(root) {
       return keyofKeys(typeArguments[0], env, d + 1, mode, seen)
     }
     if (refName === 'Record' && typeArguments?.length === 2) {
-      const keyNode = typeArguments[0]
-      if (isNonStringKeyNode(keyNode)) return new Set()
-      return extractStringLiterals(keyNode, env, d + 1, mode, seen)
+      return extractStringLiterals(typeArguments[0], env, d + 1, mode, seen)
     }
     if (refName === 'Omit' && typeArguments?.length === 2) {
       const flip = mode === 'may' ? 'must' : 'may'
@@ -755,16 +759,10 @@ export function doorForms(root) {
         }
         const infos = checker.getIndexInfosOfType(checkedTarget)
         if (infos.some((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0)) return undefined
-        if (
-          mode === 'may' &&
-          infos.some(
-            (info) =>
-              (info.keyType.flags & (ts.TypeFlags.Number | ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) === 0,
-          )
-        ) {
-          return undefined
-        }
-        return new Set(checkedTarget.getProperties().map((p) => p.name))
+        if (mode === 'may' && infos.length > 0) return undefined
+        const props = checkedTarget.getProperties()
+        if (mode === 'may' && props.some((p) => String(p.escapedName).startsWith('__@'))) return undefined
+        return new Set(props.map((p) => p.name))
       }
     }
     if (ts.isUnionTypeNode(target)) {
@@ -787,7 +785,7 @@ export function doorForms(root) {
     }
     if (ts.isConditionalTypeNode(target)) {
       const branch = evalConditionalBranch(target, env, d)
-      if (branch === 'never') return undefined
+      if (branch === 'never' || (branch === 'maybe-never' && mode === 'may')) return undefined
       if (branch === 'true') return keyofKeys(target.trueType, env, d + 1, mode, seen)
       if (branch === 'false') return keyofKeys(target.falseType, env, d + 1, mode, seen)
       return combineConditionalSets(
@@ -801,7 +799,7 @@ export function doorForms(root) {
       for (const m of target.members) {
         if (ts.isIndexSignatureDeclaration(m)) {
           const keyNode = m.parameters[0]?.type
-          if (keyNode !== undefined && !isNonStringKeyNode(keyNode)) {
+          if (keyNode !== undefined) {
             const idxKeys = extractStringLiterals(keyNode, env, d + 1, mode, seen)
             if (idxKeys === undefined) return undefined
             for (const k of idxKeys) out.add(k)
@@ -811,6 +809,7 @@ export function doorForms(root) {
         if (ts.isPropertySignature(m) || ts.isMethodSignature(m)) {
           const name = propNameOf(m.name)
           if (name !== undefined) out.add(name)
+          else if (mode === 'may') return undefined
         }
       }
       if (ts.isInterfaceDeclaration(target)) {
@@ -829,13 +828,11 @@ export function doorForms(root) {
       const constraint = target.typeParameter.constraint
       if (constraint === undefined) return mode === 'may' ? undefined : new Set()
       if (target.nameType === undefined) {
-        if (isNonStringKeyNode(constraint)) return new Set()
         return extractStringLiterals(constraint, env, d + 1, mode, seen)
       }
       const srcKeys = extractStringLiterals(constraint, env, d + 1, mode, seen)
       if (srcKeys === undefined) {
         if (mode === 'may') return undefined
-        if (isNonStringKeyNode(target.nameType)) return new Set()
         const remappedEnv = new Map(env)
         remappedEnv.set(target.typeParameter.name.text, {
           node: ts.factory.createKeywordTypeNode(ts.SyntaxKind.StringKeyword),
@@ -955,6 +952,19 @@ export function doorForms(root) {
         if (seen.has(node)) return mode === 'may' ? undefined : new Set()
         let sym = checker.getSymbolAtLocation(node.typeName)
         if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+        if (sym !== undefined && (sym.flags & ts.SymbolFlags.TypeParameter) !== 0) {
+          if (mode === 'must') return new Set()
+          const paramDecl = sym.declarations?.find((d) => ts.isTypeParameterDeclaration(d))
+          if (paramDecl?.constraint !== undefined) {
+            seen.add(node)
+            try {
+              return extractStringLiterals(paramDecl.constraint, typeEnv, depth + 1, 'may', seen)
+            } finally {
+              seen.delete(node)
+            }
+          }
+          return undefined
+        }
         seen.add(node)
         try {
           for (const decl of sym?.declarations ?? []) {
