@@ -1049,6 +1049,126 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'extra_record',
     ],
     [
+      'shadowed mapped type param in remapped nameType does not leak outer typeEnv binding',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type ShadowedMap<K, S> = { [K in keyof S as K extends 'bad' ? never : 'secretForm']?: () => void }",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace(
+            '& CallsKey<S>',
+            "& CallsKey<S> & (S extends { readonly special: true } ? ShadowedMap<'bad', S> : {})",
+          ),
+      },
+      'secretForm',
+    ],
+    [
+      'shadowed mapped type param in value type does not leak outer typeEnv binding',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type ShadowedVal<K, S> = { [K in keyof S as 'secretForm2']?: K extends 'bad' ? Refused<'no'> : () => void }",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace(
+            '& CallsKey<S>',
+            "& CallsKey<S> & (S extends { readonly special: true } ? ShadowedVal<'bad', S> : {})",
+          ),
+      },
+      'secretForm2',
+    ],
+    [
+      'intersection of string literal param with number evaluates as never in conditional key check',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type NeverCheck<K, S> = { [P in (K & number) extends 'b' ? 'secretForm' : 'other']?: S }",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', "& CallsKey<S> & (S extends { readonly special: true } ? NeverCheck<'a', S> : {})"),
+      },
+      'secretForm',
+    ],
+    [
+      'intersection of string literal param with number evaluates as never in conditional value check',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type NeverCheckVal<K, S> = { readonly secretForm2?: (K & number) extends 'b' ? S : Refused<'no'> }",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace(
+            '& CallsKey<S>',
+            "& CallsKey<S> & (S extends { readonly special: true } ? NeverCheckVal<'a', S> : {})",
+          ),
+      },
+      'secretForm2',
+    ],
+    [
+      'intersection of string literal param with unknown free param does not prune true branch',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type FreeInterCheck<K, S> = { [P in (K & S) extends 'b' ? 'secretForm' : 'on']?: () => void }",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace(
+            '& CallsKey<S>',
+            "& CallsKey<S> & (S extends { readonly special: true } ? FreeInterCheck<'a', S> : {})",
+          ),
+      },
+      'secretForm',
+    ],
+    [
+      'indexed access into generic remapped MappedTypeNode with unknown srcKeys preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type RemappedBag<S> = { [K in keyof S as 'extra']: { readonly secretForm?: S } }",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace(
+            '& CallsKey<S>',
+            "& CallsKey<S> & (S extends { readonly special: true } ? RemappedBag<S>['extra'] : {})",
+          ),
+      },
+      'secretForm',
+    ],
+    [
+      'indexed access into generic IndexSignatureDeclaration preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            ['type IndexedBag<S> = { [k: string]: { readonly secretForm2?: S } }', 'type CallsKey<S>'].join('\n'),
+          )
+          .replace(
+            '& CallsKey<S>',
+            "& CallsKey<S> & (S extends { readonly special: true } ? IndexedBag<S>['extra'] : {})",
+          ),
+      },
+      'secretForm2',
+    ],
+    [
       'non-distributive conditional with `never` checkType takes trueType (catches real form)',
       {
         'door/index.ts': miniDoor
@@ -1185,12 +1305,13 @@ export interface AnswerScope extends Scope {
           "type DeadKey<K extends 'a' | 'b'> = { readonly [P in K extends 'c' ? 'ghost6' : 'on']?: () => void }",
           "type RefusedOnly<K extends 'a' | 'b'> = { readonly ghost7?: K extends 'a' | 'b' ? Refused<'no'> : () => void }",
           "type ConstrainedDead<S, K extends 'a' | 'b' = S extends { readonly x: 1 } ? 'a' : 'b'> = DeadKey<K> & RefusedOnly<K>",
+          "type DeadNeverInter<K, S> = { [P in (K & number) extends 'b' ? 'on' : 'ghost8']?: S }",
           'type CallsKey<S>',
         ].join('\n'),
       )
       .replace(
         '& CallsKey<S>',
-        "& CallsKey<S> & Extra<S> & OmitAll<S> & OmitAllGeneric<S> & OmitBothBranches<S> & ExcludeIdx<S> & NeverRemap<S> & NeverDist<S> & ConstrainedDead<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
+        "& CallsKey<S> & Extra<S> & OmitAll<S> & OmitAllGeneric<S> & OmitBothBranches<S> & ExcludeIdx<S> & NeverRemap<S> & NeverDist<S> & ConstrainedDead<S> & (S extends { readonly special: true } ? DeadNeverInter<'a', S> : {}) & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
       ),
   })
   deepStrictEqual(concreteDeadBranches, [])

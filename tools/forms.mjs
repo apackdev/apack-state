@@ -414,6 +414,23 @@ export function doorForms(root) {
     return nextEnv
   }
 
+  const shadowInferParams = (extendsType, typeEnv) => {
+    if (extendsType === undefined || typeEnv.size === 0) return typeEnv
+    let nextEnv
+    const scan = (n) => {
+      if (ts.isInferTypeNode(n)) {
+        const name = n.typeParameter.name.text
+        if (typeEnv.has(name)) {
+          nextEnv ??= new Map(typeEnv)
+          nextEnv.delete(name)
+        }
+      }
+      ts.forEachChild(n, scan)
+    }
+    scan(extendsType)
+    return nextEnv ?? typeEnv
+  }
+
   /** Collects every AST type node (and lexical `typeEnv`) of property `keyName` across branches/members of `objNode`. */
   const lookupPropertyTypes = (objNode, keyName, typeEnv, depth = 0, out = [], seen = new Set()) => {
     if (objNode === undefined || depth > 32) return out
@@ -421,7 +438,14 @@ export function doorForms(root) {
       return lookupPropertyTypes(objNode.type, keyName, typeEnv, depth + 1, out, seen)
     }
     if (ts.isConditionalTypeNode(objNode)) {
-      lookupPropertyTypes(objNode.trueType, keyName, typeEnv, depth + 1, out, seen)
+      lookupPropertyTypes(
+        objNode.trueType,
+        keyName,
+        shadowInferParams(objNode.extendsType, typeEnv),
+        depth + 1,
+        out,
+        seen,
+      )
       lookupPropertyTypes(objNode.falseType, keyName, typeEnv, depth + 1, out, seen)
       return out
     }
@@ -479,6 +503,14 @@ export function doorForms(root) {
       for (const member of objNode.members) {
         if ((ts.isPropertySignature(member) || ts.isMethodSignature(member)) && propNameOf(member.name) === keyName) {
           out.push({ node: ts.isPropertySignature(member) ? member.type : member, env: typeEnv })
+        } else if (ts.isIndexSignatureDeclaration(member)) {
+          const keyNode = member.parameters[0]?.type
+          if (keyNode !== undefined) {
+            const idxKeys = extractStringLiterals(keyNode, typeEnv, depth + 1)
+            if (idxKeys === undefined || idxKeys.has(keyName)) {
+              out.push({ node: member.type, env: typeEnv })
+            }
+          }
         }
       }
       return out
@@ -506,8 +538,13 @@ export function doorForms(root) {
               env: typeEnv,
             })
             const outKeys = extractStringLiterals(objNode.nameType, mappedEnv, depth + 1)
-            if (outKeys?.has(keyName)) out.push({ node: objNode.type, env: mappedEnv })
+            if (outKeys === undefined || outKeys.has(keyName)) out.push({ node: objNode.type, env: mappedEnv })
           }
+        } else {
+          const shadowedEnv = new Map(typeEnv)
+          shadowedEnv.delete(objNode.typeParameter.name.text)
+          const outKeys = extractStringLiterals(objNode.nameType, shadowedEnv, depth + 1)
+          if (outKeys === undefined || outKeys.has(keyName)) out.push({ node: objNode.type, env: shadowedEnv })
         }
       }
       return out
@@ -592,6 +629,20 @@ export function doorForms(root) {
     ts.TypeFlags.NumberLiteral |
     ts.TypeFlags.BigIntLiteral
 
+  const PURE_NON_STRING_PRIMITIVE_FLAGS =
+    NON_STRING_KEY_FLAGS |
+    ts.TypeFlags.Boolean |
+    ts.TypeFlags.BooleanLiteral |
+    ts.TypeFlags.Null |
+    ts.TypeFlags.Undefined |
+    ts.TypeFlags.Void
+
+  const isPureNonStringPrimitive = (checked) =>
+    (checked.flags & PURE_NON_STRING_PRIMITIVE_FLAGS) !== 0 ||
+    (checked.isUnion() &&
+      checked.types.length > 0 &&
+      checked.types.every((t) => (t.flags & PURE_NON_STRING_PRIMITIVE_FLAGS) !== 0))
+
   const checkedToLiterals = (checked, mode, strictStringOnly = false) => {
     if ((checked.flags & ts.TypeFlags.Never) !== 0) return new Set()
     if ((checked.flags & (ts.TypeFlags.String | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return undefined
@@ -668,9 +719,10 @@ export function doorForms(root) {
     if (ts.isConditionalTypeNode(node)) {
       const { branch } = evalConditionalBranch(node, typeEnv, depth)
       if (branch === 'never') return true
-      if (branch === 'true') return isNonFormAstType(node.trueType, typeEnv, depth + 1)
+      const trueEnv = shadowInferParams(node.extendsType, typeEnv)
+      if (branch === 'true') return isNonFormAstType(node.trueType, trueEnv, depth + 1)
       if (branch === 'false') return isNonFormAstType(node.falseType, typeEnv, depth + 1)
-      return isNonFormAstType(node.trueType, typeEnv, depth + 1) && isNonFormAstType(node.falseType, typeEnv, depth + 1)
+      return isNonFormAstType(node.trueType, trueEnv, depth + 1) && isNonFormAstType(node.falseType, typeEnv, depth + 1)
     }
     if (isUndefinedTypeNode(node) || isRefusedTypeNode(node)) return true
     if (ts.isIndexedAccessTypeNode(node) && usesTypeEnv(node, typeEnv)) {
@@ -814,10 +866,11 @@ export function doorForms(root) {
     if (ts.isConditionalTypeNode(target)) {
       const { branch, maybeNever } = evalConditionalBranch(target, env, d)
       if (branch === 'never' || (maybeNever && mode === 'may')) return undefined
-      if (branch === 'true') return keyofKeys(target.trueType, env, d + 1, mode, seen, strictStringOnly)
+      const trueEnv = shadowInferParams(target.extendsType, env)
+      if (branch === 'true') return keyofKeys(target.trueType, trueEnv, d + 1, mode, seen, strictStringOnly)
       if (branch === 'false') return keyofKeys(target.falseType, env, d + 1, mode, seen, strictStringOnly)
       return combineConditionalSets(
-        keyofKeys(target.trueType, env, d + 1, mode, seen, strictStringOnly),
+        keyofKeys(target.trueType, trueEnv, d + 1, mode, seen, strictStringOnly),
         keyofKeys(target.falseType, env, d + 1, mode, seen, strictStringOnly),
         mode,
       )
@@ -967,10 +1020,32 @@ export function doorForms(root) {
       if (!usesTypeEnv(node, typeEnv)) {
         return checkedToLiterals(checker.getTypeFromTypeNode(node), mode, strictStringOnly)
       }
-      const memberStrict = strictStringOnly && !node.types.some((m) => m.kind === ts.SyntaxKind.StringKeyword)
+      if (strictStringOnly) {
+        const hasStringKeyword = node.types.some((m) => m.kind === ts.SyntaxKind.StringKeyword)
+        let acc
+        let hasNonStringPrimitive = false
+        let sawUnknown = false
+        for (const member of node.types) {
+          if (!usesTypeEnv(member, typeEnv) && isPureNonStringPrimitive(checker.getTypeFromTypeNode(member))) {
+            hasNonStringPrimitive = true
+            continue
+          }
+          if (extractStringLiterals(member, typeEnv, depth + 1, 'must', seen) === undefined) continue
+          const sub = extractStringLiterals(member, typeEnv, depth + 1, mode, seen, !hasStringKeyword)
+          if (sub === undefined) {
+            sawUnknown = true
+            continue
+          }
+          acc = acc === undefined ? new Set(sub) : new Set([...acc].filter((k) => sub.has(k)))
+        }
+        if (acc !== undefined && acc.size === 0) return new Set()
+        if (hasNonStringPrimitive && (hasStringKeyword || acc !== undefined)) return new Set()
+        if (sawUnknown || hasNonStringPrimitive) return undefined
+        return acc
+      }
       let acc
       for (const member of node.types) {
-        const sub = extractStringLiterals(member, typeEnv, depth + 1, mode, seen, memberStrict)
+        const sub = extractStringLiterals(member, typeEnv, depth + 1, mode, seen, false)
         acc = intersectLiteralSets(acc, sub)
       }
       return acc
@@ -981,13 +1056,14 @@ export function doorForms(root) {
       }
       const { branch, maybeNever } = evalConditionalBranch(node, typeEnv, depth)
       if (branch === 'never' || (maybeNever && mode === 'must')) return new Set()
+      const trueEnv = shadowInferParams(node.extendsType, typeEnv)
       if (branch === 'true')
-        return extractStringLiterals(node.trueType, typeEnv, depth + 1, mode, seen, strictStringOnly)
+        return extractStringLiterals(node.trueType, trueEnv, depth + 1, mode, seen, strictStringOnly)
       if (branch === 'false') {
         return extractStringLiterals(node.falseType, typeEnv, depth + 1, mode, seen, strictStringOnly)
       }
       return combineConditionalSets(
-        extractStringLiterals(node.trueType, typeEnv, depth + 1, mode, seen, strictStringOnly),
+        extractStringLiterals(node.trueType, trueEnv, depth + 1, mode, seen, strictStringOnly),
         extractStringLiterals(node.falseType, typeEnv, depth + 1, mode, seen, strictStringOnly),
         mode,
       )
@@ -1153,7 +1229,14 @@ export function doorForms(root) {
       return
     }
     if (ts.isConditionalTypeNode(node)) {
-      collectAst(node.trueType, targetSet, excludedNames, typeEnv, depth + 1, includeNonForm)
+      collectAst(
+        node.trueType,
+        targetSet,
+        excludedNames,
+        shadowInferParams(node.extendsType, typeEnv),
+        depth + 1,
+        includeNonForm,
+      )
       collectAst(node.falseType, targetSet, excludedNames, typeEnv, depth + 1, includeNonForm)
       return
     }
@@ -1208,11 +1291,15 @@ export function doorForms(root) {
             }
           }
         }
-      } else if (includeNonForm || node.type === undefined || !isNonFormAstType(node.type, typeEnv)) {
-        const litKeys = extractStringLiterals(node.nameType, typeEnv)
-        if (litKeys !== undefined) {
-          for (const k of litKeys) {
-            if (!excludedNames.has(k)) targetSet.add(k)
+      } else {
+        const shadowedEnv = new Map(typeEnv)
+        shadowedEnv.delete(node.typeParameter.name.text)
+        if (includeNonForm || node.type === undefined || !isNonFormAstType(node.type, shadowedEnv)) {
+          const litKeys = extractStringLiterals(node.nameType, shadowedEnv)
+          if (litKeys !== undefined) {
+            for (const k of litKeys) {
+              if (!excludedNames.has(k)) targetSet.add(k)
+            }
           }
         }
       }
