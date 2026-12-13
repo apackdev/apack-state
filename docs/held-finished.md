@@ -67,18 +67,20 @@ export interface Hold {
     and leave the hold's existing status and `args` untouched.
   - Compare `nextArgs` against the hold's current target (`hasPending ? pendingArgs : args` when `hasArgs`, otherwise
     always changed) using the kernel's structural equality `same`.
-- **Same-step mutations and `step.withdraws-what-it-ends`.** `Working` (ephemeral to `step()`, never in `Cfg`) tracks
-  four sets/maps:
-  - `enteredHolds: Set<number>`: every `hold.id` created by `enter()` in this step (whether initial status is
-    `'acquiring'` or `'failed'`).
-  - `withdrawnHolds: Set<number>`: holds in `enteredHolds` whose state was also left in this step (`unsent` strips
-    every `acquire`, `updateHold`, `reacquireHold`, `dropHold` and `abort` for these hold ids).
-  - `withdrawnAcquires: Set<string>` (`${hold}:${gen}`): `acquire(hold, gen)` outputs started in this step on a
-    pre-existing hold (e.g. recovery from an earlier step's `'failed'` with `gen > 1`) and cancelled before the step
-    ends. When such a pre-existing hold is left in the same step, `unsent` strips only `acquire(hold, gen)` and
-    **keeps** `dropHold(hold, 'leave')` so the host deletes the pre-existing `Holding` with no leak.
-  - `updatedHere: Map<number, { preStepArgs: unknown; preStepHasArgs: boolean }>`: populated whenever a `held` hold
-    emits `updateHold` in this step.
+- **Same-step mutations, `run()` rollback, and `step.withdraws-what-it-ends`.** `Working` (ephemeral to `step()`,
+  never in `Cfg`) tracks four rollback-safe records — represented as append-only arrays truncated by saved length inside
+  `run()`'s rollback boundary (`reference/index.ts:1861-1915`, matching `w.withdrawn`) so a rolled-back handler that
+  reuses a rolled-back `cfg.next` id never sees stale entries:
+  - `enteredHolds`: every `hold.id` created by `enter()` in this step (whether initial status is `'acquiring'` or
+    `'failed'`).
+  - `withdrawnHolds`: holds in `enteredHolds` whose state was also left in this step (`unsent` strips every `acquire`,
+    `updateHold`, `reacquireHold`, `dropHold` and `abort` for these hold ids).
+  - `withdrawnAcquires` (`${hold}:${gen}`): `acquire(hold, gen)` outputs started in this step on a pre-existing hold
+    (e.g. recovery from an earlier step's `'failed'` with `gen > 1`) and cancelled before the step ends. When such a
+    pre-existing hold is left in the same step, `unsent` strips only `acquire(hold, gen)` and **keeps**
+    `dropHold(hold, 'leave')` so the host deletes the pre-existing `Holding` with no leak.
+  - `updatedHere` (`{ hold, preStepArgs, preStepHasArgs }`): recorded whenever a `held` hold emits `updateHold` in this
+    step (and popped/truncated on rollback or revert).
   - **Same-step `args` changes:**
     - If `args` changes in the same step that emitted `acquire(hold, gen)` (`begunHere`): update `HoldEntry.args =
       nextArgs` and rewrite the unsent `acquire` output's `input` in place (no `pendingArgs`, no `reacquireHold`).
@@ -142,7 +144,7 @@ are released in acquisition order.
 | `acquiring` (begun in an earlier step) | `dropHold(hold, 'leave')`, `abort(hold)` | `leaving-acquire` |
 | `acquiring` (recovered from `failed` in this step, `gen > 1`) | Withdraw `acquire(hold, gen)` in `withdrawnAcquires`; emit `dropHold(hold, 'leave')` | Removed immediately from `Cfg.holds` |
 | `reacquiring-abort` | `dropHold(hold, 'leave')`, clear `pendingArgs` (`abort(hold)` was already emitted when entering `reacquiring-abort`) | `leaving-acquire` |
-| `updating` (begun in an earlier step) | `dropHold(hold, 'leave')`, `abort(updateId)`, clear `pendingArgs` (no `release` yet — preserves single-in-flight invariant) | `leaving-update` |
+| `updating` (begun in an earlier step) | `dropHold(hold, 'leave')`, plus `abort(updateId)` only when `!hold.updateAborted` (so an already-overtaken update is never aborted twice), clear `pendingArgs` (no `release` yet — preserves single-in-flight invariant) | `leaving-update` |
 | `updating` (begun in this step, `updatedHere.has(hold.id)`) | Withdraw `updateId` in `w.withdrawn`; emit `release(hold, gen, fn, reason: 'leave')` | `releasing` |
 | `reacquiring-release` | `dropHold(hold, 'leave')`, clear `pendingArgs` (`release` is already in flight; host transitions `Holding.state` from `reacquiring` to `releasing` and rejects queued `use` waiters with `HOLD_LEFT`) | `releasing` |
 | `held` | `release(hold, gen, fn, reason: 'leave')` | `releasing` |
@@ -249,10 +251,10 @@ Every runtime rejection uses an `Error` with a stable `code` (`HOLD_LEFT`, `HOLD
 | Situation when `use(name, fn)` is called | Behaviour |
 |---|---|
 | `fn` is not a function | Rejects with `TypeError`. |
-| Work has already settled or been dropped (`work.signal.aborted`) | Rejects immediately with `Error` (`code: 'WORK_DROPPED'`); `fn` never runs. |
+| Work has already settled or been dropped (`!live.has(work)`, matching `host/index.ts:704, 791`) | Rejects immediately with `Error` (`code: 'WORK_DROPPED'`); `fn` never runs. |
 | `name` is not in the work's `launch.holds` map | Raises a defect and rejects immediately with `Error` (`code: 'HOLD_UNKNOWN'`). |
 | `Holding.state` is `'held'` (covers kernel `held` and `updating`) | Adds borrow to `Holding.borrows` for current `gen`, runs `fn(kept, { signal: borrowSignal })`, removes borrow in `finally`, resolves/rejects with `fn`'s outcome. |
-| `Holding.state` is `'acquiring'` or `'reacquiring'` | Enqueues waiter on `Holding.waiters`. If work drops while waiting, removes waiter and rejects with `WORK_DROPPED`. When `acquire` lands `ok` (on a non-reacquiring, non-left `Holding`), runs `fn(kept, { signal })`. If `acquire` fails or `dropHold('failed')` arrives (e.g. `reacquiring-release`'s `release` failed/timed out), rejects with `HOLD_FAILED`. If `dropHold('leave')`, `release(reason: 'leave')`, or gate close arrives first, rejects with `HOLD_LEFT`. |
+| `Holding.state` is `'acquiring'` or `'reacquiring'` | Enqueues waiter on `Holding.waiters`. If work drops while waiting, removes waiter and rejects with `WORK_DROPPED`. Only while `Holding.state === 'acquiring'` (neither `'reacquiring'` nor `'left'`/`'releasing'`): `acquire` landing `ok` runs `fn(kept, { signal })`, and `acquire` failing transitions to `'failed'` and rejects waiters with `HOLD_FAILED`. While `Holding.state === 'reacquiring'`: an aborted `acquire` failing keeps `'reacquiring'` and leaves waiters queued for `gen + 1`; `dropHold('failed')` (e.g. `reacquiring-release`'s `release` failed/timed out) transitions to `'failed'` and rejects waiters with `HOLD_FAILED`. If `dropHold('leave')`, `release(reason: 'leave')`, or gate close arrives first, rejects waiters with `HOLD_LEFT` (and when a still-acquiring hold later fails in `'left'`/`'releasing'`, host deletes `Holding` instead of moving to `'failed'`). |
 | `Holding.state` is `'failed'` | Rejects immediately with `Error` (`code: 'HOLD_FAILED'`, carrying `failure.message`). |
 | `Holding.state` is `'releasing'`, `'left'`, deleted, or gate is closed | Rejects immediately with `Error` (`code: 'HOLD_LEFT'`). Never grants a new borrow once leaving starts. |
 
@@ -280,9 +282,16 @@ When the host receives `{ kind: 'release', hold, gen, fn, reason }`:
    while the state stays active too.)
 3. **Wait for borrows, then release:**
    - If `Holding.borrows.size === 0`, set `releaseStarted = true` and invoke `fn(kept)` immediately.
-   - If `Holding.borrows.size > 0`, defer invoking `fn(kept)` until the last active borrow's `finally` runs, bounded by
+   - If `Holding.borrows.size > 0`, set `releaseQueued = true` and defer invoking `fn(kept)` until the last active
+     borrow's `finally` runs (which clears `releaseQueued` and sets `releaseStarted = true`), bounded by
      `borrowTimeoutMs` (section 4.2).
-4. **Host tracks borrows, not the kernel.** Keeping `borrows` in `host/` avoids two store-committed kernel steps on
+4. **Host deletion rule on `dropHold(hold, 'leave')`:** When `dropHold(hold, 'leave')` arrives, the host sets
+   `Holding.state` to `'releasing'` (if `releaseStarted || releaseQueued`) or `'left'` (otherwise) and rejects all
+   queued `waiters` with `HOLD_LEFT`. It deletes `Holding` immediately **only** when
+   `!hasKept && acquiringGen === undefined && updateInFlight === undefined && !releaseStarted && !releaseQueued`;
+   otherwise it retains `Holding` until the in-flight operation or gated `release` finishes (preventing watermark races
+   where `acquire`/`update` settled before the leaving commit left the gate).
+5. **Host tracks borrows, not the kernel.** Keeping `borrows` in `host/` avoids two store-committed kernel steps on
    every `use()` call and keeps ephemeral in-process borrows out of durable state.
 
 ### 4.2. Borrowers blocked on a call that only `release` unblocks
@@ -325,11 +334,13 @@ tests advance time deterministically; `Infinity` opts out explicitly):
      `fn(kept)` is invoked (after any borrow wait finishes).
   2. **Any dropped `work`** after `abort(workId)` leaves the gate (covering uncooperative aborted work and any work
      `defer` cleanup that never settles).
-  3. **Any aborted `acquire`** after `dropHold(hold, 'leave')` or `reacquireHold(hold, gen)` leaves the gate — started
-     **only if** `holding.acquiringGen === gen` (still in flight when the output leaves the gate, guarding against the
-     case where `acquire(gen)` settled before the gate released `reacquireHold`/`dropHold`).
+  3. **Any aborted `acquire`** after `reacquireHold(hold, gen)` (started **only if** `holding.acquiringGen === gen &&
+     holding.acquireTimer === undefined`) or `dropHold(hold, 'leave')` (started **only if**
+     `holding.acquiringGen !== undefined && holding.acquireTimer === undefined`) leaves the gate — guarding against
+     both an already-settled `acquire` behind the gate and duplicate timers.
   4. **Any aborted `update`** after `abort(updateId)` leaves the gate (whether overtaken or leaving) — started **only
-     if** `holding.updateInFlight === updateId` (still in flight when `abort` leaves the gate).
+     if** `holding.updateInFlight === updateId && holding.updateTimer === undefined` (still in flight and not already
+     timed).
 - **Normal case (settles before `releaseTimeoutMs`):** `drain` and `stop` wait for every operation and report zero
   defects — `held.release-is-awaited`, `drain.waits-for-everything` and `door.cleanup-waited` hold unchanged.
 - **Timeout case (still pending at `releaseTimeoutMs`):**
@@ -350,8 +361,10 @@ tests advance time deterministically; `Infinity` opts out explicitly):
      - Emits a **defect** naming the state, hold/work name, phase and timeout.
      - Appends a distinct entry to every matching pending `Stopping`'s `gaveUp` list:
        - `"<where>'s hold <name> (release timed out)"` / `"(acquire timed out)"` / `"(update timed out)"`;
-       - `"<where>'s <kind> <name> (cleanup timed out)"` for dropped work (appended even if an answer was already listed
-         in `gaveUp` for its dropped `done`, so callers can distinguish a hung teardown from an ordinary dropped ask).
+       - `"<where>'s <kind> (cleanup timed out)"` for `write` and `run` (whose `kind === name`, matching
+         `reference/index.ts:1028`) or `"<where>'s <kind> <name> (cleanup timed out)"` for named work (`answer`,
+         `call`, `load`), appended even if an answer was already listed in `gaveUp` for its dropped `done` so callers
+         can distinguish a hung teardown from an ordinary dropped ask.
      - Advances the state machine while preserving the single-in-flight invariant so `stop()` and `drain(owner)` settle:
        - `releasing` / `leaving-acquire` / dropped `work`: removes entry and calls `joined(w)`.
        - `leaving-update`: emits `release(hold, gen, fn, reason: 'leave')` and moves to `releasing` (so the live handle
@@ -368,16 +381,20 @@ tests advance time deterministically; `Infinity` opts out explicitly):
   Timed-out teardowns surface loudly as defects and visibly in `gaveUp` with no public signature change.
 - **Closed gate (`close()` and `settled()`):** `close()` remains synchronous (`void`, `host/index.ts:243`,
   `runtime/index.ts:335`). It kicks off outside teardown with no further kernel steps using `Holding`'s explicit
-  in-flight flags (`acquiringGen`, `updateInFlight`, `hasKept`, `releaseStarted`):
+  in-flight flags (`acquiringGen`, `updateInFlight`, `hasKept`, `releaseQueued`, `releaseStarted`):
   - Aborts every `acquire`, `update`, `work` and `borrow` signal and rejects all `use` waiters with `HOLD_LEFT`.
-  - If `releaseStarted === true`: does nothing extra (never double-releases; its existing `releaseTimer` bounds it).
-  - If `acquiringGen !== undefined`: waits for `acquire` up to `releaseTimeoutMs`; if it lands `ok`, sets
-    `releaseStarted = true` and calls `release(kept)` bounded by `releaseTimeoutMs`.
-  - If `updateInFlight !== undefined`: waits for `update` (up to `releaseTimeoutMs`) and active borrows (up to
-    `borrowTimeoutMs`), then sets `releaseStarted = true` and calls `release(kept)` bounded by `releaseTimeoutMs`
+  - If `releaseStarted || releaseQueued`: set `Holding.state = 'releasing'` (so an in-progress `reacquire` release
+    cleans up `Holding`) and do nothing extra — never double-releasing or overwriting an active `borrowTimer` /
+    `releaseTimer`.
+  - If `acquiringGen !== undefined`: arm `acquireTimer` for `releaseTimeoutMs` only if `acquireTimer === undefined`; if
+    `acquire` lands `ok`, set `releaseStarted = true` and call `release(kept)` bounded by `releaseTimeoutMs`.
+  - If `updateInFlight !== undefined`: arm `updateTimer` for `releaseTimeoutMs` only if `updateTimer === undefined`;
+    once `update` settles, wait for any active borrows (setting `releaseQueued = true`, bounded by `borrowTimeoutMs`),
+    then clear `releaseQueued`, set `releaseStarted = true`, and call `release(kept)` bounded by `releaseTimeoutMs`
     (never running `update` and `release` concurrently).
-  - If `hasKept && !releaseStarted`: waits for active borrows (up to `borrowTimeoutMs`), sets `releaseStarted = true`,
-    and calls `release(kept)` bounded by `releaseTimeoutMs`.
+  - If `hasKept && !releaseStarted && !releaseQueued`: wait for any active borrows (setting `releaseQueued = true`,
+    bounded by `borrowTimeoutMs`), then clear `releaseQueued`, set `releaseStarted = true`, and call `release(kept)`
+    bounded by `releaseTimeoutMs`.
   - Per RFC section 5.6, `settled()` awaits completion of those releases after `close()`.
 
 ## 6. What each looks like in the configuration (and what stays outside)
@@ -510,6 +527,8 @@ interface Holding {
   /** Explicit in-flight flags so `close()` never runs concurrent acquire/update/release or double-releases. */
   acquiringGen: number | undefined
   updateInFlight: number | undefined
+  /** True while a `release` is waiting for active borrows to drain before invoking `fn(kept)`. */
+  releaseQueued: boolean
   releaseStarted: boolean
   hasKept: boolean
   kept: unknown
