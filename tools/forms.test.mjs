@@ -1169,6 +1169,127 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'secretForm2',
     ],
     [
+      'Exclude<S, string> in conditional checkType is not mistaken for never',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Cond1a<S> = S extends { readonly extra: true } ? { readonly secret?: Exclude<S, string> extends 'nope' ? Refused<'bad'> : () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Cond1a<S>'),
+      },
+      'secret',
+    ],
+    [
+      'keyof Omit<{ [k: number]: S }, string> in conditional checkType is not mistaken for never',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Cond1b<S> = S extends { readonly extra: true } ? { readonly secret?: keyof Omit<{ readonly [k: number]: S }, string> extends 'nope' ? Refused<'bad'> : () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Cond1b<S>'),
+      },
+      'secret',
+    ],
+    [
+      'Exclude<S, PropertyKey> in conditional checkType is not mistaken for never',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Cond1c<S> = S extends { readonly extra: infer _X } ? { readonly secret?: Exclude<S, PropertyKey> extends 'nope' ? Refused<'bad'> : () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Cond1c<S>'),
+      },
+      'secret',
+    ],
+    [
+      'top-level type alias colliding with Typed type param name is not misclassified as naked type param',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type S = never',
+              "type Cond2<T> = T extends { readonly extra: true } ? { readonly [K in S extends 'x' ? (T extends { readonly extra: true } ? 'secret' : never) : 'other']?: () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Cond2<S>'),
+      },
+      'secret',
+    ],
+    [
+      'Pick over generic Record<string, ...> preserves concrete picked form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Cond4<S> = S extends { readonly extra: true } ? Partial<Pick<Record<string, (s: S) => void>, 'secret'>> : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Cond4<S>'),
+      },
+      'secret',
+    ],
+    [
+      'mapped type over union of unknown keyof and concrete literal preserves concrete form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Cond3a<S> = S extends { readonly extra: infer X } ? { readonly [K in (keyof X & string) | 'secret']?: () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Cond3a<S>'),
+      },
+      'secret',
+    ],
+    [
+      'Record over union of unknown keyof and concrete literal preserves concrete form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Cond3b<S> = S extends { readonly extra: infer X } ? Partial<Record<(keyof X & string) | 'secret', () => void>> : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Cond3b<S>'),
+      },
+      'secret',
+    ],
+    [
+      'mapped type over keyof intersection with concrete property preserves concrete form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type Cond3c<S> = S extends { readonly extra: infer X } ? { readonly [K in keyof (X & { readonly secret: 1 }) & string]?: () => void } : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Cond3c<S>'),
+      },
+      'secret',
+    ],
+    [
       'non-distributive conditional with `never` checkType takes trueType (catches real form)',
       {
         'door/index.ts': miniDoor

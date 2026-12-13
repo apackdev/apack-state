@@ -360,8 +360,6 @@ export function doorForms(root) {
     }
   }
 
-  let activeFreeParams = new Set()
-
   /** Whether a type AST subtree references any type parameter bound in `typeEnv` or free outside `node`. */
   const usesTypeEnv = (node, typeEnv) => {
     if (node === undefined) return false
@@ -370,7 +368,7 @@ export function doorForms(root) {
     const scan = (n) => {
       if (found) return
       if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName)) {
-        if (typeEnv.has(n.typeName.text) || activeFreeParams.has(n.typeName.text)) {
+        if (typeEnv.has(n.typeName.text)) {
           found = true
           return
         }
@@ -615,7 +613,7 @@ export function doorForms(root) {
     let cur = node
     while (cur !== undefined && ts.isParenthesizedTypeNode(cur)) cur = cur.type
     if (cur === undefined || !ts.isTypeReferenceNode(cur) || !ts.isIdentifier(cur.typeName)) return false
-    if (typeEnv.has(cur.typeName.text) || activeFreeParams.has(cur.typeName.text)) return true
+    if (typeEnv.has(cur.typeName.text)) return true
     if (cur.pos < 0) return false
     const sym = checker.getSymbolAtLocation(cur.typeName)
     return sym !== undefined && (sym.flags & ts.SymbolFlags.TypeParameter) !== 0
@@ -681,8 +679,11 @@ export function doorForms(root) {
     return new Set([...a, ...b])
   }
 
-  const subtractLiteralSets = (base, drop, mode) => {
-    if (drop === undefined) return new Set()
+  const subtractLiteralSets = (base, drop, mode, strictStringOnly = false) => {
+    if (drop === undefined) {
+      if (strictStringOnly && base === undefined) return undefined
+      return new Set()
+    }
     if (base === undefined) return mode === 'may' || drop.size === 0 ? undefined : new Set()
     return new Set([...base].filter((k) => !drop.has(k)))
   }
@@ -781,7 +782,7 @@ export function doorForms(root) {
       const flip = mode === 'may' ? 'must' : 'may'
       const base = keyofKeys(typeArguments[0], env, d + 1, mode, seen, strictStringOnly)
       const drop = extractStringLiterals(typeArguments[1], env, d + 1, flip, seen)
-      return subtractLiteralSets(base, drop, mode)
+      return subtractLiteralSets(base, drop, mode, strictStringOnly)
     }
     if (refName === 'Pick' && typeArguments?.length === 2) {
       const base = keyofKeys(typeArguments[0], env, d + 1, mode, seen, strictStringOnly)
@@ -1088,7 +1089,7 @@ export function doorForms(root) {
         const flip = mode === 'may' ? 'must' : 'may'
         const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1, mode, seen, strictStringOnly)
         const drop = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1, flip, seen)
-        return subtractLiteralSets(base, drop, mode)
+        return subtractLiteralSets(base, drop, mode, strictStringOnly)
       }
       if (refName === 'Extract' && node.typeArguments?.length === 2) {
         const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1, mode, seen, strictStringOnly)
@@ -1188,15 +1189,30 @@ export function doorForms(root) {
       activeSites.add(refNode)
       collectAst(typeArguments[0], subKeys, excludedNames, typeEnv, depth + 1, includeNonForm)
       activeSites.delete(refNode)
-      const picked = extractStringLiterals(typeArguments[1], typeEnv)
+      const mayPicked = extractStringLiterals(typeArguments[1], typeEnv)
       for (const k of subKeys) {
-        if (picked === undefined || picked.has(k)) targetSet.add(k)
+        if (mayPicked === undefined || mayPicked.has(k)) targetSet.add(k)
+      }
+      const lookupKeys = mayPicked ?? extractStringLiterals(typeArguments[1], typeEnv, depth + 1, 'must')
+      if (lookupKeys !== undefined) {
+        for (const k of lookupKeys) {
+          if (subKeys.has(k) || excludedNames.has(k)) continue
+          const hits = lookupPropertyTypes(typeArguments[0], k, typeEnv, depth + 1)
+          if (
+            hits.length > 0 &&
+            (includeNonForm || hits.some((hit) => !isNonFormAstType(hit.node, hit.env, depth + 1)))
+          ) {
+            targetSet.add(k)
+          }
+        }
       }
       return
     }
     if (refName === 'Record' && typeArguments?.length === 2) {
       if (includeNonForm || !isNonFormAstType(typeArguments[1], typeEnv)) {
-        const litKeys = extractStringLiterals(typeArguments[0], typeEnv)
+        const litKeys =
+          extractStringLiterals(typeArguments[0], typeEnv) ??
+          extractStringLiterals(typeArguments[0], typeEnv, depth + 1, 'must')
         if (litKeys !== undefined) {
           for (const k of litKeys) {
             if (!excludedNames.has(k)) targetSet.add(k)
@@ -1245,7 +1261,9 @@ export function doorForms(root) {
         addCheckedKeys(checker.getTypeFromTypeNode(node), targetSet, excludedNames, includeNonForm)
         return
       }
-      const idxKeys = extractStringLiterals(node.indexType, typeEnv, depth + 1)
+      const idxKeys =
+        extractStringLiterals(node.indexType, typeEnv, depth + 1) ??
+        extractStringLiterals(node.indexType, typeEnv, depth + 1, 'must')
       if (idxKeys !== undefined) {
         for (const k of idxKeys) {
           for (const hit of lookupPropertyTypes(node.objectType, k, typeEnv, depth + 1)) {
@@ -1260,10 +1278,15 @@ export function doorForms(root) {
         addCheckedKeys(checker.getTypeFromTypeNode(node), targetSet, excludedNames, includeNonForm)
         return
       }
-      const srcKeys =
+      const mayKeys =
         node.typeParameter.constraint !== undefined
           ? extractStringLiterals(node.typeParameter.constraint, typeEnv)
           : undefined
+      const srcKeys =
+        mayKeys ??
+        (node.typeParameter.constraint !== undefined
+          ? extractStringLiterals(node.typeParameter.constraint, typeEnv, depth + 1, 'must')
+          : undefined)
       if (node.nameType === undefined) {
         if (srcKeys !== undefined) {
           for (const k of srcKeys) {
@@ -1276,29 +1299,36 @@ export function doorForms(root) {
             if (!excludedNames.has(k)) targetSet.add(k)
           }
         }
-      } else if (srcKeys !== undefined) {
-        for (const k of srcKeys) {
-          const remappedEnv = new Map(typeEnv)
-          remappedEnv.set(node.typeParameter.name.text, {
-            node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
-            env: typeEnv,
-          })
-          if (!includeNonForm && node.type !== undefined && isNonFormAstType(node.type, remappedEnv)) continue
-          const outKeys = extractStringLiterals(node.nameType, remappedEnv)
-          if (outKeys !== undefined) {
-            for (const outK of outKeys) {
-              if (!excludedNames.has(outK)) targetSet.add(outK)
+      } else {
+        if (srcKeys !== undefined) {
+          for (const k of srcKeys) {
+            const remappedEnv = new Map(typeEnv)
+            remappedEnv.set(node.typeParameter.name.text, {
+              node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
+              env: typeEnv,
+            })
+            if (!includeNonForm && node.type !== undefined && isNonFormAstType(node.type, remappedEnv)) continue
+            const outKeys =
+              extractStringLiterals(node.nameType, remappedEnv) ??
+              extractStringLiterals(node.nameType, remappedEnv, depth + 1, 'must')
+            if (outKeys !== undefined) {
+              for (const outK of outKeys) {
+                if (!excludedNames.has(outK)) targetSet.add(outK)
+              }
             }
           }
         }
-      } else {
-        const shadowedEnv = new Map(typeEnv)
-        shadowedEnv.delete(node.typeParameter.name.text)
-        if (includeNonForm || node.type === undefined || !isNonFormAstType(node.type, shadowedEnv)) {
-          const litKeys = extractStringLiterals(node.nameType, shadowedEnv)
-          if (litKeys !== undefined) {
-            for (const k of litKeys) {
-              if (!excludedNames.has(k)) targetSet.add(k)
+        if (mayKeys === undefined) {
+          const shadowedEnv = new Map(typeEnv)
+          shadowedEnv.delete(node.typeParameter.name.text)
+          if (includeNonForm || node.type === undefined || !isNonFormAstType(node.type, shadowedEnv)) {
+            const litKeys =
+              extractStringLiterals(node.nameType, shadowedEnv) ??
+              extractStringLiterals(node.nameType, shadowedEnv, depth + 1, 'must')
+            if (litKeys !== undefined) {
+              for (const k of litKeys) {
+                if (!excludedNames.has(k)) targetSet.add(k)
+              }
             }
           }
         }
@@ -1337,7 +1367,6 @@ export function doorForms(root) {
     }
   }
   if (programTypedDecl !== undefined) {
-    activeFreeParams = new Set((programTypedDecl.typeParameters ?? []).map((p) => p.name.text))
     collectAst(
       ts.isTypeAliasDeclaration(programTypedDecl) ? programTypedDecl.type : programTypedDecl,
       keys,
@@ -1345,14 +1374,12 @@ export function doorForms(root) {
     )
   }
   if (programAnswerScopeDecl !== undefined) {
-    activeFreeParams = new Set((programAnswerScopeDecl.typeParameters ?? []).map((p) => p.name.text))
     collectAst(
       ts.isTypeAliasDeclaration(programAnswerScopeDecl) ? programAnswerScopeDecl.type : programAnswerScopeDecl,
       calls,
       answerScopeExcluded,
     )
   }
-  activeFreeParams = new Set()
 
   return { keys, calls }
 }
