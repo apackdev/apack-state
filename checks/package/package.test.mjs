@@ -5131,6 +5131,35 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         `${kname}: named-form mounted in inactive scope keeps initial snapshot frozen`,
       )
 
+      // (iii-c2) Initial handle-form source() self-disposing its scope captures ref + snapshot + run instead of ''
+      const selfStopScope = effectScope()
+      const selfStopBound = selfStopScope.run(() =>
+        reApp.runWithContext(() =>
+          reUseState(() => {
+            selfStopScope.stop()
+            return reAH
+          }),
+        ),
+      )
+      const aBeforeSelfStop = rawSys.read(reAH)?.data.n
+      equal(
+        selfStopBound.state.value?.data.n,
+        aBeforeSelfStop,
+        `${kname}: handle-form whose initial source() stops its scope captures snapshot instead of undefined`,
+      )
+      equal(
+        selfStopBound.child('x').ref,
+        'reA/x',
+        `${kname}: handle-form whose initial source() stops its scope captures ref instead of ''`,
+      )
+      await selfStopBound.send({ type: 'INC' })
+      equal(
+        rawSys.read(reAH)?.data.n,
+        aBeforeSelfStop + 1,
+        `${kname}: handle-form whose initial source() stops its scope sends to reA, not ''`,
+      )
+      equal(rawSys.read(reEmptyH)?.data.n, 0, `${kname}: initial self-disposing source() leaves '' untouched`)
+
       // (iii-d) Throwing watcher inside syncEntry during named useState
       mode = 'throwMount'
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 7 })
@@ -5353,6 +5382,11 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     await sys.stop(hb)
     sys.start('addrB', itemDef)
     equal(hbCoReader.got.state.value?.data.n, 0, `${kname}: co-mounted handle reader advances to addrB run 2`)
+    equal(
+      movedBound.state.value?.data.n,
+      2,
+      `${kname}: disposed handle-form state.value stays frozen at run 1's snapshot even while co-reader advances to run 2`,
+    )
     const tracesBeforeHbDisposed = traces.length
     await movedBound.send({ type: 'INC' })
     equal(

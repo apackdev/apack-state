@@ -531,6 +531,7 @@ const reading = (
 ): {
   readonly box: ShallowRef<Value | undefined>
   readonly view: Value | undefined
+  readonly currentView: () => Value | undefined
   readonly done: () => void
 } => {
   // If an entry already exists for `ref` while an in-flight step has not yet updated it (inside a sync watcher on a
@@ -566,6 +567,7 @@ const reading = (
   return {
     box: found.box,
     view: found.mirror?.view,
+    currentView: () => found.mirror?.view,
     done: () => {
       if (finished) return
       finished = true
@@ -672,13 +674,28 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     let currentReader: Reader = { run: undefined }
     let currentRef = ''
     let currentBox: ShallowRef<Value | undefined> | undefined
+    let currentView: (() => Value | undefined) | undefined
     let currentDone: (() => void) | undefined
     let hasTarget = false
     let disposed = scope !== undefined && !scope.active
+    const captureDisposed = (target: string, nextReader: Reader, view: Value | undefined): void => {
+      hasTarget = true
+      currentRef = target
+      currentReader = nextReader
+      currentBox = shallowRef<Value | undefined>(view)
+    }
     const switchTo = (ref: string): ShallowRef<Value | undefined> | undefined => {
       let target = ref
       for (;;) {
-        if (disposed) return currentBox
+        if (disposed) {
+          if (!hasTarget) {
+            const nextReader: Reader = { run: undefined }
+            const attached = reading(system, target, nextReader)
+            attached.done()
+            captureDisposed(target, nextReader, attached.view)
+          }
+          return currentBox
+        }
         if (currentDone !== undefined && currentRef === target) return currentBox
         const nextReader: Reader = { run: undefined }
         const next = reading(system, target, nextReader)
@@ -694,12 +711,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
           }
         }
         if (disposed) {
-          if (!hasTarget) {
-            hasTarget = true
-            currentRef = target
-            currentReader = nextReader
-            currentBox = shallowRef<Value | undefined>(next.view)
-          }
+          if (!hasTarget) captureDisposed(target, nextReader, next.view)
           next.done()
           return currentBox
         }
@@ -717,6 +729,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         currentRef = target
         currentReader = nextReader
         currentBox = next.box
+        currentView = next.currentView
         currentDone = next.done
         prevDone?.()
         return next.box
@@ -731,17 +744,16 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       }
     }
     if (disposed) {
-      const ref = peekRef()
-      const attached = reading(system, ref, currentReader)
-      attached.done()
-      hasTarget = true
-      currentRef = ref
-      currentBox = shallowRef<Value | undefined>(attached.view)
+      switchTo(peekRef())
     } else {
       onScopeDispose(() => {
         if (currentDone !== undefined) {
           const live = shownRun(system, { ref: currentRef })
           if (live !== undefined) currentReader.run = live
+          // Snap `currentBox` to a private ref holding the view at dispose time so a co-mounted reader advancing
+          // the shared `Entry.box` to a later run cannot mutate this disposed binding's `state.value`.
+          currentBox = shallowRef<Value | undefined>(currentView?.())
+          currentView = undefined
         }
         disposed = true
         currentDone?.()
