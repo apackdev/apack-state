@@ -473,6 +473,63 @@ const kept = (transact: Unit): Store => {
   }
 }
 
+/** Package-internal run-targeted operations for bindings (never exported from `package/index.ts`). */
+interface RunOps {
+  readonly run: (ref: string) => number | undefined
+  readonly send: (to: string, event: AnyEvent, run: number) => Promise<void>
+  readonly ask: (
+    to: string,
+    name: string,
+    args: unknown,
+    run: number,
+    progress?: (updates: readonly unknown[]) => void,
+    how?: Delivering,
+  ) => Asking<never>
+}
+
+const runOps = new WeakMap<object, RunOps>()
+
+/** Internal to package bindings: the run last published at `of.ref`, or `undefined` while nothing is shown. */
+export const shownRun = (system: object, of: { readonly ref: string }): number | undefined =>
+  runOps.get(system)?.run(of.ref)
+
+/** Internal to package bindings: sends an event to one specific run at `to.ref`. */
+export const sendRun = (system: object, to: { readonly ref: string }, event: AnyEvent, run: number): Promise<void> => {
+  const ops = runOps.get(system)
+  if (ops === undefined) return (system as System).send(to as never, event as never)
+  return ops.send(to.ref, event, run)
+}
+
+/** Internal to package bindings: asks one specific run at `of.ref`. */
+export const askRun = (
+  system: object,
+  of: { readonly ref: string },
+  name: string,
+  args: unknown,
+  run: number,
+  progress?: (updates: readonly unknown[]) => void,
+  how?: Delivering,
+): Asking<never> => {
+  const ops = runOps.get(system)
+  if (ops === undefined) {
+    const fallback = system as unknown as {
+      readonly ask: (
+        of: { readonly ref: string },
+        name: string,
+        args: unknown,
+        progress?: (updates: readonly unknown[]) => void,
+        how?: Delivering,
+      ) => Asking<never>
+    }
+    return how !== undefined
+      ? fallback.ask(of, name, args, progress, how)
+      : progress !== undefined
+        ? fallback.ask(of, name, args, progress)
+        : fallback.ask(of, name, args)
+  }
+  return ops.ask(of.ref, name, args, run, progress, how)
+}
+
 /** Makes `system` for a kernel. */
 export const runtime =
   (kernel: Kernel) =>
@@ -550,11 +607,13 @@ export const runtime =
       args: unknown,
       progress: ((updates: readonly unknown[]) => void) | undefined,
       how: Delivering | undefined,
+      run?: number,
     ): Asking<never> => {
       const made = h.ask(to, name, args, {
         ...(progress === undefined ? {} : { progress }),
         ...(how?.origin === undefined ? {} : { caused: how.origin }),
         ...(how?.delivery === undefined ? {} : { delivery: how.delivery }),
+        ...(run === undefined ? {} : { run }),
       })
       const outcome = made.outcome as Promise<never>
       return Object.assign(
@@ -660,7 +719,7 @@ export const runtime =
       },
     }
 
-    return {
+    const made: System<N> = {
       start: (ref, state, ...given) => {
         begin(ref, state as unknown as State<Shape, AnyEvent, Asks>, given)
         return { ref }
@@ -712,4 +771,11 @@ export const runtime =
       closed: h.closed,
       onClose: h.onClose,
     }
+    runOps.set(made, {
+      run: h.run,
+      send: (to, event, run) =>
+        unnamed(to, () => `sent ${typeOf(event)}`) ? Promise.resolve() : h.send(to, event, undefined, run),
+      ask: (to, name, args, run, progress, how) => asking(to, name, args, progress, how, run),
+    })
+    return made
   }

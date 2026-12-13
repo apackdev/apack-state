@@ -172,10 +172,12 @@ What a program imports is `package/`: the door, `system`, a binding for Vue comp
 name or by a handle and mirrors it a field at a time over identity-stable read-only container proxies for
 `state.value`, `data`, `pending`, `armed`, and per-key tables, while handing out each field value as the kernel froze
 it; a watcher tracking a field or using `{ deep: true }` runs when a step that changed it leaves, `Bound.send` unwraps
-mirror proxies automatically, `toRaw(bound.state.value)` always gives the frozen kernel snapshot and its `.data`,
-`.pending`, and `.armed` objects for raw `System.send` or `structuredClone` — whereas `toRaw` on a child container
-yields to an own `__v_raw` key — every component reading one address shares one box, and the system is listened to
-once), `windowFrame`, and what a test uses (a clock moved by hand, a wait for a state to be some way, a guard that
+mirror proxies automatically and names the run last shown at that address so a click never reaches a state started
+after the snapshot it was drawn from — keeping that run while shown nothing until the last reader unmounts, and sending
+by place when no run has been shown — `toRaw(bound.state.value)` always gives the frozen kernel snapshot and its
+`.data`, `.pending`, and `.armed` objects for raw `System.send` or `structuredClone` — whereas `toRaw` on a child
+container yields to an own `__v_raw` key — every component reading one address shares one box, and the system is
+listened to once), `windowFrame`, and what a test uses (a clock moved by hand, a wait for a state to be some way, a
 keeps defects, two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 

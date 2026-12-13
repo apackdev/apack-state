@@ -7,11 +7,15 @@ import {
   system,
   windowFrame,
   type ChildOf,
+  type Handle,
   type Port,
   type Shape,
   type Store,
   type System,
 } from '../package/index.ts'
+import type * as PkgRoot from '../package/index.ts'
+import type * as PkgVue from '../package/vue.ts'
+import type * as PkgTesting from '../package/testing.ts'
 import { checkStore, connect, defectGuard, fromEvents, waitFor } from '../package/testing.ts'
 
 type App = {
@@ -420,4 +424,46 @@ export const storeChecksUnbound = [
       },
     }),
   }),
+]
+
+type Exact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never
+type SystemKeys =
+  | 'start'
+  | 'startFor'
+  | 'child'
+  | 'at'
+  | 'stop'
+  | 'drain'
+  | 'send'
+  | 'ask'
+  | 'read'
+  | 'snapshot'
+  | 'subscribe'
+  | 'port'
+  | 'attach'
+  | 'peer'
+  | 'idle'
+  | 'settled'
+  | 'close'
+  | 'closed'
+  | 'onClose'
+
+// Nothing a program imports names a run: System, Handle, and package exports stay unchanged.
+// holds: step.named-run
+export const noPublicRunSurface = [
+  true satisfies Exact<keyof System, SystemKeys>,
+  true satisfies Exact<keyof Handle & string, 'ref'>,
+  true satisfies Exact<Extract<keyof typeof PkgRoot, 'shownRun' | 'sendRun' | 'askRun' | 'ShownRun'>, never>,
+  true satisfies Exact<Extract<keyof typeof PkgVue, 'shownRun' | 'sendRun' | 'askRun' | 'ShownRun'>, never>,
+  true satisfies Exact<Extract<keyof typeof PkgTesting, 'shownRun' | 'sendRun' | 'askRun' | 'ShownRun'>, never>,
+  // @ts-expect-error System has no shown or run reader publicly
+  sys.shown,
+  // @ts-expect-error System has no run method publicly
+  sys.run,
+  // @ts-expect-error Handle carries no run field publicly
+  running.run,
+  // @ts-expect-error System.send takes no run argument publicly
+  sys.send(running, { type: 'INC' }, 1),
+  // @ts-expect-error Delivering carries no run field publicly
+  { run: 1 } satisfies PkgRoot.Delivering,
 ]

@@ -848,8 +848,16 @@ export type Input = {
     /**
      * `origin` is where it came from, which the runtime gives, copied to what handles it in the log. It must be plain
      * data with no cycle and is frozen through with the input; a non-plain or cyclic `origin` is refused with the input.
+     * `run`, where given, names the run of `to` that may take this event: if another run or nothing runs there, no
+     * handler runs and an `ignored` trace says the run it named has ended.
      */
-    | { readonly kind: 'event'; readonly to: string; readonly event: AnyEvent; readonly origin?: unknown }
+    | {
+        readonly kind: 'event'
+        readonly to: string
+        readonly event: AnyEvent
+        readonly origin?: unknown
+        readonly run?: number
+      }
     | {
         readonly kind: 'ask'
         readonly to: string
@@ -862,6 +870,8 @@ export type Input = {
         readonly by?: number
         /** As an event's. */
         readonly origin?: unknown
+        /** If given, answered only where the state running at `to` has this run; otherwise ends `unavailable`. */
+        readonly run?: number
       }
     | { readonly kind: 'asker-gone'; readonly from: string }
     /** Work a `launch` named reported these updates, in this order. */
@@ -1125,6 +1135,8 @@ export interface Kernel {
   step(config: Config, input: Input, unit?: Unit): Stepped
   /** What a reader sees at an address, or `undefined` where nothing runs. */
   read(config: Config, ref: string): Value | undefined
+  /** The run of what runs at an address, or `undefined` where nothing runs. */
+  run(config: Config, ref: string): number | undefined
   /** Every running state by its address, in a map with no prototype. */
   snapshot(config: Config): Readonly<Record<string, Value>>
   /**

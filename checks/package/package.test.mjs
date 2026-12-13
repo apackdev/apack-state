@@ -4107,3 +4107,335 @@ test('system.send with hostile Proxy event never throws synchronously and report
     )
   }
 })
+
+// holds: step.named-run
+test('Vue binding sends the shown run, keeps it while shown nothing, drops box with last reader, and switches targets without tracking', async (t) => {
+  const makeWatermarkStore = () => {
+    let commit = 0
+    let durable = 0
+    let held = false
+    const watchers = new Set()
+    const store = {
+      watermark: true,
+      step(run) {
+        let okStep = false
+        try {
+          run((inner) => inner())
+          okStep = true
+        } finally {
+          if (okStep && held) commit += 1
+        }
+        return { kind: 'committed', commit }
+      },
+      committed: () => commit,
+      durable: () => durable,
+      watch: (told) => {
+        watchers.add(told)
+        return () => void watchers.delete(told)
+      },
+    }
+    return {
+      store,
+      hold: () => {
+        held = true
+      },
+      flush: () => {
+        held = false
+        durable = commit
+        for (const w of watchers) w.durable(durable)
+      },
+    }
+  }
+
+  for (const [kname, makeSys] of [
+    ['the reference', (options) => runtime(reference)(options)],
+    ['core (package)', (options) => system(options)],
+  ]) {
+    const { store, hold, flush } = makeWatermarkStore()
+    const defects = []
+    const traces = []
+    const sys = makeSys({
+      clock: manualClock(),
+      store,
+      onDefect: (d) => void defects.push(d.message),
+      trace: (about, line) => void traces.push({ about, line }),
+    })
+    t.after(() => sys.close())
+
+    const app = createApp({ render: () => null })
+    const { provide, useState } = vueBinding()
+    provide(app, sys)
+
+    const mount = (fn) => {
+      const scope = effectScope()
+      t.after(() => scope.stop())
+      return { scope, got: scope.run(() => app.runWithContext(fn)) }
+    }
+
+    const itemDef = state()({
+      data: { n: 0, tag: '' },
+      on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+      answers: { GET: (_a, { data }) => data.n },
+    })
+    const hostDef = state()({
+      data: { keys: ['k1'], tag: 'v1' },
+      starts: (start) => ({
+        item: start({ each: 'keys', from: ['tag'], args: (d) => ({ tag: d.tag }), state: itemDef }),
+      }),
+      on: {
+        KEYS: (e) => ({ data: { keys: e.keys } }),
+        RETAG: (e) => ({ data: { tag: e.tag } }),
+      },
+    })
+
+    // 1. Keyed child removed & published (shown nothing), re-added & held at gate -> click reaches nothing (kills M4)
+    const ph = sys.start('parent', hostDef)
+    const pMounted = mount(() => useState('parent'))
+    const k1Mounted = mount(() => useState(() => pMounted.got.child('item', 'k1')))
+    equal(k1Mounted.got.state.value?.data.n, 0, `${kname}: k1 initially shown`)
+    await k1Mounted.got.send({ type: 'INC' })
+    equal(k1Mounted.got.state.value?.data.n, 1, `${kname}: click on run 1 increments k1`)
+
+    // Remove k1 and publish so component is shown nothing (`undefined`) while keeping run 1 in the box
+    await sys.send(ph, { type: 'KEYS', keys: [] })
+    equal(k1Mounted.got.state.value, undefined, `${kname}: k1 shown as undefined after removal`)
+
+    // Hold durability gate, re-add k1 (run 2 committed, NOT yet shown in Vue), click while shown nothing
+    hold()
+    const reAddP = sys.send(ph, { type: 'KEYS', keys: ['k1'] })
+    equal(k1Mounted.got.state.value, undefined, `${kname}: Vue still shown nothing while re-add is held`)
+    const staleClickP = k1Mounted.got.send({ type: 'INC' })
+    flush()
+    await reAddP
+    await staleClickP
+    equal(
+      k1Mounted.got.state.value?.data.n,
+      0,
+      `${kname}: click while shown nothing named ended run 1 and did not increment run 2`,
+    )
+    ok(
+      traces.some((tr) => tr.about === 'ignored' && tr.line === 'parent/item/k1: the run named for INC has ended'),
+      `${kname}: stale click while shown nothing emitted ended-run trace`,
+    )
+
+    // Click again now that run 2 is shown -> reaches run 2
+    await k1Mounted.got.send({ type: 'INC' })
+    equal(k1Mounted.got.state.value?.data.n, 1, `${kname}: click after run 2 is shown increments run 2`)
+
+    // 1a. Synchronous watcher firing on start (from stopped) or same-step restart already sees the new run
+    const syncRestartChild = state()({
+      data: { ver: given, n: 0 },
+      on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+    })
+    const syncRestartHost = state()({
+      data: { show: true, ver: 1 },
+      starts: (start) => ({
+        one: start({
+          from: ['show', 'ver'],
+          args: (d) => (d.show ? { ver: d.ver } : undefined),
+          state: syncRestartChild,
+        }),
+      }),
+      on: {
+        SET: (e) => ({ data: { show: e.show, ver: e.ver } }),
+      },
+    })
+    const srH = sys.start('sr', syncRestartHost)
+    const srTop = mount(() => useState('sr'))
+    const srKid = mount(() => useState(() => srTop.got.child('one')))
+    const srSends = []
+    srKid.scope.run(() => {
+      watch(
+        () => srKid.got.state.value?.data.ver,
+        (ver) => {
+          if (ver === 2 || ver === 3) srSends.push(srKid.got.send({ type: 'INC' }))
+        },
+        { flush: 'sync' },
+      )
+    })
+    // Same-step restart (mirror already exists): sync watcher on ver === 2 sends to run 2 immediately
+    await sys.send(srH, { type: 'SET', show: true, ver: 2 })
+    await Promise.all(srSends)
+    srSends.length = 0
+    equal(srKid.got.state.value?.data.n, 1, `${kname}: sync watcher on same-step restart sends to the new run`)
+    // Stop then start (mirror recreated): sync watcher on ver === 3 sends to run 3 immediately
+    await sys.send(srH, { type: 'SET', show: false, ver: 2 })
+    await sys.send(srH, { type: 'SET', show: true, ver: 3 })
+    await Promise.all(srSends)
+    equal(srKid.got.state.value?.data.n, 1, `${kname}: sync watcher on start after stop sends to the new run`)
+
+    // 1b. Same-step restart with identical visible snapshot data still advances the box's run
+    const sameChild = state()({
+      data: { ver: given, n: 0 },
+      entered: () => ({ data: { ver: 0 } }),
+      on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+    })
+    const sameHost = state()({
+      data: { ver: 1 },
+      starts: (start) => ({
+        one: start({ from: ['ver'], args: (d) => ({ ver: d.ver }), state: sameChild }),
+      }),
+      on: { BUMP: (_e, { data }) => ({ data: { ver: data.ver + 1 } }) },
+    })
+    const sameH = sys.start('same', sameHost)
+    const sameTop = mount(() => useState('same'))
+    const sameKid = mount(() => useState(() => sameTop.got.child('one')))
+    equal(sameKid.got.state.value?.data, { ver: 0, n: 0 })
+    // Restart child in one step (new args -> new run) while keeping identical visible snapshot (`ver: 0, n: 0`)
+    await sys.send(sameH, { type: 'BUMP' })
+    await sameKid.got.send({ type: 'INC' })
+    equal(sameKid.got.state.value?.data.n, 1, `${kname}: same-step restart with identical data advances shown run`)
+
+    // 2. Component never shown a run sends by place; dropping all readers drops the box
+    const freshMounted = mount(() => useState(() => pMounted.got.child('item', 'fresh')))
+    equal(freshMounted.got.state.value, undefined, `${kname}: fresh child never shown`)
+    hold()
+    const addFreshP = sys.send(ph, { type: 'KEYS', keys: ['k1', 'fresh'] })
+    const byPlaceClickP = freshMounted.got.send({ type: 'INC' })
+    flush()
+    await addFreshP
+    await byPlaceClickP
+    equal(
+      freshMounted.got.state.value?.data.n,
+      1,
+      `${kname}: component never shown a run sends by place and reaches the newly started child`,
+    )
+
+    // Remove fresh, publish, then unmount its ONLY reader -> box is dropped
+    await sys.send(ph, { type: 'KEYS', keys: ['k1'] })
+    equal(freshMounted.got.state.value, undefined)
+    freshMounted.scope.stop()
+    // New reader mounts while fresh is stopped -> never shown a run -> sends by place
+    const freshReader2 = mount(() => useState(() => pMounted.got.child('item', 'fresh')))
+    equal(freshReader2.got.state.value, undefined)
+    hold()
+    const addFresh2P = sys.send(ph, { type: 'KEYS', keys: ['k1', 'fresh'] })
+    const byPlace2P = freshReader2.got.send({ type: 'INC' })
+    // Meanwhile, a stale closure calling the unmounted reader1's send still names reader1's old run, NOT the new one
+    const staleAfterUnmountP = freshMounted.got.send({ type: 'INC' })
+    flush()
+    await addFresh2P
+    await byPlace2P
+    await staleAfterUnmountP
+    equal(
+      freshReader2.got.state.value?.data.n,
+      1,
+      `${kname}: dropping last reader dropped the box (new reader sends by place, unmounted reader still names old run)`,
+    )
+
+    // 3. Moving source from A to B sends B's run (even synchronously before watcher flush) with zero tracking
+    const ha = sys.start('addrA', itemDef)
+    const hb = sys.start('addrB', itemDef)
+    // 3a. Initial mount onto an already-running state (no intervening publication) captures its shown run (kills initialRun = undefined)
+    const freshInitMounted = mount(() => useState('addrA'))
+    equal(freshInitMounted.got.state.value.data.n, 0, `${kname}: initial mount reads addrA without prior publication`)
+    hold()
+    const initStopP = sys.stop(ha)
+    sys.start('addrA', itemDef)
+    const initStaleP = freshInitMounted.got.send({ type: 'INC' })
+    flush()
+    await initStopP
+    await initStaleP
+    equal(
+      freshInitMounted.got.state.value.data.n,
+      0,
+      `${kname}: initial mount captures initialRun so a click before any publication cannot hit a restarted run`,
+    )
+    ok(
+      traces.some((tr) => tr.about === 'ignored' && tr.line === 'addrA: the run named for INC has ended'),
+      `${kname}: initial-mount stale click emitted ended-run trace`,
+    )
+    freshInitMounted.scope.stop()
+
+    const which = ref('a')
+    const trackedInSend = []
+    let sendEarlyPromise
+    // Register a sync watcher BEFORE useState so it fires before useState's internal sync watchEffect
+    const earlyScope = effectScope()
+    t.after(() => earlyScope.stop())
+    let movedBound
+    earlyScope.run(() => {
+      watch(
+        which,
+        (next) => {
+          if (next === 'b' && movedBound !== undefined) {
+            // Track any reactive deps accessed during Bound.send inside an isolated effect
+            const probe = effectScope()
+            probe.run(() => {
+              watchEffect(
+                () => {
+                  sendEarlyPromise = movedBound.send({ type: 'INC' })
+                },
+                { flush: 'sync', onTrack: (ev) => void trackedInSend.push(ev) },
+              )
+            })
+            probe.stop()
+          }
+        },
+        { flush: 'sync' },
+      )
+    })
+    const movedMounted = mount(() => useState(() => (which.value === 'a' ? ha : hb)))
+    movedBound = movedMounted.got
+    await movedBound.send({ type: 'INC' })
+    equal(sys.read(ha)?.data.n, 1, `${kname}: initial send reaches A`)
+    equal(sys.read(hb)?.data.n, 0, `${kname}: B untouched initially`)
+
+    which.value = 'b'
+    await sendEarlyPromise
+    equal(trackedInSend.length, 0, `${kname}: Bound.send on moving handle tracks zero Vue refs`)
+    equal(sys.read(ha)?.data.n, 1, `${kname}: moving source to B does not send to A`)
+    equal(sys.read(hb)?.data.n, 1, `${kname}: moving source to B sends B's run, never A's run paired with B`)
+
+    // 3b. Moving source to already-running C (no publication to C) captures C's run and rejects a click if C restarts behind the gate
+    const hc = sys.start('addrC', itemDef)
+    const moveC = ref('a')
+    const moveCMounted = mount(() => useState(() => (moveC.value === 'a' ? ha : hc)))
+    moveC.value = 'c'
+    equal(moveCMounted.got.state.value?.data.n, 0, `${kname}: switched to already-running C`)
+    hold()
+    const stopCP = sys.stop(hc)
+    sys.start('addrC', itemDef)
+    const staleCP = moveCMounted.got.send({ type: 'INC' })
+    flush()
+    await stopCP
+    await staleCP
+    equal(
+      sys.read(hc)?.data.n,
+      0,
+      `${kname}: moving source to already-running C names C's run rather than sending by place`,
+    )
+    ok(
+      traces.some((tr) => tr.about === 'ignored' && tr.line === 'addrC: the run named for INC has ended'),
+      `${kname}: stale click after moving source to C emitted ended-run trace`,
+    )
+    moveCMounted.scope.stop()
+
+    // Disposing movedMounted and mutating `which` back to 'a' must NOT pair 'a' with 'b's run
+    movedMounted.scope.stop()
+    which.value = 'a'
+    await movedBound.send({ type: 'INC' })
+    equal(sys.read(ha)?.data.n, 1, `${kname}: disposed binding does not follow later source change to A`)
+    equal(sys.read(hb)?.data.n, 2, `${kname}: disposed binding keeps sending to its last box (B, run B)`)
+
+    // 4. Handle from `start` and handle from `at` reach whoever is there before and after stop + start
+    const placeH = sys.start('place', itemDef)
+    const atH = sys.at('place', itemDef)
+    await sys.send(placeH, { type: 'INC' })
+    await sys.send(atH, { type: 'INC' })
+    equal(sys.read(placeH)?.data.n, 2, `${kname}: start and at handles reach run 1`)
+    await sys.stop(placeH)
+    sys.start('place', itemDef)
+    await sys.send(placeH, { type: 'INC' })
+    await sys.send(atH, { type: 'INC' })
+    equal(sys.read(atH)?.data.n, 2, `${kname}: old start and at handles still reach run 2 by place`)
+    equal(
+      await sys.ask(placeH, 'GET').outcome,
+      { ok: true, value: 2 },
+      `${kname}: old start handle asks run 2 by place`,
+    )
+    equal(await sys.ask(atH, 'GET').outcome, { ok: true, value: 2 }, `${kname}: at handle asks run 2 by place`)
+
+    equal(defects, [], `${kname}: zero defects across all named-run package scenarios`)
+  }
+})

@@ -77,6 +77,8 @@ type Item =
       readonly origin?: unknown
       /** Told as a `Root`: taken only by a state an input started. */
       readonly root?: true
+      /** When set, taken only by the state running at `ref` with this exact `run`. */
+      readonly run?: unknown
     }
   | {
       readonly kind: 'ask'
@@ -90,6 +92,8 @@ type Item =
       readonly origin?: unknown
       /** Asked as a `Root`: answered only by a state an input started. */
       readonly root?: true
+      /** When set, answered only by the state running at `ref` with this exact `run`. */
+      readonly run?: unknown
     }
 
 /** The handler that raised, told or reported an event: the step it ran in, and which of that step's handlers. */
@@ -2066,6 +2070,10 @@ const reporting = (w: Working, id: number): HoldEntry | undefined => {
 const takeEvent = (w: Working, queued: Queued, item: Item & { kind: 'event' }): void => {
   const r = get(w.s.running, queued.ref)
   const type = item.type
+  if (item.run !== undefined && (r === undefined || r.run !== item.run)) {
+    w.out.push({ kind: 'trace', about: 'ignored', line: `${queued.ref}: the run named for ${type} has ended` })
+    return
+  }
   if (r === undefined) {
     w.out.push({ kind: 'trace', about: 'ignored', line: `${queued.ref}: nothing runs there to take ${type}` })
     return
@@ -2101,6 +2109,12 @@ const takeEvent = (w: Working, queued: Queued, item: Item & { kind: 'event' }): 
 
 const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void => {
   const r = get(w.s.running, queued.ref)
+  if (item.run !== undefined && (r === undefined || r.run !== item.run))
+    return answer(
+      w,
+      item.from,
+      failure('unavailable', `the run named at ${queued.ref} to answer ${item.name} has ended`),
+    )
   if (r === undefined)
     return answer(w, item.from, failure('unavailable', `nothing runs at ${queued.ref} to answer ${item.name}`))
   if (item.root === true && r.starter !== undefined) {
@@ -3201,6 +3215,7 @@ const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
       chain,
       ...originOf(input),
       ...(input.root === true ? { root: true as const } : {}),
+      ...(input.run === undefined ? {} : { run: input.run }),
     },
   })
 }
@@ -3660,7 +3675,14 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
     case 'event':
       w.back.push({
         ref: input.to,
-        item: { kind: 'event', event: input.event, type: must(eventType), inside: false, ...originOf(input) },
+        item: {
+          kind: 'event',
+          event: input.event,
+          type: must(eventType),
+          inside: false,
+          ...originOf(input),
+          ...(input.run === undefined ? {} : { run: input.run }),
+        },
       })
       break
     case 'ask':
@@ -3745,6 +3767,7 @@ export const core: Kernel = {
   create,
   step,
   read: (config, ref) => get(open(config).running, ref)?.value,
+  run: (config, ref) => get(open(config).running, ref)?.run,
   snapshot,
   idle: (config) => open(config).busy === 0,
   size: (config) => sizeOf(config, new Set()),
