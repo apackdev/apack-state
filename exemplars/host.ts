@@ -38,7 +38,10 @@ export interface Host {
 /** The peers a host joins: each answers what it is asked with what it gives, and one not here is unavailable. */
 export type Peers = Readonly<Record<string, (name: string, args: unknown) => unknown>>
 
-export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}): Host => {
+/** What a host calls when a state follows a view: returns a cleanup called on unfollow. */
+export type Views = (feature: string, view: string, args: unknown, push: (rows: unknown) => void) => (() => void) | void
+
+export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Views): Host => {
   let config: Config = kernel.create()
   let now = 0
   let asked = 0
@@ -46,6 +49,7 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}): Host => {
   const signals = new Map<number, { aborted: boolean }>()
   const held = new Map<number, unknown>()
   const timers = new Map<number, number>()
+  const follows = new Map<number, () => void>()
   const askers = new Map<string, (outcome: Outcome) => void>()
   /** What each asker is handed of what the work answering it reports, where it asked to be. */
   const hearing = new Map<string, (updates: readonly unknown[]) => void>()
@@ -340,6 +344,32 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}): Host => {
       case 'untimer':
         timers.delete(output.timer)
         break
+      case 'follow': {
+        if (views !== undefined) {
+          const id = output.follow
+          let unfollowed = false
+          let stop: (() => void) | undefined
+          follows.set(id, () => {
+            if (unfollowed) return
+            unfollowed = true
+            stop?.()
+          })
+          stop =
+            views(output.feature, output.view, output.args, (rows) => {
+              if (!unfollowed) step({ kind: 'view', follow: id, rows })
+            }) ?? undefined
+          if (unfollowed) {
+            follows.delete(id)
+            stop?.()
+          }
+        }
+        break
+      }
+      case 'unfollow': {
+        follows.get(output.follow)?.()
+        follows.delete(output.follow)
+        break
+      }
       case 'answer':
         askers.get(output.to)?.(output.outcome)
         askers.delete(output.to)

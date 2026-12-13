@@ -2269,11 +2269,13 @@ for (const [name, kernel] of kernels) {
     equal([sys.read(s).at, ran], ['c', ['b']])
   })
 
-  test(`${name}: a state has no setup or effect, and an entered that gives a function fails the step that entered it`, async (t) => {
+  test(`${name}: a state has no setup, effect or invariants, and an entered that gives a function fails the step that entered it`, async (t) => {
     throws(() => state()({ setup: () => {} }), /has a setup: what it does as it is entered is its entered/)
     throws(() => state()({ initial: 'a', states: { a: { setup: undefined } } }), /the state at 'a' has a setup/)
     throws(() => state()({ effect: () => {} }), /has an effect: what it holds outside is its holds/)
     throws(() => state()({ initial: 'a', states: { a: { effect: undefined } } }), /the state at 'a' has an effect/)
+    throws(() => state()({ invariants: { ok: () => true } }), /has invariants: invariants were removed from the door/)
+    throws(() => state()({ initial: 'a', states: { a: { invariants: undefined } } }), /the state at 'a' has invariants/)
     const { sys, defects } = make(t, kernel)
     const s = sys.start(
       's',

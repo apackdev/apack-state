@@ -24,8 +24,6 @@ export type StateKey =
   | { readonly holds: 'states' }
   /** A function that runs in a step, handed its scope at `scope`. */
   | { readonly holds: 'step'; readonly scope: number }
-  /** Functions of what a step committed, by name, each run after the step. */
-  | { readonly holds: 'checks' }
   /**
    * Handlers by an event's type or an ask's name, each run in a step and handed its scope at `scope`. Where `options`
    * is given, an entry may be options of that kind instead.
@@ -112,5 +110,4 @@ export const STATE_KEYS = {
       values: ['concurrency', 'every', 'from'],
     },
   },
-  invariants: { holds: 'checks' },
 } as const satisfies Readonly<Record<string, StateKey>>

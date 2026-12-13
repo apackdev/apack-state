@@ -536,8 +536,6 @@ export interface Def {
   readonly follows?: Readonly<Record<string, Follows>>
   /** Standing reads, by name. */
   readonly loads?: Readonly<Record<string, Loads>>
-  /** Read from what a step committed. One that gives `false` or a string, or throws, is a defect. */
-  readonly invariants?: Readonly<Record<string, (value: Value) => boolean | string>>
 }
 
 /**
@@ -703,7 +701,7 @@ const freezeThrough = (value: unknown, seen: Set<object>): void => {
 
 /** The tables of a definition whose entries are tables themselves. */
 const NESTED = ['answers', 'arms', 'calls', 'holds', 'starts', 'follows', 'loads'] as const
-const TABLES = ['on', 'internal', 'invariants', 'write', 'run', ...NESTED] as const
+const TABLES = ['on', 'internal', 'write', 'run', ...NESTED] as const
 
 /**
  * Refuses a table a definition could not be given once through: one that is not a plain object, which freezing

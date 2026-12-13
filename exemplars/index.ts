@@ -1,5 +1,7 @@
 // Every exemplar: something apack needs, written the way apack would write it, with a run that says what it must do.
 import type { Kernel } from '../contract/index.ts'
+import { run as actions } from './actions.ts'
+import { run as entityOpening } from './entity-opening.ts'
 import { run as flowRuns } from './flow-runs.ts'
 import { run as forwarding } from './forwarding.ts'
 import { run as library } from './library.ts'
@@ -53,5 +55,13 @@ export const exemplars: readonly Exemplar[] = [
   {
     name: 'apack terminal restart written as states with postponed coalescing and abort cleanup',
     run: terminalRestart,
+  },
+  {
+    name: 'apack actions surface following list and detail views across filter, edit and remote delete',
+    run: actions,
+  },
+  {
+    name: 'apack entity opening reporting finish once through exit on every way out',
+    run: entityOpening,
   },
 ]

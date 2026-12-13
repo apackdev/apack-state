@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import vm from 'node:vm'
 import { define } from '../../contract/index.ts'
 import { defineNet, state } from '../../door/index.ts'
+import { actionsSurface } from '../../exemplars/actions.ts'
 import { host } from '../../exemplars/host.ts'
 import { exemplars } from '../../exemplars/index.ts'
 import { reference } from '../../reference/index.ts'
@@ -535,4 +536,28 @@ test('the host the exemplars run on normalises non-plain, cyclic, and hostile th
     equal(h.defects(), [], `${label}: zero defects`)
     check(h.read('w')?.data.last)
   }
+})
+
+test('the host the exemplars run on runs unfollow cleanup when a view pushes synchronously during follow', () => {
+  let unfollowedById = 0
+  let stalePush
+  const h = host(reference, undefined, {}, (_feature, view, _args, push) => {
+    if (view === 'byId') {
+      stalePush = push
+      // Synchronously push null so actionsSurface transitions back to 'list' and emits unfollow before views() returns
+      push(null)
+      return () => {
+        unfollowedById += 1
+      }
+    }
+    return () => {}
+  })
+  h.start('actions', actionsSurface)
+  h.send('actions', { type: 'OPEN', id: 'gone' })
+  equal(h.read('actions')?.at, 'list', 'synchronous null push returns to list')
+  equal(unfollowedById, 1, 'unfollow cleanup runs once even when unfollow happened before views() returned')
+  // A subsequent push on the already-unfollowed subscription is ignored
+  stalePush({ id: 'gone', label: 'ghost', category: 'ai' })
+  equal(h.read('actions')?.at, 'list', 'stale push after synchronous unfollow is ignored')
+  equal(h.defects(), [], 'zero defects')
 })

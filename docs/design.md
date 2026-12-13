@@ -289,8 +289,8 @@ Against the kernel on `legacy`:
 
 | | |
 |---|---|
-| **Goes** | An `async` handler, and the scopes it was given after an `await`. `outside` and `sleep`. Acquiring something outside in `setup` and giving it back in `onExit`, which a `holds` entry does. A step's `onExit`, which its state's `exit` does |
-| **Stays** | `on`, `internal`, `answers`, `calls` with `call` and `cancel`, `starts`, `follows`, `loads`, `arms` (one to a name or one to a key), `invariants`, and an answer written `{ prepare?, work, done? }` |
+| **Goes** | An `async` handler, and the scopes it was given after an `await`. `outside` and `sleep`. Acquiring something outside in `setup` and giving it back in `onExit`, which a `holds` entry does. A step's `onExit`, which its state's `exit` does. `invariants`, which no state in apack declares |
+| **Stays** | `on`, `internal`, `answers`, `calls` with `call` and `cancel`, `starts`, `follows`, `loads`, `arms` (one to a name or one to a key), and an answer written `{ prepare?, work, done? }` |
 | **Changes** | `setup` is written `entered` at the door, and may move. A call is launched once its handler has returned, and undone with a handler that fails. `prepare` is a step with all a step may do. `done` runs whenever the answering state is active. A refusal is kept when it is returned as `answered(refuse(...))`. `run` is standing work, declared, with its cleanup in its own `finally` |
 | **New** | `postpones` on a state. What a state holds, declared as an acquire and a release or as a short hold function. A write of a state's own, declared on a state that is left only by its `done`. A drain of an owner. `exit` on a state. An answer that is `forward`ed (as plain data). A two-phase answer's `done` receives `scope.input`. A log that says what caused each handler, where it came from, since when its work ran, and what the step sent. At the door: a load that asks, a change written as an edit of a draft, `entered`, `defineNet`, `givenOf`, what a state starts in its shape, and a peer told by its name |
 
@@ -346,7 +346,6 @@ A state declares:
 | `run` | Standing work, `{ args?, work, done? }`, dropped when it is left |
 | `setup` | What it raises, tells, arms and calls as it is entered, inside the move that enters it, and the change it gives |
 | `exit` | What it tells, raises, reports, calls and writes as it is left |
-| `invariants` | What is read from each step that changed it |
 
 Settled in it, each a claim in [claims.md](claims.md):
 
@@ -660,7 +659,7 @@ contract's definition back, having checked it. The shape says the fields of each
   and scope its steps were not written for. A table of answers written as it is takes steps
   only; a two-phase answer goes in the table the builder's function returns.
 - **What an author is handed of data cannot be written.** `Read<T>` is what a handler's and every scope's `data`
-  is, and what `initial`, an `args`, an invariant and a reader or a component is shown: a field is not assigned, a
+  is, and what `initial`, an `args`, and a reader or a component is shown: a field is not assigned, a
   list or table a field holds is not changed in place, and a field of a plain object is not assigned however far
   in. A list further in than a field keeps the type it was declared with, as legacy's did, and is frozen when it
   runs. Wherever a value is handed on, as a change, an event, an ask, a view's args, an answer, progress or what a
@@ -675,9 +674,6 @@ contract's definition back, having checked it. The shape says the fields of each
 - **Every function a definition gives is called unbound.** Each is typed `this: void`, so one that declares a
   `this` to read does not compile, whichever table it is in, and both kernels and the host call each through a
   local, so none is called as a method of the table it was declared in. So is the cleanup a short hold returns.
-- **An invariant is typed by its state.** It is given `{ at, data }` for each path at or inside its state, `at` a
-  path and `data` the fields of the states on it, so reading `at` narrows `data`. A compound state's invariant reads
-  a child's field only once `at` says which child it is.
 - **A field is the one state's that declares it.** A state that declares a field, as data or as given, that a state
   around it declares does not compile, and the error names the field as `Refused<'the field ... is declared by a
   state around this one'>`. The kernel refuses the same definition when it is started.

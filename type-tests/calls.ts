@@ -1269,15 +1269,6 @@ export const shownInFlight = (): unknown[] => [
   (timers.armed.pulse = true),
   // @ts-expect-error nor its keys
   (keyed.pending.x['k'] = true),
-  state<{ data: { n: number }; calls: { save: 'single'; burst: 'many' } }>()({
-    data: { n: 0 },
-    calls: ({ single, many }) => ({ save: single({ work: () => 1 }), burst: many({ work: () => 1 }) }),
-    invariants: {
-      quiet: ({ pending }) => !pending.save || pending.burst >= 0,
-      // @ts-expect-error an invariant reads what is in flight typed as a reader does
-      wrong: ({ pending }) => !!(pending.burst satisfies boolean),
-    },
-  }),
 ]
 
 // ---- Names a definition declares once ----

@@ -306,13 +306,6 @@ const flightShown = (value) =>
         }),
     ),
   )
-const invariant = (value) => {
-  if (value.data.inv === 'throw') throw new Error('the invariant was asked to throw')
-  // An invariant reads what is in flight as it reads the data
-  if (value.data.inv === 'shown') return flightShown(value)
-  return value.data.inv
-}
-
 // holds: handler.innermost-first
 // holds: handler.internal-is-inside-only
 // holds: path.leaves-then-enters
@@ -327,10 +320,9 @@ const invariant = (value) => {
 // holds: postpone.is-not-a-step
 // holds: postpone.handled-in-order
 // holds: postpone.ends-with-the-parent
-// holds: host.invariants-only-observe
 // holds: step.withdraws-what-it-ends
 const tree = define({
-  data: { n: 0, first: 'a', plan: null, inv: true, bad: false },
+  data: { n: 0, first: 'a', plan: null, bad: false },
   exit,
   initial: (data) => {
     late()
@@ -345,7 +337,6 @@ const tree = define({
   answers: { GET: answerer, SLOW: twoPhase },
   postpones: ['ROOTKEEP'],
   arms: { t1: { after: 5, expired }, t2: { whenArmed: 'ignore', expired } },
-  invariants: { inv: invariant },
   states: {
     a: {
       data: { ax: 1 },
@@ -365,7 +356,6 @@ const tree = define({
           answers: { GET: answerer, QUICK: noPrepare },
           arms: { t4: { after: 1, expired } },
           on: { KEEPME: on },
-          invariants: { low: (value) => (value.data.yy > 5 ? 'yy is over five' : true) },
         },
       },
     },
@@ -388,7 +378,7 @@ const tree = define({
 })
 
 const flat = define({
-  data: { n: 0, plan: null, inv: true, bad: false },
+  data: { n: 0, plan: null, bad: false },
   on: { GO: on, PING: on, TICK: on },
   answers: { GET: answerer, SLOW: twoPhase, QUICK: noPrepare },
   postpones: ['KEEPME'],
@@ -397,7 +387,6 @@ const flat = define({
   run: { args, work, progress },
   setup,
   exit,
-  invariants: { inv: invariant },
 })
 
 const writer = define({
@@ -543,7 +532,7 @@ const callArgs = (input, data, key) => {
 // holds: reconcile.loads-poll
 // holds: step.withdraws-what-it-ends
 const caller = define({
-  data: { n: 0, plan: null, want: null, bad: false, inv: true },
+  data: { n: 0, plan: null, want: null, bad: false },
   initial: 'idle',
   setup,
   on: { GO: on, PING: on },
@@ -574,7 +563,6 @@ const caller = define({
     },
     sub: { from: ['want'], args: argsOne('want', 'sub'), work, done, every: { ms: 3, first: 'after' } },
   },
-  invariants: { inv: invariant },
   states: {
     // Two states that share the name of a call and of a timer, each declared alike
     idle: {
@@ -608,7 +596,7 @@ define(again)
 // A declaration that is no enumerable key of its definition is none: nothing answers by it
 // holds: data.own-keys-only
 const hidden = define(
-  Object.defineProperty({ data: { n: 0, plan: null, inv: true, bad: false }, on: { GO: on } }, 'answers', {
+  Object.defineProperty({ data: { n: 0, plan: null, bad: false }, on: { GO: on } }, 'answers', {
     value: { GET: answerer },
     enumerable: false,
   }),
@@ -655,8 +643,6 @@ const broken = [
     { arms: { t1: { expired, after: -1 } } },
     { arms: { t1: { expired, after: Number.POSITIVE_INFINITY } } },
     { arms: { t1: { expired, whenArmed: 'never' } } },
-    { invariants: { inv: 5 } },
-    { invariants: [] },
     { run: { work, progress: 1 } },
     { write: { work, done, progress: 'no' } },
     { initial: 'a', states: { a: { initial: 'b', states: { b: { internal: [] } } } } },
@@ -737,7 +723,7 @@ const broken = [
 ]
 
 // What a change may name on each definition: the paths it has, and the fields declared on the way to each
-const ROOT = ['n', 'plan', 'inv', 'bad']
+const ROOT = ['n', 'plan', 'bad']
 const SHAPES = new Map([
   [
     tree,
@@ -804,11 +790,11 @@ for (const [state, shape] of [
   [
     caller,
     {
-      fields: [...WANTS, 'inv', 'iw'],
+      fields: [...WANTS, 'iw'],
       paths: [
-        ['idle', [...WANTS, 'inv']],
-        ['busy', [...WANTS, 'inv', 'iw']],
-        ['busy', [...WANTS, 'inv', 'iw']],
+        ['idle', WANTS],
+        ['busy', [...WANTS, 'iw']],
+        ['busy', [...WANTS, 'iw']],
       ],
       declares: ['rows', 'rows', 'sub', 'inner'],
       calls: ['one', 'one', 'one', 'again', 'again', 'each', 'each', 'most', 'most', 'many', 'many', 'side', 'side'],
@@ -854,7 +840,7 @@ const ASKERS = ['q1', 'q2', 'q3']
 const TYPES = ['GO', 'GO', 'GO', 'PING', 'PING', 'TICK', 'KEEPME', 'ROOTKEEP', 'WHAT', 'toString']
 const NAMES = ['GET', 'GET', 'SLOW', 'SLOW', 'QUICK', 'KEEPME', 'WHAT', 'constructor']
 const PATHS = ['a', 'a.x', 'a.y', 'b', 'c', 'c.w', 'c.v', 'idle', 'busy', 'after', 'nope', 'a.nope', '']
-const FIELDS = ['n', 'first', 'plan', 'inv', 'bad', 'ax', 'yy', 'must', 'zzz']
+const FIELDS = ['n', 'first', 'plan', 'bad', 'ax', 'yy', 'must', 'zzz']
 const TIMERS = ['t1', 't1', 't1', 't2', 't2', 't3', 't4', 'nope']
 // The keys a timer or a call is named with: mostly none, and now and then what is no key
 const NAMED_KEYS = [undefined, undefined, undefined, 'k1', 'k1', 'k2', 'k3', 5]
@@ -1078,7 +1064,6 @@ const drawWant = (rng) => {
 const drawValue = (rng, field, depth, shape) => {
   if (field === 'want' || field === 'iw') return drawWant(rng)
   if (field === 'first') return rng.pick(['a', 'a', 'b', 'c', 'c', 'nope', 7])
-  if (field === 'inv') return rng.pick([true, true, true, true, false, 'said no', 'throw', 'shown'])
   if (field === 'bad') return rng.chance(0.2)
   if (field === 'plan') {
     if (rng.chance(0.2)) return null

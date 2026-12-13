@@ -1103,7 +1103,6 @@ export const edges: readonly Case[] = [
         ['a timer armed for a negative time', { arms: { t: { expired, after: -1 } } }],
         ['a timer that does neither thing when armed', { arms: { t: { expired, whenArmed: 'twice' } } }],
         ['a timer that is nothing', { arms: { t: null } }],
-        ['an invariant that is no function', { invariants: { i: 5 } }],
         ['progress that is no function', { run: { work, progress: 5 } }],
         ['a hold that is nothing', { holds: { g: null } }],
         ['an answer that is nothing', { answers: { GET: null } }],
@@ -1121,7 +1120,7 @@ export const edges: readonly Case[] = [
           `${what}: refused, as one defect, in a step that says so`,
         )
       }
-      const fine = define({ arms: { t: { expired, after: 0, whenArmed: 'ignore' } }, invariants: { i: () => true } })
+      const fine = define({ arms: { t: { expired, after: 0, whenArmed: 'ignore' } } })
       const b = bench(kernel)
       b.start('s', fine)
       equal(b.read('s')?.at, '', 'and one with nothing wrong is started')

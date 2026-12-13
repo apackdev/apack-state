@@ -9,6 +9,7 @@ import ts from 'typescript-6'
 import { changedPaths, onlyDocuments } from './changed.mjs'
 import { CLAIMS } from './claims.mjs'
 import { docsProblems } from './docs-check.mjs'
+import { FORMS, formsProblems } from './forms.mjs'
 import { LAYERS, layersProblems } from './layers.mjs'
 import { ROOT, readTree, renderDoc, writtenDoc } from './tree.mjs'
 
@@ -64,6 +65,11 @@ part(
   'layers',
   layersProblems(ROOT),
   `${Object.keys(LAYERS).length} layers, each a project that references only what it may see`,
+)
+part(
+  'forms',
+  formsProblems(ROOT),
+  `${Object.keys(FORMS).length} forms, each derived from the door, placed on the grid and declared by an exemplar`,
 )
 const runStatus = (args) => {
   const ran = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' })

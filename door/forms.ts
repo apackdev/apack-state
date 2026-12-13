@@ -678,6 +678,9 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
   if ('effect' in typed) {
     throw new TypeError(`the state at '${path}' has an effect: what it holds outside is its holds`)
   }
+  if ('invariants' in typed) {
+    throw new TypeError(`the state at '${path}' has invariants: invariants were removed from the door`)
+  }
   const entered = typed['entered']
   if (entered !== undefined) {
     delete made['entered']

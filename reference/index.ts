@@ -452,7 +452,6 @@ const uncallable = (def: Def, where: string): string | undefined => {
     'starts',
     'follows',
     'loads',
-    'invariants',
     'data',
     'states',
   ] as const) {
@@ -517,9 +516,6 @@ const uncallable = (def: Def, where: string): string | undefined => {
       if (!whole(concurrency))
         return `${where} calls ${name} with a concurrency of ${String(concurrency)}, which is not a whole number of at least 1`
     }
-  }
-  for (const [name, holds] of Object.entries(decl(def, 'invariants') ?? {})) {
-    if (!fn(holds)) return `${where} declares an invariant ${name} that is not a function`
   }
   for (const kind of ['starts', 'follows', 'loads'] as const) {
     for (const [name, declared] of Object.entries<unknown>(decl(def, kind) ?? {})) {
@@ -3053,33 +3049,6 @@ const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
 
 // ---- The step ----
 
-/** What a step that ran committed is checked against: each changed state's invariants, which only observe. */
-const checkInvariants = (w: Working, refs: readonly string[]): void => {
-  for (const ref of refs) {
-    const r = w.cfg.running[ref]
-    if (r === undefined) continue
-    const value = valueOf(w.cfg, r)
-    defsOn(r.def, r.path).forEach((def, depth) => {
-      for (const [name, holds] of Object.entries(decl(def, 'invariants') ?? {})) {
-        const where = whereOf(ref, r.path.slice(0, depth))
-        let got: boolean | string
-        try {
-          got = holds(value)
-        } catch (error) {
-          defect(w, `${where}: its invariant ${name} threw: ${textOf(error)}`, { ref, error, inStep: true })
-          continue
-        }
-        if (got === false || typeof got === 'string') {
-          defect(w, `${where}: its invariant ${name} does not hold${typeof got === 'string' ? `: ${got}` : ''}`, {
-            ref,
-            inStep: true,
-          })
-        }
-      }
-    })
-  }
-}
-
 /**
  * The states whose calls, loads or timers a reader sees other than before the step, and which of the two: those
  * in `changes` first, in the order they changed, then the rest by address.
@@ -3138,7 +3107,6 @@ const finish = (w: Working, before: Config): Stepped => {
     changed[ref] ??= { fields: [], moved: false, at: w.cfg.running[ref]?.path.join('.'), pending, armed }
   }
   const refs = Object.keys(changed)
-  checkInvariants(w, refs)
 
   const outputs: Output[] = refs.length === 0 ? [...w.out] : [{ kind: 'publish', changed: refs }, ...w.out]
   const left: Record<string, number> = Object.create(null)

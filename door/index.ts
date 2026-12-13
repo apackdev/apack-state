@@ -2238,26 +2238,6 @@ type StatesKey<R, H extends string, S, E extends AnyEvent, A extends Asks, I ext
     }
   : { readonly initial?: undefined; readonly states?: undefined }
 
-/** The paths under `S` of the states with none inside them: where a state that is active may be. */
-type Leaves<S> = {
-  [K in Names<S>]: [Names<Sub<S, K>>] extends [never] ? K : `${K}.${Leaves<Sub<S, K>>}`
-}[Names<S>]
-
-/** Where a state is while the state at `H` is active: at `H`, or at a state inside it. */
-type Within<R, H extends string> = [Names<At<R, H>>] extends [never]
-  ? H
-  : H extends ''
-    ? Leaves<R>
-    : `${H}.${Leaves<At<R, H>>}`
-
-/**
- * What an invariant of the state at `H` reads: the value of its run while that state is active, so where it is is a
- * path at or inside `H`, and its data the fields of the states on that path, frozen through.
- */
-export type Seen<R, H extends string> = {
-  [P in Within<R, H>]: { readonly at: P; readonly data: Read<DataAt<R, P>> }
-}[Within<R, H>]
-
 /** The definition of the state at `H` under the root `R`, checked against their shapes. */
 export type Typed<R, H extends string, S, E extends AnyEvent, A extends Asks, I extends AnyEvent> = DataKey<S> &
   StatesKey<R, H, S, E, A, I> &
@@ -2302,11 +2282,6 @@ export type Typed<R, H extends string, S, E extends AnyEvent, A extends Asks, I 
     readonly entered?: (this: void, scope: Scope<R, H, E, I>) => Next<R, H> | void | Undone
     /** A step run as the state is left, in the step that leaves it: it gives nothing back and waits for nothing. */
     readonly exit?: (this: void, scope: Scope<R, H, E, I>) => undefined
-    /**
-     * Read from each step that changed its run while this state is active, which they only observe: where it is, its
-     * data, and what it has in flight.
-     */
-    readonly invariants?: Readonly<Record<string, (this: void, value: Seen<R, H> & InFlight<R>) => boolean | string>>
   } & CallsKey<R, H, S, E, I> &
   ArmsKey<R, H, S, E, I> &
   LoadsKey<R, H, S, E, I>

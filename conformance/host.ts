@@ -1,4 +1,4 @@
-// What the kernel holds whatever its host does: addresses, time, limits, invariants and the log.
+// What the kernel holds whatever its host does: addresses, time, limits and the log.
 import { define, given, type Def, type Input, type Output } from '../contract/index.ts'
 import { answersTo, bench, logOf, of, only, type Case } from './bench.ts'
 import { equal, ok } from './expect.ts'
@@ -25,63 +25,6 @@ export const host: readonly Case[] = [
       const logs = [20, 5, 30].map((time) => logOf(at(time, { kind: 'event', to: 's', event: { type: 'NOW' } }))?.now)
       equal(seen, [20, 20, 30], 'an input stamped earlier is given the time of the step before it')
       equal(logs, [20, 20, 30], 'and logged with it')
-    },
-  },
-
-  // holds: host.invariants-only-observe
-  {
-    name: 'an invariant that fails or throws is a defect naming the state and the step, and changes nothing',
-    run: (kernel) => {
-      let frozen = false
-      const state = define({
-        data: { n: 0 },
-        initial: 'a',
-        invariants: {
-          small: (value) => {
-            frozen = Object.isFrozen(value) && Object.isFrozen(value.data)
-            return num(value.data['n']) < 2
-          },
-          named: (value) => (num(value.data['n']) < 3 ? true : 'n is three or more'),
-          throws: (value) => {
-            if (num(value.data['n']) >= 4) throw new Error('no')
-            return true
-          },
-        },
-        on: { INC: (_event, { data }) => ({ data: { n: num(data['n']) + 1 } }), B: () => ({ at: 'b' }) },
-        states: { a: {}, b: { invariants: { never: () => false } } },
-      })
-      const b = bench(kernel)
-      equal(of(b.start('s', state), 'defect'), [], 'invariants that hold report nothing')
-      equal(of(b.event('s', 'INC'), 'defect'), [], 'step after step')
-      ok(frozen, 'an invariant is given what the step committed, frozen')
-
-      const two = b.event('s', 'INC')
-      const [defect] = of(two, 'defect')
-      equal(of(two, 'defect').length, 1, 'one that gives false is a defect')
-      equal([defect?.ref, defect?.step], ['s', logOf(two)?.number], 'naming the state and the step')
-      ok(defect?.message.includes('small'), 'and the invariant')
-
-      const three = of(b.event('s', 'INC'), 'defect')
-      equal(three.length, 2, 'one that gives a string is a defect')
-      ok(
-        three.some((reported) => reported.message.includes('n is three or more')),
-        'which carries the string',
-      )
-      equal(of(b.event('s', 'INC'), 'defect').length, 3, 'and one that throws is a defect')
-      equal(
-        b.read('s'),
-        { at: 'a', data: { n: 4 }, pending: {}, armed: {} },
-        'the step commits whatever its invariants say',
-      )
-
-      ok(
-        of(b.all, 'defect').every((reported) => !reported.message.includes('never')),
-        'a state’s invariants are not read while it is not active',
-      )
-      ok(
-        of(b.event('s', 'B'), 'defect').some((reported) => reported.message.includes('never')),
-        'and are once it is',
-      )
     },
   },
 
@@ -261,29 +204,6 @@ export const host: readonly Case[] = [
       )
       const empty = b.event('s', 'EMPTY')
       equal([logOf(empty)?.changed, of(empty, 'publish')], [{}, []], 'and a change of no field changes nothing')
-    },
-  },
-
-  // holds: host.invariants-only-observe
-  {
-    name: 'a step reads the invariants of the states it changed, and of no other',
-    run: (kernel) => {
-      let read = 0
-      const watched = define({
-        invariants: {
-          counted: () => {
-            read++
-            return true
-          },
-        },
-      })
-      const other = define({ data: { n: 0 }, on: { INC: (_event, { data }) => ({ data: { n: num(data['n']) + 1 } }) } })
-      const b = bench(kernel)
-      b.start('watched', watched)
-      equal(read, 1, 'a state’s invariants are read when it starts')
-      b.start('other', other)
-      b.event('other', 'INC')
-      equal(read, 1, 'and not when another state changes')
     },
   },
 

@@ -93,7 +93,6 @@ export interface Node {
   readonly run: Run | undefined
   readonly setup: Def['setup']
   readonly exit: Def['exit']
-  readonly invariants: readonly (readonly [string, (value: Value) => boolean | string])[]
   /** What it starts, follows and loads, in that order and in the order declared. */
   readonly declared: readonly Declaration[]
   /** The states that may be named from it as started, and the reads that may be reloaded. Chained. */
@@ -159,7 +158,6 @@ const TABLES = Object.freeze([
   'starts',
   'follows',
   'loads',
-  'invariants',
   'data',
   'states',
 ] as const)
@@ -170,7 +168,7 @@ const HANDLERS = Object.freeze(['on', 'internal'] as const)
 /** The entries of a table a state declares, or none where it declares no such table. */
 const entriesOf = (
   def: Def,
-  key: 'holds' | 'answers' | 'on' | 'internal' | 'arms' | 'calls' | 'invariants' | 'starts' | 'follows' | 'loads',
+  key: 'holds' | 'answers' | 'on' | 'internal' | 'arms' | 'calls' | 'starts' | 'follows' | 'loads',
 ): [string, unknown][] => Object.entries<unknown>(decl(def, key) ?? {})
 
 /**
@@ -240,9 +238,6 @@ const uncallable = (def: Def, where: string): string | undefined => {
       if (!whole(concurrency))
         return `${where} calls ${name} with a concurrency of ${String(concurrency)}, which is not a whole number of at least 1`
     }
-  }
-  for (const [name, holds] of entriesOf(def, 'invariants')) {
-    if (!fn(holds)) return `${where} declares an invariant ${name} that is not a function`
   }
   for (const kind of DECLARED) {
     for (const [name, declared] of entriesOf(def, kind)) {
@@ -438,7 +433,6 @@ const build = (
     run: decl(def, 'run'),
     setup: decl(def, 'setup'),
     exit: decl(def, 'exit'),
-    invariants: Object.entries(decl(def, 'invariants') ?? {}),
     declared,
     starts: Object.freeze(starts),
     loads: Object.freeze(loads),

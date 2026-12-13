@@ -178,7 +178,7 @@ export const CLAIMS = [
   },
   {
     id: 'handler.called-unbound',
-    says: 'Every function a definition gives is called unbound, with `this` undefined, by either kernel and by the host: a handler, an answer or its phases, an `exit`, what is held (including a short hold and its cleanup), work and its `args`, `done` and `progress`, what is started, followed or loaded with its `args`, `updated`, `done`, `progress` and `each`, `initial`, `setup`, a timer’s `expired` and an invariant; and at the door a step on entry, an edit of a draft, what work defers, and a load that asks with its `args`, `done` and `progress`. One that declares a `this` does not compile, wherever it goes, nor does the function a table of them is built in.',
+    says: 'Every function a definition gives is called unbound, with `this` undefined, by either kernel and by the host: a handler, an answer or its phases, an `exit`, what is held (including a short hold and its cleanup), work and its `args`, `done` and `progress`, what is started, followed or loaded with its `args`, `updated`, `done`, `progress` and `each`, `initial`, `setup`, and a timer’s `expired`; and at the door a step on entry, an edit of a draft, what work defers, and a load that asks with its `args`, `done` and `progress`. One that declares a `this` does not compile, wherever it goes, nor does the function a table of them is built in.',
     from: 'legacy types, `this: void` on every callback',
     needs: { types: 2, conformance: 1, differential: 4 },
   },
@@ -297,7 +297,7 @@ export const CLAIMS = [
   },
   {
     id: 'data.definition-checked',
-    says: 'A definition is not started, and that is a defect, where a state declares a field that a state above it declares or one named `__proto__`, has states and no state to start in, has a state whose name is empty or holds a dot, declares a write under a state that declares one, postpones what is not a list of names, declares work, a hold, an answer, a handler, a timer or an invariant without the functions it is called by, declares a table that is not one, a timer for what is not a time to wait, or is given what is not a table of fields. A start of one is a step that says it was refused, and nothing throws.',
+    says: 'A definition is not started, and that is a defect, where a state declares a field that a state above it declares or one named `__proto__`, has states and no state to start in, has a state whose name is empty or holds a dot, declares a write under a state that declares one, postpones what is not a list of names, declares work, a hold, an answer, a handler or a timer without the functions it is called by, declares a table that is not one, a timer for what is not a time to wait, or is given what is not a table of fields. A start of one is a step that says it was refused, and nothing throws.',
     from: `${API}, Defining states`,
     needs: BEHAVIOUR,
   },
@@ -339,14 +339,8 @@ export const CLAIMS = [
   },
   {
     id: 'data.read-only-through',
-    says: 'What an author is handed of data cannot be written where a kernel freezes it: in a handler’s or any scope, an exit’s included, a short hold’s and a step on entry’s too, in a handler’s `snapshot`, in `initial`, in an `args`, a load that asks included, and so in what work is given from it, in an invariant, and in what a reader or a component is shown of a running state, a field is not assigned, a list or a table a field holds is not changed in place, and a field of a plain object is not assigned however far in it is. A list further in than a field stays typed as declared so values remain assignable to their declared types, and is frozen at run time. What was read is handed on as it is wherever a value of its type goes: raised, reported from a hold as well, told, asked with, followed with, reported, given back as a change, answered, reported as progress, sent and started with.',
+    says: 'What an author is handed of data cannot be written where a kernel freezes it: in a handler’s or any scope, an exit’s included, a short hold’s and a step on entry’s too, in a handler’s `snapshot`, in `initial`, in an `args`, a load that asks included, and so in what work is given from it, and in what a reader or a component is shown of a running state, a field is not assigned, a list or a table a field holds is not changed in place, and a field of a plain object is not assigned however far in it is. A list further in than a field stays typed as declared so values remain assignable to their declared types, and is frozen at run time. What was read is handed on as it is wherever a value of its type goes: raised, reported from a hold as well, told, asked with, followed with, reported, given back as a change, answered, reported as progress, sent and started with.',
     from: 'legacy types, `Read`; held-at-the-edge RFC §5.3',
-    needs: TYPES,
-  },
-  {
-    id: 'data.invariant-typed',
-    says: 'An invariant of a state reads the value of its run while that state is active: where it is, typed as a path at or inside that state, and the fields of the states on that path, narrowed by where it is. It reads no field of a state off that path, a compound state none of a child’s until it knows which child it is at, changes nothing it reads, takes no scope, and gives whether it holds or why not as text.',
-    from: 'legacy type-tests, invariants.ts',
     needs: TYPES,
   },
   {
@@ -392,12 +386,6 @@ export const CLAIMS = [
     needs: TYPES,
   },
   {
-    id: 'data.invariants-observe',
-    says: 'An invariant is given the value a step committed and nothing to act with, and gives `true`, `false` or why it does not hold, as text. One that takes more or gives anything else does not compile.',
-    from: `${LEGACY_TYPES}/invariants.ts`,
-    needs: TYPES,
-  },
-  {
     id: 'data.definition-frozen',
     says: 'A definition is frozen through as it is built, and a write to it afterwards throws. A table that freezing does not settle is not defined: one that is not a plain object, and one that reads a field through a getter, in its tables or anywhere in its data, or holds a non-plain value or a cycle in its data, and one `define` throws for is left as it was. A kernel starts only what `define` built.',
     from: `${GUARANTEES}, Cycle and deadlock boundaries; held-at-the-edge RFC §5.3`,
@@ -437,7 +425,7 @@ export const CLAIMS = [
   },
   {
     id: 'publish.in-flight-typed',
-    says: 'What a reader is shown in flight is typed by the shape: `boolean` for a single call, a read that is one and a timer that is one, the keys for one for each key, and a number for a `many` call, read-only. A read states beside each other declare as one and for each key is typed as either. A shape that names no call or read has no `pending`, and one that names no timer no `armed`. An invariant reads them typed the same way.',
+    says: 'What a reader is shown in flight is typed by the shape: `boolean` for a single call, a read that is one and a timer that is one, the keys for one for each key, and a number for a `many` call, read-only. A read states beside each other declare as one and for each key is typed as either. A shape that names no call or read has no `pending`, and one that names no timer no `armed`.',
     from: 'legacy type-tests, calls.ts and arms.ts',
     needs: TYPES,
   },
@@ -1011,12 +999,6 @@ export const CLAIMS = [
     id: 'host.step-limit',
     says: 'Past the limit on steps no handler runs and nothing but a stop is a step. A start, an event and an ask are refused with no log, the first of them as a defect, and an ask ends as unavailable. What was launched before still settles, with no handler and no step, and the asker of an answer it belonged to is told unavailable.',
     from: 'docs/design.md, What a step takes from outside',
-    needs: BEHAVIOUR,
-  },
-  {
-    id: 'host.invariants-only-observe',
-    says: 'A state’s invariants are read from what a step committed and change nothing: one that fails or throws is a defect naming the state and the step.',
-    from: `${GUARANTEES}, Atomicity and delivery`,
     needs: BEHAVIOUR,
   },
 

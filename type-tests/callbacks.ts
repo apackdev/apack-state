@@ -424,15 +424,6 @@ export const unbound = [
   }),
   define({
     ...base,
-    invariants: {
-      // @ts-expect-error nor an invariant
-      positive(this: Bound) {
-        return this.a > 0
-      },
-    },
-  }),
-  define({
-    ...base,
     holds: (hold) => ({
       w: hold({
         // @ts-expect-error nor what acquiring is given
@@ -548,11 +539,6 @@ export const unbound = [
     answers: {
       READ(_args, { data }) {
         return data.n
-      },
-    },
-    invariants: {
-      positive({ data }) {
-        return data.n >= 0
       },
     },
     exit() {

@@ -230,8 +230,7 @@ export const second = state<{ data: { m: number } }>()({ data: { m: 2 } })
           return { holds: 'handlers', scope: scopeAt(fn) ?? fail(key, fn), options: groupsOf(options) }
         }
         if (index.getCallSignatures().length) {
-          const at = scopeAt(index)
-          return at === undefined ? { holds: 'checks' } : { holds: 'handlers', scope: at }
+          return { holds: 'handlers', scope: scopeAt(index) ?? fail(key, type) }
         }
         return { holds: 'entries', options: groupsOf(index) }
       }

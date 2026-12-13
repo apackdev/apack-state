@@ -21,7 +21,6 @@ export const unbound: readonly Case[] = [
         data: { keys: ['a'] },
         initial: see('initial', 'on'),
         setup: see('setup'),
-        invariants: { holds: see('invariant', true) },
         on: {
           PING: see('on'),
           RAISE: (_event, { raise }) => raise({ type: 'IN' }),
@@ -96,7 +95,6 @@ export const unbound: readonly Case[] = [
         'hold args',
         'initial',
         'internal',
-        'invariant',
         'keyed expired',
         'load args',
         'load done',
