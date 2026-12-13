@@ -612,6 +612,8 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       const { box, view, done } = reading(system, ref, reader)
       let disposed = false
       onScopeDispose(() => {
+        const live = shownRun(system, { ref })
+        if (live !== undefined) reader.run = live
         disposed = true
         done()
       })
@@ -675,6 +677,10 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       { flush: 'sync' },
     )
     onScopeDispose(() => {
+      if (currentRef !== '') {
+        const live = shownRun(system, { ref: currentRef })
+        if (live !== undefined) reader.run = live
+      }
       disposed = true
       currentDone?.()
       currentDone = undefined

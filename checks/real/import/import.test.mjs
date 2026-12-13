@@ -410,7 +410,7 @@ for (const [name, makeSystem] of runners) {
     await freshK1Click
     equal(k1Mounted.got.state.value?.data.n, 1, 'click after flush reaches keyed child run 2')
 
-    // 2. Never-shown reader on SQLite (with an earlier reader still mounted remembering run 1) sends by place
+    // 2. Never-shown reader on SQLite (with an earlier reader still mounted remembering run 2) sends by place
     const stopFresh = sys.send(ph, { type: 'KEYS', keys: [] })
     store.flush()
     await stopFresh
