@@ -357,6 +357,29 @@ test('a draft unwraps proxies in frozen containers, handles non-configurable/fro
       [{}, 2],
       'writing to Object.create(draft.o) defines on child and leaves draft.o untouched',
     )
+
+    // R2-1: writing through Object.create(draft.o) onto an accessor on unmaterialized orig refuses instead of invoking setter
+    const accessorOrig = {}
+    let setterCalls = 0
+    Object.defineProperty(accessorOrig, 'g', {
+      get() {
+        return 1
+      },
+      set() {
+        setterCalls++
+      },
+      enumerable: true,
+    })
+    throws(
+      () =>
+        edited({ o: accessorOrig }, (draft) => {
+          const child = Object.create(draft.o)
+          child.g = 2
+        }),
+      /through a getter/,
+      'Object.create(draft.o) write onto unmaterialized orig accessor refuses with getter TypeError',
+    )
+    equal(setterCalls, 0, 'unmaterialized orig setter is never invoked')
   }
 
   // R1-3: marking an unwrapped plain child non-writable before freeze/seal/configurable:false still wraps it

@@ -332,4 +332,52 @@ test('nested edit by draft beside 100 vs 100,000 untouched objects costs the sam
   equal(delta, { a: { ref: { n: 2 } } }, 'editing one place of a value reached twice changes that place alone')
   equal('b' in delta, false, 'the other alias is untouched and omitted from the delta')
   equal(shared.n, 1, 'original shared object is untouched')
+
+  // Seeded shared-graph parity against a tree-copied plain model (Decision 4)
+  const rng = (seed) => () => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  const treeCopy = (v) => {
+    if (typeof v !== 'object' || v === null) return v
+    if (Array.isArray(v)) return v.map(treeCopy)
+    const out = {}
+    for (const [k, val] of Object.entries(v)) out[k] = treeCopy(val)
+    return out
+  }
+  const fields = ['a', 'b', 'c', 'd']
+  for (let seed = 1; seed <= 200; seed++) {
+    const next = rng(seed)
+    const pick = (arr) => arr[Math.floor(next() * arr.length)]
+    // Build a layered acyclic DAG with shared nodes across branches
+    const leaves = Array.from({ length: 3 }, (_, i) => ({ v: i, list: [i, i + 1] }))
+    const mid = Array.from({ length: 3 }, () => ({ x: pick(leaves), y: pick(leaves), n: Math.floor(next() * 5) }))
+    const root = { a: pick(mid), b: pick(mid), c: pick(leaves), d: Math.floor(next() * 10) }
+    const ops = Array.from({ length: 5 }, () => ({
+      kind: Math.floor(next() * 4),
+      k1: pick(fields),
+      k2: pick(['x', 'y', 'n']),
+      val: Math.floor(next() * 100),
+    }))
+    const apply = (d) => {
+      for (const op of ops) {
+        if (op.kind === 0) {
+          d.a.x.v = op.val
+        } else if (op.kind === 1) {
+          d.b.y.list.push(op.val)
+        } else if (op.kind === 2) {
+          d.a[op.k2] = op.k2 === 'n' ? op.val : { v: op.val, list: [op.val] }
+        } else {
+          d.c.v = op.val
+        }
+      }
+    }
+    const model = treeCopy(root)
+    apply(model)
+    const gotDelta = edited(root, apply)
+    const gotMerged = { ...root, ...gotDelta }
+    equal(gotMerged, model, `seed ${seed}: draft matches tree-copied plain model across shared acyclic graph`)
+  }
 })

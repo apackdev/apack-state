@@ -188,6 +188,9 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
           const own = Reflect.getOwnPropertyDescriptor(source, prop)
           if (own !== undefined) {
             if (!('value' in own)) {
+              if (node.copy === undefined) {
+                throw new TypeError(`a draft reads ${String(prop)} through a getter, so it is no value to copy`)
+              }
               if (own.set === undefined) return false
               own.set.call(receiver, value)
               return true
