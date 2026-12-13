@@ -3958,6 +3958,39 @@ test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.
             equal(failure.error.stack, 'custom-data-stack')
           },
         ],
+        [
+          'C-4: Error with mutating name getter beyond prototype depth 64 fails closed in isDataField and reads name once',
+          () => {
+            counts.name = 0
+            let tail = Object.create(Error.prototype)
+            Object.defineProperty(tail, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'D1' : 'D2'
+              },
+              configurable: true,
+            })
+            for (let i = 0; i < 65; i++) tail = Object.create(tail)
+            const target = new Error('orig')
+            Object.setPrototypeOf(target, tail)
+            let protoCalls = 0
+            throw new Proxy(target, {
+              getPrototypeOf(t) {
+                return ++protoCalls === 1 ? Error.prototype : Reflect.getPrototypeOf(t)
+              },
+              get(t, k, r) {
+                return k === 'stack' ? Reflect.get(t, k, t) : Reflect.get(t, k, r)
+              },
+            })
+          },
+          (failure) => {
+            equal(counts.name, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'D1')
+            equal(failure.error.message, 'orig')
+            equal(failure.error.stack, undefined)
+          },
+        ],
       ]
     })(),
     [

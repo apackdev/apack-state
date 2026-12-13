@@ -2496,8 +2496,8 @@ export const data: readonly Case[] = [
         }
         ok(descErr instanceof TypeError, 'C-1 define(): throwing getOwnPropertyDescriptor throws TypeError')
         ok(
-          (descErr as TypeError).message.includes('DESC_BOOM'),
-          `C-1 define(): getOwnPropertyDescriptor TypeError includes cause: ${(descErr as TypeError).message}`,
+          (descErr as TypeError).message.includes('at box.x') && (descErr as TypeError).message.includes('DESC_BOOM'),
+          `C-1 define(): getOwnPropertyDescriptor TypeError includes path and cause: ${(descErr as TypeError).message}`,
         )
 
         for (let N = 1; N <= 4; N++) {
@@ -2568,8 +2568,9 @@ export const data: readonly Case[] = [
           }
           ok(nestedKeysErr instanceof TypeError, 'C-1 define(): nested data ownKeys throw becomes TypeError')
           ok(
-            (nestedKeysErr as TypeError).message.includes('NESTED_KEYS_BOOM'),
-            `C-1 define(): nested data ownKeys TypeError includes cause: ${(nestedKeysErr as TypeError).message}`,
+            (nestedKeysErr as TypeError).message.includes('at inner') &&
+              (nestedKeysErr as TypeError).message.includes('NESTED_KEYS_BOOM'),
+            `C-1 define(): nested data ownKeys TypeError includes path and cause: ${(nestedKeysErr as TypeError).message}`,
           )
 
           let defDescCalls = 0

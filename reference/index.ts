@@ -3010,18 +3010,15 @@ const reconcile = (w: Working, phase: 'begin' | 'again' | 'end'): boolean => {
       const d = key === undefined ? evaluate(w, found, true, threw) : askAgain(w, found, key, threw)
       // One that could not be asked goes on as it was, which is not launched again
       if (!went) continue
-      let endedAny = false
       for (const live of d.live) {
         // What this step launched, and what waits for a slot, has not begun to run, so it reads what a reload would
         if ((key !== undefined && live.key !== key) || live.id > w.since) continue
         if (w.cfg.waiting.some((one) => one.id === live.id)) continue
         w.again.add(JSON.stringify([d.entry, d.name, live.key]))
         end(w, d, live)
-        endedAny = true
         did = true
       }
-      if (!endedAny && d.wanted.some((item) => !d.live.some((live) => live.key === item.key)))
-        w.deferredDirty.add(declId(d))
+      if (d.wanted.some((item) => !d.live.some((live) => live.key === item.key))) w.deferredDirty.add(declId(d))
     }
   }
   // By place, since beginning a state adds what it declares to the end, and it is asked in this same pass
