@@ -4291,6 +4291,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     const scenAH = sys.start('scenA', syncRestartHost)
     const scenATop = mount(() => useState('scenA'))
     const scenAKid = mount(() => useState(() => scenATop.got.child('one')))
+    const scenAKid2 = mount(() => useState(() => scenATop.got.child('one')))
     const scenASends = []
     scenATop.scope.run(() => {
       watch(
@@ -4298,10 +4299,12 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         (ver) => {
           if (ver === 2) scenASends.push(scenAKid.got.send({ type: 'INC' }))
           if (ver === 3) {
-            // Even if the parent's sync watcher unmounts the child before calling its Bound.send, Pass 1 has already
-            // updated the child's per-binding run to run 3 before the parent's watcher ran.
+            // Even if the parent's sync watcher unmounts BOTH child readers before calling their Bound.send, Pass 1
+            // has already updated EVERY reader's per-binding run to run 3 before the parent's watcher ran.
             scenAKid.scope.stop()
+            scenAKid2.scope.stop()
             scenASends.push(scenAKid.got.send({ type: 'INC' }))
+            scenASends.push(scenAKid2.got.send({ type: 'INC' }))
           }
         },
         { flush: 'sync' },
@@ -4315,7 +4318,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       [2, 1],
       `${kname}: B-2 Scenario A: parent sync watch calling child Bound.send reaches restarted child run 2`,
     )
-    // Retain the child's mirror view in an outer scope before the parent's sync watcher unmounts scenAKid:
+    // Retain the child's mirror view in an outer scope before the parent's sync watcher unmounts scenAKid & scenAKid2:
     // Pass 2 must skip the now-empty entry so the stopped mirror is not mutated or re-triggered.
     const retainedKidView = scenAKid.got.state.value
     const retainedSeen = []
@@ -4333,8 +4336,8 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     await Promise.all(scenASends)
     equal(
       [sys.read(scenATop.got.child('one'))?.data.ver, sys.read(scenATop.got.child('one'))?.data.n],
-      [3, 1],
-      `${kname}: B-2 Scenario A: parent sync watch stopping child scope before child Bound.send still froze run 3`,
+      [3, 2],
+      `${kname}: B-2 Scenario A: parent sync watch stopping both child scopes before Bound.send froze run 3 on every reader`,
     )
     equal(
       [retainedKidView?.data.ver, retainedSeen],
@@ -4342,8 +4345,44 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       `${kname}: Pass 2 skips entries whose last reader unmounted during Pass 2 (stopped mirror stays frozen)`,
     )
 
-    // 1d. B-2 Scenario B: a system.subscribe callback registered BEFORE the binding's first reader calls Bound.send
-    // (or stops the binding's scope and then calls Bound.send) when it sees a restarted or newly started state.
+    // 1c-2. Mounting a second binding during Pass 2 (Scenario A) when a child stops in that step must sync the shared
+    // entry to `shown` so the new binding never captures a torn pre-step view beside an undefined run.
+    const tornH = sys.start('tornA', syncRestartHost)
+    await sys.send(sys.at('tornA/one'), { type: 'INC' })
+    const tornTop = mount(() => useState('tornA'))
+    const tornNamed1 = mount(() => useState('tornA/one'))
+    equal(tornNamed1.got.state.value.data.n, 1)
+    let tornNamed2
+    let tornHandle2
+    let tornHandle2Immediate
+    tornTop.scope.run(() => {
+      watch(
+        () => tornTop.got.state.value.data.show,
+        (show) => {
+          if (!show) {
+            tornNamed2 = mount(() => useState('tornA/one'))
+            tornHandle2 = mount(() => useState(() => tornTop.got.child('one')))
+            tornHandle2Immediate = tornHandle2.got.state.value
+          }
+        },
+        { flush: 'sync' },
+      )
+    })
+    await sys.send(tornH, { type: 'SET', show: false, ver: 1 })
+    equal(tornHandle2Immediate, undefined, `${kname}: handle-form mounted in Pass 2 on stop sees undefined immediately`)
+    equal(tornHandle2.got.state.value, undefined, `${kname}: handle-form mounted in Pass 2 stays undefined after stop`)
+    throws(
+      () => tornNamed2.got.state.value,
+      /no state has run there/,
+      `${kname}: named-form mounted in Pass 2 on stop never captures run 1's stale snapshot`,
+    )
+    equal(tornNamed1.got.state.value.data.n, 1, `${kname}: existing named reader still shows its last snapshot`)
+    tornNamed2.scope.stop()
+    tornHandle2.scope.stop()
+    tornNamed1.scope.stop()
+
+    // 1d. B-2 Scenario B: a system.subscribe callback registered BEFORE the binding's first reader calls Bound.send,
+    // stops a binding's scope, or mounts a second binding on a stopping address.
     const scenBTraces = []
     const scenBDefects = []
     const scenBSys = makeSys({
@@ -4354,17 +4393,31 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     t.after(() => scenBSys.close())
     const scenBHost = scenBSys.start('host', syncRestartHost)
     const scenBNamedH = scenBSys.start('solo', itemDef)
+    const scenBEmptyH = scenBSys.start('', itemDef)
     const scenBSends = []
     let scenBKidBound
     let scenBNamedBound
     let scenBDisposeKid
     let scenBDisposeNamed
     let scenBDisposeNever
+    let scenBDisposeEmpty
+    let scenBTornNamed2
     let scenBTriggered = false
     let scenBNamedTriggered = false
     let scenBDisposeKidTriggered = false
     let scenBDisposeNamedTriggered = false
     let scenBDisposeNeverTriggered = false
+    let scenBDisposeEmptyTriggered = false
+    let scenBTornStopTriggered = false
+    const scenBApp = createApp({ render: () => null })
+    const { provide: scenBProvide, useState: scenBUseState } = vueBinding()
+    scenBProvide(scenBApp, scenBSys)
+    const scenBMount = (read) => {
+      const scope = effectScope()
+      t.after(() => scope.stop())
+      const got = scope.run(() => scenBApp.runWithContext(read))
+      return { got, scope }
+    }
     // Register BEFORE any Vue reader mounts so this subscriber runs before reading()'s own system.subscribe.
     scenBSys.subscribe((refs) => {
       if (!scenBTriggered && scenBKidBound !== undefined && refs.includes('host/one')) {
@@ -4400,16 +4453,18 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
           scenBDisposeNever.scope.stop()
         }
       }
+      if (!scenBDisposeEmptyTriggered && scenBDisposeEmpty !== undefined && refs.includes('')) {
+        if (scenBSys.read(scenBEmptyH)?.data.n === 0 && scenBNamedTriggered) {
+          scenBDisposeEmptyTriggered = true
+          scenBDisposeEmpty.scope.stop()
+          scenBSends.push(scenBDisposeEmpty.got.send({ type: 'INC' }))
+        }
+      }
+      if (!scenBTornStopTriggered && refs.includes('tornB') && scenBSys.read(scenBSys.at('tornB')) === undefined) {
+        scenBTornStopTriggered = true
+        scenBTornNamed2 = scenBMount(() => scenBUseState('tornB'))
+      }
     })
-    const scenBApp = createApp({ render: () => null })
-    const { provide: scenBProvide, useState: scenBUseState } = vueBinding()
-    scenBProvide(scenBApp, scenBSys)
-    const scenBMount = (read) => {
-      const scope = effectScope()
-      t.after(() => scope.stop())
-      const got = scope.run(() => scenBApp.runWithContext(read))
-      return { got, scope }
-    }
     const scenBTop = scenBMount(() => scenBUseState('host'))
     scenBKidBound = scenBMount(() => scenBUseState(() => scenBTop.got.child('one'))).got
     scenBDisposeKid = scenBMount(() => scenBUseState(() => scenBTop.got.child('one')))
@@ -4417,6 +4472,11 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     const scenBSolo2H = scenBSys.start('solo2', itemDef)
     scenBDisposeNamed = scenBMount(() => scenBUseState('solo2'))
     scenBDisposeNever = scenBMount(() => scenBUseState('neverStart'))
+    scenBDisposeEmpty = scenBMount(() => scenBUseState(() => scenBEmptyH))
+    const scenBTornH = scenBSys.start('tornB', itemDef)
+    await scenBSys.send(scenBTornH, { type: 'INC' })
+    const scenBTornNamed1 = scenBMount(() => scenBUseState('tornB'))
+    equal(scenBTornNamed1.got.state.value.data.n, 1)
 
     await scenBSys.send(scenBHost, { type: 'SET', show: true, ver: 2 })
     await Promise.all(scenBSends)
@@ -4465,6 +4525,33 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       1,
       `${kname}: B-2 Scenario B: early system.subscribe stopping named-form scope freezes newly published run 2`,
     )
+
+    // Early subscriber stopping handle-form binding on empty-string address '' freezes run 2 (kills currentRef !== '')
+    await scenBSys.send(scenBEmptyH, { type: 'INC' })
+    await scenBSys.stop(scenBEmptyH)
+    scenBSys.start('', itemDef)
+    await Promise.all(scenBSends)
+    scenBSends.length = 0
+    equal(
+      scenBDisposeEmptyTriggered,
+      true,
+      `${kname}: B-2 Scenario B early subscriber disposed empty-ref handle binding on restart`,
+    )
+    equal(
+      scenBSys.read(scenBEmptyH)?.data.n,
+      1,
+      `${kname}: B-2 Scenario B: early system.subscribe stopping handle-form on '' freezes newly published run 2`,
+    )
+
+    // Early subscriber mounting named binding r2 on stop while r1 stays mounted never captures run 1's snapshot
+    await scenBSys.stop(scenBTornH)
+    equal(scenBTornStopTriggered, true, `${kname}: B-2 Scenario B early subscriber mounted r2 on stop`)
+    throws(
+      () => scenBTornNamed2.got.state.value,
+      /no state has run there/,
+      `${kname}: B-2 Scenario B: named reader mounted in early subscribe on stop never captures run 1's stale snapshot`,
+    )
+    equal(scenBTornNamed1.got.state.value.data.n, 1, `${kname}: B-2 Scenario B: r1 still shows its last snapshot`)
 
     // Early subscriber stopping a never-shown named binding as run 1 starts freezes run 1 (not undefined),
     // so after run 1 stops and run 2 starts, a stale send on the disposed binding does NOT hit run 2 by place.
@@ -4519,6 +4606,22 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       1,
       `${kname}: B-1: second reader never shown a run sends by place even while first reader stays mounted (first reader click ignored)`,
     )
+    // Both freshMounted and freshCoMounted have now observed run 2 via Pass 1; after fresh stops and restarts behind
+    // the gate, BOTH must remember run 2 (kills breaking after the first reader in Pass 1).
+    await sys.send(ph, { type: 'KEYS', keys: ['k1'] })
+    hold()
+    const addCoFresh3P = sys.send(ph, { type: 'KEYS', keys: ['k1', 'fresh'] })
+    const r1Stale3P = freshMounted.got.send({ type: 'INC' })
+    const r2Stale3P = freshCoMounted.got.send({ type: 'INC' })
+    flush()
+    await addCoFresh3P
+    await r1Stale3P
+    await r2Stale3P
+    equal(
+      freshCoMounted.got.state.value?.data.n,
+      0,
+      `${kname}: Pass 1 updated every co-mounted reader to run 2 so neither sends by place to run 3`,
+    )
     freshCoMounted.scope.stop()
 
     // Named-form B-1: unmounting reader 1 while reader 2 stays mounted freezes reader 1's old run, and a new reader
@@ -4550,8 +4653,18 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       1,
       `${kname}: B-1 named: unmounted reader 1 keeps frozen run 1 even while reader 2 advances to run 2`,
     )
+    // Unmounting a named binding while its state is STOPPED (shownRun === undefined) must NOT clobber its remembered
+    // run to undefined (kills removing `if (live !== undefined)` in named-form onScopeDispose).
+    await sys.stop(namedMultiH)
     namedR2.scope.stop()
     namedR3.scope.stop()
+    sys.start('namedMulti', itemDef)
+    await namedR2.got.send({ type: 'INC' })
+    equal(
+      sys.read(namedMultiH)?.data.n,
+      0,
+      `${kname}: named binding unmounted while stopped keeps run 2 frozen and does not send by place to run 3`,
+    )
 
     // Remove fresh, publish, then unmount its ONLY reader -> box is dropped
     await sys.send(ph, { type: 'KEYS', keys: ['k1'] })

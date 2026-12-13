@@ -495,6 +495,23 @@ interface Boxes {
 }
 const boxes = new WeakMap<System, Boxes>()
 
+const applyEntry = (found: Entry, now: Value | undefined): void => {
+  if (now === undefined) {
+    if (found.mirror === undefined) return
+    // Stop tracking on the previous mirror while keeping its last snapshot readable for named readers.
+    // Each reader keeps its own `r.run` so a click while shown nothing still names the ended run it last saw.
+    found.mirror.stop()
+    found.mirror = undefined
+    found.box.value = undefined
+  } else if (found.mirror === undefined) {
+    const mirror = makeMirror(now)
+    found.mirror = mirror
+    found.box.value = mirror.view
+  } else {
+    syncMirror(found.mirror, now)
+  }
+}
+
 const reading = (
   system: System,
   ref: string,
@@ -526,35 +543,30 @@ const reading = (
       // Pass 2: update mirrors and reactive boxes.
       for (const { entry: found, now } of updates) {
         if (found.readers.size === 0) continue
-        if (now === undefined) {
-          // Stop tracking on the previous mirror while keeping its last snapshot readable for named readers.
-          // Each reader keeps its own `r.run` so a click while shown nothing still names the ended run it last saw.
-          found.mirror?.stop()
-          found.mirror = undefined
-          found.box.value = undefined
-        } else if (found.mirror === undefined) {
-          const mirror = makeMirror(now)
-          found.mirror = mirror
-          found.box.value = mirror.view
-        } else {
-          syncMirror(found.mirror, now)
-        }
+        applyEntry(found, now)
       }
     })
     all = { at, stop }
     boxes.set(system, all)
   }
+  const liveNow = readValue(system, ref)
+  const liveRun = liveNow === undefined ? undefined : shownRun(system, { ref })
   let found = all.at.get(ref)
   if (found === undefined) {
-    const initial = readValue(system, ref)
-    const mirror = initial === undefined ? undefined : makeMirror(initial)
+    const mirror = liveNow === undefined ? undefined : makeMirror(liveNow)
     found = { ref, box: shallowRef<Value | undefined>(mirror?.view), mirror, readers: new Set() }
     all.at.set(ref, found)
+    reader.run = liveRun
+    found.readers.add(reader)
+  } else {
+    // If another reader mounted this entry before an in-flight step finished Pass 2 (or before reading()'s
+    // subscription ran), sync the shared mirror to `shown` now so this new binding never captures a torn pre-step
+    // view beside a post-step run. Add `reader` before `applyEntry` so an existing reader's sync watcher unmounting
+    // itself cannot orphan `found` while we are attaching to it.
+    reader.run = liveRun
+    found.readers.add(reader)
+    applyEntry(found, liveNow)
   }
-  // Record ONLY what is shown at `ref` right now for this reader; if nothing is shown, this reader starts with
-  // `undefined` (sends by place) even when another mounted reader still remembers an earlier ended run.
-  reader.run = shownRun(system, { ref })
-  found.readers.add(reader)
   const mine = all
   return {
     box: found.box,
@@ -677,7 +689,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       { flush: 'sync' },
     )
     onScopeDispose(() => {
-      if (currentRef !== '') {
+      if (currentDone !== undefined) {
         const live = shownRun(system, { ref: currentRef })
         if (live !== undefined) reader.run = live
       }
