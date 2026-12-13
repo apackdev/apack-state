@@ -193,9 +193,12 @@ are released in acquisition order.
    - `update(held, input, scope)` receives `HoldScope` (`{ signal, report }`). Its `signal` aborts if overtaken or on
      state exit and ends when `update` settles (matching the single rule that a signal lives as long as the call it was
      handed to). `update` reconfigures `held` in place and returns `void | PromiseLike<void>`.
-   - `reported` carries `gen` (`{ kind: 'reported', hold, gen, event }`). `reporting(w, id, gen)` accepts events when
-     `hold.gen === gen` and `hold.status` is `'acquiring'`, `'held'`, or `'updating'`, and drops reports from stale
-     generations or from `reacquiring-*`, `leaving-*`, `releasing`, or `failed`.
+   - `reported` carries `gen` (`{ kind: 'reported', hold, gen, event }`), and queued `Item` records
+     (`reference/index.ts:182`, including those postponed in `Cfg.kept`) carry `readonly holdGen?: number` beside
+     `hold?: number`. Both `reported()` and `takeEvent()` (when delivering a postponed/re-queued report at
+     `reference/index.ts:2110`) check `reporting(w, id, gen)`, which accepts events only when `hold.gen === gen` and
+     `hold.status` is `'acquiring'`, `'held'`, or `'updating'`, and drops reports from stale generations (including
+     reports postponed across a re-acquire) or from `reacquiring-*`, `leaving-*`, `releasing`, or `failed`.
    - `declared.acquired` runs whenever `acquired(hold, gen, ok)` lands for an entered hold — including after a
      re-acquire (`gen > 1`) or recovery from `'failed'` — because a fresh resource instance has been acquired.
 3. **Failure handling.**
@@ -244,11 +247,11 @@ door scope `WorkGiven<P, N, Holds>` (`door/index.ts:1049`, passed into `Work<In,
 
 ```ts
 export interface BorrowScope {
-  /** Aborts when either the work itself is dropped or the borrowed hold begins releasing (leave, close, re-acquire). */
+  /** Aborts when work is aborted/dropped (including `asker-gone`) or the hold begins releasing. */
   readonly signal: Dropped
 }
 
-export type UseHeld<Holds extends Record<string, unknown>> = <K extends keyof Holds & string, T>(
+export type UseHeld<Holds = None> = <K extends keyof Holds & string, T>(
   name: K,
   fn: (held: Holds[K], scope: BorrowScope) => T | PromiseLike<T>,
 ) => Promise<T>
@@ -287,7 +290,10 @@ inference across one object literal. Borrowable holds follow the exact same patt
   - **`HoldsAt<R, H>` shadowing:** merges `holds` from root `R` down state path `H` with `Omit<Outer, keyof Inner> &
     Inner` (not `DeclaredAt`'s plain `&`, which would intersect shadowed handle types into `Outer & Inner`).
   - `WorkGiven<P, N, Holds = None>` (passed to `Work<In, Out, P, N, Holds = None>`, re-exported by `package/index.ts`)
-    receives `readonly use: UseHeld<Holds>` (accepting `never` when `Holds` is `None`).
+    receives `readonly use: UseHeld<Holds>` (accepting `never` when `Holds` is `None`; `UseHeld` leaves `Holds`
+    unconstrained so generic `HoldsAt<R, H>` and `interface` hold tables satisfy it without `TS2344`).
+    `DirectPhasesNoDone` (`door/index.ts:1185`) and `AnswerBuilder` (`door/index.ts:1221`) thread `H extends string` so
+    `HoldsAt<R, H>` reaches `answer({ work })` as well.
 - **Work only, never step handlers.** Step scopes (`on`, `internal`, `entered`, `exit`, `prepare`, `done`, `progress`,
   `expired`, `updated`, `acquired`, `failed`, `args`) never receive `use`.
 - **Started children excluded.** A child state started via `starts` is an independent state machine with its own
@@ -305,10 +311,10 @@ Every runtime rejection uses an `Error` with a stable `code` (`HOLD_LEFT`, `HOLD
 | Situation when `use(name, fn)` is called | Behaviour |
 |---|---|
 | `fn` is not a function | Rejects with `TypeError`. |
-| Work has already settled or been dropped (`!live.has(work)`, matching `host/index.ts:704, 791`) | Rejects immediately with `Error` (`code: 'WORK_DROPPED'`); `fn` never runs. |
+| Work has already settled, been aborted (including `asker-gone`), or been dropped (`!live.has(work)`, matching `host/index.ts:704, 791, 970`) | Rejects immediately with `Error` (`code: 'WORK_DROPPED'`); `fn` never runs. |
 | `name` is not in the work's `launch.holds` map | Raises a defect and rejects immediately with `Error` (`code: 'HOLD_UNKNOWN'`). |
 | `Holding.state` is `'held'` (covers kernel `held` and `updating`) | Adds borrow to `Holding.borrows` for current `gen`, runs `fn(kept, { signal: borrowSignal })`, removes borrow in `finally`, resolves/rejects with `fn`'s outcome. |
-| `Holding.state` is `'acquiring'` or `'reacquiring'` | Enqueues waiter on `Holding.waiters`. If work drops while waiting, removes waiter and rejects with `WORK_DROPPED`. Only while `Holding.state === 'acquiring'` (neither `'reacquiring'` nor `'left'`/`'releasing'`): `acquire` landing `ok` runs `fn(kept, { signal })`, and `acquire` failing transitions to `'failed'` and rejects waiters with `HOLD_FAILED`. While `Holding.state === 'reacquiring'`: an aborted `acquire` failing keeps `'reacquiring'` and leaves waiters queued for `gen + 1`; `dropHold('failed')` (e.g. `reacquiring-release`'s `release` failed/timed out) transitions to `'failed'` and rejects waiters with `HOLD_FAILED`. If `dropHold('leave')`, `release(reason: 'leave')`, or gate close arrives first, rejects waiters with `HOLD_LEFT` (and when a still-acquiring hold later fails in `'left'`/`'releasing'`, host deletes `Holding` instead of moving to `'failed'`). |
+| `Holding.state` is `'acquiring'` or `'reacquiring'` | Enqueues waiter on `Holding.waiters`. If `case 'abort'` runs for `work` (from `asker-gone` or `leave()`/`drop()`, matching `host/index.ts:970-973`) while waiting, removes waiter and rejects with `WORK_DROPPED` (and aborts any active `borrowSignal`, while `releaseTimeoutMs` remains armed strictly on `dropWork`). Only while `Holding.state === 'acquiring'` (neither `'reacquiring'` nor `'left'`/`'releasing'`): `acquire` landing `ok` wakes waiters; after resuming from the waiter promise, `use()` re-checks `closed === undefined && live.has(work) && holdings.get(holdId) === holding && holding.state === 'held'` before inserting the `Borrow` and invoking `fn(kept, { signal })` (re-queuing if `'reacquiring'`/`'acquiring'`, or rejecting with `WORK_DROPPED`/`HOLD_LEFT`/`HOLD_FAILED` if `declared.acquired` or a synchronous step left or failed the hold before the microtask resumed — preventing use-after-release). `acquire` failing while `'acquiring'` transitions to `'failed'` and rejects waiters with `HOLD_FAILED`. While `'reacquiring'`: an aborted `acquire` failing keeps `'reacquiring'` and leaves waiters queued for `gen + 1`; `dropHold('failed')` transitions to `'failed'` and rejects waiters with `HOLD_FAILED`. If `dropHold('leave')`, `release(reason: 'leave')`, or gate close arrives first, rejects waiters with `HOLD_LEFT` (and when a still-acquiring hold later fails in `'left'`/`'releasing'`, host deletes `Holding` instead of moving to `'failed'`). |
 | `Holding.state` is `'failed'` | Rejects immediately with `Error` (`code: 'HOLD_FAILED'`, carrying `failure.message`). |
 | `Holding.state` is `'releasing'`, `'left'`, deleted, or gate is closed | Rejects immediately with `Error` (`code: 'HOLD_LEFT'`). Never grants a new borrow once leaving starts. |
 
@@ -517,6 +523,9 @@ interface HoldEntry {
 }
 ```
 
+- **`Item` (`Cfg.kept`, `reference/index.ts:182`):** gains `readonly holdGen?: number` beside `readonly hold?: number`
+  so `takeEvent()` re-checks `reporting(w, item.hold, item.holdGen)` on postponed/re-queued reports and drops reports
+  postponed across a re-acquire.
 - **`kernel.idle(config)`:** `cfg.work.length === 0 && cfg.holds.every((h) => h.status === 'held' || h.status ===
   'failed')`. Every other hold status keeps `idle` `false`.
 - **`kernel.size(config)`:** When a state leaves, `failed` entries are deleted immediately (with `dropHold('leave')`),
@@ -629,10 +638,13 @@ interface Holding {
   `Holding.state` without Pass 2 clobbering later same-batch transitions.
 - `live` event-reporting checks match the exact `(hold, gen)` pair so stale callbacks from `gen - 1` cannot report
   under `gen`.
-- **`Calls` port (`host/index.ts:94-99`) and `sim/index.ts:27`:** `Calls` widens its `what` parameter from
-  `'work' | 'acquire' | 'release'` to `'work' | 'acquire' | 'update' | 'release'`. Per RFC section 5.2 (simulated ports
-  fail every way a real port can), `sim/index.ts`'s `CallsFault` adds `'update-throws'` and `'update-rejects'` so
-  models and differential checks explore every interleaving of `update` outcomes and faults.
+- **`Calls` port (`host/index.ts:94-99`) and `sim/index.ts:27, 423-438`:** `Calls` widens its `what` parameter from
+  `'work' | 'acquire' | 'release'` to `'work' | 'acquire' | 'update' | 'release'`. For `updateHold`, `host/` passes
+  `output.hold` as `id` (`calls('update', output.hold, ...)`) so every lifecycle call for one hold stays on
+  `lane(\`hold ${hold}\`)` in `sim/index.ts:423-438`. Per RFC section 5.2 (simulated ports fail every way a real port
+  can), `sim/index.ts`'s `CallsFault` adds `'update-throws'` and `'update-rejects'`, and `sim/` tracks `Kept.owed` via
+  an in-flight counter rather than a single boolean so late settlement of an abandoned timed-out call never clears
+  `owed` for a live `release` or `gen + 1` `acquire`.
 
 ### 6.4. Surface and `graph/` impact
 
