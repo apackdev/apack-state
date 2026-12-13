@@ -584,10 +584,19 @@ export function doorForms(root) {
     return sym !== undefined && (sym.flags & ts.SymbolFlags.TypeParameter) !== 0
   }
 
-  const checkedToLiterals = (checked, mode) => {
+  const NON_STRING_KEY_FLAGS =
+    ts.TypeFlags.Number |
+    ts.TypeFlags.ESSymbol |
+    ts.TypeFlags.UniqueESSymbol |
+    ts.TypeFlags.BigInt |
+    ts.TypeFlags.NumberLiteral |
+    ts.TypeFlags.BigIntLiteral
+
+  const checkedToLiterals = (checked, mode, strictStringOnly = false) => {
     if ((checked.flags & ts.TypeFlags.Never) !== 0) return new Set()
     if ((checked.flags & (ts.TypeFlags.String | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return undefined
     if (checked.isStringLiteral()) return new Set([checked.value])
+    if (!strictStringOnly && (checked.flags & NON_STRING_KEY_FLAGS) !== 0) return new Set()
     if (checked.isUnion()) {
       if (
         checked.types.some((t) => (t.flags & (ts.TypeFlags.String | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0)
@@ -595,6 +604,12 @@ export function doorForms(root) {
         return undefined
       }
       if (checked.types.every((t) => t.isStringLiteral())) return new Set(checked.types.map((t) => t.value))
+      if (
+        !strictStringOnly &&
+        checked.types.every((t) => t.isStringLiteral() || (t.flags & NON_STRING_KEY_FLAGS) !== 0)
+      ) {
+        return new Set(checked.types.filter((t) => t.isStringLiteral()).map((t) => t.value))
+      }
       if (mode === 'must') {
         return new Set(checked.types.filter((t) => t.isStringLiteral()).map((t) => t.value))
       }
@@ -625,18 +640,24 @@ export function doorForms(root) {
     mode === 'may' ? unionLiteralSets(tSet, fSet) : intersectLiteralSets(tSet, fSet)
 
   const evalConditionalBranch = (node, typeEnv, depth) => {
-    const checkMay = extractStringLiterals(node.checkType, typeEnv, depth + 1, 'may')
-    if (checkMay === undefined) return undefined
-    if (checkMay.size === 0) return isNakedTypeParam(node.checkType, typeEnv) ? 'never' : 'true'
-    if (isNakedTypeParam(node.checkType, typeEnv)) {
+    const checkMay = extractStringLiterals(node.checkType, typeEnv, depth + 1, 'may', new Set(), true)
+    if (checkMay === undefined) return { branch: undefined, maybeNever: false }
+    const naked = isNakedTypeParam(node.checkType, typeEnv)
+    if (checkMay.size === 0) return { branch: naked ? 'never' : 'true', maybeNever: false }
+    let maybeNever = false
+    if (naked) {
       const checkMust = extractStringLiterals(node.checkType, typeEnv, depth + 1, 'must')
-      if (checkMust !== undefined && checkMust.size === 0) return 'maybe-never'
+      if (checkMust !== undefined && checkMust.size === 0) maybeNever = true
     }
     const extMust = extractStringLiterals(node.extendsType, typeEnv, depth + 1, 'must')
-    if (extMust === undefined || [...checkMay].every((k) => extMust.has(k))) return 'true'
+    if (extMust === undefined || [...checkMay].every((k) => extMust.has(k))) {
+      return { branch: 'true', maybeNever }
+    }
     const extMay = extractStringLiterals(node.extendsType, typeEnv, depth + 1, 'may')
-    if (extMay !== undefined && [...checkMay].every((k) => !extMay.has(k))) return 'false'
-    return undefined
+    if (extMay !== undefined && [...checkMay].every((k) => !extMay.has(k))) {
+      return { branch: 'false', maybeNever }
+    }
+    return { branch: undefined, maybeNever }
   }
 
   const isNonFormAstType = (node, typeEnv, depth = 0) => {
@@ -645,7 +666,7 @@ export function doorForms(root) {
     if (ts.isParenthesizedTypeNode(node)) return isNonFormAstType(node.type, typeEnv, depth + 1)
     if (ts.isUnionTypeNode(node)) return node.types.every((t) => isNonFormAstType(t, typeEnv, depth + 1))
     if (ts.isConditionalTypeNode(node)) {
-      const branch = evalConditionalBranch(node, typeEnv, depth)
+      const { branch } = evalConditionalBranch(node, typeEnv, depth)
       if (branch === 'never') return true
       if (branch === 'true') return isNonFormAstType(node.trueType, typeEnv, depth + 1)
       if (branch === 'false') return isNonFormAstType(node.falseType, typeEnv, depth + 1)
@@ -686,33 +707,33 @@ export function doorForms(root) {
     return isNonFormCheckedType(checker.getTypeFromTypeNode(node))
   }
 
-  const keyofNamedRef = (refNode, nameNode, typeArguments, env, d, mode, seen) => {
+  const keyofNamedRef = (refNode, nameNode, typeArguments, env, d, mode, seen, strictStringOnly = false) => {
     if (d > 32 || seen.has(refNode)) return mode === 'may' ? undefined : new Set()
     const refName = ts.isIdentifier(nameNode) ? nameNode.text : undefined
     if (refName !== undefined && env.has(refName)) {
       const bound = env.get(refName)
       seen.add(refNode)
       try {
-        return keyofKeys(bound.node, bound.env, d + 1, mode, seen)
+        return keyofKeys(bound.node, bound.env, d + 1, mode, seen, strictStringOnly)
       } finally {
         seen.delete(refNode)
       }
     }
     if (refName !== undefined && PASS_THROUGH_WRAPPERS.has(refName) && typeArguments?.length === 1) {
-      return keyofKeys(typeArguments[0], env, d + 1, mode, seen)
+      return keyofKeys(typeArguments[0], env, d + 1, mode, seen, strictStringOnly)
     }
     if (refName === 'Record' && typeArguments?.length === 2) {
-      return extractStringLiterals(typeArguments[0], env, d + 1, mode, seen)
+      return extractStringLiterals(typeArguments[0], env, d + 1, mode, seen, strictStringOnly)
     }
     if (refName === 'Omit' && typeArguments?.length === 2) {
       const flip = mode === 'may' ? 'must' : 'may'
-      const base = keyofKeys(typeArguments[0], env, d + 1, mode, seen)
+      const base = keyofKeys(typeArguments[0], env, d + 1, mode, seen, strictStringOnly)
       const drop = extractStringLiterals(typeArguments[1], env, d + 1, flip, seen)
       return subtractLiteralSets(base, drop, mode)
     }
     if (refName === 'Pick' && typeArguments?.length === 2) {
-      const base = keyofKeys(typeArguments[0], env, d + 1, mode, seen)
-      const keep = extractStringLiterals(typeArguments[1], env, d + 1, mode, seen)
+      const base = keyofKeys(typeArguments[0], env, d + 1, mode, seen, strictStringOnly)
+      const keep = extractStringLiterals(typeArguments[1], env, d + 1, mode, seen, strictStringOnly)
       return intersectLiteralSets(base, keep)
     }
     let sym = checker.getSymbolAtLocation(nameNode)
@@ -727,8 +748,8 @@ export function doorForms(root) {
       for (const decl of decls) {
         const nextEnv = bindTypeParams(decl, typeArguments, env)
         const sub = ts.isTypeAliasDeclaration(decl)
-          ? keyofKeys(decl.type, nextEnv, d + 1, mode, seen)
-          : keyofKeys(decl, nextEnv, d + 1, mode, seen)
+          ? keyofKeys(decl.type, nextEnv, d + 1, mode, seen, strictStringOnly)
+          : keyofKeys(decl, nextEnv, d + 1, mode, seen, strictStringOnly)
         if (sub === undefined) return undefined
         for (const k of sub) out.add(k)
       }
@@ -738,9 +759,9 @@ export function doorForms(root) {
     return out
   }
 
-  const keyofKeys = (target, env, d, mode, seen = new Set()) => {
+  const keyofKeys = (target, env, d, mode, seen = new Set(), strictStringOnly = false) => {
     if (target === undefined || d > 32) return mode === 'may' ? undefined : new Set()
-    if (ts.isParenthesizedTypeNode(target)) return keyofKeys(target.type, env, d + 1, mode, seen)
+    if (ts.isParenthesizedTypeNode(target)) return keyofKeys(target.type, env, d + 1, mode, seen, strictStringOnly)
     if (target.kind === ts.SyntaxKind.NeverKeyword || target.kind === ts.SyntaxKind.AnyKeyword) return undefined
     if (target.kind === ts.SyntaxKind.UnknownKeyword) return new Set()
     if (!ts.isInterfaceDeclaration(target) && !usesTypeEnv(target, env)) {
@@ -759,17 +780,24 @@ export function doorForms(root) {
         }
         const infos = checker.getIndexInfosOfType(checkedTarget)
         if (infos.some((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0)) return undefined
-        if (mode === 'may' && infos.length > 0) return undefined
+        if (mode === 'may') {
+          if (strictStringOnly && infos.length > 0) return undefined
+          if (!strictStringOnly && infos.some((info) => (info.keyType.flags & NON_STRING_KEY_FLAGS) === 0)) {
+            return undefined
+          }
+        }
         const props = checkedTarget.getProperties()
-        if (mode === 'may' && props.some((p) => String(p.escapedName).startsWith('__@'))) return undefined
-        return new Set(props.map((p) => p.name))
+        if (mode === 'may' && strictStringOnly && props.some((p) => String(p.escapedName).startsWith('__@'))) {
+          return undefined
+        }
+        return new Set(props.filter((p) => !String(p.escapedName).startsWith('__@')).map((p) => p.name))
       }
     }
     if (ts.isUnionTypeNode(target)) {
       if (target.types.length === 0) return new Set()
       let acc
       for (const m of target.types) {
-        const sub = keyofKeys(m, env, d + 1, mode, seen)
+        const sub = keyofKeys(m, env, d + 1, mode, seen, strictStringOnly)
         acc = intersectLiteralSets(acc, sub)
       }
       return acc
@@ -777,20 +805,20 @@ export function doorForms(root) {
     if (ts.isIntersectionTypeNode(target)) {
       const out = new Set()
       for (const m of target.types) {
-        const sub = keyofKeys(m, env, d + 1, mode, seen)
+        const sub = keyofKeys(m, env, d + 1, mode, seen, strictStringOnly)
         if (sub === undefined) return undefined
         for (const k of sub) out.add(k)
       }
       return out
     }
     if (ts.isConditionalTypeNode(target)) {
-      const branch = evalConditionalBranch(target, env, d)
-      if (branch === 'never' || (branch === 'maybe-never' && mode === 'may')) return undefined
-      if (branch === 'true') return keyofKeys(target.trueType, env, d + 1, mode, seen)
-      if (branch === 'false') return keyofKeys(target.falseType, env, d + 1, mode, seen)
+      const { branch, maybeNever } = evalConditionalBranch(target, env, d)
+      if (branch === 'never' || (maybeNever && mode === 'may')) return undefined
+      if (branch === 'true') return keyofKeys(target.trueType, env, d + 1, mode, seen, strictStringOnly)
+      if (branch === 'false') return keyofKeys(target.falseType, env, d + 1, mode, seen, strictStringOnly)
       return combineConditionalSets(
-        keyofKeys(target.trueType, env, d + 1, mode, seen),
-        keyofKeys(target.falseType, env, d + 1, mode, seen),
+        keyofKeys(target.trueType, env, d + 1, mode, seen, strictStringOnly),
+        keyofKeys(target.falseType, env, d + 1, mode, seen, strictStringOnly),
         mode,
       )
     }
@@ -800,7 +828,7 @@ export function doorForms(root) {
         if (ts.isIndexSignatureDeclaration(m)) {
           const keyNode = m.parameters[0]?.type
           if (keyNode !== undefined) {
-            const idxKeys = extractStringLiterals(keyNode, env, d + 1, mode, seen)
+            const idxKeys = extractStringLiterals(keyNode, env, d + 1, mode, seen, strictStringOnly)
             if (idxKeys === undefined) return undefined
             for (const k of idxKeys) out.add(k)
           }
@@ -809,14 +837,23 @@ export function doorForms(root) {
         if (ts.isPropertySignature(m) || ts.isMethodSignature(m)) {
           const name = propNameOf(m.name)
           if (name !== undefined) out.add(name)
-          else if (mode === 'may') return undefined
+          else if (mode === 'may' && strictStringOnly) return undefined
         }
       }
       if (ts.isInterfaceDeclaration(target)) {
         for (const clause of target.heritageClauses ?? []) {
           if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue
           for (const expr of clause.types) {
-            const sub = keyofNamedRef(expr, expr.expression, expr.typeArguments, env, d + 1, mode, seen)
+            const sub = keyofNamedRef(
+              expr,
+              expr.expression,
+              expr.typeArguments,
+              env,
+              d + 1,
+              mode,
+              seen,
+              strictStringOnly,
+            )
             if (sub === undefined) return undefined
             for (const k of sub) out.add(k)
           }
@@ -828,9 +865,9 @@ export function doorForms(root) {
       const constraint = target.typeParameter.constraint
       if (constraint === undefined) return mode === 'may' ? undefined : new Set()
       if (target.nameType === undefined) {
-        return extractStringLiterals(constraint, env, d + 1, mode, seen)
+        return extractStringLiterals(constraint, env, d + 1, mode, seen, strictStringOnly)
       }
-      const srcKeys = extractStringLiterals(constraint, env, d + 1, mode, seen)
+      const srcKeys = extractStringLiterals(constraint, env, d + 1, mode, seen, strictStringOnly)
       if (srcKeys === undefined) {
         if (mode === 'may') return undefined
         const remappedEnv = new Map(env)
@@ -847,7 +884,7 @@ export function doorForms(root) {
           node: ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(k)),
           env,
         })
-        const mapped = extractStringLiterals(target.nameType, remappedEnv, d + 1, mode, seen)
+        const mapped = extractStringLiterals(target.nameType, remappedEnv, d + 1, mode, seen, strictStringOnly)
         if (mapped === undefined) return undefined
         for (const mk of mapped) out.add(mk)
       }
@@ -862,7 +899,7 @@ export function doorForms(root) {
         const hits = lookupPropertyTypes(target.objectType, k, env, d + 1)
         if (hits.length === 0) return undefined
         for (const hit of hits) {
-          const sub = keyofKeys(hit.node, hit.env, d + 1, 'may', seen)
+          const sub = keyofKeys(hit.node, hit.env, d + 1, 'may', seen, strictStringOnly)
           if (sub === undefined) return undefined
           for (const mk of sub) out.add(mk)
         }
@@ -870,12 +907,19 @@ export function doorForms(root) {
       return out
     }
     if (ts.isTypeReferenceNode(target)) {
-      return keyofNamedRef(target, target.typeName, target.typeArguments, env, d + 1, mode, seen)
+      return keyofNamedRef(target, target.typeName, target.typeArguments, env, d + 1, mode, seen, strictStringOnly)
     }
     return mode === 'may' ? undefined : new Set()
   }
 
-  const extractStringLiterals = (node, typeEnv, depth = 0, mode = 'may', seen = new Set()) => {
+  const extractStringLiterals = (
+    node,
+    typeEnv,
+    depth = 0,
+    mode = 'may',
+    seen = new Set(),
+    strictStringOnly = false,
+  ) => {
     if (node === undefined || depth > 32) return mode === 'may' ? undefined : new Set()
     if (node.kind === ts.SyntaxKind.NeverKeyword) return new Set()
     if (
@@ -885,44 +929,71 @@ export function doorForms(root) {
     ) {
       return undefined
     }
-    if (ts.isParenthesizedTypeNode(node)) return extractStringLiterals(node.type, typeEnv, depth + 1, mode, seen)
+    if (ts.isParenthesizedTypeNode(node)) {
+      return extractStringLiterals(node.type, typeEnv, depth + 1, mode, seen, strictStringOnly)
+    }
     if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) return new Set([node.literal.text])
     if (ts.isTemplateLiteralTypeNode(node)) {
       if (node.templateSpans.length === 0) return new Set([node.head.text])
-      return mode === 'may' ? undefined : new Set()
+      if (!usesTypeEnv(node, typeEnv)) {
+        return checkedToLiterals(checker.getTypeFromTypeNode(node), mode, strictStringOnly)
+      }
+      let acc = [node.head.text]
+      for (const span of node.templateSpans) {
+        const spanKeys = extractStringLiterals(span.type, typeEnv, depth + 1, mode, seen, true)
+        if (spanKeys === undefined) return mode === 'may' ? undefined : new Set()
+        if (spanKeys.size === 0) return new Set()
+        const next = []
+        for (const prefix of acc) {
+          for (const k of spanKeys) {
+            next.push(prefix + k + span.literal.text)
+            if (next.length > 64) return mode === 'may' ? undefined : new Set()
+          }
+        }
+        acc = next
+      }
+      return new Set(acc)
     }
     if (ts.isUnionTypeNode(node)) {
       const out = new Set()
       for (const member of node.types) {
-        const sub = extractStringLiterals(member, typeEnv, depth + 1, mode, seen)
+        const sub = extractStringLiterals(member, typeEnv, depth + 1, mode, seen, strictStringOnly)
         if (sub === undefined) return undefined
         for (const k of sub) out.add(k)
       }
       return out
     }
     if (ts.isIntersectionTypeNode(node)) {
-      if (!usesTypeEnv(node, typeEnv)) return checkedToLiterals(checker.getTypeFromTypeNode(node), mode)
+      if (!usesTypeEnv(node, typeEnv)) {
+        return checkedToLiterals(checker.getTypeFromTypeNode(node), mode, strictStringOnly)
+      }
+      const memberStrict = strictStringOnly && !node.types.some((m) => m.kind === ts.SyntaxKind.StringKeyword)
       let acc
       for (const member of node.types) {
-        const sub = extractStringLiterals(member, typeEnv, depth + 1, mode, seen)
+        const sub = extractStringLiterals(member, typeEnv, depth + 1, mode, seen, memberStrict)
         acc = intersectLiteralSets(acc, sub)
       }
       return acc
     }
     if (ts.isConditionalTypeNode(node)) {
-      if (!usesTypeEnv(node, typeEnv)) return checkedToLiterals(checker.getTypeFromTypeNode(node), mode)
-      const branch = evalConditionalBranch(node, typeEnv, depth)
-      if (branch === 'never' || (branch === 'maybe-never' && mode === 'must')) return new Set()
-      if (branch === 'true') return extractStringLiterals(node.trueType, typeEnv, depth + 1, mode, seen)
-      if (branch === 'false') return extractStringLiterals(node.falseType, typeEnv, depth + 1, mode, seen)
+      if (!usesTypeEnv(node, typeEnv)) {
+        return checkedToLiterals(checker.getTypeFromTypeNode(node), mode, strictStringOnly)
+      }
+      const { branch, maybeNever } = evalConditionalBranch(node, typeEnv, depth)
+      if (branch === 'never' || (maybeNever && mode === 'must')) return new Set()
+      if (branch === 'true')
+        return extractStringLiterals(node.trueType, typeEnv, depth + 1, mode, seen, strictStringOnly)
+      if (branch === 'false') {
+        return extractStringLiterals(node.falseType, typeEnv, depth + 1, mode, seen, strictStringOnly)
+      }
       return combineConditionalSets(
-        extractStringLiterals(node.trueType, typeEnv, depth + 1, mode, seen),
-        extractStringLiterals(node.falseType, typeEnv, depth + 1, mode, seen),
+        extractStringLiterals(node.trueType, typeEnv, depth + 1, mode, seen, strictStringOnly),
+        extractStringLiterals(node.falseType, typeEnv, depth + 1, mode, seen, strictStringOnly),
         mode,
       )
     }
     if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
-      return keyofKeys(node.type, typeEnv, depth + 1, mode, seen)
+      return keyofKeys(node.type, typeEnv, depth + 1, mode, seen, strictStringOnly)
     }
     if (ts.isTypeReferenceNode(node)) {
       const refName = ts.isIdentifier(node.typeName) ? node.typeName.text : undefined
@@ -932,20 +1003,20 @@ export function doorForms(root) {
         const bound = typeEnv.get(refName)
         seen.add(node)
         try {
-          return extractStringLiterals(bound.node, bound.env, depth + 1, mode, seen)
+          return extractStringLiterals(bound.node, bound.env, depth + 1, mode, seen, strictStringOnly)
         } finally {
           seen.delete(node)
         }
       }
       if (refName === 'Exclude' && node.typeArguments?.length === 2) {
         const flip = mode === 'may' ? 'must' : 'may'
-        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1, mode, seen)
+        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1, mode, seen, strictStringOnly)
         const drop = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1, flip, seen)
         return subtractLiteralSets(base, drop, mode)
       }
       if (refName === 'Extract' && node.typeArguments?.length === 2) {
-        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1, mode, seen)
-        const keep = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1, mode, seen)
+        const base = extractStringLiterals(node.typeArguments[0], typeEnv, depth + 1, mode, seen, strictStringOnly)
+        const keep = extractStringLiterals(node.typeArguments[1], typeEnv, depth + 1, mode, seen, strictStringOnly)
         return intersectLiteralSets(base, keep)
       }
       if (usesTypeEnv(node, typeEnv)) {
@@ -958,7 +1029,7 @@ export function doorForms(root) {
           if (paramDecl?.constraint !== undefined) {
             seen.add(node)
             try {
-              return extractStringLiterals(paramDecl.constraint, typeEnv, depth + 1, 'may', seen)
+              return extractStringLiterals(paramDecl.constraint, typeEnv, depth + 1, 'may', seen, strictStringOnly)
             } finally {
               seen.delete(node)
             }
@@ -975,6 +1046,7 @@ export function doorForms(root) {
                 depth + 1,
                 mode,
                 seen,
+                strictStringOnly,
               )
             }
           }
@@ -985,7 +1057,7 @@ export function doorForms(root) {
       }
     }
     if (usesTypeEnv(node, typeEnv)) return mode === 'may' ? undefined : new Set()
-    return checkedToLiterals(checker.getTypeFromTypeNode(node), mode)
+    return checkedToLiterals(checker.getTypeFromTypeNode(node), mode, strictStringOnly)
   }
 
   const PASS_THROUGH_WRAPPERS = new Set(['Partial', 'Readonly', 'Required'])

@@ -954,6 +954,101 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'a_sneaky',
     ],
     [
+      'generic keyof & string over object with symbol property preserves string form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'declare const SYM: unique symbol',
+              'type ObjSymG<S> = { readonly [SYM]: S; readonly on?: () => void; readonly secret?: (s: S) => void }',
+              'type AddedSym<S> = S extends { readonly special: true } ? { readonly [K in keyof ObjSymG<S> & string]?: ObjSymG<S>[K] } : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & AddedSym<S>'),
+      },
+      'secret',
+    ],
+    [
+      'concrete keyof over object with symbol property preserves string form key in generic mapped type',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'declare const SYM: unique symbol',
+              'type ObjSym = { readonly [SYM]: 1; readonly secretSym?: () => void }',
+              'type AddedSym2<S> = S extends { readonly special: true } ? { readonly [K in keyof ObjSym]?: (s: S) => void } : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & AddedSym2<S>'),
+      },
+      'secretSym',
+    ],
+    [
+      'concrete keyof over object with numeric index signature preserves string form key in generic mapped type',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type ObjNum = { readonly [n: number]: string; readonly secretNum?: () => void }',
+              'type AddedNum2<S> = S extends { readonly special: true } ? { readonly [K in keyof ObjNum]?: (s: S) => void } : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & AddedNum2<S>'),
+      },
+      'secretNum',
+    ],
+    [
+      'template-literal key inside generic mapped type preserves expanded form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type AddedTpl1<S> = S extends { readonly special: true } ? { readonly [K in `extra_${'mapped'}`]?: (s: S) => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & AddedTpl1<S>'),
+      },
+      'extra_mapped',
+    ],
+    [
+      'template-literal key remapping inside generic mapped type preserves expanded form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type AddedTpl2<S> = S extends { readonly special: true } ? { readonly [K in 'remap' as `extra_${K}`]?: (s: S) => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & AddedTpl2<S>'),
+      },
+      'extra_remap',
+    ],
+    [
+      'template-literal key inside generic Record preserves expanded form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type AddedTpl3<S> = S extends { readonly special: true } ? Record<`extra_${'record'}`, (s: S) => void> : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & AddedTpl3<S>'),
+      },
+      'extra_record',
+    ],
+    [
       'non-distributive conditional with `never` checkType takes trueType (catches real form)',
       {
         'door/index.ts': miniDoor
@@ -1087,12 +1182,15 @@ export interface AnswerScope extends Scope {
           "type NeverRemap<S> = S extends { readonly magic: true } ? { [K in 'on' as Exclude<K, 'on'> extends 'x' ? never : 'ghost2']?: S } : {}",
           "type DistNever<K> = K extends 'x' ? 'ghost3' : never",
           "type NeverDist<S> = S extends { readonly magic: true } ? { [K in 'on' as DistNever<Exclude<K, 'on'>>]?: S } : {}",
+          "type DeadKey<K extends 'a' | 'b'> = { readonly [P in K extends 'c' ? 'ghost6' : 'on']?: () => void }",
+          "type RefusedOnly<K extends 'a' | 'b'> = { readonly ghost7?: K extends 'a' | 'b' ? Refused<'no'> : () => void }",
+          "type ConstrainedDead<S, K extends 'a' | 'b' = S extends { readonly x: 1 } ? 'a' : 'b'> = DeadKey<K> & RefusedOnly<K>",
           'type CallsKey<S>',
         ].join('\n'),
       )
       .replace(
         '& CallsKey<S>',
-        "& CallsKey<S> & Extra<S> & OmitAll<S> & OmitAllGeneric<S> & OmitBothBranches<S> & ExcludeIdx<S> & NeverRemap<S> & NeverDist<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
+        "& CallsKey<S> & Extra<S> & OmitAll<S> & OmitAllGeneric<S> & OmitBothBranches<S> & ExcludeIdx<S> & NeverRemap<S> & NeverDist<S> & ConstrainedDead<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
       ),
   })
   deepStrictEqual(concreteDeadBranches, [])
