@@ -675,37 +675,47 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     let currentDone: (() => void) | undefined
     let hasTarget = false
     let disposed = scope !== undefined && !scope.active
-    let switchGen = 0
     const switchTo = (ref: string): ShallowRef<Value | undefined> | undefined => {
-      if (disposed) return currentBox
-      if (currentDone !== undefined && currentRef === ref) {
-        switchGen += 1
-        return currentBox
-      }
-      const gen = ++switchGen
-      const nextReader: Reader = { run: undefined }
-      const next = reading(system, ref, nextReader)
-      // If a sync watcher fired while syncing `ref` disposed this binding or redirected it elsewhere,
-      // release the superseded attachment without clobbering `currentRef`/`currentReader`/`currentDone`.
-      // When disposed during the very first attachment (no target recorded yet), still record `ref` and its shown
-      // run so a later send targets that address instead of `''`.
-      if (disposed || gen !== switchGen) {
-        if (disposed && !hasTarget && gen === switchGen) {
-          hasTarget = true
-          currentRef = ref
-          currentReader = nextReader
+      let target = ref
+      for (;;) {
+        if (disposed) return currentBox
+        if (currentDone !== undefined && currentRef === target) return currentBox
+        const nextReader: Reader = { run: undefined }
+        const next = reading(system, target, nextReader)
+        // If a sync watcher fired while syncing `target` disposed this binding, release the attachment without
+        // clobbering any previously recorded target. When disposed during the very first attachment (no target
+        // recorded yet), record `target`, its snapshot, and its shown run instead of falling back to `''`.
+        if (disposed) {
+          if (!hasTarget) {
+            hasTarget = true
+            currentRef = target
+            currentReader = nextReader
+            currentBox = shallowRef<Value | undefined>(next.view)
+          }
+          next.done()
+          return currentBox
         }
-        next.done()
-        return currentBox
+        // If a sync watcher fired during `reading()` redirected `source` (with or without a re-entrant `switchTo`),
+        // release the superseded attachment and reconcile directly to the latest address.
+        const latest = peekRef()
+        if (latest !== target) {
+          next.done()
+          target = latest
+          continue
+        }
+        if (currentDone !== undefined && currentRef === target) {
+          next.done()
+          return currentBox
+        }
+        const prevDone = currentDone
+        hasTarget = true
+        currentRef = target
+        currentReader = nextReader
+        currentBox = next.box
+        currentDone = next.done
+        prevDone?.()
+        return next.box
       }
-      const prevDone = currentDone
-      hasTarget = true
-      currentRef = ref
-      currentReader = nextReader
-      currentBox = next.box
-      currentDone = next.done
-      prevDone?.()
-      return next.box
     }
     const peekRef = (): string => {
       const detached = effectScope(true)
@@ -717,9 +727,11 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     }
     if (disposed) {
       const ref = peekRef()
+      const attached = reading(system, ref, currentReader)
+      attached.done()
       hasTarget = true
       currentRef = ref
-      currentReader.run = shownRun(system, { ref })
+      currentBox = shallowRef<Value | undefined>(attached.view)
     } else {
       onScopeDispose(() => {
         if (currentDone !== undefined) {

@@ -4989,6 +4989,84 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       )
       h3.scope.stop()
 
+      // (ii-c) Redirect A -> B -> C and A -> B -> A WITHOUT manual `void h.state.value` (Vue suppresses watchEffect
+      // self-recursion): switchTo must reconcile to `peekRef()` so the binding does not stay stuck on superseded B.
+      let quietRedirect = 'none'
+      let quietInitialBound
+      let quietInitialScope
+      const quietTarget = ref(reAH)
+      const qh1 = reMount(() => reUseState(() => quietTarget.value))
+      const qHostWatcherScope = effectScope()
+      qHostWatcherScope.run(() => {
+        watch(
+          () => reHostM.got.state.value.data.ver,
+          (ver) => {
+            if (ver === 10 && quietRedirect === 'toC') quietTarget.value = reHostM.got.child('one')
+            if (ver === 11 && quietRedirect === 'toA') quietTarget.value = reHostM.got.child('one')
+            if (ver === 12 && quietRedirect === 'initialToC') {
+              quietTarget.value = reHostM.got.child('one')
+              quietInitialScope = effectScope()
+              quietInitialBound = quietInitialScope.run(() =>
+                reApp.runWithContext(() => reUseState(() => quietTarget.value)),
+              )
+            }
+          },
+          { flush: 'sync' },
+        )
+      })
+      const qB1WatcherScope = effectScope()
+      qB1WatcherScope.run(() => {
+        watch(
+          () => reB1.got.state.value?.data.ver,
+          (ver) => {
+            if (ver === 10 && quietRedirect === 'toC') quietTarget.value = reCH
+            if (ver === 11 && quietRedirect === 'toA') quietTarget.value = reAH
+            if (ver === 12 && quietRedirect === 'initialToC') quietTarget.value = reCH
+          },
+          { flush: 'sync' },
+        )
+      })
+      // A -> B -> C without synchronous state.value read: disposing immediately must freeze C, not superseded B
+      quietRedirect = 'toC'
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 10 })
+      qh1.scope.stop()
+      const cBeforeQuiet = rawSys.read(reCH)?.data.n
+      const bBeforeQuiet = rawSys.read(reHostM.got.child('one'))?.data.n
+      await qh1.got.send({ type: 'INC' })
+      equal(
+        [rawSys.read(reCH)?.data.n, rawSys.read(reHostM.got.child('one'))?.data.n],
+        [cBeforeQuiet + 1, bBeforeQuiet],
+        `${kname}: quiet A -> B -> C redirect reconciles to C without manual state read`,
+      )
+      // A -> B -> A without synchronous state.value read: stays attached to A, not superseded B
+      quietRedirect = 'toA'
+      quietTarget.value = reAH
+      const qh2 = reMount(() => reUseState(() => quietTarget.value))
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 11 })
+      qh2.scope.stop()
+      const aBeforeQuiet = rawSys.read(reAH)?.data.n
+      const bBeforeQuiet2 = rawSys.read(reHostM.got.child('one'))?.data.n
+      await qh2.got.send({ type: 'INC' })
+      equal(
+        [rawSys.read(reAH)?.data.n, rawSys.read(reHostM.got.child('one'))?.data.n],
+        [aBeforeQuiet + 1, bBeforeQuiet2],
+        `${kname}: quiet A -> B -> A redirect stays on A without manual state read`,
+      )
+      // Initial mount B -> C before useState returns: reconciles to C
+      quietRedirect = 'initialToC'
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 12 })
+      quietInitialScope.stop()
+      const cBeforeInit = rawSys.read(reCH)?.data.n
+      const bBeforeInit = rawSys.read(reHostM.got.child('one'))?.data.n
+      await quietInitialBound.send({ type: 'INC' })
+      equal(
+        [rawSys.read(reCH)?.data.n, rawSys.read(reHostM.got.child('one'))?.data.n],
+        [cBeforeInit + 1, bBeforeInit],
+        `${kname}: initial mount redirect B -> C reconciles to C before useState returns`,
+      )
+      qHostWatcherScope.stop()
+      qB1WatcherScope.stop()
+
       // (iii-a) Stopping the mounting scope inside syncEntry during named useState must not leak a watcher on box
       mode = 'stopMount'
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 5 })
@@ -5007,6 +5085,11 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         5,
         `${kname}: named binding stopped mid-reading leaked no unscoped watch (stays frozen at ver 5, not ver 6)`,
       )
+      equal(
+        stoppedHandleBound.state.value?.data.ver,
+        6,
+        `${kname}: handle-form stopped during initial syncEntry captured snapshot ver 6 matching its frozen run`,
+      )
       await stoppedHandleBound.send({ type: 'INC' })
       equal(
         rawSys.read(reEmptyH)?.data.n,
@@ -5020,7 +5103,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       )
 
       // (iii-c) Mounting named-form and handle-form bindings inside an already-inactive EffectScope leaks nothing
-      // and records the target address + shown run instead of ''
+      // and records the target address + snapshot + shown run instead of ''
       const deadScope = effectScope()
       let deadHandle
       let deadNamed
@@ -5029,12 +5112,22 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         deadHandle = reApp.runWithContext(() => reUseState(() => reAH))
         deadNamed = reApp.runWithContext(() => reUseState('reA'))
       })
+      const aBeforeDead = rawSys.read(reAH)?.data.n
+      equal(
+        deadHandle.state.value?.data.n,
+        aBeforeDead,
+        `${kname}: handle-form mounted in inactive scope captures snapshot matching its frozen run`,
+      )
       await deadHandle.send({ type: 'INC' })
-      equal(rawSys.read(reAH)?.data.n, 4, `${kname}: handle-form mounted in inactive scope sends to reA, not ''`)
+      equal(
+        rawSys.read(reAH)?.data.n,
+        aBeforeDead + 1,
+        `${kname}: handle-form mounted in inactive scope sends to reA, not ''`,
+      )
       equal(rawSys.read(reEmptyH)?.data.n, 0, `${kname}: inactive-scope handle-form leaves '' untouched`)
       equal(
         deadNamed.state.value.data.n,
-        3,
+        aBeforeDead,
         `${kname}: named-form mounted in inactive scope keeps initial snapshot frozen`,
       )
 
@@ -5162,7 +5255,10 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       )
     }
 
-    // Disposing movedMounted and mutating `which` must NOT evaluate the getter or pair 'a' with 'b's run
+    // Disposing movedMounted and mutating `which` must NOT evaluate the getter or pair 'a' with 'b's run;
+    // restarting B while another handle-form reader advances to run 2 must keep movedMounted frozen on run 1
+    // (kills removing the post-dispose run freeze in handle-form Bound.send independently of M6a).
+    const hbCoReader = mount(() => useState(() => hb))
     movedMounted.scope.stop()
     which.value = 'throw'
     await movedBound.send({ type: 'INC' })
@@ -5172,6 +5268,25 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       2,
       `${kname}: disposed binding keeps sending to its last box (B, run B) without re-running source getter`,
     )
+    await sys.stop(hb)
+    sys.start('addrB', itemDef)
+    equal(hbCoReader.got.state.value?.data.n, 0, `${kname}: co-mounted handle reader advances to addrB run 2`)
+    const tracesBeforeHbDisposed = traces.length
+    await movedBound.send({ type: 'INC' })
+    equal(
+      sys.read(hb)?.data.n,
+      0,
+      `${kname}: disposed handle-form binding stays frozen on run 1 even after addrB restarts to run 2`,
+    )
+    equal(
+      traces
+        .slice(tracesBeforeHbDisposed)
+        .filter((tr) => tr.about === 'ignored')
+        .map((tr) => tr.line),
+      ['addrB: the run named for INC has ended'],
+      `${kname}: disposed handle-form send against restarted addrB emits ended-run trace`,
+    )
+    hbCoReader.scope.stop()
 
     // 4. Handle from `start` and handle from `at` reach whoever is there before and after stop + start
     const placeH = sys.start('place', itemDef)
