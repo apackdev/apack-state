@@ -1088,7 +1088,7 @@ export const CLAIMS = [
     id: 'door.draft-edits',
     says: 'Wherever a handler gives a change it may give an edit of a draft instead, `{ data: (draft) => { … } }`, alone or with a move into a state that needs nothing given. The door presents the plain parts of the data as lazy per-path copy-on-write drafts, runs the edit and gives the kernel the fields it changed, each sharing every part the edit did not touch with the value it had, at any depth and without the stack. A value reached twice is a value, not a cell: an edit through one place changes that place alone and leaves the other place as it was (matching a tree-copied plain model by value). An edit that gives something back or removes a field fails its handler. A draft’s fields are typed writable, so a list that was read, which is not, is not assigned into one, though it may be given as a field’s value beside it: a change takes what was read. An object that was read may be assigned, as a read-only object goes wherever a writable one does; it is frozen, so changing it in that edit fails the handler, and a later edit is handed a copy.',
     from: `${API}, data; held-at-the-edge RFC §7, decision 4`,
-    needs: { ...TYPES, exemplar: 2 },
+    needs: { ...TYPES, exemplar: 2, ...PACKAGE },
   },
   {
     id: 'door.draft-cost-follows-touched',

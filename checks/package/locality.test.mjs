@@ -359,13 +359,45 @@ test('nested edit by draft beside 100 vs 100,000 untouched objects costs the sam
   equal(delta, { a: { ref: { n: 2 } } }, 'editing one place of a value reached twice changes that place alone')
   equal('b' in delta, false, 'the other alias is untouched and omitted from the delta')
   equal(shared.n, 1, 'original shared object is untouched')
+})
+
+// holds: door.draft-edits
+// holds: door.draft-cost-follows-touched
+test('editing one place of a value reached twice changes that place alone and matches a tree-copied plain model (decision 4)', async (t) => {
+  const shared = { n: 1, nested: { label: 'a' } }
+  const direct = edited({ a: { ref: shared }, b: { ref: shared } }, (draft) => {
+    draft.a.ref.n = 2
+    draft.a.ref.nested.label = 'b'
+  })
+  equal(direct, { a: { ref: { n: 2, nested: { label: 'b' } } } }, 'editing one path changes only that path')
+  equal('b' in direct, false, 'sibling alias is untouched and omitted from the delta')
+  equal(shared, { n: 1, nested: { label: 'a' } }, 'original shared object is unchanged')
+
+  // End-to-end through system() with a state whose data reaches the same object from two fields
+  const initShared = { count: 1 }
+  const def = state()({
+    data: { left: { box: initShared }, right: { box: initShared } },
+    on: {
+      BUMP_LEFT: () => ({
+        data: (draft) => {
+          draft.left.box.count += 1
+        },
+      }),
+    },
+  })
+  const sys = system({ clock: manualClock() })
+  t.after(() => sys.close())
+  const h = sys.start('s', def)
+  await sys.send(h, { type: 'BUMP_LEFT' })
+  equal(sys.read(h)?.data.left.box.count, 2, 'edited path reflects the draft update')
+  equal(sys.read(h)?.data.right.box.count, 1, 'un-edited alias keeps its previous value')
 
   // Seeded shared-graph parity against a tree-copied plain model (Decision 4)
   const rng = (seed) => () => {
     seed = (seed + 0x6d2b79f5) | 0
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296
   }
   const treeCopy = (v) => {
     if (typeof v !== 'object' || v === null) return v

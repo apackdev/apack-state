@@ -5,7 +5,7 @@
 import { deepStrictEqual as equal, ok, throws } from 'node:assert'
 import { test } from 'node:test'
 import { everyOrder } from '@apackdev/orderings'
-import { state } from '../../door/index.ts'
+import { defineNet, state } from '../../door/index.ts'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
@@ -940,5 +940,219 @@ for (const [name, kernel] of kernels) {
     )
 
     equal(defects, [], 'no defects for valid/stale named-run calls')
+  })
+
+  test(`${name}: liveRoots drops stopped roots eagerly on subscribe and lazily in admit`, async (t) => {
+    // Eager cleanup (h.subscribe -> liveRoots.delete(ref)): after root 'p' stops and settles, starting root 'p/kid'
+    // with child 'g' must not probe kernel.read(config, 'p') in admit('p/kid/g').
+    let readsOfP = 0
+    let counting = false
+    const spyKernel = {
+      ...kernel,
+      read(config, ref) {
+        if (counting && ref === 'p') readsOfP += 1
+        return kernel.read(config, ref)
+      },
+    }
+    const plain = state()({ data: { n: 0 } })
+    const parent = state()({
+      data: { keys: ['g1'] },
+      starts: (start) => ({ kid: start({ each: 'keys', state: plain }) }),
+      on: { SET: (event) => ({ data: { keys: event.keys } }) },
+    })
+    const { sys, defects } = make(t, spyKernel)
+    const hp = sys.start('p', plain)
+    await sys.stop(hp)
+    await sys.settled()
+
+    counting = true
+    sys.start('p/kid', parent)
+    await sys.settled()
+    equal(readsOfP, 0, 'admit does not probe a root that stopped and settled (eager liveRoots.delete)')
+    equal(defects, [], 'no defects on eager liveRoots cleanup')
+
+    // Lazy cleanup (admit -> liveRoots.delete(prefix)): when root 'p' stop is committed in config but held at the
+    // durability gate (subscribe has not run yet), the first admit('p/kid/g1') probes 'p' once and prunes it, so a
+    // second child 'p/kid/g2' admitted before publication does not probe 'p' again.
+    let commit = 0
+    let durable = 0
+    let held = false
+    const watchers = new Set()
+    const wmStore = {
+      watermark: true,
+      step(run) {
+        let okStep = false
+        try {
+          run((fn) => fn())
+          okStep = true
+        } finally {
+          if (okStep && held) commit += 1
+        }
+        return { kind: 'committed', commit }
+      },
+      committed: () => commit,
+      durable: () => durable,
+      watch: (w) => {
+        watchers.add(w)
+        return () => void watchers.delete(w)
+      },
+    }
+    let wmReadsOfP = 0
+    let wmCounting = false
+    const wmSpyKernel = {
+      ...kernel,
+      read(config, ref) {
+        if (wmCounting && ref === 'p') wmReadsOfP += 1
+        return kernel.read(config, ref)
+      },
+    }
+    const { sys: wmSys, defects: wmDefects } = make(t, wmSpyKernel, { store: wmStore })
+    const wmP = wmSys.start('p', plain)
+    held = true
+    const stopHeld = wmSys.stop(wmP)
+    wmCounting = true
+    const wmKid = wmSys.start('p/kid', parent)
+    const addG2 = wmSys.send(wmKid, { type: 'SET', keys: ['g1', 'g2'] })
+    wmCounting = false
+    equal(wmReadsOfP, 1, 'admit lazily prunes held-stopped root on first child so second child does not re-probe it')
+    held = false
+    durable = commit
+    for (const w of watchers) w.durable(durable)
+    await Promise.all([stopHeld, addG2, wmSys.settled()])
+    equal(wmDefects, [], 'no defects on lazy liveRoots cleanup')
+  })
+
+  test(`${name}: setListed drops peer names a restarted state no longer lists`, async (t) => {
+    const netAudit = defineNet({ peers: { audit: true } })
+    const netOther = defineNet({ peers: { other: true } })
+    const childAudit = netAudit.state()({ data: { tag: 'audit' } })
+    const childOther = netOther.state()({ data: { tag: 'other' } })
+    const childPlain = state()({ data: { tag: 'plain' } })
+    const parent = state()({
+      data: {},
+      initial: 'withAudit',
+      states: {
+        withAudit: {
+          starts: { kid: { state: childAudit } },
+          on: { TO_OTHER: () => ({ at: 'withOther' }) },
+        },
+        withOther: {
+          starts: { kid: { state: childOther } },
+          on: { TO_PLAIN: () => ({ at: 'withPlain' }) },
+        },
+        withPlain: {
+          starts: { kid: { state: childPlain } },
+        },
+      },
+    })
+    const { sys, defects } = make(t, kernel)
+    const hp = sys.start('p', parent)
+    throws(
+      () => sys.start('audit', state()({ data: {} })),
+      /p\/kid says audit is a peer/,
+      'while p/kid lists audit, starting audit is refused',
+    )
+
+    // Same-step restart of p/kid from childAudit (lists audit) to childOther (lists other):
+    // p/kid remains running across the step so h.subscribe never calls removeListed('p/kid');
+    // setListed must drop 'audit' from namedAsPeer while adding 'other'.
+    await sys.send(hp, { type: 'TO_OTHER' })
+    const hAudit = sys.start('audit', state()({ data: { ok: true } }))
+    equal(sys.read(hAudit)?.data.ok, true, 'after p/kid restarts without peer audit, audit may start')
+    throws(
+      () => sys.start('other', state()({ data: {} })),
+      /p\/kid says other is a peer/,
+      'p/kid now lists other, so starting other is refused',
+    )
+
+    // Same-step restart of p/kid from childOther (lists other) to childPlain (lists no peers):
+    // setListed with empty next must remove 'other' from namedAsPeer.
+    await sys.send(hp, { type: 'TO_PLAIN' })
+    const hOther = sys.start('other', state()({ data: { ok: true } }))
+    equal(sys.read(hOther)?.data.ok, true, 'after p/kid restarts with no peers, other may start')
+    equal(defects, [], 'no defects when restarted child drops previously listed peers')
+  })
+
+  test(`${name}: named recognises children of a pending start not yet taken by the kernel`, async (t) => {
+    const kid = state()({
+      data: { n: 0 },
+      on: { PING: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+    })
+    const parentWithKid = state()({
+      data: {},
+      initial: 'idle',
+      states: {
+        idle: { on: { OPEN: () => ({ at: 'open' }) } },
+        open: { starts: { kid: { state: kid } } },
+      },
+    })
+    const trigger = state()({
+      data: { n: 0 },
+      on: { GO: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+    })
+    const { sys, defects } = make(t, kernel)
+    const ht = sys.start('trigger', trigger)
+    let sentWhilePending = false
+    const off = sys.subscribe((refs) => {
+      if (!sentWhilePending && refs.includes('trigger')) {
+        sentWhilePending = true
+        // Called inside subscribe while host is mid-turn: sys.start queues 'p' in pendingByRef before kernel takes it.
+        const hp = sys.start('p', parentWithKid)
+        // Immediately sending to p/kid before 'p' is in begun must pass named() via pendingByRef with zero defects.
+        void sys.send(sys.child(hp, 'kid'), { type: 'PING' })
+      }
+    })
+    await sys.send(ht, { type: 'GO' })
+    off()
+    await sys.settled()
+    equal(sentWhilePending, true, 'subscribe callback ran and queued pending start + child send')
+    equal(defects, [], 'sending to a child of a pending start reports no unnamed-address defect')
+  })
+
+  test(`${name}: both names the earliest currently-running declarer after a stop and restart`, async (t) => {
+    const netAudit = defineNet({ peers: { audit: true } })
+    const declarer = netAudit.state()({ data: {} })
+    const { sys, defects } = make(t, kernel)
+    const hz1 = sys.start('z1', declarer)
+    sys.start('a1', declarer)
+    throws(
+      () => sys.start('audit', state()({ data: {} })),
+      /z1 says audit is a peer/,
+      'before z1 stops, refusal names z1 (inserted first)',
+    )
+    await sys.stop(hz1)
+    sys.start('z1', declarer)
+    throws(
+      () => sys.start('audit', state()({ data: {} })),
+      /a1 says audit is a peer/,
+      'after z1 stops and restarts, refusal names a1 (now earliest active declarer)',
+    )
+    equal(defects, [], 'no defects in both tie-order check')
+  })
+
+  test(`${name}: admit skips stopped root prefix and registers grandchild peer under live parent`, async (t) => {
+    const netAudit = defineNet({ peers: { audit: true } })
+    const grandchild = netAudit.state()({ data: {} })
+    const kid = state()({
+      data: {},
+      initial: 'live',
+      states: { live: { starts: { g: { state: grandchild } } } },
+    })
+    const parent = state()({
+      data: {},
+      initial: 'live',
+      states: { live: { starts: { kid: { state: kid } } } },
+    })
+    const { sys, defects } = make(t, kernel)
+    const stoppedPrefix = sys.start('p/kid', state()({ data: {} }))
+    await sys.stop(stoppedPrefix)
+    sys.start('p', parent)
+    await sys.settled()
+    throws(
+      () => sys.start('audit', state()({ data: {} })),
+      /p\/kid\/g says audit is a peer/,
+      'admit skips stopped root p/kid, resolves p/kid/g under live root p, and refuses audit',
+    )
+    equal(defects, [], 'no defects when registering grandchild peer under live parent')
   })
 }
