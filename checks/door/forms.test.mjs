@@ -301,6 +301,100 @@ test('a draft unwraps proxies in frozen containers, handles non-configurable/fro
     'locking an unwrapped plain child via defineProperty still allows editing the child',
   )
 
+  // R1-1: Object.getOwnPropertyDescriptors on a frozen draft array reports writable: true length without Proxy invariant crash
+  {
+    const frozenArr = Object.freeze([1, 2, 3])
+    let lenDesc
+    const res = edited({ arr: frozenArr, len: 0 }, (draft) => {
+      lenDesc = Object.getOwnPropertyDescriptors(draft.arr).length
+      draft.len = lenDesc.value
+    })
+    equal([res.len, lenDesc.writable, lenDesc.value], [3, true, 3], 'frozen array length descriptor is writable')
+  }
+
+  // R1-2: setter `this` binds to proxy (no dropped edits or leaked proxies), and Object.create(draft.o) writes to child alone
+  {
+    const dropRes = edited({ o: { b: 1 } }, (draft) => {
+      Object.defineProperty(draft.o, 'x', {
+        set(v) {
+          this.b = v
+        },
+        configurable: true,
+        enumerable: true,
+      })
+      draft.o.x = 99
+      delete draft.o.x
+    })
+    equal(dropRes, { o: { b: 99 } }, 'setter write through this is tracked in written and not dropped')
+
+    const leakInput = { o: { a: { n: 1 }, flag: 0 } }
+    const leakRes = edited(leakInput, (draft) => {
+      Object.defineProperty(draft.o, 'x', {
+        set(v) {
+          this.target = v
+        },
+        configurable: true,
+        enumerable: true,
+      })
+      draft.o.x = { box: draft.o.a }
+      delete draft.o.x
+      draft.o.flag = 1
+    })
+    ok(
+      leakRes.o.target.box === leakInput.o.a,
+      'setter write holding draft proxy unwraps to original without leaking Proxy',
+    )
+    Object.freeze(leakRes.o.target.box)
+
+    let childVal = 0
+    const protoRes = edited({ o: Object.freeze({ k: 1 }) }, (draft) => {
+      const child = Object.create(draft.o)
+      child.k = 2
+      childVal = child.k
+    })
+    equal(
+      [protoRes, childVal],
+      [{}, 2],
+      'writing to Object.create(draft.o) defines on child and leaves draft.o untouched',
+    )
+  }
+
+  // R1-3: marking an unwrapped plain child non-writable before freeze/seal/configurable:false still wraps it
+  {
+    const innerOrig = Object.freeze({ v: 1 })
+    const oOrig = Object.freeze({ inner: innerOrig })
+    for (const lock of [
+      (o) => Object.freeze(o),
+      (o) => Object.seal(o),
+      (o) => Object.defineProperty(o, 'inner', { configurable: false }),
+    ]) {
+      const out = edited({ o: oOrig }, (draft) => {
+        Object.defineProperty(draft.o, 'inner', { writable: false })
+        lock(draft.o)
+        draft.o.inner.v = 2
+      })
+      equal(out, { o: { inner: { v: 2 } } }, 'non-writable plain child locked before edit still edits copy')
+      equal(innerOrig.v, 1, 'original inner object stays untouched')
+    }
+  }
+
+  // R1-4: defineProperty creating a new key without value/get/set (e.g. after truncation) records written and does not resurrect
+  {
+    const redefined = edited({ arr1: [1], arr2: [{ n: 1 }] }, (draft) => {
+      draft.arr1.length = 0
+      Object.defineProperty(draft.arr1, '0', { enumerable: true, writable: true, configurable: true })
+      const item = draft.arr2[0]
+      draft.arr2.length = 0
+      Object.defineProperty(draft.arr2, '0', { enumerable: true, writable: true, configurable: true })
+      item.n = 99
+    })
+    equal(
+      redefined,
+      { arr1: [undefined], arr2: [undefined] },
+      'value-less defineProperty records written and detaches truncated child',
+    )
+  }
+
   // Freezing the root draft after mutating a child keeps only the edited path under Decision 4
   {
     const A = { v: 1 }

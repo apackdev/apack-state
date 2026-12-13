@@ -76,15 +76,32 @@ test('sending to a root beside 100 vs 10,000 stopped roots costs the same within
     `10,000 stopped roots (${large.toFixed(2)} ms) vs 100 (${small.toFixed(2)} ms): ratio ${ratio.toFixed(2)}x must be < 3x`,
   )
 
-  // Also verify named() prefix lookup beside 10,000 stopped roots: sending to a stopped root is no defect and fast
-  const defects = []
-  const namedSys = system({ clock: manualClock(), onDefect: (d) => void defects.push(d.message) })
-  t.after(() => namedSys.close())
-  for (let i = 0; i < 10_000; i++) void namedSys.stop(namedSys.start(`old${i}`, counter))
-  await namedSys.send(namedSys.at('old9999'), { type: 'INC' })
-  equal(defects, [], 'sending to a previously started stopped root is no defect')
-  await namedSys.send(namedSys.at('never/started'), { type: 'INC' })
-  equal(defects.length, 1, 'sending to an address that never ran still reports an unnamed defect')
+  // Also verify named() prefix lookup scales O(depth) beside 100 vs 10,000 stopped roots (kills linear named() mutant)
+  const makeNamedSys = (stoppedRoots) => {
+    const defects = []
+    const sys = system({ clock: manualClock(), onDefect: (d) => void defects.push(d.message) })
+    t.after(() => sys.close())
+    for (let i = 0; i < stoppedRoots; i++) void sys.stop(sys.start(`old${i}`, counter))
+    return { sys, defects }
+  }
+  const smallNamed = makeNamedSys(100)
+  const largeNamed = makeNamedSys(10_000)
+  await largeNamed.sys.send(largeNamed.sys.at('old9999'), { type: 'INC' })
+  equal(largeNamed.defects, [], 'sending to a previously started stopped root is no defect')
+  await largeNamed.sys.send(largeNamed.sys.at('never/started'), { type: 'INC' })
+  equal(largeNamed.defects.length, 1, 'sending to an address that never ran still reports an unnamed defect')
+
+  const namedBench =
+    ({ sys }) =>
+    async () => {
+      const target = sys.at('never/started')
+      for (let i = 0; i < 1_000; i++) await sys.send(target, { type: 'INC' })
+    }
+  const namedRatio = await measureRatio(namedBench(smallNamed), namedBench(largeNamed))
+  ok(
+    namedRatio.ratio < 3,
+    `named() beside 10,000 stopped roots (${namedRatio.large.toFixed(2)} ms) vs 100 (${namedRatio.small.toFixed(2)} ms): ratio ${namedRatio.ratio.toFixed(2)}x must be < 3x`,
+  )
 })
 
 // holds: package.peer-check-by-name
@@ -193,6 +210,60 @@ test('starting a child beside 100 vs 10,000 other children checks peers by name 
     wmSys.read(wmAudit)?.data.ok,
     true,
     'when s1 stop is committed but held at the gate, both() lazily prunes s1 and allows audit to start',
+  )
+
+  // Verify eager cleanup via h.subscribe: stopping 100 vs 10,000 children declaring 25 peers leaves namedAsPeer empty
+  // so starting states under those peer names afterward takes < 3x (kills deleting the h.subscribe cleanup block).
+  const peerNames = Array.from({ length: 25 }, (_, i) => `peer${i}`)
+  const multiPeerNet = defineNet({ peers: Object.fromEntries(peerNames.map((p) => [p, true])) })
+  const multiLeaf = multiPeerNet.state()({ data: { n: 0 } })
+  const multiParent = state()({
+    data: { keys: [] },
+    starts: (start) => ({ item: start({ each: 'keys', state: multiLeaf }) }),
+    on: { SET: (event) => ({ data: { keys: event.keys } }) },
+  })
+  const plainEmpty = state()({ data: {} })
+  const makeStoppedPeers = async (count) => {
+    const sys = system({ clock: manualClock() })
+    t.after(() => sys.close())
+    const h = sys.start('crowd', multiParent)
+    const keys = []
+    for (let i = 0; i < count; i += 500) {
+      const end = Math.min(i + 500, count)
+      for (let j = i; j < end; j++) keys.push(`k${j}`)
+      await sys.send(h, { type: 'SET', keys: [...keys] })
+    }
+    await sys.send(h, { type: 'SET', keys: [] })
+    return sys
+  }
+  // Measure 3 independent pairs (each pair stops fresh children so eager cleanup vs lazy pruning is tested directly)
+  const smallStarts = []
+  const largeStarts = []
+  for (let round = 0; round < 3; round++) {
+    const sSys = await makeStoppedPeers(100)
+    const lSys = await makeStoppedPeers(5_000)
+    const startAll = (sys) => async () => {
+      for (const name of peerNames) {
+        const sh = sys.start(name, plainEmpty)
+        await sys.stop(sh)
+      }
+    }
+    if (round % 2 === 0) {
+      smallStarts.push(await cpuMs(startAll(sSys)))
+      largeStarts.push(await cpuMs(startAll(lSys)))
+    } else {
+      largeStarts.push(await cpuMs(startAll(lSys)))
+      smallStarts.push(await cpuMs(startAll(sSys)))
+    }
+    sSys.close()
+    lSys.close()
+  }
+  const smallCleanup = median(smallStarts)
+  const largeCleanup = median(largeStarts)
+  const cleanupRatio = largeCleanup / smallCleanup
+  ok(
+    cleanupRatio < 3,
+    `starting 25 peer-named states after 5,000 stopped declarers (${largeCleanup.toFixed(2)} ms) vs 100 (${smallCleanup.toFixed(2)} ms): ratio ${cleanupRatio.toFixed(2)}x must be < 3x`,
   )
 })
 

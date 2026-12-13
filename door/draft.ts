@@ -126,7 +126,7 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
       return child.proxy
     }
 
-    const proxy = new Proxy(shell, {
+    const proxy: object = new Proxy(shell, {
       get(_target, prop, receiver) {
         const source = node.copy ?? node.orig
         const desc = Reflect.getOwnPropertyDescriptor(source, prop)
@@ -154,7 +154,12 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
         const desc = Reflect.getOwnPropertyDescriptor(source, prop)
         if (desc === undefined) return undefined
         if (Array.isArray(source) && prop === 'length') {
-          if (node.copy === undefined) (target as unknown as unknown[]).length = source.length
+          if (node.copy === undefined) {
+            ;(target as unknown as unknown[]).length = source.length
+            // Frozen source arrays report `writable: false`, which violates Proxy invariants on the writable `shell`
+            // target and disagrees with the unfrozen plain model until the edit itself freezes the draft.
+            return { value: source.length, writable: true, enumerable: false, configurable: false }
+          }
           return desc
         }
         if (!('value' in desc)) {
@@ -175,11 +180,48 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
           configurable: true,
         }
       },
-      set(_target, prop, value) {
+      set(_target, prop, value, receiver): boolean {
+        if (receiver !== proxy) {
+          // Draft used as a prototype (e.g. `const child = Object.create(draft.o); child.k = 2`): never mutate the
+          // draft; follow JS [[Set]] semantics against `receiver` while treating unmaterialized own data props as writable.
+          const source = node.copy ?? node.orig
+          const own = Reflect.getOwnPropertyDescriptor(source, prop)
+          if (own !== undefined) {
+            if (!('value' in own)) {
+              if (own.set === undefined) return false
+              own.set.call(receiver, value)
+              return true
+            }
+            if (node.copy !== undefined && !own.writable) return false
+          } else {
+            const proto = Reflect.getPrototypeOf(source)
+            if (proto !== null) return Reflect.set(proto, prop, value, receiver)
+          }
+          if (typeof receiver !== 'object' || receiver === null) return false
+          const recvObj = receiver as object
+          const recvDesc = Reflect.getOwnPropertyDescriptor(recvObj, prop)
+          if (recvDesc !== undefined) {
+            if (!('value' in recvDesc) || !recvDesc.writable) return false
+            return Reflect.defineProperty(recvObj, prop, { value })
+          }
+          return Reflect.defineProperty(recvObj, prop, {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          })
+        }
         const copy = materialize(node)
-        const ok = Reflect.set(copy, prop, value)
-        if (ok) node.written?.add(prop)
-        return ok
+        const own = Reflect.getOwnPropertyDescriptor(copy, prop)
+        if (own !== undefined && 'value' in own) {
+          if (!own.writable) return false
+          const ok = Reflect.set(copy, prop, value)
+          if (ok) node.written?.add(prop)
+          return ok
+        }
+        // Accessor on `copy` or missing property (which may invoke a prototype setter or define a new own property via
+        // our `defineProperty` trap): pass `proxy` as receiver so setter writes to `this` go through our traps.
+        return Reflect.set(copy, prop, value, proxy)
       },
       deleteProperty(_target, prop) {
         const copy = materialize(node)
@@ -188,8 +230,9 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
       },
       defineProperty(_target, prop, descriptor) {
         const copy = materialize(node)
-        // If locking an existing unwrapped plain child without replacing its value, wrap it first so subsequent
-        // reads through the proxy still yield a draft node (matching the tree-copied plain model and Proxy invariants).
+        const existed = Object.hasOwn(copy, prop)
+        // If locking an existing unwrapped plain child without replacing its value, wrap it first while still
+        // configurable (even if already marked non-writable) so reads keep yielding a draft node.
         if (
           descriptor.configurable === false &&
           !('value' in descriptor) &&
@@ -198,13 +241,20 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
           !node.written?.has(prop)
         ) {
           const existing = Reflect.getOwnPropertyDescriptor(copy, prop)
-          if (existing !== undefined && 'value' in existing && existing.writable === true && isPlain(existing.value)) {
-            copy[prop] = childProxy(prop, existing.value)
+          if (
+            existing !== undefined &&
+            'value' in existing &&
+            existing.configurable === true &&
+            isPlain(existing.value)
+          ) {
+            Reflect.defineProperty(copy, prop, { value: childProxy(prop, existing.value) })
             node.written?.add(prop)
           }
         }
         const ok = Reflect.defineProperty(copy, prop, descriptor)
-        if (ok && ('value' in descriptor || 'get' in descriptor || 'set' in descriptor)) node.written?.add(prop)
+        if (ok && (!existed || 'value' in descriptor || 'get' in descriptor || 'set' in descriptor)) {
+          node.written?.add(prop)
+        }
         return ok
       },
       getPrototypeOf() {
@@ -215,18 +265,7 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
         return Reflect.setPrototypeOf(copy, proto)
       },
       preventExtensions(target) {
-        const copy = materialize(node)
-        // Wrap plain unwrapped children in place before locking extensibility so subsequent reads keep Proxy invariants
-        for (const key of Reflect.ownKeys(copy)) {
-          if (Array.isArray(copy) && key === 'length') continue
-          if (node.written?.has(key)) continue
-          const desc = Reflect.getOwnPropertyDescriptor(copy, key)
-          if (desc === undefined || !('value' in desc) || desc.writable !== true) continue
-          if (isPlain(desc.value)) {
-            copy[key] = childProxy(key, desc.value)
-            node.written?.add(key)
-          }
-        }
+        materialize(node)
         return Reflect.preventExtensions(target)
       },
     })
