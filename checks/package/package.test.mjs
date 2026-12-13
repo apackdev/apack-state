@@ -4292,6 +4292,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     const scenATop = mount(() => useState('scenA'))
     const scenAKid = mount(() => useState(() => scenATop.got.child('one')))
     const scenAKid2 = mount(() => useState(() => scenATop.got.child('one')))
+    const scenANamedKid = mount(() => useState('scenA/one'))
     const scenASends = []
     scenATop.scope.run(() => {
       watch(
@@ -4299,12 +4300,14 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         (ver) => {
           if (ver === 2) scenASends.push(scenAKid.got.send({ type: 'INC' }))
           if (ver === 3) {
-            // Even if the parent's sync watcher unmounts BOTH child readers before calling their Bound.send,
-            // onScopeDispose syncs each reader's run from `shown` before freezing it at run 3.
+            // Even if the parent's sync watcher unmounts all child readers before calling their Bound.send,
+            // onScopeDispose syncs each reader's snapshot and run from `shown` before freezing it at run 3.
             scenAKid.scope.stop()
             scenAKid2.scope.stop()
+            scenANamedKid.scope.stop()
             scenASends.push(scenAKid.got.send({ type: 'INC' }))
             scenASends.push(scenAKid2.got.send({ type: 'INC' }))
+            scenASends.push(scenANamedKid.got.send({ type: 'INC' }))
           }
         },
         { flush: 'sync' },
@@ -4336,8 +4339,13 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     await Promise.all(scenASends)
     equal(
       [sys.read(scenATop.got.child('one'))?.data.ver, sys.read(scenATop.got.child('one'))?.data.n],
-      [3, 2],
-      `${kname}: B-2 Scenario A: parent sync watch stopping both child scopes before Bound.send froze run 3 on every reader`,
+      [3, 3],
+      `${kname}: B-2 Scenario A: parent sync watch stopping all child scopes before Bound.send froze run 3 on every reader`,
+    )
+    equal(
+      [scenAKid.got.state.value?.data.ver, scenAKid2.got.state.value?.data.ver, scenANamedKid.got.state.value.data.ver],
+      [3, 3, 3],
+      `${kname}: B-2 Scenario A: mid-step scope disposal snaps handle and named state.value to run 3 (matching frozen run 3)`,
     )
     equal(
       [retainedKidView?.data.ver, retainedSeen],
@@ -4347,10 +4355,14 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
 
     // 1c-2. Mounting a second binding during a sibling's sync watcher (Scenario A) when a child stops in that step
     // must sync the shared entry to `shown` so the new binding never captures a torn pre-step view beside an undefined run.
+    // Also disposing existing handle/named readers mid-step on stop snaps handle-form to undefined and preserves
+    // named-form's last shown snapshot.
     const tornH = sys.start('tornA', syncRestartHost)
     await sys.send(sys.at('tornA/one'), { type: 'INC' })
     const tornTop = mount(() => useState('tornA'))
     const tornNamed1 = mount(() => useState('tornA/one'))
+    const tornStopHandle = mount(() => useState(() => tornTop.got.child('one')))
+    const tornStopNamed = mount(() => useState('tornA/one'))
     equal(tornNamed1.got.state.value.data.n, 1)
     let tornNamed2
     let tornHandle2
@@ -4360,6 +4372,8 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         () => tornTop.got.state.value.data.show,
         (show) => {
           if (!show) {
+            tornStopHandle.scope.stop()
+            tornStopNamed.scope.stop()
             tornNamed2 = mount(() => useState('tornA/one'))
             tornHandle2 = mount(() => useState(() => tornTop.got.child('one')))
             tornHandle2Immediate = tornHandle2.got.state.value
@@ -4369,6 +4383,16 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       )
     })
     await sys.send(tornH, { type: 'SET', show: false, ver: 1 })
+    equal(
+      tornStopHandle.got.state.value,
+      undefined,
+      `${kname}: B-2 Scenario A: handle-form disposed mid-step on stop snaps to undefined (not stale pre-step mirror)`,
+    )
+    equal(
+      tornStopNamed.got.state.value.data.n,
+      1,
+      `${kname}: B-2 Scenario A: named-form disposed mid-step on stop preserves its last shown snapshot`,
+    )
     equal(
       tornHandle2Immediate,
       undefined,
@@ -4408,6 +4432,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     let scenBDisposeKid
     let scenBDisposeNamed
     let scenBDisposeNever
+    let scenBDisposeNeverHandle
     let scenBDisposeEmpty
     let scenBTornNamed2
     let scenBTriggered = false
@@ -4457,8 +4482,9 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       if (!scenBDisposeNeverTriggered && scenBDisposeNever !== undefined && refs.includes('neverStart')) {
         if (scenBSys.read(scenBSys.at('neverStart')) !== undefined) {
           scenBDisposeNeverTriggered = true
-          // Stopping while run 1 is already published in `shown` must freeze run 1 (not `undefined`)
+          // Stopping while run 1 is already published in `shown` must freeze run 1 and its snapshot (not `undefined`)
           scenBDisposeNever.scope.stop()
+          scenBDisposeNeverHandle.scope.stop()
         }
       }
       if (!scenBDisposeEmptyTriggered && scenBDisposeEmpty !== undefined && refs.includes('')) {
@@ -4480,6 +4506,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     const scenBSolo2H = scenBSys.start('solo2', itemDef)
     scenBDisposeNamed = scenBMount(() => scenBUseState('solo2'))
     scenBDisposeNever = scenBMount(() => scenBUseState('neverStart'))
+    scenBDisposeNeverHandle = scenBMount(() => scenBUseState(() => scenBSys.at('neverStart')))
     scenBDisposeEmpty = scenBMount(() => scenBUseState(() => scenBEmptyH))
     const scenBTornH = scenBSys.start('tornB', itemDef)
     await scenBSys.send(scenBTornH, { type: 'INC' })
@@ -4504,6 +4531,11 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       [scenBSys.read(scenBSys.at('host/one'))?.data.ver, scenBSys.read(scenBSys.at('host/one'))?.data.n],
       [3, 1],
       `${kname}: B-2 Scenario B: early system.subscribe stopping handle-form scope freezes newly published run 3`,
+    )
+    equal(
+      scenBDisposeKid.got.state.value?.data.ver,
+      3,
+      `${kname}: B-2 Scenario B: early system.subscribe stopping handle-form scope snaps state.value to run 3`,
     )
 
     await scenBSys.send(scenBNamedH, { type: 'INC' })
@@ -4533,6 +4565,11 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       1,
       `${kname}: B-2 Scenario B: early system.subscribe stopping named-form scope freezes newly published run 2`,
     )
+    equal(
+      scenBDisposeNamed.got.state.value.data.n,
+      0,
+      `${kname}: B-2 Scenario B: early system.subscribe stopping named-form scope on restart-after-stop snaps state.value to run 2 (not run 1's 1)`,
+    )
 
     // Early subscriber stopping handle-form binding on empty-string address '' freezes run 2 (kills currentRef !== '')
     await scenBSys.send(scenBEmptyH, { type: 'INC' })
@@ -4561,23 +4598,34 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     )
     equal(scenBTornNamed1.got.state.value.data.n, 1, `${kname}: B-2 Scenario B: r1 still shows its last snapshot`)
 
-    // Early subscriber stopping a never-shown named binding as run 1 starts freezes run 1 (not undefined),
+    // Early subscriber stopping a never-shown named/handle binding as run 1 starts freezes run 1 and its snapshot,
     // so after run 1 stops and run 2 starts, a stale send on the disposed binding does NOT hit run 2 by place.
     const neverH = scenBSys.start('neverStart', itemDef)
     equal(scenBDisposeNeverTriggered, true, `${kname}: B-2 Scenario B early subscriber disposed neverStart on run 1`)
+    equal(
+      scenBDisposeNever.got.state.value.data.n,
+      0,
+      `${kname}: B-2 Scenario B: named binding disposed mid-step on start-from-stopped snapped run 1 snapshot (does not throw)`,
+    )
+    equal(
+      scenBDisposeNeverHandle.got.state.value?.data.n,
+      0,
+      `${kname}: B-2 Scenario B: handle binding disposed mid-step on start-from-stopped snapped run 1 snapshot (not undefined)`,
+    )
     await scenBSys.stop(neverH)
     scenBSys.start('neverStart', itemDef)
     await scenBDisposeNever.got.send({ type: 'INC' })
+    await scenBDisposeNeverHandle.got.send({ type: 'INC' })
     equal(
       scenBSys.read(neverH)?.data.n,
       0,
-      `${kname}: B-2 Scenario B: disposed never-shown binding froze run 1 and does not send by place to run 2`,
+      `${kname}: B-2 Scenario B: disposed never-shown bindings froze run 1 and do not send by place to run 2`,
     )
     equal(scenBDefects, [], `${kname}: B-2 Scenario B zero defects`)
     equal(
       scenBTraces.filter((tr) => tr.about === 'ignored').map((tr) => tr.line),
-      ['neverStart: the run named for INC has ended'],
-      `${kname}: B-2 Scenario B emitted ended-run trace only for the stale disposed neverStart send`,
+      ['neverStart: the run named for INC has ended', 'neverStart: the run named for INC has ended'],
+      `${kname}: B-2 Scenario B emitted ended-run trace only for the stale disposed neverStart sends`,
     )
 
     // 2. Component never shown a run sends by place; dropping all readers drops the box
@@ -4662,16 +4710,27 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       `${kname}: B-1 named: unmounted reader 1 keeps frozen run 1 even while reader 2 advances to run 2`,
     )
     // Unmounting a named binding while its state is STOPPED (shownRun === undefined) must NOT clobber its remembered
-    // run to undefined (kills removing `if (live !== undefined)` in named-form onScopeDispose).
+    // run to undefined (kills removing `if (live !== undefined)` in named-form onScopeDispose) and MUST preserve its
+    // last shown snapshot (kills setting `last.value = liveNow` without the `lastShown` fallback).
     await sys.stop(namedMultiH)
     namedR2.scope.stop()
     namedR3.scope.stop()
+    equal(
+      namedR2.got.state.value.data.n,
+      1,
+      `${kname}: named binding unmounted while stopped preserves its last shown snapshot (does not clobber to undefined)`,
+    )
     sys.start('namedMulti', itemDef)
     await namedR2.got.send({ type: 'INC' })
     equal(
       sys.read(namedMultiH)?.data.n,
       0,
       `${kname}: named binding unmounted while stopped keeps run 2 frozen and does not send by place to run 3`,
+    )
+    equal(
+      namedR2.got.state.value.data.n,
+      1,
+      `${kname}: named binding unmounted while stopped keeps frozen snapshot 1 after run 3 starts`,
     )
 
     // Remove fresh, publish, then unmount its ONLY reader -> box is dropped
@@ -4868,7 +4927,16 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       const reHostM = reMount(() => reUseState('reHost'))
       const reB1 = reMount(() => reUseState(() => reHostM.got.child('one')))
       const target1 = ref(reAH)
-      const h1 = reMount(() => reUseState(() => target1.value))
+      const h1Dep = ref(0)
+      let h1Disposed = false
+      let h1CallsAfterDispose = 0
+      const h1 = reMount(() =>
+        reUseState(() => {
+          void h1Dep.value
+          if (h1Disposed) h1CallsAfterDispose += 1
+          return target1.value
+        }),
+      )
       let freshA
       let mode = 'dispose'
       let stopTarget
@@ -4913,6 +4981,8 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
           () => reB1.got.state.value?.data.ver,
           (ver) => {
             if (ver === 2 && mode === 'dispose') {
+              h1Disposed = true
+              h1Dep.value += 1
               h1.scope.stop()
               freshA = reMount(() => reUseState('reA'))
             }
@@ -4942,6 +5012,11 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
 
       // (i) Dispose during switchTo + freshA mounted on reA
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 2 })
+      equal(
+        h1CallsAfterDispose,
+        0,
+        `${kname}: switchTo skips peekRef() when reading() already disposed the binding (kills N13)`,
+      )
       await h1.got.send({ type: 'INC' })
       equal(
         rawSys.read(reAH)?.data.n,
@@ -5236,6 +5311,107 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       peekB1.scope.stop()
       peekHostM.scope.stop()
       equal(peekActiveSubs, 0, `${kname}: throwing or self-disposing peekRef() leaks zero system subscriptions`)
+
+      // (iii-f) Throwing outer `{ flush: 'sync' }` watchers on bound.state during scope.stop() must NOT leak
+      // `reader` or `system.subscribe` (finish?.() must run BEFORE mutating last.value / boxRef.value).
+      {
+        const dispNamed = reMount(() => reUseState('reA'))
+        const dispHandle = reMount(() => reUseState(() => reAH))
+        equal(dispNamed.got.state.value.data.n, rawSys.read(reAH)?.data.n)
+        equal(dispHandle.got.state.value?.data.n, rawSys.read(reAH)?.data.n)
+        const outerWatchScope = effectScope()
+        let namedBoom = 0
+        let handleBoom = 0
+        outerWatchScope.run(() => {
+          watch(
+            dispNamed.got.state,
+            () => {
+              namedBoom += 1
+              throw new Error('named dispose outer watcher boom')
+            },
+            { flush: 'sync' },
+          )
+          watch(
+            dispHandle.got.state,
+            () => {
+              handleBoom += 1
+              throw new Error('handle dispose outer watcher boom')
+            },
+            { flush: 'sync' },
+          )
+        })
+        throws(() => dispNamed.scope.stop(), /named dispose outer watcher boom/)
+        throws(() => dispHandle.scope.stop(), /handle dispose outer watcher boom/)
+        outerWatchScope.stop()
+        equal([namedBoom, handleBoom], [1, 1], `${kname}: outer sync watchers threw on dispose snap`)
+      }
+
+      // (iii-g) Bound.send() whose peekRef() disposes its own scope AND synchronously restarts currentRef on a
+      // volatile store must still send the run frozen at scope.stop(), not the post-dispose run (kills N12).
+      {
+        const n12Traces = []
+        const n12Sys = makeSys({
+          clock: manualClock(),
+          trace: (about, line) => void n12Traces.push({ about, line }),
+        })
+        t.after(() => n12Sys.close())
+        const n12App = createApp({ render: () => null })
+        const { provide: n12Provide, useState: n12UseState } = vueBinding()
+        n12Provide(n12App, n12Sys)
+        const n12HostH = n12Sys.start('n12Host', syncRestartHost)
+        const n12KidH = n12Sys.at('n12Host/one')
+        const n12Dep = ref(0)
+        let n12Arm = false
+        let n12Fired = false
+        let n12RestartP
+        let n12SendP
+        let n12Bound
+        // Register the trigger watcher BEFORE mounting n12Bound so it calls n12Bound.send() while `resolved` is
+        // dirty and before n12Bound's own sync watchEffect runs.
+        const n12DriverScope = effectScope()
+        t.after(() => n12DriverScope.stop())
+        n12DriverScope.run(() => {
+          watch(
+            n12Dep,
+            () => {
+              n12Arm = true
+              n12SendP = n12Bound.send({ type: 'INC' })
+            },
+            { flush: 'sync' },
+          )
+        })
+        const n12Scope = effectScope()
+        n12Bound = n12Scope.run(() =>
+          n12App.runWithContext(() =>
+            n12UseState(() => {
+              void n12Dep.value
+              if (n12Arm) {
+                n12Arm = false
+                n12Fired = true
+                n12Scope.stop()
+                // Synchronously restart n12Host/one (run 1 -> run 2) on the volatile store after scope.stop()
+                n12RestartP = n12Sys.send(n12HostH, { type: 'SET', show: true, ver: 2 })
+              }
+              return n12KidH
+            }),
+          ),
+        )
+        equal(n12Bound.state.value?.data.ver, 1)
+        n12Dep.value += 1
+        equal(n12Fired, true, `${kname}: N12 source getter ran inside Bound.send()'s peekRef()`)
+        await n12RestartP
+        await n12SendP
+        equal(
+          [n12Sys.read(n12KidH)?.data.ver, n12Sys.read(n12KidH)?.data.n],
+          [2, 0],
+          `${kname}: handle Bound.send() whose peekRef() disposes and restarts currentRef still sends run 1 frozen at stop (kills N12)`,
+        )
+        equal(
+          n12Traces.filter((tr) => tr.about === 'ignored').map((tr) => tr.line),
+          ['n12Host/one: the run named for INC has ended'],
+          `${kname}: N12 send emitted ended-run trace for run 1`,
+        )
+      }
 
       reB1.scope.stop()
       reHostM.scope.stop()
