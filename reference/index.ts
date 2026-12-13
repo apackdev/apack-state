@@ -347,7 +347,7 @@ interface Working {
   /** The reads this step ended to ask again, each as `[entry, name, key]`: they are read at once, and do not wait. */
   readonly again: Set<string>
   /** Declarations whose reload in `again` left an unbegun key without ending anything live, carried to the next step. */
-  readonly deferredDirty: Map<string, true | readonly string[]>
+  readonly deferredDirty: Set<string>
   /** The last identifier made before this step: what is newer was begun in it, and a reload leaves it be. */
   readonly since: number
   /** The system as the step began: what a circle the step makes changed is told against it. */
@@ -2997,17 +2997,6 @@ const end = (w: Working, d: Decl, live: Live): void => {
  */
 const declId = (d: Decl): string => JSON.stringify([d.entry, d.kind, d.name])
 
-const addDeferred = (w: Working, d: Decl, key?: string): void => {
-  const id = declId(d)
-  const prev = w.deferredDirty.get(id)
-  if (prev === true) return
-  if (key === undefined) {
-    w.deferredDirty.set(id, true)
-    return
-  }
-  w.deferredDirty.set(id, prev === undefined ? [key] : prev.includes(key) ? prev : [...prev, key])
-}
-
 const reconcile = (w: Working, phase: 'begin' | 'again' | 'end'): boolean => {
   let did = false
   if (phase === 'begin') w.deferredDirty.clear()
@@ -3035,14 +3024,8 @@ const reconcile = (w: Working, phase: 'begin' | 'again' | 'end'): boolean => {
         endedAny = true
         did = true
       }
-      if (!endedAny) {
-        if (key !== undefined) {
-          if (d.wanted.some((item) => item.key === key) && !d.live.some((live) => live.key === key))
-            addDeferred(w, d, key)
-        } else if (d.wanted.some((item) => !d.live.some((live) => live.key === item.key))) {
-          addDeferred(w, d)
-        }
-      }
+      if (!endedAny && d.wanted.some((item) => !d.live.some((live) => live.key === item.key)))
+        w.deferredDirty.add(declId(d))
     }
   }
   // By place, since beginning a state adds what it declares to the end, and it is asked in this same pass
@@ -3454,7 +3437,7 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
     reloads: [...cfg.reloads],
     calling: [],
     again: new Set(),
-    deferredDirty: new Map(),
+    deferredDirty: new Set(),
     since: cfg.ids,
     begun: cfg,
     doing: undefined,
@@ -3589,11 +3572,11 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
     // step left owed included: that waits for the next step.
     if (w.halted || w.refusing || w.handled.length === 0) break
     if (!reconcile(w, 'begin') && !reconcile(w, 'again') && !reconcile(w, 'end')) {
-      if (w.cfg.decls.some((d) => d.dirty !== w.deferredDirty.get(declId(d)))) {
+      if (w.cfg.decls.some((d) => d.dirty !== (w.deferredDirty.has(declId(d)) ? true : undefined))) {
         w.cfg = {
           ...w.cfg,
           decls: w.cfg.decls.map((d) => {
-            const next = w.deferredDirty.get(declId(d))
+            const next = w.deferredDirty.has(declId(d)) ? (true as const) : undefined
             return d.dirty === next ? d : { ...d, dirty: next }
           }),
         }

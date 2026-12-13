@@ -2978,6 +2978,202 @@ test('C-2: loads, follows, and starts do not re-compare args on steps where no f
     )
     ok(kinds(moveOut, 'defect')[0].message.includes('TRAP_PLACE'), 'C-2 place dirtyDecls: defect names TRAP_PLACE')
   }
+
+  // R4 Finding 1a (kills dropping dirtyDecls in make):
+  // writing a `from` field to its own current value in-place still marks that decl dirty on both kernels
+  {
+    const sharedWork = () => 1
+    const sharedDone = () => {}
+    const makePair = () => {
+      const armed = new Set()
+      const created = []
+      const makeArgs = () => {
+        let id
+        const p = new Proxy(
+          { v: 0 },
+          {
+            get(t, k, r) {
+              if (armed.has(id) && k === 'v') throw new Error('TRAP_MAKE')
+              return Reflect.get(t, k, r)
+            },
+          },
+        )
+        id = created.length
+        created.push(id)
+        return p
+      }
+      const def = define({
+        data: { k: 0 },
+        on: {
+          K: () => ({ data: { k: 1 } }),
+          SAME: (_e, { data }) => ({ data: { k: data.k } }),
+        },
+        loads: {
+          l: {
+            from: ['k'],
+            args: () => makeArgs(),
+            work: sharedWork,
+            done: sharedDone,
+          },
+        },
+      })
+      return {
+        def,
+        arm: () => {
+          for (const id of created) armed.add(id)
+        },
+        disarm: () => {
+          armed.clear()
+        },
+      }
+    }
+    const pairs = [makePair(), makePair()]
+    const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+    let at = 0
+    const stepBoth = (tag, makeInput, disarmAfter = false) => {
+      at += 1
+      const [theirs, ours] = sides.map((side, i) => {
+        const s = untouched(() => side.kernel.step(side.config, { at, ...makeInput(i) }))
+        side.config = s.config
+        return s
+      })
+      if (disarmAfter) for (const p of pairs) p.disarm()
+      deepStrictEqual(ours.outputs, theirs.outputs, `C-2 make dirtyDecls / ${tag}: outputs differ`)
+      deepStrictEqual(
+        core.snapshot(ours.config),
+        reference.snapshot(theirs.config),
+        `C-2 make dirtyDecls / ${tag}: snapshots differ`,
+      )
+      return ours.outputs
+    }
+    stepBoth('start', (i) => ({ kind: 'start', ref: 's', state: pairs[i].def }))
+    stepBoth('K', () => ({ kind: 'event', to: 's', event: { type: 'K' } }))
+    for (const p of pairs) p.arm()
+    const sameOut = stepBoth(
+      'SAME (in-place same-value write on from field)',
+      () => ({
+        kind: 'event',
+        to: 's',
+        event: { type: 'SAME' },
+      }),
+      true,
+    )
+    deepStrictEqual(
+      kinds(sameOut, 'defect').length,
+      1,
+      'C-2 make dirtyDecls: both kernels re-compare decl after in-place write on its from field',
+    )
+    ok(kinds(sameOut, 'defect')[0].message.includes('TRAP_MAKE'), 'C-2 make dirtyDecls: defect names TRAP_MAKE')
+  }
+
+  // R4 Finding 1b (kills dropping `if (phase === 'begin') w.deferredDirty.clear()`):
+  // when one step reloads l1 (leaving unbegun key -> deferredDirty) AND l2 (ending live load -> did=true -> loops back to begin),
+  // deferredDirty is cleared on the re-entered begin phase so the next PING step does NOT re-compare l1
+  {
+    const sharedWork = () => 1
+    const sharedDone = () => {}
+    const makePair = () => {
+      let eachCalls = 0
+      const armed = new Set()
+      const created = []
+      const makeArgs = (key) => {
+        let id
+        const p = new Proxy(
+          { a: key },
+          {
+            get(t, k, r) {
+              if (armed.has(id) && k === 'a') throw new Error(`TRAP_CLR_${key}`)
+              return Reflect.get(t, k, r)
+            },
+          },
+        )
+        id = created.length
+        created.push(id)
+        return p
+      }
+      const def = define({
+        data: { k: 0, ping: 0 },
+        initial: 'x',
+        on: { PING: (_e, { data }) => ({ data: { ping: data.ping + 1 } }) },
+        loads: {
+          l2: {
+            from: ['k'],
+            args: () => ({ v: 1 }),
+            work: sharedWork,
+            done: sharedDone,
+          },
+        },
+        states: {
+          x: {
+            on: {
+              GO: (_e, { raise }) => {
+                raise({ type: 'REL_BOTH' })
+                return { at: 'y' }
+              },
+            },
+          },
+          y: {
+            internal: {
+              REL_BOTH: (_e, { reload }) => {
+                reload('l1')
+                reload('l2')
+              },
+            },
+            loads: {
+              l1: {
+                from: ['k'],
+                each: () => (++eachCalls === 1 ? ['a'] : ['a', 'b']),
+                args: (_d, key) => makeArgs(key),
+                work: sharedWork,
+                done: sharedDone,
+              },
+            },
+          },
+        },
+      })
+      return {
+        def,
+        arm: () => {
+          for (const id of created) armed.add(id)
+        },
+        disarm: () => {
+          armed.clear()
+        },
+      }
+    }
+    const pairs = [makePair(), makePair()]
+    const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+    let at = 0
+    const stepBoth = (tag, makeInput, disarmAfter = false) => {
+      at += 1
+      const [theirs, ours] = sides.map((side, i) => {
+        const s = untouched(() => side.kernel.step(side.config, { at, ...makeInput(i) }))
+        side.config = s.config
+        return s
+      })
+      if (disarmAfter) for (const p of pairs) p.disarm()
+      deepStrictEqual(ours.outputs, theirs.outputs, `C-2 deferredDirty clear / ${tag}: outputs differ`)
+      deepStrictEqual(
+        core.snapshot(ours.config),
+        reference.snapshot(theirs.config),
+        `C-2 deferredDirty clear / ${tag}: snapshots differ`,
+      )
+      return ours.outputs
+    }
+    stepBoth('start', (i) => ({ kind: 'start', ref: 's', state: pairs[i].def }))
+    stepBoth('GO', () => ({ kind: 'event', to: 's', event: { type: 'GO' } }))
+    for (const p of pairs) p.arm()
+    const pingOut = stepBoth(
+      'PING (deferredDirty was cleared when begin ran again)',
+      () => ({ kind: 'event', to: 's', event: { type: 'PING' } }),
+      true,
+    )
+    deepStrictEqual(
+      kinds(pingOut, 'defect').length,
+      0,
+      'C-2 deferredDirty clear: next PING step emits no defect on either kernel',
+    )
+  }
 })
 
 // holds: data.plain-values
@@ -3152,8 +3348,14 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
     }
   }
 
-  // R3 Finding 1: late-throwing Proxies on postpones, loads.l.from, and starts.c.state (kills dropping those copyDef/copyEntryTable branches)
+  // R3 Finding 1 + R4 Finding 3: late-throwing Proxies on postpones, loads.l.from, starts.c.state, and all copyDef tables
   {
+    const sharedRaiseIn = (_e, { raise }) => void raise({ type: 'IN' })
+    const sharedMoveB = () => ({ at: 'b' })
+    const sharedAnswer = () => 42
+    const sharedAcquire = () => 1
+    const sharedRelease = () => {}
+    const sharedUpdated = () => {}
     const lateCases = [
       [
         'postpones',
@@ -3232,6 +3434,194 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
           }
         },
       ],
+      [
+        'on',
+        () => {
+          let armed = false
+          const on = new Proxy(
+            { PING: sharedPing },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('ON_LATE')
+                return Reflect.get(t, k, r)
+              },
+              getOwnPropertyDescriptor(t, k) {
+                if (armed) throw new Error('ON_LATE_DESC')
+                return Reflect.getOwnPropertyDescriptor(t, k)
+              },
+            },
+          )
+          return {
+            def: define({ data: { n: 0 }, on }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'internal',
+        () => {
+          let armed = false
+          const internal = new Proxy(
+            { IN: sharedPing },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('INTERNAL_LATE')
+                return Reflect.get(t, k, r)
+              },
+              getOwnPropertyDescriptor(t, k) {
+                if (armed) throw new Error('INTERNAL_LATE_DESC')
+                return Reflect.getOwnPropertyDescriptor(t, k)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              on: { PING: sharedRaiseIn },
+              internal,
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'write',
+        () => {
+          let armed = false
+          const write = new Proxy(
+            { work: sharedWork, done: sharedDone },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('WRITE_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { write } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'run',
+        () => {
+          let armed = false
+          const runTbl = new Proxy(
+            { work: sharedWork, done: sharedDone },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('RUN_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { run: runTbl } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'answers',
+        () => {
+          let armed = false
+          const answers = new Proxy(
+            { Q: sharedAnswer },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('ANSWERS_LATE')
+                return Reflect.get(t, k, r)
+              },
+              getOwnPropertyDescriptor(t, k) {
+                if (armed) throw new Error('ANSWERS_LATE_DESC')
+                return Reflect.getOwnPropertyDescriptor(t, k)
+              },
+            },
+          )
+          return {
+            def: define({ data: { n: 0 }, on: { PING: sharedPing }, answers }),
+            arm: () => {
+              armed = true
+            },
+            askAfter: true,
+          }
+        },
+      ],
+      [
+        'holds',
+        () => {
+          let armed = false
+          const holds = new Proxy(
+            { h: { acquire: sharedAcquire, release: sharedRelease } },
+            {
+              ownKeys(t) {
+                if (armed) throw new Error('HOLDS_LATE')
+                return Reflect.ownKeys(t)
+              },
+              get(t, k, r) {
+                if (armed) throw new Error('HOLDS_LATE_GET')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { holds } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'follows',
+        () => {
+          let armed = false
+          const follows = new Proxy(
+            { f: { feature: 'feat', view: 'v', updated: sharedUpdated } },
+            {
+              ownKeys(t) {
+                if (armed) throw new Error('FOLLOWS_LATE')
+                return Reflect.ownKeys(t)
+              },
+              get(t, k, r) {
+                if (armed) throw new Error('FOLLOWS_LATE_GET')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { follows } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
     ]
     for (const [label, make] of lateCases) {
       const pairs = [make(), make()]
@@ -3246,17 +3636,18 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
       deepStrictEqual(s1[1].outputs, s1[0].outputs, `C-1 late ${label}: start outputs differ`)
       for (const p of pairs) p.arm()
       const s2 = sides.map((side) => {
-        const s = untouched(() =>
-          side.kernel.step(side.config, { at: 2, kind: 'event', to: 's', event: { type: 'PING' } }),
-        )
+        const input = pairs[0].askAfter
+          ? { at: 2, kind: 'ask', to: 's', name: 'Q', from: 'q-1', args: {} }
+          : { at: 2, kind: 'event', to: 's', event: { type: 'PING' } }
+        const s = untouched(() => side.kernel.step(side.config, input))
         side.config = s.config
         return s
       })
-      deepStrictEqual(s2[1].outputs, s2[0].outputs, `C-1 late ${label}: PING outputs differ`)
+      deepStrictEqual(s2[1].outputs, s2[0].outputs, `C-1 late ${label}: step 2 outputs differ`)
       deepStrictEqual(
         core.snapshot(sides[1].config),
         reference.snapshot(sides[0].config),
-        `C-1 late ${label}: PING snapshots differ`,
+        `C-1 late ${label}: step 2 snapshots differ`,
       )
       ok(typeof reference.size(sides[0].config) === 'number', `C-1 late ${label}: reference.size did not throw`)
       ok(typeof core.size(sides[1].config) === 'number', `C-1 late ${label}: core.size did not throw`)

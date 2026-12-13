@@ -2477,6 +2477,51 @@ export const data: readonly Case[] = [
           ok(typeof kernel.size(sb.config) === 'number', `C-1 every substate late ${trap}: size() did not throw`)
         }
       }
+
+      // 23. R4-3 (C-1): define() refuses Proxies throwing on getOwnPropertyDescriptor and 2nd getPrototypeOf (readThrough) with TypeError
+      {
+        const descProxy = new Proxy(
+          { x: 1 },
+          {
+            getOwnPropertyDescriptor() {
+              throw new Error('DESC_BOOM')
+            },
+          },
+        )
+        let descErr: unknown
+        try {
+          define({ data: { box: descProxy } })
+        } catch (err) {
+          descErr = err
+        }
+        ok(descErr instanceof TypeError, 'C-1 define(): throwing getOwnPropertyDescriptor throws TypeError')
+        ok(
+          (descErr as TypeError).message.includes('DESC_BOOM'),
+          `C-1 define(): getOwnPropertyDescriptor TypeError includes cause: ${(descErr as TypeError).message}`,
+        )
+
+        let protoCalls = 0
+        const secondProtoProxy = new Proxy(
+          { x: 1 },
+          {
+            getPrototypeOf(t) {
+              if (++protoCalls >= 2) throw new Error('PROTO2_BOOM')
+              return Reflect.getPrototypeOf(t)
+            },
+          },
+        )
+        let protoErr: unknown
+        try {
+          define({ data: { box: secondProtoProxy } })
+        } catch (err) {
+          protoErr = err
+        }
+        ok(protoErr instanceof TypeError, 'C-1 define(): 2nd getPrototypeOf throw in readThrough throws TypeError')
+        ok(
+          (protoErr as TypeError).message.includes('PROTO2_BOOM'),
+          `C-1 define(): 2nd getPrototypeOf TypeError includes cause: ${(protoErr as TypeError).message}`,
+        )
+      }
     },
   },
 ]

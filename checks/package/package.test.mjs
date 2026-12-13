@@ -3729,6 +3729,35 @@ test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.
             equal(failure.message, 'Error: 5')
           },
         ],
+        [
+          'C-4: Error subclass with prototype getters for name and message reads each once without triggering native stack',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            class ProtoAccErr extends Error {
+              get name() {
+                counts.name += 1
+                return counts.name === 1 ? 'ProtoN1' : 'ProtoN2'
+              }
+              get message() {
+                counts.msg += 1
+                return counts.msg === 1 ? 'proto-m1' : 'proto-m2'
+              }
+            }
+            const err = new ProtoAccErr('ignored')
+            delete err.message
+            throw err
+          },
+          (failure) => {
+            equal(counts.name, 1)
+            equal(counts.msg, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'ProtoN1')
+            equal(failure.error.message, 'proto-m1')
+            equal(failure.error.stack, undefined)
+            equal(failure.message, 'proto-m1')
+          },
+        ],
       ]
     })(),
     [
