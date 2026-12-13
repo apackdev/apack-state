@@ -3875,6 +3875,66 @@ test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.
             equal(failure.message, 'Error')
           },
         ],
+        [
+          'C-4: Proxy Error whose getOwnPropertyDescriptor throws on name fails closed in isDataField and reads name once',
+          () => {
+            counts.name = 0
+            const target = new Error('orig')
+            Object.defineProperty(target, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'N1' : 'N2'
+              },
+              configurable: true,
+            })
+            throw new Proxy(target, {
+              getOwnPropertyDescriptor(t, k) {
+                if (k === 'name') throw new Error('name desc boom')
+                return Reflect.getOwnPropertyDescriptor(t, k)
+              },
+              get(t, k, r) {
+                return k === 'stack' ? Reflect.get(t, k, t) : Reflect.get(t, k, r)
+              },
+            })
+          },
+          (failure) => {
+            equal(counts.name, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'N1')
+            equal(failure.error.message, 'orig')
+            equal(failure.error.stack, undefined)
+          },
+        ],
+        [
+          'C-4: Error with native stack getter beyond prototype depth 64 fails closed and reads name once',
+          () => {
+            counts.name = 0
+            const nativeStackDesc = Object.getOwnPropertyDescriptor(new Error('base'), 'stack')
+            let tail = Object.create(Error.prototype)
+            Object.defineProperty(tail, 'stack', nativeStackDesc)
+            for (let i = 0; i < 65; i++) tail = Object.create(tail)
+            tail.name = 'Error'
+            tail.message = ''
+            const err = new Error('orig')
+            delete err.stack
+            Object.defineProperty(err, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'S1' : 'S2'
+              },
+              configurable: true,
+            })
+            Object.setPrototypeOf(err, tail)
+            throw err
+          },
+          (failure) => {
+            equal(counts.name, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'S1')
+            equal(failure.error.message, 'orig')
+            equal(failure.error.stack, undefined)
+          },
+        ],
       ]
     })(),
     [

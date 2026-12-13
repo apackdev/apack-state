@@ -2592,6 +2592,126 @@ export const data: readonly Case[] = [
             (defDescErr as TypeError).message.includes('DEF_DESC_BOOM'),
             `C-1 define(): def 2nd getOwnPropertyDescriptor TypeError includes cause: ${(defDescErr as TypeError).message}`,
           )
+
+          // R7-2: descriptorOf across settle, ownEntries, settleDef starts.state, readThrough, freezeThrough, plus errorText non-string message
+          const r7Cases: readonly [string, () => unknown, string][] = [
+            [
+              'settle descriptorOf',
+              () =>
+                define(
+                  new Proxy(
+                    { on: {} },
+                    {
+                      getOwnPropertyDescriptor() {
+                        throw new Error('SETTLE_DESC_BOOM')
+                      },
+                    },
+                  ) as never,
+                ),
+              'SETTLE_DESC_BOOM',
+            ],
+            [
+              'ownEntries descriptorOf',
+              () => {
+                let n = 0
+                return define({
+                  states: new Proxy(
+                    { a: {} },
+                    {
+                      getOwnPropertyDescriptor(t, k) {
+                        if (++n === 2) throw new Error('OWNENTRIES_DESC_BOOM')
+                        return Reflect.getOwnPropertyDescriptor(t, k)
+                      },
+                    },
+                  ) as never,
+                })
+              },
+              'OWNENTRIES_DESC_BOOM',
+            ],
+            [
+              'settleDef starts.state descriptorOf',
+              () => {
+                let n = 0
+                return define({
+                  starts: {
+                    c: new Proxy(
+                      { state: {} },
+                      {
+                        getOwnPropertyDescriptor(t, k) {
+                          if (++n === 2) throw new Error('STARTS_STATE_DESC_BOOM')
+                          return Reflect.getOwnPropertyDescriptor(t, k)
+                        },
+                      },
+                    ) as never,
+                  },
+                })
+              },
+              'STARTS_STATE_DESC_BOOM',
+            ],
+            [
+              'readThrough descriptorOf',
+              () =>
+                define({
+                  extra: new Proxy(
+                    { a: 1 },
+                    {
+                      getOwnPropertyDescriptor() {
+                        throw new Error('READTHROUGH_DESC_BOOM')
+                      },
+                    },
+                  ),
+                } as never),
+              'READTHROUGH_DESC_BOOM',
+            ],
+            [
+              'freezeThrough descriptorOf',
+              () => {
+                let n = 0
+                return define({
+                  extra: new Proxy(
+                    { a: 1 },
+                    {
+                      getOwnPropertyDescriptor(t, k) {
+                        if (++n === 3) throw new Error('FREEZETHROUGH_DESC_BOOM')
+                        return Reflect.getOwnPropertyDescriptor(t, k)
+                      },
+                    },
+                  ),
+                } as never)
+              },
+              'FREEZETHROUGH_DESC_BOOM',
+            ],
+            [
+              'errorText non-string error.message',
+              () =>
+                define({
+                  data: new Proxy(
+                    { x: 1 },
+                    {
+                      ownKeys() {
+                        const err = new Error('ignored')
+                        Object.defineProperty(err, 'message', { value: Object.create(null), configurable: true })
+                        throw err
+                      },
+                    },
+                  ),
+                }),
+              'could not be read:',
+            ],
+          ]
+          for (const [label, fn, expectedPart] of r7Cases) {
+            let caught: unknown
+            try {
+              fn()
+            } catch (err) {
+              caught = err
+            }
+            ok(caught instanceof TypeError, `C-1 define() ${label}: throws TypeError`)
+            ok(
+              (caught as TypeError).message.includes(expectedPart),
+              `C-1 define() ${label}: TypeError includes "${expectedPart}": ${(caught as TypeError).message}`,
+            )
+          }
         }
       }
 
