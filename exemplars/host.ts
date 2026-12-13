@@ -182,7 +182,7 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         if (desc !== undefined) return 'value' in desc
         cur = Object.getPrototypeOf(cur)
       }
-      return true
+      return cur === null
     } catch {
       return false
     }
@@ -200,9 +200,9 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         }
         cur = Object.getPrototypeOf(cur)
       }
-      return false
+      return cur !== null
     } catch {
-      return false
+      return true
     }
   }
 

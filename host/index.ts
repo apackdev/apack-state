@@ -392,7 +392,7 @@ const isDataField = (obj: object, key: string): boolean => {
       if (desc !== undefined) return 'value' in desc
       cur = Object.getPrototypeOf(cur)
     }
-    return true
+    return cur === null
   } catch {
     return false
   }
@@ -410,9 +410,9 @@ const isNativeStackGetter = (obj: object): boolean => {
       }
       cur = Object.getPrototypeOf(cur)
     }
-    return false
+    return cur !== null
   } catch {
-    return false
+    return true
   }
 }
 

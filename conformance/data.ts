@@ -2525,6 +2525,124 @@ export const data: readonly Case[] = [
             )
           }
         }
+
+        // R6-4: unprintable thrown error (Object.create(null)), nested data ownKeys throw, and def 2nd getOwnPropertyDescriptor throw
+        {
+          let unprintErr: unknown
+          try {
+            define({
+              data: new Proxy(
+                { x: 1 },
+                {
+                  ownKeys() {
+                    throw Object.create(null)
+                  },
+                },
+              ),
+            })
+          } catch (err) {
+            unprintErr = err
+          }
+          ok(unprintErr instanceof TypeError, 'C-1 define(): unprintable error throws TypeError')
+          ok(
+            (unprintErr as TypeError).message.includes('[unprintable]'),
+            `C-1 define(): unprintable error message uses [unprintable]: ${(unprintErr as TypeError).message}`,
+          )
+
+          let nestedKeysErr: unknown
+          try {
+            define({
+              data: {
+                inner: new Proxy(
+                  { a: 1 },
+                  {
+                    ownKeys() {
+                      throw new Error('NESTED_KEYS_BOOM')
+                    },
+                  },
+                ),
+              },
+            })
+          } catch (err) {
+            nestedKeysErr = err
+          }
+          ok(nestedKeysErr instanceof TypeError, 'C-1 define(): nested data ownKeys throw becomes TypeError')
+          ok(
+            (nestedKeysErr as TypeError).message.includes('NESTED_KEYS_BOOM'),
+            `C-1 define(): nested data ownKeys TypeError includes cause: ${(nestedKeysErr as TypeError).message}`,
+          )
+
+          let defDescCalls = 0
+          let defDescErr: unknown
+          try {
+            define(new Proxy(
+              { data: { x: 1 } },
+              {
+                getOwnPropertyDescriptor(t, k) {
+                  if (++defDescCalls >= 2) throw new Error('DEF_DESC_BOOM')
+                  return Reflect.getOwnPropertyDescriptor(t, k)
+                },
+              },
+            ))
+          } catch (err) {
+            defDescErr = err
+          }
+          ok(defDescErr instanceof TypeError, 'C-1 define(): def 2nd getOwnPropertyDescriptor throw becomes TypeError')
+          ok(
+            (defDescErr as TypeError).message.includes('DEF_DESC_BOOM'),
+            `C-1 define(): def 2nd getOwnPropertyDescriptor TypeError includes cause: ${(defDescErr as TypeError).message}`,
+          )
+        }
+      }
+
+      // 24. R6-2 (C-3): fast-path progress refuses a function produced by a sparse-array Proxy hole
+      {
+        let progressCalls = 0
+        const fnProgState = define({
+          data: { n: 0 },
+          loads: {
+            l: {
+              work: () => 1,
+              progress: () => {
+                progressCalls += 1
+              },
+              done: () => {},
+            },
+          },
+        })
+        const fb = bench(kernel)
+        const fStart = fb.start('fp', fnProgState)
+        const fWork = only(fStart, 'launch').work
+        const sparse: unknown[] = []
+        sparse.length = 1
+        const sparseFnUpdates = new Proxy(sparse, {
+          get(t, k, r) {
+            if (k === '0') return () => {}
+            return Reflect.get(t, k, r)
+          },
+        })
+        const fOut = fb.step({ kind: 'progress', work: fWork, updates: sparseFnUpdates })
+        const fd = only(fOut, 'defect')
+        ok(
+          fd.message.includes('progress') && fd.message.includes('function'),
+          `C-3 sparse-array Proxy function refused: ${fd.message}`,
+        )
+        equal(progressCalls, 0, 'C-3 sparse-array Proxy function never reaches progress handler')
+      }
+
+      // 25. R6-4 (C-1): copied definition snapshots are skipped by kernel.size() just like defined(def)
+      {
+        const extra: Record<string, unknown> = {}
+        for (let i = 0; i < 50; i++) extra[`k${i}`] = i
+        const baseBench = bench(kernel)
+        baseBench.start('sz', define({ data: { x: 0 } }))
+        const extraBench = bench(kernel)
+        extraBench.start('sz', define({ data: { x: 0 }, ...extra }))
+        equal(
+          kernel.size(extraBench.config),
+          kernel.size(baseBench.config),
+          'C-1 sizeOf skips copied definition snapshots',
+        )
       }
     },
   },

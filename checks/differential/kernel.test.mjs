@@ -3174,6 +3174,93 @@ test('C-2: loads, follows, and starts do not re-compare args on steps where no f
       'C-2 deferredDirty clear: next PING step emits no defect on either kernel',
     )
   }
+
+  // R6 Finding 3a & 3b (kills askAgain dirty merge mutants: dropping earlier per-key reload, or overwriting dirty: true with [key]):
+  // concurrency=1 with keys ['run', 'a', 'b'] keeps 'a' and 'b' waiting so reload does not end them and asks them again
+  for (const mode of ['two-per-key', 'from-plus-per-key']) {
+    const sharedWork = () => 1
+    const sharedDone = () => {}
+    const makePair = () => {
+      const armed = { a: false, b: false }
+      const makeArgs = (key) =>
+        new Proxy(
+          { k: 0 },
+          {
+            get(t, prop, r) {
+              if (armed[key] && prop === 'k') throw new Error(`${key.toUpperCase()}_SAME`)
+              return Reflect.get(t, prop, r)
+            },
+          },
+        )
+      const def = define({
+        data: { k: 0 },
+        on: {
+          BUMP: () => ({ data: { k: 1 } }),
+          TWO_REL: (_e, { reload }) => {
+            reload('l', 'a')
+            reload('l', 'b')
+          },
+          FROM_AND_REL: (_e, { reload }) => {
+            reload('l', 'a')
+            return { data: { k: 2 } }
+          },
+        },
+        loads: {
+          l: {
+            from: ['k'],
+            concurrency: 1,
+            each: () => ['run', 'a', 'b'],
+            args: (_d, key) => (key === 'a' || key === 'b' ? makeArgs(key) : { k: 0 }),
+            work: sharedWork,
+            done: sharedDone,
+          },
+        },
+      })
+      return {
+        def,
+        arm: (k) => {
+          armed[k] = true
+        },
+        disarm: () => {
+          armed.a = false
+          armed.b = false
+        },
+      }
+    }
+    const pairs = [makePair(), makePair()]
+    const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+    let at = 0
+    const stepBoth = (tag, makeInput, disarmAfter = false) => {
+      at += 1
+      const [theirs, ours] = sides.map((side, i) => {
+        const s = untouched(() => side.kernel.step(side.config, { at, ...makeInput(i) }))
+        side.config = s.config
+        return s
+      })
+      if (disarmAfter) for (const p of pairs) p.disarm()
+      deepStrictEqual(ours.outputs, theirs.outputs, `C-2 askAgain ${mode} / ${tag}: outputs differ`)
+      deepStrictEqual(
+        core.snapshot(ours.config),
+        reference.snapshot(theirs.config),
+        `C-2 askAgain ${mode} / ${tag}: snapshots differ`,
+      )
+      return ours.outputs
+    }
+    stepBoth('start', (i) => ({ kind: 'start', ref: 's', state: pairs[i].def }))
+    stepBoth('BUMP', () => ({ kind: 'event', to: 's', event: { type: 'BUMP' } }))
+    const targetKey = mode === 'two-per-key' ? 'a' : 'b'
+    for (const p of pairs) p.arm(targetKey)
+    const out = stepBoth(
+      mode,
+      () => ({ kind: 'event', to: 's', event: { type: mode === 'two-per-key' ? 'TWO_REL' : 'FROM_AND_REL' } }),
+      true,
+    )
+    deepStrictEqual(kinds(out, 'defect').length, 1, `C-2 askAgain ${mode}: both kernels emit 1 defect`)
+    ok(
+      kinds(out, 'defect')[0].message.includes(`${targetKey.toUpperCase()}_SAME`),
+      `C-2 askAgain ${mode}: defect names ${targetKey.toUpperCase()}_SAME`,
+    )
+  }
 })
 
 // holds: data.plain-values
@@ -3301,6 +3388,38 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
           loads: { l: { every, work: sharedWork, done: sharedDone } },
           on: { PING: sharedPing },
         })
+      },
+    ],
+    [
+      'on ownKeys',
+      (N) => {
+        let calls = 0
+        const on = new Proxy(
+          { PING: sharedPing },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`ON_KEYS_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({ data: { n: 0 }, on })
+      },
+    ],
+    [
+      'internal ownKeys',
+      (N) => {
+        let calls = 0
+        const internal = new Proxy(
+          { IN: sharedPing },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`INT_KEYS_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({ data: { n: 0 }, on: { PING: sharedPing }, internal })
       },
     ],
   ]
@@ -3705,6 +3824,28 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
             arm: () => {
               armed = true
             },
+          }
+        },
+      ],
+      [
+        'answers.Q TwoPhase inner entry',
+        () => {
+          let armed = false
+          const tp = new Proxy(
+            { work: sharedWork, done: sharedDone },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('ANS_TWOPHASE_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({ data: { n: 0 }, on: { PING: sharedPing }, answers: { Q: tp } }),
+            arm: () => {
+              armed = true
+            },
+            askAfter: true,
           }
         },
       ],

@@ -643,6 +643,61 @@ test('the host the exemplars run on normalises non-plain, cyclic, and hostile th
             equal(f.message, 'EmptyMsgErr')
           },
         ],
+        [
+          'C-4: Proxy Error whose getOwnPropertyDescriptor throws on stack fails closed and reads name and message once',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            const target = new Error('orig')
+            Object.defineProperty(target, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'T1' : 'T2'
+              },
+              configurable: true,
+            })
+            Object.defineProperty(target, 'message', {
+              get() {
+                counts.msg += 1
+                return counts.msg === 1 ? 5 : 'second'
+              },
+              configurable: true,
+            })
+            throw new Proxy(target, {
+              getOwnPropertyDescriptor(t, k) {
+                if (k === 'stack') throw new Error('stack desc boom')
+                return Reflect.getOwnPropertyDescriptor(t, k)
+              },
+              get(t, k, r) {
+                if (k === 'stack') return Reflect.get(t, k, t)
+                return Reflect.get(t, k, r)
+              },
+            })
+          },
+          (f) => {
+            equal(counts.name, 1)
+            equal(counts.msg, 1)
+            equal(f.kind, 'failed')
+            equal(f.error.name, 'T1')
+            equal(f.error.message, '')
+            equal(f.error.stack, undefined)
+            equal(f.message, 'T1: 5')
+          },
+        ],
+        [
+          'C-4: Error with own undefined message formats summary as name without ": undefined"',
+          () => {
+            const err = new Error('ignored')
+            Object.defineProperty(err, 'message', { value: undefined, configurable: true })
+            throw err
+          },
+          (f) => {
+            equal(f.kind, 'failed')
+            equal(f.error.name, 'Error')
+            equal(f.error.message, '')
+            equal(f.message, 'Error')
+          },
+        ],
       ]
     })(),
     [
