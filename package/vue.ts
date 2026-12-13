@@ -531,7 +531,7 @@ const reading = (
 ): {
   readonly box: ShallowRef<Value | undefined>
   readonly view: Value | undefined
-  readonly currentView: () => Value | undefined
+  readonly snapshot: () => Value | undefined
   readonly done: () => void
 } => {
   // If an entry already exists for `ref` while an in-flight step has not yet updated it (inside a sync watcher on a
@@ -567,7 +567,7 @@ const reading = (
   return {
     box: found.box,
     view: found.mirror?.view,
-    currentView: () => found.mirror?.view,
+    snapshot: () => found.mirror?.current,
     done: () => {
       if (finished) return
       finished = true
@@ -625,30 +625,35 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       const reader: Reader = { run: undefined }
       let disposed = scope !== undefined && !scope.active
       let done: (() => void) | undefined
+      let snapshot: (() => Value | undefined) | undefined
+      let last: ShallowRef<Value | undefined> | undefined
       if (!disposed) {
         onScopeDispose(() => {
+          disposed = true
           const live = shownRun(system, { ref })
           if (live !== undefined) reader.run = live
-          disposed = true
+          const snap = snapshot?.()
+          if (snap !== undefined && last !== undefined) last.value = snap
           done?.()
           done = undefined
+          snapshot = undefined
         })
       }
       const attached = reading(system, ref, reader)
+      // A component that is being taken down still reads what it last drew. Use `view` (plain field, not `box.value`)
+      // so calling `useState(name)` inside an active effect never tracks `box`, or the frozen kernel `snapshot()` if
+      // already disposed so a co-mounted reader mutating the shared mirror cannot advance this binding's `state.value`.
+      last = shallowRef<Value | undefined>(disposed ? attached.snapshot() : attached.view)
       if (disposed) {
         attached.done()
       } else {
         done = attached.done
-      }
-      // A component that is being taken down still reads what it last drew. Use `view` (plain field, not `box.value`)
-      // so calling `useState(name)` inside an active effect never tracks `box`.
-      const last = shallowRef<Value | undefined>(attached.view)
-      if (!disposed) {
-        watch(attached.box, (now) => now !== undefined && (last.value = now), { flush: 'sync' })
+        snapshot = attached.snapshot
+        watch(attached.box, (now) => now !== undefined && (last!.value = now), { flush: 'sync' })
       }
       const state = computed(() => {
-        if (last.value === undefined) throw new Error(`${ref} is read by a component, and no state has run there`)
-        return last.value
+        if (last!.value === undefined) throw new Error(`${ref} is read by a component, and no state has run there`)
+        return last!.value
       })
       return bound(
         system,
@@ -673,30 +678,31 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     const resolved = computed(() => toValue(source).ref)
     let currentReader: Reader = { run: undefined }
     let currentRef = ''
-    let currentBox: ShallowRef<Value | undefined> | undefined
-    let currentView: (() => Value | undefined) | undefined
+    const boxRef = shallowRef<{ readonly box: ShallowRef<Value | undefined> } | undefined>(undefined)
+    let currentSnapshot: (() => Value | undefined) | undefined
     let currentDone: (() => void) | undefined
     let hasTarget = false
     let disposed = scope !== undefined && !scope.active
-    const captureDisposed = (target: string, nextReader: Reader, view: Value | undefined): void => {
+    const captureDisposed = (target: string, nextReader: Reader, snap: Value | undefined): void => {
       hasTarget = true
       currentRef = target
       currentReader = nextReader
-      currentBox = shallowRef<Value | undefined>(view)
+      boxRef.value = { box: shallowRef<Value | undefined>(snap) }
     }
-    const switchTo = (ref: string): ShallowRef<Value | undefined> | undefined => {
+    const switchTo = (ref: string): void => {
       let target = ref
       for (;;) {
         if (disposed) {
           if (!hasTarget) {
             const nextReader: Reader = { run: undefined }
             const attached = reading(system, target, nextReader)
+            const snap = attached.snapshot()
             attached.done()
-            captureDisposed(target, nextReader, attached.view)
+            captureDisposed(target, nextReader, snap)
           }
-          return currentBox
+          return
         }
-        if (currentDone !== undefined && currentRef === target) return currentBox
+        if (currentDone !== undefined && currentRef === target) return
         const nextReader: Reader = { run: undefined }
         const next = reading(system, target, nextReader)
         // Re-check `source` after `reading()` (skipping `peekRef()` if `reading()` already disposed us) so a
@@ -711,9 +717,9 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
           }
         }
         if (disposed) {
-          if (!hasTarget) captureDisposed(target, nextReader, next.view)
+          if (!hasTarget) captureDisposed(target, nextReader, next.snapshot())
           next.done()
-          return currentBox
+          return
         }
         if (latest !== target) {
           next.done()
@@ -722,17 +728,17 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         }
         if (currentDone !== undefined && currentRef === target) {
           next.done()
-          return currentBox
+          return
         }
         const prevDone = currentDone
         hasTarget = true
         currentRef = target
         currentReader = nextReader
-        currentBox = next.box
-        currentView = next.currentView
+        boxRef.value = { box: next.box }
+        currentSnapshot = next.snapshot
         currentDone = next.done
         prevDone?.()
-        return next.box
+        return
       }
     }
     const peekRef = (): string => {
@@ -747,15 +753,15 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       switchTo(peekRef())
     } else {
       onScopeDispose(() => {
+        disposed = true
         if (currentDone !== undefined) {
           const live = shownRun(system, { ref: currentRef })
           if (live !== undefined) currentReader.run = live
-          // Snap `currentBox` to a private ref holding the view at dispose time so a co-mounted reader advancing
-          // the shared `Entry.box` to a later run cannot mutate this disposed binding's `state.value`.
-          currentBox = shallowRef<Value | undefined>(currentView?.())
-          currentView = undefined
+          // Snap `boxRef` to a private ref holding the frozen kernel snapshot at dispose time so a co-mounted
+          // reader mutating the shared mirror (including same-step restarts) cannot advance this binding's `state.value`.
+          boxRef.value = { box: shallowRef<Value | undefined>(currentSnapshot?.()) }
+          currentSnapshot = undefined
         }
-        disposed = true
         currentDone?.()
         currentDone = undefined
       })
@@ -768,7 +774,10 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     }
     return bound(
       system,
-      computed(() => (disposed ? currentBox : switchTo(resolved.value))?.value),
+      computed(() => {
+        if (!disposed) switchTo(resolved.value)
+        return boxRef.value?.box.value
+      }),
       () => {
         if (disposed) return { ref: currentRef, run: currentReader.run }
         switchTo(peekRef())

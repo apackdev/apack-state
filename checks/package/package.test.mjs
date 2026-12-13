@@ -5384,8 +5384,8 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     equal(hbCoReader.got.state.value?.data.n, 0, `${kname}: co-mounted handle reader advances to addrB run 2`)
     equal(
       movedBound.state.value?.data.n,
-      2,
-      `${kname}: disposed handle-form state.value stays frozen at run 1's snapshot even while co-reader advances to run 2`,
+      1,
+      `${kname}: disposed handle-form state.value stays frozen at dispose-time snapshot (1), unaffected by later INC or run 2`,
     )
     const tracesBeforeHbDisposed = traces.length
     await movedBound.send({ type: 'INC' })
@@ -5403,6 +5403,79 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       `${kname}: disposed handle-form send against restarted addrB emits ended-run trace`,
     )
     hbCoReader.scope.stop()
+
+    // 3f. Same-step restart while a co-mounted reader stays mounted must NOT mutate any disposed binding's state.value
+    // (normal dispose, inactive-scope mount, and initial self-disposing mount, for both handle-form and named-form).
+    {
+      const sfH = sys.start('sfHost', syncRestartHost)
+      const sfTop = mount(() => useState('sfHost'))
+      const sfCo = mount(() => useState(() => sfTop.got.child('one')))
+      const sfHandle = mount(() => useState(() => sfTop.got.child('one')))
+      const sfNamed = mount(() => useState('sfHost/one'))
+      const sfHandleSeen = []
+      const sfNamedSeen = []
+      const sfWatchScope = effectScope()
+      t.after(() => sfWatchScope.stop())
+      sfWatchScope.run(() => {
+        watch(
+          () => sfHandle.got.state.value?.data.ver,
+          (v) => void sfHandleSeen.push(v),
+          { flush: 'sync', immediate: true },
+        )
+        watch(
+          () => sfNamed.got.state.value.data.ver,
+          (v) => void sfNamedSeen.push(v),
+          { flush: 'sync', immediate: true },
+        )
+      })
+      sfHandle.scope.stop()
+      sfNamed.scope.stop()
+      const sfDeadScope = effectScope()
+      let sfDeadHandle
+      let sfDeadNamed
+      sfDeadScope.run(() => {
+        sfDeadScope.stop()
+        sfDeadHandle = app.runWithContext(() => useState(() => sfTop.got.child('one')))
+        sfDeadNamed = app.runWithContext(() => useState('sfHost/one'))
+      })
+      const sfSelfScope = effectScope()
+      const sfSelfHandle = sfSelfScope.run(() =>
+        app.runWithContext(() =>
+          useState(() => {
+            sfSelfScope.stop()
+            return sfTop.got.child('one')
+          }),
+        ),
+      )
+      // Same-step restart: sfCo advances to ver 2 in place via syncMirror while all disposed bindings stay frozen at ver 1
+      await sys.send(sfH, { type: 'SET', show: true, ver: 2 })
+      equal(sfCo.got.state.value?.data.ver, 2, `${kname}: co-mounted reader advances to ver 2 on same-step restart`)
+      equal(
+        [
+          sfHandle.got.state.value?.data.ver,
+          sfNamed.got.state.value.data.ver,
+          sfDeadHandle.state.value?.data.ver,
+          sfDeadNamed.state.value.data.ver,
+          sfSelfHandle.state.value?.data.ver,
+        ],
+        [1, 1, 1, 1, 1],
+        `${kname}: all disposed handle/named/inactive/self-disposing bindings stay frozen at ver 1 across same-step restart`,
+      )
+      equal(
+        [sfHandleSeen, sfNamedSeen],
+        [[1], [1]],
+        `${kname}: outer watchers on disposed bindings do not re-trigger on same-step restart`,
+      )
+      await sfHandle.got.send({ type: 'INC' })
+      await sfNamed.got.send({ type: 'INC' })
+      equal(
+        sys.read(sfTop.got.child('one'))?.data.n,
+        0,
+        `${kname}: disposed bindings still name run 1 and do not mutate run 2`,
+      )
+      sfCo.scope.stop()
+      sfTop.scope.stop()
+    }
 
     // 4. Handle from `start` and handle from `at` reach whoever is there before and after stop + start
     const placeH = sys.start('place', itemDef)
