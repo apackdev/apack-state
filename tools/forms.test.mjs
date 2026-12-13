@@ -1290,6 +1290,86 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'secret',
     ],
     [
+      'keyof concrete object with numeric property key does not falsely extend string',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type TableWithNum = { readonly 0: number; readonly a: string }',
+              "type NumKeyCond<S> = S extends { readonly flag: true } ? { readonly sneak?: (keyof TableWithNum) extends string ? Refused<'bad'> : (s: S) => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & NumKeyCond<S>'),
+      },
+      'sneak',
+    ],
+    [
+      'chained indexed access Nested<S>["a"]["b"] preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type Nested<S> = { readonly a: { readonly b: { readonly sneak?: (s: S) => void } } }',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', "& CallsKey<S> & (S extends { readonly flag: true } ? Nested<S>['a']['b'] : {})"),
+      },
+      'sneak',
+    ],
+    [
+      'Copy over chained indexed access Nested<S>["a"]["b"] preserves form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type Nested<S> = { readonly a: { readonly b: { readonly sneak?: (s: S) => void } } }',
+              'type Copy<T> = { readonly [K in keyof T]?: T[K] }',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace(
+            '& CallsKey<S>',
+            "& CallsKey<S> & (S extends { readonly flag: true } ? Copy<Nested<S>['a']['b']> : {})",
+          ),
+      },
+      'sneak',
+    ],
+    [
+      'template literal key with numeric literal type param preserves expanded form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type MakeNum<S, N extends number> = { readonly [K in `sneak_${N}`]?: (s: S) => void }',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & (S extends { readonly flag: true } ? MakeNum<S, 1> : {})'),
+      },
+      'sneak_1',
+    ],
+    [
+      'template literal key with boolean type param preserves expanded form keys',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type MakeBool<S, B extends boolean> = { readonly [K in `sneak_${B}`]?: (s: S) => void }',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & (S extends { readonly flag: true } ? MakeBool<S, boolean> : {})'),
+      },
+      'sneak_false',
+    ],
+    [
       'non-distributive conditional with `never` checkType takes trueType (catches real form)',
       {
         'door/index.ts': miniDoor
@@ -1427,12 +1507,14 @@ export interface AnswerScope extends Scope {
           "type RefusedOnly<K extends 'a' | 'b'> = { readonly ghost7?: K extends 'a' | 'b' ? Refused<'no'> : () => void }",
           "type ConstrainedDead<S, K extends 'a' | 'b' = S extends { readonly x: 1 } ? 'a' : 'b'> = DeadKey<K> & RefusedOnly<K>",
           "type DeadNeverInter<K, S> = { [P in (K & number) extends 'b' ? 'on' : 'ghost8']?: S }",
+          "type NumKeyExtract<S> = S extends { readonly flag: true } ? Record<Extract<keyof { readonly 0: number; readonly a: string }, '0'>, (s: S) => void> : {}",
+          "type NestedRefused<S> = { readonly a: { readonly b: { readonly ghost9?: Refused<'no'>; readonly s?: S } } }",
           'type CallsKey<S>',
         ].join('\n'),
       )
       .replace(
         '& CallsKey<S>',
-        "& CallsKey<S> & Extra<S> & OmitAll<S> & OmitAllGeneric<S> & OmitBothBranches<S> & ExcludeIdx<S> & NeverRemap<S> & NeverDist<S> & ConstrainedDead<S> & (S extends { readonly special: true } ? DeadNeverInter<'a', S> : {}) & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
+        "& CallsKey<S> & Extra<S> & OmitAll<S> & OmitAllGeneric<S> & OmitBothBranches<S> & ExcludeIdx<S> & NeverRemap<S> & NeverDist<S> & ConstrainedDead<S> & NumKeyExtract<S> & (S extends { readonly flag: true } ? { readonly ghost9?: NestedRefused<S>['a']['b']['ghost9'] } : {}) & (S extends { readonly special: true } ? DeadNeverInter<'a', S> : {}) & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
       ),
   })
   deepStrictEqual(concreteDeadBranches, [])

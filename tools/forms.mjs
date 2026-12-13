@@ -547,6 +547,19 @@ export function doorForms(root) {
       }
       return out
     }
+    if (ts.isIndexedAccessTypeNode(objNode)) {
+      const idxKeys =
+        extractStringLiterals(objNode.indexType, typeEnv, depth + 1) ??
+        extractStringLiterals(objNode.indexType, typeEnv, depth + 1, 'must')
+      if (idxKeys !== undefined) {
+        for (const k of idxKeys) {
+          for (const hit of lookupPropertyTypes(objNode.objectType, k, typeEnv, depth + 1, [], seen)) {
+            lookupPropertyTypes(hit.node, keyName, hit.env, depth + 1, out, seen)
+          }
+        }
+      }
+      return out
+    }
     if (ts.isTypeReferenceNode(objNode)) {
       if (seen.has(objNode)) return out
       const refName = ts.isIdentifier(objNode.typeName) ? objNode.typeName.text : undefined
@@ -812,39 +825,52 @@ export function doorForms(root) {
     return out
   }
 
+  const isInterfaceTarget = (target) => {
+    let cur = target
+    while (cur !== undefined && ts.isParenthesizedTypeNode(cur)) cur = cur.type
+    if (cur === undefined) return false
+    if (ts.isInterfaceDeclaration(cur)) return true
+    if (ts.isTypeReferenceNode(cur)) {
+      let sym = checker.getSymbolAtLocation(cur.typeName)
+      if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+      return Boolean(sym?.declarations?.some((decl) => ts.isInterfaceDeclaration(decl)))
+    }
+    return false
+  }
+
+  const isNonStringPropSymbol = (p) => {
+    if (String(p.escapedName).startsWith('__@')) return true
+    return (p.declarations ?? []).some(
+      (d) =>
+        'name' in d &&
+        d.name !== undefined &&
+        (ts.isNumericLiteral(d.name) || (ts.isComputedPropertyName(d.name) && !ts.isStringLiteral(d.name.expression))),
+    )
+  }
+
   const keyofKeys = (target, env, d, mode, seen = new Set(), strictStringOnly = false) => {
     if (target === undefined || d > 32) return mode === 'may' ? undefined : new Set()
     if (ts.isParenthesizedTypeNode(target)) return keyofKeys(target.type, env, d + 1, mode, seen, strictStringOnly)
     if (target.kind === ts.SyntaxKind.NeverKeyword || target.kind === ts.SyntaxKind.AnyKeyword) return undefined
     if (target.kind === ts.SyntaxKind.UnknownKeyword) return new Set()
-    if (!ts.isInterfaceDeclaration(target) && !usesTypeEnv(target, env)) {
-      let skipChecked = false
-      if (ts.isTypeReferenceNode(target)) {
-        let sym = checker.getSymbolAtLocation(target.typeName)
-        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
-        if (sym?.declarations?.some((decl) => ts.isInterfaceDeclaration(decl))) skipChecked = true
+    if (!ts.isInterfaceDeclaration(target) && !usesTypeEnv(target, env) && !isInterfaceTarget(target)) {
+      const checkedTarget = checker.getTypeFromTypeNode(target)
+      if ((checkedTarget.flags & (ts.TypeFlags.Never | ts.TypeFlags.Any)) !== 0) return undefined
+      if ((checkedTarget.flags & ts.TypeFlags.Unknown) !== 0) return new Set()
+      if ((checkedTarget.flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess)) !== 0) {
+        return mode === 'may' ? undefined : new Set()
       }
-      if (!skipChecked) {
-        const checkedTarget = checker.getTypeFromTypeNode(target)
-        if ((checkedTarget.flags & (ts.TypeFlags.Never | ts.TypeFlags.Any)) !== 0) return undefined
-        if ((checkedTarget.flags & ts.TypeFlags.Unknown) !== 0) return new Set()
-        if ((checkedTarget.flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess)) !== 0) {
-          return mode === 'may' ? undefined : new Set()
-        }
-        const infos = checker.getIndexInfosOfType(checkedTarget)
-        if (infos.some((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0)) return undefined
-        if (mode === 'may') {
-          if (strictStringOnly && infos.length > 0) return undefined
-          if (!strictStringOnly && infos.some((info) => (info.keyType.flags & NON_STRING_KEY_FLAGS) === 0)) {
-            return undefined
-          }
-        }
-        const props = checkedTarget.getProperties()
-        if (mode === 'may' && strictStringOnly && props.some((p) => String(p.escapedName).startsWith('__@'))) {
+      const infos = checker.getIndexInfosOfType(checkedTarget)
+      if (infos.some((info) => (info.keyType.flags & ts.TypeFlags.String) !== 0)) return undefined
+      if (mode === 'may') {
+        if (strictStringOnly && infos.length > 0) return undefined
+        if (!strictStringOnly && infos.some((info) => (info.keyType.flags & NON_STRING_KEY_FLAGS) === 0)) {
           return undefined
         }
-        return new Set(props.filter((p) => !String(p.escapedName).startsWith('__@')).map((p) => p.name))
       }
+      const props = checkedTarget.getProperties()
+      if (mode === 'may' && strictStringOnly && props.some(isNonStringPropSymbol)) return undefined
+      return new Set(props.filter((p) => !isNonStringPropSymbol(p)).map((p) => p.name))
     }
     if (ts.isUnionTypeNode(target)) {
       if (target.types.length === 0) return new Set()
@@ -966,6 +992,102 @@ export function doorForms(root) {
     return mode === 'may' ? undefined : new Set()
   }
 
+  const checkedToTemplateStrings = (checked, mode) => {
+    if ((checked.flags & ts.TypeFlags.Never) !== 0) return new Set()
+    if (checked.isStringLiteral()) return new Set([checked.value])
+    if (checked.isNumberLiteral()) return new Set([String(checked.value)])
+    if ((checked.flags & ts.TypeFlags.BigIntLiteral) !== 0) {
+      const val = checked.value
+      return new Set([(val.negative ? '-' : '') + val.base10Value])
+    }
+    if ((checked.flags & ts.TypeFlags.BooleanLiteral) !== 0) return new Set([checker.typeToString(checked)])
+    if ((checked.flags & ts.TypeFlags.Null) !== 0) return new Set(['null'])
+    if ((checked.flags & ts.TypeFlags.Undefined) !== 0) return new Set(['undefined'])
+    if (checked.isUnion()) {
+      const out = new Set()
+      for (const t of checked.types) {
+        const sub = checkedToTemplateStrings(t, mode)
+        if (sub === undefined) {
+          if (mode === 'may') return undefined
+          continue
+        }
+        for (const k of sub) out.add(k)
+      }
+      return out
+    }
+    return mode === 'may' ? undefined : new Set()
+  }
+
+  const extractTemplateSpanStrings = (node, typeEnv, depth, mode, seen) => {
+    if (node === undefined || depth > 32) return mode === 'may' ? undefined : new Set()
+    if (ts.isParenthesizedTypeNode(node)) return extractTemplateSpanStrings(node.type, typeEnv, depth + 1, mode, seen)
+    if (node.kind === ts.SyntaxKind.NeverKeyword) return new Set()
+    if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) return new Set([node.literal.text])
+    if (ts.isUnionTypeNode(node)) {
+      const out = new Set()
+      for (const m of node.types) {
+        const sub = extractTemplateSpanStrings(m, typeEnv, depth + 1, mode, seen)
+        if (sub === undefined) {
+          if (mode === 'may') return undefined
+          continue
+        }
+        for (const k of sub) out.add(k)
+      }
+      return out
+    }
+    if (ts.isTypeReferenceNode(node)) {
+      const refName = ts.isIdentifier(node.typeName) ? node.typeName.text : undefined
+      if (refName !== undefined && typeEnv.has(refName)) {
+        if (seen.has(node)) return mode === 'may' ? undefined : new Set()
+        const bound = typeEnv.get(refName)
+        seen.add(node)
+        try {
+          return extractTemplateSpanStrings(bound.node, bound.env, depth + 1, mode, seen)
+        } finally {
+          seen.delete(node)
+        }
+      }
+      if (usesTypeEnv(node, typeEnv)) {
+        if (seen.has(node)) return mode === 'may' ? undefined : new Set()
+        let sym = checker.getSymbolAtLocation(node.typeName)
+        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+        if (sym !== undefined && (sym.flags & ts.SymbolFlags.TypeParameter) !== 0) {
+          if (mode === 'must') return new Set()
+          const paramDecl = sym.declarations?.find((d) => ts.isTypeParameterDeclaration(d))
+          if (paramDecl?.constraint !== undefined) {
+            seen.add(node)
+            try {
+              return extractTemplateSpanStrings(paramDecl.constraint, typeEnv, depth + 1, 'may', seen)
+            } finally {
+              seen.delete(node)
+            }
+          }
+          return undefined
+        }
+        seen.add(node)
+        try {
+          for (const decl of sym?.declarations ?? []) {
+            if (ts.isTypeAliasDeclaration(decl)) {
+              return extractTemplateSpanStrings(
+                decl.type,
+                bindTypeParams(decl, node.typeArguments, typeEnv),
+                depth + 1,
+                mode,
+                seen,
+              )
+            }
+          }
+        } finally {
+          seen.delete(node)
+        }
+      }
+    }
+    if (!usesTypeEnv(node, typeEnv)) {
+      return checkedToTemplateStrings(checker.getTypeFromTypeNode(node), mode)
+    }
+    return extractStringLiterals(node, typeEnv, depth + 1, mode, seen, true)
+  }
+
   const extractStringLiterals = (
     node,
     typeEnv,
@@ -994,7 +1116,7 @@ export function doorForms(root) {
       }
       let acc = [node.head.text]
       for (const span of node.templateSpans) {
-        const spanKeys = extractStringLiterals(span.type, typeEnv, depth + 1, mode, seen, true)
+        const spanKeys = extractTemplateSpanStrings(span.type, typeEnv, depth + 1, mode, seen)
         if (spanKeys === undefined) return mode === 'may' ? undefined : new Set()
         if (spanKeys.size === 0) return new Set()
         const next = []
@@ -1070,6 +1192,9 @@ export function doorForms(root) {
       )
     }
     if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
+      if (!usesTypeEnv(node, typeEnv) && !isInterfaceTarget(node.type)) {
+        return checkedToLiterals(checker.getTypeFromTypeNode(node), mode, strictStringOnly)
+      }
       return keyofKeys(node.type, typeEnv, depth + 1, mode, seen, strictStringOnly)
     }
     if (ts.isTypeReferenceNode(node)) {
