@@ -5143,15 +5143,25 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       qB1WatcherScope.stop()
 
       // (iii-a) Stopping the mounting scope inside syncEntry during named useState must not leak a watcher on box
+      // AND must snap to the frozen kernel snapshot (not attached.view) so a co-mounted same-step restart cannot mutate it.
       mode = 'stopMount'
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 5 })
       equal(stopTarget?.active, false, `${kname}: mounting named scope was stopped mid-syncEntry`)
       equal(stoppedNamedBound.state.value.data.ver, 5, `${kname}: stopped named binding captured ver 5`)
+      // Same-step restart while reB1 stays co-mounted (updates shared mirror in place without stopping it):
+      // stoppedNamedBound must stay frozen at ver 5 (kills storing attached.view instead of readValue on mid-reading dispose).
+      mode = 'idle'
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 55 })
+      equal(
+        stoppedNamedBound.state.value.data.ver,
+        5,
+        `${kname}: named binding stopped mid-reading stays frozen at ver 5 across co-mounted same-step restart to ver 55`,
+      )
 
-      // Stop reHost/one (freezing ver 5's mirror) then restart at ver 6 (creating a new mirror and firing box watch):
+      // Stop reHost/one (freezing ver 55's mirror) then restart at ver 6 (creating a new mirror and firing box watch):
       // stoppedNamedBound must stay frozen at ver 5 (no leaked unscoped watch on attached.box).
       // (iii-b) Simultaneously test stopping a fresh handle-form scope during initial syncEntry records reHost/one (not '').
-      await rawSys.send(reHostH, { type: 'SET', show: false, ver: 5 })
+      await rawSys.send(reHostH, { type: 'SET', show: false, ver: 55 })
       mode = 'stopHandleMount'
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 6 })
       equal(stoppedHandleScope?.active, false, `${kname}: mounting handle scope was stopped mid-syncEntry`)
@@ -5570,9 +5580,9 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       )
     }
 
-    // 3e. syncEntry in reading() must advance existing readers' runs BEFORE firing their sync watchers:
-    // if an existing reader R1 was mounted while stopped, sees run 1 via another reader R2's reading(), and R1's sync
-    // watcher throws (aborting system.subscribe before it reaches seHost/one), R1 still remembers run 1.
+    // 3e. syncEntry must advance readers' runs BEFORE applyEntry fires their sync watchers:
+    // if reader R1 was mounted while stopped, sees run 1 via system.subscribe's syncEntry, and R1's sync watcher
+    // throws inside applyEntry (routed to onFault), R1 still remembers run 1 and does not send by place to run 2.
     {
       let seHeld = false
       let seCommit = 0
@@ -5631,8 +5641,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         on: { SET: (e) => ({ at: e.show ? 'on' : 'off', data: { ver: e.ver } }) },
       })
       const seH = seSys.start('seHost', seHostDef)
-      const seTop = seMount(() => seUseState('seHost'))
-      const seR1 = seMount(() => seUseState(() => seTop.got.child('one')))
+      const seR1 = seMount(() => seUseState(() => seSys.at('seHost/one')))
       let seR1Threw = false
       seR1.scope.run(() => {
         watch(
@@ -5646,20 +5655,9 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
           { flush: 'sync' },
         )
       })
-      seTop.scope.run(() => {
-        watch(
-          () => seTop.got.state.value.data.ver,
-          (ver) => {
-            // Uncaught throw from R1's sync watcher inside reading()'s syncEntry aborts reading()'s
-            // system.subscribe loop before it reaches 'seHost/one' (caught by host and routed to onFault).
-            if (ver === 1) seMount(() => seUseState('seHost/one'))
-          },
-          { flush: 'sync' },
-        )
-      })
       await seSys.send(seH, { type: 'SET', show: true, ver: 1 })
-      equal(seR1Threw, true, `${kname}: R1 observed run 1 and threw inside reading()'s syncEntry`)
-      equal(seFaults.length, 1, `${kname}: R1's uncaught throw aborted system.subscribe via onFault`)
+      equal(seR1Threw, true, `${kname}: R1 observed run 1 and threw inside syncEntry's applyEntry`)
+      equal(seFaults.length, 1, `${kname}: R1's uncaught throw surfaced via onFault`)
       equal(seR1.got.state.value?.data.ver, 1, `${kname}: R1 was shown run 1`)
       await seSys.send(seH, { type: 'SET', show: false, ver: 1 })
       equal(seR1.got.state.value, undefined, `${kname}: seHost/one stopped`)
@@ -5672,9 +5670,9 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       await startRun2P
       await staleR1P
       equal(
-        seSys.read(seTop.got.child('one'))?.data.n,
+        seSys.read(seSys.at('seHost/one'))?.data.n,
         0,
-        `${kname}: R1 remembered run 1 even though its sync watcher aborted system.subscribe (did not send by place to run 2)`,
+        `${kname}: R1 remembered run 1 even though its sync watcher threw inside applyEntry (did not send by place to run 2)`,
       )
     }
 
