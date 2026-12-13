@@ -4326,6 +4326,27 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     // 3. Moving source from A to B sends B's run (even synchronously before watcher flush) with zero tracking
     const ha = sys.start('addrA', itemDef)
     const hb = sys.start('addrB', itemDef)
+    // 3a. Initial mount onto an already-running state (no intervening publication) captures its shown run (kills initialRun = undefined)
+    const freshInitMounted = mount(() => useState('addrA'))
+    equal(freshInitMounted.got.state.value.data.n, 0, `${kname}: initial mount reads addrA without prior publication`)
+    hold()
+    const initStopP = sys.stop(ha)
+    sys.start('addrA', itemDef)
+    const initStaleP = freshInitMounted.got.send({ type: 'INC' })
+    flush()
+    await initStopP
+    await initStaleP
+    equal(
+      freshInitMounted.got.state.value.data.n,
+      0,
+      `${kname}: initial mount captures initialRun so a click before any publication cannot hit a restarted run`,
+    )
+    ok(
+      traces.some((tr) => tr.about === 'ignored' && tr.line === 'addrA: the run named for INC has ended'),
+      `${kname}: initial-mount stale click emitted ended-run trace`,
+    )
+    freshInitMounted.scope.stop()
+
     const which = ref('a')
     const trackedInSend = []
     let sendEarlyPromise
@@ -4365,6 +4386,30 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     equal(trackedInSend.length, 0, `${kname}: Bound.send on moving handle tracks zero Vue refs`)
     equal(sys.read(ha)?.data.n, 1, `${kname}: moving source to B does not send to A`)
     equal(sys.read(hb)?.data.n, 1, `${kname}: moving source to B sends B's run, never A's run paired with B`)
+
+    // 3b. Moving source to already-running C (no publication to C) captures C's run and rejects a click if C restarts behind the gate
+    const hc = sys.start('addrC', itemDef)
+    const moveC = ref('a')
+    const moveCMounted = mount(() => useState(() => (moveC.value === 'a' ? ha : hc)))
+    moveC.value = 'c'
+    equal(moveCMounted.got.state.value?.data.n, 0, `${kname}: switched to already-running C`)
+    hold()
+    const stopCP = sys.stop(hc)
+    sys.start('addrC', itemDef)
+    const staleCP = moveCMounted.got.send({ type: 'INC' })
+    flush()
+    await stopCP
+    await staleCP
+    equal(
+      sys.read(hc)?.data.n,
+      0,
+      `${kname}: moving source to already-running C names C's run rather than sending by place`,
+    )
+    ok(
+      traces.some((tr) => tr.about === 'ignored' && tr.line === 'addrC: the run named for INC has ended'),
+      `${kname}: stale click after moving source to C emitted ended-run trace`,
+    )
+    moveCMounted.scope.stop()
 
     // Disposing movedMounted and mutating `which` back to 'a' must NOT pair 'a' with 'b's run
     movedMounted.scope.stop()
