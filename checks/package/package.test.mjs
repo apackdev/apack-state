@@ -5176,6 +5176,14 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         1,
         `${kname}: handle-form stopped during initial syncEntry recorded reHost/one and its shown run`,
       )
+      // stoppedNamedBound was stopped mid-reading on ver 5 (run 5), so sending after ver 6 started must be ignored
+      // (kills dropping `if (live !== undefined) reader.run = live` on mid-reading named dispose)
+      await stoppedNamedBound.send({ type: 'INC' })
+      equal(
+        rawSys.read(reHostM.got.child('one'))?.data.n,
+        1,
+        `${kname}: named binding stopped mid-reading froze run 5 and does not send by place to run 6`,
+      )
 
       // (iii-c) Mounting named-form and handle-form bindings inside an already-inactive EffectScope leaks nothing
       // and records the target address + snapshot + shown run instead of ''
@@ -5234,6 +5242,18 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         `${kname}: handle-form whose initial source() stops its scope sends to reA, not ''`,
       )
       equal(rawSys.read(reEmptyH)?.data.n, 0, `${kname}: initial self-disposing source() leaves '' untouched`)
+      // Stop and restart reA so deadHandle, deadNamed, and selfStopBound must all fail to reach the new run
+      // (kills dropping `reader.run = live` / `nextReader.run = live` on inactive-scope and captureDisposed paths)
+      await rawSys.stop(reAH)
+      rawSys.start('reA', itemDef)
+      await deadHandle.send({ type: 'INC' })
+      await deadNamed.send({ type: 'INC' })
+      await selfStopBound.send({ type: 'INC' })
+      equal(
+        rawSys.read(reAH)?.data.n,
+        0,
+        `${kname}: inactive-scope and initial self-disposing bindings froze run 1 and do not send by place to run 2`,
+      )
 
       // (iii-d) Throwing watcher inside syncEntry during named useState
       mode = 'throwMount'
@@ -5413,14 +5433,140 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         )
       }
 
+      // (iii-h) A throwing sync watcher on an earlier address in `refs` must NOT abort `system.subscribe` for
+      // subsequent addresses in the same step: both their mirrors and their readers' runs advance, while the first
+      // thrown error is still surfaced to `onFault`.
+      {
+        let thHeld = false
+        let thCommit = 0
+        let thDurable = 0
+        const thWatchers = new Set()
+        const thStore = {
+          watermark: true,
+          step(run) {
+            let okStep = false
+            try {
+              run((fn) => fn())
+              okStep = true
+            } finally {
+              if (okStep && thHeld) thCommit += 1
+            }
+            return { kind: 'committed', commit: thCommit }
+          },
+          committed: () => thCommit,
+          durable: () => thDurable,
+          watch(w) {
+            thWatchers.add(w)
+            return () => void thWatchers.delete(w)
+          },
+        }
+        const thFlush = () => {
+          thHeld = false
+          thDurable = thCommit
+          for (const w of thWatchers) w.durable(thDurable)
+        }
+        const thFaults = []
+        const thTraces = []
+        const thSys = makeSys({
+          store: thStore,
+          clock: manualClock(),
+          onFault: (err) => void thFaults.push(err instanceof Error ? err.message : String(err)),
+          trace: (about, line) => void thTraces.push({ about, line }),
+        })
+        t.after(() => thSys.close())
+        const thApp = createApp({ render: () => null })
+        const { provide: thProvide, useState: thUseState } = vueBinding()
+        thProvide(thApp, thSys)
+        const thMount = (read) => {
+          const scope = effectScope()
+          t.after(() => scope.stop())
+          const got = scope.run(() => thApp.runWithContext(read))
+          return { got, scope }
+        }
+        const thHostDef = state()({
+          data: { show: false, ver: 0 },
+          starts: (start) => ({
+            one: start({
+              from: ['show', 'ver'],
+              args: (d) => (d.show ? { ver: d.ver } : undefined),
+              state: syncRestartChild,
+            }),
+          }),
+          on: { SET: (e) => ({ data: { show: e.show, ver: e.ver } }) },
+        })
+        const thHostH = thSys.start('thHost', thHostDef)
+        const thParent = thMount(() => thUseState('thHost'))
+        const thChild = thMount(() => thUseState(() => thParent.got.child('one')))
+        thParent.scope.run(() => {
+          watch(
+            () => thParent.got.state.value.data.ver,
+            (ver) => {
+              if (ver === 1) throw new Error('parent boom start')
+              if (ver === 3) throw new Error('parent boom restart')
+            },
+            { flush: 'sync' },
+          )
+        })
+        // Repro 1: Step 1 starts thHost/one (run 1) while parent sync watcher throws.
+        // thChild must still learn run 1 so after stop + gated restart, its click does NOT send by place to run 2.
+        await thSys.send(thHostH, { type: 'SET', show: true, ver: 1 })
+        equal(thFaults, ['parent boom start'], `${kname}: throwing parent watcher surfaced via onFault`)
+        equal(
+          thChild.got.state.value?.data,
+          { ver: 1, n: 0 },
+          `${kname}: sibling child mirror still synced after earlier watcher threw`,
+        )
+        await thSys.send(thHostH, { type: 'SET', show: false, ver: 1 })
+        thHeld = true
+        const startRun2P = thSys.send(thHostH, { type: 'SET', show: true, ver: 2 })
+        const staleRun1P = thChild.got.send({ type: 'INC' })
+        thFlush()
+        await startRun2P
+        await staleRun1P
+        equal(
+          thChild.got.state.value?.data,
+          { ver: 2, n: 0 },
+          `${kname}: sibling child remembered run 1 despite parent watcher throw (did not send by place to run 2)`,
+        )
+        // Repro 2: Restart thHost/one (run 2 -> run 3) while parent sync watcher throws.
+        // thChild must show run 3 (never left displaying run 2 while Bound.send hits run 3).
+        await thSys.send(thHostH, { type: 'SET', show: true, ver: 3 })
+        equal(
+          thFaults,
+          ['parent boom start', 'parent boom restart'],
+          `${kname}: second parent watcher throw surfaced via onFault`,
+        )
+        equal(
+          thChild.got.state.value?.data,
+          { ver: 3, n: 0 },
+          `${kname}: sibling child mirror synced to run 3 despite parent watcher throw`,
+        )
+        await thChild.got.send({ type: 'INC' })
+        equal(
+          thChild.got.state.value?.data,
+          { ver: 3, n: 1 },
+          `${kname}: sibling child send hits run 3 matching its displayed run 3 snapshot`,
+        )
+        equal(
+          thTraces.filter((tr) => tr.about === 'ignored').map((tr) => tr.line),
+          ['thHost/one: the run named for INC has ended'],
+          `${kname}: only the stale run-1 click emitted ended-run trace`,
+        )
+      }
+
       reB1.scope.stop()
       reHostM.scope.stop()
       equal(activeSubs, 0, `${kname}: zero leaked system subscriptions after all re-entrancy/dispose/throw scenarios`)
       equal(reDefects, [], `${kname}: zero defects in re-entrancy scenarios`)
       equal(
-        reTraces.filter((tr) => tr.about === 'ignored'),
-        [],
-        `${kname}: zero ended-run traces in re-entrancy scenarios`,
+        reTraces.filter((tr) => tr.about === 'ignored').map((tr) => tr.line),
+        [
+          'reHost/one: the run named for INC has ended',
+          'reA: the run named for INC has ended',
+          'reA: the run named for INC has ended',
+          'reA: the run named for INC has ended',
+        ],
+        `${kname}: ended-run traces emitted only for the 4 stale disposed-mount sends`,
       )
     }
 

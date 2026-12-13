@@ -542,11 +542,21 @@ const reading = (
   if (all === undefined) {
     const at: Boxes['at'] = new Map()
     const stop = system.subscribe((refs) => {
+      let firstError: unknown
+      let hasError = false
       for (const changed of refs) {
         const found = at.get(changed)
         if (found === undefined) continue
-        syncEntry(system, found, changed)
+        try {
+          syncEntry(system, found, changed)
+        } catch (error) {
+          if (!hasError) {
+            firstError = error
+            hasError = true
+          }
+        }
       }
+      if (hasError) throw firstError
     })
     all = { at, stop }
     boxes.set(system, all)
@@ -648,10 +658,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         const attached = reading(system, ref, reader)
         if (disposed) {
           attached.done()
-          const liveNow = readValue(system, ref)
-          const live = liveNow === undefined ? undefined : shownRun(system, { ref })
-          if (live !== undefined) reader.run = live
-          last = shallowRef<Value | undefined>(liveNow)
+          last = shallowRef<Value | undefined>(readValue(system, ref))
         } else {
           // A component that is being taken down still reads what it last drew. Use `view` (plain field, not
           // `box.value`) so calling `useState(name)` inside an active effect never tracks `box`.
