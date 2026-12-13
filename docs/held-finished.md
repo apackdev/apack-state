@@ -59,30 +59,39 @@ export interface Hold {
     report a defect, create the `HoldEntry` in `status: 'failed'` (with `failure` set and `hasArgs: false`), record
     `hold.id` in `Working.enteredHolds`, and emit `{ kind: 'dropHold', hold: id, reason: 'failed', failure }` so `use`
     rejects with `HOLD_FAILED` rather than `HOLD_UNKNOWN` and a later valid data change can recover the hold.
-  - Inside the `drain` / `reconcile` loop of a step (`reference/index.ts:3426-3432`): reconcile a hold ONLY when any
-    field of `visible(r, depth)` (`reference/index.ts:849-854, 1080`, the frozen view of fields declared at depths
-    `0..depth` that `hold.args` actually receives) differs by `Object.is` from `hold.lastVisible` (persisted on
-    `HoldEntry` in `Cfg` and updated whenever `hold.args(visible(r, depth))` is evaluated, matching `Decl.values` at
+  - **After the `drain` / `reconcile` loop quiesces** (`reference/index.ts:3426-3432`, once no further handlers or
+    `starts`/`follows`/`loads` changes remain — hold reconciliation is pure and never queues handlers or mutates state
+    data, so running it once after the loop avoids multi-iteration hold transitions in a single step): reconcile a hold
+    ONLY when any field of `visible(r, depth)` (`reference/index.ts:849-854, 1080`, the frozen view of fields declared
+    at depths `0..depth` that `hold.args` actually receives) differs by `Object.is` from `hold.lastVisible` (persisted
+    on `HoldEntry` in `Cfg` and updated whenever `hold.args(visible(r, depth))` is evaluated, matching `Decl.values` at
     `reference/index.ts:267, 2729-2730`). Comparing visible fields solves three problems at once:
     1. **Compound states:** entering a child state or editing child-only fields below `depth` replaces `r.data` without
        changing any key in `visible(r, depth)`, so `hold.args` is never double-evaluated on `start` or re-run on
        child-only steps.
     2. **Budget-halted steps (`w.halted === true`):** if step 1 mutates a visible field and hits `limits.budget` before
-       `reconcile` runs (`reference/index.ts:3430`), `hold.lastVisible` still holds the pre-step visible values, so
-       step 2 sees the difference and finishes the owed hold reconciliation (matching `starts`/`follows`/`loads`).
-    3. **Throwing `args` (`reconcile.args-that-throw`):** once `reconcile` evaluates a throwing or non-plain
+       hold reconciliation runs (`reference/index.ts:3430`), `hold.lastVisible` still holds the pre-step visible
+       values, so step 2 sees the difference and finishes the owed hold reconciliation (matching
+       `starts`/`follows`/`loads`).
+    3. **Throwing `args` (`reconcile.args-that-throw`):** once hold reconciliation evaluates a throwing or non-plain
        `args(visible(r, depth))`, it updates `hold.lastVisible`, reports one defect, and leaves the hold's existing
        status and `args` untouched — so subsequent unrelated or child-only steps never re-throw or spam defects.
   - Compare `nextArgs` against the hold's current target (`hasPending ? pendingArgs : args` when `hasArgs`, otherwise
     always changed) using the kernel's structural equality `same`.
-- **Same-step `launch` vs hold-reconciliation ordering:** Because `enter()`, `dispatch()`, and `launchAnswer()` emit
-  `launch` outputs before the post-`drain` `reconcile` loop (`reference/index.ts:1175, 1449, 2015, 3426-3432`) and
-  `host/`'s default `direct` `Calls` runs `work` synchronously inside `act(launch)` (`host/index.ts:468-475,
-  1061-1064`), `host/` applies all hold-state transitions (`acquire` creation/`'acquiring'`, `reacquireHold`, `release`
-  transition to `'reacquiring'`/`'releasing'`, `dropHold`) for a step's output batch before invoking
-  `calls('work', ...)` on any `launch` in that same batch. Kernel output order stays unchanged while synchronous `use()`
-  on a same-step `launch` always observes the step's post-reconcile `Holding.state` (e.g. seeing recovery from
-  `'failed'` or queueing on `'reacquiring'`).
+- **Same-step `launch` vs hold-reconciliation ordering (two-pass host dispatch):** Because `enter()`, `dispatch()`, and
+  `launchAnswer()` emit `launch` outputs before post-loop hold reconciliation (`reference/index.ts:1175, 1449, 2015,
+  3426-3432`) and `host/`'s default `direct` `Calls` runs `work` synchronously inside `act(launch)`
+  (`host/index.ts:468-475, 1061-1064`), `host/` dispatches each step's output batch in two strict passes:
+  - **Pass 1 (sole state-transition pass):** walks the step's outputs in order to create/update `Holding.state` for
+    `acquire` (`'acquiring'`), `reacquireHold` (`'reacquiring'`), `release` (`'reacquiring'` or `'releasing'`), and
+    `dropHold` (`'failed'`, `'left'`, or `'releasing'` if this batch or an earlier step started/queued a release for
+    `hold`), rejecting `waiters` on terminal transitions.
+  - **Pass 2 (execution pass, never mutates `Holding.state`):** walks the step's outputs in order to invoke `calls`
+    (`work`, `acquire`, `update`, `release`), abort signals, arm timers, and run the `dropHold('leave')`
+    immediate-deletion check once Pass 2 completes.
+  Kernel output order stays unchanged, Pass 2 can never clobber a later same-batch transition (such as
+  `[dropHold(h, 'failed'), launch(w), acquire(h, gen=2)]` when `entered` repairs an entry-failed `args`), and
+  synchronous `use()` on a same-step `launch` always observes the step's final `Holding.state`.
 - **Same-step mutations, `run()` rollback, and `step.withdraws-what-it-ends`.** `Working` (ephemeral to `step()`,
   never in `Cfg`) tracks four rollback-safe records — represented as append-only arrays truncated by saved length inside
   `run()`'s rollback boundary (`reference/index.ts:1861-1915`, matching `w.withdrawn`) so a rolled-back handler that
@@ -208,13 +217,21 @@ are released in acquisition order.
    - `acquiring` clears `hasPending` and settles to `held` on `acquired(ok)` (no `updateHold`, no `declared.acquired`),
      or to `failed` on `acquired(failed)` (raising a defect only when `declared.failed === undefined`, matching
      `reference/index.ts:2490`).
-   - `updating` clears `hasPending`/`updateId`/`updateAborted` and settles to `held` on `updated` (no replacement
-     `updateHold`, no `declared.failed`).
+   - `updating` on `updated`:
+     - if `updateAborted && outcome.failure?.timedOut`: reports the timeout defect, clears `updateId`/`updateAborted`,
+       transitions to `reacquiring-release`, and emits `release(hold, gen, fn, reason: 'reacquire')` (settling via the
+       `reacquiring-release` rule below so a wedged handle is not left marked `held`);
+     - if `!updateAborted && !outcome.ok && declared.failed === undefined`: raises the unhandled-failure defect
+       (`work.unhandled-failure-is-a-defect`, matching `acquiring` and `reference/index.ts:2490`) before settling to
+       `held`;
+     - otherwise clears `hasPending`/`updateId`/`updateAborted` and settles to `held` (no replacement `updateHold`, no
+       `declared.failed`).
    - `reacquiring-abort` emits `release(gen, reason: 'reacquire')` -> `reacquiring-release` on `acquired(ok)`, or clears
      `hasPending` and moves to `failed` + `dropHold(hold, 'failed', failure)` on `acquired(failed)`.
-   - `reacquiring-release` on `released` (`ok` or failed) sets `args = pendingArgs`, `hasArgs = true`, clears
-     `hasPending`, moves to `failed`, and emits `dropHold(hold, 'failed', failure)` so `kernel.idle` becomes `true` and
-     a subsequent `stop()` completes cleanly.
+   - `reacquiring-release` on `released` (`ok` or failed) reports the release failure/timeout defect when `!outcome.ok`
+     (`work.unhandled-failure-is-a-defect`, `reference/index.ts:2530-2531`), sets `args = pendingArgs`,
+     `hasArgs = true`, clears `hasPending`, moves to `failed`, and emits `dropHold(hold, 'failed', failure)` so
+     `kernel.idle` becomes `true` and a subsequent `stop()` completes cleanly.
 5. **Durability gate.** `updateHold`, `reacquireHold`, `dropHold` and `dropWork` are kernel outputs and wait at the
    durability gate like `acquire` and `release`.
 
@@ -307,25 +324,25 @@ internally.
 
 When the host receives `{ kind: 'release', hold, gen, fn, reason }`:
 
-1. **Transition `Holding.state`:**
+1. **Transition `Holding.state` (in Pass 1 of the step's batch):**
    - If `reason === 'leave'`: set `Holding.state = 'releasing'` (terminal), reject any remaining `waiters` with
      `HOLD_LEFT`, and refuse all future `use` calls with `HOLD_LEFT`.
    - If `reason === 'reacquire'`: set `Holding.state = 'reacquiring'` so future `use` calls queue in `waiters` for
-     `gen + 1` instead of borrowing the departing `gen`. (If `dropHold(hold, 'leave')` arrives while this `release` is
-     still running, transition `Holding.state` from `'reacquiring'` to `'releasing'` and reject all queued `waiters`
-     with `HOLD_LEFT`.)
-2. **Abort active borrows on `gen`:** abort the `borrowSignal` of every `Borrow` in `Holding.borrows`. (On state exit,
-   the work's own `signal` was also aborted in the same step; aborting `borrowSignal` notifies borrowers on re-acquire
-   while the state stays active too.)
-3. **Wait for borrows, then release:**
+     `gen + 1` instead of borrowing the departing `gen`. (If `dropHold(hold, 'leave')` arrives later while this
+     `release` is still running, Pass 1 transitions `Holding.state` from `'reacquiring'` to `'releasing'` and rejects
+     all queued `waiters` with `HOLD_LEFT`.)
+2. **Abort active borrows on `gen` (in Pass 2):** abort the `borrowSignal` of every `Borrow` in `Holding.borrows`. (On
+   state exit, the work's own `signal` was also aborted in the same step; aborting `borrowSignal` notifies borrowers on
+   re-acquire while the state stays active too.)
+3. **Wait for borrows, then release (in Pass 2):**
    - If `Holding.borrows.size === 0`, set `releaseStarted = true` and invoke `fn(kept)` immediately.
    - If `Holding.borrows.size > 0`, set `releaseQueued = true` and defer invoking `fn(kept)` until the last active
      borrow's `finally` runs (which clears `releaseQueued` and sets `releaseStarted = true`), bounded by
      `borrowTimeoutMs` (section 4.2).
-4. **Host deletion rule on `dropHold(hold, 'leave')`:** When `dropHold(hold, 'leave')` arrives, the host sets
-   `Holding.state` to `'releasing'` (if `releaseStarted || releaseQueued`) or `'left'` (otherwise) and rejects all
-   queued `waiters` with `HOLD_LEFT`. It deletes `Holding` immediately **only** when
-   `!hasKept && acquiringGen === undefined && updateInFlight === undefined && !releaseStarted && !releaseQueued`;
+4. **Host deletion rule on `dropHold(hold, 'leave')`:** In Pass 1, the host sets `Holding.state` to `'releasing'` (if
+   `releaseStarted || releaseQueued` or this batch initiates a `release` for `hold`) or `'left'` (otherwise) and
+   rejects all queued `waiters` with `HOLD_LEFT`. After Pass 2 completes, it deletes `Holding` immediately **only**
+   when `!hasKept && acquiringGen === undefined && updateInFlight === undefined && !releaseStarted && !releaseQueued`;
    otherwise it retains `Holding` until the in-flight operation or gated `release` finishes (preventing watermark races
    where `acquire`/`update` settled before the leaving commit left the gate).
 5. **Host tracks borrows, not the kernel.** Keeping `borrows` in `host/` avoids two store-committed kernel steps on
@@ -605,10 +622,11 @@ interface Holding {
 
 - Every non-plain object (`kept`, `Aborts` controllers, waiter closures, timer cancel handles) lives exclusively in
   `host/`'s `holdings: Map<number, Holding>`, outside `Cfg` and outside every snapshot.
-- In `host/`'s `go` dispatch loop, hold-lifecycle state transitions (`acquire` creation/`'acquiring'`, `reacquireHold`,
-  `release` transition to `'reacquiring'`/`'releasing'`, `dropHold`) for a step's output batch are applied before
-  invoking `calls('work', ...)` for any `launch` in that same batch so synchronous `direct` `Calls` never observe a
-  pre-reconcile `Holding.state`.
+- In `host/`'s `go` dispatch loop, Pass 1 is the sole pass that creates/updates `Holding.state` and rejects `waiters`
+  for a step's output batch (`acquire`, `reacquireHold`, `release`, `dropHold`), while Pass 2 never mutates
+  `Holding.state` and executes `calls` (`work`, `acquire`, `update`, `release`), signal aborts, timers, and post-pass
+  `dropHold('leave')` deletion checks — ensuring synchronous `direct` `Calls` always observe the step's final
+  `Holding.state` without Pass 2 clobbering later same-batch transitions.
 - `live` event-reporting checks match the exact `(hold, gen)` pair so stale callbacks from `gen - 1` cannot report
   under `gen`.
 - **`Calls` port (`host/index.ts:94-99`) and `sim/index.ts:27`:** `Calls` widens its `what` parameter from
