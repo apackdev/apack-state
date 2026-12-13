@@ -1086,9 +1086,15 @@ export const CLAIMS = [
   },
   {
     id: 'door.draft-edits',
-    says: 'Wherever a handler gives a change it may give an edit of a draft instead, `{ data: (draft) => { … } }`, alone or with a move into a state that needs nothing given. The door copies the plain parts of the data, runs the edit and gives the kernel the fields it changed, each sharing every part the edit did not touch with the value it had, at any depth and without the stack. An edit that gives something back or removes a field fails its handler. A draft’s fields are typed writable, so a list that was read, which is not, is not assigned into one, though it may be given as a field’s value beside it: a change takes what was read. An object that was read may be assigned, as a read-only object goes wherever a writable one does; it is frozen, so changing it in that edit fails the handler, and a later edit is handed a copy.',
-    from: `${API}, data`,
+    says: 'Wherever a handler gives a change it may give an edit of a draft instead, `{ data: (draft) => { … } }`, alone or with a move into a state that needs nothing given. The door presents the plain parts of the data as lazy per-path copy-on-write drafts, runs the edit and gives the kernel the fields it changed, each sharing every part the edit did not touch with the value it had, at any depth and without the stack. A value reached twice is a value, not a cell: an edit through one place changes that place alone and leaves the other place as it was (matching a tree-copied plain model by value). An edit that gives something back or removes a field fails its handler. A draft’s fields are typed writable, so a list that was read, which is not, is not assigned into one, though it may be given as a field’s value beside it: a change takes what was read. An object that was read may be assigned, as a read-only object goes wherever a writable one does; it is frozen, so changing it in that edit fails the handler, and a later edit is handed a copy.',
+    from: `${API}, data; held-at-the-edge RFC §7, decision 4`,
     needs: { ...TYPES, exemplar: 2 },
+  },
+  {
+    id: 'door.draft-cost-follows-touched',
+    says: 'A nested edit by draft finishes from the paths written and walks only touched nodes and freshly written values, never untouched subtrees: editing a nested field beside 100 and beside 100,000 untouched objects takes less than three times as long at the larger size and touches zero untouched sibling subtrees, while agreeing by value with a tree-copied plain model across seeded shared graphs.',
+    from: 'held-at-the-edge RFC §7, appendix A.5, decision 4; execution plan, row 10',
+    needs: { package: 5 },
   },
   {
     id: 'door.short-hold',
@@ -1374,6 +1380,18 @@ export const CLAIMS = [
     id: 'package.defects-are-loud',
     says: 'A system made through the package with no `onDefect` reports each defect with one `console.error` call carrying its message, its ref where it has one and its error where it has one, and with no `onFault` reports each fault with one `console.warn` call carrying what was called and the error; a given `onDefect` or `onFault` is the only thing called, and a sink that throws is itself reported. `send` settles when the step has left and does not reject because a handler threw. `defectGuard({ expects })` and `fromEvents({ expects })` ignore defects `expects` returns `true` for and fail on any other.',
     from: 'held-at-the-edge RFC §5.4',
+    needs: PACKAGE,
+  },
+  {
+    id: 'package.address-matched-by-depth',
+    says: 'Matching a changed address against started roots and checking whether an address could ever have run look up prefixes by the address’s depth rather than scanning every root ever started, keeping what runs apart from what ran: sending to one root beside 100 and beside 10,000 stopped roots takes less than three times as long at the larger size.',
+    from: 'held-at-the-edge RFC §7, appendix A.4; execution plan, row 10',
+    needs: PACKAGE,
+  },
+  {
+    id: 'package.peer-check-by-name',
+    says: 'Checking whether a state’s address collides with a peer declared by another running state looks up by peer name and cleans up its reverse index when states stop, rather than scanning every state ever listed: starting a child beside 100 and beside 10,000 other children takes less than three times as long at the larger size.',
+    from: 'held-at-the-edge RFC §7; execution plan, row 10',
     needs: PACKAGE,
   },
 

@@ -2,25 +2,29 @@
 // that returns `{ data: (draft) => { draft.list.push(item) } }` returns, by the time the kernel sees it, the fields
 // the edit changed, written as the plain change every handler gives.
 //
-// Edits run over lazy copy-on-write proxies so untouched subtrees are never copied. Every object has one canonical
-// identity (`orig` for values from `data`, or the object itself for fresh values created by the edit), and finalization
-// allocates at most one output object per canonical identity — preserving shared references and cycles by construction.
-// Every traversal uses an explicit work list and never the call stack, so data is as deep as it is.
+// Under Decision 4 (acyclic plain values; a value reached twice is a value, not a cell), each accessed path gets its
+// own lazy copy-on-write proxy node. Untouched subtrees are never opened, copied, or walked: finalization walks only
+// mutated nodes, their attached ancestor chains to the root, and freshly written plain values — O(depth + touched).
+// Every traversal uses explicit loops and work lists, never the call stack, so data is as deep as it is.
 
 type Table = Record<PropertyKey, unknown>
 
-interface DraftState {
+interface DraftNode {
   readonly orig: object
+  readonly parent: DraftNode | undefined
+  readonly keyInParent: PropertyKey | undefined
   readonly shell: Table
+  proxy: object
+  children: Map<PropertyKey, DraftNode> | undefined
   copy: Table | undefined
   written: Set<PropertyKey> | undefined
-  proxy: object
+  dirtyChildren: Map<PropertyKey, DraftNode> | undefined
 }
 
 const isPlain = (value: unknown): value is object => {
   if (typeof value !== 'object' || value === null) return false
   const proto: unknown = Object.getPrototypeOf(value)
-  return proto === null || proto === Object.prototype || Array.isArray(value)
+  return proto === null || proto === Object.prototype || (Array.isArray(value) && proto === Array.prototype)
 }
 
 /** An empty value of the kind `of` is: an array of its length, every place a hole, or an object with its prototype. */
@@ -46,457 +50,480 @@ const ownValues = (of: object): readonly (readonly [PropertyKey, unknown, boolea
 const put = (on: Table, key: PropertyKey, value: unknown, enumerable: boolean): void =>
   void Object.defineProperty(on, key, { value, writable: true, enumerable, configurable: true })
 
-/**
- * Among materialized copies in `dirty`, returns the canonical `orig` -> `copy` map of those that actually differ
- * from their originals, comparing child references by canonical identity `canon`. Handles cycles and reverted edits.
- */
-const changedCopies = (dirty: ReadonlySet<DraftState>, canon: (value: unknown) => unknown): Map<object, Table> => {
-  const byOrig = new Map<object, Table>()
-  for (const state of dirty) byOrig.set(state.orig, state.copy as Table)
-
-  const same = new Map<object, boolean>()
-  const holdsTheSame = (orig: object, copy: Table): boolean => {
-    if (Object.getPrototypeOf(copy) !== Object.getPrototypeOf(orig)) return false
-    if (Array.isArray(copy) && copy.length !== (orig as readonly unknown[]).length) return false
-    const keys = Reflect.ownKeys(copy).filter((key) => !(Array.isArray(copy) && key === 'length'))
-    const before = ownValues(orig)
-    if (keys.length !== before.length) return false
-    for (const [key, value, enumerable] of before) {
-      const now = Reflect.getOwnPropertyDescriptor(copy, key)
-      if (now === undefined || !('value' in now) || now.enumerable !== enumerable) return false
-      const held = canon(now.value)
-      if (Object.is(held, value)) {
-        if (typeof held === 'object' && held !== null && same.get(held) === false) return false
-        continue
-      }
-      return false
-    }
-    return true
-  }
-
-  const holders = new Map<object, Set<object>>()
-  for (const [orig, copy] of byOrig) {
-    same.set(orig, true)
-    for (const key of Reflect.ownKeys(copy)) {
-      if (Array.isArray(copy) && key === 'length') continue
-      const desc = Reflect.getOwnPropertyDescriptor(copy, key)
-      if (desc === undefined || !('value' in desc)) continue
-      const child = canon(desc.value)
-      if (typeof child !== 'object' || child === null || !byOrig.has(child)) continue
-      let of = holders.get(child)
-      if (of === undefined) {
-        of = new Set()
-        holders.set(child, of)
-      }
-      of.add(orig)
-    }
-  }
-
-  const left: object[] = [...byOrig.keys()]
-  for (let orig = left.pop(); orig !== undefined; orig = left.pop()) {
-    if (same.get(orig) === false || holdsTheSame(orig, byOrig.get(orig) as Table)) continue
-    same.set(orig, false)
-    for (const holder of holders.get(orig) ?? []) if (same.get(holder) === true) left.push(holder)
-  }
-
-  const kept = new Map<object, Table>()
-  for (const [orig, copy] of byOrig) {
-    if (same.get(orig) === false) kept.set(orig, copy)
-  }
-  return kept
+/** Whether `child` still occupies its original slot on `parent` (not overwritten, deleted, or truncated away). */
+const isAttached = (child: DraftNode): boolean => {
+  const parent = child.parent
+  const key = child.keyInParent
+  if (parent === undefined || key === undefined) return false
+  if (parent.copy === undefined) return true
+  return !parent.written!.has(key) && Object.hasOwn(parent.copy, key)
 }
 
 /** Whether `obj` has any non-configurable, non-writable own data property whose value needs substitution. */
-const hasLockedMappedField = (obj: object, resolve: (value: unknown) => unknown): boolean => {
+const hasLockedMappedField = (
+  obj: object,
+  attachedChanged: ReadonlyMap<PropertyKey, DraftNode> | undefined,
+  written: ReadonlySet<PropertyKey> | undefined,
+  needsMap: (value: unknown) => boolean,
+): boolean => {
   for (const key of Reflect.ownKeys(obj)) {
     if (Array.isArray(obj) && key === 'length') continue
     const desc = Reflect.getOwnPropertyDescriptor(obj, key)
     if (desc === undefined || !('value' in desc)) continue
-    if (!desc.writable && !desc.configurable && !Object.is(desc.value, resolve(desc.value))) return true
+    if (desc.writable || desc.configurable) continue
+    if (written !== undefined && !written.has(key) && attachedChanged?.has(key)) return true
+    if (needsMap(desc.value)) return true
   }
   return false
 }
 
 /**
- * Runs `edit` on a lazy copy-on-write proxy of `data` and gives the fields it changed, each sharing what it did not
- * change with the value it had. An edit changes its draft and gives nothing back. One that gives something, or removes
- * a field, throws: a field is set and never removed.
+ * Runs `edit` on a lazy per-path copy-on-write proxy of `data` and gives the fields it changed, each sharing what it
+ * did not change with the value it had. A value reached twice edits one place alone (Decision 4). An edit changes its
+ * draft and gives nothing back. One that gives something, or removes a field, throws: a field is set and never removed.
  */
 export const edited = (data: object, edit: (draft: unknown) => unknown): Table => {
   const rootOwn = ownValues(data)
-  const byOrig = new Map<object, DraftState>()
-  const byProxy = new WeakMap<object, DraftState>()
-  const byCopy = new WeakMap<object, DraftState>()
-  const dirty = new Set<DraftState>()
+  const byProxy = new WeakMap<object, DraftNode>()
+  const mutatedNodes = new Set<DraftNode>()
 
-  const canon = (value: unknown): unknown => {
-    if (typeof value !== 'object' || value === null) return value
-    const state = byProxy.get(value) ?? byCopy.get(value)
-    return state === undefined ? value : state.orig
-  }
-
-  const materialize = (state: DraftState): Table => {
-    if (state.copy !== undefined) return state.copy
-    const copy = state.shell
-    if (Array.isArray(state.orig)) (copy as unknown as unknown[]).length = state.orig.length
-    for (const [key, value, enumerable] of ownValues(state.orig)) put(copy, key, value, enumerable)
-    state.copy = copy
-    state.written = new Set()
-    byCopy.set(copy, state)
-    dirty.add(state)
+  const materialize = (node: DraftNode): Table => {
+    if (node.copy !== undefined) return node.copy
+    const copy = node.shell
+    if (Array.isArray(node.orig)) (copy as unknown as unknown[]).length = node.orig.length
+    for (const [key, value, enumerable] of ownValues(node.orig)) put(copy, key, value, enumerable)
+    node.copy = copy
+    node.written = new Set()
+    mutatedNodes.add(node)
     return copy
   }
 
-  const wrap = (orig: object): object => {
-    const existing = byOrig.get(orig)
-    if (existing !== undefined) return existing.proxy
+  const wrap = (orig: object, parent: DraftNode | undefined, keyInParent: PropertyKey | undefined): DraftNode => {
     const shell = (Array.isArray(orig) ? [] : Object.create(Object.getPrototypeOf(orig) as object | null)) as Table
-    const state: DraftState = { orig, shell, copy: undefined, written: undefined, proxy: shell }
+    const node: DraftNode = {
+      orig,
+      parent,
+      keyInParent,
+      shell,
+      proxy: shell,
+      children: undefined,
+      copy: undefined,
+      written: undefined,
+      dirtyChildren: undefined,
+    }
+
+    const childProxy = (prop: PropertyKey, raw: object): object => {
+      let children = node.children
+      if (children === undefined) {
+        children = new Map()
+        node.children = children
+      }
+      let child = children.get(prop)
+      if (child === undefined) {
+        child = wrap(raw, node, prop)
+        children.set(prop, child)
+      }
+      return child.proxy
+    }
+
     const proxy = new Proxy(shell, {
       get(_target, prop, receiver) {
-        const source = state.copy ?? state.orig
+        const source = node.copy ?? node.orig
         const desc = Reflect.getOwnPropertyDescriptor(source, prop)
         if (desc === undefined) return Reflect.get(source, prop, receiver)
         if (!('value' in desc)) {
-          if (state.copy === undefined) {
+          if (node.copy === undefined) {
             throw new TypeError(`a draft reads ${String(prop)} through a getter, so it is no value to copy`)
           }
           return Reflect.get(source, prop, receiver)
         }
         const value: unknown = desc.value
-        if (state.copy !== undefined && (state.written?.has(prop) || (!desc.configurable && !desc.writable))) {
+        if (node.copy !== undefined && (node.written?.has(prop) || (!desc.configurable && !desc.writable))) {
           return value
         }
-        return isPlain(value) ? wrap(value) : value
+        return isPlain(value) ? childProxy(prop, value) : value
       },
       has(_target, prop) {
-        return Reflect.has(state.copy ?? state.orig, prop)
+        return Reflect.has(node.copy ?? node.orig, prop)
       },
       ownKeys() {
-        return Reflect.ownKeys(state.copy ?? state.orig)
+        return Reflect.ownKeys(node.copy ?? node.orig)
       },
       getOwnPropertyDescriptor(target, prop) {
-        const source = state.copy ?? state.orig
+        const source = node.copy ?? node.orig
         const desc = Reflect.getOwnPropertyDescriptor(source, prop)
         if (desc === undefined) return undefined
         if (Array.isArray(source) && prop === 'length') {
-          if (state.copy === undefined) (target as unknown as unknown[]).length = source.length
+          if (node.copy === undefined) (target as unknown as unknown[]).length = source.length
           return desc
         }
         if (!('value' in desc)) {
-          if (state.copy === undefined) {
+          if (node.copy === undefined) {
             throw new TypeError(`a draft reads ${String(prop)} through a getter, so it is no value to copy`)
           }
-          return state.copy !== undefined ? desc : { ...desc, configurable: true }
+          return desc
         }
         const raw: unknown = desc.value
-        if (state.copy !== undefined) {
-          if (state.written?.has(prop) || (!desc.configurable && !desc.writable)) return desc
-          return { ...desc, value: isPlain(raw) ? wrap(raw) : raw }
+        if (node.copy !== undefined) {
+          if (node.written?.has(prop) || (!desc.configurable && !desc.writable)) return desc
+          return { ...desc, value: isPlain(raw) ? childProxy(prop, raw) : raw }
         }
         return {
-          value: isPlain(raw) ? wrap(raw) : raw,
+          value: isPlain(raw) ? childProxy(prop, raw) : raw,
           writable: true,
           enumerable: desc.enumerable === true,
           configurable: true,
         }
       },
       set(_target, prop, value) {
-        const copy = materialize(state)
+        const copy = materialize(node)
         const ok = Reflect.set(copy, prop, value)
-        if (ok) state.written?.add(prop)
+        if (ok) node.written?.add(prop)
         return ok
       },
       deleteProperty(_target, prop) {
-        const copy = materialize(state)
-        state.written?.add(prop)
+        const copy = materialize(node)
+        node.written?.add(prop)
         return Reflect.deleteProperty(copy, prop)
       },
       defineProperty(_target, prop, descriptor) {
-        const copy = materialize(state)
+        const copy = materialize(node)
+        // If locking an existing unwrapped plain child without replacing its value, wrap it first so subsequent
+        // reads through the proxy still yield a draft node (matching the tree-copied plain model and Proxy invariants).
+        if (
+          descriptor.configurable === false &&
+          !('value' in descriptor) &&
+          !('get' in descriptor) &&
+          !('set' in descriptor) &&
+          !node.written?.has(prop)
+        ) {
+          const existing = Reflect.getOwnPropertyDescriptor(copy, prop)
+          if (existing !== undefined && 'value' in existing && existing.writable === true && isPlain(existing.value)) {
+            copy[prop] = childProxy(prop, existing.value)
+            node.written?.add(prop)
+          }
+        }
         const ok = Reflect.defineProperty(copy, prop, descriptor)
-        if (ok && ('value' in descriptor || 'get' in descriptor || 'set' in descriptor)) state.written?.add(prop)
+        if (ok && ('value' in descriptor || 'get' in descriptor || 'set' in descriptor)) node.written?.add(prop)
         return ok
       },
       getPrototypeOf() {
-        return Reflect.getPrototypeOf(state.copy ?? state.orig)
+        return Reflect.getPrototypeOf(node.copy ?? node.orig)
       },
       setPrototypeOf(_target, proto) {
-        const copy = materialize(state)
+        const copy = materialize(node)
         return Reflect.setPrototypeOf(copy, proto)
       },
       preventExtensions(target) {
-        const copy = materialize(state)
+        const copy = materialize(node)
         // Wrap plain unwrapped children in place before locking extensibility so subsequent reads keep Proxy invariants
         for (const key of Reflect.ownKeys(copy)) {
           if (Array.isArray(copy) && key === 'length') continue
-          if (state.written?.has(key)) continue
+          if (node.written?.has(key)) continue
           const desc = Reflect.getOwnPropertyDescriptor(copy, key)
           if (desc === undefined || !('value' in desc) || desc.writable !== true) continue
           if (isPlain(desc.value)) {
-            copy[key] = wrap(desc.value)
-            state.written?.add(key)
+            copy[key] = childProxy(key, desc.value)
+            node.written?.add(key)
           }
         }
         return Reflect.preventExtensions(target)
       },
     })
-    state.proxy = proxy
-    byOrig.set(orig, state)
-    byProxy.set(proxy, state)
-    return proxy
+    node.proxy = proxy
+    byProxy.set(proxy, node)
+    return node
   }
 
-  const rootProxy = wrap(data)
-  const gave = edit(rootProxy)
+  const rootNode = wrap(data, undefined, undefined)
+  const gave = edit(rootNode.proxy)
   if (gave !== undefined) {
     throw new TypeError('a draft is changed in place, and what changes it gives nothing back: give the field instead')
   }
 
-  // Fast path 1: nothing was mutated at all -> zero copies allocated, zero graph walks
-  if (dirty.size === 0) return {}
+  // Fast path: nothing was mutated at all -> zero copies allocated, zero walks
+  if (mutatedNodes.size === 0) return {}
 
-  // Step 1: prune materialized copies that reverted back to identical to their originals (using canonical identity)
-  const changedDirty = changedCopies(dirty, canon)
-  if (changedDirty.size === 0) return {}
+  // Step 1: Build the touched draft subgraph by walking attached parent pointers from every mutated node up to root.
+  // Untouched subtrees of `data` are never opened or walked.
+  const touchedDrafts = new Set<DraftNode>()
+  for (const mutated of mutatedNodes) {
+    let cur: DraftNode | undefined = mutated
+    while (cur !== undefined) {
+      const isNew = !touchedDrafts.has(cur)
+      if (isNew) touchedDrafts.add(cur)
+      if (!isAttached(cur)) break
+      const parent: DraftNode = cur.parent!
+      const key = cur.keyInParent!
+      let dc = parent.dirtyChildren
+      if (dc === undefined) {
+        dc = new Map()
+        parent.dirtyChildren = dc
+      }
+      dc.set(key, cur)
+      if (!isNew) break
+      cur = parent
+    }
+  }
 
-  // Fast path 2: only the root `data` itself changed, and none of its written values reach a draft proxy
-  const rootState = byOrig.get(data)
-  if (changedDirty.size === 1 && rootState !== undefined && changedDirty.has(data) && rootState.copy !== undefined) {
-    const rootCopy = rootState.copy
-    let needsFullPass = !Object.isExtensible(rootCopy)
-    if (!needsFullPass && rootState.written !== undefined) {
-      const seenFresh = new Set<object>()
-      const check: object[] = []
-      for (const key of rootState.written) {
-        if (Array.isArray(rootCopy) && key === 'length') continue
-        const desc = Reflect.getOwnPropertyDescriptor(rootCopy, key)
+  // Step 2: Scan ONLY freshly written values on `mutatedNodes` to find fresh plain objects/arrays that reach a draft
+  // proxy (so proxies inside user containers, frozen or unfrozen, are unwrapped without walking untouched `data`).
+  const freshVisited = new Set<object>()
+  const freshNeedRewrite = new Set<object>()
+  const freshReverse = new Map<object, object[]>()
+  const freshDirectProxy: object[] = []
+
+  const scanFreshRoot = (rootVal: object): void => {
+    if (freshVisited.has(rootVal)) return
+    freshVisited.add(rootVal)
+    const stack: object[] = [rootVal]
+    for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+      for (const key of Reflect.ownKeys(node)) {
+        if (Array.isArray(node) && key === 'length') continue
+        const desc = Reflect.getOwnPropertyDescriptor(node, key)
         if (desc === undefined || !('value' in desc)) continue
         const val: unknown = desc.value
         if (typeof val !== 'object' || val === null) continue
-        if (byProxy.has(val) || byCopy.has(val)) {
-          needsFullPass = true
-          break
-        }
-        if (!byOrig.has(val) && isPlain(val) && !seenFresh.has(val)) {
-          seenFresh.add(val)
-          check.push(val)
-        }
-      }
-      for (let node = check.pop(); !needsFullPass && node !== undefined; node = check.pop()) {
-        for (const key of Reflect.ownKeys(node)) {
-          if (Array.isArray(node) && key === 'length') continue
-          const desc = Reflect.getOwnPropertyDescriptor(node, key)
-          if (desc === undefined || !('value' in desc)) continue
-          const val: unknown = desc.value
-          if (typeof val !== 'object' || val === null) continue
-          if (byProxy.has(val) || byCopy.has(val)) {
-            needsFullPass = true
-            break
+        if (byProxy.has(val)) {
+          if (!freshNeedRewrite.has(node)) {
+            freshNeedRewrite.add(node)
+            freshDirectProxy.push(node)
           }
-          if (!byOrig.has(val) && isPlain(val) && !seenFresh.has(val)) {
-            seenFresh.add(val)
-            check.push(val)
-          }
+          continue
         }
-      }
-    }
-    if (!needsFullPass) {
-      const changed: Table = {}
-      const before = new Map(rootOwn.map(([key, value]) => [key, value]))
-      for (const key of before.keys()) {
-        if (!Object.hasOwn(rootCopy, key))
-          throw new TypeError(`a draft removed ${String(key)}, and a field is never removed`)
-      }
-      for (const key of Object.keys(rootCopy)) {
-        const value: unknown = rootCopy[key]
-        if (!before.has(key) || !Object.is(before.get(key), value)) changed[key] = value
-      }
-      return changed
-    }
-  }
-
-  // Step 2: Single canonical graph pass over post-edit representations `rep(u) = changedDirty.get(u) ?? u`.
-  // Every canonical node `u` is visited once using `canon(child)` edges, so `orig`, `copy`, and `proxy` always
-  // collapse to the same graph vertex `u` and can never produce duplicate copies.
-  const repOf = (u: object): object => changedDirty.get(u) ?? u
-
-  interface Frame {
-    readonly u: object
-    readonly rep: object
-    readonly keys: readonly PropertyKey[]
-    next: number
-    dirtyHit: boolean
-    proxyHit: boolean
-  }
-
-  const visited = new Set<object>([data])
-  const onStack = new Set<object>([data])
-  const reachesDirty = new Set<object>()
-  const holdsProxy = new Set<object>()
-  let hasCycle = false
-
-  const makeFrame = (u: object): Frame => {
-    const rep = repOf(u)
-    return { u, rep, keys: Reflect.ownKeys(rep), next: 0, dirtyHit: changedDirty.has(u), proxyHit: false }
-  }
-
-  const stack: Frame[] = [makeFrame(data)]
-  while (stack.length > 0) {
-    const top = stack[stack.length - 1] as Frame
-    if (top.next === top.keys.length) {
-      stack.pop()
-      onStack.delete(top.u)
-      if (top.dirtyHit) reachesDirty.add(top.u)
-      if (top.proxyHit) holdsProxy.add(top.u)
-      const parent = stack[stack.length - 1]
-      if (parent !== undefined) {
-        if (top.dirtyHit) parent.dirtyHit = true
-        if (top.proxyHit) parent.proxyHit = true
-      }
-      continue
-    }
-    const key = top.keys[top.next++] as PropertyKey
-    if (Array.isArray(top.rep) && key === 'length') continue
-    const desc = Reflect.getOwnPropertyDescriptor(top.rep, key)
-    if (desc === undefined || !('value' in desc)) continue
-    const raw: unknown = desc.value
-    if (typeof raw !== 'object' || raw === null) continue
-    if (byProxy.has(raw) || byCopy.has(raw)) {
-      top.proxyHit = true
-    }
-    const child = canon(raw)
-    if (typeof child !== 'object' || child === null || !isPlain(child)) continue
-    if (changedDirty.has(child) || reachesDirty.has(child)) top.dirtyHit = true
-    if (holdsProxy.has(child)) top.proxyHit = true
-    if (onStack.has(child)) {
-      hasCycle = true
-      continue
-    }
-    if (visited.has(child)) continue
-    visited.add(child)
-    onStack.add(child)
-    stack.push(makeFrame(child))
-  }
-
-  // Exact reverse-BFS on canonical nodes whenever any cycle exists (handles all SCC cross-edges)
-  if (hasCycle) {
-    const reverse = new Map<object, object[]>()
-    for (const u of visited) {
-      const rep = repOf(u)
-      for (const key of Reflect.ownKeys(rep)) {
-        if (Array.isArray(rep) && key === 'length') continue
-        const desc = Reflect.getOwnPropertyDescriptor(rep, key)
-        if (desc === undefined || !('value' in desc)) continue
-        const child = canon(desc.value)
-        if (typeof child !== 'object' || child === null || !visited.has(child)) continue
-        let parents = reverse.get(child)
+        if (!isPlain(val)) continue
+        let parents = freshReverse.get(val)
         if (parents === undefined) {
           parents = []
-          reverse.set(child, parents)
+          freshReverse.set(val, parents)
         }
-        parents.push(u)
+        parents.push(node)
+        if (!freshVisited.has(val)) {
+          freshVisited.add(val)
+          stack.push(val)
+        }
       }
     }
-    const propagate = (seeds: Set<object>): void => {
-      const q: object[] = [...seeds]
-      for (let u = q.pop(); u !== undefined; u = q.pop()) {
-        for (const p of reverse.get(u) ?? []) {
-          if (!seeds.has(p)) {
-            seeds.add(p)
-            q.push(p)
+  }
+
+  // Track which touched drafts hold another touched draft (either via attached parent link or via written proxy edge)
+  const draftHolders = new Map<DraftNode, Set<DraftNode>>()
+  const linkHolder = (child: DraftNode, holder: DraftNode): void => {
+    let set = draftHolders.get(child)
+    if (set === undefined) {
+      set = new Set()
+      draftHolders.set(child, set)
+    }
+    set.add(holder)
+  }
+
+  for (const node of touchedDrafts) {
+    if (node.dirtyChildren !== undefined) {
+      for (const child of node.dirtyChildren.values()) linkHolder(child, node)
+    }
+    if (node.copy !== undefined && node.written !== undefined) {
+      for (const key of node.written) {
+        if (Array.isArray(node.copy) && key === 'length') continue
+        const desc = Reflect.getOwnPropertyDescriptor(node.copy, key)
+        if (desc === undefined || !('value' in desc)) continue
+        const val: unknown = desc.value
+        if (typeof val !== 'object' || val === null) continue
+        const target = byProxy.get(val)
+        if (target !== undefined) {
+          if (touchedDrafts.has(target)) linkHolder(target, node)
+          continue
+        }
+        if (isPlain(val)) scanFreshRoot(val)
+      }
+    }
+  }
+
+  // Propagate `freshNeedRewrite` upward through `freshReverse` so every container enclosing a proxy is rewritten
+  for (let u = freshDirectProxy.pop(); u !== undefined; u = freshDirectProxy.pop()) {
+    for (const parent of freshReverse.get(u) ?? []) {
+      if (!freshNeedRewrite.has(parent)) {
+        freshNeedRewrite.add(parent)
+        freshDirectProxy.push(parent)
+      }
+    }
+  }
+
+  // Step 3: Prune reverted edits via optimistic fixed-point over `touchedDrafts` alone (O(|touchedDrafts| + |touched keys|)).
+  const same = new Map<DraftNode, boolean>()
+  for (const node of touchedDrafts) same.set(node, true)
+
+  const holdsTheSame = (node: DraftNode): boolean => {
+    if (node.copy === undefined) {
+      if (node.dirtyChildren === undefined) return true
+      for (const child of node.dirtyChildren.values()) {
+        if (same.get(child) === false) return false
+      }
+      return true
+    }
+    const copy = node.copy
+    const orig = node.orig
+    if (Object.getPrototypeOf(copy) !== Object.getPrototypeOf(orig)) return false
+    if (Array.isArray(copy) && copy.length !== (orig as readonly unknown[]).length) return false
+    const copyKeys = Reflect.ownKeys(copy).filter((key) => !(Array.isArray(copy) && key === 'length'))
+    const origOwn = ownValues(orig)
+    if (copyKeys.length !== origOwn.length) return false
+    const written = node.written!
+    for (const [key, origVal, enumerable] of origOwn) {
+      const now = Reflect.getOwnPropertyDescriptor(copy, key)
+      if (now === undefined || !('value' in now) || now.enumerable !== enumerable) return false
+      if (!written.has(key)) {
+        const child = node.dirtyChildren?.get(key)
+        if (child !== undefined && same.get(child) === false) return false
+        continue
+      }
+      const raw: unknown = now.value
+      const target = typeof raw === 'object' && raw !== null ? byProxy.get(raw) : undefined
+      if (target !== undefined) {
+        if (same.get(target) === false || !Object.is(target.orig, origVal)) return false
+        continue
+      }
+      if (typeof raw === 'object' && raw !== null && freshNeedRewrite.has(raw)) return false
+      if (!Object.is(raw, origVal)) return false
+    }
+    return true
+  }
+
+  const worklist: DraftNode[] = [...touchedDrafts]
+  for (let node = worklist.pop(); node !== undefined; node = worklist.pop()) {
+    if (same.get(node) === false || holdsTheSame(node)) continue
+    same.set(node, false)
+    for (const holder of draftHolders.get(node) ?? []) {
+      if (same.get(holder) === true) worklist.push(holder)
+    }
+  }
+
+  const changedNodes = new Set<DraftNode>()
+  for (const node of touchedDrafts) {
+    if (same.get(node) === false) changedNodes.add(node)
+  }
+  if (changedNodes.size === 0) return {}
+
+  // Step 4: Allocate at most one output object for every changed DraftNode and every proxy-enclosing fresh container.
+  const outDraft = new Map<DraftNode, Table>()
+  const outFresh = new Map<object, Table>()
+  const inPlace = new Set<DraftNode>()
+
+  const needsMap = (value: unknown): boolean => {
+    if (typeof value !== 'object' || value === null) return false
+    return byProxy.has(value) || freshNeedRewrite.has(value)
+  }
+
+  for (const node of changedNodes) {
+    if (node.copy !== undefined) {
+      let changedAttached: Map<PropertyKey, DraftNode> | undefined
+      if (node.dirtyChildren !== undefined) {
+        for (const [k, child] of node.dirtyChildren) {
+          if (changedNodes.has(child)) {
+            if (changedAttached === undefined) changedAttached = new Map()
+            changedAttached.set(k, child)
           }
         }
       }
+      if (!hasLockedMappedField(node.copy, changedAttached, node.written, needsMap)) {
+        outDraft.set(node, node.copy)
+        inPlace.add(node)
+      } else {
+        outDraft.set(node, emptyLike(node.copy))
+      }
+    } else {
+      outDraft.set(node, emptyLike(node.orig))
     }
-    propagate(reachesDirty)
-    propagate(holdsProxy)
   }
-
-  // Step 3: Allocate AT MOST ONE output object `out.get(u)` per canonical node `u`.
-  // A canonical node enters `out` iff:
-  //   (a) it is in `reachesDirty` (mutated or reaches a mutated node), OR
-  //   (b) it is in `holdsProxy` (holds or reaches a draft proxy/copy reference, through frozen or unfrozen containers).
-  // Both sets are upward-closed over the canonical graph, so every edge into `out` is rewritten and no proxy can survive.
-  const out = new Map<object, Table>()
-  const inPlace = new Set<object>()
+  for (const fresh of freshNeedRewrite) outFresh.set(fresh, emptyLike(fresh))
 
   const resolve = (value: unknown): unknown => {
-    const c = canon(value)
-    if (typeof c === 'object' && c !== null) {
-      const mapped = out.get(c)
-      if (mapped !== undefined) return mapped
-    }
-    return c
+    if (typeof value !== 'object' || value === null) return value
+    const target = byProxy.get(value)
+    if (target !== undefined) return outDraft.get(target) ?? target.orig
+    return outFresh.get(value) ?? value
   }
 
-  // First decide which canonical nodes need an entry in `out`
-  const needOut = new Set<object>(reachesDirty)
-  for (const u of holdsProxy) needOut.add(u)
-
-  // Allocate each output object once: only `changedDirty` copies (allocated by `materialize`) may be reused in place,
-  // and only when no locked (non-writable, non-configurable) field needs remapping. Untouched original ancestors and
-  // user-supplied objects are never mutated in place.
-  for (const u of needOut) {
-    const rep = repOf(u)
-    if (changedDirty.has(u) && !hasLockedMappedField(rep, (v) => (needOut.has(canon(v) as object) ? {} : canon(v)))) {
-      out.set(u, rep as Table)
-      inPlace.add(u)
-    } else {
-      out.set(u, emptyLike(rep))
-    }
-  }
-
-  // Step 4: Populate / rewrite every output object once using `resolve`, so every edge points to the unique output for
-  // its canonical target and zero draft proxies can ever survive.
-  for (const [u, dst] of out) {
-    const rep = repOf(u)
-    if (inPlace.has(u)) {
-      for (const key of Reflect.ownKeys(dst)) {
-        if (Array.isArray(dst) && key === 'length') continue
-        const desc = Reflect.getOwnPropertyDescriptor(dst, key)
-        if (desc === undefined || !('value' in desc)) continue
-        const next = resolve(desc.value)
-        if (!Object.is(desc.value, next)) {
+  // Step 5: Populate / rewrite every allocated output once, touching only changed nodes and proxy-enclosing fresh values.
+  for (const [node, dst] of outDraft) {
+    if (inPlace.has(node)) {
+      if (node.dirtyChildren !== undefined) {
+        for (const [key, child] of node.dirtyChildren) {
+          if (!changedNodes.has(child)) continue
+          const next = outDraft.get(child)!
+          const desc = Reflect.getOwnPropertyDescriptor(dst, key)
+          if (desc === undefined || !('value' in desc)) continue
           if (desc.writable === true) dst[key] = next
           else Object.defineProperty(dst, key, { ...desc, value: next })
         }
       }
+      if (node.written !== undefined) {
+        for (const key of node.written) {
+          if (Array.isArray(dst) && key === 'length') continue
+          const desc = Reflect.getOwnPropertyDescriptor(dst, key)
+          if (desc === undefined || !('value' in desc)) continue
+          const next = resolve(desc.value)
+          if (!Object.is(desc.value, next)) {
+            if (desc.writable === true) dst[key] = next
+            else Object.defineProperty(dst, key, { ...desc, value: next })
+          }
+        }
+      }
+    } else if (node.copy === undefined) {
+      // Unmutated ancestor on the path from root to a mutated descendant: copy own keys once, swapping changed children
+      for (const [key, origVal, enumerable] of ownValues(node.orig)) {
+        const child = node.dirtyChildren?.get(key)
+        const next = child !== undefined && changedNodes.has(child) ? outDraft.get(child)! : origVal
+        put(dst, key, next, enumerable)
+      }
     } else {
-      // Only `changedDirty` copies and containers reaching a proxy may carry edit-applied freeze/seal/descriptor locks
-      // that should be preserved on the rewritten output.
-      const preserveLocks = changedDirty.has(u) || holdsProxy.has(u)
+      // Locked mutated copy (e.g. Object.freeze(draft.o)): rebuild into fresh `dst` preserving descriptors & lock state
+      const rep = node.copy
+      const written = node.written!
       for (const key of Reflect.ownKeys(rep)) {
         if (Array.isArray(rep) && key === 'length') continue
         const desc = Reflect.getOwnPropertyDescriptor(rep, key)
         if (desc === undefined) continue
         if ('value' in desc) {
-          Object.defineProperty(dst, key, {
-            ...desc,
-            value: resolve(desc.value),
-            ...(preserveLocks ? {} : { writable: true, configurable: true }),
-          })
+          const child = !written.has(key) ? node.dirtyChildren?.get(key) : undefined
+          const next = child !== undefined && changedNodes.has(child) ? outDraft.get(child)! : resolve(desc.value)
+          Object.defineProperty(dst, key, { ...desc, value: next })
         } else {
           Object.defineProperty(dst, key, desc)
         }
       }
-      if (preserveLocks) {
-        if (Object.isFrozen(rep)) Object.freeze(dst)
-        else if (Object.isSealed(rep)) Object.seal(dst)
-        else if (!Object.isExtensible(rep)) Object.preventExtensions(dst)
-      }
+      if (Object.isFrozen(rep)) Object.freeze(dst)
+      else if (Object.isSealed(rep)) Object.seal(dst)
+      else if (!Object.isExtensible(rep)) Object.preventExtensions(dst)
     }
   }
 
-  const finalRoot = (out.get(data) ?? data) as Table
+  for (const [fresh, dst] of outFresh) {
+    for (const key of Reflect.ownKeys(fresh)) {
+      if (Array.isArray(fresh) && key === 'length') continue
+      const desc = Reflect.getOwnPropertyDescriptor(fresh, key)
+      if (desc === undefined) continue
+      if ('value' in desc) {
+        Object.defineProperty(dst, key, { ...desc, value: resolve(desc.value) })
+      } else {
+        Object.defineProperty(dst, key, desc)
+      }
+    }
+    if (Object.isFrozen(fresh)) Object.freeze(dst)
+    else if (Object.isSealed(fresh)) Object.seal(dst)
+    else if (!Object.isExtensible(fresh)) Object.preventExtensions(dst)
+  }
+
+  // Step 6: Extract top-level changed fields from `finalRoot`
+  const finalRoot = outDraft.get(rootNode) ?? data
   const changed: Table = {}
   const before = new Map(rootOwn.map(([key, value]) => [key, value]))
   for (const key of before.keys()) {
-    if (!Object.hasOwn(finalRoot, key))
+    if (!Object.hasOwn(finalRoot, key)) {
       throw new TypeError(`a draft removed ${String(key)}, and a field is never removed`)
+    }
   }
   for (const key of Object.keys(finalRoot)) {
-    const value: unknown = finalRoot[key]
+    const value: unknown = (finalRoot as Table)[key]
     if (!before.has(key) || !Object.is(before.get(key), value)) changed[key] = value
   }
   return changed
