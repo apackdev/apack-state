@@ -1384,7 +1384,7 @@ export const CLAIMS = [
   },
   {
     id: 'package.address-matched-by-depth',
-    says: 'Matching a changed address against started roots and checking whether an address could ever have run look up prefixes by the address’s depth rather than scanning every root ever started, keeping what runs apart from what ran: sending to one root beside 100 and beside 10,000 stopped roots takes less than three times as long at the larger size.',
+    says: 'Matching a changed address against started roots and checking whether an address could ever have run look up prefixes by the address’s depth rather than scanning every root ever started, keeping what runs apart from what ran: sending beside 100 and beside 10,000 live roots or stopped roots takes less than three times as long at the larger size.',
     from: 'held-at-the-edge RFC §7, appendix A.4; execution plan, row 10',
     needs: PACKAGE,
   },

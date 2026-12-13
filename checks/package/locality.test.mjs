@@ -48,10 +48,15 @@ const measureRatio = async (runSmall, runLarge, rounds = 5) => {
 }
 
 // holds: package.address-matched-by-depth
-test('sending to a root beside 100 vs 10,000 stopped roots costs the same within 3x (A.4)', async (t) => {
+test('sending beside 100 vs 10,000 live or stopped roots costs the same within 3x (A.4)', async (t) => {
   const counter = state()({
     data: { n: 0 },
     on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+  })
+  const parent = state()({
+    data: {},
+    states: { running: { starts: { kid: { state: counter } } } },
+    initial: 'running',
   })
   const makeSys = (stoppedRoots) => {
     const sys = system({ clock: manualClock() })
@@ -74,6 +79,28 @@ test('sending to a root beside 100 vs 10,000 stopped roots costs the same within
   ok(
     ratio < 3,
     `10,000 stopped roots (${large.toFixed(2)} ms) vs 100 (${small.toFixed(2)} ms): ratio ${ratio.toFixed(2)}x must be < 3x`,
+  )
+
+  // Verify admit() prefix lookup scales O(depth) beside 100 vs 10,000 live roots (kills linear liveRoots mutant).
+  // Start `target` LAST so a linear scan over `liveRoots` must traverse all other live roots before matching.
+  const makeLiveSys = async (liveCount) => {
+    const defects = []
+    const sys = system({ clock: manualClock(), onDefect: (d) => void defects.push(d.message) })
+    t.after(() => sys.close())
+    for (let i = 0; i < liveCount; i++) sys.start(`live${i}`, counter)
+    const p = sys.start('target', parent)
+    const kid = sys.child(p, 'kid')
+    await sys.send(kid, { type: 'INC' })
+    equal(defects, [], 'starting target with child beside live roots produces zero defects')
+    equal(sys.read(kid)?.data.n, 1, 'target child actually ran and received INC')
+    return { sys, target: kid }
+  }
+  const smallLive = await makeLiveSys(100)
+  const largeLive = await makeLiveSys(10_000)
+  const liveRatio = await measureRatio(bench(smallLive), bench(largeLive))
+  ok(
+    liveRatio.ratio < 3,
+    `10,000 live roots (${liveRatio.large.toFixed(2)} ms) vs 100 (${liveRatio.small.toFixed(2)} ms): ratio ${liveRatio.ratio.toFixed(2)}x must be < 3x`,
   )
 
   // Also verify named() prefix lookup scales O(depth) beside 100 vs 10,000 stopped roots (kills linear named() mutant)
