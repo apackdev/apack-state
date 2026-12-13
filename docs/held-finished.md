@@ -233,8 +233,10 @@ are released in acquisition order.
      `hasPending` and moves to `failed` + `dropHold(hold, 'failed', failure)` on `acquired(failed)`.
    - `reacquiring-release` on `released` (`ok` or failed) reports the release failure/timeout defect when `!outcome.ok`
      (`work.unhandled-failure-is-a-defect`, `reference/index.ts:2530-2531`), sets `args = pendingArgs`,
-     `hasArgs = true`, clears `hasPending`, moves to `failed`, and emits `dropHold(hold, 'failed', failure)` so
-     `kernel.idle` becomes `true` and a subsequent `stop()` completes cleanly.
+     `hasArgs = true`, clears `hasPending`, moves to `failed`, and emits `dropHold(hold, 'failed', failure)` (using
+     `outcome.failure` when `!outcome.ok`, or synthesising `{ kind: 'failed', message: 'the system takes no more steps,
+     so re-acquiring <name> was not started' }` matching `reference/index.ts:2316` when `outcome.ok`) so `kernel.idle`
+     becomes `true` and a subsequent `stop()` completes cleanly.
 5. **Durability gate.** `updateHold`, `reacquireHold`, `dropHold` and `dropWork` are kernel outputs and wait at the
    durability gate like `acquire` and `release`.
 
@@ -275,8 +277,10 @@ In `door/index.ts:70-91`, every path-scoped form (`calls`, `arms`, `loads`, `sta
 properties (`answers`, `run`, `write`, `calls`, `loads`, `states`) can type against it without circular sibling
 inference across one object literal. Borrowable holds follow the exact same pattern:
 
-- **`Shape.holds` and `InferShape`:** `Shape` gains optional `readonly holds?: Readonly<Record<string, unknown>>`,
-  mapping each borrowable contract hold name to its held handle type (e.g. `holds: { watcher: Watcher }`).
+- **`Shape.holds` and `InferShape`:** `Shape` gains optional `readonly holds?: object` (matching `data?: object` and
+  `given?: object` at `door/index.ts:71-72` so `interface` hold tables without an implicit string index signature are
+  accepted without `TS2344`, extracted in `HoldsOf<S>` via `S extends { readonly holds: infer H extends object } ? H :
+  None`), mapping each borrowable contract hold name to its held handle type (e.g. `holds: { watcher: Watcher }`).
   `InferShape<T>` (`door/index.ts:2212`) adds `'holds'` to its `Pick` so inferred shapes preserve `holds`.
 - **`PlainDeclared` exemption (`door/plain.ts`):** `PlainDeclared` validates `data`, `given`, `progress`, `reports`,
   `calls`, events and asks; it explicitly does **not** apply `HeldPlain` to `Shape['holds']`, because held values live
@@ -340,11 +344,16 @@ When the host receives `{ kind: 'release', hold, gen, fn, reason }`:
 2. **Abort active borrows on `gen` (in Pass 2):** abort the `borrowSignal` of every `Borrow` in `Holding.borrows`. (On
    state exit, the work's own `signal` was also aborted in the same step; aborting `borrowSignal` notifies borrowers on
    re-acquire while the state stays active too.)
-3. **Wait for borrows, then release (in Pass 2):**
+3. **Wait for borrows, then release (in Pass 2), and clean up when `release` ends:**
    - If `Holding.borrows.size === 0`, set `releaseStarted = true` and invoke `fn(kept)` immediately.
    - If `Holding.borrows.size > 0`, set `releaseQueued = true` and defer invoking `fn(kept)` until the last active
-     borrow's `finally` runs (which clears `releaseQueued` and sets `releaseStarted = true`), bounded by
-     `borrowTimeoutMs` (section 4.2).
+     borrow's `finally` runs (which clears `borrowTimer`, clears `releaseQueued = false`, and sets
+     `releaseStarted = true`), bounded by `borrowTimeoutMs` (section 4.2).
+   - When `release` settles (`ok` or failed) or `releaseTimeoutMs` expires (for both `'leave'` and `'reacquire'`): clear
+     `releaseTimer = undefined`, `releaseStarted = false`, `hasKept = false`, and `kept = undefined`, and delete
+     `Holding` from `holdings` iff `Holding.state === 'releasing' || closed !== undefined` (retaining `Holding` in
+     `'reacquiring'` until `acquire(gen + 1)` or `dropHold` arrives, and never leaving stale `hasKept`/`releaseStarted`
+     for a later `gen + 1` or `close()`).
 4. **Host deletion rule on `dropHold(hold, 'leave')`:** In Pass 1, the host sets `Holding.state` to `'releasing'` (if
    `releaseStarted || releaseQueued` or this batch initiates a `release` for `hold`) or `'left'` (otherwise) and
    rejects all queued `waiters` with `HOLD_LEFT`. After Pass 2 completes, it deletes `Holding` immediately **only**
@@ -372,11 +381,12 @@ and unblock only when closed. Two layers prevent deadlock without adding a fourt
      1. The host reports a **defect** naming the hold, its ref and the count of stuck borrows (`"<where>'s hold <name>
         still had <k> active borrow(s) after <ms> ms: releasing anyway"`), fulfilling RFC section 6.4 ("a borrower that
         does not let go is a defect").
-     2. The host sets `releaseStarted = true` and **proceeds to call `release(held)` anyway**. If the borrower was
-        blocked on a call only `release` unblocks, calling `release` unblocks it; if wedged forever, the external
-        resource is still released.
-     3. Any stuck borrow that settles later sees `releaseStarted === true` (or a new generation) and does nothing
-        (never double releasing).
+     2. The host clears `borrowTimer = undefined`, clears `releaseQueued = false`, clears `Holding.borrows` (so a
+        wedged `gen` borrow never lingers into `gen + 1` after a re-acquire), sets `releaseStarted = true`, and
+        **proceeds to call `release(held)` anyway**. If the borrower was blocked on a call only `release` unblocks,
+        calling `release` unblocks it; if wedged forever, the external resource is still released.
+     3. Any stuck borrow that settles later checks `holding.gen === borrow.gen` and `!releaseStarted`, sees its
+        generation was already released, and does nothing (never double releasing and never touching `gen + 1`).
 
 ## 5. Bounding a `release` or cleanup that never settles, and what `drain` says
 
@@ -597,6 +607,8 @@ export interface WorkFailure {
 ```ts
 interface Borrow {
   readonly work: number
+  /** Generation this borrow holds, checked in `use()`'s `finally` so a late wedged borrow skips `gen + 1`. */
+  readonly gen: number
   /** Uses `host/index.ts:33-34`'s `Aborts` alias (not DOM `AbortController`, absent under `lib: ["es2022"]`). */
   readonly controller: Aborts
 }
