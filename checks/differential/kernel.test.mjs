@@ -3488,6 +3488,19 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
         return define({ data: { n: 0 }, on: { PING: sharedPing }, internal })
       },
     ],
+    [
+      'postpones get(0)',
+      (N) => {
+        let calls = 0
+        const postpones = new Proxy(['EV'], {
+          get(t, k, r) {
+            if (k === '0' && ++calls >= N) throw new Error(`POST_GET_${N}`)
+            return Reflect.get(t, k, r)
+          },
+        })
+        return define({ data: { n: 0 }, postpones, on: { PING: sharedPing } })
+      },
+    ],
   ]
 
   for (const [label, makeDef] of builders) {

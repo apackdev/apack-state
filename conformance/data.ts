@@ -2713,6 +2713,37 @@ export const data: readonly Case[] = [
               `C-1 define() ${label}: TypeError includes "${expectedPart}": ${(caught as TypeError).message}`,
             )
           }
+
+          // R10-2: define() ignores non-enumerable data, states entries, and starts.<name>.state (own enumerable declarations only)
+          const nonEnumDataDef: Record<string, unknown> = {}
+          Object.defineProperty(nonEnumDataDef, 'data', {
+            value: { when: new Date(0) },
+            enumerable: false,
+            configurable: true,
+          })
+          ok(define(nonEnumDataDef as never) !== undefined, 'C-1 define(): ignores non-enumerable def.data')
+
+          const statesWithHidden: Record<string, unknown> = { a: { data: { n: 0 } } }
+          Object.defineProperty(statesWithHidden, 'hidden', {
+            value: new Date(0),
+            enumerable: false,
+            configurable: true,
+          })
+          ok(
+            define({ initial: 'a', states: statesWithHidden } as never) !== undefined,
+            'C-1 define(): ignores non-enumerable entry on def.states',
+          )
+
+          const startEntryHiddenState: Record<string, unknown> = {}
+          Object.defineProperty(startEntryHiddenState, 'state', {
+            value: new Date(0),
+            enumerable: false,
+            configurable: true,
+          })
+          ok(
+            define({ starts: { c: startEntryHiddenState } } as never) !== undefined,
+            'C-1 define(): ignores non-enumerable starts.c.state',
+          )
         }
       }
 
