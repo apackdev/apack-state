@@ -9,7 +9,8 @@ import { defineNet, state } from '../../door/index.ts'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
-import { askRun, runtime, sendRun, shownRun } from '../../runtime/index.ts'
+import * as runtimeMod from '../../runtime/index.ts'
+import { runtime, sendRun, shownRun } from '../../runtime/index.ts'
 import { sim } from '../../sim/index.ts'
 
 const kernels = [
@@ -841,15 +842,15 @@ for (const [name, kernel] of kernels) {
     equal([...orders].toSorted(), ['a,b', 'b,a'], 'both work landing orders are explored through sim.calls')
   })
 
-  test(`${name}: internal shownRun, sendRun, and askRun target one run and check unnamed addresses`, async (t) => {
+  test(`${name}: internal shownRun and sendRun target one run, check unnamed addresses, and reject non-runtime systems`, async (t) => {
     const traces = []
     const { sys, defects } = make(t, kernel, { trace: (about, line) => void traces.push({ about, line }) })
     const def = state()({
       data: { n: 0 },
       on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
-      answers: { GET: (_a, { data }) => data.n },
     })
 
+    equal('askRun' in runtimeMod, false, 'unused askRun is not exported from runtime')
     equal(shownRun(sys, sys.at('s')), undefined, 'shownRun is undefined before start')
     // Unnamed address defect matches System.send
     await sendRun(sys, sys.at('ghost'), { type: 'INC' }, 1)
@@ -865,7 +866,6 @@ for (const [name, kernel] of kernels) {
     ok(typeof run1 === 'number' && run1 > 0, 'shownRun returns positive run id once shown')
     await sendRun(sys, h, { type: 'INC' }, run1)
     equal(sys.read(h)?.data.n, 1, 'sendRun naming active run is taken')
-    equal(await askRun(sys, h, 'GET', {}, run1).outcome, { ok: true, value: 1 }, 'askRun naming active run succeeds')
 
     await sys.stop(h)
     equal(shownRun(sys, h), undefined, 'shownRun is undefined after stop')
@@ -879,65 +879,18 @@ for (const [name, kernel] of kernels) {
       traces.some((tr) => tr.about === 'ignored' && tr.line === 's: the run named for INC has ended'),
       'stale sendRun emits ended-run trace',
     )
-    equal(
-      await askRun(sys, h, 'GET', {}, run1).outcome,
-      { ok: false, failure: { kind: 'unavailable', message: 'the run named at s to answer GET has ended' } },
-      'stale askRun returns unavailable naming ended run',
-    )
 
     await sendRun(sys, h, { type: 'INC' }, run2)
-    equal(await askRun(sys, h, 'GET', {}, run2).outcome, { ok: true, value: 1 }, 'askRun naming run2 succeeds')
+    equal(sys.read(h)?.data.n, 1, 'sendRun naming run2 succeeds')
 
-    // askRun forwards progress and delivery/origin both on runtime systems and on non-runtime fallback systems
-    const delivered = []
-    const { sys: delivSys, defects: delivDefects } = make(t, kernel, {
-      deliver: (delivery, run) => {
-        delivered.push(delivery)
-        return run()
-      },
-    })
-    const progDef = state()({
-      data: {},
-      answers: (answer) => ({
-        WORK: answer({
-          prepare: (args) => args,
-          work: (_input, { progress }) => {
-            progress('halfway')
-            return 'done'
-          },
-          done: (outcome) => (outcome.ok ? outcome.value : outcome.failure.message),
-        }),
-      }),
-    })
-    const ph = delivSys.start('p', progDef)
-    const prun = shownRun(delivSys, ph)
-    const updates = []
-    const progOutcome = await askRun(delivSys, ph, 'WORK', { v: 1 }, prun, (u) => void updates.push(...u), {
-      delivery: 'req-1',
-      origin: { system: 'win', step: 3 },
-    }).outcome
-    equal(progOutcome, { ok: true, value: 'done' }, 'askRun with progress/delivery resolves ok')
-    equal(updates, ['halfway'], 'askRun forwards progress updates on runtime system')
-    equal(delivered, ['req-1', 'req-1'], 'askRun forwards delivery on prepare and done')
-    equal(delivDefects, [], 'no defects on askRun with progress/delivery')
-
-    const fallbackCalls = []
-    const mockSys = {
-      tag: 'mock',
-      ask(of, askName, args, progress, how) {
-        fallbackCalls.push({ self: this.tag, of, askName, args, progress, how })
-        const outcome = Promise.resolve({ ok: true, value: 42 })
-        return Object.assign(outcome, { outcome, gone: () => {} })
-      },
-    }
-    const onProg = () => {}
-    const how = { delivery: 'ctx', origin: { system: 'win', step: 1 } }
-    equal(await askRun(mockSys, { ref: 's' }, 'GET', { a: 1 }, 7, onProg, how).outcome, { ok: true, value: 42 })
-    equal(
-      fallbackCalls,
-      [{ self: 'mock', of: { ref: 's' }, askName: 'GET', args: { a: 1 }, progress: onProg, how }],
-      'askRun fallback preserves this and forwards progress and how to non-runtime System.ask',
+    // Non-runtime systems have no fallback: sendRun throws instead of silently sending by place
+    const fakeSys = { send: () => Promise.resolve() }
+    throws(
+      () => sendRun(fakeSys, { ref: 's' }, { type: 'INC' }, 1),
+      /sendRun requires a system made by runtime\(\)/,
+      'sendRun rejects a system not created by runtime()',
     )
+    equal(shownRun(fakeSys, { ref: 's' }), undefined, 'shownRun returns undefined for a non-runtime object')
 
     equal(defects, [], 'no defects for valid/stale named-run calls')
   })

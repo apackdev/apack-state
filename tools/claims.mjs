@@ -152,7 +152,7 @@ export const CLAIMS = [
   },
   {
     id: 'step.named-run',
-    says: 'An event or an ask that names a run is taken only where the state running at its address has that run, compared by `===` against the committed configuration with nothing validated first and before checking whether anything runs there; otherwise no handler runs, an event gives one `ignored` trace saying the run it named has ended, and an ask ends `unavailable` with that reason. An input naming no run is taken by place. Through the Vue binding, `Bound.send` names the run last shown at its address and keeps naming it while shown nothing, sending by place only where it was never shown a run there; nothing `package/index.ts` exports can name a run.',
+    says: 'An event or an ask that names a run is taken only where the state running at its address has that run, compared by `===` against the committed configuration with nothing validated first and before checking whether anything runs there; otherwise no handler runs, an event gives one `ignored` trace saying the run it named has ended, and an ask ends `unavailable` with that reason. An input naming no run is taken by place. Through the Vue binding, each binding’s `Bound.send` names the run last shown to it at its address (updating for every published address before any watcher or subscriber runs) and keeps naming it while shown nothing, sending by place only where that binding was never shown a run there; nothing `package/index.ts` exports can name a run.',
     from: 'held-at-the-edge RFC §5.7, decision 9',
     needs: { ...BEHAVIOUR, real: 5, package: 5, types: 5 },
   },

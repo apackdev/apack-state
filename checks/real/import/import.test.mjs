@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setImmediate as turn } from 'node:timers/promises'
-import { createApp, effectScope, watchEffect } from 'vue'
+import { createApp, effectScope, ref, watchEffect } from 'vue'
 import { reference } from '../../../reference/index.ts'
 import { state, system } from '../../../package/index.ts'
 import { vueBinding } from '../../../package/vue.ts'
@@ -340,5 +340,127 @@ for (const [name, makeSystem] of runners) {
     await ctx.bound.send({ type: 'BUMP_REVISION' })
     equal(ctx.bound.state.value.data.revision, 1, 'click after run 2 is shown increments run 2')
     equal(ctx.defects, [], 'no defects')
+  })
+
+  // holds: step.named-run
+  test(`${name}: SQLite binding cases for keyed-child restart, never-shown reader, and moving source`, async (t) => {
+    const store = sqliteStore({ checkpointAfter: 60_000 })
+    t.after(() => store.close())
+    const defects = []
+    const traces = []
+    const sys = makeSystem({
+      clock,
+      store,
+      onDefect: (defect) => void defects.push(defect.message),
+      trace: (about, line) => void traces.push({ about, line }),
+    })
+    t.after(() => sys.close())
+
+    const app = createApp({ render: () => null })
+    const { provide, useState } = vueBinding()
+    provide(app, sys)
+    const mount = (read) => {
+      const scope = effectScope()
+      t.after(() => scope.stop())
+      const got = scope.run(() => app.runWithContext(read))
+      return { got, scope }
+    }
+
+    const itemDef = state()({
+      data: { n: 0 },
+      on: {
+        INC: (_e, { data }) => {
+          store.put(`inc-${data.n + 1}`, data.n + 1)
+          return { data: { n: data.n + 1 } }
+        },
+      },
+    })
+    const parentDef = state()({
+      data: { keys: ['k1'] },
+      starts: (start) => ({ item: start({ each: 'keys', state: itemDef }) }),
+      on: {
+        KEYS: (e) => {
+          store.put('keys', e.keys)
+          return { data: { keys: e.keys } }
+        },
+      },
+    })
+
+    // 1. Keyed-child restart held by SQLite: stale click against run 1 is ignored, click after flush reaches run 2
+    const ph = sys.start('parent', parentDef)
+    store.flush()
+    await sys.settled()
+    const pMounted = mount(() => useState('parent'))
+    const k1Mounted = mount(() => useState(() => pMounted.got.child('item', 'k1')))
+    equal(k1Mounted.got.state.value?.data.n, 0, 'keyed child k1 is shown at n=0')
+
+    const dropK1 = sys.send(ph, { type: 'KEYS', keys: [] })
+    const addK1 = sys.send(ph, { type: 'KEYS', keys: ['k1'] })
+    // SQLite has not checkpointed: Vue still shows k1 run 1 while committed config already runs k1 run 2
+    const staleK1 = k1Mounted.got.send({ type: 'INC' })
+    store.flush()
+    await Promise.all([dropK1, addK1, staleK1, sys.settled()])
+    equal(k1Mounted.got.state.value?.data.n, 0, 'stale click against keyed child run 1 did not increment run 2')
+    ok(
+      traces.some((tr) => tr.about === 'ignored' && tr.line === 'parent/item/k1: the run named for INC has ended'),
+      'SQLite keyed-child stale click emitted ended-run trace',
+    )
+    const freshK1Click = k1Mounted.got.send({ type: 'INC' })
+    store.flush()
+    await freshK1Click
+    equal(k1Mounted.got.state.value?.data.n, 1, 'click after flush reaches keyed child run 2')
+
+    // 2. Never-shown reader on SQLite (with an earlier reader still mounted remembering run 2) sends by place
+    const stopFresh = sys.send(ph, { type: 'KEYS', keys: [] })
+    store.flush()
+    await stopFresh
+    equal(k1Mounted.got.state.value, undefined, 'k1 is stopped and k1Mounted stays mounted remembering run 2')
+    const neverShown = mount(() => useState(() => pMounted.got.child('item', 'k1')))
+    equal(neverShown.got.state.value, undefined, 'second reader mounted while k1 is stopped')
+
+    const restartK1 = sys.send(ph, { type: 'KEYS', keys: ['k1'] })
+    const byPlaceClick = neverShown.got.send({ type: 'INC' })
+    const oldReaderClick = k1Mounted.got.send({ type: 'INC' })
+    store.flush()
+    await Promise.all([restartK1, byPlaceClick, oldReaderClick, sys.settled()])
+    equal(
+      neverShown.got.state.value?.data.n,
+      1,
+      'never-shown reader on SQLite sends by place and reaches run 3 while still-mounted old reader click is ignored',
+    )
+    neverShown.scope.stop()
+
+    // 3. Moving source on SQLite switches from A to B and names B's run (never A's run paired with B)
+    const ha = sys.start('addrA', itemDef)
+    const hb = sys.start('addrB', itemDef)
+    store.flush()
+    await sys.settled()
+    const which = ref('a')
+    const moved = mount(() => useState(() => (which.value === 'a' ? ha : hb)))
+    const incA = moved.got.send({ type: 'INC' })
+    store.flush()
+    await incA
+    equal(sys.read(ha)?.data.n, 1, 'initial click reaches addrA on SQLite')
+
+    which.value = 'b'
+    const incB = moved.got.send({ type: 'INC' })
+    store.flush()
+    await incB
+    equal(sys.read(ha)?.data.n, 1, 'moving source to B leaves A untouched')
+    equal(sys.read(hb)?.data.n, 1, 'moving source to B sends B’s run and increments B on SQLite')
+
+    // Now hold a stop+restart of B in SQLite (via a write step) and click while B run 1 is still shown
+    const holdStep = sys.send(ha, { type: 'INC' })
+    const stopB = sys.stop(hb)
+    sys.start('addrB', itemDef)
+    const staleB = moved.got.send({ type: 'INC' })
+    store.flush()
+    await Promise.all([holdStep, stopB, staleB, sys.settled()])
+    equal(sys.read(hb)?.data.n, 0, 'stale click against moved target B run 1 did not touch B run 2 on SQLite')
+    ok(
+      traces.some((tr) => tr.about === 'ignored' && tr.line === 'addrB: the run named for INC has ended'),
+      'SQLite moved-target stale click emitted ended-run trace',
+    )
+    equal(defects, [], 'zero defects across SQLite named-run binding scenarios')
   })
 }
