@@ -187,6 +187,8 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         let name = 'Error'
         let message = ''
         let hasStringMessage = false
+        let hasRawMessage = false
+        let rawMessage: unknown
         let stack: string | undefined
         let code: string | number | undefined
         let hasCause = false
@@ -198,10 +200,12 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
           // ignore throwing name getter
         }
         try {
-          const raw: unknown = thrown.message
-          if (typeof raw === 'string') {
-            message = raw
+          rawMessage = thrown.message
+          if (typeof rawMessage === 'string') {
+            message = rawMessage
             hasStringMessage = true
+          } else if (rawMessage !== undefined) {
+            hasRawMessage = true
           }
         } catch {
           // ignore throwing message getter
@@ -231,7 +235,19 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
           ...(code === undefined ? {} : { code }),
           ...(hasCause ? { cause: normaliseError(rawCause, seen, depth + 1).plain } : {}),
         }
-        return { plain, message: hasStringMessage ? message : safeText(thrown) }
+        let summary: string
+        if (hasStringMessage) {
+          summary = message
+        } else if (hasRawMessage) {
+          const text =
+            typeof rawMessage === 'object' && rawMessage !== null && seen.has(rawMessage)
+              ? '[Circular]'
+              : safeText(rawMessage)
+          summary = name === '' ? text : text === '' ? name : `${name}: ${text}`
+        } else {
+          summary = name
+        }
+        return { plain, message: summary }
       } finally {
         seen.delete(thrown)
       }

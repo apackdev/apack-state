@@ -66,6 +66,8 @@ interface Running {
   /** Which run of the address this is. */
   readonly run: number
   readonly def: Def
+  /** Each state's declared field names, read once when the definition was checked at start. */
+  readonly fields: ReadonlyMap<Def, readonly string[]>
   readonly path: readonly string[]
   readonly entered: readonly number[]
   readonly data: Data
@@ -268,6 +270,8 @@ interface Decl {
   /** What it asked for when it was last asked. */
   readonly wanted: Wanted
   readonly live: readonly Live[]
+  /** Whether its args may need re-comparing (`true` = all keys, string list = specific keys, `undefined` = clean). */
+  readonly dirty: true | readonly string[] | undefined
 }
 
 interface Cfg {
@@ -598,6 +602,7 @@ const wrong = (
   writes?: string,
   seen = new Set<Def>(),
   names: Names = { sorts: new Map(), above: new Map() },
+  collected: Map<Def, readonly string[]> = new Map(),
 ): string | undefined => {
   if (!table(def)) return `${where} is not a definition`
   if (decl(def, 'write') !== undefined) {
@@ -607,6 +612,7 @@ const wrong = (
   const called = uncallable(def, where)
   if (called !== undefined) return called
   const fields = fieldsOf(def)
+  collected.set(def, fields)
   for (const field of fields) {
     if (field === '__proto__') return `${where} declares a field named __proto__`
     if (above.includes(field)) return `${where} declares the field ${field}, which a state above it declares`
@@ -638,7 +644,7 @@ const wrong = (
     // A state may start one of its own kind, so a definition is checked once however often it is reached
     if (seen.has(starts.state)) continue
     seen.add(starts.state)
-    const found = wrong(starts.state, [], `${where}'s ${name}`, undefined, seen)
+    const found = wrong(starts.state, [], `${where}'s ${name}`, undefined, seen, undefined, collected)
     if (found !== undefined) return found
   }
   const states = decl(def, 'states')
@@ -652,10 +658,15 @@ const wrong = (
     return `${where} starts in ${initial}, which is not one of its states`
   for (const name of inner) {
     if (name.includes('.') || name === '') return `${where} has a state named \`${name}\``
-    const found = wrong(own(states, name) as Def, [...above, ...fields], `${where}.${name}`, writes, seen, {
-      sorts: names.sorts,
-      above: below,
-    })
+    const found = wrong(
+      own(states, name) as Def,
+      [...above, ...fields],
+      `${where}.${name}`,
+      writes,
+      seen,
+      { sorts: names.sorts, above: below },
+      collected,
+    )
     if (found !== undefined) return found
   }
   return undefined
@@ -849,7 +860,7 @@ const thenable = (value: unknown): boolean =>
 const visible = (r: Running, depth: number): Data => {
   const defs = defsOn(r.def, r.path)
   const data: Record<string, unknown> = {}
-  for (let d = 0; d <= depth; d++) for (const field of fieldsOf(must(defs[d]))) data[field] = r.data[field]
+  for (let d = 0; d <= depth; d++) for (const field of must(r.fields.get(must(defs[d])))) data[field] = r.data[field]
   return Object.freeze(data)
 }
 
@@ -1187,6 +1198,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
         values: undefined,
         wanted: [],
         live: [],
+        dirty: true,
       }
       w.cfg = { ...w.cfg, decls: [...w.cfg.decls, declared] }
     }
@@ -1223,7 +1235,7 @@ const place = (
   const add = (def: Def): void => {
     const depth = defs.length
     defs.push(def)
-    for (const field of fieldsOf(def)) {
+    for (const field of must(r.fields.get(def))) {
       declared.add(field)
       if (depth > keep) touched.add(field)
       const value = lists(give, field) ? give[field] : depth <= keep ? r.data[field] : must(decl(def, 'data'))[field]
@@ -1247,7 +1259,8 @@ const place = (
   if (held !== undefined)
     throw new Refused(`${held.where} is left only by its write's done, and its write has not settled`)
 
-  for (const state of defsOn(r.def, r.path).slice(keep + 1)) for (const field of fieldsOf(state)) touched.add(field)
+  for (const state of defsOn(r.def, r.path).slice(keep + 1))
+    for (const field of must(r.fields.get(state))) touched.add(field)
 
   const entered = r.entered.slice(0, keep + 1)
   while (entered.length < defs.length) entered.push(nextId(w))
@@ -1256,6 +1269,7 @@ const place = (
   // What is left is taken down while the state is still on the path it leaves, so that its exits see it there
   leave(w, r.ref, leaving, false)
   setRunning(w, { ...r, path, entered, data: Object.freeze(data), moves: starting ? 0 : r.moves + 1 }, r.ref)
+  dirtyDecls(w, r.ref, Object.keys(give), keep)
   const moved: SetupMove[] = []
   for (let depth = keep + 1; depth < defs.length; depth++) {
     const move = enter(w, r.ref, depth)
@@ -1273,13 +1287,14 @@ const place = (
     def = child
     const into = [...now.path, name as string]
     const fields: Record<string, unknown> = { ...now.data }
-    for (const field of fieldsOf(def)) {
+    const defFields = must(r.fields.get(def))
+    for (const field of defFields) {
       declared.add(field)
       const value = lists(give, field) ? give[field] : must(decl(def, 'data'))[field]
       if (value === given) throw new Refused(`${whereOf(r.ref, into)} is entered without its field ${field}`)
       fields[field] = value
     }
-    w.changes.push({ ref: r.ref, fields: fieldsOf(def), moved: true })
+    w.changes.push({ ref: r.ref, fields: [...defFields], moved: true })
     setRunning(w, { ...now, path: into, entered: [...now.entered, nextId(w)], data: Object.freeze(fields) }, r.ref)
     const move = enter(w, r.ref, into.length)
     if (move !== undefined) moved.push(move)
@@ -1365,7 +1380,7 @@ const make = (w: Working, ref: string, { at, give }: Taken): void => {
   if (at === undefined) {
     const fields = Object.keys(give)
     if (fields.length === 0) return
-    const declared = defsOn(r.def, r.path).flatMap(fieldsOf)
+    const declared = defsOn(r.def, r.path).flatMap((d) => must(r.fields.get(d)))
     const data: Record<string, unknown> = { ...r.data }
     for (const field of fields) {
       if (!declared.includes(field))
@@ -1375,6 +1390,7 @@ const make = (w: Working, ref: string, { at, give }: Taken): void => {
       data[field] = value
     }
     setRunning(w, { ...r, data: Object.freeze(data) }, ref)
+    dirtyDecls(w, ref, fields, r.entered.length - 1)
     w.changes.push({ ref, fields, moved: false })
     return
   }
@@ -1924,18 +1940,14 @@ const run = (
   if (after !== undefined && after.moves !== moves) requeue(w, record.ref)
 }
 
-const reportFailure = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown): void => {
+const reportFailure = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown, why = textOf(error)): void => {
   const refused = isRefused(error)
   const how = refused ? 'returned a change that was refused' : 'threw'
-  defect(
-    w,
-    `${record.ref}: the handler of ${record.kind} ${record.name} ${how}, and nothing it did was kept: ${textOf(error)}`,
-    {
-      ref: record.ref,
-      inStep: true,
-      ...(refused ? {} : { error }),
-    },
-  )
+  defect(w, `${record.ref}: the handler of ${record.kind} ${record.name} ${how}, and nothing it did was kept: ${why}`, {
+    ref: record.ref,
+    inStep: true,
+    ...(refused ? {} : { error }),
+  })
 }
 
 /** Freezes a refusal's data, kind, and message and assembles its failure outcome. */
@@ -1956,8 +1968,9 @@ const failedAsk = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown)
       error = refused
     }
   }
-  reportFailure(w, record, error)
-  return failure('failed', `${record.name} failed, and nothing it did was kept: ${textOf(error)}`)
+  const why = textOf(error)
+  reportFailure(w, record, error, why)
+  return failure('failed', `${record.name} failed, and nothing it did was kept: ${why}`)
 }
 
 /** An ask a handler answers: what its answer waits for is launched with it. */
@@ -2383,7 +2396,8 @@ const progress = (w: Working, id: number, updates: readonly unknown[]): void => 
     if (work.from !== undefined) w.out.push({ kind: 'progress', to: work.from, updates })
     return
   }
-  for (const [at, update] of updates.entries()) {
+  for (let at = 0; at < updates.length; at++) {
+    const update = updates[at]
     if (flying() === undefined) return
     if (spent(w)) {
       // Each update is a handler run, so a batch is held to the step's budget as what a step queues is
@@ -2537,7 +2551,12 @@ const released = (w: Working, id: number, failed: WorkFailure | undefined): void
 /** Who starts a state: an input for an owner, or a state, under whose runs the new one's work is owed. */
 type Starter =
   | { readonly owner: string | undefined }
-  | { readonly starter: string; readonly line: readonly number[]; readonly owner: string | undefined }
+  | {
+      readonly starter: string
+      readonly line: readonly number[]
+      readonly owner: string | undefined
+      readonly fields: ReadonlyMap<Def, readonly string[]>
+    }
 
 /**
  * A running state that `ref` is under, or that is under `ref`: the two would share addresses. Every state runs
@@ -2546,9 +2565,18 @@ type Starter =
 const shares = (w: Working, ref: string): string | undefined =>
   Object.keys(w.cfg.running).find((other) => ref.startsWith(`${other}/`) || other.startsWith(`${ref}/`))
 
+const checkDef = (state: Def, ref: string, fields: Map<Def, readonly string[]>): string | undefined => {
+  try {
+    return wrong(state, [], ref, undefined, new Set(), undefined, fields)
+  } catch (error) {
+    return `${ref} could not be read: ${textOf(error)}`
+  }
+}
+
 const start = (w: Working, ref: string, state: Def, give: Data, by: Starter, givenIsTable: boolean): void => {
   const draining = w.cfg.stopping.some((stopping) => stopping.owner !== undefined && stopping.owner === by.owner)
   const shared = 'starter' in by ? undefined : shares(w, ref)
+  const fields: ReadonlyMap<Def, readonly string[]> = 'starter' in by ? by.fields : new Map()
   const problem =
     w.cfg.running[ref] !== undefined
       ? `${ref}: a state runs there already`
@@ -2561,7 +2589,9 @@ const start = (w: Working, ref: string, state: Def, give: Data, by: Starter, giv
             ? `${ref} was not built by define`
             : !givenIsTable
               ? `${ref} is given what is not its fields`
-              : wrong(state, [], ref)
+              : 'starter' in by
+                ? undefined
+                : checkDef(state, ref, fields as Map<Def, readonly string[]>)
   if (problem !== undefined) {
     w.handled.push({ ref, kind: 'start', name: 'start', outcome: 'refused' })
     return defect(w, `${problem}, so nothing was started`, { ref, inStep: true })
@@ -2572,6 +2602,7 @@ const start = (w: Working, ref: string, state: Def, give: Data, by: Starter, giv
       ref,
       run,
       def: state,
+      fields,
       path: [],
       entered: [],
       data: Object.freeze({}),
@@ -2724,6 +2755,19 @@ const unasked = (w: Working, d: Decl, where: string, error: unknown): void =>
  * throws, or gives what cannot be asked for, is a defect: what it has live goes on, and it is not asked again
  * for the same values.
  */
+/** Marks declarations kept at depths `<= keep` on `ref` whose `from` lists any of `fields` as needing re-check. */
+const dirtyDecls = (w: Working, ref: string, fields: readonly string[], keep: number): void => {
+  if (fields.length === 0 || keep < 0) return
+  const r = w.cfg.running[ref]
+  if (r === undefined) return
+  const kept = new Set(r.entered.slice(0, keep + 1))
+  for (const d of w.cfg.decls) {
+    if (d.ref !== ref || d.dirty === true || !kept.has(d.entry)) continue
+    const from = declarationOf(w, d).declared.from
+    if (from !== undefined && from.some((f) => fields.includes(f))) setDecl(w, d, { dirty: true })
+  }
+}
+
 const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl => {
   const { declared, data, where } = declarationOf(w, d)
   const values = (declared.from ?? []).map((field) => data[field])
@@ -2736,7 +2780,7 @@ const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl 
       throw new Error('its each gives what is not a list of keys')
     if (new Set(keys).size !== keys.length) throw new Error('its each gives a key twice')
     const wanted = keys.flatMap((key) => askFor(d, declared, data, key) ?? [])
-    return setDecl(w, d, { values, wanted })
+    return setDecl(w, d, { values, wanted, dirty: true })
   } catch (error) {
     unasked(w, d, where, error)
     threw?.()
@@ -2750,7 +2794,9 @@ const askAgain = (w: Working, d: Decl, key: string, threw: () => void): Decl => 
   const { declared, data, where } = declarationOf(w, d)
   try {
     const item = askFor(d, declared, data, key)
-    return setDecl(w, d, { wanted: d.wanted.flatMap((one) => (one.key === key ? (item ?? []) : one)) })
+    const dirty =
+      d.dirty === true ? true : d.dirty === undefined ? [key] : d.dirty.includes(key) ? d.dirty : [...d.dirty, key]
+    return setDecl(w, d, { wanted: d.wanted.flatMap((one) => (one.key === key ? (item ?? []) : one)), dirty })
   } catch (error) {
     unasked(w, d, where, error)
     threw()
@@ -2826,7 +2872,14 @@ const begin = (w: Working, d: Decl, item: Wanted[number]): void => {
   if (d.kind === 'starts') {
     const ref = childRef(d.ref, d.name, item.key)
     const there = w.cfg.running[ref]?.run
-    start(w, ref, (declared as Starts).state, item.args as Data, { starter: d.ref, line: r.line, owner: r.owner }, true)
+    start(
+      w,
+      ref,
+      (declared as Starts).state,
+      item.args as Data,
+      { starter: d.ref, line: r.line, owner: r.owner, fields: r.fields },
+      true,
+    )
     const child = w.cfg.running[ref]
     // One that could not be started is not asked for again until what it is asked from changes
     // One that ran there already is another's: what another declaration of this state started, or an input
@@ -2926,6 +2979,8 @@ const reconcile = (w: Working, phase: 'begin' | 'again' | 'end'): boolean => {
       const want = d.wanted.find((item) => item.key === live.key)
       if (phase === 'again') {
         if (want === undefined) continue
+        if (d.dirty === undefined || (d.dirty !== true && (live.key === undefined || !d.dirty.includes(live.key))))
+          continue
         let unchanged = false
         try {
           unchanged = same(want.args, live.held)
@@ -3349,10 +3404,28 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
     }
     if (input.kind === 'progress') {
       freeze(input.updates, 'progress')
-      const copy: unknown[] = []
-      for (const [, update] of input.updates.entries()) copy.push(update)
-      freeze(copy, 'progress')
-      progressUpdates = copy
+      const length = input.updates.length
+      if (input.updates.entries !== Array.prototype.entries) {
+        const copy: unknown[] = []
+        for (const [, update] of input.updates.entries()) {
+          if (copy.length >= length) throw new Refused('progress updates yielded more items than its length')
+          freeze(update, 'progress')
+          copy.push(update)
+        }
+        progressUpdates = Object.freeze(copy)
+      } else {
+        if (input.updates[Symbol.iterator] !== Array.prototype[Symbol.iterator]) {
+          throw new Refused('progress updates could not be iterated as a list')
+        }
+        const copy: unknown[] = []
+        for (let i = 0; i < length; i++) {
+          const update = input.updates[i]
+          if (typeof update === 'function' || (typeof update === 'object' && update !== null))
+            freeze(update, 'progress')
+          copy.push(update)
+        }
+        progressUpdates = Object.freeze(copy)
+      }
     }
     if (input.kind === 'view') freeze(input.rows, 'rows')
   } catch (error) {
@@ -3428,7 +3501,11 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
     // What follows from data is begun and ended by a step. An input that took none begins nothing, what a halted
     // step left owed included: that waits for the next step.
     if (w.halted || w.refusing || w.handled.length === 0) break
-    if (!reconcile(w, 'begin') && !reconcile(w, 'again') && !reconcile(w, 'end')) break
+    if (!reconcile(w, 'begin') && !reconcile(w, 'again') && !reconcile(w, 'end')) {
+      if (w.cfg.decls.some((d) => d.dirty !== undefined))
+        w.cfg = { ...w.cfg, decls: w.cfg.decls.map((d) => (d.dirty === undefined ? d : { ...d, dirty: undefined })) }
+      break
+    }
   }
   // What a halted step did not get to reload is kept for the step after it
   const kept = w.cfg.reloads

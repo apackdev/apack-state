@@ -2234,6 +2234,174 @@ export const data: readonly Case[] = [
         )
         equal(sb.read('sp/kid')?.data['x'], 8, 'child restarts cleanly with new x: 8')
       }
+
+      // 18. C-1: definition whose data is a Proxy throwing on Nth ownKeys call (N = 1..12) never leaks raw error
+      for (let N = 1; N <= 12; N++) {
+        let calls = 0
+        const proxyData = new Proxy(
+          { n: 0 },
+          {
+            ownKeys(t) {
+              calls += 1
+              if (calls >= N) throw new Error('TRAP')
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        let def: ReturnType<typeof define> | undefined
+        let defineErr: unknown
+        try {
+          def = define({
+            data: proxyData,
+            on: { PING: (_e, { data }) => ({ data: { n: Number(data['n']) + 1 } }) },
+          })
+        } catch (err) {
+          defineErr = err
+        }
+        if (defineErr !== undefined) {
+          ok(
+            defineErr instanceof TypeError &&
+              /could not be read|could not be frozen|not plain data/.test(defineErr.message),
+            `C-1 N=${N}: define threw refusal TypeError instead of raw error: ${String(defineErr)}`,
+          )
+          continue
+        }
+        const cb = bench(kernel)
+        const startOut = cb.start('s', def!)
+        const startDefects = of(startOut, 'defect')
+        if (startDefects.length > 0) {
+          equal(startDefects.length, 1, `C-1 N=${N}: refused start emits one defect`)
+          ok(
+            startDefects[0]!.message.includes('could not be read') &&
+              startDefects[0]!.message.includes('so nothing was started'),
+            `C-1 N=${N}: start refusal wording: ${startDefects[0]!.message}`,
+          )
+          equal(cb.read('s'), undefined, `C-1 N=${N}: refused start starts nothing`)
+        } else {
+          const pingOut = cb.event('s', 'PING')
+          equal(of(pingOut, 'defect'), [], `C-1 N=${N}: accepted start handles PING with zero defects`)
+          equal(cb.read('s')?.data['n'], 1, `C-1 N=${N}: accepted start updates n to 1`)
+        }
+      }
+
+      // 19. C-3: progress updates Proxy returning an endless generator for entries / Symbol.iterator is bounded and refused
+      {
+        let entriesYields = 0
+        let iterYields = 0
+        const makeEndless = (prop: 'entries' | typeof Symbol.iterator) =>
+          new Proxy([1, 2], {
+            get(t, k, r) {
+              if (k === prop) {
+                return function* () {
+                  for (let i = 0; ; i++) {
+                    if (prop === 'entries') entriesYields += 1
+                    else iterYields += 1
+                    yield prop === 'entries' ? [i, i] : i
+                  }
+                }
+              }
+              return Reflect.get(t, k, r)
+            },
+          })
+        for (const [label, prop] of [
+          ['entries', 'entries'],
+          ['Symbol.iterator', Symbol.iterator],
+        ] as const) {
+          const endOut = b.step({ kind: 'progress', work: callWork, updates: makeEndless(prop) as never })
+          equal(of(endOut, 'defect').length, 1, `C-3 ${label}: endless progress iterator produces one defect`)
+          ok(
+            only(endOut, 'defect').message.includes('an input was not taken'),
+            `C-3 ${label}: refusal uses input wording: ${only(endOut, 'defect').message}`,
+          )
+        }
+        ok(entriesYields <= 3, `C-3: endless entries generator bounded by length (got ${entriesYields} yields)`)
+        equal(iterYields, 0, 'C-3: endless Symbol.iterator generator is never entered')
+      }
+
+      // 20. C-5: ask handler throwing an Error whose message mutates across reads reports the same first message in both defect and failure outcome
+      {
+        let msgReads = 0
+        const askState = define({
+          data: {},
+          answers: {
+            FAIL: () => {
+              const err = new Error('initial')
+              Object.defineProperty(err, 'message', {
+                get() {
+                  msgReads += 1
+                  return msgReads === 1 ? 'm1' : 'm2'
+                },
+                configurable: true,
+              })
+              throw err
+            },
+          },
+        })
+        const ab = bench(kernel)
+        ab.start('as', askState)
+        const aOut = ab.ask('as', 'FAIL', 'ask-1', {})
+        equal(msgReads, 1, 'C-5: thrown ask error message is read once')
+        const d = only(aOut, 'defect')
+        const ans = only(aOut, 'answer')
+        ok(d.message.includes('m1') && !d.message.includes('m2'), `C-5 defect says m1: ${d.message}`)
+        ok(!ans.outcome.ok, 'C-5 ask fails')
+        ok(
+          ans.outcome.failure.message.includes('m1') && !ans.outcome.failure.message.includes('m2'),
+          `C-5 answer failure says m1: ${ans.outcome.failure.message}`,
+        )
+      }
+
+      // 21. C-8: runtime enforcement of the 5 unconstrained generic union/intersection shapes (T | Date, T | Map | null, (T | Date)[], T & { d: Date }, ask args: T | Date)
+      {
+        const genState = define({
+          data: { cur: null as unknown, xs: [] as unknown[], x: null as unknown },
+          on: {
+            SET_CUR: (e) => ({ data: { cur: (e as unknown as { v: unknown }).v } }),
+            SET_XS: (e) => ({ data: { xs: (e as unknown as { v: unknown }).v } }),
+            SET_X: (e) => ({ data: { x: (e as unknown as { v: unknown }).v } }),
+          },
+          answers: {
+            F: () => 1,
+          },
+        })
+        const gb = bench(kernel)
+        gb.start('gs', genState)
+        const shapeCases: readonly [string, () => ReturnType<typeof gb.step>, string, string][] = [
+          [
+            'T | Date',
+            () => gb.step({ kind: 'event', to: 'gs', event: { type: 'SET_CUR', v: new Date(0) } as never }),
+            'event.v',
+            'not plain data (Date)',
+          ],
+          [
+            'T | Map<string, number> | null',
+            () => gb.step({ kind: 'event', to: 'gs', event: { type: 'SET_CUR', v: new Map() } as never }),
+            'event.v',
+            'not plain data (Map)',
+          ],
+          [
+            '(T | Date)[]',
+            () => gb.step({ kind: 'event', to: 'gs', event: { type: 'SET_XS', v: [new Date(0)] } as never }),
+            'event.v[0]',
+            'not plain data (Date)',
+          ],
+          [
+            'T & { d: Date }',
+            () => gb.step({ kind: 'event', to: 'gs', event: { type: 'SET_X', v: { ok: 1, d: new Date(0) } } as never }),
+            'event.v.d',
+            'not plain data (Date)',
+          ],
+          ['ask args: T | Date', () => gb.ask('gs', 'F', 'c8-ask', new Date(0)), 'args', 'not plain data (Date)'],
+        ]
+        for (const [label, runCase, pathPart, kindPart] of shapeCases) {
+          const out = runCase()
+          const d = only(out, 'defect')
+          ok(
+            d.message.includes(pathPart) && d.message.includes(kindPart),
+            `C-8 ${label}: refused with path and kind: ${d.message}`,
+          )
+        }
+      }
     },
   },
 ]

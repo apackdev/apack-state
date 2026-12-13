@@ -405,6 +405,8 @@ const normaliseThrown = (
       let name = 'Error'
       let message = ''
       let hasStringMessage = false
+      let hasRawMessage = false
+      let rawMessage: unknown
       let stack: string | undefined
       let code: string | number | undefined
       let hasCause = false
@@ -416,10 +418,12 @@ const normaliseThrown = (
         // Ignore throwing getter on error name
       }
       try {
-        const rawMessage: unknown = thrown.message
+        rawMessage = thrown.message
         if (typeof rawMessage === 'string') {
           message = rawMessage
           hasStringMessage = true
+        } else if (rawMessage !== undefined) {
+          hasRawMessage = true
         }
       } catch {
         // Ignore throwing getter on error message
@@ -449,7 +453,19 @@ const normaliseThrown = (
         ...(code === undefined ? {} : { code }),
         ...(hasCause ? { cause: normaliseThrown(rawCause, seen, depth + 1).plain } : {}),
       }
-      return { plain, message: hasStringMessage ? message : safeText(thrown) }
+      let summary: string
+      if (hasStringMessage) {
+        summary = message
+      } else if (hasRawMessage) {
+        const text =
+          typeof rawMessage === 'object' && rawMessage !== null && seen.has(rawMessage)
+            ? '[Circular]'
+            : safeText(rawMessage)
+        summary = name === '' ? text : text === '' ? name : `${name}: ${text}`
+      } else {
+        summary = name
+      }
+      return { plain, message: summary }
     } finally {
       seen.delete(thrown)
     }

@@ -3582,6 +3582,94 @@ test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.
       },
     ],
     [
+      'C-4: Error with non-string message (5 then second) and mutating name (N1 then N2) reads each once',
+      () => {
+        let nameReads = 0
+        let msgReads = 0
+        const err = new Error('initial')
+        Object.defineProperty(err, 'name', {
+          get() {
+            nameReads += 1
+            return nameReads === 1 ? 'N1' : 'N2'
+          },
+          configurable: true,
+        })
+        Object.defineProperty(err, 'message', {
+          get() {
+            msgReads += 1
+            return msgReads === 1 ? 5 : 'second'
+          },
+          configurable: true,
+        })
+        throw err
+      },
+      (failure) => {
+        equal(failure.kind, 'failed')
+        equal(failure.error.name, 'N1')
+        equal(failure.error.message, '')
+        equal(failure.message, 'N1: 5')
+      },
+    ],
+    [
+      'C-4: Error whose first message read throws and name mutates reads each once',
+      () => {
+        let nameReads = 0
+        let msgReads = 0
+        const err = new Error('initial')
+        Object.defineProperty(err, 'name', {
+          get() {
+            nameReads += 1
+            return nameReads === 1 ? 'N1' : 'N2'
+          },
+          configurable: true,
+        })
+        Object.defineProperty(err, 'message', {
+          get() {
+            msgReads += 1
+            if (msgReads === 1) throw new Error('msg boom')
+            return 'second'
+          },
+          configurable: true,
+        })
+        throw err
+      },
+      (failure) => {
+        equal(failure.kind, 'failed')
+        equal(failure.error.name, 'N1')
+        equal(failure.error.message, '')
+        equal(failure.message, 'N1')
+      },
+    ],
+    [
+      'C-4: Error whose message returns itself does not re-read name or message',
+      () => {
+        let nameReads = 0
+        let msgReads = 0
+        const err = new Error('initial')
+        Object.defineProperty(err, 'name', {
+          get() {
+            nameReads += 1
+            return nameReads === 1 ? 'SelfErr' : 'N2'
+          },
+          configurable: true,
+        })
+        Object.defineProperty(err, 'message', {
+          get() {
+            msgReads += 1
+            return msgReads === 1 ? err : 'second'
+          },
+          configurable: true,
+        })
+        throw err
+      },
+      (failure) => {
+        equal(failure.kind, 'failed')
+        equal(failure.error.name, 'SelfErr')
+        equal(failure.error.message, '')
+        equal(failure.message, 'SelfErr: [Circular]')
+      },
+    ],
+    [
       'thrown cyclic plain object becomes { name: Thrown, message }',
       () => {
         const cyc = { a: 1 }

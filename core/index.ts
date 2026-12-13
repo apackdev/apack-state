@@ -1884,14 +1884,14 @@ const run = (
   if (w.moved) requeue(w, record.ref)
 }
 
-const reportFailure = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown): void => {
+const reportFailure = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown, why = textOf(error)): void => {
   const refused = isRefused(error)
   const how = refused ? 'returned a change that was refused' : 'threw'
-  defect(
-    w,
-    `${record.ref}: the handler of ${record.kind} ${record.name} ${how}, and nothing it did was kept: ${textOf(error)}`,
-    { ref: record.ref, inStep: true, ...(refused ? {} : { error }) },
-  )
+  defect(w, `${record.ref}: the handler of ${record.kind} ${record.name} ${how}, and nothing it did was kept: ${why}`, {
+    ref: record.ref,
+    inStep: true,
+    ...(refused ? {} : { error }),
+  })
 }
 
 /** Freezes a refusal's data, kind, and message and assembles its failure outcome. */
@@ -1912,8 +1912,9 @@ const failedAsk = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown)
       error = refused
     }
   }
-  reportFailure(w, record, error)
-  return failure('failed', `${record.name} failed, and nothing it did was kept: ${textOf(error)}`)
+  const why = textOf(error)
+  reportFailure(w, record, error, why)
+  return failure('failed', `${record.name} failed, and nothing it did was kept: ${why}`)
 }
 
 /** An ask a handler answers: what its answer waits for is launched with it. */
@@ -2355,7 +2356,8 @@ const progress = (w: Working, id: number, updates: readonly unknown[]): void => 
     if (first.from !== undefined) w.out.push({ kind: 'progress', to: first.from, updates })
     return
   }
-  for (const [at, update] of updates.entries()) {
+  for (let at = 0; at < updates.length; at++) {
+    const update = updates[at]
     // A handler of an update before this one may have dropped the work, which ends the batch
     const work = flying()
     if (work === undefined) return
@@ -2602,6 +2604,14 @@ const start = (
 
 const NO_OWNER: Owner = Object.freeze({ tops: empty<string>(), owed: 0, drains: Object.freeze([]) })
 
+const compileSafe = (state: Def, ref: string): Node | string => {
+  try {
+    return compile(state, ref)
+  } catch (error) {
+    return `${ref} could not be read: ${textOf(error)}`
+  }
+}
+
 /** What an input starts: a definition that `define` built, read here, given a table of fields. */
 const startTop = (
   w: Working,
@@ -2618,7 +2628,7 @@ const startTop = (
       : !givenIsTable
         ? `${ref} is given what is not its fields`
         : undefined)
-  start(w, ref, problem ?? compile(state, ref), give, undefined, owner)
+  start(w, ref, problem ?? compileSafe(state, ref), give, undefined, owner)
 }
 
 /**
@@ -3645,10 +3655,28 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
     }
     if (input.kind === 'progress') {
       freeze(input.updates, 'progress')
-      const copy: unknown[] = []
-      for (const [, update] of input.updates.entries()) copy.push(update)
-      freeze(copy, 'progress')
-      progressUpdates = copy
+      const length = input.updates.length
+      if (input.updates.entries !== Array.prototype.entries) {
+        const copy: unknown[] = []
+        for (const [, update] of input.updates.entries()) {
+          if (copy.length >= length) throw new Refused('progress updates yielded more items than its length')
+          freeze(update, 'progress')
+          copy.push(update)
+        }
+        progressUpdates = Object.freeze(copy)
+      } else {
+        if (input.updates[Symbol.iterator] !== Array.prototype[Symbol.iterator]) {
+          throw new Refused('progress updates could not be iterated as a list')
+        }
+        const copy: unknown[] = []
+        for (let i = 0; i < length; i++) {
+          const update = input.updates[i]
+          if (typeof update === 'function' || (typeof update === 'object' && update !== null))
+            freeze(update, 'progress')
+          copy.push(update)
+        }
+        progressUpdates = Object.freeze(copy)
+      }
     }
     if (input.kind === 'view') freeze(input.rows, 'rows')
   } catch (error) {

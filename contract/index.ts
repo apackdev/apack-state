@@ -625,6 +625,46 @@ const isExtensible = (value: object): boolean => {
   }
 }
 
+const errorText = (error: unknown): string => {
+  if (error instanceof Error) {
+    try {
+      const m: unknown = error.message
+      if (typeof m === 'string') return m
+    } catch {
+      return '[unprintable]'
+    }
+  }
+  try {
+    return String(error)
+  } catch {
+    return '[unprintable]'
+  }
+}
+
+const ownKeysOf = (value: object, where: string): PropertyKey[] => {
+  try {
+    return Reflect.ownKeys(value)
+  } catch (error) {
+    throw new TypeError(`${where} could not be read: ${errorText(error)}, so it is not plain data`)
+  }
+}
+
+const descriptorOf = (value: object, key: PropertyKey, where: string): PropertyDescriptor | undefined => {
+  try {
+    return Object.getOwnPropertyDescriptor(value, key)
+  } catch (error) {
+    throw new TypeError(`${where} could not be read: ${errorText(error)}, so it is not plain data`)
+  }
+}
+
+const safePlainFlag = (value: object, where: string): boolean => {
+  try {
+    return isPlain(value)
+  } catch (error) {
+    throw new TypeError(`${where} could not be read: ${errorText(error)}, so it could change after it was defined`)
+  }
+}
+
 /**
  * Checks iteratively that a definition's `data` table holds only plain data with no getters and no cycles. Shared
  * acyclic references are allowed, and `given` (a symbol) is allowed as a required-field mark. When `frozen` is true
@@ -640,7 +680,7 @@ const checkPlainData = (value: unknown, what: string, frozen: boolean): void => 
   const seen = new Set<object>([value])
   const onStack = new Set<object>([value])
   const open: { readonly value: object; readonly keys: readonly PropertyKey[]; next: number }[] = [
-    { value, keys: Reflect.ownKeys(value), next: 0 },
+    { value, keys: ownKeysOf(value, what), next: 0 },
   ]
   while (open.length > 0) {
     const top = open[open.length - 1] as { readonly value: object; readonly keys: readonly PropertyKey[]; next: number }
@@ -650,34 +690,33 @@ const checkPlainData = (value: unknown, what: string, frozen: boolean): void => 
       continue
     }
     const key = top.keys[top.next++] as PropertyKey
-    const held = Object.getOwnPropertyDescriptor(top.value, key)
+    const here = `${what} at ${pathOf(open)}`
+    const held = descriptorOf(top.value, key, here)
     if (held === undefined) continue
     if (!('value' in held))
-      throw new TypeError(
-        `${what} at ${pathOf(open)} reads ${String(key)} through a getter, so it could change after it was defined`,
-      )
+      throw new TypeError(`${here} reads ${String(key)} through a getter, so it could change after it was defined`)
     if (frozen && (held.configurable || held.writable))
-      throw new TypeError(`${what} at ${pathOf(open)} could not be frozen, so it could change after it was defined`)
+      throw new TypeError(`${here} could not be frozen, so it could change after it was defined`)
     const inner: unknown = held.value
-    if (typeof inner === 'function') throw new TypeError(`${what} at ${pathOf(open)} is not plain data (function)`)
+    if (typeof inner === 'function') throw new TypeError(`${here} is not plain data (function)`)
     if (typeof inner !== 'object' || inner === null) continue
-    if (onStack.has(inner)) throw new TypeError(`${what} at ${pathOf(open)} holds itself, so it is not plain data`)
+    if (onStack.has(inner)) throw new TypeError(`${here} holds itself, so it is not plain data`)
     if (seen.has(inner)) continue
     safeCheckPlain(inner, what, open)
     if (frozen && isExtensible(inner))
-      throw new TypeError(`${what} at ${pathOf(open)} could not be frozen, so it could change after it was defined`)
+      throw new TypeError(`${here} could not be frozen, so it could change after it was defined`)
     seen.add(inner)
     onStack.add(inner)
-    open.push({ value: inner, keys: Reflect.ownKeys(inner), next: 0 })
+    open.push({ value: inner, keys: ownKeysOf(inner, here), next: 0 })
   }
 }
 
 /** Throws for a getter anywhere in a value's plain objects and arrays, having changed nothing. */
 const readThrough = (value: unknown, seen: Set<object>): void => {
-  if (typeof value !== 'object' || value === null || seen.has(value) || !isPlain(value)) return
+  if (typeof value !== 'object' || value === null || seen.has(value) || !safePlainFlag(value, 'a definition')) return
   seen.add(value)
-  for (const key of Reflect.ownKeys(value)) {
-    const held = Object.getOwnPropertyDescriptor(value, key)
+  for (const key of ownKeysOf(value, 'a definition')) {
+    const held = descriptorOf(value, key, 'a definition')
     if (held === undefined) continue
     if (!('value' in held))
       throw new TypeError(`a definition reads ${String(key)} through a getter, so it could change after it was defined`)
@@ -686,11 +725,17 @@ const readThrough = (value: unknown, seen: Set<object>): void => {
 }
 
 const freezeThrough = (value: unknown, seen: Set<object>): void => {
-  if (typeof value !== 'object' || value === null || seen.has(value) || !isPlain(value)) return
+  if (typeof value !== 'object' || value === null || seen.has(value) || !safePlainFlag(value, 'a definition')) return
   seen.add(value)
-  Object.freeze(value)
-  for (const key of Reflect.ownKeys(value)) {
-    const held = Object.getOwnPropertyDescriptor(value, key)
+  try {
+    Object.freeze(value)
+  } catch (error) {
+    throw new TypeError(
+      `a definition could not be frozen: ${errorText(error)}, so it could change after it was defined`,
+    )
+  }
+  for (const key of ownKeysOf(value, 'a definition')) {
+    const held = descriptorOf(value, key, 'a definition')
     if (held === undefined) continue
     // Once it is frozen a value cannot say of a key what is not so, so one that hid a getter until now is found
     if (!('value' in held))
@@ -719,8 +764,8 @@ const settle = (value: unknown, what: string, frozen: boolean): void => {
   if (!ok) throw new TypeError(`${what} is not a plain object, so it could change after it was defined`)
   if (frozen && isExtensible(value))
     throw new TypeError(`${what} could not be frozen, so it could change after it was defined`)
-  for (const key of Reflect.ownKeys(value)) {
-    const held = Object.getOwnPropertyDescriptor(value, key)
+  for (const key of ownKeysOf(value, what)) {
+    const held = descriptorOf(value, key, what)
     if (held === undefined) continue
     if (!('value' in held))
       throw new TypeError(`${what} reads ${String(key)} through a getter, so it could change after it was defined`)
@@ -729,27 +774,43 @@ const settle = (value: unknown, what: string, frozen: boolean): void => {
   }
 }
 
+const ownEntries = (value: object, what: string): [string, unknown][] => {
+  const out: [string, unknown][] = []
+  for (const key of ownKeysOf(value, what)) {
+    if (typeof key !== 'string') continue
+    const held = descriptorOf(value, key, what)
+    if (held !== undefined && held.enumerable) out.push([key, held.value])
+  }
+  return out
+}
+
 const settleDef = (def: unknown, what: string, seen: Set<object>, frozen: boolean): void => {
   if (typeof def !== 'object' || def === null || seen.has(def)) return
   seen.add(def)
   settle(def, what, frozen)
-  const own = def as Readonly<Record<string, unknown>>
-  for (const key of TABLES) settle(own[key], `${what}'s ${key}`, frozen)
-  if (own['data'] !== undefined) checkPlainData(own['data'], `${what}'s data`, frozen)
+  const ownOf = (key: string): unknown => {
+    const held = descriptorOf(def, key, what)
+    return held !== undefined && held.enumerable ? held.value : undefined
+  }
+  for (const key of TABLES) settle(ownOf(key), `${what}'s ${key}`, frozen)
+  const data = ownOf('data')
+  if (data !== undefined) checkPlainData(data, `${what}'s data`, frozen)
   for (const key of NESTED) {
-    const entries = own[key]
+    const entries = ownOf(key)
     if (typeof entries !== 'object' || entries === null) continue
-    for (const [name, entry] of Object.entries(entries)) {
+    for (const [name, entry] of ownEntries(entries, `${what}'s ${key}`)) {
       settle(entry, `${what}'s ${key} ${name}`, frozen)
       // A state it starts is a definition of its own, settled as this one is
-      if (key === 'starts' && typeof entry === 'object' && entry !== null)
-        settleDef((entry as { state?: unknown }).state, `${what}'s ${key} ${name}`, seen, frozen)
+      if (key === 'starts' && typeof entry === 'object' && entry !== null) {
+        const child = descriptorOf(entry, 'state', `${what}'s ${key} ${name}`)
+        if (child !== undefined && child.enumerable) settleDef(child.value, `${what}'s ${key} ${name}`, seen, frozen)
+      }
     }
   }
-  const states = own['states']
+  const states = ownOf('states')
   settle(states, `${what}'s states`, frozen)
   if (typeof states !== 'object' || states === null) return
-  for (const [name, state] of Object.entries(states)) settleDef(state, `${what}.${name}`, seen, frozen)
+  for (const [name, state] of ownEntries(states, `${what}'s states`)) settleDef(state, `${what}.${name}`, seen, frozen)
 }
 
 const DEFINED: unique symbol = Symbol.for('@apackdev/state/defined')

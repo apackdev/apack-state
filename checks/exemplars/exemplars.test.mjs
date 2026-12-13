@@ -405,6 +405,94 @@ test('the host the exemplars run on normalises non-plain, cyclic, and hostile th
       },
     ],
     [
+      'C-4: Error with non-string message (5 then second) and mutating name (N1 then N2) reads each once',
+      () => {
+        let nameReads = 0
+        let msgReads = 0
+        const err = new Error('initial')
+        Object.defineProperty(err, 'name', {
+          get() {
+            nameReads += 1
+            return nameReads === 1 ? 'N1' : 'N2'
+          },
+          configurable: true,
+        })
+        Object.defineProperty(err, 'message', {
+          get() {
+            msgReads += 1
+            return msgReads === 1 ? 5 : 'second'
+          },
+          configurable: true,
+        })
+        throw err
+      },
+      (f) => {
+        equal(f.kind, 'failed')
+        equal(f.error.name, 'N1')
+        equal(f.error.message, '')
+        equal(f.message, 'N1: 5')
+      },
+    ],
+    [
+      'C-4: Error whose first message read throws and name mutates reads each once',
+      () => {
+        let nameReads = 0
+        let msgReads = 0
+        const err = new Error('initial')
+        Object.defineProperty(err, 'name', {
+          get() {
+            nameReads += 1
+            return nameReads === 1 ? 'N1' : 'N2'
+          },
+          configurable: true,
+        })
+        Object.defineProperty(err, 'message', {
+          get() {
+            msgReads += 1
+            if (msgReads === 1) throw new Error('msg boom')
+            return 'second'
+          },
+          configurable: true,
+        })
+        throw err
+      },
+      (f) => {
+        equal(f.kind, 'failed')
+        equal(f.error.name, 'N1')
+        equal(f.error.message, '')
+        equal(f.message, 'N1')
+      },
+    ],
+    [
+      'C-4: Error whose message returns itself does not re-read name or message',
+      () => {
+        let nameReads = 0
+        let msgReads = 0
+        const err = new Error('initial')
+        Object.defineProperty(err, 'name', {
+          get() {
+            nameReads += 1
+            return nameReads === 1 ? 'SelfErr' : 'N2'
+          },
+          configurable: true,
+        })
+        Object.defineProperty(err, 'message', {
+          get() {
+            msgReads += 1
+            return msgReads === 1 ? err : 'second'
+          },
+          configurable: true,
+        })
+        throw err
+      },
+      (f) => {
+        equal(f.kind, 'failed')
+        equal(f.error.name, 'SelfErr')
+        equal(f.error.message, '')
+        equal(f.message, 'SelfErr: [Circular]')
+      },
+    ],
+    [
       'Error reads name before cause matching host/index.ts read order',
       () => {
         let currentName = 'before-cause'
