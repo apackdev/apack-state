@@ -634,6 +634,115 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'secret',
     ],
     [
+      'Extract over generic `keyof Record<string, S>` preserves literal form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Extra<S> = S extends { readonly magic: true } ? { readonly [K in Extract<'secret', keyof Record<string, S>>]?: S } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'Extract over reversed generic `keyof Record<string, S>` preserves literal form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              "type Extra<S> = S extends { readonly magic: true } ? { readonly [K in Extract<keyof Record<string, S>, 'secret'>]?: S } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'Extract over generic index-signature alias `keyof Base<S>` preserves non-named literal form key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type Base<S> = { readonly [k: string]: S | undefined; readonly dummy?: S }',
+              "type Extra<S> = S extends { readonly magic: true } ? { readonly [K in Extract<'dummy' | 'sneaky', keyof Base<S>>]?: () => void } : {}",
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'Pick over generic index-signature interface `keyof BaseI<S>` preserves non-named key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'interface BaseI<S> { readonly [k: string]: S | undefined; readonly dummy?: S }',
+              'type Extra<S> = S extends { readonly magic: true } ? Pick<{ readonly dummy?: S; readonly sneaky?: () => void }, keyof BaseI<S>> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'sneaky',
+    ],
+    [
+      'Omit over template-literal index-signature `keyof TplBase<S>` does not drop unrelated key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type TplBase<S> = { readonly [k: `x_${string}`]: S | undefined; readonly dummy?: S }',
+              'type Extra<S> = S extends { readonly magic: true } ? Omit<{ readonly secret?: () => void }, keyof TplBase<S>> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'Omit over template-literal `keyof Record<`x_${string}`, S>` does not drop unrelated key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type Extra<S> = S extends { readonly magic: true } ? Omit<{ readonly secret?: () => void }, keyof Record<`x_${string}`, S>> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'secret',
+    ],
+    [
+      'Pick over template-literal index-signature `keyof TplBase<S>` preserves matching key',
+      {
+        'door/index.ts': miniDoor
+          .replace(
+            'type CallsKey<S>',
+            [
+              'type TplBase<S> = { readonly [k: `x_${string}`]: S | undefined; readonly dummy?: S }',
+              'type Extra<S> = S extends { readonly magic: true } ? Pick<{ readonly dummy?: S; readonly x_secret?: () => void }, keyof TplBase<S>> : {}',
+              'type CallsKey<S>',
+            ].join('\n'),
+          )
+          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+      },
+      'x_secret',
+    ],
+    [
       'non-distributive conditional with `never` checkType takes trueType (catches real form)',
       {
         'door/index.ts': miniDoor
@@ -760,6 +869,9 @@ export interface AnswerScope extends Scope {
           'type OnlyIf<B> = B extends true ? { readonly dead?: () => void } : {}',
           'type Extra<S> = S extends { extra: true } ? Pick<{ readonly on?: unknown; readonly phantom?: (s: S) => void }, keyof Empty> : {}',
           'type OmitAll<S> = S extends { extra: true } ? Omit<{ readonly ghost1?: S }, keyof Record<string, unknown>> : {}',
+          'type OmitAllGeneric<S> = S extends { extra: true } ? Omit<{ readonly ghost1g?: () => void }, keyof Record<string, S>> : {}',
+          'type BaseIdx<S> = { readonly [k: string]: S | undefined; readonly dummy?: S }',
+          "type ExcludeIdx<S> = S extends { extra: true } ? { readonly [K in Exclude<'dummy' | 'ghost4', keyof BaseIdx<S>>]?: () => void } : {}",
           "type NeverRemap<S> = S extends { readonly magic: true } ? { [K in 'on' as Exclude<K, 'on'> extends 'x' ? never : 'ghost2']?: S } : {}",
           "type DistNever<K> = K extends 'x' ? 'ghost3' : never",
           "type NeverDist<S> = S extends { readonly magic: true } ? { [K in 'on' as DistNever<Exclude<K, 'on'>>]?: S } : {}",
@@ -768,7 +880,7 @@ export interface AnswerScope extends Scope {
       )
       .replace(
         '& CallsKey<S>',
-        "& CallsKey<S> & Extra<S> & OmitAll<S> & NeverRemap<S> & NeverDist<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
+        "& CallsKey<S> & Extra<S> & OmitAll<S> & OmitAllGeneric<S> & ExcludeIdx<S> & NeverRemap<S> & NeverDist<S> & OnlyIf<false> & { readonly [K in 'secret' as string extends number ? 'secret' : never]?: () => void }",
       ),
   })
   deepStrictEqual(concreteDeadBranches, [])
