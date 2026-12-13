@@ -27,6 +27,7 @@ import {
   ReactiveEffect,
   computed,
   effectScope,
+  getCurrentScope,
   inject,
   onScopeDispose,
   shallowRef,
@@ -521,13 +522,15 @@ const reading = (
   readonly view: Value | undefined
   readonly done: () => void
 } => {
+  // If an entry already exists for `ref` while an in-flight step has not yet updated it (Pass 2 of a sibling
+  // address or an early `system.subscribe`), sync it to `shown` BEFORE mutating any box tables or adding `reader`
+  // so a throwing or unmounting sync watcher on an existing reader can never leak `reader` or orphan the entry.
+  const existing = boxes.get(system)?.at.get(ref)
+  if (existing !== undefined) applyEntry(existing, readValue(system, ref))
   let all = boxes.get(system)
   if (all === undefined) {
     const at: Boxes['at'] = new Map()
     const stop = system.subscribe((refs) => {
-      // Pass 1: advance every affected binding's shown run BEFORE updating any mirror or firing any sync watcher,
-      // so a watcher on one state calling another state's `Bound.send` (or stopping it) sees the step's new runs.
-      const updates: { readonly entry: Entry; readonly now: Value | undefined }[] = []
       for (const changed of refs) {
         const found = at.get(changed)
         if (found === undefined) continue
@@ -538,11 +541,6 @@ const reading = (
             for (const r of found.readers) r.run = nowRun
           }
         }
-        updates.push({ entry: found, now })
-      }
-      // Pass 2: update mirrors and reactive boxes.
-      for (const { entry: found, now } of updates) {
-        if (found.readers.size === 0) continue
         applyEntry(found, now)
       }
     })
@@ -556,29 +554,26 @@ const reading = (
     const mirror = liveNow === undefined ? undefined : makeMirror(liveNow)
     found = { ref, box: shallowRef<Value | undefined>(mirror?.view), mirror, readers: new Set() }
     all.at.set(ref, found)
-    reader.run = liveRun
-    found.readers.add(reader)
-  } else {
-    // If another reader mounted this entry before an in-flight step finished Pass 2 (or before reading()'s
-    // subscription ran), sync the shared mirror to `shown` now so this new binding never captures a torn pre-step
-    // view beside a post-step run. Add `reader` before `applyEntry` so an existing reader's sync watcher unmounting
-    // itself cannot orphan `found` while we are attaching to it.
-    reader.run = liveRun
-    found.readers.add(reader)
-    applyEntry(found, liveNow)
   }
+  reader.run = liveRun
+  found.readers.add(reader)
   const mine = all
+  let finished = false
   return {
     box: found.box,
     view: found.mirror?.view,
     done: () => {
+      if (finished) return
+      finished = true
       found.readers.delete(reader)
       if (found.readers.size > 0) return
       found.mirror?.stop()
-      mine.at.delete(ref)
+      if (mine.at.get(ref) === found) mine.at.delete(ref)
       if (mine.at.size > 0) return
-      mine.stop()
-      boxes.delete(system)
+      if (boxes.get(system) === mine) {
+        mine.stop()
+        boxes.delete(system)
+      }
     },
   }
 }
@@ -618,21 +613,33 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     if (system === undefined) {
       throw new Error('No system was provided to this app. Call `provide(app, system)` where the app is made')
     }
+    const scope = getCurrentScope()
     if (typeof source === 'string') {
       const ref = resolve === undefined ? source : resolve(source)
       const reader: Reader = { run: undefined }
-      const { box, view, done } = reading(system, ref, reader)
-      let disposed = false
-      onScopeDispose(() => {
-        const live = shownRun(system, { ref })
-        if (live !== undefined) reader.run = live
-        disposed = true
-        done()
-      })
+      let disposed = scope !== undefined && !scope.active
+      let done: (() => void) | undefined
+      if (!disposed) {
+        onScopeDispose(() => {
+          if (done !== undefined) {
+            const live = shownRun(system, { ref })
+            if (live !== undefined) reader.run = live
+          }
+          disposed = true
+          done?.()
+          done = undefined
+        })
+      }
+      const attached = reading(system, ref, reader)
+      if (disposed) {
+        attached.done()
+      } else {
+        done = attached.done
+      }
       // A component that is being taken down still reads what it last drew. Use `view` (plain field, not `box.value`)
       // so calling `useState(name)` inside an active effect never tracks `box`.
-      const last = shallowRef<Value | undefined>(view)
-      watch(box, (now) => now !== undefined && (last.value = now), { flush: 'sync' })
+      const last = shallowRef<Value | undefined>(attached.view)
+      watch(attached.box, (now) => now !== undefined && (last.value = now), { flush: 'sync' })
       const state = computed(() => {
         if (last.value === undefined) throw new Error(`${ref} is read by a component, and no state has run there`)
         return last.value
@@ -658,17 +665,27 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     // (or last shown run while stopped / after dispose) while tracking zero Vue refs and leaking nothing into any
     // active caller `EffectScope`.
     const resolved = computed(() => toValue(source).ref)
-    const reader: Reader = { run: undefined }
+    let currentReader: Reader = { run: undefined }
     let currentRef = ''
     let currentBox: ShallowRef<Value | undefined> | undefined
     let currentDone: (() => void) | undefined
-    let disposed = false
+    let disposed = scope !== undefined && !scope.active
+    let switchGen = 0
     const switchTo = (ref: string): ShallowRef<Value | undefined> | undefined => {
       if (disposed) return currentBox
       if (currentDone !== undefined && currentRef === ref) return currentBox
+      const gen = ++switchGen
+      const nextReader: Reader = { run: undefined }
+      const next = reading(system, ref, nextReader)
+      // If a sync watcher fired while syncing `ref` disposed this binding or redirected it elsewhere,
+      // release the superseded attachment without clobbering `currentRef`/`currentReader`/`currentDone`.
+      if (disposed || gen !== switchGen) {
+        next.done()
+        return currentBox
+      }
       const prevDone = currentDone
-      const next = reading(system, ref, reader)
       currentRef = ref
+      currentReader = nextReader
       currentBox = next.box
       currentDone = next.done
       prevDone?.()
@@ -682,31 +699,33 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         detached.stop()
       }
     }
-    watchEffect(
-      () => {
-        switchTo(resolved.value)
-      },
-      { flush: 'sync' },
-    )
-    onScopeDispose(() => {
-      if (currentDone !== undefined) {
-        const live = shownRun(system, { ref: currentRef })
-        if (live !== undefined) reader.run = live
-      }
-      disposed = true
-      currentDone?.()
-      currentDone = undefined
-    })
+    if (!disposed) {
+      onScopeDispose(() => {
+        if (currentDone !== undefined) {
+          const live = shownRun(system, { ref: currentRef })
+          if (live !== undefined) currentReader.run = live
+        }
+        disposed = true
+        currentDone?.()
+        currentDone = undefined
+      })
+      watchEffect(
+        () => {
+          switchTo(resolved.value)
+        },
+        { flush: 'sync' },
+      )
+    }
     return bound(
       system,
       computed(() => switchTo(resolved.value)?.value),
       () => {
-        if (disposed) return { ref: currentRef, run: reader.run }
-        const ref = peekRef()
-        switchTo(ref)
-        const live = shownRun(system, { ref })
-        if (live !== undefined) reader.run = live
-        return { ref, run: reader.run }
+        if (disposed) return { ref: currentRef, run: currentReader.run }
+        switchTo(peekRef())
+        if (disposed) return { ref: currentRef, run: currentReader.run }
+        const live = shownRun(system, { ref: currentRef })
+        if (live !== undefined) currentReader.run = live
+        return { ref: currentRef, run: currentReader.run }
       },
       () => resolved.value,
     )

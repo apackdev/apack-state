@@ -4740,7 +4740,12 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         { flush: 'sync' },
       )
     })
-    const movedMounted = mount(() => useState(() => (which.value === 'a' ? ha : hb)))
+    const movedMounted = mount(() =>
+      useState(() => {
+        if (which.value === 'throw') throw new Error('disposed getter must not run')
+        return which.value === 'a' ? ha : hb
+      }),
+    )
     movedBound = movedMounted.got
     await movedBound.send({ type: 'INC' })
     equal(sys.read(ha)?.data.n, 1, `${kname}: initial send reaches A`)
@@ -4815,12 +4820,156 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     )
     moveDMounted.scope.stop()
 
-    // Disposing movedMounted and mutating `which` back to 'a' must NOT pair 'a' with 'b's run
+    // 3d. Re-entrancy and leak safety when reading() syncs an existing entry during an in-flight step:
+    // (i) disposing a handle-form binding during switchTo() keeps its old ref+run frozen (never pairs new ref with
+    // old run), leaves a newly mounted reader on the old ref attached, and leaks zero system subscriptions;
+    // (ii) re-entrantly redirecting during switchTo() keeps the inner target and leaks zero subscriptions;
+    // (iii) stopping or throwing during named-form reading() leaks zero subscriptions.
+    {
+      let activeSubs = 0
+      const reDefects = []
+      const reTraces = []
+      const rawSys = makeSys({
+        clock: manualClock(),
+        onDefect: (d) => void reDefects.push(d.message),
+        trace: (about, line) => void reTraces.push({ about, line }),
+      })
+      t.after(() => rawSys.close())
+      const origSub = rawSys.subscribe.bind(rawSys)
+      rawSys.subscribe = (cb) => {
+        activeSubs += 1
+        const off = origSub(cb)
+        return () => {
+          activeSubs -= 1
+          off()
+        }
+      }
+      const reApp = createApp({ render: () => null })
+      const { provide: reProvide, useState: reUseState } = vueBinding()
+      reProvide(reApp, rawSys)
+      const reMount = (read) => {
+        const scope = effectScope()
+        const got = scope.run(() => reApp.runWithContext(read))
+        return { got, scope }
+      }
+
+      const reHostH = rawSys.start('reHost', syncRestartHost)
+      const reAH = rawSys.start('reA', itemDef)
+      const reCH = rawSys.start('reC', itemDef)
+      const reHostM = reMount(() => reUseState('reHost'))
+      const reB1 = reMount(() => reUseState(() => reHostM.got.child('one')))
+      const target1 = ref(reAH)
+      const h1 = reMount(() => reUseState(() => target1.value))
+      let freshA
+      let mode = 'dispose'
+      let stopTarget
+      let threwCount = 0
+
+      reHostM.scope.run(() => {
+        watch(
+          () => reHostM.got.state.value.data.ver,
+          (ver) => {
+            if (ver === 2 && mode === 'dispose') target1.value = reHostM.got.child('one')
+            if (ver === 3 && mode === 'redirect') target1.value = reHostM.got.child('one')
+            if (ver === 4 && mode === 'stopMount') {
+              stopTarget = effectScope()
+              stopTarget.run(() => reApp.runWithContext(() => reUseState('reHost/one')))
+            }
+            if (ver === 5 && mode === 'throwMount') {
+              const s = effectScope()
+              try {
+                s.run(() => reApp.runWithContext(() => reUseState('reHost/one')))
+              } catch {
+                threwCount += 1
+              } finally {
+                s.stop()
+              }
+            }
+          },
+          { flush: 'sync' },
+        )
+      })
+      reB1.scope.run(() => {
+        watch(
+          () => reB1.got.state.value?.data.ver,
+          (ver) => {
+            if (ver === 2 && mode === 'dispose') {
+              h1.scope.stop()
+              freshA = reMount(() => reUseState('reA'))
+            }
+            if (ver === 3 && mode === 'redirect') {
+              target1.value = reCH
+              void h2.got.state.value
+            }
+            if (ver === 4 && mode === 'stopMount') {
+              // Stopping a fresh scope mounted during applyEntry must not leak
+              stopTarget?.stop()
+            }
+            if (ver === 5 && mode === 'throwMount') {
+              throw new Error('watcher boom')
+            }
+          },
+          { flush: 'sync' },
+        )
+      })
+
+      // (i) Dispose during switchTo + freshA mounted on reA
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 2 })
+      await h1.got.send({ type: 'INC' })
+      equal(
+        rawSys.read(reAH)?.data.n,
+        1,
+        `${kname}: disposed binding kept frozen reA + reA run (not reHost/one + reA run)`,
+      )
+      equal(rawSys.read(reHostM.got.child('one'))?.data.n, 0, `${kname}: reHost/one untouched by disposed h1`)
+      await rawSys.send(reAH, { type: 'INC' })
+      equal(
+        freshA.got.state.value.data.n,
+        2,
+        `${kname}: freshA on reA stays attached (double prevDone cannot detach it)`,
+      )
+      freshA.scope.stop()
+
+      // (ii) Re-entrant redirect during switchTo
+      mode = 'redirect'
+      target1.value = reAH
+      const h2 = reMount(() => reUseState(() => target1.value))
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 3 })
+      await h2.got.send({ type: 'INC' })
+      equal(rawSys.read(reCH)?.data.n, 1, `${kname}: re-entrant redirect during switchTo stays on inner target reC`)
+      h2.scope.stop()
+
+      // (iii-a) Stopping the mounting scope inside applyEntry during named useState
+      mode = 'stopMount'
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 4 })
+      equal(stopTarget?.active, false, `${kname}: mounting scope was stopped mid-applyEntry`)
+
+      // (iii-b) Throwing watcher inside applyEntry during named useState
+      mode = 'throwMount'
+      await rawSys.send(reHostH, { type: 'SET', show: true, ver: 5 })
+      equal(threwCount, 1, `${kname}: throwing watcher during applyEntry unwound cleanly`)
+
+      reB1.scope.stop()
+      reHostM.scope.stop()
+      equal(activeSubs, 0, `${kname}: zero leaked system subscriptions after all re-entrancy/dispose/throw scenarios`)
+      equal(reDefects, [], `${kname}: zero defects in re-entrancy scenarios`)
+      equal(
+        reTraces.filter((tr) => tr.about === 'ignored'),
+        [],
+        `${kname}: zero ended-run traces in re-entrancy scenarios`,
+      )
+    }
+
+    // Disposing movedMounted and mutating `which` must NOT evaluate the getter or pair 'a' with 'b's run
     movedMounted.scope.stop()
-    which.value = 'a'
+    which.value = 'throw'
     await movedBound.send({ type: 'INC' })
     equal(sys.read(ha)?.data.n, 1, `${kname}: disposed binding does not follow later source change to A`)
-    equal(sys.read(hb)?.data.n, 2, `${kname}: disposed binding keeps sending to its last box (B, run B)`)
+    equal(
+      sys.read(hb)?.data.n,
+      2,
+      `${kname}: disposed binding keeps sending to its last box (B, run B) without re-running source getter`,
+    )
 
     // 4. Handle from `start` and handle from `at` reach whoever is there before and after stop + start
     const placeH = sys.start('place', itemDef)
