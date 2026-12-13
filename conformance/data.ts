@@ -2427,6 +2427,56 @@ export const data: readonly Case[] = [
         }
         equal(handlerRan, 4, 'C-8: all 4 state-data handlers actually executed and had their returned data refused')
       }
+
+      // 22. R2-1 (C-1): loads.<name>.every Proxy never throws out of step() or size() on root or substate
+      {
+        const sharedWork = () => 1
+        const sharedDone = () => {}
+        for (let N = 1; N <= 6; N++) {
+          let gets = 0
+          const every = new Proxy(
+            { ms: 100, first: 'after' as const },
+            {
+              get(t, k, r) {
+                if ((k === 'ms' || k === 'first') && ++gets >= N) throw new Error(`EVERY_GET_${N}`)
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          const eb = bench(kernel)
+          const def = define({ data: { x: 0 }, loads: { l: { every, work: sharedWork, done: sharedDone } } })
+          const out = eb.start('e', def)
+          ok(Array.isArray(out), `C-1 every root get N=${N}: step returned outputs without throwing`)
+          ok(typeof kernel.size(eb.config) === 'number', `C-1 every root get N=${N}: size() did not throw`)
+        }
+        // Substate entry + late-throwing ownKeys / getOwnPropertyDescriptor / getPrototypeOf on loads.l.every
+        for (const trap of ['ownKeys', 'getOwnPropertyDescriptor', 'getPrototypeOf'] as const) {
+          let armed = false
+          const every = new Proxy(
+            { ms: 100, first: 'after' as const },
+            {
+              [trap](...args: unknown[]) {
+                if (armed) throw new Error(`EVERY_LATE_${trap}`)
+                return (Reflect[trap] as (...a: unknown[]) => unknown)(...args)
+              },
+            },
+          )
+          const sb = bench(kernel)
+          const subDef = define({
+            data: { x: 0 },
+            initial: 'a',
+            states: {
+              a: { on: { GO: () => ({ at: 'b' }) } },
+              b: { loads: { l: { every, work: sharedWork, done: sharedDone } } },
+            },
+          })
+          sb.start('sub', subDef)
+          armed = true
+          const goOut = sb.event('sub', 'GO')
+          equal(of(goOut, 'defect').length, 0, `C-1 every substate late ${trap}: GO produces no defect`)
+          ok(typeof kernel.size(sb.config) === 'number', `C-1 every substate late ${trap}: size() did not throw`)
+        }
+      }
     },
   },
 ]

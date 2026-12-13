@@ -2819,6 +2819,165 @@ test('C-2: loads, follows, and starts do not re-compare args on steps where no f
     )
     ok(kinds(pingOut, 'defect')[0].message.includes('TRAP_a'), 'C-2 deferredDirty: defect names TRAP_a')
   }
+
+  // R2 Finding 2a (kills askAgain setting dirty = true instead of [key]):
+  // per-key reload('l', 'a') re-compares only 'a' and leaves sibling key 'b' uncompared on both kernels
+  {
+    const sharedWork = () => 1
+    const sharedDone = () => {}
+    const makePair = () => {
+      let armedB = false
+      const def = define({
+        data: { k: 0 },
+        on: {
+          K: () => ({ data: { k: 1 } }),
+          REL_A: (_e, { reload }) => void reload('l', 'a'),
+        },
+        loads: {
+          l: {
+            from: ['k'],
+            each: () => ['a', 'b'],
+            args: (_d, key) =>
+              key === 'b'
+                ? new Proxy(
+                    { v: 0 },
+                    {
+                      get(t, k, r) {
+                        if (armedB && k === 'v') throw new Error('TRAP_b')
+                        return Reflect.get(t, k, r)
+                      },
+                    },
+                  )
+                : { v: 0 },
+            work: sharedWork,
+            done: sharedDone,
+          },
+        },
+      })
+      return {
+        def,
+        armB: () => {
+          armedB = true
+        },
+      }
+    }
+    const pairs = [makePair(), makePair()]
+    const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+    let at = 0
+    const stepBoth = (tag, makeInput) => {
+      at += 1
+      const [theirs, ours] = sides.map((side, i) => {
+        const s = untouched(() => side.kernel.step(side.config, { at, ...makeInput(i) }))
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(ours.outputs, theirs.outputs, `C-2 per-key reload / ${tag}: outputs differ`)
+      deepStrictEqual(
+        core.snapshot(ours.config),
+        reference.snapshot(theirs.config),
+        `C-2 per-key reload / ${tag}: snapshots differ`,
+      )
+      return ours.outputs
+    }
+    stepBoth('start', (i) => ({ kind: 'start', ref: 's', state: pairs[i].def }))
+    stepBoth('K', () => ({ kind: 'event', to: 's', event: { type: 'K' } }))
+    for (const p of pairs) p.armB()
+    const relOut = stepBoth('REL_A', () => ({ kind: 'event', to: 's', event: { type: 'REL_A' } }))
+    deepStrictEqual(kinds(relOut, 'defect').length, 0, 'C-2 per-key reload: sibling key b is not re-compared')
+  }
+
+  // R2 Finding 2b (kills dropping dirtyDecls in place):
+  // moving a -> b while writing a kept ancestor's `from` field to the same value re-compares that decl on both kernels
+  {
+    const sharedWork = () => 1
+    const sharedDone = () => {}
+    const makePair = () => {
+      const armed = new Set()
+      const created = []
+      const makeArgs = () => {
+        let id
+        const p = new Proxy(
+          { v: 0 },
+          {
+            get(t, k, r) {
+              if (armed.has(id) && k === 'v') throw new Error('TRAP_PLACE')
+              return Reflect.get(t, k, r)
+            },
+          },
+        )
+        id = created.length
+        created.push(id)
+        return p
+      }
+      const def = define({
+        data: { k: 0 },
+        initial: 'a',
+        loads: {
+          l: {
+            from: ['k'],
+            args: () => makeArgs(),
+            work: sharedWork,
+            done: sharedDone,
+          },
+        },
+        states: {
+          a: {
+            on: {
+              K: () => ({ data: { k: 1 } }),
+              MOVE: (_e, { data }) => ({ at: 'b', data: { k: data.k } }),
+            },
+          },
+          b: {},
+        },
+      })
+      return {
+        def,
+        arm: () => {
+          for (const id of created) armed.add(id)
+        },
+        disarm: () => {
+          armed.clear()
+        },
+      }
+    }
+    const pairs = [makePair(), makePair()]
+    const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+    let at = 0
+    const stepBoth = (tag, makeInput, disarmAfter = false) => {
+      at += 1
+      const [theirs, ours] = sides.map((side, i) => {
+        const s = untouched(() => side.kernel.step(side.config, { at, ...makeInput(i) }))
+        side.config = s.config
+        return s
+      })
+      if (disarmAfter) for (const p of pairs) p.disarm()
+      deepStrictEqual(ours.outputs, theirs.outputs, `C-2 place dirtyDecls / ${tag}: outputs differ`)
+      deepStrictEqual(
+        core.snapshot(ours.config),
+        reference.snapshot(theirs.config),
+        `C-2 place dirtyDecls / ${tag}: snapshots differ`,
+      )
+      return ours.outputs
+    }
+    stepBoth('start', (i) => ({ kind: 'start', ref: 's', state: pairs[i].def }))
+    stepBoth('K', () => ({ kind: 'event', to: 's', event: { type: 'K' } }))
+    for (const p of pairs) p.arm()
+    const moveOut = stepBoth(
+      'MOVE (same-value write on ancestor from field)',
+      () => ({
+        kind: 'event',
+        to: 's',
+        event: { type: 'MOVE' },
+      }),
+      true,
+    )
+    deepStrictEqual(
+      kinds(moveOut, 'defect').length,
+      1,
+      'C-2 place dirtyDecls: both kernels re-compare ancestor decl after place writes its from field',
+    )
+    ok(kinds(moveOut, 'defect')[0].message.includes('TRAP_PLACE'), 'C-2 place dirtyDecls: defect names TRAP_PLACE')
+  }
 })
 
 // holds: data.plain-values
@@ -2908,6 +3067,46 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
         return define(raw)
       },
     ],
+    [
+      'loads.l.every get(ms/first)',
+      (N) => {
+        let calls = 0
+        const every = new Proxy(
+          { ms: 100, first: 'after' },
+          {
+            get(t, k, r) {
+              if ((k === 'ms' || k === 'first') && ++calls >= N) throw new Error(`EVERY_GET_${N}`)
+              return Reflect.get(t, k, r)
+            },
+          },
+        )
+        return define({
+          data: { n: 0 },
+          loads: { l: { every, work: sharedWork, done: sharedDone } },
+          on: { PING: sharedPing },
+        })
+      },
+    ],
+    [
+      'loads.l.every ownKeys',
+      (N) => {
+        let calls = 0
+        const every = new Proxy(
+          { ms: 100, first: 'after' },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`EVERY_KEYS_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({
+          data: { n: 0 },
+          loads: { l: { every, work: sharedWork, done: sharedDone } },
+          on: { PING: sharedPing },
+        })
+      },
+    ],
   ]
 
   for (const [label, makeDef] of builders) {
@@ -2940,6 +3139,8 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
         reference.snapshot(sides[0].config),
         `C-1 ${label} N=${N}: start snapshots differ`,
       )
+      ok(typeof reference.size(sides[0].config) === 'number', `C-1 ${label} N=${N}: reference.size did not throw`)
+      ok(typeof core.size(sides[1].config) === 'number', `C-1 ${label} N=${N}: core.size did not throw`)
       const pingRes = sides.map((side) => {
         const s = untouched(() =>
           side.kernel.step(side.config, { at: 2, kind: 'event', to: 's', event: { type: 'PING' } }),

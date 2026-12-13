@@ -692,7 +692,9 @@ const copyEntryTable = (value: unknown, seen: Map<object, Def>, starts: boolean)
           ? copyDef(held, seen)
           : field === 'from' && Array.isArray(held)
             ? Object.freeze(Array.from({ length: held.length }, (_, i) => held[i]))
-            : held
+            : field === 'every'
+              ? copyTable(held)
+              : held
     }
     out[key] = Object.freeze(copy)
   }
