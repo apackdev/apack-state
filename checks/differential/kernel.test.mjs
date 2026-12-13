@@ -3261,6 +3261,72 @@ test('C-2: loads, follows, and starts do not re-compare args on steps where no f
       `C-2 askAgain ${mode}: defect names ${targetKey.toUpperCase()}_SAME`,
     )
   }
+
+  // R8 Finding 1 (kills dropping `d.ref !== ref` in dirtyDecls):
+  // sibling state 'a' writing field 'k' does not mark 'b''s loads (from: ['k']) dirty on either kernel
+  {
+    const sharedWork = () => 1
+    const sharedDone = () => {}
+    const makePair = () => {
+      let armedB = false
+      const defA = define({
+        data: { k: 0 },
+        on: { TOUCH_K: () => ({ data: { k: 1 } }) },
+      })
+      const defB = define({
+        data: { k: 0 },
+        on: { K: () => ({ data: { k: 1 } }) },
+        loads: {
+          l: {
+            from: ['k'],
+            args: () =>
+              new Proxy(
+                { v: 0 },
+                {
+                  get(t, prop, r) {
+                    if (armedB && prop === 'v') throw new Error('TRAP_SIBLING_B')
+                    return Reflect.get(t, prop, r)
+                  },
+                },
+              ),
+            work: sharedWork,
+            done: sharedDone,
+          },
+        },
+      })
+      return {
+        defA,
+        defB,
+        armB: () => {
+          armedB = true
+        },
+      }
+    }
+    const pairs = [makePair(), makePair()]
+    const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+    let at = 0
+    const stepBoth = (tag, makeInput) => {
+      at += 1
+      const [theirs, ours] = sides.map((side, i) => {
+        const s = untouched(() => side.kernel.step(side.config, { at, ...makeInput(i) }))
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(ours.outputs, theirs.outputs, `C-2 sibling dirtyDecls / ${tag}: outputs differ`)
+      deepStrictEqual(
+        core.snapshot(ours.config),
+        reference.snapshot(theirs.config),
+        `C-2 sibling dirtyDecls / ${tag}: snapshots differ`,
+      )
+      return ours.outputs
+    }
+    stepBoth('start a', (i) => ({ kind: 'start', ref: 'a', state: pairs[i].defA }))
+    stepBoth('start b', (i) => ({ kind: 'start', ref: 'b', state: pairs[i].defB }))
+    stepBoth('K on b', () => ({ kind: 'event', to: 'b', event: { type: 'K' } }))
+    for (const p of pairs) p.armB()
+    const touchOut = stepBoth('TOUCH_K on a', () => ({ kind: 'event', to: 'a', event: { type: 'TOUCH_K' } }))
+    deepStrictEqual(kinds(touchOut, 'defect').length, 0, 'C-2 sibling dirtyDecls: a writing k does not re-compare b')
+  }
 })
 
 // holds: data.plain-values

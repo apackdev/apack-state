@@ -2748,6 +2748,30 @@ export const data: readonly Case[] = [
           `C-3 sparse-array Proxy function refused: ${fd.message}`,
         )
         equal(progressCalls, 0, 'C-3 sparse-array Proxy function never reaches progress handler')
+
+        // R8-2: bounded custom-entries progress batch freezes the forwarded updates list on both kernels
+        const ansProgState = define({
+          data: {},
+          answers: { A: { work: () => 1 } },
+        })
+        const ab = bench(kernel)
+        ab.start('ap', ansProgState)
+        const ansWork = only(ab.ask('ap', 'A', 'caller', {}), 'launch').work
+        const customEntriesUpdates = new Proxy([1], {
+          get(t, p, r) {
+            if (p === 'entries') {
+              return function* () {
+                yield [0, 1]
+              }
+            }
+            return Reflect.get(t, p, r)
+          },
+        })
+        const customOut = ab.step({ kind: 'progress', work: ansWork, updates: customEntriesUpdates })
+        equal(of(customOut, 'defect').length, 0, 'C-3 bounded custom-entries progress produces no defect')
+        const progOut = only(customOut, 'progress')
+        ok(Object.isFrozen(progOut.updates), 'C-3 bounded custom-entries progress freezes forwarded updates')
+        equal(progOut.updates, [1], 'C-3 bounded custom-entries progress forwards yielded item')
       }
 
       // 25. R6-4 (C-1): copied definition snapshots are skipped by kernel.size() just like defined(def)

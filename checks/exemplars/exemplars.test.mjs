@@ -758,6 +758,29 @@ test('the host the exemplars run on normalises non-plain, cyclic, and hostile th
             equal(f.error.stack, undefined)
           },
         ],
+        [
+          'C-4: Error with mutating name getter and plain string data stack preserves stack and reads name once',
+          () => {
+            counts.name = 0
+            const err = new Error('boom')
+            Object.defineProperty(err, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'N1' : 'N2'
+              },
+              configurable: true,
+            })
+            Object.defineProperty(err, 'stack', { value: 'custom-data-stack', configurable: true })
+            throw err
+          },
+          (f) => {
+            equal(counts.name, 1)
+            equal(f.kind, 'failed')
+            equal(f.error.name, 'N1')
+            equal(f.error.message, 'boom')
+            equal(f.error.stack, 'custom-data-stack')
+          },
+        ],
       ]
     })(),
     [

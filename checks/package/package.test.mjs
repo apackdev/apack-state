@@ -3935,6 +3935,29 @@ test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.
             equal(failure.error.stack, undefined)
           },
         ],
+        [
+          'C-4: Error with mutating name getter and plain string data stack preserves stack and reads name once',
+          () => {
+            counts.name = 0
+            const err = new Error('boom')
+            Object.defineProperty(err, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'N1' : 'N2'
+              },
+              configurable: true,
+            })
+            Object.defineProperty(err, 'stack', { value: 'custom-data-stack', configurable: true })
+            throw err
+          },
+          (failure) => {
+            equal(counts.name, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'N1')
+            equal(failure.error.message, 'boom')
+            equal(failure.error.stack, 'custom-data-stack')
+          },
+        ],
       ]
     })(),
     [
