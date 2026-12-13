@@ -3151,4 +3151,115 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
       deepStrictEqual(pingRes[1].outputs, pingRes[0].outputs, `C-1 ${label} N=${N}: PING outputs differ`)
     }
   }
+
+  // R3 Finding 1: late-throwing Proxies on postpones, loads.l.from, and starts.c.state (kills dropping those copyDef/copyEntryTable branches)
+  {
+    const lateCases = [
+      [
+        'postpones',
+        () => {
+          let armed = false
+          const postpones = new Proxy(['PING'], {
+            get(t, k, r) {
+              if (armed && (k === '0' || k === 'length' || k === Symbol.iterator)) throw new Error('POST_LATE')
+              return Reflect.get(t, k, r)
+            },
+          })
+          return {
+            def: define({ data: { n: 0 }, postpones, on: { PING: sharedPing } }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'loads.l.from',
+        () => {
+          let armed = false
+          const from = new Proxy(['n'], {
+            get(t, k, r) {
+              if (armed && (k === '0' || k === 'length' || k === Symbol.iterator)) throw new Error('FROM_LATE')
+              return Reflect.get(t, k, r)
+            },
+          })
+          return {
+            def: define({
+              data: { n: 0 },
+              on: { PING: sharedPing },
+              loads: { l: { from, args: (d) => ({ n: d.n }), work: sharedWork, done: sharedDone } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'starts.c.state',
+        () => {
+          let armed = false
+          const child = define(
+            new Proxy(
+              { data: { x: 0 }, on: { PING: sharedPing } },
+              {
+                ownKeys(t) {
+                  if (armed) throw new Error('CHILD_LATE')
+                  return Reflect.ownKeys(t)
+                },
+                get(t, k, r) {
+                  if (armed && k === 'data') throw new Error('CHILD_LATE_GET')
+                  return Reflect.get(t, k, r)
+                },
+              },
+            ),
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              on: { PING: sharedPing },
+              starts: {
+                c: {
+                  from: ['n'],
+                  args: (d) => (d.n > 0 ? {} : undefined),
+                  state: child,
+                },
+              },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+    ]
+    for (const [label, make] of lateCases) {
+      const pairs = [make(), make()]
+      const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+      const s1 = sides.map((side, idx) => {
+        const s = untouched(() =>
+          side.kernel.step(side.config, { at: 1, kind: 'start', ref: 's', state: pairs[idx].def }),
+        )
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(s1[1].outputs, s1[0].outputs, `C-1 late ${label}: start outputs differ`)
+      for (const p of pairs) p.arm()
+      const s2 = sides.map((side) => {
+        const s = untouched(() =>
+          side.kernel.step(side.config, { at: 2, kind: 'event', to: 's', event: { type: 'PING' } }),
+        )
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(s2[1].outputs, s2[0].outputs, `C-1 late ${label}: PING outputs differ`)
+      deepStrictEqual(
+        core.snapshot(sides[1].config),
+        reference.snapshot(sides[0].config),
+        `C-1 late ${label}: PING snapshots differ`,
+      )
+      ok(typeof reference.size(sides[0].config) === 'number', `C-1 late ${label}: reference.size did not throw`)
+      ok(typeof core.size(sides[1].config) === 'number', `C-1 late ${label}: core.size did not throw`)
+    }
+  }
 })

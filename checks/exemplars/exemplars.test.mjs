@@ -504,6 +504,54 @@ test('the host the exemplars run on normalises non-plain, cyclic, and hostile th
             equal(f.message, 'SelfErr: [Circular]')
           },
         ],
+        [
+          'C-4: Error with only a mutating name getter and data message reads name once without triggering native stack',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            const err = new Error('ok')
+            Object.defineProperty(err, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'N1' : 'N2'
+              },
+              configurable: true,
+            })
+            throw err
+          },
+          (f) => {
+            equal(counts.name, 1)
+            equal(f.kind, 'failed')
+            equal(f.error.name, 'N1')
+            equal(f.error.message, 'ok')
+            equal(f.error.stack, undefined)
+            equal(f.message, 'ok')
+          },
+        ],
+        [
+          'C-4: Error with data name and only a mutating message getter reads message once without triggering native stack',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            const err = new Error('initial')
+            Object.defineProperty(err, 'message', {
+              get() {
+                counts.msg += 1
+                return counts.msg === 1 ? 5 : 'second'
+              },
+              configurable: true,
+            })
+            throw err
+          },
+          (f) => {
+            equal(counts.msg, 1)
+            equal(f.kind, 'failed')
+            equal(f.error.name, 'Error')
+            equal(f.error.message, '')
+            equal(f.error.stack, undefined)
+            equal(f.message, 'Error: 5')
+          },
+        ],
       ]
     })(),
     [

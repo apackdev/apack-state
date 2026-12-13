@@ -3681,6 +3681,54 @@ test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.
             equal(failure.message, 'SelfErr: [Circular]')
           },
         ],
+        [
+          'C-4: Error with only a mutating name getter and data message reads name once without triggering native stack',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            const err = new Error('ok')
+            Object.defineProperty(err, 'name', {
+              get() {
+                counts.name += 1
+                return counts.name === 1 ? 'N1' : 'N2'
+              },
+              configurable: true,
+            })
+            throw err
+          },
+          (failure) => {
+            equal(counts.name, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'N1')
+            equal(failure.error.message, 'ok')
+            equal(failure.error.stack, undefined)
+            equal(failure.message, 'ok')
+          },
+        ],
+        [
+          'C-4: Error with data name and only a mutating message getter reads message once without triggering native stack',
+          () => {
+            counts.name = 0
+            counts.msg = 0
+            const err = new Error('initial')
+            Object.defineProperty(err, 'message', {
+              get() {
+                counts.msg += 1
+                return counts.msg === 1 ? 5 : 'second'
+              },
+              configurable: true,
+            })
+            throw err
+          },
+          (failure) => {
+            equal(counts.msg, 1)
+            equal(failure.kind, 'failed')
+            equal(failure.error.name, 'Error')
+            equal(failure.error.message, '')
+            equal(failure.error.stack, undefined)
+            equal(failure.message, 'Error: 5')
+          },
+        ],
       ]
     })(),
     [
