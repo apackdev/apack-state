@@ -2394,3 +2394,107 @@ test('reference and core refuse every non-plain kind and cycle identically with 
     deepStrictEqual(core.read(sides[1].config, 's')?.data.n, 0, `${label}: state data was never mutated`)
   }
 })
+
+// holds: step.named-run
+test('named-run event, ask, postponement, invalid runs, and kernel.run match across reference and core', () => {
+  const childDef = define({
+    data: { n: 0, tag: '' },
+    initial: 'a',
+    states: {
+      a: {
+        postpones: ['KEEP'],
+        on: { MOVE: () => ({ at: 'b' }) },
+      },
+      b: {
+        on: { KEEP: (_event, { data }) => ({ data: { n: data.n + 10 } }) },
+      },
+    },
+    on: { INC: (_event, { data }) => ({ data: { n: data.n + 1 } }) },
+    answers: { GET: (_args, { data }) => data.n },
+  })
+  const parentDef = define({
+    data: { tag: 'one' },
+    starts: {
+      kid: {
+        from: ['tag'],
+        args: (data) => ({ tag: data.tag }),
+        state: childDef,
+      },
+    },
+    on: { RETAG: (event) => ({ data: { tag: event.tag } }) },
+  })
+
+  const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+  let at = 0
+  const stepBoth = (label, input) => {
+    at += 1
+    const [theirs, ours] = sides.map((side) => {
+      const stepped = untouched(() => side.kernel.step(side.config, { at, ...input }))
+      side.config = stepped.config
+      return stepped
+    })
+    deepStrictEqual(ours.outputs, theirs.outputs, `${label}: outputs differ`)
+    deepStrictEqual(core.snapshot(ours.config), reference.snapshot(theirs.config), `${label}: snapshots differ`)
+    for (const ref of ['s', 'p', 'p/kid', 'missing']) {
+      deepStrictEqual(
+        core.run(ours.config, ref),
+        reference.run(theirs.config, ref),
+        `${label}: kernel.run(${ref}) differs`,
+      )
+    }
+    return ours.outputs
+  }
+
+  deepStrictEqual(core.run(sides[1].config, 's'), undefined)
+  deepStrictEqual(reference.run(sides[0].config, 's'), undefined)
+
+  stepBoth('start s', { kind: 'start', ref: 's', state: childDef })
+  const run1 = core.run(sides[1].config, 's')
+  ok(typeof run1 === 'number' && run1 > 0)
+
+  // Postpone with run1, move within run1 -> handled; matching event & ask taken
+  stepBoth('postpone KEEP run1', { kind: 'event', to: 's', event: { type: 'KEEP' }, run: run1 })
+  stepBoth('move s', { kind: 'event', to: 's', event: { type: 'MOVE' }, run: run1 })
+  deepStrictEqual(core.read(sides[1].config, 's')?.data.n, 10)
+  stepBoth('inc run1 after move', { kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+  stepBoth('ask run1 after move', { kind: 'ask', to: 's', name: 'GET', args: {}, from: 'q1', run: run1 })
+  deepStrictEqual(core.read(sides[1].config, 's')?.data.n, 11)
+
+  // Stop s: naming run1 emits ended-run trace / unavailable, never "nothing runs there"
+  stepBoth('stop s', { kind: 'stop', ref: 's' })
+  deepStrictEqual(core.run(sides[1].config, 's'), undefined)
+  stepBoth('event run1 while stopped', { kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+  stepBoth('ask run1 while stopped', { kind: 'ask', to: 's', name: 'GET', args: {}, from: 'q2', run: run1 })
+
+  // Restart s: run2 differs; run1 ignored; by-place hits run2; invalid runs ignored with no defect
+  stepBoth('restart s', { kind: 'start', ref: 's', state: childDef })
+  const run2 = core.run(sides[1].config, 's')
+  ok(typeof run2 === 'number' && run2 !== run1)
+  stepBoth('stale run1 event', { kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+  stepBoth('stale run1 ask', { kind: 'ask', to: 's', name: 'GET', args: {}, from: 'q3', run: run1 })
+  stepBoth('by-place event', { kind: 'event', to: 's', event: { type: 'INC' } })
+  stepBoth('by-place ask', { kind: 'ask', to: 's', name: 'GET', args: {}, from: 'q4' })
+
+  const hostile = {
+    [Symbol.toPrimitive]() {
+      throw new Error('must not coerce')
+    },
+  }
+  const badRuns = [Number.NaN, -1, '1', null, {}, Symbol('r'), hostile]
+  for (let i = 0; i < badRuns.length; i++) {
+    stepBoth(`bad run event #${i}`, { kind: 'event', to: 's', event: { type: 'INC' }, run: badRuns[i] })
+    stepBoth(`bad run ask #${i}`, { kind: 'ask', to: 's', name: 'GET', args: {}, from: `qb-${i}`, run: badRuns[i] })
+  }
+  deepStrictEqual(core.read(sides[1].config, 's')?.data.n, 1)
+
+  // Child restart with new args gets a new run
+  stepBoth('start parent', { kind: 'start', ref: 'p', state: parentDef })
+  const kid1 = core.run(sides[1].config, 'p/kid')
+  ok(typeof kid1 === 'number' && kid1 > 0)
+  stepBoth('retag parent', { kind: 'event', to: 'p', event: { type: 'RETAG', tag: 'two' } })
+  const kid2 = core.run(sides[1].config, 'p/kid')
+  ok(typeof kid2 === 'number' && kid2 !== kid1)
+  stepBoth('stale kid1 event', { kind: 'event', to: 'p/kid', event: { type: 'INC' }, run: kid1 })
+  stepBoth('fresh kid2 event', { kind: 'event', to: 'p/kid', event: { type: 'INC' }, run: kid2 })
+  deepStrictEqual(core.read(sides[1].config, 'p/kid')?.data.n, 1)
+})

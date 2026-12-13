@@ -2509,4 +2509,87 @@ for (const [name, kernel] of kernels) {
       'crash check fails when syncs lag without a watermark',
     )
   })
+
+  // holds: step.named-run
+  test(`${name}: host.run reads shown while host.send and host.ask compare against committed config`, async () => {
+    const queued = []
+    const schedule = {
+      later: (_lane, run) => void queued.push(run),
+      clock: { now: () => 0, after: () => () => {} },
+    }
+    const drain = () => {
+      while (queued.length > 0) queued.shift()()
+    }
+    const s = sim(schedule, { watermark: true })
+    const traces = []
+    const defects = []
+    const h = host({
+      kernel,
+      store: s.store,
+      clock: s.clock,
+      calls: s.calls,
+      outside: {
+        trace: (about, line) => void traces.push({ about, line }),
+        defect: (d) => void defects.push(d.message),
+      },
+    })
+    const counter = define({
+      data: { n: 0 },
+      on: {
+        INC: (_e, { data }) => ({ data: { n: data.n + 1 } }),
+        HOLD: () => {
+          s.store.put('hold', 1)
+        },
+      },
+      answers: {
+        GET: (_a, { data }) => data.n,
+      },
+    })
+
+    equal(h.run('s'), undefined, 'nothing running has no shown run')
+    h.start('s', counter)
+    drain()
+    const run1 = h.run('s')
+    ok(typeof run1 === 'number' && run1 > 0, 'host.run returns the published run after start')
+
+    // Write a row without syncing so the gate holds subsequent steps (committed advances while shown stays on run1)
+    const holdP = h.send('s', { type: 'HOLD' })
+    const stopP = h.stop('s')
+    h.start('s', counter)
+    // Shown is still run1 while committed config already runs run2
+    equal(h.run('s'), run1, 'host.run still reports run1 while stop+restart are held at the gate')
+
+    // Send and ask naming run1 must be compared against committed config (run2), NOT shown (run1)
+    const staleSendP = h.send('s', { type: 'INC' }, undefined, run1)
+    const staleAsk = h.ask('s', 'GET', {}, { run: run1 })
+
+    // Sync the store so all held steps leave the gate
+    s.store.sync()
+    drain()
+    await holdP
+    await stopP
+    await staleSendP
+    const staleOutcome = await staleAsk.outcome
+
+    const run2 = h.run('s')
+    ok(typeof run2 === 'number' && run2 !== run1, 'host.run advances to run2 once published')
+    equal(h.read('s')?.data.n, 0, 'event naming run1 was rejected against committed run2, not shown run1')
+    ok(
+      traces.some((t) => t.about === 'ignored' && t.line === 's: the run named for INC has ended'),
+      'ended-run trace emitted when stale run1 event reached committed run2',
+    )
+    equal(
+      staleOutcome,
+      { ok: false, failure: { kind: 'unavailable', message: 'the run named at s to answer GET has ended' } },
+      'ask naming run1 returned unavailable against committed run2',
+    )
+
+    // Now naming run2 succeeds
+    await h.send('s', { type: 'INC' }, undefined, run2)
+    const freshOutcome = await h.ask('s', 'GET', {}, { run: run2 }).outcome
+    equal(h.read('s')?.data.n, 1, 'event naming run2 is taken')
+    equal(freshOutcome, { ok: true, value: 1 }, 'ask naming run2 is answered')
+    equal(defects, [], 'no defects')
+    h.close('done')
+  })
 }

@@ -151,6 +151,12 @@ export const CLAIMS = [
     needs: PROTOCOL,
   },
   {
+    id: 'step.named-run',
+    says: 'An event or an ask that names a run is taken only where the state running at its address has that run, compared by `===` against the committed configuration with nothing validated first and before checking whether anything runs there; otherwise no handler runs, an event gives one `ignored` trace saying the run it named has ended, and an ask ends `unavailable` with that reason. An input naming no run is taken by place. Through the Vue binding, `Bound.send` names the run last shown at its address and keeps naming it while shown nothing, sending by place only where it was never shown a run there; nothing `package/index.ts` exports can name a run.',
+    from: 'held-at-the-edge RFC §5.7, decision 9',
+    needs: { ...BEHAVIOUR, real: 5, package: 5, types: 5 },
+  },
+  {
     id: 'step.runaway-halts',
     says: 'The budget is looked at before each handler a step begins, and a move’s exits run whole. A step that has a handler to begin once it has run its budget is reported as a defect, once, saying how many handlers it ran, and ends as halted: what it had accepted is committed, the rest of what it had to handle is dropped, and later inputs are still taken. What it begins handlers for is its own queue and each update of a batch of progress. The exits a move runs are handlers inside the one that moved: they count against the budget, but a move is not halted partway, so what a step runs past its budget is bounded by what the handler it began last leaves and the exit of each state it leaves.',
     from: `${GUARANTEES}, Atomicity and delivery; ${PAPER} §5.3`,

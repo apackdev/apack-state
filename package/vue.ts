@@ -41,7 +41,7 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { address, type ChildOf, type Handle, type Shown, type System } from '../runtime/index.ts'
+import { address, sendRun, shownRun, type ChildOf, type Handle, type Shown, type System } from '../runtime/index.ts'
 
 const SYSTEM: InjectionKey<System> = Symbol.for('@apackdev/state/vue/system')
 
@@ -477,8 +477,11 @@ const syncMirror = (mirror: Mirror, now: Value): void => {
 }
 
 interface Entry {
+  readonly ref: string
   readonly box: ShallowRef<Value | undefined>
   mirror: Mirror | undefined
+  /** The run last shown at `ref` while this box has readers, or `undefined` if no run has been shown. */
+  run: number | undefined
   readers: number
 }
 
@@ -492,7 +495,12 @@ const boxes = new WeakMap<System, Boxes>()
 const reading = (
   system: System,
   ref: string,
-): { readonly box: ShallowRef<Value | undefined>; readonly view: Value | undefined; readonly done: () => void } => {
+): {
+  readonly entry: Entry
+  readonly box: ShallowRef<Value | undefined>
+  readonly view: Value | undefined
+  readonly done: () => void
+} => {
   let all = boxes.get(system)
   if (all === undefined) {
     const at: Boxes['at'] = new Map()
@@ -501,17 +509,24 @@ const reading = (
         const found = at.get(changed)
         if (found === undefined) continue
         const now = readValue(system, changed)
+        const nowRun = shownRun(system, { ref: changed })
         if (now === undefined) {
           // Stop tracking on the previous mirror while keeping its last snapshot readable for named readers.
+          // Keep `found.run` as the last shown run so a click while shown nothing still names the ended run.
           found.mirror?.stop()
           found.mirror = undefined
           found.box.value = undefined
-        } else if (found.mirror === undefined) {
-          const mirror = makeMirror(now)
-          found.mirror = mirror
-          found.box.value = mirror.view
         } else {
-          syncMirror(found.mirror, now)
+          // Update `found.run` before updating the mirror or `box.value`, so synchronous watchers see the new run
+          // and a same-step restart with identical snapshot data still advances to the new run.
+          found.run = nowRun
+          if (found.mirror === undefined) {
+            const mirror = makeMirror(now)
+            found.mirror = mirror
+            found.box.value = mirror.view
+          } else {
+            syncMirror(found.mirror, now)
+          }
         }
       }
     })
@@ -521,13 +536,15 @@ const reading = (
   let found = all.at.get(ref)
   if (found === undefined) {
     const initial = readValue(system, ref)
+    const initialRun = initial === undefined ? undefined : shownRun(system, { ref })
     const mirror = initial === undefined ? undefined : makeMirror(initial)
-    found = { box: shallowRef<Value | undefined>(mirror?.view), mirror, readers: 0 }
+    found = { ref, box: shallowRef<Value | undefined>(mirror?.view), mirror, run: initialRun, readers: 0 }
     all.at.set(ref, found)
   }
   found.readers += 1
   const mine = all
   return {
+    entry: found,
     box: found.box,
     view: found.mirror?.view,
     done: () => {
@@ -551,11 +568,15 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
   const bound = (
     system: System,
     state: ComputedRef<unknown>,
-    sendRef: () => string,
-    childRef: () => string = sendRef,
+    target: () => { readonly ref: string; readonly run: number | undefined },
+    childRef: () => string = () => target().ref,
   ): Bound<unknown, AnyEvent> => ({
     state,
-    send: (event) => system.send({ ref: sendRef() }, unwrap(event) as never),
+    send: (event) => {
+      const { ref, run } = target()
+      const unwrapped = unwrap(event) as never
+      return run === undefined ? system.send({ ref }, unwrapped) : sendRun(system, { ref }, unwrapped, run)
+    },
     child: ((name: string, key?: string) => system.at(address(childRef(), name, key))) as ChildOf<Shape>,
   })
 
@@ -575,7 +596,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     }
     if (typeof source === 'string') {
       const ref = resolve === undefined ? source : resolve(source)
-      const { box, view, done } = reading(system, ref)
+      const { entry, box, view, done } = reading(system, ref)
       onScopeDispose(done)
       // A component that is being taken down still reads what it last drew. Use `view` (plain field, not `box.value`)
       // so calling `useState(name)` inside an active effect never tracks `box`.
@@ -585,29 +606,35 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         if (last.value === undefined) throw new Error(`${ref} is read by a component, and no state has run there`)
         return last.value
       })
-      return bound(system, state, () => ref)
+      return bound(
+        system,
+        state,
+        () => entry,
+        () => ref,
+      )
     }
     // Derive the address through a pull-based `computed` so `Bound.child` and `Bound.state` share one glitch-free
     // reactive node (zero torn reads or duplicate sync runs even for chained `useState(() => mid.child(...))` regardless
     // of mount order, no extraneous getter deps when the address stays the same, and no `watch` `oldValue` clobbering
     // on re-entrant redirects). `Bound.send` peeks `resolved.value` inside a detached `effectScope(true)` + isolated
-    // `ReactiveEffect` stopped in `finally`, so it always sends to the live target regardless of subscriber order
-    // while tracking zero Vue refs and leaking nothing into any active caller `EffectScope`.
+    // `ReactiveEffect` stopped in `finally`, then reads `{ ref, run }` from that address's single box so it always
+    // sends to the live target's shown run regardless of subscriber order while tracking zero Vue refs and leaking
+    // nothing into any active caller `EffectScope`.
     const resolved = computed(() => toValue(source).ref)
     let currentRef = ''
-    let currentBox: ShallowRef<Value | undefined> | undefined
+    let currentEntry: Entry | undefined
     let currentDone: (() => void) | undefined
     let disposed = false
-    const switchTo = (ref: string): ShallowRef<Value | undefined> | undefined => {
-      if (disposed) return currentBox
-      if (currentDone !== undefined && currentRef === ref) return currentBox
+    const switchTo = (ref: string): Entry | undefined => {
+      if (disposed) return currentEntry
+      if (currentDone !== undefined && currentRef === ref) return currentEntry
       const prevDone = currentDone
       const next = reading(system, ref)
       currentRef = ref
-      currentBox = next.box
+      currentEntry = next.entry
       currentDone = next.done
       prevDone?.()
-      return next.box
+      return next.entry
     }
     const peekRef = (): string => {
       const detached = effectScope(true)
@@ -630,8 +657,8 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     })
     return bound(
       system,
-      computed(() => switchTo(resolved.value)?.value),
-      peekRef,
+      computed(() => switchTo(resolved.value)?.box.value),
+      () => (disposed ? currentEntry! : switchTo(peekRef())!),
       () => resolved.value,
     )
   }

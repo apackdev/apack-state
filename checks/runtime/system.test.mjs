@@ -9,7 +9,7 @@ import { state } from '../../door/index.ts'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
-import { runtime } from '../../runtime/index.ts'
+import { askRun, runtime, sendRun, shownRun } from '../../runtime/index.ts'
 import { sim } from '../../sim/index.ts'
 
 const kernels = [
@@ -839,5 +839,54 @@ for (const [name, kernel] of kernels) {
     })
     ok(ran >= 2, `explored at least 2 orderings (got ${ran})`)
     equal([...orders].toSorted(), ['a,b', 'b,a'], 'both work landing orders are explored through sim.calls')
+  })
+
+  test(`${name}: internal shownRun, sendRun, and askRun target one run and check unnamed addresses`, async (t) => {
+    const traces = []
+    const { sys, defects } = make(t, kernel, { trace: (about, line) => void traces.push({ about, line }) })
+    const def = state()({
+      data: { n: 0 },
+      on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+      answers: { GET: (_a, { data }) => data.n },
+    })
+
+    equal(shownRun(sys, sys.at('s')), undefined, 'shownRun is undefined before start')
+    // Unnamed address defect matches System.send
+    await sendRun(sys, sys.at('ghost'), { type: 'INC' }, 1)
+    equal(defects.length, 1, 'sendRun to unnamed address reports a defect')
+    ok(
+      defects[0].includes('ghost was sent INC, and no state was ever started there or could be'),
+      `unnamed defect matches System.send: ${defects[0]}`,
+    )
+    defects.length = 0
+
+    const h = sys.start('s', def)
+    const run1 = shownRun(sys, h)
+    ok(typeof run1 === 'number' && run1 > 0, 'shownRun returns positive run id once shown')
+    await sendRun(sys, h, { type: 'INC' }, run1)
+    equal(sys.read(h)?.data.n, 1, 'sendRun naming active run is taken')
+    equal(await askRun(sys, h, 'GET', {}, run1).outcome, { ok: true, value: 1 }, 'askRun naming active run succeeds')
+
+    await sys.stop(h)
+    equal(shownRun(sys, h), undefined, 'shownRun is undefined after stop')
+    sys.start('s', def)
+    const run2 = shownRun(sys, h)
+    ok(typeof run2 === 'number' && run2 !== run1, 'restarted state has a new shownRun')
+
+    await sendRun(sys, h, { type: 'INC' }, run1)
+    equal(sys.read(h)?.data.n, 0, 'sendRun with stale run1 does not touch run2')
+    ok(
+      traces.some((tr) => tr.about === 'ignored' && tr.line === 's: the run named for INC has ended'),
+      'stale sendRun emits ended-run trace',
+    )
+    equal(
+      await askRun(sys, h, 'GET', {}, run1).outcome,
+      { ok: false, failure: { kind: 'unavailable', message: 'the run named at s to answer GET has ended' } },
+      'stale askRun returns unavailable naming ended run',
+    )
+
+    await sendRun(sys, h, { type: 'INC' }, run2)
+    equal(await askRun(sys, h, 'GET', {}, run2).outcome, { ok: true, value: 1 }, 'askRun naming run2 succeeds')
+    equal(defects, [], 'no defects for valid/stale named-run calls')
   })
 }

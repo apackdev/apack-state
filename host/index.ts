@@ -207,10 +207,11 @@ export interface Host {
   /** Stops every state of an owner. It settles, with what was given up, once all they had is given back. */
   readonly drain: (owner: string) => Promise<readonly string[]>
   /**
-   * Sends a state an event. `from` is the step of another system that caused it. It settles once the step the
-   * event began has left, or was dropped, or once it is taken where it began none.
+   * Sends a state an event. `from` is the step of another system that caused it. When `run` is given, the kernel
+   * delivers the event only if that exact run is still running at `to`. It settles once the step the event began
+   * has left, or was dropped, or once it is taken where it began none.
    */
-  readonly send: (to: string, event: AnyEvent, from?: Tie) => Promise<void>
+  readonly send: (to: string, event: AnyEvent, from?: Tie, run?: number) => Promise<void>
   readonly ask: (
     to: string,
     name: string,
@@ -223,12 +224,16 @@ export interface Host {
       readonly caused?: Tie
       /** What it was delivered as: the steps it begins, and those its work's settling begins, are run inside it. */
       readonly delivery?: unknown
+      /** When set, the kernel answers only if this exact run is still running at `to`. */
+      readonly run?: number
     },
   ) => Asking
   /** Hands the kernel an input as it is: now, or once the outputs that are leaving have left. */
   readonly input: (input: Body) => void
   /** What a reader sees: the configuration of the last step that left. */
   readonly read: (ref: string) => Value | undefined
+  /** Which run a reader sees at `ref` in the last step that left, or `undefined` while nothing is shown there. */
+  readonly run: (ref: string) => number | undefined
   readonly snapshot: () => Readonly<Record<string, Value>>
   /** What the kernel holds, whether or not it has left. */
   readonly ahead: (ref: string) => Value | undefined
@@ -1237,10 +1242,16 @@ export const host = (ports: Ports): Host => {
     },
     stop: (ref) => waitFor(stops, ref ?? '', ref === undefined ? { kind: 'stop' } : { kind: 'stop', ref }),
     drain: (owner) => waitFor(drains, owner, { kind: 'drain', owner }),
-    send: (to, event, from) =>
+    send: (to, event, from, run) =>
       new Promise((resolve, reject) => {
         // What another system's step caused carries that step as its origin, into the log of the step that takes it
-        const input: Body = { kind: 'event', to, event, ...(from === undefined ? {} : { origin: from }) }
+        const input: Body = {
+          kind: 'event',
+          to,
+          event,
+          ...(from === undefined ? {} : { origin: from }),
+          ...(run === undefined ? {} : { run }),
+        }
         if (from !== undefined) ties.set(input, from)
         awaited.set(input, { resolve, reject })
         send(input)
@@ -1274,6 +1285,7 @@ export const host = (ports: Ports): Host => {
           args,
           from,
           ...(caused === undefined ? {} : { origin: caused }),
+          ...(asker?.run === undefined ? {} : { run: asker.run }),
         }
         if (asker?.caused !== undefined) ties.set(input, asker.caused)
         if (asker?.delivery !== undefined) deliveries.set(from, { delivery: asker.delivery })
@@ -1292,6 +1304,7 @@ export const host = (ports: Ports): Host => {
       send(input)
     },
     read: (ref) => same(ref, kernel.read(shown, ref)),
+    run: (ref) => kernel.run(shown, ref),
     snapshot: () => {
       const running = kernel.snapshot(shown)
       const listed: Record<string, Value> = Object.create(null)

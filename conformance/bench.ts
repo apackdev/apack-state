@@ -77,6 +77,7 @@ export interface Bench {
   readonly ask: (to: string, name: string, from: string, args?: unknown) => readonly Output[]
   readonly settle: (work: number, outcome?: WorkOutcome) => readonly Output[]
   readonly read: (ref: string) => Value | undefined
+  readonly run: (ref: string) => number | undefined
 }
 
 export const bench = (kernel: Kernel, options: { limits?: Partial<Limits>; unit?: Unit } = {}): Bench => {
@@ -98,6 +99,7 @@ export const bench = (kernel: Kernel, options: { limits?: Partial<Limits>; unit?
     ask: (to, name, from, args) => b.step({ kind: 'ask', to, name, from, args }),
     settle: (work, outcome = { ok: true, value: undefined }) => b.step({ kind: 'settled', work, outcome }),
     read: (ref) => kernel.read(b.config, ref),
+    run: (ref) => kernel.run(b.config, ref),
   }
   return b
 }

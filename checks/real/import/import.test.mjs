@@ -10,7 +10,7 @@ import { test } from 'node:test'
 import { setImmediate as turn } from 'node:timers/promises'
 import { createApp, effectScope, watchEffect } from 'vue'
 import { reference } from '../../../reference/index.ts'
-import { system } from '../../../package/index.ts'
+import { state, system } from '../../../package/index.ts'
 import { vueBinding } from '../../../package/vue.ts'
 import { runtime } from '../../../runtime/index.ts'
 import { clock, sqliteStore } from '../sqlite-store.mjs'
@@ -28,10 +28,12 @@ const setupFeature = (t, makeSystem, { checkpointAfter = 30, readWrap } = {}) =>
   const store = sqliteStore({ checkpointAfter })
   t.after(() => store.close())
   const defects = []
+  const traces = []
   const sys = makeSystem({
     clock,
     store,
     onDefect: (defect) => void defects.push(defect.message),
+    trace: (about, line) => void traces.push({ about, line }),
   })
   t.after(() => sys.close())
   const closed = []
@@ -45,7 +47,8 @@ const setupFeature = (t, makeSystem, { checkpointAfter = 30, readWrap } = {}) =>
     store.put(doc.id, doc)
     saved.push(doc)
   }
-  const docs = sys.start('documents', documents({ read, save }))
+  const makeDocsDef = () => documents({ read, save })
+  const docs = sys.start('documents', makeDocsDef())
   const other = sys.start('activity', activity)
 
   const app = createApp({ render: () => null })
@@ -68,7 +71,7 @@ const setupFeature = (t, makeSystem, { checkpointAfter = 30, readWrap } = {}) =>
     return file
   }
 
-  return { sys, store, docs, other, defects, saved, bound, closed, views, writeDoc }
+  return { sys, store, docs, other, defects, traces, saved, bound, closed, views, writeDoc, makeDocsDef }
 }
 
 /** A real deferred promise, used only to coordinate when a real file read finishes against a concurrent event or stop. */
@@ -280,5 +283,62 @@ for (const [name, makeSystem] of runners) {
     )
     equal(ctx.defects.length, 1, 'one defect reports the refused commit')
     ok(ctx.defects[0].includes('disk full'), `defect names the store error: ${ctx.defects[0]}`)
+  })
+
+  // holds: step.named-run
+  test(`${name}: a click sent while SQLite holds a stop and restart reaches nothing, and reaches the new run once shown`, async (t) => {
+    const ctx = setupFeature(t, makeSystem, { checkpointAfter: 60_000 })
+    const file = ctx.writeDoc('run1.txt', 'first run')
+    const imported = ctx.sys.ask(ctx.docs, 'IMPORT', { path: file })
+    // Wait until the import work has written its row, then flush so run 1 is durable and shown in Vue
+    while (ctx.saved.length === 0) await turn()
+    ctx.store.flush()
+    const outcome = await imported.outcome
+    equal(outcome.ok, true, 'first run import succeeded')
+    await ctx.sys.settled()
+    equal(ctx.bound.state.value.data.revision, 1, 'Vue shows run 1 at revision 1')
+    equal(ctx.bound.state.value.data.document?.text, 'first run', 'Vue shows run 1 document')
+
+    // Write a row in SQLite without checkpointing so the durability gate holds the upcoming stop + restart
+    const gateHold = state()({
+      data: {},
+      on: {
+        HOLD: () => {
+          ctx.store.put('gate-hold', 1)
+        },
+      },
+    })
+    const holder = ctx.sys.start('gate-hold', gateHold)
+    const holdSend = ctx.sys.send(holder, { type: 'HOLD' })
+    const stopP = ctx.sys.stop(ctx.docs)
+    ctx.sys.start('documents', ctx.makeDocsDef())
+
+    // Gate is held: Vue still shows run 1 (revision 1, doc-1), while committed config already runs run 2 (revision 0)
+    equal(ctx.bound.state.value.data.revision, 1, 'Vue still shows run 1 while restart is held at the gate')
+    equal(ctx.bound.state.value.data.document?.text, 'first run', 'Vue still shows run 1 document before flush')
+
+    // User clicks BUMP_REVISION on what Vue is showing (run 1): must NOT reach run 2
+    const staleClick = ctx.bound.send({ type: 'BUMP_REVISION' })
+
+    // Checkpoint SQLite so the held stop, restart, and ignored click leave the gate
+    ctx.store.flush()
+    await holdSend
+    await stopP
+    await staleClick
+    await ctx.sys.settled()
+
+    equal(ctx.bound.state.value.data.document, null, 'Vue now shows run 2 with no document')
+    equal(ctx.bound.state.value.data.revision, 0, 'stale click against run 1 did not increment run 2')
+    ok(
+      ctx.traces.some(
+        (tr) => tr.about === 'ignored' && tr.line === 'documents: the run named for BUMP_REVISION has ended',
+      ),
+      'kernel traced the stale click as an ended run',
+    )
+
+    // Clicking again now that run 2 is shown reaches run 2
+    await ctx.bound.send({ type: 'BUMP_REVISION' })
+    equal(ctx.bound.state.value.data.revision, 1, 'click after run 2 is shown increments run 2')
+    equal(ctx.defects, [], 'no defects')
   })
 }
