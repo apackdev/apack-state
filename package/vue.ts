@@ -682,9 +682,17 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         if (currentDone !== undefined && currentRef === target) return currentBox
         const nextReader: Reader = { run: undefined }
         const next = reading(system, target, nextReader)
-        // If a sync watcher fired while syncing `target` disposed this binding, release the attachment without
-        // clobbering any previously recorded target. When disposed during the very first attachment (no target
-        // recorded yet), record `target`, its snapshot, and its shown run instead of falling back to `''`.
+        // Re-check `source` after `reading()` (skipping `peekRef()` if `reading()` already disposed us) so a
+        // redirect or a throwing/self-disposing getter never leaks `nextReader` or `system.subscribe`.
+        let latest: string | undefined
+        if (!disposed) {
+          try {
+            latest = peekRef()
+          } catch (error) {
+            next.done()
+            throw error
+          }
+        }
         if (disposed) {
           if (!hasTarget) {
             hasTarget = true
@@ -695,12 +703,9 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
           next.done()
           return currentBox
         }
-        // If a sync watcher fired during `reading()` redirected `source` (with or without a re-entrant `switchTo`),
-        // release the superseded attachment and reconcile directly to the latest address.
-        const latest = peekRef()
         if (latest !== target) {
           next.done()
-          target = latest
+          target = latest!
           continue
         }
         if (currentDone !== undefined && currentRef === target) {
@@ -751,7 +756,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     }
     return bound(
       system,
-      computed(() => switchTo(resolved.value)?.value),
+      computed(() => (disposed ? currentBox : switchTo(resolved.value))?.value),
       () => {
         if (disposed) return { ref: currentRef, run: currentReader.run }
         switchTo(peekRef())
@@ -760,7 +765,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         if (live !== undefined) currentReader.run = live
         return { ref: currentRef, run: currentReader.run }
       },
-      () => resolved.value,
+      () => (disposed ? currentRef : resolved.value),
     )
   }
 

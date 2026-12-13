@@ -5136,6 +5136,78 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 7 })
       equal(threwCount, 1, `${kname}: throwing watcher during syncEntry unwound cleanly`)
 
+      // (iii-e) Throwing or self-disposing peekRef() inside switchTo must release next.done() with zero leak
+      const peekFaults = []
+      const peekSys = makeSys({
+        clock: manualClock(),
+        onFault: (err) => void peekFaults.push(err),
+      })
+      t.after(() => peekSys.close())
+      let peekActiveSubs = 0
+      const origPeekSub = peekSys.subscribe.bind(peekSys)
+      peekSys.subscribe = (cb) => {
+        peekActiveSubs += 1
+        const off = origPeekSub(cb)
+        return () => {
+          peekActiveSubs -= 1
+          off()
+        }
+      }
+      const peekApp = createApp({ render: () => null })
+      const { provide: peekProvide, useState: peekUseState } = vueBinding()
+      peekProvide(peekApp, peekSys)
+      const peekMount = (read) => {
+        const scope = effectScope()
+        const got = scope.run(() => peekApp.runWithContext(read))
+        return { got, scope }
+      }
+      const peekHostH = peekSys.start('pHost', syncRestartHost)
+      const peekAH = peekSys.start('pA', itemDef)
+      const peekHostM = peekMount(() => peekUseState('pHost'))
+      const peekB1 = peekMount(() => peekUseState(() => peekHostM.got.child('one')))
+      const selected = ref({ handle: peekAH })
+      const peekThrowB = peekMount(() => peekUseState(() => selected.value.handle))
+      const disposeNoise = ref(0)
+      const disposeTarget = ref(peekAH)
+      const peekSelfDisposeScope = effectScope()
+      peekSelfDisposeScope.run(() =>
+        peekApp.runWithContext(() =>
+          peekUseState(() => {
+            const h = disposeTarget.value
+            if (disposeNoise.value === 1 && h.ref === 'pHost/one') peekSelfDisposeScope.stop()
+            return h
+          }),
+        ),
+      )
+      peekHostM.scope.run(() => {
+        watch(
+          () => peekHostM.got.state.value.data.ver,
+          (ver) => {
+            if (ver === 2) selected.value = { handle: peekHostM.got.child('one') }
+            if (ver === 3) disposeTarget.value = peekHostM.got.child('one')
+          },
+          { flush: 'sync' },
+        )
+      })
+      peekB1.scope.run(() => {
+        watch(
+          () => peekB1.got.state.value?.data.ver,
+          (ver) => {
+            if (ver === 2) selected.value = null
+            if (ver === 3) disposeNoise.value = 1
+          },
+          { flush: 'sync' },
+        )
+      })
+      await peekSys.send(peekHostH, { type: 'SET', show: true, ver: 2 })
+      equal(peekFaults.length, 1, `${kname}: throwing peekRef() surfaced via onFault`)
+      await peekSys.send(peekHostH, { type: 'SET', show: true, ver: 3 })
+      equal(peekSelfDisposeScope.active, false, `${kname}: self-disposing peekRef() stopped its scope`)
+      peekThrowB.scope.stop()
+      peekB1.scope.stop()
+      peekHostM.scope.stop()
+      equal(peekActiveSubs, 0, `${kname}: throwing or self-disposing peekRef() leaks zero system subscriptions`)
+
       reB1.scope.stop()
       reHostM.scope.stop()
       equal(activeSubs, 0, `${kname}: zero leaked system subscriptions after all re-entrancy/dispose/throw scenarios`)
@@ -5255,12 +5327,22 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       )
     }
 
-    // Disposing movedMounted and mutating `which` must NOT evaluate the getter or pair 'a' with 'b's run;
-    // restarting B while another handle-form reader advances to run 2 must keep movedMounted frozen on run 1
+    // Disposing movedMounted and mutating `which` must NOT evaluate the getter on state.value, child(), or send(),
+    // and restarting B while another handle-form reader advances to run 2 must keep movedMounted frozen on run 1
     // (kills removing the post-dispose run freeze in handle-form Bound.send independently of M6a).
     const hbCoReader = mount(() => useState(() => hb))
     movedMounted.scope.stop()
     which.value = 'throw'
+    equal(
+      movedBound.state.value?.data.n,
+      1,
+      `${kname}: reading state.value on disposed handle-form binding returns frozen snapshot without re-running getter`,
+    )
+    equal(
+      movedBound.child('x').ref,
+      'addrB/x',
+      `${kname}: child() on disposed handle-form binding stays on frozen ref without re-running getter`,
+    )
     await movedBound.send({ type: 'INC' })
     equal(sys.read(ha)?.data.n, 1, `${kname}: disposed binding does not follow later source change to A`)
     equal(
