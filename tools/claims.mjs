@@ -1104,7 +1104,7 @@ export const CLAIMS = [
   },
   {
     id: 'door.define-net',
-    says: '`defineNet<N>(options?)` declares a net once with its runtime `peers` and optional `resolve`, returning a frozen net whose `net.define(name)` inherits the named state’s `events` and `asks` from `N` and whose `net.state` defines any state in `N`, sharing `peers` and `resolve` across both without repeating `<N>` or `{ peers }`. Unknown or union state names, wrong peer names, and wrong asks are refused at compile time.',
+    says: '`defineNet<N>(options?)` declares a net once with its runtime `peers` and optional `resolve`, returning a frozen `DefinedNet<N>` invariant in `N` whose `net.define(name)` inherits the named state’s `events` and `asks` from `N` and whose `net.state` defines any state in `N`, sharing `peers` and `resolve` across both without repeating `<N>` or `{ peers }`. Unknown or union state names, wrong peer names, wrong asks, and assigning one net or net definer to another net type (including via conditionals or arrays) are refused at compile time. The package exports `NetDefiner`, `NetStateBuilder`, `NetNamedBuilder`, `NetDefineBuilder`, and `GivenField` so downstream code exporting `net.define(name)`, `net.state<S>()`, destructured net builders, or `{ x: givenOf<T>() }` compiles cleanly under `declaration: true`.',
     from: 'held-at-the-edge RFC §6.3, §11 (#237); execution plan, row 7',
     needs: { ...TYPES, exemplar: 2 },
   },

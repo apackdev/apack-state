@@ -235,11 +235,19 @@ const seen = async (source: string, reading: Reading = {}): Promise<Seen> => {
     ok(graph, 'g is read')
     let entry = file
     if (transpile) {
+      const emitJs = (code: string): string =>
+        ts.transpileModule(code, {
+          compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext },
+        }).outputText
+      let entryCode = emitJs(full)
+      for (const [name, text] of Object.entries(beside)) {
+        if (!name.endsWith('.ts')) continue
+        const jsName = `${name.slice(0, -3)}.mjs`
+        writeFileSync(join(work, jsName), emitJs(text))
+        entryCode = entryCode.replaceAll(`./${name}`, `./${jsName}`)
+      }
       entry = join(work, 'states.mjs')
-      const { outputText } = ts.transpileModule(full, {
-        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext },
-      })
-      writeFileSync(entry, outputText)
+      writeFileSync(entry, entryCode)
     }
     let mod: Record<string, unknown>
     try {
@@ -1344,9 +1352,23 @@ export namespace NS {
 }
 import n = NS.h.net
 export const mut = n.state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)`,
+        `import * as nslib from './nslib.ts'
+;(nslib.NS as unknown as { d: { state: () => (d: { states: { a: Tabled } }) => unknown } }).d = {
+  state: () => (d) => { d.states.a.on.GO = armsU; return d },
+}
+import s = nslib.NS.d.state
+export const mut = s<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)`,
       ]) {
         const source = `${SUB}${nsBody}\n${stateWith('{ ...sub }')}`
-        notDenied(await seen(source, { transpile: true, beside: { 'helper.ts': helper } }))
+        notDenied(
+          await seen(source, {
+            transpile: true,
+            beside: {
+              'helper.ts': helper,
+              'nslib.ts': `import * as doorMod from '${door}'\nexport namespace NS {\n  export import d = doorMod\n}\n`,
+            },
+          }),
+        )
       }
     },
   ],

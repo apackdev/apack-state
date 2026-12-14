@@ -1,6 +1,17 @@
 // holds: door.define-net
 // `defineNet`: declaring a net once and reusing `net.define(name)` and `net.state` without repeating `<N>` or `{ peers }`. Nothing here runs.
-import { defineNet, system, type DefinedNet, type Handle, type State } from '../package/index.ts'
+import {
+  defineNet,
+  givenOf,
+  system,
+  type DefinedNet,
+  type Handle,
+  type NetDefineBuilder,
+  type NetDefiner,
+  type NetNamedBuilder,
+  type NetStateBuilder,
+  type State,
+} from '../package/index.ts'
 
 type AppNet = {
   here: {
@@ -238,3 +249,107 @@ export const defineEnteredCleanup = appNet.define('log')<{}>()({
   // @ts-expect-error entered returning a cleanup function is refused by EnteredUndoesNothing in net.define
   entered: () => () => {},
 })
+
+// D-1: `DefinedNet<N>` and its builders/definers are invariant in `N`
+type WithPeer = {
+  here: { box: { events: { type: 'GO' } } }
+  views: {}
+  peers: { target: { events: { type: 'X' } } }
+}
+type NoPeers = {
+  here: { box: { events: { type: 'GO' } } }
+  views: {}
+  peers: {}
+}
+const withPeerNet = defineNet<WithPeer>({ peers: { target: true } })
+const noPeersNet = defineNet<NoPeers>()
+
+// @ts-expect-error DefinedNet<WithPeer> is not assignable to DefinedNet<NoPeers>
+export const liedNet: DefinedNet<NoPeers> = withPeerNet
+// @ts-expect-error DefinedNet<NoPeers> is not assignable to DefinedNet<WithPeer>
+export const liedNetRev: DefinedNet<WithPeer> = noPeersNet
+// @ts-expect-error NetDefiner<WithPeer, ...> is not assignable to NetDefiner<NoPeers, ...>
+export const liedDefiner: NetDefiner<NoPeers, { data: { n: number } }, { type: 'GO' }, {}, never> = withPeerNet.state<
+  { data: { n: number } },
+  { type: 'GO' }
+>()
+// @ts-expect-error NetDefiner<NoPeers, ...> is not assignable to NetDefiner<WithPeer, ...>
+export const liedDefinerRev: NetDefiner<WithPeer, { data: { n: number } }, { type: 'GO' }, {}, never> =
+  noPeersNet.state<{ data: { n: number } }, { type: 'GO' }>()
+// @ts-expect-error NetStateBuilder<WithPeer> is not assignable to NetStateBuilder<NoPeers>
+export const liedStateBuilder: NetStateBuilder<NoPeers> = withPeerNet.state
+// @ts-expect-error NetStateBuilder<NoPeers> is not assignable to NetStateBuilder<WithPeer>
+export const liedStateBuilderRev: NetStateBuilder<WithPeer> = noPeersNet.state
+// @ts-expect-error NetDefineBuilder<WithPeer> is not assignable to NetDefineBuilder<NoPeers>
+export const liedDefineBuilder: NetDefineBuilder<NoPeers> = withPeerNet.define
+// @ts-expect-error NetDefineBuilder<NoPeers> is not assignable to NetDefineBuilder<WithPeer>
+export const liedDefineBuilderRev: NetDefineBuilder<WithPeer> = noPeersNet.define
+// @ts-expect-error NetNamedBuilder<WithPeer, 'box'> is not assignable to NetNamedBuilder<NoPeers, 'box'>
+export const liedNamedBuilder: NetNamedBuilder<NoPeers, 'box'> = withPeerNet.define('box')
+// @ts-expect-error NetNamedBuilder<NoPeers, 'box'> is not assignable to NetNamedBuilder<WithPeer, 'box'>
+export const liedNamedBuilderRev: NetNamedBuilder<WithPeer, 'box'> = noPeersNet.define('box')
+
+declare const cond: boolean
+const condDefiner = (cond ? withPeerNet : noPeersNet).state<{ data: { n: number } }, { type: 'GO' }>()
+// @ts-expect-error union of distinct nets' definers cannot be called to build a state
+export const fromConditional = condDefiner({ data: { n: 0 } })
+const arrayDefiner = [noPeersNet, withPeerNet][0]!.state<{ data: { n: number } }, { type: 'GO' }>()
+// @ts-expect-error array of distinct nets stays a union and its definer cannot be called
+export const fromArray = arrayDefiner({ data: { n: 0 } })
+
+// R16: invariance holds even when `peers` or an individual peer key is optional (structurally mutually assignable in TS)
+type OptPeers = {
+  here: { box: { events: { type: 'GO' } } }
+  views: {}
+  peers?: { target: { events: { type: 'X' } } }
+}
+type OmittedPeers = {
+  here: { box: { events: { type: 'GO' } } }
+  views: {}
+}
+type OptPeerKey = {
+  here: { box: { events: { type: 'GO' } } }
+  views: {}
+  peers: { target?: { events: { type: 'X' } } }
+}
+const optPeersNet = defineNet<OptPeers>({ peers: { target: true } })
+const omittedPeersNet = defineNet<OmittedPeers>()
+const optPeerKeyNet = defineNet<OptPeerKey>({ peers: { target: true } })
+
+// @ts-expect-error DefinedNet<OptPeers> is not assignable to DefinedNet<OmittedPeers>
+export const liedOptToOmitted: DefinedNet<OmittedPeers> = optPeersNet
+// @ts-expect-error DefinedNet<OmittedPeers> is not assignable to DefinedNet<OptPeers>
+export const liedOmittedToOpt: DefinedNet<OptPeers> = omittedPeersNet
+// @ts-expect-error NetDefiner<OptPeers, ...> is not assignable to NetDefiner<OmittedPeers, ...>
+export const liedOptDef: NetDefiner<OmittedPeers, { data: { n: number } }, { type: 'GO' }, {}, never> =
+  optPeersNet.state<{ data: { n: number } }, { type: 'GO' }>()
+// @ts-expect-error NetDefiner<OmittedPeers, ...> is not assignable to NetDefiner<OptPeers, ...>
+export const liedOptDefRev: NetDefiner<OptPeers, { data: { n: number } }, { type: 'GO' }, {}, never> =
+  omittedPeersNet.state<{ data: { n: number } }, { type: 'GO' }>()
+// @ts-expect-error NetStateBuilder<OptPeers> is not assignable to NetStateBuilder<OmittedPeers>
+export const liedOptState: NetStateBuilder<OmittedPeers> = optPeersNet.state
+// @ts-expect-error NetStateBuilder<OmittedPeers> is not assignable to NetStateBuilder<OptPeers>
+export const liedOptStateRev: NetStateBuilder<OptPeers> = omittedPeersNet.state
+// @ts-expect-error NetDefineBuilder<OptPeers> is not assignable to NetDefineBuilder<OmittedPeers>
+export const liedOptDefine: NetDefineBuilder<OmittedPeers> = optPeersNet.define
+// @ts-expect-error NetDefineBuilder<OmittedPeers> is not assignable to NetDefineBuilder<OptPeers>
+export const liedOptDefineRev: NetDefineBuilder<OptPeers> = omittedPeersNet.define
+// @ts-expect-error NetNamedBuilder<OptPeers, 'box'> is not assignable to NetNamedBuilder<OmittedPeers, 'box'>
+export const liedOptNamed: NetNamedBuilder<OmittedPeers, 'box'> = optPeersNet.define('box')
+// @ts-expect-error NetNamedBuilder<OmittedPeers, 'box'> is not assignable to NetNamedBuilder<OptPeers, 'box'>
+export const liedOptNamedRev: NetNamedBuilder<OptPeers, 'box'> = omittedPeersNet.define('box')
+// @ts-expect-error DefinedNet<OptPeerKey> is not assignable to DefinedNet<NoPeers>
+export const liedOptKeyToEmpty: DefinedNet<NoPeers> = optPeerKeyNet
+// @ts-expect-error DefinedNet<NoPeers> is not assignable to DefinedNet<OptPeerKey>
+export const liedEmptyToOptKey: DefinedNet<OptPeerKey> = noPeersNet
+// @ts-expect-error conditional of OmittedPeers and OptPeers is not assignable to DefinedNet<OptPeers>
+export const liedOptCond: DefinedNet<OptPeers> = cond ? omittedPeersNet : optPeersNet
+// @ts-expect-error array of OptPeers and OmittedPeers is not assignable to DefinedNet<OptPeers>[]
+export const liedOptArr: readonly DefinedNet<OptPeers>[] = [optPeersNet, omittedPeersNet]
+
+// D-5: exporting `net.define(name)`, `net.state<S>()`, net builders, and `{ x: givenOf<T>() }` compiles under `declaration: true`
+export const exportedDefine = appNet.define('editor')
+export const exportedState = appNet.state<EditorShape>()
+export const exportedShape = { x: givenOf<string>() }
+export const exportedNetState = appNet.state
+export const exportedNetDefine = appNet.define
