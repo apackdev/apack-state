@@ -820,18 +820,42 @@ export const untrustedBuilderOf = (
   env: GraphEnv,
   node: TS.Node | undefined,
   cache: SpreadCache,
+  depth = 0,
 ): TS.Expression | undefined => {
   const { ts } = env
+  if (depth >= DEEPEST) return undefined
   let cur = unwrapTransparentOrFreeze(env, node)
   while (cur && (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur))) {
     const decl = constOf(env, cur)
-    if (decl) return untrustedBuilderOfDecl(env, decl, cache, 0, new Set())
+    if (decl) {
+      const hit = untrustedBuilderOfDecl(env, decl, cache, depth, new Set())
+      if (hit) return hit
+    }
+    const key = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
+    if (key !== undefined) {
+      const under = literalOf(env, cur.expression, cache, depth + 1)
+      if (under && ts.isObjectLiteralExpression(under)) {
+        const found = findFlattenedOption(flattenObjectLiteral(env, under, cache), key)
+        if (found && !found.overwrittenByUnread && found.entry.kind === 'prop') {
+          const entry = found.entry.node
+          const target = ts.isPropertyAssignment(entry)
+            ? entry.initializer
+            : ts.isShorthandPropertyAssignment(entry)
+              ? entry.name
+              : undefined
+          if (target) {
+            const nested = untrustedBuilderOf(env, target, cache, depth + 1)
+            if (nested) return nested
+          }
+        }
+      }
+    }
     cur = unwrapTransparentOrFreeze(env, cur.expression)
   }
   if (!cur) return undefined
   const decl = constOf(env, cur)
   if (!decl) return undefined
-  return untrustedBuilderOfDecl(env, decl, cache, 0, new Set())
+  return untrustedBuilderOfDecl(env, decl, cache, depth, new Set())
 }
 
 /**

@@ -1088,6 +1088,65 @@ namespace NS {
 export const outside = NS.saved({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
       deepStrictEqual(edges(nsOwInside!), ['tell system target X'])
       deepStrictEqual(edges(nsOwOutside!), ['tell system target X'])
+      // R3 D-2 cases: zero-cast `DefinedNet` narrowing of `Object.assign`, inline cast on `Object.assign` or bare/other
+      // net definer, conditional `Object.assign` overwrite, spread `Object.assign`, `??` object receiver, `Object.freeze`,
+      // parameterized wrapper, `Object.assign` mutation, nested property mutation, and class instance fields/methods.
+      const r3OwGraphs = compiled(`
+import type { DefinedNet, NetDefiner } from '${door}'
+type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
+type OtherNet = { here: { box: { events: { type: 'GO' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
+type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
+const realNet = defineNet<RealNet>({ peers: { target: true } })
+const otherNet = defineNet<OtherNet>({ peers: { other: true } })
+const owState = Object.assign({}, realNet, { state })
+declare const cond: boolean
+declare const maybeBox: { d: RealDefiner } | undefined
+const narrowedState: DefinedNet<RealNet> = Object.assign({}, realNet, { state })
+const narrowedMerged: DefinedNet<RealNet> = Object.assign({}, realNet, otherNet)
+const narrowedDefine: DefinedNet<RealNet> = Object.assign({}, realNet, { define: (_name: string) => state })
+const condBase: { d: RealDefiner } = { d: owState.state<{ data: { n: number } }, { type: 'GO' }>() }
+const condCopy = Object.assign(
+  {},
+  condBase,
+  cond ? { d: realNet.state<{ data: { n: number } }, { type: 'GO' }>() } : ({} as { d?: RealDefiner }),
+)
+const spreadAssign: { d: RealDefiner } = Object.assign(
+  {},
+  ...([{ d: owState.state<{ data: { n: number } }, { type: 'GO' }>() }] as const),
+)
+const coalescedBox = maybeBox ?? { d: owState.state<{ data: { n: number } }, { type: 'GO' }>() }
+const mkParam = (n: DefinedNet<RealNet>) => n.state<{ data: { n: number } }, { type: 'GO' }>()
+const assignMutBox = { d: realNet.state<{ data: { n: number } }, { type: 'GO' }>() }
+Object.assign(assignMutBox, { d: owState.state<{ data: { n: number } }, { type: 'GO' }>() })
+const assignSpreadMutBox = { d: realNet.state<{ data: { n: number } }, { type: 'GO' }>() }
+Object.assign(assignSpreadMutBox, ...([{ d: owState.state<{ data: { n: number } }, { type: 'GO' }>() }] as const))
+const nestedMut = { inner: { d: realNet.state<{ data: { n: number } }, { type: 'GO' }>() } }
+nestedMut.inner.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+class InstBox {
+  d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+  mk() {
+    return owState.state<{ data: { n: number } }, { type: 'GO' }>()
+  }
+}
+const instBox = new InstBox()
+export const x1 = narrowedState.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x2 = (Object.assign({}, realNet, { state }) as DefinedNet<RealNet>).state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x3 = narrowedMerged.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x4 = narrowedDefine.define('box')<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x5 = (state<{ data: { n: number } }, { type: 'GO' }>() as unknown as RealDefiner)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x6 = (otherNet.state<{ data: { n: number } }, { type: 'GO' }>() as unknown as RealDefiner)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x7 = condCopy.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x8 = spreadAssign.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x9 = coalescedBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x10 = Object.freeze(owState.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x11 = mkParam(owState)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x12 = assignMutBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x13 = nestedMut.inner.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x14 = instBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x15 = instBox.mk()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const x16 = assignSpreadMutBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+      strictEqual(r3OwGraphs.length, 16)
+      for (const each of r3OwGraphs) deepStrictEqual(edges(each), ['tell system target X'])
       const [foreignBrandGraph] = compiled(`${netHeader}
 declare const NET_BRAND: unique symbol
 type LocalNet = { here: { target: { events: { type: 'X' } } }; views: {}; peers: {} }
@@ -1161,6 +1220,31 @@ import st = lib.st.state
 type Shape = { arms: { u: 'single' }; states: { a: {} } }
 const sub = { on: { GO: () => {} } }
 export const first = st<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          { 'lib.ts': libFile },
+          false,
+        ],
+        [
+          'two-hop import equals chain over ES namespace import (import S1 = S; import S2 = S1; import st = S2.state)',
+          `import * as S from '${door}'
+import S1 = S
+import S2 = S1
+import st = S2.state
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = st<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          undefined,
+          false,
+        ],
+        [
+          'two-hop import equals chain over ES namespace re-export (import st1 = lib.st; import st2 = st1; st2.state)',
+          `import * as lib from './lib.ts'
+import st1 = lib.st
+import st2 = st1
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = st2.state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
           { 'lib.ts': libFile },
           false,
@@ -1275,6 +1359,23 @@ export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single 
           `expected sub.on-in-NS.s finding to name NS.s, got: ${messages(each).join('; ')}`,
         )
       }
+      // Read-only outer `const sub = { on: inner }` where `inner` was passed to `NS.s` still names `NS.s` on `...sub.on`.
+      const [, indirectSubPropGraph] = graphsIn(`
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const inner = { GO: () => {} }
+const sub = { on: inner }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: inner } } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...sub.on } } } })`)
+      strictEqual(
+        messages(indirectSubPropGraph!).some(
+          (m) => m.includes('NS.s<Shape') && m.includes('not a fixed library builder'),
+        ),
+        true,
+        `expected indirect sub.on spread finding to name NS.s, got: ${messages(indirectSubPropGraph!).join('; ')}`,
+      )
     },
   ],
   // holds: graph.reaches
