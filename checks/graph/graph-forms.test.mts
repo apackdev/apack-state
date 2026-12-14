@@ -1632,6 +1632,27 @@ export declare const ambDef: { define: NetDefineBuilder<RealNet>; [k: string]: a
       )
       for (const each of [ambLeakState!, ambLeakDefine!, ambLeakNs!, ambLeakCast!])
         deepStrictEqual(edges(each), ['tell system target X'])
+      // R15-1: an ambient `declare const amb: DefinedNet<N>` may have prototype getters or non-enumerable properties,
+      // so spreading or `Object.assign`ing it over bare `state` must not short-circuit earlier sources.
+      const [ambSpreadOverState, ambRestOverState, ambAssignOverState] = compiled(
+        `import { amb } from './amb-proto.js'
+const { ...rest } = amb
+const mergedSpread = { ...{ state }, ...amb }
+const mergedRest = { ...{ state }, ...rest }
+const base: Record<string, unknown> = { state }
+const mergedAssign = Object.assign({}, base, amb)
+export const g1 = mergedSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g2 = mergedRest.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g3 = mergedAssign.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        {
+          'amb-proto.d.ts': `import type { DefinedNet } from '${door}'
+export type WithPeer = { here: { box: { events: { type: 'GO' } } }; views: {}; peers: { target: { events: { type: 'X' } } } }
+export declare const amb: DefinedNet<WithPeer>
+`,
+        },
+      )
+      for (const each of [ambSpreadOverState!, ambRestOverState!, ambAssignOverState!])
+        deepStrictEqual(edges(each), ['tell system target X'])
       // R13-3: top-level declarations in a non-module script file are globals mutable from sibling scripts and must not
       // be trusted as file-private containers, unassigned `let`s, or pure function factories.
       {
@@ -1741,6 +1762,66 @@ export const first = st2.state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
           { 'lib.ts': libFile },
           false,
+        ],
+        [
+          'R15-2: default-exported defineNet(...) imported directly (import net from ./net.ts)',
+          `import net from './def-net.ts'
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = net.state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          {
+            'def-net.ts': `import { defineNet } from '${door}'
+export type WithPeer = { here: { box: { events: { type: 'GO' } } }; views: {}; peers: { target: { events: { type: 'X' } } } }
+export default defineNet<WithPeer>({ peers: { target: true } })
+`,
+          },
+          true,
+        ],
+        [
+          'R15-2: default-exported defineNet(...) imported via namespace (netMod.default.state)',
+          `import * as netMod from './def-net.ts'
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = netMod.default.state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          {
+            'def-net.ts': `import { defineNet } from '${door}'
+export type WithPeer = { here: { box: { events: { type: 'GO' } } }; views: {}; peers: { target: { events: { type: 'X' } } } }
+export default defineNet<WithPeer>({ peers: { target: true } })
+`,
+          },
+          true,
+        ],
+        [
+          'R15-2: default-exported defineNet(...).state',
+          `import netState from './def-state.ts'
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = netState<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          {
+            'def-state.ts': `import { defineNet } from '${door}'
+export type WithPeer = { here: { box: { events: { type: 'GO' } } }; views: {}; peers: { target: { events: { type: 'X' } } } }
+export default defineNet<WithPeer>({ peers: { target: true } }).state
+`,
+          },
+          true,
+        ],
+        [
+          'R15-2: default-exported defineNet(...).define(box)',
+          `import netBox from './def-box.ts'
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = netBox<Shape>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          {
+            'def-box.ts': `import { defineNet } from '${door}'
+export type WithPeer = { here: { box: { events: { type: 'GO' } } }; views: {}; peers: { target: { events: { type: 'X' } } } }
+export default defineNet<WithPeer>({ peers: { target: true } }).define('box')
+`,
+          },
+          true,
         ],
       ] as const) {
         const [, g] = useCompiled ? compiled(src, beside) : graphsIn(src, beside)

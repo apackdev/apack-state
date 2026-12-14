@@ -647,6 +647,28 @@ const isImmutableModuleNamespace = (env: GraphEnv, expr: TS.Node, seen = new Set
   return false
 }
 
+/** Resolves an immutable alias symbol to its declaration, stopping at `ExportAssignment` so default-exported expressions stay intact. */
+const resolveImmutableDecl = (env: GraphEnv, symbol: TS.Symbol | undefined): TS.Declaration | undefined => {
+  const { ts, checker } = env
+  let cur = symbol
+  const seen = new Set<TS.Symbol>()
+  while (cur && cur.flags & ts.SymbolFlags.Alias) {
+    if (seen.has(cur)) return undefined
+    seen.add(cur)
+    const exportAssign = cur.declarations?.find((d): d is TS.ExportAssignment => ts.isExportAssignment(d))
+    if (exportAssign) return exportAssign
+    const equalsDecl = cur.declarations?.find((d): d is TS.ImportEqualsDeclaration => ts.isImportEqualsDeclaration(d))
+    if (equalsDecl && !isImmutableImportEquals(env, equalsDecl, new Set())) return undefined
+    const next = checker.getImmediateAliasedSymbol(cur)
+    if (!next) {
+      cur = checker.getAliasedSymbol(cur)
+      break
+    }
+    cur = next
+  }
+  return cur?.valueDeclaration ?? cur?.declarations?.[0]
+}
+
 /** Whether `expr` traces strictly through parens, `satisfies`, `const` aliases, and namespace imports to `defineNet` in `stateFile`. */
 const isDefineNetRef = (env: GraphEnv, expr: TS.Node, stateFile: TS.SourceFile, seen = new Set<TS.Node>()): boolean => {
   const { ts, checker } = env
@@ -656,6 +678,7 @@ const isDefineNetRef = (env: GraphEnv, expr: TS.Node, stateFile: TS.SourceFile, 
   seen.add(cur)
   const checkDecl = (decl: TS.Declaration | undefined): boolean => {
     if (!decl) return false
+    if (ts.isExportAssignment(decl)) return isDefineNetRef(env, decl.expression, stateFile, seen)
     if (decl.getSourceFile() === stateFile) {
       return ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.name.text === 'defineNet'
     }
@@ -665,12 +688,10 @@ const isDefineNetRef = (env: GraphEnv, expr: TS.Node, stateFile: TS.SourceFile, 
     return false
   }
   if (ts.isIdentifier(cur)) {
-    const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
-    return checkDecl(sym?.valueDeclaration ?? sym?.declarations?.[0])
+    return checkDecl(resolveImmutableDecl(env, symbolOfExpr(env, cur)))
   }
   if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
-    const sym = resolveImmutableAlias(env, checker.getSymbolAtLocation(cur))
-    return checkDecl(sym?.valueDeclaration ?? sym?.declarations?.[0])
+    return checkDecl(resolveImmutableDecl(env, checker.getSymbolAtLocation(cur)))
   }
   return false
 }
@@ -690,19 +711,19 @@ const isDirectDefineNet = (
   if (ts.isCallExpression(cur)) {
     return isDefineNetRef(env, cur.expression, stateFile, new Set())
   }
-  if (ts.isIdentifier(cur)) {
-    const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
-    const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
-    if (decl && ts.isVariableDeclaration(decl) && isLocalConst(env, decl) && decl.initializer) {
+  const checkDecl = (decl: TS.Declaration | undefined): boolean => {
+    if (!decl) return false
+    if (ts.isExportAssignment(decl)) return isDirectDefineNet(env, decl.expression, stateFile, seen)
+    if (ts.isVariableDeclaration(decl) && isLocalConst(env, decl) && decl.initializer) {
       return isDirectDefineNet(env, decl.initializer, stateFile, seen)
     }
+    return false
+  }
+  if (ts.isIdentifier(cur)) {
+    return checkDecl(resolveImmutableDecl(env, symbolOfExpr(env, cur)))
   }
   if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
-    const sym = resolveImmutableAlias(env, checker.getSymbolAtLocation(cur))
-    const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
-    if (decl && ts.isVariableDeclaration(decl) && isLocalConst(env, decl) && decl.initializer) {
-      return isDirectDefineNet(env, decl.initializer, stateFile, seen)
-    }
+    return checkDecl(resolveImmutableDecl(env, checker.getSymbolAtLocation(cur)))
   }
   return false
 }
@@ -725,16 +746,16 @@ const isLibraryStateBuilder = (
     return isLibraryStateBuilder(env, cur.expression, stateFile, callCount + 1, seen)
   }
   if (!ts.isIdentifier(cur) && !ts.isPropertyAccessExpression(cur)) return false
-  const sym = resolveImmutableAlias(
+  const decl = resolveImmutableDecl(
     env,
     ts.isIdentifier(cur) ? symbolOfExpr(env, cur) : checker.getSymbolAtLocation(cur),
   )
-  const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
   if (!decl) return false
   if (decl.getSourceFile() === stateFile && isDefinedNetMember(env, decl, stateFile, callCount)) {
     return ts.isPropertyAccessExpression(cur) && isDirectDefineNet(env, cur.expression, stateFile, seen)
   }
   if (ts.isPropertyAccessExpression(cur) && !isImmutableModuleNamespace(env, cur.expression)) return false
+  if (ts.isExportAssignment(decl)) return isLibraryStateBuilder(env, decl.expression, stateFile, callCount, seen)
   if (decl.getSourceFile() === stateFile) {
     const name = BUILDERS[callCount]
     return name !== undefined && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.name.text === name
@@ -1196,15 +1217,6 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
         if (!decl) return false
         if (ts.isExportAssignment(decl)) return isAlwaysObjectWithProp(decl.expression, prop, seen)
         if (ts.isVariableDeclaration(decl)) {
-          if (isAmbientConst(decl)) {
-            const t = checker.getTypeAtLocation(decl)
-            if (t.flags & env.flags.opaque) return false
-            return members(t).every((m) => {
-              if (m.flags & (env.flags.empty | env.flags.primitive)) return false
-              const p = m.getProperty(prop)
-              return Boolean(p && !(p.flags & ts.SymbolFlags.Optional))
-            })
-          }
           if (decl.initializer && (isLocalConst(env, decl) || isUnassignedLocalLet(decl))) {
             return (
               ((prop === 'state' || prop === 'define') && isDirectDefineNet(env, decl.initializer, library)) ||
@@ -1264,25 +1276,8 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     if (ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return false
     return true
   }
-  const resolveDeclOfSymbol = (symbol: TS.Symbol | undefined): TS.Declaration | undefined => {
-    let cur = symbol
-    const seenSym = new Set<TS.Symbol>()
-    while (cur && cur.flags & ts.SymbolFlags.Alias) {
-      if (seenSym.has(cur)) return undefined
-      seenSym.add(cur)
-      const exportAssign = cur.declarations?.find((d): d is TS.ExportAssignment => ts.isExportAssignment(d))
-      if (exportAssign) return exportAssign
-      const equalsDecl = cur.declarations?.find((d): d is TS.ImportEqualsDeclaration => ts.isImportEqualsDeclaration(d))
-      if (equalsDecl && !isImmutableImportEquals(env, equalsDecl, new Set())) return undefined
-      const next = checker.getImmediateAliasedSymbol(cur)
-      if (!next) {
-        cur = checker.getAliasedSymbol(cur)
-        break
-      }
-      cur = next
-    }
-    return cur?.valueDeclaration ?? cur?.declarations?.[0]
-  }
+  const resolveDeclOfSymbol = (symbol: TS.Symbol | undefined): TS.Declaration | undefined =>
+    resolveImmutableDecl(env, symbol)
   const resolveZeroArgFn = (
     expr: TS.Node | undefined,
     seen: Set<TS.Node>,
