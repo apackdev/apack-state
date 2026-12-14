@@ -2773,15 +2773,29 @@ export const data: readonly Case[] = [
             )
           }
 
-          // R11-2: copyDef preserves array states so both kernels refuse array states as "not a table"
-          {
-            const arrStatesDef = define({ states: [{ data: { x: 1 } }], initial: '0' } as never)
+          // R11-2 & R12-3: copyDef/copyTable/copyEntryTable preserve arrays so both kernels refuse non-table definitions, data, tables, and entries
+          const arrayDefCases: readonly [string, unknown, string][] = [
+            ['array states', { states: [{ data: { x: 1 } }], initial: '0' }, 'declares states that is not a table'],
+            ['array data', { data: [1, 2] }, 'declares data that is not a table'],
+            ['array arms table', { arms: [] }, 'declares arms that is not a table'],
+            ['array arms entry', { arms: { t: Object.assign([], { expired: () => {} }) } }, 'arms t with no expired'],
+            ['array root def', [], 'is not a definition'],
+          ]
+          for (const [label, rawDef, expectedMsg] of arrayDefCases) {
+            const arrDef = define(rawDef as never)
             const asb = bench(kernel)
-            const asOut = asb.start('arrStates', arrStatesDef)
+            const asOut = asb.start('arr', arrDef)
             const asd = only(asOut, 'defect')
+            ok(asd.message.includes(expectedMsg), `C-1 ${label} refused: ${asd.message}`)
+          }
+
+          // R12-2: define() ignores enumerable Symbol keys on declaration tables (matching Object.entries / own string declarations)
+          {
+            const symStates: Record<PropertyKey, unknown> = { a: { data: { n: 0 } } }
+            symStates[Symbol('meta')] = { data: { m: 1 } }
             ok(
-              asd.message.includes('declares states that is not a table'),
-              `C-1 array states refused as not a table: ${asd.message}`,
+              define({ initial: 'a', states: symStates } as never) !== undefined,
+              'C-1 define(): ignores enumerable Symbol key on def.states',
             )
           }
         }
