@@ -855,3 +855,177 @@ test('runtime options (name, log, deliver, views, limits, traces) and replay val
   }
   await rejects(() => replay(trivial, [99]), RangeError)
 })
+
+// holds: package.explore-one-system
+test('startup store faults (throw-watch and throw-durable) explore both startup failure and clean boot', async () => {
+  const writer = (store) =>
+    state()({
+      data: { n: 0 },
+      on: {
+        PUT: (_e, { data }) => {
+          store.put('n', data.n + 1)
+          return { data: { n: data.n + 1 } }
+        },
+      },
+    })
+
+  for (const startupFault of ['throw-watch', 'throw-durable']) {
+    let sawStartupFail = 0
+    let sawCleanBoot = 0
+    const res = await everyOrder(
+      ({ system, schedule, store, defects, closedWhy }) => {
+        const h = system.start('w', writer(store))
+        schedule.does('u', ['put', () => void system.send(h, { type: 'PUT' })])
+        return () => {
+          if (closedWhy() !== undefined) {
+            sawStartupFail += 1
+            ok(closedWhy()?.startsWith('unknown: '), `${startupFault} closed unknown: ${closedWhy()}`)
+            strictEqual(defects.length, 1, `${startupFault} reports one startup defect`)
+            strictEqual(store.get('n'), undefined, `${startupFault} wrote no row after startup failure`)
+          } else {
+            sawCleanBoot += 1
+            strictEqual(defects.length, 0)
+            strictEqual(system.read(h)?.data.n, 1)
+            strictEqual(store.get('n'), 1)
+          }
+        }
+      },
+      {
+        watermark: true,
+        faults: { store: [startupFault] },
+        expects: (d) => d.message.includes(startupFault === 'throw-watch' ? 'store.watch' : 'store.durable'),
+      },
+    )
+    strictEqual(res.complete, true)
+    ok(
+      sawStartupFail > 0 && sawCleanBoot > 0,
+      `${startupFault} explored both startup fail (${sawStartupFail}) and clean boot (${sawCleanBoot})`,
+    )
+  }
+})
+
+// holds: package.explore-one-system
+test('callbacks are invoked unbound (this === undefined), null-prototype throws format safely, and traces/works/holds are observable', async () => {
+  // 1. All callbacks (scenario, after, expects, expectsFault) receive `this === undefined`.
+  const seenThis = {}
+  const broken = state()({
+    data: { n: 0 },
+    on: {
+      BOOM: () => {
+        throw new Error('boom')
+      },
+      INC: (_e, { data }) => ({ data: { n: data.n + 1 } }),
+    },
+  })
+  const unboundRes = await everyOrder(
+    function (run) {
+      seenThis.scenario = this
+      const h = run.system.start('b', broken)
+      run.system.subscribe(() => {
+        throw new Error('sub-fault')
+      })
+      run.schedule.does(
+        'u',
+        ['inc', () => void run.system.send(h, { type: 'INC' })],
+        ['boom', () => void run.system.send(h, { type: 'BOOM' })],
+      )
+      return function () {
+        seenThis.after = this
+      }
+    },
+    {
+      expects: function (d) {
+        seenThis.expects = this
+        return d.message.includes('boom')
+      },
+      expectsFault: function (_err, what) {
+        seenThis.expectsFault = this
+        return what === 'subscriber'
+      },
+    },
+  )
+  strictEqual(unboundRes.complete, true)
+  strictEqual(seenThis.scenario, undefined)
+  strictEqual(seenThis.after, undefined)
+  strictEqual(seenThis.expects, undefined)
+  strictEqual(seenThis.expectsFault, undefined)
+
+  // 2. Null-prototype thrown objects never crash errorText / formatExplored / onFault handling.
+  const nullProtoScenario = () => () => {
+    throw Object.assign(Object.create(null), { msg: 'oops' })
+  }
+  const nullFail = await explore(nullProtoScenario)
+  strictEqual(nullFail.complete, false)
+  strictEqual(nullFail.stoppedBy, 'failure')
+  ok(formatExplored(nullFail).includes('an unprintable error'))
+  await rejects(
+    () => everyOrder(nullProtoScenario),
+    (err) => err instanceof Error && err.message.includes('an unprintable error'),
+  )
+
+  const nullFaultFail = await explore(({ system, schedule }) => {
+    const h = system.start(
+      'c',
+      state()({ data: { n: 0 }, on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) } }),
+    )
+    system.subscribe(() => {
+      throw Object.assign(Object.create(null), { msg: 'sub-oops' })
+    })
+    schedule.does('u', ['inc', () => void system.send(h, { type: 'INC' })])
+  })
+  strictEqual(nullFaultFail.complete, false)
+  ok(
+    nullFaultFail.failure?.error instanceof Error &&
+      nullFaultFail.failure.error.message.includes('unexpected fault in subscriber: an unprintable error'),
+    String(nullFaultFail.failure?.error),
+  )
+
+  // 3. run.traces, run.works, and run.holds expose real runtime observations (kills no-op/empty mutants).
+  const observed = await everyOrder(({ system, schedule, traces, works, holds }) => {
+    const s = state()({
+      data: { value: '' },
+      initial: 'active',
+      states: {
+        active: {
+          holds: {
+            res: {
+              acquire: () => 'handle',
+              release: () => {},
+            },
+          },
+          run: (run) =>
+            run({
+              work: () => 'done',
+              done: (out) => ({ data: { value: out.ok ? out.value : '' } }),
+            }),
+          on: { LEAVE: () => ({ at: 'idle' }) },
+        },
+        idle: {},
+      },
+    })
+    const h = system.start('s', s)
+    schedule.does(
+      'u',
+      ['unhandled', () => void system.send(h, { type: 'IGNORED' })],
+      ['leave', () => void system.send(h, { type: 'LEAVE' })],
+    )
+    return () => {
+      ok(
+        traces.some((t) => t.about === 'ignored' && t.line.includes('IGNORED')),
+        `expected IGNORED trace for s, got ${JSON.stringify(traces)}`,
+      )
+      strictEqual(works.size, 1, 'run.works recorded the launched work')
+      for (const flown of works.values()) {
+        strictEqual(flown.ran, true)
+        strictEqual(flown.ended, true)
+      }
+      strictEqual(holds.size, 1, 'run.holds recorded the acquired/released hold')
+      for (const kept of holds.values()) {
+        strictEqual(kept.acquired, true)
+        strictEqual(kept.released, true)
+        strictEqual(kept.owed, false)
+      }
+    }
+  })
+  strictEqual(observed.complete, true)
+})

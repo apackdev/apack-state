@@ -29,7 +29,7 @@ every formatted report states `one system`.
 export type ExploreScenario<N extends Net = never> = (
   this: void,
   run: Run<N>,
-) => (() => void | Promise<void>) | void
+) => ((this: void) => void | Promise<void>) | void
 ```
 
 Each ordering receives a fresh `Run<N>` built from a fresh `sim(schedule)` and a fresh `runtime(core)` system:
@@ -45,7 +45,7 @@ Each ordering receives a fresh `Run<N>` built from a fresh `sim(schedule)` and a
 | `sendRejections` | Every error that rejected `system.send(...)` (e.g. `CommitFailed` under store faults) |
 | `works` | Read-only view of launched work (`ran`, `ended`) from `sim/` |
 | `holds` | Read-only view of acquires and releases (`acquired`, `released`, `owed`) from `sim/` |
-| `closedWhy` | Reason passed to `onClose`, or `undefined` while open |
+| `closedWhy` | Function `() => string \| undefined` returning the reason passed to `onClose`, or `undefined` while open |
 
 `system.send(...)` records any rejection into `sendRejections` via a side branch while still returning the original
 rejecting promise to callers that `await` it. An unawaited `void system.send(...)` inside `schedule.does(...)` under
@@ -60,7 +60,9 @@ All runners accept `RunOptions`:
   (Row 2's `Faults`: store `aborted`, `unknown`, `throw-before`, `throw-after`, `throw-committed`, `throw-durable`,
   `throw-watch`; watch `duplicate`, `out-of-order`, `both`; clock `cancel-throws`, `duplicate-expiry`; calls
   `work-throws`, `work-rejects`, `acquire-throws`, `release-throws`). Every enabled fault runs on its own schedule
-  lane, so the application is explored under failed commits and port faults with replayable `choices`.
+  lane, so the application is explored under failed commits and port faults with replayable `choices`. When startup
+  store faults (`throw-watch` or `throw-durable`) are enabled, system boot runs on a `boot` lane so the schedule
+  explores both startup failure and clean boot.
 - **Runtime options:** `name`, `limits`, `deliver`, `frame`, `views`, `log`.
 - **Defect and fault gates:**
   - `expects?: (this: void, defect: Defect) => boolean`: defects for which `expects` returns `true` are permitted; any
@@ -181,4 +183,4 @@ Invalid, out-of-range, or stale `choices` (when the scenario has changed) throw 
   dependency alongside `vue` and `typescript`.
 - `tools/package-smoke.mjs` verifies the packed tarball in three consumers: bare (no optional peers; `@apackdev/state`
   and `@apackdev/state/testing` run and compile, and `@apackdev/orderings` is absent), explore (with
-  `@apackdev/orderings` and without `vue`), and full (with `vue`).
+  `@apackdev/orderings` and without `vue`), and full (with both `vue` and `@apackdev/orderings`).

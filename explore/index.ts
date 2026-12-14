@@ -10,9 +10,10 @@ import {
   type Scenario as OrderingsScenario,
   type Schedule,
 } from '@apackdev/orderings'
-import type { Limits, StepLog } from '../contract/index.ts'
+import type { Limits, StepLog, Unit } from '../contract/index.ts'
 import { core } from '../core/index.ts'
 import type { Net } from '../door/index.ts'
+import type { StepEnded, Store, StoreTold } from '../host/index.ts'
 import { runtime, type Defect, type System, type Tie, type ViewHost } from '../runtime/index.ts'
 import {
   sim,
@@ -44,11 +45,15 @@ export type {
   Schedule,
   ScheduleClock,
   SimStore,
+  StepEnded,
   StepLog,
+  Store,
   StoreMemberFault,
   StoreStepFault,
+  StoreTold,
   System,
   Tie,
+  Unit,
   ViewHost,
   WatchFault,
 }
@@ -218,13 +223,21 @@ export interface Replayed {
 const makeSystem = runtime(core)
 
 const errorText = (error: unknown): string => {
-  if (error instanceof Error) return error.message || error.name
-  return String(error)
+  try {
+    if (error instanceof Error) return error.message || error.name
+    return String(error)
+  } catch {
+    return 'an unprintable error'
+  }
 }
 
 const buildScenario =
   <N extends Net>(scenario: ExploreScenario<N>, options: RunOptions): OrderingsScenario =>
   (schedule) => {
+    const { expects, expectsFault } = options
+    const storeFaults = options.faults?.store ?? []
+    const hasStartupFault = storeFaults.includes('throw-watch') || storeFaults.includes('throw-durable')
+
     const s = sim(schedule, {
       ...(options.watermark === undefined ? {} : { watermark: options.watermark }),
       ...(options.syncsLater === undefined ? {} : { syncsLater: options.syncsLater }),
@@ -238,57 +251,68 @@ const buildScenario =
     const traces: RecordedTrace[] = []
     const sendRejections: unknown[] = []
     let closeReason: string | undefined
+    let after: ((this: void) => void | Promise<void>) | void
 
-    const sys = makeSystem<N>({
-      ...(options.name === undefined ? {} : { name: options.name }),
-      store: s.store,
-      clock: s.clock,
-      calls: s.calls,
-      ...(options.limits === undefined ? {} : { limits: options.limits }),
-      ...(options.deliver === undefined ? {} : { deliver: options.deliver }),
-      ...(options.frame === undefined ? {} : { frame: options.frame }),
-      ...(options.views === undefined ? {} : { views: options.views }),
-      ...(options.log === undefined ? {} : { log: options.log }),
-      onDefect: (defect) => {
-        defects.push(defect)
-      },
-      onFault: (error, what) => {
-        faults.push({ error, what })
-      },
-      trace: (about, line) => {
-        traces.push({ about, line })
-      },
-    })
-
-    sys.onClose((why) => {
-      closeReason = why
-    })
-
-    // Record commit rejections on a side branch so unawaited `void system.send(...)` under store faults
-    // never triggers an unhandled rejection while awaited `await system.send(...)` still rejects with `CommitFailed`.
-    const rawSend = sys.send
-    ;(sys as { send: System<N>['send'] }).send = (to, event) => {
-      const sent = rawSend(to, event)
-      void sent.catch((error: unknown) => {
-        sendRejections.push(error)
+    const boot = (): void => {
+      const sys = makeSystem<N>({
+        ...(options.name === undefined ? {} : { name: options.name }),
+        store: s.store,
+        clock: s.clock,
+        calls: s.calls,
+        ...(options.limits === undefined ? {} : { limits: options.limits }),
+        ...(options.deliver === undefined ? {} : { deliver: options.deliver }),
+        ...(options.frame === undefined ? {} : { frame: options.frame }),
+        ...(options.views === undefined ? {} : { views: options.views }),
+        ...(options.log === undefined ? {} : { log: options.log }),
+        onDefect: (defect) => {
+          defects.push(defect)
+        },
+        onFault: (error, what) => {
+          faults.push({ error, what })
+        },
+        trace: (about, line) => {
+          traces.push({ about, line })
+        },
       })
-      return sent
+
+      sys.onClose((why) => {
+        closeReason = why
+      })
+
+      // Record commit rejections on a side branch so unawaited `void system.send(...)` under store faults
+      // never triggers an unhandled rejection while awaited `await system.send(...)` still rejects with `CommitFailed`.
+      const rawSend = sys.send
+      ;(sys as { send: System<N>['send'] }).send = (to, event) => {
+        const sent = rawSend(to, event)
+        void sent.catch((error: unknown) => {
+          sendRejections.push(error)
+        })
+        return sent
+      }
+
+      const run: Run<N> = {
+        system: sys,
+        schedule,
+        store: s.store,
+        defects,
+        faults,
+        traces,
+        sendRejections,
+        works: s.works,
+        holds: s.holds,
+        closedWhy: () => closeReason,
+      }
+
+      after = scenario(run)
     }
 
-    const run: Run<N> = {
-      system: sys,
-      schedule,
-      store: s.store,
-      defects,
-      faults,
-      traces,
-      sendRejections,
-      works: s.works,
-      holds: s.holds,
-      closedWhy: () => closeReason,
+    // When startup store faults (`throw-watch` / `throw-durable`) are enabled, boot the system on its own schedule
+    // lane so the schedule explores the fault firing both before boot (startup failure) and after boot (clean boot).
+    if (hasStartupFault) {
+      schedule.later({ label: 'boot' }, boot)
+    } else {
+      boot()
     }
-
-    const after = scenario(run)
 
     return async () => {
       // Catch fakes that left work or a hold pending outside the schedule (e.g. a real timer or real I/O).
@@ -307,7 +331,7 @@ const buildScenario =
         }
       }
 
-      const unexpectedFaults = faults.filter((f) => options.expectsFault?.(f.error, f.what) !== true)
+      const unexpectedFaults = faults.filter((f) => expectsFault?.(f.error, f.what) !== true)
       if (unexpectedFaults.length > 0) {
         const first = unexpectedFaults[0]!
         throw new Error(
@@ -316,7 +340,7 @@ const buildScenario =
         )
       }
 
-      const unexpectedDefects = defects.filter((d) => options.expects?.(d) !== true)
+      const unexpectedDefects = defects.filter((d) => expects?.(d) !== true)
       if (unexpectedDefects.length > 0) {
         const first = unexpectedDefects[0]!
         const lines = unexpectedDefects.map((d) => (d.ref === undefined ? d.message : `[${d.ref}] ${d.message}`))

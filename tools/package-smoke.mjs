@@ -1,7 +1,8 @@
-// The package as a consumer gets it: the tarball installed into two projects of their own. The first has none of
-// the optional peers, imports `@apackdev/state` and `@apackdev/state/testing`, runs a state on a system and compiles
-// a consumer against the packed declarations with `skipLibCheck: false`, writing its own. The second has `vue`, and
-// does the same for `@apackdev/state/vue`. What it made is removed either way.
+// The package as a consumer gets it: the tarball installed into three projects of their own. The first (`bare`) has
+// none of the optional peers, imports `@apackdev/state` and `@apackdev/state/testing`, runs a state on a system and
+// compiles a consumer against the packed declarations with `skipLibCheck: false`, writing its own. The second
+// (`explore`) installs `@apackdev/orderings` without `vue` and checks `@apackdev/state/explore`. The third (`full`)
+// installs both `vue` and `@apackdev/orderings` and checks every export together. What it made is removed either way.
 //
 //   node tools/package-smoke.mjs [tarball]   (without one, packs this checkout: `prepack` builds dist/ first)
 import { execFileSync } from 'node:child_process'
@@ -183,6 +184,7 @@ import {
   type Explored,
   type Replayed,
   type Run,
+  type SimStore,
 } from '@apackdev/state/explore'
 export type Net = { here: {}; peers: { audit: { events: { type: 'LOG'; line: string } } }; views: {} }
 const net = defineNet<Net>({ peers: { audit: true } })
@@ -202,6 +204,9 @@ export const r: Promise<Replayed> = replay<Net>(runScenario, [0])
 export const text = (x: Explored): string => formatExplored(x)
 export const flag = (x: Explored): false => x.reduced
 export const scope = (x: Explored): 'one-system' => x.scope
+export const getStoreStep = (run: Run) => run.store.step
+export const getStoreWatch = (run: Run) => run.store.watch
+export const getStore = (store: SimStore) => store.step
 `
 const TSCONFIG = {
   compilerOptions: {
