@@ -86,35 +86,64 @@ export const checked = (store: Store): Promise<readonly StoreCaseResult[]> =>
   checkStore({ create: () => ({ store, put: () => {}, get: () => undefined, sync: () => {} }) })
 `
 const VUE = `
-import { createApp, effectScope } from 'vue'
+import { createApp, effectScope, nextTick, ref } from 'vue'
 import { state, system } from '@apackdev/state'
 import { manualClock } from '@apackdev/state/testing'
 import { vueBinding } from '@apackdev/state/vue'
+import { useRouteSync } from '@apackdev/state/vue-router'
 const sys = system({ clock: manualClock() })
-const counter = state()({ data: { n: 0 }, on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }) } })
+const counter = state()({ data: { n: 0 }, on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }), SET: (event) => ({ data: { n: event.n } }) } })
 sys.start('counter', counter)
 const app = createApp({ render: () => null })
 const binding = vueBinding()
 binding.provide(app, sys)
 const scope = effectScope()
 const bound = scope.run(() => app.runWithContext(() => binding.useState('counter')))
-bound.send({ type: 'ADD' })
+const currentRoute = ref({ n: 0 })
+const router = {
+  currentRoute,
+  push: async (n) => { currentRoute.value = { n } },
+  replace: async (n) => { currentRoute.value = { n } },
+}
+scope.run(() => useRouteSync(router, bound, {
+  readRoute: (r) => r.n,
+  readState: (v) => v.data.n,
+  toEvent: (n) => ({ type: 'SET', n }),
+  toLocation: (n) => n,
+}))
+await bound.send({ type: 'ADD' })
+await nextTick()
 await sys.settled()
-if (bound.state.value.data.n !== 1) throw new Error('a component did not read what it sent')
+if (bound.state.value.data.n !== 1 || currentRoute.value.n !== 1) throw new Error('a component did not read or sync what it sent')
 scope.stop()
 sys.close()
 `
 const VUE_TYPES = `
 import { vueBinding } from '@apackdev/state/vue'
+import { useRouteSync, type RouteSyncBound, type RouteSyncRouter, type RouteSyncSpec } from '@apackdev/state/vue-router'
 import { state } from '@apackdev/state'
-const counter = state<{ data: { n: number } }, { type: 'ADD' }>()({
+const counter = state<{ data: { n: number } }, { type: 'ADD' } | { type: 'SET'; n: number }>()({
   data: { n: 0 },
-  on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }) },
+  on: {
+    ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }),
+    SET: (event) => ({ data: { n: event.n } }),
+  },
 })
 const { useState } = vueBinding<{ counter: typeof counter }>()
 export const read = (): number => useState('counter').state.value.data.n
 // @ts-expect-error a name the window does not run
 export const none = () => useState('nobody')
+export const sync = (router: RouteSyncRouter<{ readonly n: number }, { n: number }>) =>
+  useRouteSync(router, useState('counter'), {
+    readRoute: (r) => r.n,
+    readState: (v) => v.data.n,
+    toEvent: (n) => ({ type: 'SET', n }),
+    toLocation: (n) => ({ n }),
+  })
+export const checkTypes = (
+  b: RouteSyncBound<{ readonly n: number }, number>,
+  s: RouteSyncSpec<{ readonly n: number }, number, number, { readonly n: number }, number>,
+) => [b, s] as const
 `
 const BARE_NO_ORDERINGS = `
 let code
