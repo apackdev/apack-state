@@ -1,0 +1,184 @@
+# `explore`: running one system under every ordering
+
+Design note for [RFC section 8, item 1](rfcs/held-at-the-edge-where-next.md#8-the-dividend) and row 13 of
+[the execution plan](plans/held-at-the-edge-execution.md#13-explore-for-one-system).
+
+## 1. Scope and boundary
+
+`@apackdev/state/explore` runs **one system** — `runtime(core)` wired over `sim/`'s store, clock and calls ports —
+under `@apackdev/orderings`. A test starts its states, injects scheduled fakes for external work, holds, timers and
+external peer ports, and checks what must hold once the schedule reaches rest. Every interleaving the schedule allows
+(or a seeded sample of them) runs in isolation, and any failure returns plain `choices` that reproduce that exact
+ordering.
+
+**Explicitly one system (`scope: 'one-system'`).** Two real systems joined by a transport require every message
+between them to be placed on the schedule, which is not designed here. Every result carries `scope: 'one-system'` and
+every formatted report states `one system`.
+
+**Not in scope:**
+
+- Two systems joined by a scheduled transport.
+- Recording and replaying a production session (RFC section 8, item 2).
+- Equivalent-ordering folding (`reduced` is always `false` in this row).
+- Any change to `@apackdev/state/testing`, which stays installable with no optional peers (`package/` never sees
+  `sim/` or `explore/`).
+
+## 2. What a test hands `explore`
+
+```ts
+export type ExploreScenario<N extends Net = never> = (
+  this: void,
+  run: Run<N>,
+) => (() => void | Promise<void>) | void
+```
+
+Each ordering receives a fresh `Run<N>` built from a fresh `sim(schedule)` and a fresh `runtime(core)` system:
+
+| Member | What it is |
+|---|---|
+| `system` | `System<N>` running `core` on `sim`'s store, clock and calls ports |
+| `schedule` | `@apackdev/orderings` `Schedule` (`does`, `later`, `work`, `breaks`, `clock`) |
+| `store` | `SimStore` (`put`, `get`, `durableGet`, `count`, `durableCount`, `sync`, `flush`, `crash`, `failNext`) |
+| `defects` | Every `Defect` reported by the system in this ordering |
+| `faults` | Every callback fault (`onFault`) reported in this ordering |
+| `traces` | Every trace line emitted in this ordering |
+| `sendRejections` | Every error that rejected `system.send(...)` (e.g. `CommitFailed` under store faults) |
+| `works` | Read-only view of launched work (`ran`, `ended`) from `sim/` |
+| `holds` | Read-only view of acquires and releases (`acquired`, `released`, `owed`) from `sim/` |
+| `closedWhy` | Reason passed to `onClose`, or `undefined` while open |
+
+`system.send(...)` records any rejection into `sendRejections` via a side branch while still returning the original
+rejecting promise to callers that `await` it. An unawaited `void system.send(...)` inside `schedule.does(...)` under
+store faults therefore never triggers an unhandled rejection, while an awaited `await system.send(...)` still observes
+`CommitFailed`.
+
+### Options
+
+All runners accept `RunOptions`:
+
+- **Simulated port options** (forwarded to `sim/`): `watermark`, `syncsLater`, `loses`, `lateTimers`, and `faults`
+  (Row 2's `Faults`: store `aborted`, `unknown`, `throw-before`, `throw-after`, `throw-committed`, `throw-durable`,
+  `throw-watch`; watch `duplicate`, `out-of-order`, `both`; clock `cancel-throws`, `duplicate-expiry`; calls
+  `work-throws`, `work-rejects`, `acquire-throws`, `release-throws`). Every enabled fault runs on its own schedule
+  lane, so the application is explored under failed commits and port faults with replayable `choices`.
+- **Runtime options:** `name`, `limits`, `deliver`, `frame`, `views`, `log`.
+- **Defect and fault gates:**
+  - `expects?: (this: void, defect: Defect) => boolean`: defects for which `expects` returns `true` are permitted; any
+    other defect fails the ordering loudly (default: no defects permitted).
+  - `expectsFault?: (this: void, error: unknown, what: string) => boolean`: callback faults for which `expectsFault`
+    returns `true` are permitted; any other fault fails the ordering loudly (default: no faults permitted).
+
+Runner-specific options:
+
+- `explore(scenario, options?)` and `everyOrder(scenario, options?)`: `RunOptions` plus `limit?: number` (positive
+  safe integer or `Infinity`, default `50_000`). Reduction is always disabled (`reduce: false`).
+- `sample(scenario, options)`: `RunOptions` plus required `seed: number` (32-bit unsigned integer) and `runs: number`
+  (positive safe integer).
+- `replay(scenario, choices, options?)`: `RunOptions` plus the plain `choices: readonly number[]` from a failure.
+
+## 3. What a fake may and may not do
+
+In `explore`, work, acquires, releases, timers and external peers land when the schedule chooses — never on wall-clock
+time or real I/O.
+
+**Allowed in fakes:**
+
+1. **Return a plain value or throw synchronously.** `sim/` already places the start and landing of every `work`,
+   `acquire` and `release` on its own lane, so synchronous fakes already interleave with other lanes, timers and store
+   commits.
+2. **Return a settled promise** (`Promise.resolve(value)` or `Promise.reject(error)`).
+3. **Wait on the schedule:** `schedule.work(label, value)`, `schedule.breaks(label, error)`, `schedule.later(lane, fn)`
+   or `schedule.clock.sleep(ms, { signal })`.
+4. **External peer ports (`system.attach(fakePort)` or `system.peer(name, fn)`):** answer asks through
+   `schedule.later(lane, ...)` or `schedule.work(...)`, honouring the returned `gone` cancel callback.
+5. **Hold `acquire` reporting events asynchronously:** schedule `report(event)` through `schedule.later(lane, ...)` or
+   `schedule.clock.after(...)`, stopping when `signal.aborted` is set or `release` runs.
+
+**Not allowed in fakes (and what happens):**
+
+- A fake must **not** use a real timer (`setTimeout`, `setInterval`) or real I/O (`fetch`, filesystem, sockets).
+- Because `@apackdev/orderings` does not own wall-clock timers or OS I/O, the schedule drains all ready lanes and
+  reaches rest before the real timer or I/O completes.
+- At rest, before running the test's post-condition, `explore` inspects `sim/`'s `works` and `holds`. If any launched
+  work ran without ending (`ran && !ended`) or any hold still has an acquire or release owed (`owed`), `explore` fails
+  the ordering loudly with an error naming the pending work or hold and explaining that fakes must return a value, a
+  settled promise, or wait on `schedule`.
+
+## 4. What comes back, and how completeness is preserved
+
+```ts
+export interface Failure {
+  readonly choices: readonly number[]
+  readonly taken: readonly string[]
+  readonly error: unknown
+}
+
+export interface CompleteExplored {
+  readonly scope: 'one-system'
+  readonly orderings: number
+  readonly complete: true
+  readonly reduced: false
+  readonly stoppedBy?: never
+  readonly seed?: never
+  readonly failure?: never
+}
+
+export interface IncompleteExplored {
+  readonly scope: 'one-system'
+  readonly orderings: number
+  readonly complete: false
+  readonly reduced: false
+  readonly stoppedBy: 'failure' | 'limit' | 'sampled'
+  readonly seed?: number
+  readonly failure?: Failure
+}
+
+export type Explored = CompleteExplored | IncompleteExplored
+
+export interface Replayed {
+  readonly scope: 'one-system'
+  readonly choices: readonly number[]
+  readonly taken: readonly string[]
+  readonly error?: unknown
+}
+```
+
+- **Every result says how much ran:** `orderings`, `complete`, `reduced: false`, and `scope: 'one-system'`.
+- **An incomplete run cannot be read, printed or asserted as complete:**
+  - Stopping at `limit` returns `{ scope: 'one-system', orderings: limit, complete: false, reduced: false,
+    stoppedBy: 'limit' }`.
+  - `sample({ seed, runs })` always returns `complete: false`, `reduced: false`, and `stoppedBy: 'sampled'` (or
+    `'failure'` when a sampled ordering fails), carrying `seed`.
+  - `everyOrder(scenario, options?)` returns `CompleteExplored` only when `result.complete === true`; it throws on
+    either a failure or hitting `limit`, with `formatExplored(result)` as its message.
+  - `formatExplored(result)` always prints the ordering count, `complete` or `INCOMPLETE (<reason>)`, `unreduced`, and
+    `one system` — never `"N orderings passed"` in isolation.
+
+## 5. How a failure is run again
+
+When `explore`, `sample` or `everyOrder` finds a failing ordering, `failure.choices` is a plain array of integers (for
+example `[0, 1, 0]`). Passing it back to `replay(scenario, choices, options?)` runs that single ordering
+deterministically and returns `{ scope: 'one-system', choices, taken, error }` with the same `taken` trace and `error`:
+
+```ts
+const result = await explore(scenario, options)
+if (result.failure !== undefined) {
+  const again = await replay(scenario, result.failure.choices, options)
+  // Paste `result.failure.choices` directly into a regression test.
+}
+```
+
+Invalid, out-of-range, or stale `choices` (when the scenario has changed) throw `RangeError` directly from
+`@apackdev/orderings`.
+
+## 6. Layers and packaging
+
+- `explore` is a layer in [tools/layers.mjs](../tools/layers.mjs) seeing `contract`, `core`, `door`, `host`, `runtime`,
+  and `sim`.
+- `package` does not see `sim` or `explore`.
+- `package.json` exports `./explore` pointing to `./dist/explore/index.js` and `./dist/explore/index.d.ts`, ships
+  `dist/sim/**` and `dist/explore/**` in `files`, and declares `"@apackdev/orderings": "^0.1.0"` as an optional peer
+  dependency alongside `vue` and `typescript`.
+- `tools/package-smoke.mjs` verifies the packed tarball in three consumers: bare (no optional peers; `@apackdev/state`
+  and `@apackdev/state/testing` run and compile, and `@apackdev/orderings` is absent), explore (with
+  `@apackdev/orderings` and without `vue`), and full (with `vue`).

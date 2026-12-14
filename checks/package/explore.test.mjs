@@ -1,0 +1,857 @@
+// Exploring one system under every ordering, seeded sampling, store/port faults, and replay.
+//
+//   node --test checks/package/explore.test.mjs
+import { deepStrictEqual, ok, rejects, strictEqual } from 'node:assert'
+import { test } from 'node:test'
+import { given } from '../../contract/index.ts'
+import { defineNet, state } from '../../door/index.ts'
+import { editor as savingEditor } from '../../exemplars/saving.ts'
+import { everyOrder, explore, formatExplored, replay, sample } from '../../explore/index.ts'
+import { CommitFailed } from '../../runtime/index.ts'
+
+// holds: package.explore-one-system
+test('real saving exemplar runs cleanly under explore with a scheduled fake remote peer', async () => {
+  const result = await everyOrder(({ system, schedule }) => {
+    const written = []
+    const pushes = []
+    system.attach({
+      tell: () => {},
+      ask: (to, name, args, _progress, done) => {
+        let cancelled = false
+        schedule.later({ label: `remote ${to}` }, () => {
+          if (cancelled) return
+          pushes.push([to, args])
+          done({ ok: true, value: `${name} to ${to}` })
+        })
+        return () => {
+          cancelled = true
+        }
+      },
+      follow: () => () => {},
+    })
+
+    const h = system.start(
+      'editor',
+      savingEditor((path, text) => void written.push([path, text])),
+    )
+    schedule.does(
+      'editing',
+      ['open a.ts', () => void system.send(h, { type: 'OPEN', path: 'a.ts' })],
+      ['edit a.ts', () => void system.send(h, { type: 'EDIT', path: 'a.ts', text: 'v1' })],
+      ['save a.ts', () => void system.send(h, { type: 'SAVE', path: 'a.ts' })],
+    )
+    schedule.does(
+      'remote',
+      ['switch gitlab', () => void system.send(h, { type: 'USE', remote: 'gitlab' })],
+      ['push', () => void system.send(h, { type: 'PUSH' })],
+    )
+    return () => {
+      const shown = system.read(h)
+      ok(shown !== undefined, 'editor is running')
+      deepStrictEqual(shown.data.saved, ['a.ts'], 'a.ts was saved')
+      deepStrictEqual(written, [['a.ts', 'v1']], 'write ran once with v1')
+      ok(
+        shown.data.pushed === 'PUSH to github' || shown.data.pushed === 'PUSH to gitlab',
+        `pushed to one of the remotes, got ${String(shown.data.pushed)}`,
+      )
+      strictEqual(pushes.length, 1, 'exactly one push reached a remote')
+    }
+  })
+
+  strictEqual(result.scope, 'one-system')
+  strictEqual(result.complete, true)
+  strictEqual(result.reduced, false)
+  strictEqual(result.stoppedBy, undefined)
+  strictEqual(result.failure, undefined)
+  ok(result.orderings > 1, `expected multiple orderings, got ${result.orderings}`)
+  ok(formatExplored(result).includes(`${result.orderings} orderings passed (complete, unreduced, one system)`))
+})
+
+// holds: package.explore-one-system
+test('exemplar-style editor with a seeded lost-dirty-flag race: explore finds it, replay reproduces it, fix passes complete', async () => {
+  const makeEditor = (fixed) => {
+    const written = []
+    const tab = state()({
+      data: { path: given },
+      answers: (answer) => ({
+        SAVE: answer({
+          prepare: (args, { data }) => ({ path: data.path, text: args.text }),
+          work: (saving) => {
+            written.push([saving.path, saving.text])
+            return { path: saving.path, text: saving.text }
+          },
+          done: (out) => (out.ok ? out.value : { path: '', text: '' }),
+        }),
+      }),
+    })
+    const ed = state()({
+      data: { open: ['a.ts'], draft: 'v0', dirty: false, lastSaved: 'v0' },
+      starts: (start) => ({ tab: start({ each: 'open', args: (path) => ({ path }), state: tab }) }),
+      calls: ({ single }) => ({
+        save: single((from) => from.child('tab', 'a.ts'), 'SAVE', {
+          args: (data) => ({ text: data.draft }),
+          done: (ended, { data }) => {
+            if (!ended.ok) return
+            // Seeded race: clearing `dirty` unconditionally drops edits that arrived while SAVE was in flight.
+            const stillDirty = fixed ? data.draft !== ended.value.text : false
+            return { data: { dirty: stillDirty, lastSaved: ended.value.text } }
+          },
+        }),
+      }),
+      on: {
+        EDIT: ({ text }) => ({ data: { draft: text, dirty: true } }),
+        SAVE: (_event, { call }) => void call('save'),
+      },
+    })
+    return { ed, written }
+  }
+
+  const scenarioFor =
+    (fixed) =>
+    ({ system, schedule }) => {
+      const { ed } = makeEditor(fixed)
+      const h = system.start('editor', ed)
+      schedule.does(
+        'saveFlow',
+        ['edit v1', () => void system.send(h, { type: 'EDIT', text: 'v1' })],
+        ['save', () => void system.send(h, { type: 'SAVE' })],
+      )
+      schedule.does('concurrentEdit', ['edit v2', () => void system.send(h, { type: 'EDIT', text: 'v2' })])
+      return () => {
+        const shown = system.read(h)
+        ok(shown !== undefined)
+        if (!shown.data.dirty && shown.data.draft !== shown.data.lastSaved) {
+          throw new Error(
+            `lost dirty flag: draft=${shown.data.draft} but lastSaved=${shown.data.lastSaved} with dirty=false`,
+          )
+        }
+      }
+    }
+
+  const racyScenario = scenarioFor(false)
+  const found = await explore(racyScenario)
+  strictEqual(found.scope, 'one-system')
+  strictEqual(found.complete, false)
+  strictEqual(found.reduced, false)
+  strictEqual(found.stoppedBy, 'failure')
+  ok(found.orderings >= 1)
+  ok(found.failure !== undefined, 'expected race failure')
+  ok(found.failure.choices.length > 0, 'failure carries plain choices')
+  ok(found.failure.taken.length > 0, 'failure carries taken steps')
+  ok(found.failure.error instanceof Error && found.failure.error.message.includes('lost dirty flag'))
+
+  const formatted = formatExplored(found)
+  ok(formatted.includes('INCOMPLETE: failed'), formatted)
+  ok(formatted.includes('unreduced, one system'), formatted)
+  ok(formatted.includes(`replay with [${found.failure.choices.join(', ')}]`), formatted)
+  ok(formatted.includes('lost dirty flag'), formatted)
+
+  // Replaying with the plain choices reaches the exact same failure and trace.
+  const replayed = await replay(racyScenario, found.failure.choices)
+  strictEqual(replayed.scope, 'one-system')
+  deepStrictEqual(replayed.choices, found.failure.choices)
+  deepStrictEqual(replayed.taken, found.failure.taken)
+  ok(replayed.error instanceof Error && replayed.error.message === found.failure.error.message)
+
+  // everyOrder throws with formatted message and cause on failure.
+  let thrown
+  try {
+    await everyOrder(racyScenario)
+  } catch (err) {
+    thrown = err
+  }
+  ok(thrown instanceof Error)
+  ok(thrown.message.includes('INCOMPLETE: failed'))
+  ok(thrown.message.includes('lost dirty flag'))
+  ok(thrown.cause instanceof Error && thrown.cause.message === found.failure.error.message)
+
+  // Remove the race: everyOrder passes and reports complete.
+  const fixedResult = await everyOrder(scenarioFor(true))
+  strictEqual(fixedResult.scope, 'one-system')
+  strictEqual(fixedResult.complete, true)
+  strictEqual(fixedResult.reduced, false)
+  ok(fixedResult.orderings > 1, `expected > 1 orderings, got ${fixedResult.orderings}`)
+})
+
+// holds: package.explore-one-system
+test('scenario too wide for limit reports incomplete and everyOrder rejects it', async () => {
+  const counter = state()({
+    data: { n: 0 },
+    on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+  })
+  const wide = ({ system, schedule }) => {
+    const h = system.start('c', counter)
+    for (const label of ['a', 'b', 'c', 'd']) {
+      schedule.does(label, ['inc', () => void system.send(h, { type: 'INC' })])
+    }
+    return () => {
+      strictEqual(system.read(h)?.data.n, 4)
+    }
+  }
+
+  // 4! = 24 orderings; cap at 5.
+  const limited = await explore(wide, { limit: 5 })
+  strictEqual(limited.scope, 'one-system')
+  strictEqual(limited.orderings, 5)
+  strictEqual(limited.complete, false)
+  strictEqual(limited.reduced, false)
+  strictEqual(limited.stoppedBy, 'limit')
+  strictEqual(limited.failure, undefined)
+
+  const printed = formatExplored(limited)
+  ok(printed.includes('5 orderings ran without failure (INCOMPLETE: stopped at limit, unreduced, one system)'), printed)
+  ok(!printed.includes('(complete'), printed)
+
+  await rejects(
+    () => everyOrder(wide, { limit: 5 }),
+    (err) => err instanceof Error && err.message.includes('INCOMPLETE: stopped at limit') && err.cause === undefined,
+  )
+
+  const full = await everyOrder(wide, { limit: 100 })
+  strictEqual(full.complete, true)
+  strictEqual(full.orderings, 24)
+  strictEqual(full.reduced, false)
+})
+
+// holds: package.explore-one-system
+test('sample reports incomplete with seed, is deterministic, and replays failures', async () => {
+  const counter = state()({
+    data: { n: 0 },
+    on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+  })
+  const okScenario = ({ system, schedule }) => {
+    const h = system.start('c', counter)
+    schedule.does('a', ['inc', () => void system.send(h, { type: 'INC' })])
+    schedule.does('b', ['inc', () => void system.send(h, { type: 'INC' })])
+    return () => {
+      strictEqual(system.read(h)?.data.n, 2)
+    }
+  }
+
+  const sampled = await sample(okScenario, { seed: 42, runs: 6 })
+  strictEqual(sampled.scope, 'one-system')
+  strictEqual(sampled.orderings, 6)
+  strictEqual(sampled.complete, false)
+  strictEqual(sampled.reduced, false)
+  strictEqual(sampled.stoppedBy, 'sampled')
+  strictEqual(sampled.seed, 42)
+  strictEqual(sampled.failure, undefined)
+  ok(
+    formatExplored(sampled).includes(
+      '6 orderings ran without failure (INCOMPLETE: sampled from seed 42, unreduced, one system)',
+    ),
+  )
+
+  // Sampled failure is deterministic for the same seed and replays identically.
+  const orderSensitive = state()({
+    data: { order: [] },
+    on: {
+      A: (_e, { data }) => ({ data: { order: [...data.order, 'A'] } }),
+      B: (_e, { data }) => ({ data: { order: [...data.order, 'B'] } }),
+    },
+  })
+  const racy = ({ system, schedule }) => {
+    const h = system.start('s', orderSensitive)
+    schedule.does('uA', ['A', () => void system.send(h, { type: 'A' })])
+    schedule.does('uB', ['B', () => void system.send(h, { type: 'B' })])
+    return () => {
+      if (system.read(h)?.data.order[0] === 'B') throw new Error('B came first')
+    }
+  }
+
+  const s1 = await sample(racy, { seed: 7, runs: 20 })
+  const s2 = await sample(racy, { seed: 7, runs: 20 })
+  strictEqual(s1.complete, false)
+  strictEqual(s1.reduced, false)
+  strictEqual(s1.stoppedBy, 'failure')
+  strictEqual(s1.seed, 7)
+  ok(s1.failure !== undefined)
+  deepStrictEqual(s1.failure.choices, s2.failure?.choices)
+  deepStrictEqual(s1.failure.taken, s2.failure?.taken)
+  ok(formatExplored(s1).includes('seed 7'))
+
+  const rep = await replay(racy, s1.failure.choices)
+  deepStrictEqual(rep.taken, s1.failure.taken)
+  ok(rep.error instanceof Error && rep.error.message === 'B came first')
+})
+
+// holds: package.explore-one-system
+test('reduced is always false and equivalent orderings are never folded even when tasks opt into tracked', async () => {
+  const counter = state()({
+    data: { n: 0 },
+    on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+  })
+  const seen = []
+  const result = await everyOrder(({ system, schedule }) => {
+    const h = system.start('c', counter)
+    const log = []
+    schedule.does({ label: 'a', tracked: true }, ['inc', () => (log.push('a'), void system.send(h, { type: 'INC' }))])
+    schedule.does({ label: 'b', tracked: true }, ['inc', () => (log.push('b'), void system.send(h, { type: 'INC' }))])
+    return () => {
+      seen.push(log.join(','))
+      strictEqual(system.read(h)?.data.n, 2)
+    }
+  })
+
+  strictEqual(result.orderings, 2)
+  strictEqual(result.complete, true)
+  strictEqual(result.reduced, false)
+  deepStrictEqual(seen.sort(), ['a,b', 'b,a'])
+})
+
+// holds: package.explore-one-system
+test('Row 2 store faults are scheduled choices, find unguarded commit failures, record sendRejections, and replay', async () => {
+  const writer = (store) =>
+    state()({
+      data: { saved: false },
+      on: {
+        SAVE: () => {
+          store.put('k', 'v')
+          return { data: { saved: true } }
+        },
+      },
+    })
+
+  // Unhandled commit failure is caught by explore and replayed identically.
+  const naive = ({ system, schedule, store }) => {
+    const h = system.start('w', writer(store))
+    schedule.does('u', ['save', () => void system.send(h, { type: 'SAVE' })])
+    return () => {
+      if (store.get('k') !== 'v') throw new Error('row k was not committed')
+    }
+  }
+  const faultOpts = {
+    faults: { store: ['aborted'] },
+    expects: (d) => d.message.includes('aborted'),
+  }
+  const failed = await explore(naive, faultOpts)
+  strictEqual(failed.complete, false)
+  strictEqual(failed.stoppedBy, 'failure')
+  ok(failed.failure !== undefined)
+  ok(failed.failure.error instanceof Error && failed.failure.error.message.includes('row k was not committed'))
+
+  const replayed = await replay(naive, failed.failure.choices, faultOpts)
+  deepStrictEqual(replayed.taken, failed.failure.taken)
+  ok(replayed.error instanceof Error && replayed.error.message === 'row k was not committed')
+
+  // Handling both committed and aborted outcomes passes every ordering, and awaited send still rejects with CommitFailed.
+  let sawCommitted = false
+  let sawAborted = false
+  let sawAwaitedCommitFailed = false
+  let sawSendRejection = false
+  const handled = await everyOrder(({ system, schedule, store, defects, sendRejections, closedWhy }) => {
+    const h = system.start('w', writer(store))
+    let sendPromise
+    schedule.does('u', [
+      'save',
+      () => {
+        sendPromise = system.send(h, { type: 'SAVE' })
+      },
+    ])
+    return async () => {
+      if (closedWhy() === undefined) {
+        sawCommitted = true
+        await sendPromise
+        strictEqual(store.get('k'), 'v')
+        strictEqual(system.read(h)?.data.saved, true)
+        strictEqual(sendRejections.length, 0)
+      } else {
+        sawAborted = true
+        ok(closedWhy()?.startsWith('aborted: '))
+        strictEqual(store.get('k'), undefined)
+        ok(defects.some((d) => d.message.includes('aborted')))
+        if (sendPromise !== undefined) {
+          try {
+            await sendPromise
+          } catch (err) {
+            if (err instanceof CommitFailed && err.kind === 'aborted') sawAwaitedCommitFailed = true
+          }
+        }
+        if (sendRejections.length > 0) {
+          ok(sendRejections.every((e) => e instanceof CommitFailed))
+          sawSendRejection = true
+        }
+      }
+    }
+  }, faultOpts)
+  strictEqual(handled.complete, true)
+  ok(handled.orderings >= 2)
+  ok(sawCommitted && sawAborted, 'explored both committed and aborted schedules')
+  ok(sawAwaitedCommitFailed, 'awaited system.send still rejected with CommitFailed')
+  ok(sawSendRejection, 'sendRejections recorded CommitFailed on aborted send')
+
+  // Other Row 2 port faults (unknown, throw-before, throw-after, watermark+loses, clock, calls) all run deterministically.
+  for (const storeFault of ['unknown', 'throw-before', 'throw-after']) {
+    let sawClosed = false
+    const r = await everyOrder(
+      ({ system, schedule, store, closedWhy }) => {
+        const h = system.start('w', writer(store))
+        schedule.does('u', ['save', () => void system.send(h, { type: 'SAVE' })])
+        return () => {
+          if (closedWhy() !== undefined) {
+            sawClosed = true
+            ok(closedWhy()?.startsWith('unknown: '))
+          }
+        }
+      },
+      { faults: { store: [storeFault] }, expects: () => true },
+    )
+    strictEqual(r.complete, true)
+    ok(sawClosed, `store fault ${storeFault} closed the system in at least one ordering`)
+  }
+
+  // Watermark + loses explores delayed sync and loss.
+  let sawLost = false
+  const wm = await everyOrder(
+    ({ system, schedule, store, closedWhy, defects }) => {
+      const h = system.start('w', writer(store))
+      schedule.does(
+        'u',
+        ['save 1', () => void system.send(h, { type: 'SAVE' })],
+        ['save 2', () => void system.send(h, { type: 'SAVE' })],
+      )
+      return () => {
+        if (
+          closedWhy()?.includes('lost what it was built on') &&
+          defects.some((d) => d.message.includes('the store lost commit 2'))
+        ) {
+          sawLost = true
+        }
+      }
+    },
+    { watermark: true, loses: 2, expects: (d) => d.message.includes('the store lost commit 2') },
+  )
+  strictEqual(wm.complete, true)
+  ok(sawLost, 'watermark + loses explored lost commit')
+
+  // Calls fault (work-rejects) and clock fault (duplicate-expiry + lateTimers) run cleanly on the schedule.
+  let sawWorkFailure = false
+  const callsRes = await everyOrder(
+    ({ system, schedule }) => {
+      const s = state()({
+        data: { outcome: 'none' },
+        calls: ({ single }) => ({
+          fetch: single({
+            work: () => 'ok',
+            done: (out) => ({ data: { outcome: out.ok ? out.value : 'failed' } }),
+          }),
+        }),
+        on: { GO: (_e, { call }) => void call('fetch') },
+      })
+      const h = system.start('s', s)
+      schedule.does('u', ['go', () => void system.send(h, { type: 'GO' })])
+      return () => {
+        const o = system.read(h)?.data.outcome
+        ok(o === 'ok' || o === 'failed')
+        if (o === 'failed') sawWorkFailure = true
+      }
+    },
+    { faults: { calls: ['work-rejects'] } },
+  )
+  strictEqual(callsRes.complete, true)
+  ok(sawWorkFailure, 'calls fault work-rejects produced a failed work ordering')
+
+  let sawTimerFired = false
+  let sawCancelled = false
+  const timerScenario = ({ system, schedule }) => {
+    const s = state()({
+      data: { fires: 0 },
+      initial: 'armed',
+      states: {
+        armed: {
+          entered: ({ arm }) => arm('t'),
+          arms: { t: { after: 10, expired: ({ data }) => ({ at: 'done', data: { fires: data.fires + 1 } }) } },
+          on: { CANCEL: () => ({ at: 'done' }) },
+        },
+        done: {},
+      },
+    })
+    const h = system.start('s', s)
+    schedule.does('u', ['cancel', () => void system.send(h, { type: 'CANCEL' })])
+    return () => {
+      const fires = system.read(h)?.data.fires ?? 0
+      ok(fires === 0 || fires === 1, `duplicate/late timer must fire at most once, got ${fires}`)
+      if (fires === 1) sawTimerFired = true
+      if (fires === 0) sawCancelled = true
+    }
+  }
+  const timerRes = await everyOrder(timerScenario, { lateTimers: true, faults: { clock: ['duplicate-expiry'] } })
+  strictEqual(timerRes.complete, true)
+  ok(timerRes.orderings >= 2)
+  ok(sawTimerFired && sawCancelled, 'explored both timer-before-cancel and cancel-before-timer')
+  // Choice [1] picks `u: cancel` before `the clock: 10 ms`. With lateTimers: true the cancelled timer still fires.
+  const lateTrace = await replay(timerScenario, [1], { lateTimers: true, faults: { clock: ['duplicate-expiry'] } })
+  ok(
+    lateTrace.taken[0] === 'u: cancel' &&
+      lateTrace.taken.some((step) => step.includes('the clock: 10 ms')) &&
+      lateTrace.taken.some((step) => step.includes('timer dup')),
+    `lateTimers + duplicate-expiry must run late and duplicate timer steps: ${lateTrace.taken.join(', ')}`,
+  )
+  const normalTrace = await replay(timerScenario, [1], { lateTimers: false })
+  ok(
+    normalTrace.taken[0] === 'u: cancel' && !normalTrace.taken.some((step) => step.includes('the clock: 10 ms')),
+    `without lateTimers, cancelled timer must not run: ${normalTrace.taken.join(', ')}`,
+  )
+})
+
+// holds: package.explore-one-system
+test('fakes using a real timer or unscheduled promise fail loudly at rest (work, acquire, release), while scheduled async passes', async () => {
+  // 1. Real setTimeout inside work
+  const realTimerWork = state()({
+    data: { done: false },
+    run: (run) =>
+      run({
+        work: () =>
+          new Promise((resolve) => {
+            const t = setTimeout(() => resolve('late'), 50)
+            t.unref?.()
+          }),
+        done: () => ({ data: { done: true } }),
+      }),
+  })
+  const workFail = await explore(({ system }) => {
+    system.start('s', realTimerWork)
+  })
+  strictEqual(workFail.complete, false)
+  strictEqual(workFail.stoppedBy, 'failure')
+  ok(
+    workFail.failure?.error instanceof Error &&
+      workFail.failure.error.message.includes('work #') &&
+      workFail.failure.error.message.includes('not a real timer or real I/O'),
+    String(workFail.failure?.error),
+  )
+
+  // 2. Real setTimeout inside hold acquire
+  const realTimerAcquire = state()({
+    data: {},
+    holds: {
+      conn: {
+        acquire: () =>
+          new Promise((resolve) => {
+            const t = setTimeout(() => resolve('conn'), 50)
+            t.unref?.()
+          }),
+        release: () => {},
+      },
+    },
+  })
+  const acqFail = await explore(({ system }) => {
+    system.start('s', realTimerAcquire)
+  })
+  strictEqual(acqFail.complete, false)
+  ok(
+    acqFail.failure?.error instanceof Error &&
+      acqFail.failure.error.message.includes('hold #') &&
+      acqFail.failure.error.message.includes('stayed pending'),
+    String(acqFail.failure?.error),
+  )
+
+  // 3. Real setTimeout inside hold release
+  const realTimerRelease = state()({
+    data: {},
+    initial: 'on',
+    states: {
+      on: {
+        holds: {
+          conn: {
+            acquire: () => 'conn',
+            release: () =>
+              new Promise((resolve) => {
+                const t = setTimeout(() => resolve(), 50)
+                t.unref?.()
+              }),
+          },
+        },
+        on: { OFF: () => ({ at: 'off' }) },
+      },
+      off: {},
+    },
+  })
+  const relFail = await explore(({ system, schedule }) => {
+    const h = system.start('s', realTimerRelease)
+    schedule.does('u', ['off', () => void system.send(h, { type: 'OFF' })])
+  })
+  strictEqual(relFail.complete, false)
+  ok(
+    relFail.failure?.error instanceof Error && relFail.failure.error.message.includes('hold #'),
+    String(relFail.failure?.error),
+  )
+
+  // 4. Scheduled async fakes (schedule.work and schedule.clock.sleep) pass cleanly.
+  const scheduledOk = await everyOrder(({ system, schedule }) => {
+    const s = state()({
+      data: { value: '' },
+      run: (run) =>
+        run({
+          work: async (_input, { signal }) => {
+            await schedule.clock.sleep(5, { signal })
+            return await schedule.work('fetch', 'ready')
+          },
+          done: (out) => ({ data: { value: out.ok ? out.value : 'err' } }),
+        }),
+    })
+    const h = system.start('s', s)
+    return () => {
+      strictEqual(system.read(h)?.data.value, 'ready')
+    }
+  })
+  strictEqual(scheduledOk.complete, true)
+  strictEqual(scheduledOk.reduced, false)
+})
+
+// holds: package.explore-one-system
+test('defects and callback faults fail loudly by default and are filtered by expects and expectsFault', async () => {
+  const broken = state()({
+    data: { n: 0 },
+    on: {
+      BOOM: () => {
+        throw new Error('handler exploded')
+      },
+    },
+  })
+
+  // Single unexpected defect fails with cause and message.
+  const singleDefect = await explore(({ system, schedule }) => {
+    const h = system.start('b', broken)
+    schedule.does('u', ['boom', () => void system.send(h, { type: 'BOOM' })])
+  })
+  strictEqual(singleDefect.complete, false)
+  ok(
+    singleDefect.failure?.error instanceof Error &&
+      singleDefect.failure.error.message.includes('unexpected defect:') &&
+      singleDefect.failure.error.message.includes('[b]') &&
+      singleDefect.failure.error.message.includes('handler exploded') &&
+      singleDefect.failure.error.cause instanceof Error,
+    String(singleDefect.failure?.error),
+  )
+
+  // Multiple unexpected defects report the count and all messages.
+  const multiDefect = await explore(({ system, schedule }) => {
+    const h = system.start('b', broken)
+    schedule.does(
+      'u',
+      ['boom 1', () => void system.send(h, { type: 'BOOM' })],
+      ['boom 2', () => void system.send(h, { type: 'BOOM' })],
+    )
+  })
+  strictEqual(multiDefect.complete, false)
+  ok(
+    multiDefect.failure?.error instanceof Error &&
+      multiDefect.failure.error.message.includes('unexpected defects (2):'),
+    String(multiDefect.failure?.error),
+  )
+
+  // `expects` allows the expected defect and lets `after()` inspect `defects`.
+  const expectedOk = await everyOrder(
+    ({ system, schedule, defects }) => {
+      const h = system.start('b', broken)
+      schedule.does('u', ['boom', () => void system.send(h, { type: 'BOOM' })])
+      return () => {
+        strictEqual(defects.length, 1)
+        ok(defects[0]?.message.includes('handler exploded'))
+      }
+    },
+    { expects: (d) => d.message.includes('handler exploded') },
+  )
+  strictEqual(expectedOk.complete, true)
+
+  // Unexpected callback fault fails loudly unless allowed by `expectsFault`.
+  const counter = state()({
+    data: { n: 0 },
+    on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+  })
+  const faultScenario = ({ system, schedule, faults }) => {
+    const h = system.start('c', counter)
+    system.subscribe(() => {
+      throw new Error('subscriber broke')
+    })
+    schedule.does('u', ['inc', () => void system.send(h, { type: 'INC' })])
+    return () => {
+      ok(faults.length >= 1)
+    }
+  }
+  const faultFail = await explore(faultScenario)
+  strictEqual(faultFail.complete, false)
+  ok(
+    faultFail.failure?.error instanceof Error &&
+      faultFail.failure.error.message.includes('unexpected fault in') &&
+      faultFail.failure.error.message.includes('subscriber broke') &&
+      faultFail.failure.error.cause instanceof Error,
+    String(faultFail.failure?.error),
+  )
+
+  const faultAllowed = await everyOrder(faultScenario, {
+    expectsFault: (err, what) => err instanceof Error && err.message === 'subscriber broke' && what === 'subscriber',
+  })
+  strictEqual(faultAllowed.complete, true)
+})
+
+// holds: package.explore-one-system
+test('runtime options (name, log, deliver, views, limits, traces) and replay validation work cleanly', async () => {
+  const net = defineNet({ peers: { audit: true }, views: { rows: { items: { args: {}, rows: [] } } } })
+  const seenDeliveries = []
+  const logs = []
+  const ties = []
+  const viewer = net.state()({
+    data: { rows: [], answered: '' },
+    follows: (follow) => ({
+      items: follow({
+        feature: 'rows',
+        view: 'items',
+        updated: (rows) => ({ data: { rows } }),
+      }),
+    }),
+    on: {
+      PING: (_e, { tell }) => tell('audit', { type: 'P' }),
+    },
+    answers: {
+      WHO: () => seenDeliveries.at(-1) ?? 'none',
+    },
+  })
+
+  const res = await everyOrder(
+    ({ system, schedule, traces }) => {
+      system.peer('audit', (_e, tie) => {
+        ties.push(tie)
+      })
+      const h = system.start('v', viewer)
+      let askOutcome
+      schedule.does('u', [
+        'ask',
+        () => {
+          void system.send(h, { type: 'PING' })
+          void system.ask(h, 'WHO', {}, undefined, { delivery: 'client-1' }).then((o) => {
+            askOutcome = o
+          })
+        },
+      ])
+      return () => {
+        strictEqual(askOutcome?.ok, true)
+        strictEqual(askOutcome?.value, 'client-1')
+        deepStrictEqual(system.read(h)?.data.rows, [1, 2])
+        ok(Array.isArray(traces))
+      }
+    },
+    {
+      name: 'app',
+      deliver: (delivery, run) => {
+        seenDeliveries.push(delivery)
+        return run()
+      },
+      views: (_feature, _view, _args, rows) => {
+        rows([1, 2])
+        return () => {}
+      },
+      log: (step) => {
+        logs.push(step)
+      },
+    },
+  )
+  strictEqual(res.complete, true)
+  ok(logs.length > 0, 'log option received steps')
+  ok(ties.length > 0 && ties.every((tie) => tie.system === 'app'), 'name option forwarded to peer ties')
+
+  // limits option is forwarded cleanly (a chain of 3 self-raises exceeds budget 1).
+  const looper = state()({
+    data: { n: 0 },
+    on: {
+      START: (_e, { raise }) => raise({ type: 'STEP' }),
+    },
+    internal: {
+      STEP: (_e, { data, raise }) => {
+        if (data.n < 3) raise({ type: 'STEP' })
+        return { data: { n: data.n + 1 } }
+      },
+    },
+  })
+  const budgetHit = await explore(
+    ({ system, schedule }) => {
+      const h = system.start('l', looper)
+      schedule.does('u', ['start', () => void system.send(h, { type: 'START' })])
+    },
+    { limits: { budget: 1 } },
+  )
+  strictEqual(budgetHit.complete, false)
+  ok(budgetHit.failure?.error instanceof Error && budgetHit.failure.error.message.includes('unexpected defect'))
+
+  // limits and frame options are forwarded cleanly.
+  let frameCalls = 0
+  const framed = await everyOrder(
+    ({ system }) => {
+      const s = state()({
+        data: { ticks: 0 },
+        run: (run) =>
+          run({
+            work: (_input, { progress }) => {
+              progress(1)
+              progress(2)
+              return 'done'
+            },
+            progress: (_update, { data }) => ({ data: { ticks: data.ticks + 1 } }),
+            done: () => {},
+          }),
+      })
+      const h = system.start('p', s)
+      return () => {
+        strictEqual(system.read(h)?.data.ticks, 2)
+      }
+    },
+    {
+      frame: (run) => {
+        frameCalls += 1
+        run()
+      },
+      limits: { budget: 50 },
+    },
+  )
+  strictEqual(framed.complete, true)
+  ok(frameCalls >= 1, 'frame option received progress flush')
+
+  // syncsLater: false makes commits immediately durable even with watermark: true.
+  const immediateDur = await everyOrder(
+    ({ system, schedule, store }) => {
+      const w = state()({
+        data: { n: 0 },
+        on: {
+          W: (_e, { data }) => {
+            store.put('k', data.n + 1)
+            return { data: { n: data.n + 1 } }
+          },
+        },
+      })
+      const h = system.start('w', w)
+      schedule.does('u', [
+        'write',
+        () => {
+          void system.send(h, { type: 'W' })
+          strictEqual(store.durableCount(), 1, 'syncsLater: false commits durably on return')
+        },
+      ])
+    },
+    { watermark: true, syncsLater: false },
+  )
+  strictEqual(immediateDur.complete, true)
+
+  // formatExplored singular wording and empty-taken failure formatting.
+  strictEqual(
+    formatExplored({ scope: 'one-system', orderings: 1, complete: true, reduced: false }),
+    '1 ordering passed (complete, unreduced, one system)',
+  )
+  strictEqual(
+    formatExplored({
+      scope: 'one-system',
+      orderings: 1,
+      complete: false,
+      reduced: false,
+      stoppedBy: 'failure',
+      failure: { choices: [], taken: [], error: 'plain string error' },
+    }),
+    'Failed on ordering 1 (INCOMPLETE: failed, unreduced, one system; replay with []):\nplain string error',
+  )
+
+  // Stale/out-of-range choices throw RangeError in replay.
+  const trivial = ({ system }) => {
+    system.start('c', state()({ data: { n: 0 } }))
+  }
+  await rejects(() => replay(trivial, [99]), RangeError)
+})
