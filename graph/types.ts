@@ -916,8 +916,38 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     visit(decl.getSourceFile())
     return !reassigned
   }
-  const isImmutableLocalContainer = (decl: TS.VariableDeclaration | TS.BindingElement, isArray: boolean): boolean => {
-    if (!ts.isIdentifier(decl.name)) return false
+  const hasUnsafeObjectMember = (obj: TS.ObjectLiteralExpression): boolean =>
+    obj.properties.some(
+      (m) =>
+        ts.isGetAccessorDeclaration(m) ||
+        ts.isSetAccessorDeclaration(m) ||
+        ts.isMethodDeclaration(m) ||
+        isNonComputedProtoProp(env, m),
+    )
+  const isInvokedExpr = (expr: TS.Node): boolean => {
+    let cur: TS.Node = expr
+    while (
+      cur.parent &&
+      (ts.isParenthesizedExpression(cur.parent) ||
+        ts.isNonNullExpression(cur.parent) ||
+        ts.isSatisfiesExpression(cur.parent) ||
+        isAsConst(cur.parent))
+    ) {
+      cur = cur.parent
+    }
+    const cp = cur.parent as TS.Node | undefined
+    return Boolean(
+      cp &&
+      (((ts.isCallExpression(cp) || ts.isNewExpression(cp)) && cp.expression === cur) ||
+        (ts.isTaggedTemplateExpression(cp) && cp.tag === cur)),
+    )
+  }
+  const isImmutableLocalContainer = (
+    decl: TS.VariableDeclaration | TS.BindingElement,
+    isArray: boolean,
+    seen: Set<TS.Node>,
+  ): boolean => {
+    if (!ts.isIdentifier(decl.name) || seen.has(decl)) return false
     const declName = decl.name
     const varDecl = ts.isVariableDeclaration(decl)
       ? decl
@@ -927,64 +957,103 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
           return cur
         })()
     if (!varDecl || !isLocalConst(env, varDecl) || isExportedOrInNamespace(decl)) return false
+    if (ts.isVariableDeclaration(decl) && decl.initializer) {
+      let init = unwrap(decl.initializer)
+      while (init && ts.isCallExpression(init) && isObjectFreeze(env, init) && init.arguments[0])
+        init = unwrap(init.arguments[0])
+      if (init && ts.isObjectLiteralExpression(init) && hasUnsafeObjectMember(init)) return false
+    }
     const sym = checker.getSymbolAtLocation(declName)
     if (!sym) return false
-    let ok = true
-    const visit = (n: TS.Node): void => {
-      if (!ok) return
-      if (
-        ts.isIdentifier(n) &&
-        n.text === declName.text &&
-        n !== declName &&
-        !isPureTypeNode(ts, n.parent) &&
-        !ts.isQualifiedName(n.parent) &&
-        !ts.isTypeQueryNode(n.parent) &&
-        symbolOfExpr(env, n) === sym
-      ) {
-        let top: TS.Node = n
-        while (
-          top.parent &&
-          (ts.isParenthesizedExpression(top.parent) ||
-            ts.isNonNullExpression(top.parent) ||
-            ts.isSatisfiesExpression(top.parent))
+    seen.add(decl)
+    try {
+      let ok = true
+      const visit = (n: TS.Node): void => {
+        if (!ok) return
+        if (
+          ts.isIdentifier(n) &&
+          n.text === declName.text &&
+          n !== declName &&
+          !isPureTypeNode(ts, n.parent) &&
+          !ts.isQualifiedName(n.parent) &&
+          !ts.isTypeQueryNode(n.parent) &&
+          symbolOfExpr(env, n) === sym
         ) {
-          top = top.parent
-        }
-        const p = top.parent as TS.Node | undefined
-        if (!p) {
-          ok = false
-          return
-        }
-        const allowed =
-          ts.isVoidExpression(p) ||
-          (ts.isSpreadAssignment(p) &&
-            p.expression === top &&
-            Boolean(p.parent && ts.isObjectLiteralExpression(p.parent) && !isWrittenTarget(p.parent, false))) ||
-          (ts.isSpreadElement(p) &&
-            p.expression === top &&
-            Boolean(p.parent && ts.isArrayLiteralExpression(p.parent) && !isWrittenTarget(p.parent, false))) ||
-          (ts.isVariableDeclaration(p) &&
-            p.initializer === top &&
-            (isArray ? ts.isArrayBindingPattern(p.name) : ts.isObjectBindingPattern(p.name))) ||
-          (!isArray &&
-            ts.isCallExpression(p) &&
-            isObjectAssignCall(p) &&
-            p.arguments[0] !== top &&
-            p.arguments.includes(top as TS.Expression)) ||
-          (isArray
-            ? ts.isElementAccessExpression(p) && p.expression === top && !isWrittenTarget(p, true)
-            : (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) &&
+          let top: TS.Node = n
+          while (
+            top.parent &&
+            (ts.isParenthesizedExpression(top.parent) ||
+              ts.isNonNullExpression(top.parent) ||
+              ts.isSatisfiesExpression(top.parent))
+          ) {
+            top = top.parent
+          }
+          const p = top.parent as TS.Node | undefined
+          if (!p) {
+            ok = false
+            return
+          }
+          const allowedArrayAccess = (): boolean => {
+            if (!ts.isElementAccessExpression(p) || p.expression !== top || isWrittenTarget(p, true)) return false
+            const key = writtenKey(env, p.argumentExpression)
+            if (key === undefined || !/^\d+$/.test(key)) return false
+            if (!isInvokedExpr(p)) return true
+            if (!ts.isVariableDeclaration(decl) || !decl.initializer) return false
+            const elements = resolveConstArrayElements(decl.initializer, new Set())
+            const idx = Number(key)
+            return Boolean(elements && idx < elements.length && provenBuilderNet(elements[idx], seen))
+          }
+          const allowedObjectAccess = (): boolean => {
+            if (
+              !(ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) ||
+              p.expression !== top ||
+              isWrittenTarget(p, true)
+            )
+              return false
+            if (!isInvokedExpr(p)) return true
+            const key = ts.isPropertyAccessExpression(p) ? p.name.text : writtenKey(env, p.argumentExpression)
+            if (key === undefined) return false
+            if (ts.isVariableDeclaration(decl)) {
+              return Boolean(decl.initializer && provenProp(decl.initializer, key, seen))
+            }
+            if (
+              decl.dotDotDotToken &&
+              ts.isObjectBindingPattern(decl.parent) &&
+              !decl.parent.elements.some((el) => !el.dotDotDotToken && bindingKey(el) === key)
+            ) {
+              return Boolean(varDecl.initializer && provenProp(varDecl.initializer, key, seen))
+            }
+            return false
+          }
+          const allowed =
+            ts.isVoidExpression(p) ||
+            (ts.isSpreadAssignment(p) &&
               p.expression === top &&
-              !isWrittenTarget(p, true))
-        if (!allowed) {
-          ok = false
-          return
+              Boolean(p.parent && ts.isObjectLiteralExpression(p.parent) && !isWrittenTarget(p.parent, false))) ||
+            (ts.isSpreadElement(p) &&
+              p.expression === top &&
+              Boolean(p.parent && ts.isArrayLiteralExpression(p.parent) && !isWrittenTarget(p.parent, false))) ||
+            (ts.isVariableDeclaration(p) &&
+              p.initializer === top &&
+              (isArray ? ts.isArrayBindingPattern(p.name) : ts.isObjectBindingPattern(p.name))) ||
+            (!isArray &&
+              ts.isCallExpression(p) &&
+              isObjectAssignCall(p) &&
+              p.arguments[0] !== top &&
+              p.arguments.includes(top as TS.Expression)) ||
+            (isArray ? allowedArrayAccess() : allowedObjectAccess())
+          if (!allowed) {
+            ok = false
+            return
+          }
         }
+        ts.forEachChild(n, visit)
       }
-      ts.forEachChild(n, visit)
+      visit(decl.getSourceFile())
+      return ok
+    } finally {
+      seen.delete(decl)
     }
-    visit(decl.getSourceFile())
-    return ok
   }
   const bindingKey = (decl: TS.BindingElement): string | undefined =>
     decl.propertyName ? propName(env, decl.propertyName) : ts.isIdentifier(decl.name) ? decl.name.text : undefined
@@ -1003,10 +1072,11 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     const cur = unwrap(expr)
     return Boolean(cur && (cur.kind === ts.SyntaxKind.FalseKeyword || isLiteralNullish(cur)))
   }
-  const isStrictlyOmitted = (expr: TS.Node, prop: string): boolean => {
+  const isStrictlyOmitted = (expr: TS.Node, prop: string, seen: Set<TS.Node>): boolean => {
     const cur = unwrap(expr)
     if (!cur) return false
     if (ts.isObjectLiteralExpression(cur)) {
+      if (hasUnsafeObjectMember(cur)) return false
       return cur.properties.every((p) => {
         if (ts.isSpreadAssignment(p)) return false
         const name = p.name ? propName(env, p.name) : undefined
@@ -1021,7 +1091,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
         ts.isBindingElement(decl) &&
         decl.dotDotDotToken &&
         ts.isObjectBindingPattern(decl.parent) &&
-        isImmutableLocalContainer(decl, false)
+        isImmutableLocalContainer(decl, false, seen)
       ) {
         return decl.parent.elements.some((el) => !el.dotDotDotToken && bindingKey(el) === prop)
       }
@@ -1144,7 +1214,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       if (ts.isIdentifier(cur)) {
         const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
         const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
-        if (decl && ts.isVariableDeclaration(decl) && decl.initializer && isImmutableLocalContainer(decl, true)) {
+        if (decl && ts.isVariableDeclaration(decl) && decl.initializer && isImmutableLocalContainer(decl, true, seen)) {
           return resolveConstArrayElements(decl.initializer, seen)
         }
       }
@@ -1283,12 +1353,12 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
         return decl ? provenFromDecl(decl, seen) : undefined
       }
       if (ts.isObjectLiteralExpression(cur)) {
-        if (cur.properties.some((m) => isNonComputedProtoProp(env, m))) return undefined
+        if (hasUnsafeObjectMember(cur)) return undefined
         let acc: TS.Type | undefined
         for (let i = cur.properties.length - 1; i >= 0; i--) {
           const member = cur.properties[i]!
           if (ts.isSpreadAssignment(member)) {
-            if (isStrictlyOmitted(member.expression, prop)) continue
+            if (isStrictlyOmitted(member.expression, prop, seen)) continue
             const each = provenProp(member.expression, prop, seen)
             if (!each) return undefined
             acc = acc ? mergeProven(acc, each) : each
@@ -1315,7 +1385,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
         let acc: TS.Type | undefined
         for (let i = cur.arguments.length - 1; i >= 1; i--) {
           const arg = cur.arguments[i]!
-          if (isStrictlyOmitted(arg, prop)) continue
+          if (isStrictlyOmitted(arg, prop, seen)) continue
           const each = provenProp(arg, prop, seen)
           if (!each) return undefined
           acc = acc ? mergeProven(acc, each) : each
@@ -1331,14 +1401,14 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
         const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
         const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
         if (!decl) return undefined
-        if (ts.isVariableDeclaration(decl) && decl.initializer && isImmutableLocalContainer(decl, false)) {
+        if (ts.isVariableDeclaration(decl) && decl.initializer && isImmutableLocalContainer(decl, false, seen)) {
           return provenProp(decl.initializer, prop, seen)
         }
         if (
           ts.isBindingElement(decl) &&
           decl.dotDotDotToken &&
           ts.isObjectBindingPattern(decl.parent) &&
-          isImmutableLocalContainer(decl, false)
+          isImmutableLocalContainer(decl, false, seen)
         ) {
           if (decl.parent.elements.some((el) => !el.dotDotDotToken && bindingKey(el) === prop)) return undefined
           const varDecl = decl.parent.parent

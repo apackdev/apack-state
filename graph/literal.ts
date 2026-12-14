@@ -748,109 +748,113 @@ const untrustedBuilderOfDecl = (
   )
     return undefined
   seen.add(decl)
-  const { initializer } = decl
-  if (!ownCodeLeavesAsWritten(env, initializer, cache, depth)) return undefined
-  const symbol = checker.getSymbolAtLocation(decl.name)
-  const refs = namesIn(env, decl.getSourceFile(), cache).get(decl.name.text) ?? []
-  const enclosingUntrusted = (start: TS.Node): TS.Expression | undefined => {
-    let cur = start
-    for (;;) {
-      const p = cur.parent as TS.Node | undefined
-      if (!p) return undefined
-      if (
-        ((ts.isParenthesizedExpression(p) ||
-          ts.isAsExpression(p) ||
-          ts.isTypeAssertionExpression(p) ||
-          ts.isSatisfiesExpression(p) ||
-          ts.isNonNullExpression(p) ||
-          ts.isPropertyAccessExpression(p) ||
-          ts.isElementAccessExpression(p)) &&
-          p.expression === cur) ||
-        (ts.isConditionalExpression(p) && p.condition !== cur) ||
-        (ts.isBinaryExpression(p) &&
-          (p.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
-            p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
-            p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-            (p.operatorToken.kind === ts.SyntaxKind.CommaToken && p.right === cur))) ||
-        (ts.isCallExpression(p) && isObjectFreeze(env, p) && p.arguments[0] === cur)
-      ) {
-        cur = p
-        continue
-      }
-      if (
-        (ts.isPropertyAssignment(p) && p.initializer === cur) ||
-        (ts.isShorthandPropertyAssignment(p) && p.name === cur) ||
-        ((ts.isSpreadAssignment(p) || ts.isSpreadElement(p)) && p.expression === cur)
-      ) {
-        cur = p.parent
-        continue
-      }
-      if (ts.isObjectLiteralExpression(p) || ts.isArrayLiteralExpression(p)) {
-        cur = p
-        continue
-      }
-      if (ts.isVariableDeclaration(p) && p.initializer === cur && ts.getCombinedNodeFlags(p) & ts.NodeFlags.Const) {
-        return untrustedBuilderOfDecl(env, p, cache, depth + 1, seen)
-      }
-      if (ts.isCallExpression(p) && p.arguments.includes(cur as TS.Expression)) {
-        if (isUntrustedStateBuilderCall(env, p, cache.library)) return p.expression
-        // Only step through actual table-builder helper calls (e.g. `arms: ({ single }) => ({ u: single(timer) })`),
-        // never arbitrary user functions like `mutate(sub)` which are real escapes.
-        const fn = enclosingFunction(ts, p)
-        if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isMethodDeclaration(fn)))
-          return undefined
-        const fnOuter = outermost(env, fn)
-        const builderProp = ts.isMethodDeclaration(fn)
-          ? fn
-          : fnOuter.parent && ts.isPropertyAssignment(fnOuter.parent) && fnOuter.parent.initializer === fnOuter
-            ? fnOuter.parent
-            : undefined
-        const kind = builderProp ? propName(env, builderProp.name) : undefined
-        if (!kind || !BUILDER_TABLES.has(kind)) return undefined
-        if (!madeByHelper(env, p.expression, fn, kind as TableKind, cache)) return undefined
-        cur = p
-        continue
-      }
-      if (ts.isReturnStatement(p)) {
-        const fn = enclosingFunction(ts, p)
-        if (!fn) return undefined
-        const fnOuter = outermost(env, fn)
-        const builderProp = ts.isMethodDeclaration(fn)
-          ? fn
-          : fnOuter.parent && ts.isPropertyAssignment(fnOuter.parent) && fnOuter.parent.initializer === fnOuter
-            ? fnOuter.parent
-            : undefined
-        if (!builderProp || !BUILDER_TABLES.has(propName(env, builderProp.name) ?? '')) return undefined
-        cur = fn
-        continue
-      }
-      if (ts.isArrowFunction(p) && p.body === cur) {
-        const fnOuter = outermost(env, p)
+  try {
+    const { initializer } = decl
+    if (!ownCodeLeavesAsWritten(env, initializer, cache, depth)) return undefined
+    const symbol = checker.getSymbolAtLocation(decl.name)
+    const refs = namesIn(env, decl.getSourceFile(), cache).get(decl.name.text) ?? []
+    const enclosingUntrusted = (start: TS.Node): TS.Expression | undefined => {
+      let cur = start
+      for (;;) {
+        const p = cur.parent as TS.Node | undefined
+        if (!p) return undefined
         if (
-          !fnOuter.parent ||
-          !ts.isPropertyAssignment(fnOuter.parent) ||
-          fnOuter.parent.initializer !== fnOuter ||
-          !BUILDER_TABLES.has(propName(env, fnOuter.parent.name) ?? '')
-        )
-          return undefined
-        cur = p
-        continue
+          ((ts.isParenthesizedExpression(p) ||
+            ts.isAsExpression(p) ||
+            ts.isTypeAssertionExpression(p) ||
+            ts.isSatisfiesExpression(p) ||
+            ts.isNonNullExpression(p) ||
+            ts.isPropertyAccessExpression(p) ||
+            ts.isElementAccessExpression(p)) &&
+            p.expression === cur) ||
+          (ts.isConditionalExpression(p) && p.condition !== cur) ||
+          (ts.isBinaryExpression(p) &&
+            (p.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+              p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+              p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+              (p.operatorToken.kind === ts.SyntaxKind.CommaToken && p.right === cur))) ||
+          (ts.isCallExpression(p) && isObjectFreeze(env, p) && p.arguments[0] === cur)
+        ) {
+          cur = p
+          continue
+        }
+        if (
+          (ts.isPropertyAssignment(p) && p.initializer === cur) ||
+          (ts.isShorthandPropertyAssignment(p) && p.name === cur) ||
+          ((ts.isSpreadAssignment(p) || ts.isSpreadElement(p)) && p.expression === cur)
+        ) {
+          cur = p.parent
+          continue
+        }
+        if (ts.isObjectLiteralExpression(p) || ts.isArrayLiteralExpression(p)) {
+          cur = p
+          continue
+        }
+        if (ts.isVariableDeclaration(p) && p.initializer === cur && ts.getCombinedNodeFlags(p) & ts.NodeFlags.Const) {
+          return untrustedBuilderOfDecl(env, p, cache, depth + 1, seen)
+        }
+        if (ts.isCallExpression(p) && p.arguments.includes(cur as TS.Expression)) {
+          if (isUntrustedStateBuilderCall(env, p, cache.library)) return p.expression
+          // Only step through actual table-builder helper calls (e.g. `arms: ({ single }) => ({ u: single(timer) })`),
+          // never arbitrary user functions like `mutate(sub)` which are real escapes.
+          const fn = enclosingFunction(ts, p)
+          if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isMethodDeclaration(fn)))
+            return undefined
+          const fnOuter = outermost(env, fn)
+          const builderProp = ts.isMethodDeclaration(fn)
+            ? fn
+            : fnOuter.parent && ts.isPropertyAssignment(fnOuter.parent) && fnOuter.parent.initializer === fnOuter
+              ? fnOuter.parent
+              : undefined
+          const kind = builderProp ? propName(env, builderProp.name) : undefined
+          if (!kind || !BUILDER_TABLES.has(kind)) return undefined
+          if (!madeByHelper(env, p.expression, fn, kind as TableKind, cache)) return undefined
+          cur = p
+          continue
+        }
+        if (ts.isReturnStatement(p)) {
+          const fn = enclosingFunction(ts, p)
+          if (!fn) return undefined
+          const fnOuter = outermost(env, fn)
+          const builderProp = ts.isMethodDeclaration(fn)
+            ? fn
+            : fnOuter.parent && ts.isPropertyAssignment(fnOuter.parent) && fnOuter.parent.initializer === fnOuter
+              ? fnOuter.parent
+              : undefined
+          if (!builderProp || !BUILDER_TABLES.has(propName(env, builderProp.name) ?? '')) return undefined
+          cur = fn
+          continue
+        }
+        if (ts.isArrowFunction(p) && p.body === cur) {
+          const fnOuter = outermost(env, p)
+          if (
+            !fnOuter.parent ||
+            !ts.isPropertyAssignment(fnOuter.parent) ||
+            fnOuter.parent.initializer !== fnOuter ||
+            !BUILDER_TABLES.has(propName(env, fnOuter.parent.name) ?? '')
+          )
+            return undefined
+          cur = p
+          continue
+        }
+        return undefined
       }
-      return undefined
     }
+    let found: TS.Expression | undefined
+    for (const ref of refs) {
+      if (ref === decl.name) continue
+      if (isPureTypeNode(ts, ref.parent) || ts.isQualifiedName(ref.parent)) continue
+      if (ts.isExportSpecifier(ref.parent) || ts.isExportAssignment(ref.parent)) return undefined
+      if (resolveAlias(env, symbolOfExpr(env, ref)) !== symbol) continue
+      if (leavesAsWritten(env, ref, cache, depth, initializer)) continue
+      const builder = enclosingUntrusted(ref)
+      if (!builder) return undefined
+      found ??= builder
+    }
+    return found
+  } finally {
+    seen.delete(decl)
   }
-  let found: TS.Expression | undefined
-  for (const ref of refs) {
-    if (ref === decl.name) continue
-    if (isPureTypeNode(ts, ref.parent) || ts.isQualifiedName(ref.parent)) continue
-    if (ts.isExportSpecifier(ref.parent) || ts.isExportAssignment(ref.parent)) return undefined
-    if (resolveAlias(env, symbolOfExpr(env, ref)) !== symbol) continue
-    if (leavesAsWritten(env, ref, cache, depth, initializer)) continue
-    const builder = enclosingUntrusted(ref)
-    if (!builder) return undefined
-    found ??= builder
-  }
-  return found
 }
 
 export const untrustedBuilderOf = (

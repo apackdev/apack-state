@@ -1259,7 +1259,7 @@ export const s5 = (cond ? b1 : b2)<{ data: { n: number } }, { type: 'GO' }>()({ 
       // rest destructuring, parenthesized logical assignment, class inheritance, `Map.get`, aliased/Reflect-mutated boxes,
       // and erased `{ state } as {}` / opaque `{}` spreads are all rejected as unproven (`tell system`).
       const r5OwGraphs = compiled(`
-import type { DefinedNet, NetDefiner } from '${door}'
+import type { DefinedNet, NetDefiner, NetStateBuilder } from '${door}'
 type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
 type OtherNet = { here: { box: { events: { type: 'GO' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
 type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
@@ -1339,8 +1339,64 @@ export const z29 = ((owState.state<{ data: { n: number } }, { type: 'GO' }>() as
 export const z30 = ((owState.state<{ data: { n: number } }, { type: 'GO' }>() as unknown as false) || realNet.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const z31 = (cond ? (owState.state<{ data: { n: number } }, { type: 'GO' }>() as unknown as null) : realNet.state<{ data: { n: number } }, { type: 'GO' }>())!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 const maybeSpread = { ...owState, ...maybeNet }
-export const z32 = maybeSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
-      strictEqual(r5OwGraphs.length, 32)
+export const z32 = maybeSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+const fillArr = [realNet.state<{ data: { n: number } }, { type: 'GO' }>()]
+fillArr['fill'](owState.state<{ data: { n: number } }, { type: 'GO' }>())
+const shiftArr = [realNet.state<{ data: { n: number } }, { type: 'GO' }>(), owState.state<{ data: { n: number } }, { type: 'GO' }>()]
+shiftArr['shift']()
+const [shiftedDef] = shiftArr
+const numMethodArr: [RealDefiner, (this: [RealDefiner, unknown]) => void] = [
+  realNet.state<{ data: { n: number } }, { type: 'GO' }>(),
+  function () { this[0] = owState.state<{ data: { n: number } }, { type: 'GO' }>() },
+]
+numMethodArr[1]()
+const mutMethodBox = {
+  d: realNet.state<{ data: { n: number } }, { type: 'GO' }>(),
+  mut() { this.d = owState.state<{ data: { n: number } }, { type: 'GO' }>() },
+}
+mutMethodBox.mut()
+const mutRestSrc = {
+  state: realNet.state,
+  mut(this: { mut: unknown; state?: unknown }) { this.state = state },
+}
+const { state: _dropMut, ...mutRest } = mutRestSrc
+mutRest.mut()
+const poisonedRest = { ...realNet, ...mutRest }
+const getterBox = {
+  d: realNet.state<{ data: { n: number } }, { type: 'GO' }>(),
+  get poison() { this.d = owState.state<{ data: { n: number } }, { type: 'GO' }>(); return 0 },
+}
+const _getterCopy = { ...getterBox }
+void _getterCopy
+const tagBox = {
+  d: realNet.state<{ data: { n: number } }, { type: 'GO' }>(),
+  mut: function (this: { d: RealDefiner }, _s: TemplateStringsArray) {
+    this.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+  },
+}
+tagBox.mut\`x\`
+const forgedMutFn = (function (this: { d: RealDefiner }) {
+  this.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+}) as unknown as NetStateBuilder<RealNet>
+const forgedFnBox = { d: realNet.state<{ data: { n: number } }, { type: 'GO' }>(), mut: forgedMutFn }
+forgedFnBox.mut<{ data: { n: number } }, { type: 'GO' }>()
+const inlineGetterAssign = Object.assign(
+  {},
+  {
+    get poison() { (this as { d: RealDefiner }).d = owState.state<{ data: { n: number } }, { type: 'GO' }>(); return 0 },
+    d: realNet.state<{ data: { n: number } }, { type: 'GO' }>(),
+  },
+)
+export const z33 = fillArr[0]!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z34 = shiftedDef!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z35 = numMethodArr[0]({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z36 = mutMethodBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z37 = poisonedRest.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z38 = getterBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z39 = tagBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z40 = forgedFnBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z41 = inlineGetterAssign.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+      strictEqual(r5OwGraphs.length, 41)
       for (const each of r5OwGraphs) deepStrictEqual(edges(each), ['tell system target X'])
       // Mutated TS namespace `export let` (same-file and cross-file, non-erasable syntax -> `graphsIn`).
       const [nsMutSame, nsMutCross] = graphsIn(
@@ -1493,21 +1549,26 @@ export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single 
         true,
         `expected uncertain finding to name lib.st.state, got: ${messages(tsNsReexportGraph!).join('; ')}`,
       )
-      // Nested local const passed into a TS namespace builder still names the builder; a real write beside it does not.
-      const [, tsNsWrappedGraph] = graphsIn(`
-type Shape = { arms: { u: 'single' }; states: { a: {} } }
+      // Nested local const passed into a TS namespace builder (even when referenced twice in the same wrapper) still
+      // names the builder; a real write beside it does not.
+      for (const wrappedInit of ['{ a: sub }', '{ a: sub, b: sub }']) {
+        const [, tsNsWrappedGraph] = graphsIn(`
+type Shape = { arms: { u: 'single' }; states: { a: {}; b?: {} } }
 const sub = { on: { GO: () => {} } }
-const wrapped = { a: sub }
+const wrapped = ${wrappedInit}
 export namespace NS {
   export const s = state
 }
 export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: wrapped })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`)
-      strictEqual(
-        messages(tsNsWrappedGraph!).some((m) => m.includes('NS.s<Shape') && m.includes('not a fixed library builder')),
-        true,
-        `expected nested const uncertain finding to name NS.s, got: ${messages(tsNsWrappedGraph!).join('; ')}`,
-      )
+        strictEqual(
+          messages(tsNsWrappedGraph!).some(
+            (m) => m.includes('NS.s<Shape') && m.includes('not a fixed library builder'),
+          ),
+          true,
+          `expected nested const (${wrappedInit}) uncertain finding to name NS.s, got: ${messages(tsNsWrappedGraph!).join('; ')}`,
+        )
+      }
       const [, mutatedBesideNsGraph] = graphsIn(`
 type Shape = { arms: { u: 'single' }; states: { a: {} } }
 const sub = { on: { GO: () => {} } }
