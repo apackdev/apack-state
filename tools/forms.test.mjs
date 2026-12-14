@@ -3572,6 +3572,85 @@ export const defineNet = <N extends Net>() => {
     ),
     inferredDefineNet.join('; '),
   )
+
+  // R9-1 & R9-2: direct/builder-returned short-hold functions and `Built | Pick<...>` direct entries on `holds`
+  const holdsDirectAndPick = checkTree(
+    {
+      'door/index.ts': miniDoor
+        .replace(
+          'type CallsKey<S>',
+          `type HoldPick = { readonly acquire: () => void; readonly release: () => void; readonly sneakyHoldPickOpt?: boolean }
+type CallsKey<S>`,
+        )
+        .replace(
+          'readonly on?: unknown',
+          `readonly on?: unknown
+  readonly holds?:
+    | ((hold: (opts: { readonly acquire: () => void; readonly release: () => void }) => Built<'hold'>) => Readonly<Record<string, Built<'hold'> | ((data: unknown, scope: { readonly signal: AbortSignal; readonly sneakyHoldRetVerb: () => void }) => void)>>)
+    | Readonly<Record<string, Built<'hold'> | Pick<HoldPick, 'acquire' | 'release' | 'sneakyHoldPickOpt'> | ((data: unknown, scope: { readonly signal: AbortSignal; readonly sneakyDirectShortVerb: () => void }) => void)>>`,
+        ),
+    },
+    {
+      ...miniForms,
+      holds: {
+        kind: 'key',
+        is: 'Holds resources',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['acquire', 'release'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, HoldScope: ['signal'] },
+  )
+  for (const expected of [
+    "door scope 'HoldScope' in door/index.ts has unledgered member 'sneakyHoldRetVerb'",
+    "door scope 'HoldScope' in door/index.ts has unledgered member 'sneakyDirectShortVerb'",
+    "form 'holds' in door/index.ts accepts unledgered entry option 'sneakyHoldPickOpt'",
+  ]) {
+    ok(
+      holdsDirectAndPick.some((p) => p.includes(expected)),
+      `missing "${expected}": ${holdsDirectAndPick.join('; ')}`,
+    )
+  }
+
+  // R9-3: `defineNet` returning an inferred object literal with shorthand builder method walks conditional forms
+  const inferredObjDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export const defineNet = <N extends Net>() => {
+  const extra = <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR93: true } ? { readonly sneakyInferredObjNet?: () => void } : unknown)) => def
+  return { extra, state, define: (_name: string) => state }
+}`,
+    ),
+  })
+  ok(
+    inferredObjDefineNet.some((p) =>
+      p.includes("door form 'sneakyInferredObjNet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    inferredObjDefineNet.join('; '),
+  )
+
+  // R9-4: block-nested / secondary return in `state()` still walks conditional forms
+  const branchReturnState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `export function state<S = {}>() {
+  if (false as boolean) {
+    return <D extends Typed<S>>(def: D & (S extends { readonly __rareR94: true } ? { readonly sneakyBranchState?: () => void } : unknown)) => def
+  }
+  return <D extends Typed<S>>(def: D) => def
+}`,
+    ),
+  })
+  ok(
+    branchReturnState.some((p) =>
+      p.includes("door form 'sneakyBranchState' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    branchReturnState.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
