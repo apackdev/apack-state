@@ -792,12 +792,41 @@ const untrustedBuilderOfDecl = (
       if (ts.isVariableDeclaration(p) && p.initializer === cur && ts.getCombinedNodeFlags(p) & ts.NodeFlags.Const) {
         return untrustedBuilderOfDecl(env, p, cache, depth + 1, seen)
       }
-      if (
-        ts.isCallExpression(p) &&
-        p.arguments.includes(cur as TS.Expression) &&
-        isUntrustedStateBuilderCall(env, p, cache.library)
-      ) {
-        return p.expression
+      if (ts.isCallExpression(p) && p.arguments.includes(cur as TS.Expression)) {
+        if (isUntrustedStateBuilderCall(env, p, cache.library)) return p.expression
+        // Step through table-builder helper calls (e.g. `arms: ({ single }) => ({ u: single(timer) })`)
+        cur = p
+        continue
+      }
+      if (ts.isReturnStatement(p)) {
+        const fn = enclosingFunction(ts, p)
+        if (!fn) return undefined
+        const fnOuter = outermost(env, fn)
+        const builderProp = ts.isMethodDeclaration(fn)
+          ? fn
+          : fnOuter.parent && ts.isPropertyAssignment(fnOuter.parent) && fnOuter.parent.initializer === fnOuter
+            ? fnOuter.parent
+            : undefined
+        if (!builderProp || !BUILDER_TABLES.has(propName(env, builderProp.name) ?? '')) return undefined
+        cur = fn
+        continue
+      }
+      if (ts.isArrowFunction(p) && p.body === cur) {
+        const fnOuter = outermost(env, p)
+        if (
+          !fnOuter.parent ||
+          !ts.isPropertyAssignment(fnOuter.parent) ||
+          fnOuter.parent.initializer !== fnOuter ||
+          !BUILDER_TABLES.has(propName(env, fnOuter.parent.name) ?? '')
+        )
+          return undefined
+        cur = p
+        continue
+      }
+      if (ts.isMethodDeclaration(p) && p.parent && ts.isObjectLiteralExpression(p.parent)) {
+        if (!BUILDER_TABLES.has(propName(env, p.name) ?? '')) return undefined
+        cur = p.parent
+        continue
       }
       return undefined
     }

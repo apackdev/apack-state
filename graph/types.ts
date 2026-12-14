@@ -823,9 +823,18 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     kind === ts.SyntaxKind.BarBarEqualsToken ||
     kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
     kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken
-  const isObjectAssign = (call: TS.CallExpression): boolean => {
+  const samePeerSet = (a: TS.Type | undefined, b: TS.Type | undefined): boolean => {
+    if (a === b) return true
+    if (!a || !b) return false
+    const pa = peersFromNetType(env, a)
+    const pb = peersFromNetType(env, b)
+    if (pa.size !== pb.size) return false
+    for (const name of pa) if (!pb.has(name)) return false
+    return true
+  }
+  const isObjectMethod = (call: TS.CallExpression, method: string): boolean => {
     const callee = unwrapCast(call.expression)
-    if (!callee || !ts.isPropertyAccessExpression(callee) || callee.name.text !== 'assign') return false
+    if (!callee || !ts.isPropertyAccessExpression(callee) || callee.name.text !== method) return false
     const receiverExpr = unwrapCast(callee.expression)
     if (!receiverExpr) return false
     const receiverDecl = checker.getSymbolAtLocation(receiverExpr)?.valueDeclaration
@@ -833,6 +842,8 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     const sigDecl = checker.getResolvedSignature(call)?.declaration
     return Boolean(sigDecl && env.program.isSourceFileDefaultLibrary(sigDecl.getSourceFile()))
   }
+  const isObjectAssign = (call: TS.CallExpression): boolean => isObjectMethod(call, 'assign')
+  const isObjectCreate = (call: TS.CallExpression): boolean => isObjectMethod(call, 'create')
   interface ResolvedMembers {
     readonly exprs: TS.Expression[]
     readonly fns: TS.FunctionLikeDeclaration[]
@@ -840,24 +851,115 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
   }
   const EMPTY_MEMBERS: ResolvedMembers = { exprs: [], fns: [], tainted: false }
   const propSeen = new Map<TS.Node, Set<string>>()
-  const paramBindings = new Map<TS.Symbol, TS.Expression>()
-  const withParamBindings = <T>(fn: TS.FunctionLikeDeclaration, args: readonly TS.Expression[], run: () => T): T => {
-    const saved: Array<[TS.Symbol, TS.Expression | undefined]> = []
-    for (let i = 0; i < fn.parameters.length && i < args.length; i++) {
+  const paramBindings = new Map<TS.Symbol, ResolvedMembers>()
+  const restParamBindings = new Map<TS.Symbol, readonly TS.Expression[]>()
+  let thisBinding: TS.Node | undefined
+  const withThisBinding = <T>(recv: TS.Node | undefined, run: () => T): T => {
+    const prev = thisBinding
+    thisBinding = recv
+    try {
+      return run()
+    } finally {
+      thisBinding = prev
+    }
+  }
+  const expandCallArgs = (args: readonly TS.Expression[]): TS.Expression[] => {
+    const out: TS.Expression[] = []
+    for (const arg of args) {
+      if (ts.isSpreadElement(arg)) {
+        const inner = unwrapCast(arg.expression)
+        if (inner && ts.isArrayLiteralExpression(inner)) {
+          for (const elem of inner.elements) {
+            if (!ts.isOmittedExpression(elem) && !ts.isSpreadElement(elem)) out.push(elem)
+          }
+        }
+        continue
+      }
+      out.push(arg)
+    }
+    return out
+  }
+  const withParamBindings = <T>(
+    fn: TS.FunctionLikeDeclaration,
+    rawArgs: readonly TS.Expression[],
+    run: () => T,
+    seen: Set<TS.Node>,
+  ): T => {
+    const args = expandCallArgs(rawArgs)
+    const savedParams: Array<[TS.Symbol, ResolvedMembers | undefined]> = []
+    const savedRest: Array<[TS.Symbol, readonly TS.Expression[] | undefined]> = []
+    const bindSym = (sym: TS.Symbol, members: ResolvedMembers): void => {
+      savedParams.push([sym, paramBindings.get(sym)])
+      paramBindings.set(sym, members)
+    }
+    const bindPattern = (pattern: TS.BindingName, source: ResolvedMembers): void => {
+      if (ts.isIdentifier(pattern)) {
+        const sym = checker.getSymbolAtLocation(pattern)
+        if (sym) bindSym(sym, source)
+        return
+      }
+      if (ts.isObjectBindingPattern(pattern)) {
+        for (const elem of pattern.elements) {
+          const key = bindingKey(elem)
+          const exprs: TS.Expression[] = elem.initializer ? [elem.initializer] : []
+          const fns: TS.FunctionLikeDeclaration[] = []
+          let tainted = source.tainted
+          if (key !== undefined) {
+            for (const src of source.exprs) {
+              const sub = resolvePropMembers(src, key, seen)
+              exprs.push(...sub.exprs)
+              fns.push(...sub.fns)
+              tainted ||= sub.tainted
+            }
+          }
+          bindPattern(elem.name, { exprs, fns, tainted })
+        }
+      } else if (ts.isArrayBindingPattern(pattern)) {
+        for (let i = 0; i < pattern.elements.length; i++) {
+          const elem = pattern.elements[i]!
+          if (ts.isOmittedExpression(elem)) continue
+          const exprs: TS.Expression[] = elem.initializer ? [elem.initializer] : []
+          const fns: TS.FunctionLikeDeclaration[] = []
+          let tainted = source.tainted
+          for (const src of source.exprs) {
+            const sub = resolvePropMembers(src, String(i), seen)
+            exprs.push(...sub.exprs)
+            fns.push(...sub.fns)
+            tainted ||= sub.tainted
+          }
+          bindPattern(elem.name, { exprs, fns, tainted })
+        }
+      }
+    }
+    for (let i = 0; i < fn.parameters.length; i++) {
       const param = fn.parameters[i]!
-      const arg = args[i]!
-      if (ts.isSpreadElement(arg) || !ts.isIdentifier(param.name)) continue
-      const sym = checker.getSymbolAtLocation(param.name)
-      if (!sym) continue
-      saved.push([sym, paramBindings.get(sym)])
-      paramBindings.set(sym, arg)
+      if (param.dotDotDotToken) {
+        if (ts.isIdentifier(param.name)) {
+          const sym = checker.getSymbolAtLocation(param.name)
+          if (sym) {
+            savedRest.push([sym, restParamBindings.get(sym)])
+            restParamBindings.set(sym, args.slice(i))
+          }
+        }
+        break
+      }
+      const exprs: TS.Expression[] = []
+      if (i < args.length) exprs.push(args[i]!)
+      if (param.initializer && (i >= args.length || isUndefined(env, args[i]!))) exprs.push(param.initializer)
+      if (exprs.length > 0) bindPattern(param.name, { exprs, fns: [], tainted: false })
     }
     try {
       return run()
     } finally {
-      for (const [sym, prev] of saved) {
+      for (let i = savedParams.length - 1; i >= 0; i--) {
+        const [sym, prev] = savedParams[i]!
         if (prev === undefined) paramBindings.delete(sym)
         else paramBindings.set(sym, prev)
+      }
+      for (let i = savedRest.length - 1; i >= 0; i--) {
+        const [sym, prev] = savedRest[i]!
+        if (prev === undefined) restParamBindings.delete(sym)
+        else restParamBindings.set(sym, prev)
       }
     }
   }
@@ -889,9 +991,22 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     if (!ts.isIdentifier(decl.name)) return { exprs, fns, tainted }
     const sym = checker.getSymbolAtLocation(decl.name)
     if (!sym) return { exprs, fns, tainted }
+    const targetMentionsSym = (target: TS.Node): boolean => {
+      let found = false
+      const walk = (node: TS.Node): void => {
+        if (found) return
+        if (ts.isIdentifier(node) && resolveAlias(env, symbolOfExpr(env, node)) === sym) {
+          found = true
+          return
+        }
+        ts.forEachChild(node, walk)
+      }
+      walk(target)
+      return found
+    }
     const visitAssignTarget = (target: TS.Expression, rhs: TS.Expression): void => {
       const lhs = unwrapParens(ts, target)
-      if (!lhs) return
+      if (!lhs || !targetMentionsSym(lhs)) return
       if (ts.isIdentifier(lhs) && resolveAlias(env, symbolOfExpr(env, lhs)) === sym) {
         exprs.push(rhs)
         return
@@ -907,6 +1022,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
               tainted ||= sub.tainted
             }
           } else if (ts.isPropertyAssignment(prop)) {
+            if (!targetMentionsSym(prop.initializer)) continue
             const k = propName(env, prop.name)
             if (k === undefined) continue
             const sub = resolvePropMembers(rhs, k, seen)
@@ -924,7 +1040,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       } else if (ts.isArrayLiteralExpression(lhs)) {
         for (let i = 0; i < lhs.elements.length; i++) {
           const elem = lhs.elements[i]!
-          if (ts.isOmittedExpression(elem) || ts.isSpreadElement(elem)) continue
+          if (ts.isOmittedExpression(elem) || ts.isSpreadElement(elem) || !targetMentionsSym(elem)) continue
           const sub = resolvePropMembers(rhs, String(i), seen)
           tainted ||= sub.tainted
           if (ts.isBinaryExpression(elem) && elem.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
@@ -1022,10 +1138,72 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     }
     return { exprs, fns, tainted }
   }
-  const propMemberInClass = (cls: TS.ClassLikeDeclaration, key: string, wantStatic: boolean): ResolvedMembers => {
+  const propMemberInClass = (
+    cls: TS.ClassLikeDeclaration,
+    key: string,
+    wantStatic: boolean,
+    ctorArgs?: readonly TS.Expression[],
+    seen?: Set<TS.Node>,
+  ): ResolvedMembers => {
     const exprs: TS.Expression[] = []
     const fns: TS.FunctionLikeDeclaration[] = []
+    let tainted = false
     for (const member of cls.members) {
+      if (!wantStatic && ts.isConstructorDeclaration(member)) {
+        const args = ctorArgs ? expandCallArgs(ctorArgs) : []
+        for (let i = 0; i < member.parameters.length; i++) {
+          const param = member.parameters[i]!
+          const isParamProp =
+            ts.canHaveModifiers(param) &&
+            ts
+              .getModifiers(param)
+              ?.some(
+                (m) =>
+                  m.kind === ts.SyntaxKind.PublicKeyword ||
+                  m.kind === ts.SyntaxKind.PrivateKeyword ||
+                  m.kind === ts.SyntaxKind.ProtectedKeyword ||
+                  m.kind === ts.SyntaxKind.ReadonlyKeyword,
+              )
+          if (isParamProp && ts.isIdentifier(param.name) && param.name.text === key) {
+            if (i < args.length) exprs.push(args[i]!)
+            else if (param.initializer) exprs.push(param.initializer)
+          }
+        }
+        if (member.body && seen) {
+          withParamBindings(
+            member,
+            ctorArgs ?? [],
+            () => {
+              const visitCtor = (n: TS.Node): void => {
+                if (ts.isFunctionLike(n) || ts.isClassLike(n)) return
+                if (ts.isBinaryExpression(n) && isAssignOp(n.operatorToken.kind)) {
+                  const lhs = unwrapParens(ts, n.left)
+                  if (lhs && (ts.isPropertyAccessExpression(lhs) || ts.isElementAccessExpression(lhs))) {
+                    const propKey = ts.isPropertyAccessExpression(lhs)
+                      ? lhs.name.text
+                      : writtenKey(env, lhs.argumentExpression)
+                    const recv = unwrapParens(ts, lhs.expression)
+                    if (propKey === key && recv?.kind === ts.SyntaxKind.ThisKeyword) {
+                      const rhs = unwrapCast(n.right)
+                      if (rhs && ts.isIdentifier(rhs)) {
+                        const resolved = resolveDeclMembers(symbolOfExpr(env, rhs), seen)
+                        exprs.push(...resolved.exprs)
+                        fns.push(...resolved.fns)
+                        tainted ||= resolved.tainted
+                      }
+                      exprs.push(n.right)
+                    }
+                  }
+                }
+                ts.forEachChild(n, visitCtor)
+              }
+              ts.forEachChild(member.body!, visitCtor)
+            },
+            seen,
+          )
+        }
+        continue
+      }
       const isStatic = Boolean(
         ts.canHaveModifiers(member) && ts.getModifiers(member)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword),
       )
@@ -1034,7 +1212,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       else if (ts.isMethodDeclaration(member)) fns.push(member)
       else if (ts.isGetAccessorDeclaration(member)) exprs.push(...fnReturnExprs(member))
     }
-    return { exprs, fns, tainted: false }
+    return { exprs, fns, tainted }
   }
   const resolveClassLike = (expr: TS.Node | undefined): TS.ClassLikeDeclaration | undefined => {
     const cur = unwrapCast(expr)
@@ -1080,21 +1258,71 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     const resolved = resolveAlias(env, sym)
     if (!resolved) return EMPTY_MEMBERS
     const bound = paramBindings.get(resolved)
-    if (bound) return { exprs: [bound], fns: [], tainted: false }
+    if (bound) return bound
     const fnDecl = resolved.declarations?.find(
       (d): d is TS.FunctionDeclaration => ts.isFunctionDeclaration(d) && Boolean(d.body),
     )
-    if (fnDecl) return { exprs: [], fns: [fnDecl], tainted: false }
+    if (fnDecl)
+      return library && fnDecl.getSourceFile() === library
+        ? EMPTY_MEMBERS
+        : { exprs: [], fns: [fnDecl], tainted: false }
     const decl = resolved.valueDeclaration ?? resolved.declarations?.[0]
-    if (!decl) return EMPTY_MEMBERS
+    if (!decl || (library && decl.getSourceFile() === library)) return EMPTY_MEMBERS
     if (ts.isExportAssignment(decl)) return { exprs: [decl.expression], fns: [], tainted: false }
     if (ts.isVariableDeclaration(decl)) return localAssignedExprs(decl, seen)
     if (ts.isBindingElement(decl)) return resolveBindingElement(decl, seen)
     return EMPTY_MEMBERS
   }
+  const resolveArrayAt = (
+    arrExpr: TS.Node,
+    indexExpr: TS.Expression | undefined,
+    seen: Set<TS.Node>,
+  ): ResolvedMembers => {
+    const key = indexExpr ? writtenKey(env, indexExpr) : undefined
+    if (key !== undefined && /^\d+$/.test(key)) return resolvePropMembers(arrExpr, key, seen)
+    const cur = unwrapCast(arrExpr)
+    if (!cur) return EMPTY_MEMBERS
+    if (ts.isArrayLiteralExpression(cur)) {
+      const exprs: TS.Expression[] = []
+      for (const elem of cur.elements) {
+        if (ts.isOmittedExpression(elem)) continue
+        exprs.push(ts.isSpreadElement(elem) ? elem.expression : elem)
+      }
+      return { exprs, fns: [], tainted: false }
+    }
+    if (ts.isIdentifier(cur)) {
+      const sym = resolveAlias(env, symbolOfExpr(env, cur))
+      if (sym && restParamBindings.has(sym)) {
+        return { exprs: [...restParamBindings.get(sym)!], fns: [], tainted: false }
+      }
+      const declRes = resolveDeclMembers(symbolOfExpr(env, cur), seen)
+      const exprs: TS.Expression[] = []
+      let tainted = declRes.tainted
+      for (const target of declRes.exprs) {
+        const sub = resolveArrayAt(target, indexExpr, seen)
+        exprs.push(...sub.exprs)
+        tainted ||= sub.tainted
+      }
+      return { exprs, fns: [], tainted }
+    }
+    return EMPTY_MEMBERS
+  }
   const resolvePropMembers = (objExpr: TS.Node | undefined, key: string, seen: Set<TS.Node>): ResolvedMembers => {
     const cur = unwrapCast(objExpr)
     if (!cur) return EMPTY_MEMBERS
+    // If an inline cast on the receiver claims a net-branded property whose net differs from (or is absent on)
+    // the unwrapped expression's own property, refuse peer identity.
+    if (objExpr && hasTypeCast(objExpr)) {
+      const outerProp = checker.getTypeAtLocation(objExpr).getProperty(key)
+      const outerStep = outerProp ? netBrandStep(env, checker.getTypeOfSymbol(outerProp), library) : undefined
+      if (outerStep?.net) {
+        const innerProp = checker.getTypeAtLocation(cur).getProperty(key)
+        const innerStep = innerProp ? netBrandStep(env, checker.getTypeOfSymbol(innerProp), library) : undefined
+        if (!innerStep?.net || !samePeerSet(innerStep.net, outerStep.net)) {
+          return { exprs: [], fns: [], tainted: true }
+        }
+      }
+    }
     let keys = propSeen.get(cur)
     if (keys?.has(key)) return EMPTY_MEMBERS
     if (!keys) {
@@ -1103,6 +1331,9 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     }
     keys.add(key)
     try {
+      if (cur.kind === ts.SyntaxKind.ThisKeyword) {
+        return thisBinding ? resolvePropMembers(thisBinding, key, seen) : EMPTY_MEMBERS
+      }
       if (ts.isObjectLiteralExpression(cur)) return propMemberInLiteral(cur, key, seen)
       if (ts.isArrayLiteralExpression(cur)) {
         const exprs: TS.Expression[] = []
@@ -1122,7 +1353,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       if (ts.isClassExpression(cur)) return propMemberInClass(cur, key, true)
       if (ts.isNewExpression(cur)) {
         const cls = resolveClassLike(cur.expression)
-        return cls ? propMemberInClass(cls, key, false) : EMPTY_MEMBERS
+        return cls ? propMemberInClass(cls, key, false, cur.arguments ?? [], seen) : EMPTY_MEMBERS
       }
       if (ts.isConditionalExpression(cur)) {
         const a = resolvePropMembers(cur.whenTrue, key, seen)
@@ -1173,17 +1404,59 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
           }
           return { exprs, fns, tainted }
         }
-        const exprs: TS.Expression[] = []
-        const fns: TS.FunctionLikeDeclaration[] = []
-        let tainted = false
-        for (const fn of resolveFns(cur.expression, new Set())) {
-          withParamBindings(fn, cur.arguments, () => {
-            for (const ret of fnReturnExprs(fn)) {
-              const sub = resolvePropMembers(ret, key, seen)
+        if (isObjectCreate(cur) && cur.arguments[0] && !ts.isSpreadElement(cur.arguments[0])) {
+          const protoRes = resolvePropMembers(cur.arguments[0], key, seen)
+          const protoProp = checker.getTypeAtLocation(cur.arguments[0]).getProperty(key)
+          if (protoProp) {
+            const step = netBrandStep(env, checker.getTypeOfSymbol(protoProp), library)
+            if (step.tagged && !step.net) return { exprs: [], fns: [], tainted: true }
+          }
+          return protoRes
+        }
+        const callee = unwrapCast(cur.expression)
+        if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === 'at') {
+          const recvType = checker.getTypeAtLocation(callee.expression)
+          if (real(env, recvType).some((m) => checker.isArrayType(m) || checker.isTupleType(m))) {
+            const elems = resolveArrayAt(callee.expression, cur.arguments[0], seen)
+            const exprs: TS.Expression[] = []
+            const fns: TS.FunctionLikeDeclaration[] = []
+            let tainted = elems.tainted
+            for (const elem of elems.exprs) {
+              const elemProp = checker.getTypeAtLocation(elem).getProperty(key)
+              if (elemProp) {
+                const step = netBrandStep(env, checker.getTypeOfSymbol(elemProp), library)
+                if (step.tagged && !step.net) return { exprs: [], fns: [], tainted: true }
+              }
+              const sub = resolvePropMembers(elem, key, seen)
               exprs.push(...sub.exprs)
               fns.push(...sub.fns)
               tainted ||= sub.tainted
             }
+            return { exprs, fns, tainted }
+          }
+        }
+        const recv =
+          callee && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
+            ? callee.expression
+            : undefined
+        const exprs: TS.Expression[] = []
+        const fns: TS.FunctionLikeDeclaration[] = []
+        let tainted = false
+        for (const fn of resolveFns(cur.expression, new Set())) {
+          withThisBinding(recv, () => {
+            withParamBindings(
+              fn,
+              cur.arguments,
+              () => {
+                for (const ret of fnReturnExprs(fn)) {
+                  const sub = resolvePropMembers(ret, key, seen)
+                  exprs.push(...sub.exprs)
+                  fns.push(...sub.fns)
+                  tainted ||= sub.tainted
+                }
+              },
+              seen,
+            )
           })
         }
         return { exprs, fns, tainted }
@@ -1196,13 +1469,24 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       let tainted = false
       const chain = accessChainOf(cur)
       if (chain) {
-        const muts = chainPropMutations(cur.getSourceFile(), chain.root, chain.path, key, seen)
-        exprs.push(...muts.exprs)
-        fns.push(...muts.fns)
-        tainted ||= muts.tainted
+        const files = new Set<TS.SourceFile>([cur.getSourceFile()])
+        const declFile = (chain.root.valueDeclaration ?? chain.root.declarations?.[0])?.getSourceFile()
+        if (declFile) files.add(declFile)
+        for (const file of files) {
+          const muts = chainPropMutations(file, chain.root, chain.path, key, seen)
+          exprs.push(...muts.exprs)
+          fns.push(...muts.fns)
+          tainted ||= muts.tainted
+        }
       }
       if (ts.isIdentifier(cur)) {
         const sym = resolveAlias(env, symbolOfExpr(env, cur))
+        if (sym && restParamBindings.has(sym)) {
+          const rest = restParamBindings.get(sym)!
+          const idx = /^\d+$/.test(key) ? Number(key) : -1
+          if (idx >= 0 && idx < rest.length) return { exprs: [rest[idx]!], fns: [], tainted: false }
+          return EMPTY_MEMBERS
+        }
         const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
         if (decl && ts.isModuleDeclaration(decl)) {
           return resolveDeclMembers(checker.getTypeAtLocation(cur).getProperty(key), seen)
@@ -1213,6 +1497,11 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
         const declRes = resolveDeclMembers(symbolOfExpr(env, cur), seen)
         tainted ||= declRes.tainted
         for (const target of declRes.exprs) {
+          const targetProp = checker.getTypeAtLocation(target).getProperty(key)
+          if (targetProp) {
+            const step = netBrandStep(env, checker.getTypeOfSymbol(targetProp), library)
+            if (step.tagged && !step.net) return { exprs: [], fns: [], tainted: true }
+          }
           const sub = resolvePropMembers(target, key, seen)
           exprs.push(...sub.exprs)
           fns.push(...sub.fns)
@@ -1232,6 +1521,11 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
           const parentRes = resolvePropMembers(cur.expression, subKey, seen)
           tainted ||= parentRes.tainted
           for (const target of parentRes.exprs) {
+            const targetProp = checker.getTypeAtLocation(target).getProperty(key)
+            if (targetProp) {
+              const step = netBrandStep(env, checker.getTypeOfSymbol(targetProp), library)
+              if (step.tagged && !step.net) return { exprs: [], fns: [], tainted: true }
+            }
             const sub = resolvePropMembers(target, key, seen)
             exprs.push(...sub.exprs)
             fns.push(...sub.fns)
@@ -1262,10 +1556,22 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       }
     }
     if (ts.isCallExpression(cur)) {
+      const callee = unwrapCast(cur.expression)
+      const recv =
+        callee && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
+          ? callee.expression
+          : undefined
       const out: TS.FunctionLikeDeclaration[] = []
       for (const fn of resolveFns(cur.expression, seen)) {
-        withParamBindings(fn, cur.arguments, () => {
-          for (const ret of fnReturnExprs(fn)) out.push(...resolveFns(ret, seen))
+        withThisBinding(recv, () => {
+          withParamBindings(
+            fn,
+            cur.arguments,
+            () => {
+              for (const ret of fnReturnExprs(fn)) out.push(...resolveFns(ret, seen))
+            },
+            seen,
+          )
         })
       }
       return out
@@ -1292,11 +1598,11 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     seen.add(cur)
     const ownStep = checkStep(cur)
     if (ownStep.tagged && !ownStep.net) return true
-    // An inline `as` or `<T>` cast that claims a net brand different from (or absent on) the underlying expression
-    // must not manufacture or switch peer identity.
+    // An inline `as` or `<T>` cast that claims a net brand with different (or absent) peer identity than the
+    // underlying expression must not manufacture or switch peer identity.
     if (expr && hasTypeCast(expr)) {
       const outerStep = checkStep(expr)
-      if (outerStep.net && ownStep.net !== outerStep.net) return true
+      if (outerStep.net && (!ownStep.net || !samePeerSet(ownStep.net, outerStep.net))) return true
     }
     if (ts.isConditionalExpression(cur)) {
       return overwrittenCall(cur.whenTrue, seen) || overwrittenCall(cur.whenFalse, seen)
@@ -1313,10 +1619,19 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     if (ts.isCallExpression(cur)) {
       const callee = unwrapCast(cur.expression)
       if (!callee) return false
+      if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'at') {
+        const recvType = checker.getTypeAtLocation(callee.expression)
+        if (real(env, recvType).some((m) => checker.isArrayType(m) || checker.isTupleType(m))) {
+          const elems = resolveArrayAt(callee.expression, cur.arguments[0], seen)
+          if (elems.tainted || elems.exprs.some((e) => overwrittenCall(e, seen))) return true
+        }
+      }
       if (overwrittenCall(cur.expression, seen)) return true
+      const recv =
+        ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? callee.expression : undefined
       for (const fn of resolveFns(callee, new Set())) {
-        const hit = withParamBindings(fn, cur.arguments, () =>
-          fnReturnExprs(fn).some((ret) => overwrittenCall(ret, seen)),
+        const hit = withThisBinding(recv, () =>
+          withParamBindings(fn, cur.arguments, () => fnReturnExprs(fn).some((ret) => overwrittenCall(ret, seen)), seen),
         )
         if (hit) return true
       }
