@@ -4290,6 +4290,133 @@ export const defineNet = <N extends Net>() => ({ state, extra: __kit.build<N>(),
     ),
     propAssignAsCast.join('; '),
   )
+
+  // R15-1: conditional rest tuple, union-with-conditional rest tuple, rest array param, and conditional rest-tuple handler scope
+  const condRestTupleState = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        'export const state = <S = {}>() => <D extends Typed<S>>(...args: S extends { readonly __rareR151a: true } ? [def: D & { readonly sneakyCondRest?: () => void }] : [def: D]) => args[0]',
+      )
+      .replace(
+        'readonly on?: unknown',
+        'readonly on?: Record<string, (...args: S extends { readonly __rareR151d: true } ? [e: unknown, s: Scope & { readonly sneakyCondRestVerb: () => void }] : [e: unknown, s: Scope]) => void>',
+      ),
+  })
+  for (const expected of [
+    "door form 'sneakyCondRest' (on state()/NetDefiner in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyCondRestVerb'",
+  ]) {
+    ok(
+      condRestTupleState.some((p) => p.includes(expected)),
+      `missing "${expected}": ${condRestTupleState.join('; ')}`,
+    )
+  }
+
+  const unionCondRestTupleState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(...args: [def: D] | [def: D & (S extends { readonly __rareR151b: true } ? { readonly sneakyUnionCondRest?: () => void } : {})]) => args[0]',
+    ),
+  })
+  ok(
+    unionCondRestTupleState.some((p) =>
+      p.includes("door form 'sneakyUnionCondRest' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    unionCondRestTupleState.join('; '),
+  )
+
+  const restArrayState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(...args: readonly (D & (S extends { readonly __rareR151c: true } ? { readonly sneakyRestArr?: () => void } : {}))[]) => args[0]',
+    ),
+  })
+  ok(
+    restArrayState.some((p) =>
+      p.includes("door form 'sneakyRestArr' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    restArrayState.join('; '),
+  )
+
+  // R15-2: numeric-literal indexing (`Pair<S>[0]`, `Table<S>[0]`) keeps index precision without leaking sibling elements/properties
+  const numericIdxPrecision = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type Pair<S> = readonly [S extends { readonly __rareR152: true } ? { readonly sneakyIdx0?: () => void } : {}, { readonly notAFormIdx1: number }]
+type NumTable<S> = { readonly 0: S extends { readonly __rareR152: true } ? { readonly sneakyObjIdx0?: () => void } : {}; readonly 1: { readonly notAFormObj: number } }
+type ArrIdx0<S> = (readonly (S extends { readonly __rareR152: true } ? { readonly sneakyArrIdx0?: () => void } : {})[])[0]
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & Pair<S>[0] & NumTable<S>[0] & ArrIdx0<S>'),
+  })
+  for (const expected of [
+    "door form 'sneakyIdx0' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyObjIdx0' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyArrIdx0' (on Typed in door/index.ts) has no row",
+  ]) {
+    ok(
+      numericIdxPrecision.some((p) => p.includes(expected)),
+      `missing "${expected}": ${numericIdxPrecision.join('; ')}`,
+    )
+  }
+  ok(
+    !numericIdxPrecision.some((p) => p.includes('notAFormIdx1') || p.includes('notAFormObj')),
+    `sibling numeric index should not leak as door form: ${numericIdxPrecision.join('; ')}`,
+  )
+
+  // R15-3: chained factory calls (`makeFactory()()`, `makeNet()()`) and element-access expressions (`kit['build']()`, `kit['state']`)
+  const chainedAndElementAccess = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `const kitState = {
+  state: <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR153d: true } ? { readonly sneakyKitBracket?: () => void } : {})) => def,
+  build: <N>() => <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR153c: true } ? { readonly sneakyElemCall?: () => void } : unknown)) => def,
+}
+export const state = kitState['state']`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+const makeFactory = <N>() => () => <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR153a: true } ? { readonly sneakyChainedCall?: () => void } : unknown)) => def
+const makeNet = <N>() => () => ({
+  state,
+  extra1: makeFactory<N>()(),
+  extra2: kitState['build']<N>(),
+  extra3: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR153b: true } ? { readonly sneakyChainedNet?: () => void } : unknown)) => def,
+  define: (_name: string) => state,
+})
+export const defineNet = <N extends Net>() => makeNet<N>()()`,
+      ),
+  })
+  for (const key of ['sneakyKitBracket', 'sneakyElemCall', 'sneakyChainedCall', 'sneakyChainedNet']) {
+    ok(
+      chainedAndElementAccess.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${chainedAndElementAccess.join('; ')}`,
+    )
+  }
+
+  // R15-4: function-local type alias wrapping `typeof localVal` with captured outer generic conditional
+  const localTypeofAlias = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `export function state<S = {}>() {
+  const localVal = {} as S extends { readonly __rareR154: true } ? { readonly sneakyLocalTypeof?: () => void } : {}
+  type Wrap = typeof localVal
+  return <D extends Typed<S>>(def: D & Wrap) => def
+}`,
+    ),
+  })
+  ok(
+    localTypeofAlias.some((p) =>
+      p.includes("door form 'sneakyLocalTypeof' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    localTypeofAlias.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
