@@ -244,7 +244,10 @@ export const second = state<{ data: { m: number } }>()({ data: { m: 2 } })
         return { holds: handed[at]!.getProperty('signal') ? 'outside' : 'step', scope: at }
       }
       const typed = declared('Typed', forms)
-      const fromDoor = typed.getProperties().filter((key) => !def.getProperty(key.name))
+      const refusedSymbol = declared('Refused', forms).symbol
+      const isRefused = (type: TS.Type): boolean =>
+        refusedSymbol !== undefined && (type.symbol === refusedSymbol || type.aliasSymbol === refusedSymbol)
+      const fromDoor = typed.getProperties().filter((key) => !def.getProperty(key.name) && !isRefused(typeOf(key)))
       ok(fromDoor.length, 'the door takes keys the contract has not')
       const derived = Object.fromEntries([
         ...def.getProperties().map((key) => [key.name, holdsOf(key.name, typeOf(key))] as const),

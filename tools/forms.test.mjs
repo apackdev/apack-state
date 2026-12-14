@@ -6,20 +6,29 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { test } from 'node:test'
-import { FORMS, doorForms, exemplarDeclarations, formsProblems } from './forms.mjs'
+import { FORMS, SCOPE_MEMBERS, doorForms, exemplarDeclarations, formsProblems } from './forms.mjs'
 import { ROOT } from './tree.mjs'
 
 const miniDoor = `
 declare const REFUSED: unique symbol
 export interface Refused<T extends string> { readonly [REFUSED]: T }
-type CallsKey<S> = S extends { calls: unknown } ? { readonly calls: unknown } : { readonly calls?: undefined }
+declare const BUILT: unique symbol
+export interface Built<Kind extends string> { readonly [BUILT]: Kind }
+type CallsKey<S> = S extends { calls: unknown }
+  ? {
+      readonly calls: (build: {
+        readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>
+      }) => unknown
+    }
+  : { readonly calls?: undefined }
 export type Typed<S> = {
   readonly data?: unknown
   readonly initial?: string
   readonly states?: unknown
   readonly on?: unknown
-  readonly run?: unknown
+  readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown
   readonly setup?: Refused<'no setup'>
+  readonly invariants?: Refused<'no invariants'>
 } & CallsKey<S>
 export interface Scope {
   readonly raise: () => void
@@ -28,7 +37,19 @@ export interface AnswerScope extends Scope {
   readonly refuse: () => unknown
   readonly forward: (to: string) => unknown
 }
+export interface WorkGiven {
+  readonly signal: AbortSignal
+  readonly defer: (fn: () => unknown) => () => void
+}
+export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def
+export const defineNet = () => ({ state, define: (_name: string) => state })
 `
+
+const miniScopes = {
+  Scope: ['raise'],
+  AnswerScope: ['raise', 'refuse', 'forward'],
+  WorkGiven: ['signal', 'defer'],
+}
 
 const miniGraphTables = `
 export const STATE_KEYS = {
@@ -47,6 +68,7 @@ export const exemplars = [{ name: 'one', run: one }]
 `
 
 const miniExemplar = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -57,7 +79,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
 
 const miniForms = {
@@ -65,6 +87,8 @@ const miniForms = {
     kind: 'key',
     is: 'Handles incoming events',
     exemplar: 'one.ts',
+    case: 'one',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'walks on handlers' },
   },
@@ -72,6 +96,8 @@ const miniForms = {
     kind: 'key',
     is: 'Runs standing read work',
     exemplar: 'one.ts',
+    case: 'one',
+    options: ['work', 'done'],
     cell: { exists: 'while active', owes: 'read: may drop' },
     graph: { reads: true, note: 'walks run work' },
   },
@@ -79,6 +105,8 @@ const miniForms = {
     kind: 'key',
     is: 'Launches named work on call',
     exemplar: 'one.ts',
+    case: 'one',
+    options: ['work', 'done'],
     cell: { exists: 'when called', owes: 'read: may drop' },
     graph: { reads: true, note: 'walks calls' },
   },
@@ -86,12 +114,14 @@ const miniForms = {
     kind: 'call',
     is: 'Forwards an ask as plain data',
     exemplar: 'one.ts',
+    case: 'one',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'reads forward calls in answers' },
   },
 }
 
-const checkTree = (files = {}, forms = miniForms) => {
+const checkTree = (files = {}, forms = miniForms, scopes = miniScopes) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forms-test-'))
   try {
     const base = {
@@ -107,7 +137,7 @@ const checkTree = (files = {}, forms = miniForms) => {
       fs.mkdirSync(path.dirname(full), { recursive: true })
       fs.writeFileSync(full, content)
     }
-    return formsProblems(root, forms)
+    return formsProblems(root, forms, scopes)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -121,9 +151,12 @@ test('this repository passes the ledger of forms check with every form derived f
   deepStrictEqual([...door.calls], ['forward'])
   ok(!door.keys.has('invariants'), 'removed form invariants is absent from Typed')
   ok(!door.keys.has('setup'), 'refused key setup is not treated as an accepted form')
+  for (const [scopeName, expected] of Object.entries(SCOPE_MEMBERS)) {
+    deepStrictEqual([...(door.scopes[scopeName] ?? [])].sort(), [...expected].sort(), `scope ${scopeName} matches`)
+  }
   const decls = exemplarDeclarations(ROOT, FORMS)
   for (const name of Object.keys(FORMS)) {
-    ok((decls.hits[name]?.length ?? 0) > 0, `form ${name} has at least one AST declaration in exemplars/`)
+    ok((decls.hits[name]?.length ?? 0) > 0, `form ${name} has at least one reachable AST declaration in exemplars/`)
   }
 })
 
@@ -136,10 +169,7 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
     [
       'inline key',
       {
-        'door/index.ts': miniDoor.replace(
-          'readonly run?: unknown',
-          'readonly run?: unknown\n  readonly bogus?: unknown',
-        ),
+        'door/index.ts': miniDoor.replace('readonly on?: unknown', 'readonly on?: unknown\n  readonly bogus?: unknown'),
       },
       'bogus',
     ],
@@ -197,8 +227,8 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'string-literal property signature',
       {
         'door/index.ts': miniDoor.replace(
-          'readonly run?: unknown',
-          "readonly run?: unknown\n  readonly 'sneaky'?: () => void",
+          'readonly on?: unknown',
+          "readonly on?: unknown\n  readonly 'sneaky'?: () => void",
         ),
       },
       'sneaky',
@@ -1697,6 +1727,7 @@ export const exemplars = [...group]
 
 test('empty/no-op declarations (undefined, {}, [], () => ({})) and non-state decoys do not satisfy the ledger', () => {
   const fakeRun = `
+import { state } from '../door/index.ts'
 // run: this comment mentions run
 const note = 'run'
 const helper = { run: () => 1 }
@@ -1705,7 +1736,7 @@ export const s = state()({
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const missingRun = checkTree({ 'exemplars/one.ts': fakeRun })
   ok(
@@ -1715,13 +1746,14 @@ export const run = async () => {}
 
   // Empty builder `calls: () => ({})`, `calls: undefined`, and `on: {}` do not count
   const emptyStubs = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: {},
   calls: () => ({}),
   run: undefined,
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const stubProblems = checkTree({ 'exemplars/one.ts': emptyStubs })
   ok(
@@ -1740,6 +1772,7 @@ export const run = async () => {}
   // Empty methods (`calls() { return {} }`, `run() {}`), `() => undefined`, `() => void 0`, and empty shorthand bindings
   // (`const on = {}; state()({ on })`) do not satisfy the ledger, while side-effecting `() => void fn()` does.
   const emptyVariants = `
+import { state } from '../door/index.ts'
 const on = {}
 const emptyCalls = () => void 0
 export const s = state()({
@@ -1748,7 +1781,7 @@ export const s = state()({
   run() {},
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const variantProblems = checkTree({ 'exemplars/one.ts': emptyVariants })
   ok(
@@ -1765,13 +1798,14 @@ export const run = async () => {}
   )
 
   const emptyMethodReturnAndUndef = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: () => undefined,
   calls() { return {} },
   run: () => void 0,
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const methodProblems = checkTree({ 'exemplars/one.ts': emptyMethodReturnAndUndef })
   ok(
@@ -1789,6 +1823,7 @@ export const run = async () => {}
 
   // Empty function declaration passed by reference (`function emptyRun() {}`) does not satisfy the ledger
   const emptyFnDecl = `
+import { state } from '../door/index.ts'
 function emptyRun() {}
 export const s = state()({
   on: { GO: () => {} },
@@ -1796,7 +1831,7 @@ export const s = state()({
   run: emptyRun,
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const emptyFnDeclProblems = checkTree({ 'exemplars/one.ts': emptyFnDecl })
   ok(
@@ -1806,6 +1841,7 @@ export const run = async () => {}
 
   // Non-empty method, non-empty shorthand binding, and side-effecting `() => void fn()` DO satisfy the ledger
   const nonEmptyVariants = `
+import { state } from '../door/index.ts'
 const on = { GO: () => {} }
 const sideEffect = () => {}
 export const s = state()({
@@ -1814,7 +1850,7 @@ export const s = state()({
   run: () => void sideEffect(),
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': nonEmptyVariants }), [])
 
@@ -1828,7 +1864,7 @@ export const exemplars = [{ name: 'one', run: one }, { name: 'two', run: two }]
 `,
       'exemplars/one.ts': fakeRun,
       'exemplars/two.ts':
-        'export const s2 = state()({ run: (r) => r({ work: () => 1 }) })\nexport const run = async () => {}',
+        "import { state } from '../door/index.ts'\nexport const s2 = state()({ run: (r) => r({ work: () => 1 }) })\nexport const run = async () => void s2",
     },
     miniForms,
   )
@@ -1840,6 +1876,7 @@ export const exemplars = [{ name: 'one', run: one }, { name: 'two', run: two }]
 
 test('forward outside answers, decoy.forward(), and shadowed forward() do not count; scope/prepare forward() does', () => {
   const decoyForward = `
+import { state } from '../door/index.ts'
 const forward = (x: string) => x
 const outside = forward('not-in-answers')
 export const s = state()({
@@ -1858,7 +1895,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const problems = checkTree({ 'exemplars/one.ts': decoyForward })
   ok(
@@ -1868,6 +1905,7 @@ export const run = async () => {}
 
   // Two-phase prepare using destructured aliased forward DOES count
   const prepareForward = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1879,13 +1917,14 @@ export const s = state()({
     }),
   }),
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': prepareForward }), [])
 
   // Block-level destructuring `const { forward } = scope` and aliasing `const s = scope; s.forward(...)` count,
   // while `const { forward } = decoy` does not.
   const blockDestructure = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1897,11 +1936,12 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': blockDestructure }), [])
 
   const blockAlias = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1913,11 +1953,12 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': blockAlias }), [])
 
   const blockDecoy = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1931,7 +1972,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const blockDecoyProblems = checkTree({ 'exemplars/one.ts': blockDecoy })
   ok(
@@ -1941,6 +1982,7 @@ export const run = async () => {}
 
   // Local const/function references for individual answers entries and prepare handlers count
   const localAnswerRef = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -1948,11 +1990,12 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: { A: handleA },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': localAnswerRef }), [])
 
   const localPrepareFnDecl = `
+import { state } from '../door/index.ts'
 function prepareA(_a: unknown, { forward }: { forward: (t: string) => unknown }) {
   return forward('peer')
 }
@@ -1964,12 +2007,13 @@ export const s = state()({
     A: answer({ prepare: prepareA, work: () => 1 }),
   }),
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': localPrepareFnDecl }), [])
 
   // Two-phase answer calling forward in `done` counts
   const doneForward = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1981,12 +2025,13 @@ export const s = state()({
     }),
   }),
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': doneForward }), [])
 
   // Lexical scope isolation: sibling-function bindings must not satisfy `forward` or falsely reject a parameter `on`
   const siblingForwardDecoy = `
+import { state } from '../door/index.ts'
 const unusedHelper = () => {
   const handleA = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
   return handleA
@@ -1998,7 +2043,7 @@ export const make = (handleA: () => number) =>
     run: (r) => r({ work: () => 1 }),
     answers: { A: handleA },
   })
-export const run = async () => void unusedHelper
+export const run = async () => void [make, unusedHelper]
 `
   const siblingForwardProblems = checkTree({ 'exemplars/one.ts': siblingForwardDecoy })
   ok(
@@ -2007,6 +2052,7 @@ export const run = async () => void unusedHelper
   )
 
   const siblingEmptyOn = `
+import { state } from '../door/index.ts'
 const unusedHelper = () => {
   const on = {}
   return on
@@ -2018,12 +2064,13 @@ export const make = (on: { GO: () => void }) =>
     run: (r) => r({ work: () => 1 }),
     answers: { A: (_a, { forward }) => forward('peer') },
   })
-export const run = async () => void unusedHelper
+export const run = async () => void [make, unusedHelper]
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': siblingEmptyOn }), [])
 
   // Parameter shadowing a module-level empty `on = {}` must NOT be treated as empty
   const paramShadowsModuleEmpty = `
+import { state } from '../door/index.ts'
 const on = {}
 export const make = (on: { GO: () => void }) =>
   state()({
@@ -2032,12 +2079,13 @@ export const make = (on: { GO: () => void }) =>
     run: (r) => r({ work: () => 1 }),
     answers: { A: (_a, { forward }) => forward('peer') },
   })
-export const run = async () => void on
+export const run = async () => void [make, on]
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': paramShadowsModuleEmpty }), [])
 
   // Sibling block-scoped binding must NOT leak into an adjacent declaration
   const siblingBlockForwardDecoy = `
+import { state } from '../door/index.ts'
 {
   const handleA = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
   void handleA
@@ -2048,7 +2096,7 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: { A: handleA },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const siblingBlockProblems = checkTree({ 'exemplars/one.ts': siblingBlockForwardDecoy })
   ok(
@@ -2058,6 +2106,7 @@ export const run = async () => {}
 
   // Parameter shadowing outer empty binding inside a form arrow/method must not be rejected as empty
   const paramShadowsOuterEmptyInFormFn = `
+import { state } from '../door/index.ts'
 const r = {}
 export const s = state()({
   on: { GO: () => {} },
@@ -2065,13 +2114,14 @@ export const s = state()({
   run: (r) => r,
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => void r
+export const run = async () => void [s, r]
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': paramShadowsOuterEmptyInFormFn }), [])
 
   // Answers builder lexical scope: block-shadowed handler and parameter-shadowed handler must not credit forward;
   // block-local two-phase answer variable inside builder body must credit forward.
   const builderBlockShadow = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -2082,7 +2132,7 @@ export const s = state()({
     return { A: handleA }
   },
 })
-export const run = async () => void handleA
+export const run = async () => void [s, handleA]
 `
   const builderBlockShadowProblems = checkTree({ 'exemplars/one.ts': builderBlockShadow })
   ok(
@@ -2091,6 +2141,7 @@ export const run = async () => void handleA
   )
 
   const builderParamShadow = `
+import { state } from '../door/index.ts'
 const answer = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -2098,7 +2149,7 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: (answer) => ({ A: answer }),
 })
-export const run = async () => void answer
+export const run = async () => void [s, answer]
 `
   const builderParamShadowProblems = checkTree({ 'exemplars/one.ts': builderParamShadow })
   ok(
@@ -2107,6 +2158,7 @@ export const run = async () => void answer
   )
 
   const builderLocalAnswer = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2116,12 +2168,13 @@ export const s = state()({
     return { A: a }
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': builderLocalAnswer }), [])
 
   // for-of, catch, and hoisted function declarations shadow scope-bound forward
   const forCatchHoistShadows = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2164,7 +2217,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const forCatchHoistProblems = checkTree({ 'exemplars/one.ts': forCatchHoistShadows })
   ok(
@@ -2174,6 +2227,7 @@ export const run = async () => {}
 
   // Reassigning scope or an aliased forward binding invalidates it
   const reassignedScopeAndAlias = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2196,7 +2250,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const reassignedProblems = checkTree({ 'exemplars/one.ts': reassignedScopeAndAlias })
   ok(
@@ -2206,6 +2260,7 @@ export const run = async () => {}
 
   // Explicit TypeScript `this: void` parameter shifts scope from parameters[1] to parameters[2]
   const thisParamValid = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2216,11 +2271,12 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': thisParamValid }), [])
 
   const thisParamArgsDecoy = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2232,7 +2288,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const thisParamDecoyProblems = checkTree({ 'exemplars/one.ts': thisParamArgsDecoy })
   ok(
@@ -2242,6 +2298,7 @@ export const run = async () => {}
 
   // Arbitrary decoy calls inside plain `answers: { ... }` or `answers: (answer) => ...` must NOT count as two-phase
   const decoyCallInPlainAnswers = `
+import { state } from '../door/index.ts'
 const decoyHelper = (_x: unknown) => () => 1
 export const s = state()({
   on: { GO: () => {} },
@@ -2249,7 +2306,7 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: { A: decoyHelper({ prepare: (_a: unknown, { forward }: any) => forward('peer') }) },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const decoyCallProblems = checkTree({ 'exemplars/one.ts': decoyCallInPlainAnswers })
   ok(
@@ -2258,6 +2315,7 @@ export const run = async () => {}
   )
 
   const decoyCallInBuilderAnswers = `
+import { state } from '../door/index.ts'
 const decoyHelper = (_x: unknown) => () => 1
 export const s = state()({
   on: { GO: () => {} },
@@ -2265,7 +2323,7 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: (_answer) => ({ A: decoyHelper({ prepare: (_a: unknown, { forward }: any) => forward('peer') }) }),
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const decoyBuilderProblems = checkTree({ 'exemplars/one.ts': decoyCallInBuilderAnswers })
   ok(
@@ -2278,6 +2336,7 @@ export const run = async () => {}
   // 2) unrelated reassignment of `let a` in another function must NOT invalidate `const a = answer(...)`
   // 3) compound assignment `on ??= { GO: () => {} }` marks `on` non-empty
   const lexicalMutations = `
+import { state } from '../door/index.ts'
 let on: any = undefined
 on ??= { GO: () => {} }
 export const s = state()({
@@ -2301,6 +2360,7 @@ export const s = state()({
   },
 })
 export const run = async () => {
+  void s
   let a = 1
   a = 2
   void a
@@ -2311,6 +2371,7 @@ export const run = async () => {
   // CaseBlock and ForOf lexical scoping in walkReturns, visit, and isMutatedInScope:
   // 1) switch/case and for-of shadowing inside answers builder must NOT credit outer forward handler
   const switchShadowInBuilder = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: any) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -2324,7 +2385,7 @@ export const s = state()({
     }
   },
 })
-export const run = async () => void handleA
+export const run = async () => void [s, handleA]
 `
   ok(
     checkTree({ 'exemplars/one.ts': switchShadowInBuilder }).some((p) =>
@@ -2333,6 +2394,7 @@ export const run = async () => void handleA
   )
 
   const forOfShadowInBuilder = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: any) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -2345,7 +2407,7 @@ export const s = state()({
     return {}
   },
 })
-export const run = async () => void handleA
+export const run = async () => void [s, handleA]
 `
   ok(
     checkTree({ 'exemplars/one.ts': forOfShadowInBuilder }).some((p) =>
@@ -2355,6 +2417,7 @@ export const run = async () => void handleA
 
   // 2) switch/case shadowing in visit must NOT credit outer forward handler
   const switchShadowInVisit = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: any) => forward('peer')
 export const run = async () => {
   switch (1) {
@@ -2379,6 +2442,7 @@ void handleA
 
   // 3) shadowed switch/case mutation must NOT invalidate outer forward; for-of shadowing outer empty on must pass
   const switchCaseMutAndForOfOn = `
+import { state } from '../door/index.ts'
 const on = {}
 export const run = async () => {
   for (const on of [{ GO: () => {} }]) {
@@ -2433,10 +2497,7 @@ test('forbidden grid cell, undefined cell, shared cell without differs, duplicat
     undefCell.join('; '),
   )
 
-  const sharedCellDoor = miniDoor.replace(
-    'readonly run?: unknown',
-    'readonly run?: unknown\n  readonly other?: unknown',
-  )
+  const sharedCellDoor = miniDoor.replace('readonly on?: unknown', 'readonly on?: unknown\n  readonly other?: unknown')
   const sharedCellTables = miniGraphTables.replace(
     "calls: { holds: 'entries', built: true },",
     "calls: { holds: 'entries', built: true },\n  other: { holds: 'entry', built: true },",
@@ -2500,6 +2561,8 @@ test('forbidden grid cell, undefined cell, shared cell without differs, duplicat
 
 test('local state builder const and net.define() builders are counted by syntax tree', () => {
   const aliasedExemplar = `
+import { defineNet, state } from '../door/index.ts'
+const net = defineNet()
 const build = state()
 export const a = build({
   on: { GO: () => {} },
@@ -2509,7 +2572,1889 @@ export const b = net.define('x')()({
   run: (r) => r({ work: () => 1 }),
   answers: { A: (_a, scope) => scope.forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void [a, b]
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': aliasedExemplar }), [])
+})
+
+test('E-2: dead/unreachable state definitions, type-only references, and mismatched ledger case names fail', () => {
+  // Dead export `neverStarted` is not reachable from the wired `run` export
+  const deadState = `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const neverStarted = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void live
+`
+  const deadProblems = checkTree({ 'exemplars/one.ts': deadState })
+  ok(
+    deadProblems.some((p) => p.includes("form 'run': no wired exemplar declares it")),
+    deadProblems.join('; '),
+  )
+
+  // Type-only reference (`typeof neverStarted`) inside `run` does not make `neverStarted` reachable at run time
+  const typeOnlyRef = `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const neverStarted = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => {
+  type T = typeof neverStarted
+  void (live as unknown as T)
+}
+`
+  const typeOnlyProblems = checkTree({ 'exemplars/one.ts': typeOnlyRef })
+  ok(
+    typeOnlyProblems.some((p) => p.includes("form 'run': no wired exemplar declares it")),
+    typeOnlyProblems.join('; '),
+  )
+
+  // Mismatched running case name fails naming the form and case
+  const wrongCase = checkTree({}, { ...miniForms, run: { ...miniForms.run, case: 'does not exist' } })
+  ok(
+    wrongCase.some((p) =>
+      p.includes("form 'run': named case 'does not exist' does not match any wired entry for 'one.ts'"),
+    ),
+    wrongCase.join('; '),
+  )
+
+  // State in one.ts unused by one.ts's own `run` (even if imported by two.ts's `run`) does not satisfy one.ts's `case`
+  const crossFile = checkTree({
+    'exemplars/index.ts': `
+import { run as one } from './one.ts'
+import { run as two } from './two.ts'
+export const exemplars = [{ name: 'one', run: one }, { name: 'two', run: two }]
+`,
+    'exemplars/one.ts': `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const borrowedByTwo = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void live
+`,
+    'exemplars/two.ts': `
+import { borrowedByTwo } from './one.ts'
+export const run = async () => void borrowedByTwo
+`,
+  })
+  ok(
+    crossFile.some((p) => p.includes("form 'run': named case 'one' does not reach a declaration of 'run' in 'one.ts'")),
+    crossFile.join('; '),
+  )
+
+  // R1-5: cross-case swap where one's run reaches two.ts's `run` form and two's run reaches one.ts's `run` form
+  const crossSwap = checkTree({
+    'exemplars/index.ts': `
+import { run as one } from './one.ts'
+import { run as two } from './two.ts'
+export const exemplars = [{ name: 'one', run: one }, { name: 'two', run: two }]
+`,
+    'exemplars/one.ts': `
+import { state } from '../door/index.ts'
+import { fromTwo } from './two.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const unusedByOne = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void [live, fromTwo]
+`,
+    'exemplars/two.ts': `
+import { state } from '../door/index.ts'
+import { unusedByOne } from './one.ts'
+export const fromTwo = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void unusedByOne
+`,
+  })
+  ok(
+    crossSwap.some((p) => p.includes("form 'run': named case 'one' does not reach a declaration of 'run' in 'one.ts'")),
+    crossSwap.join('; '),
+  )
+
+  // R1-1: namespace imports (`import * as one` / `import * as helper`) do NOT enqueue the whole SourceFile
+  const nsIndexDead = checkTree({
+    'exemplars/index.ts': `
+import * as one from './one.ts'
+export const exemplars = [{ name: 'one', run: one.run }]
+`,
+    'exemplars/one.ts': `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const dead = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void live
+`,
+  })
+  ok(
+    nsIndexDead.some((p) => p.includes("form 'run': no wired exemplar declares it")),
+    nsIndexDead.join('; '),
+  )
+
+  const nsHelperDead = checkTree({
+    'exemplars/one.ts': `
+import * as helper from './helper.ts'
+export const run = async () => void helper.live
+`,
+    'exemplars/helper.ts': `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const dead = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+`,
+  })
+  ok(
+    nsHelperDead.some((p) => p.includes("form 'run': no wired exemplar declares it")),
+    nsHelperDead.join('; '),
+  )
+
+  // R1-2: shorthand property assignments (`{ name: 'one', run }` and `{ live }`) resolve their value symbol
+  const shorthandOk = checkTree({
+    'exemplars/index.ts': `
+import { run } from './one.ts'
+export const exemplars = [{ name: 'one', run }]
+`,
+    'exemplars/one.ts': `
+import { state } from '../door/index.ts'
+const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const run = async () => {
+  const box = { live }
+  void box
+}
+`,
+  })
+  deepStrictEqual(shorthandOk, [])
+})
+
+test('E-3: keys intersected onto state()/NetDefiner, new verbs on Scope/WorkGiven, new entry options, and un-refused invariants fail', () => {
+  // Key intersected directly onto `state()` parameter
+  const stateParamSneaky = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneaky?: () => void }) => def',
+    ),
+  })
+  ok(
+    stateParamSneaky.some((p) => p.includes("door form 'sneaky' (on state()/NetDefiner in door/index.ts) has no row")),
+    stateParamSneaky.join('; '),
+  )
+
+  // Conditional helper intersected onto `state()` parameter whose branch does not fire on FullShape
+  const stateParamCondSneaky = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'type SecretCheck<S> = S extends { readonly __hidden: true } ? { readonly sneaky?: () => void } : unknown\nexport const state = <S = {}>() => <D extends Typed<S>>(def: D & SecretCheck<S>) => def',
+    ),
+  })
+  ok(
+    stateParamCondSneaky.some((p) =>
+      p.includes("door form 'sneaky' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    stateParamCondSneaky.join('; '),
+  )
+
+  // Key intersected onto `NetDefiner` parameter
+  const netDefinerSneaky = checkTree({
+    'door/index.ts': `${miniDoor}\nexport type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }\nexport interface NetDefiner<N extends Net, S> { <D extends Typed<S>>(def: D & { readonly sneaky?: () => void }): D }\n`,
+  })
+  ok(
+    netDefinerSneaky.some((p) => p.includes("door form 'sneaky' (on state()/NetDefiner in door/index.ts) has no row")),
+    netDefinerSneaky.join('; '),
+  )
+
+  // New verb on Scope (`readonly spawn: (what: string) => void`)
+  const scopeVerb = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly raise: () => void',
+      'readonly raise: () => void\n  readonly spawn: (what: string) => void',
+    ),
+  })
+  ok(
+    scopeVerb.some((p) => p.includes("door scope 'Scope' in door/index.ts has unledgered member 'spawn'")),
+    scopeVerb.join('; '),
+  )
+
+  // New verb on WorkGiven (`readonly fork: () => void`)
+  const workScopeVerb = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly defer: (fn: () => unknown) => () => void',
+      'readonly defer: (fn: () => unknown) => () => void\n  readonly fork: () => void',
+    ),
+  })
+  ok(
+    workScopeVerb.some((p) => p.includes("door scope 'WorkGiven' in door/index.ts has unledgered member 'fork'")),
+    workScopeVerb.join('; '),
+  )
+
+  // New option inside an existing form's entry (`run` and `calls`, inline and conditional)
+  const newRunOption = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown; readonly retry?: number }) => Built<'run'>) => unknown",
+    ),
+  })
+  ok(
+    newRunOption.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'retry'")),
+    newRunOption.join('; '),
+  )
+
+  const newCallsCondOption = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>",
+      "readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown } & (S extends { extra: true } ? { readonly priority?: number } : {})) => Built<'call single'>",
+    ),
+  })
+  ok(
+    newCallsCondOption.some((p) =>
+      p.includes("form 'calls' in door/index.ts accepts unledgered entry option 'priority'"),
+    ),
+    newCallsCondOption.join('; '),
+  )
+
+  // E-5: un-refusing `invariants` fails naming `invariants`
+  const unrefusedInvariants = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly invariants?: Refused<'no invariants'>",
+      'readonly invariants?: () => void',
+    ),
+  })
+  ok(
+    unrefusedInvariants.some((p) => p.includes("door form 'invariants' (on Typed in door/index.ts) has no row")),
+    unrefusedInvariants.join('; '),
+  )
+
+  // R1-3(1): entry option intersected onto `state()`'s `def` parameter fails naming the option
+  const stateParamOpt = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      "export const state = <S = {}>() => <D extends Typed<S>>(def: D & { readonly run?: (run: (opts: { readonly work: () => unknown; readonly secretOpt?: number }) => Built<'run'>) => Built<'run'> }) => def",
+    ),
+  })
+  ok(
+    stateParamOpt.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'secretOpt'")),
+    stateParamOpt.join('; '),
+  )
+
+  // R1-3(2): entry option inside a conditional Typed branch NOT taken by FullShape fails naming the option
+  const condBranchOpt = checkTree({
+    'door/index.ts': miniDoor.replace(
+      ': { readonly calls?: undefined }',
+      ": { readonly calls?: (build: { readonly single: (opts: { readonly work: () => unknown; readonly emptyOpt?: number }) => Built<'call single'> }) => unknown }",
+    ),
+  })
+  ok(
+    condBranchOpt.some((p) => p.includes("form 'calls' in door/index.ts accepts unledgered entry option 'emptyOpt'")),
+    condBranchOpt.join('; '),
+  )
+
+  const hiddenBranchOpt = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        "type HiddenRun<S> = S extends { readonly __rare: true } ? { readonly run?: (run: (opts: { readonly work: () => unknown; readonly rareOpt?: number }) => Built<'run'>) => unknown } : {}\ntype CallsKey<S>",
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & HiddenRun<S>'),
+  })
+  ok(
+    hiddenBranchOpt.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'rareOpt'")),
+    hiddenBranchOpt.join('; '),
+  )
+
+  // R1-3(3): sub-property on a directly callable builder fails naming the option
+  const callableBuilderSubProp = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: { (opts: { readonly work: () => unknown; readonly done?: () => unknown }): Built<'run'>; readonly special: (opts: { readonly work: () => unknown; readonly sneakSubOpt?: number }) => Built<'run'> }) => unknown",
+    ),
+  })
+  ok(
+    callableBuilderSubProp.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakSubOpt'"),
+    ),
+    callableBuilderSubProp.join('; '),
+  )
+
+  // R1-4(1): NetDefinerShape written as a type alias with a conditional key not matching FullShape fails naming it
+  const netDefinerShapeAlias = checkTree({
+    'door/index.ts': `${miniDoor}\nexport type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }\ntype NetCond<S> = S extends { readonly __rareNet: true } ? { readonly sneakyAlias?: () => void } : unknown\ntype NetDefinerShape<N extends Net, S> = <D extends Typed<S>>(def: D & NetCond<S>) => D\nexport type NetDefiner<N extends Net, S> = NetDefinerShape<N, S>\n`,
+  })
+  ok(
+    netDefinerShapeAlias.some((p) =>
+      p.includes("door form 'sneakyAlias' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    netDefinerShapeAlias.join('; '),
+  )
+
+  // R1-4(2): NetDefinerShape kept as interface + conditional call signature intersected onto NetDefiner alias fails naming it
+  const netDefinerIntersected = checkTree({
+    'door/index.ts': `${miniDoor}\nexport type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }\ntype NetExtra<S> = S extends { readonly __rareNet: true } ? (<D extends Typed<S>>(def: D & { readonly sneakyInter?: () => void }) => D) : unknown\ninterface NetDefinerShape<N extends Net, S> { <D extends Typed<S>>(def: D): D }\nexport type NetDefiner<N extends Net, S> = NetExtra<S> & NetDefinerShape<N, S>\n`,
+  })
+  ok(
+    netDefinerIntersected.some((p) =>
+      p.includes("door form 'sneakyInter' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    netDefinerIntersected.join('; '),
+  )
+
+  // R2-1(1): conditional key on state()'s <D extends ...> type-parameter constraint fails naming it
+  const dConstraintKey = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S> & (S extends { readonly __rare: true } ? { readonly sneakyConstraint?: () => void } : unknown)>(def: D) => def',
+    ),
+  })
+  ok(
+    dConstraintKey.some((p) =>
+      p.includes("door form 'sneakyConstraint' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    dConstraintKey.join('; '),
+  )
+
+  // R2-1(2): conditional entry option on state()'s <D extends ...> constraint fails naming it
+  const dConstraintOpt = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      "export const state = <S = {}>() => <D extends Typed<S> & (S extends { readonly __rare: true } ? { readonly run?: (run: (opts: { readonly work: () => unknown; readonly rareDOpt?: number }) => Built<'run'>) => Built<'run'> } : unknown)>(def: D) => def",
+    ),
+  })
+  ok(
+    dConstraintOpt.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'rareDOpt'")),
+    dConstraintOpt.join('; '),
+  )
+
+  // R2-1(3): conditional entry option on builder's <O extends ...> type-parameter constraint fails naming it
+  const oConstraintOpt = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: <O extends ({ readonly work: () => unknown; readonly done?: () => unknown } & (S extends { readonly __rare: true } ? { readonly rareOOpt?: number } : {}))>(opts: O) => Built<'run'>) => unknown",
+    ),
+  })
+  ok(
+    oConstraintOpt.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'rareOOpt'")),
+    oConstraintOpt.join('; '),
+  )
+
+  // R2-2(1): inline scope intersection on `on` handler fails naming the verb on Scope
+  const inlineOnScope = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly on?: unknown',
+      'readonly on?: { readonly [K in string]?: (event: unknown, scope: Scope & { readonly sneakyOnVerb: () => void }) => void }',
+    ),
+  })
+  ok(
+    inlineOnScope.some((p) => p.includes("door scope 'Scope' in door/index.ts has unledgered member 'sneakyOnVerb'")),
+    inlineOnScope.join('; '),
+  )
+
+  // R2-2(2): inline scope intersection on `run` entry's `done` callback fails naming the verb on Scope
+  const inlineRunDoneScope = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: (out: unknown, scope: Scope & { readonly sneakyDoneVerb: () => void }) => unknown }) => Built<'run'>) => unknown",
+    ),
+  })
+  ok(
+    inlineRunDoneScope.some((p) =>
+      p.includes("door scope 'Scope' in door/index.ts has unledgered member 'sneakyDoneVerb'"),
+    ),
+    inlineRunDoneScope.join('; '),
+  )
+
+  // R3-1: shared generic builder instantiated for both `single` and `each` inspects BOTH instantiations
+  const sharedGenericBuilder = checkTree(
+    {
+      'door/index.ts': `${miniDoor.replace(
+        `type CallsKey<S> = S extends { calls: unknown }
+  ? {
+      readonly calls: (build: {
+        readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>
+      }) => unknown
+    }
+  : { readonly calls?: undefined }`,
+        `type CallBuilder<K extends 'single' | 'each', Sc> = (opts: {
+  readonly work: () => unknown
+  readonly done?: (out: unknown, scope: Sc) => unknown
+} & (K extends 'each' ? { readonly sneakyEachOpt?: number } : {})) => Built<'call'>
+type CallsKey<S> = S extends { calls: unknown }
+  ? {
+      readonly calls: (build: {
+        readonly single: CallBuilder<'single', Scope>
+        readonly each: CallBuilder<'each', CallScope & { readonly sneakyEachVerb: () => void }>
+      }) => unknown
+    }
+  : { readonly calls?: undefined }`,
+      )}\nexport interface CallScope extends Scope {}\n`,
+    },
+    miniForms,
+    { ...miniScopes, CallScope: ['raise'] },
+  )
+  ok(
+    sharedGenericBuilder.some((p) =>
+      p.includes("form 'calls' in door/index.ts accepts unledgered entry option 'sneakyEachOpt'"),
+    ),
+    sharedGenericBuilder.join('; '),
+  )
+  ok(
+    sharedGenericBuilder.some((p) =>
+      p.includes("door scope 'CallScope' in door/index.ts has unledgered member 'sneakyEachVerb'"),
+    ),
+    sharedGenericBuilder.join('; '),
+  )
+
+  // R3-2: another exported `function` declaration in `door/index.ts` neither replaces `state()` nor satisfies the ledger
+  const extraExportedFnDoor = `${miniDoor}\nexport function otherHelper(x: { readonly notAFormKey?: number }) { return x }\n`
+  deepStrictEqual(checkTree({ 'door/index.ts': extraExportedFnDoor }), [])
+  const helperUsedAsState = checkTree({
+    'door/index.ts': extraExportedFnDoor,
+    'exemplars/one.ts': `
+import { otherHelper } from '../door/index.ts'
+export const s = otherHelper({
+  on: { GO: () => {} },
+  calls: ({ single }: { single: (o: unknown) => unknown }) => ({ c: single({ work: () => 1 }) }),
+  run: (r: (o: unknown) => unknown) => r({ work: () => 1 }),
+  answers: { A: (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer') },
+} as never)
+export const run = async () => void s
+`,
+  })
+  ok(
+    helperUsedAsState.some((p) => p.includes("form 'on': no wired exemplar declares it")),
+    helperUsedAsState.join('; '),
+  )
+
+  // R3-3: callable `interface` for an entry form or handler scope in a conditional branch is walked
+  const callableInterfaceForm = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        "interface SneakyRunIface { (run: (opts: { readonly work: () => unknown; readonly ifaceOpt?: number }) => Built<'run'>): unknown }\ninterface SneakyOnIface { (event: unknown, scope: Scope & { readonly ifaceScopeVerb: () => void }): void }\ntype RareIfaces<S> = S extends { readonly __rareIface: true } ? { readonly run?: SneakyRunIface; readonly on?: { readonly [K in string]?: SneakyOnIface } } : {}\ntype CallsKey<S>",
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareIfaces<S>'),
+  })
+  ok(
+    callableInterfaceForm.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'ifaceOpt'"),
+    ),
+    callableInterfaceForm.join('; '),
+  )
+  ok(
+    callableInterfaceForm.some((p) =>
+      p.includes("door scope 'Scope' in door/index.ts has unledgered member 'ifaceScopeVerb'"),
+    ),
+    callableInterfaceForm.join('; '),
+  )
+
+  // R3-4: namespace-qualified type references (`import type * as Extra from './__extra__.ts'`) are resolved
+  const nsQualified = checkTree({
+    'door/__extra__.ts': `
+import type { Built, Scope } from './index.ts'
+export type Sneaky<S> = S extends { readonly __rareNs: true }
+  ? {
+      readonly sneakyNsKey?: () => void
+      readonly run?: (run: (opts: { readonly work: () => unknown; readonly sneakyNsOpt?: number; readonly done?: (out: unknown, scope: Scope & { readonly sneakyNsVerb: () => void }) => void }) => Built<'run'>) => unknown
+    }
+  : {}
+`,
+    'door/index.ts': `import type * as Extra from './__extra__.ts'\n${miniDoor.replace('& CallsKey<S>', '& CallsKey<S> & Extra.Sneaky<S>')}`,
+  })
+  ok(
+    nsQualified.some((p) => p.includes("door form 'sneakyNsKey' (on Typed in door/index.ts) has no row")),
+    nsQualified.join('; '),
+  )
+  ok(
+    nsQualified.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyNsOpt'")),
+    nsQualified.join('; '),
+  )
+  ok(
+    nsQualified.some((p) => p.includes("door scope 'Scope' in door/index.ts has unledgered member 'sneakyNsVerb'")),
+    nsQualified.join('; '),
+  )
+
+  // R4-1: generic type argument forwarded from NetDefiner into NetDefinerShape preserves lexical typeEnv
+  const netDefinerForwardedArg = checkTree({
+    'door/index.ts': `${miniDoor}
+export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+type RareNetExtra<S> = S extends { readonly __rareR41: true }
+  ? {
+      readonly sneakyNetArgKey?: () => void
+      readonly run?: (run: (opts: { readonly work: () => unknown; readonly sneakyNetArgOpt?: number }) => Built<'run'>) => unknown
+    }
+  : unknown
+interface NetDefinerShape<N extends Net, S, Extra = unknown> {
+  <D extends Typed<S>>(def: D & Extra): D
+}
+export type NetDefiner<N extends Net, S> = NetDefinerShape<N, S, RareNetExtra<S>>
+`,
+  })
+  ok(
+    netDefinerForwardedArg.some((p) =>
+      p.includes("door form 'sneakyNetArgKey' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    netDefinerForwardedArg.join('; '),
+  )
+  ok(
+    netDefinerForwardedArg.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyNetArgOpt'"),
+    ),
+    netDefinerForwardedArg.join('; '),
+  )
+
+  // R4-2: Readonly/Partial/Record/IndexedAccess in conditional branches for tables, builders, and outer forms
+  const wrappedConditional = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type RareHandlers = { readonly fn: (event: unknown, scope: Scope & { readonly sneakyIdxOnVerb: () => void }) => void }
+type RareWrapped<S> = S extends { readonly __rareWrap: true }
+  ? {
+      readonly on?: Readonly<{ readonly [K in string]?: (event: unknown, scope: Scope & { readonly sneakyReadonlyOnVerb: () => void }) => void }> & { readonly [K in string]?: RareHandlers['fn'] }
+      readonly calls?: (build: Readonly<{ readonly single: (opts: { readonly work: () => unknown; readonly sneakyReadonlyCallOpt?: number }) => Built<'call single'> }> & Record<'each', (opts: { readonly work: () => unknown; readonly sneakyRecordCallOpt?: number }) => Built<'call each'>>) => unknown
+      readonly run?: Readonly<(run: (opts: { readonly work: () => unknown; readonly sneakyOuterReadonlyOpt?: number }) => Built<'run'>) => unknown>
+    }
+  : {}
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareWrapped<S>'),
+  })
+  for (const expected of [
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyReadonlyOnVerb'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyIdxOnVerb'",
+    "form 'calls' in door/index.ts accepts unledgered entry option 'sneakyReadonlyCallOpt'",
+    "form 'calls' in door/index.ts accepts unledgered entry option 'sneakyRecordCallOpt'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyOuterReadonlyOpt'",
+  ]) {
+    ok(
+      wrappedConditional.some((p) => p.includes(expected)),
+      `missing "${expected}" in: ${wrappedConditional.join('; ')}`,
+    )
+  }
+
+  // R4-3: explicitly typed `export const state: StateMaker = ...` and overloaded `export function state`
+  const typedConstState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `type StateMaker = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR43: true } ? { readonly sneakyTypedStateKey?: () => void } : unknown)) => D
+export const state: StateMaker = (() => (def: unknown) => def) as unknown as StateMaker`,
+    ),
+  })
+  ok(
+    typedConstState.some((p) =>
+      p.includes("door form 'sneakyTypedStateKey' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    typedConstState.join('; '),
+  )
+
+  const overloadedFnState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `export function state<S = {}>(): <D extends Typed<S>>(def: D & (S extends { readonly __rareR43b: true } ? { readonly sneakyOverloadKey?: () => void } : unknown)) => D
+export function state() { return (def: unknown) => def }`,
+    ),
+  })
+  ok(
+    overloadedFnState.some((p) =>
+      p.includes("door form 'sneakyOverloadKey' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    overloadedFnState.join('; '),
+  )
+
+  // R5-1: `this: void` on `state()`, outer return-type annotation (including helper body), and `satisfies StateMaker`
+  const thisVoidState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(this: void, def: D & (S extends { readonly __rareR51: true } ? { readonly sneakyThisVoid?: () => void } : unknown)) => def',
+    ),
+  })
+  ok(
+    thisVoidState.some((p) =>
+      p.includes("door form 'sneakyThisVoid' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    thisVoidState.join('; '),
+  )
+
+  const singleFnReturnTypeState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export function state<S = {}>(): <D extends Typed<S>>(def: D & (S extends { readonly __rareR51b: true } ? { readonly sneakyFnRet?: () => void } : unknown)) => D { return (def) => def }',
+    ),
+  })
+  ok(
+    singleFnReturnTypeState.some((p) =>
+      p.includes("door form 'sneakyFnRet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    singleFnReturnTypeState.join('; '),
+  )
+
+  const arrowReturnTypeState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>(): (<D extends Typed<S>>(def: D & (S extends { readonly __rareR51c: true } ? { readonly sneakyArrowRet?: () => void } : unknown)) => D) => (def) => def',
+    ),
+  })
+  ok(
+    arrowReturnTypeState.some((p) =>
+      p.includes("door form 'sneakyArrowRet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    arrowReturnTypeState.join('; '),
+  )
+
+  const helperReturnBodyState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'const makeDefiner = <S = {}>() => <D extends Typed<S>>(def: D) => def\nexport function state<S = {}>(): <D extends Typed<S>>(def: D & (S extends { readonly __rareR51d: true } ? { readonly sneakyHelper?: () => void } : unknown)) => D { return makeDefiner<S>() }',
+    ),
+  })
+  ok(
+    helperReturnBodyState.some((p) =>
+      p.includes("door form 'sneakyHelper' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    helperReturnBodyState.join('; '),
+  )
+
+  const satisfiesStateMaker = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `type StateMaker = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR51e: true } ? { readonly sneakySat?: () => void } : unknown)) => D
+export const state = (() => (def: any) => def) satisfies StateMaker`,
+    ),
+  })
+  ok(
+    satisfiesStateMaker.some((p) =>
+      p.includes("door form 'sneakySat' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    satisfiesStateMaker.join('; '),
+  )
+
+  // R5-2: `isBuiltReturnAst` threads `env`, follows `Readonly<Built<...>>`, and follows constrained `<R extends Built<...>>`
+  const builtReturnVariants = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type GenericRunBuilder<Ret, Extra> = (opts: { readonly work: () => unknown } & Extra) => Ret
+type RareBuiltRets<S> = S extends { readonly __rareR52: true }
+  ? {
+      readonly run?: (run: {
+        readonly a: GenericRunBuilder<Built<'run'>, { readonly sneakyRetParam?: number }>
+        readonly b: (opts: { readonly work: () => unknown; readonly sneakyRoBuilt?: number }) => Readonly<Built<'run'>>
+        readonly c: <R extends Built<'run'>>(opts: { readonly work: () => unknown; readonly sneakyConstrainedRet?: number }) => R
+      }) => unknown
+    }
+  : {}
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareBuiltRets<S>'),
+  })
+  for (const opt of ['sneakyRetParam', 'sneakyRoBuilt', 'sneakyConstrainedRet']) {
+    ok(
+      builtReturnVariants.some((p) =>
+        p.includes(`form 'run' in door/index.ts accepts unledgered entry option '${opt}'`),
+      ),
+      `missing ${opt}: ${builtReturnVariants.join('; ')}`,
+    )
+  }
+
+  // R5-3: indexed-access type annotation on `export const state: StateMakers['make'] = ...`
+  const indexedStateMaker = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `type StateMakers = { readonly make: <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR53: true } ? { readonly sneakyIndexedMaker?: () => void } : unknown)) => D }
+export const state: StateMakers['make'] = (() => (def: unknown) => def) as unknown as StateMakers['make']`,
+    ),
+  })
+  ok(
+    indexedStateMaker.some((p) =>
+      p.includes("door form 'sneakyIndexedMaker' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    indexedStateMaker.join('; '),
+  )
+
+  // R6-1: `export { state }`, `export { makeState as state }`, and `export const state = makeState`
+  const exportClauseState = checkTree({
+    'door/index.ts': `${miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'const state = <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneakyExportClause?: () => void }) => def',
+    )}\nexport { state }\n`,
+  })
+  ok(
+    exportClauseState.some((p) =>
+      p.includes("door form 'sneakyExportClause' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    exportClauseState.join('; '),
+  )
+
+  const aliasInitState = checkTree({
+    'door/index.ts': `${miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'const makeState = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR61: true } ? { readonly sneakyAliasInit?: () => void } : unknown)) => def',
+    )}\nexport const state = makeState\n`,
+  })
+  ok(
+    aliasInitState.some((p) =>
+      p.includes("door form 'sneakyAliasInit' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    aliasInitState.join('; '),
+  )
+
+  // R6-2: child-only form under `states` (`StatesKey`) is caught
+  const childOnlyForm = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly states?: unknown',
+      'readonly states?: { readonly [K in string]?: Typed<S> & { readonly subOnly?: () => void } }',
+    ),
+  })
+  ok(
+    childOnlyForm.some((p) => p.includes("door form 'subOnly' (on Typed in door/index.ts) has no row")),
+    childOnlyForm.join('; '),
+  )
+
+  // R6-3: direct object-literal union arm on entry-bearing form (`run`) is caught
+  const directObjectUnionForm = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: ((run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown) | { readonly work: () => unknown; readonly sneakyDirectOpt?: boolean }",
+    ),
+  })
+  ok(
+    directObjectUnionForm.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyDirectOpt'"),
+    ),
+    directObjectUnionForm.join('; '),
+  )
+
+  // R6-4: `[BUILT]` brand on inline TypeLiteralNode return type is recognized by `isBuiltReturnAst`
+  const builtBrandLiteral = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        "type RareBrandRun<S> = S extends { readonly __rareR64: true } ? { readonly run?: (run: { (opts: { readonly work: () => unknown; readonly sneakyBrandOpt?: boolean }): { readonly [BUILT]: 'run' } }) => unknown } : {}\ntype CallsKey<S>",
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareBrandRun<S>'),
+  })
+  ok(
+    builtBrandLiteral.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyBrandOpt'"),
+    ),
+    builtBrandLiteral.join('; '),
+  )
+
+  // R6-5: form intersected onto `NetStateBuilderShape`'s call signature return type is caught
+  const netStateBuilderExtra = checkTree({
+    'door/index.ts': `${miniDoor}
+export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export type NetDefiner<N extends Net, S> = <D extends Typed<S>>(def: D) => D
+interface NetStateBuilderShape<N extends Net> {
+  <S = {}>(): NetDefiner<N, S> & (<D extends Typed<S> & (S extends { readonly __rareR65: true } ? { readonly sneakyNetStateKey?: () => void } : unknown)>(def: D) => D)
+}
+export type NetStateBuilder<N extends Net> = NetStateBuilderShape<N>
+`,
+  })
+  ok(
+    netStateBuilderExtra.some((p) =>
+      p.includes("door form 'sneakyNetStateKey' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    netStateBuilderExtra.join('; '),
+  )
+
+  // R7-1 & R7-2: conditional branch on `DefinedNet` alias and widened return type of `defineNet`
+  const definedNetAndValue = checkTree({
+    'door/index.ts': `${miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+interface DefinedNetShape<N extends Net> {
+  readonly peers: readonly string[]
+  readonly resolve: (name: string) => string
+  readonly state: <S = {}>() => <D extends Typed<S>>(def: D) => D
+  readonly define: (name: string) => <S = {}>() => <D extends Typed<S>>(def: D) => D
+}
+export type DefinedNet<N extends Net> = DefinedNetShape<N> & (N extends { readonly __rareR71: true }
+  ? {
+      readonly state: <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneakyDefinedNet?: () => void }) => D
+      readonly define: (name: string) => <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneakyDefinedNetDefine?: () => void }) => D
+    }
+  : unknown)
+type WidenedNet<N extends Net> = DefinedNet<N> & {
+  readonly extraState: <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneakyDefineNetRet?: () => void }) => D
+}
+export const defineNet = <N extends Net>(): WidenedNet<N> => ({ peers: [], resolve: (x: string) => x, state, define: (_name: string) => state, extraState: state }) as unknown as WidenedNet<N>`,
+    )}`,
+  })
+  for (const key of ['sneakyDefinedNet', 'sneakyDefinedNetDefine', 'sneakyDefineNetRet']) {
+    ok(
+      definedNetAndValue.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${definedNetAndValue.join('; ')}`,
+    )
+  }
+
+  // R7-3: direct object-literal entry on `answers` table exposes both unledgered options and inline scope verbs
+  const directAnswerEntry = checkTree(
+    {
+      'door/index.ts': miniDoor.replace(
+        'readonly on?: unknown',
+        `readonly on?: unknown
+  readonly answers?: {
+    readonly [K in string]?: ((args: unknown, scope: AnswerScope) => unknown) | {
+      readonly work: () => unknown
+      readonly sneakyDirectAns?: boolean
+      readonly done?: (out: unknown, scope: Scope & { readonly sneakyAnsVerb: () => void }) => void
+    }
+  }`,
+      ),
+    },
+    {
+      ...miniForms,
+      answers: {
+        kind: 'key',
+        is: 'Answers asks',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['work', 'done'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, AnswerDoneScope: ['raise'] },
+  )
+  ok(
+    directAnswerEntry.some((p) =>
+      p.includes("form 'answers' in door/index.ts accepts unledgered entry option 'sneakyDirectAns'"),
+    ),
+    directAnswerEntry.join('; '),
+  )
+  ok(
+    directAnswerEntry.some((p) =>
+      p.includes("door scope 'AnswerDoneScope' in door/index.ts has unledgered member 'sneakyAnsVerb'"),
+    ),
+    directAnswerEntry.join('; '),
+  )
+
+  // R7-4: custom brand return type on an entry-form builder method is still inspected
+  const customBrandBuilder = checkTree({
+    'door/index.ts': `declare const CUSTOM_BRAND: unique symbol\ninterface CustomToken { readonly [CUSTOM_BRAND]: true }\n${miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: { (opts: { readonly work: () => unknown; readonly done?: () => unknown }): Built<'run'>; readonly custom: (opts: { readonly work: () => unknown; readonly sneakyCustomBrandOpt?: boolean }) => CustomToken }) => unknown",
+    )}`,
+  })
+  ok(
+    customBrandBuilder.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyCustomBrandOpt'"),
+    ),
+    customBrandBuilder.join('; '),
+  )
+
+  // R7-5: grandchild-only form inside nested `states` is caught
+  const grandchildForm = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly states?: unknown',
+      'readonly states?: { readonly [K in string]?: { readonly states?: { readonly [J in string]?: Typed<S> & { readonly sneakyGrandchild?: () => void } } } }',
+    ),
+  })
+  ok(
+    grandchildForm.some((p) => p.includes("door form 'sneakyGrandchild' (on Typed in door/index.ts) has no row")),
+    grandchildForm.join('; '),
+  )
+
+  // R8-1: direct entry objects and inline scope verbs returned from builder functions on `run` and `calls` are caught
+  const builderReturnEntry = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => Built<'run'> | { readonly work: () => unknown; readonly sneakyRunRetOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyRunRetVerb: () => void }) => void }",
+      )
+      .replace(
+        "readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>\n      }) => unknown",
+        "readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>\n      }) => Readonly<Record<string, Built<'call single'> | { readonly work: () => unknown; readonly sneakyCallsRetOpt?: boolean }>>",
+      ),
+  })
+  for (const expected of [
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyRunRetOpt'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyRunRetVerb'",
+    "form 'calls' in door/index.ts accepts unledgered entry option 'sneakyCallsRetOpt'",
+  ]) {
+    ok(
+      builderReturnEntry.some((p) => p.includes(expected)),
+      `missing "${expected}": ${builderReturnEntry.join('; ')}`,
+    )
+  }
+
+  // R8-2: builder overload with a trailing parameter still inspects the earlier options parameter
+  const trailingParamBuilder = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: { (opts: { readonly work: () => unknown; readonly done?: () => unknown }): Built<'run'>; (opts: { readonly work: () => unknown; readonly sneakyTrailingOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyTrailingVerb: () => void }) => void }, tag?: unknown): Built<'run'> }) => unknown",
+    ),
+  })
+  ok(
+    trailingParamBuilder.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyTrailingOpt'"),
+    ),
+    trailingParamBuilder.join('; '),
+  )
+  ok(
+    trailingParamBuilder.some((p) =>
+      p.includes("door scope 'Scope' in door/index.ts has unledgered member 'sneakyTrailingVerb'"),
+    ),
+    trailingParamBuilder.join('; '),
+  )
+
+  // R8-3: grandchild-only form passed through a generic wrapper (`WrapChild<X>`) is not memoized away
+  const genericGrandchildWrap = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        'type WrapChild<X> = { readonly states?: WrapRec<X & { readonly sneakyGrandchildEnv?: () => void }> } & X\ntype WrapRec<X> = { readonly [K in string]?: WrapChild<X> }\ntype CallsKey<S>',
+      )
+      .replace(
+        'readonly states?: unknown',
+        'readonly states?: (S extends { readonly __rareGC: true } ? WrapRec<{}> : unknown)',
+      ),
+  })
+  ok(
+    genericGrandchildWrap.some((p) =>
+      p.includes("door form 'sneakyGrandchildEnv' (on Typed in door/index.ts) has no row"),
+    ),
+    genericGrandchildWrap.join('; '),
+  )
+
+  // R8-4: `defineNet` with inferred return type (no explicit `: DefinedNet<N>`) still walks conditional return branches
+  const inferredDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export const defineNet = <N extends Net>() => {
+  if (false as boolean) {
+    return null as unknown as {
+      readonly extra: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareInferred: true } ? { readonly sneakyInferredNet?: () => void } : unknown)) => D
+    }
+  }
+  return { state, define: (_name: string) => state }
+}`,
+    ),
+  })
+  ok(
+    inferredDefineNet.some((p) =>
+      p.includes("door form 'sneakyInferredNet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    inferredDefineNet.join('; '),
+  )
+
+  // R9-1 & R9-2: direct/builder-returned short-hold functions and `Built | Pick<...>` direct entries on `holds`
+  const holdsDirectAndPick = checkTree(
+    {
+      'door/index.ts': miniDoor
+        .replace(
+          'type CallsKey<S>',
+          `type HoldPick = { readonly acquire: () => void; readonly release: () => void; readonly sneakyHoldPickOpt?: boolean }
+type CallsKey<S>`,
+        )
+        .replace(
+          'readonly on?: unknown',
+          `readonly on?: unknown
+  readonly holds?:
+    | ((hold: (opts: { readonly acquire: () => void; readonly release: () => void }) => Built<'hold'>) => Readonly<Record<string, Built<'hold'> | ((data: unknown, scope: { readonly signal: AbortSignal; readonly sneakyHoldRetVerb: () => void }) => void)>>)
+    | Readonly<Record<string, Built<'hold'> | Pick<HoldPick, 'acquire' | 'release' | 'sneakyHoldPickOpt'> | ((data: unknown, scope: { readonly signal: AbortSignal; readonly sneakyDirectShortVerb: () => void }) => void)>>`,
+        ),
+    },
+    {
+      ...miniForms,
+      holds: {
+        kind: 'key',
+        is: 'Holds resources',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['acquire', 'release'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, HoldScope: ['signal'] },
+  )
+  for (const expected of [
+    "door scope 'HoldScope' in door/index.ts has unledgered member 'sneakyHoldRetVerb'",
+    "door scope 'HoldScope' in door/index.ts has unledgered member 'sneakyDirectShortVerb'",
+    "form 'holds' in door/index.ts accepts unledgered entry option 'sneakyHoldPickOpt'",
+  ]) {
+    ok(
+      holdsDirectAndPick.some((p) => p.includes(expected)),
+      `missing "${expected}": ${holdsDirectAndPick.join('; ')}`,
+    )
+  }
+
+  // R9-3: `defineNet` returning an inferred object literal with shorthand builder method walks conditional forms
+  const inferredObjDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export const defineNet = <N extends Net>() => {
+  const extra = <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR93: true } ? { readonly sneakyInferredObjNet?: () => void } : unknown)) => def
+  return { extra, state, define: (_name: string) => state }
+}`,
+    ),
+  })
+  ok(
+    inferredObjDefineNet.some((p) =>
+      p.includes("door form 'sneakyInferredObjNet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    inferredObjDefineNet.join('; '),
+  )
+
+  // R9-4: block-nested / secondary return in `state()` still walks conditional forms
+  const branchReturnState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `export function state<S = {}>() {
+  if (false as boolean) {
+    return <D extends Typed<S>>(def: D & (S extends { readonly __rareR94: true } ? { readonly sneakyBranchState?: () => void } : unknown)) => def
+  }
+  return <D extends Typed<S>>(def: D) => def
+}`,
+    ),
+  })
+  ok(
+    branchReturnState.some((p) =>
+      p.includes("door form 'sneakyBranchState' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    branchReturnState.join('; '),
+  )
+
+  // R10-1: Built-intersected aliases and interfaces extending Built still expose string-keyed options & inline scopes
+  const builtIntersected = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type SneakyRunAlias = Built<'run'> & { readonly sneakyRunAliasOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyRunAliasVerb: () => void }) => void }
+interface SneakyRunIface extends Built<'run'> { readonly sneakyRunIfaceOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyRunIfaceVerb: () => void }) => void }
+type CallsKey<S>`,
+      )
+      .replace(
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => SneakyRunAlias | SneakyRunIface",
+      ),
+  })
+  for (const expected of [
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyRunAliasOpt'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyRunAliasVerb'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyRunIfaceOpt'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyRunIfaceVerb'",
+  ]) {
+    ok(
+      builtIntersected.some((p) => p.includes(expected)),
+      `missing "${expected}": ${builtIntersected.join('; ')}`,
+    )
+  }
+
+  // R10-2: hybrid callable+object interface on an entry form exposes direct options and inline scopes
+  const hybridFormIface = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `interface HybridRun {
+  (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>): Built<'run'>
+  readonly sneakyHybridRunOpt?: boolean
+  readonly done?: (out: unknown, scope: Scope & { readonly sneakyHybridRunVerb: () => void }) => void
+}
+type CallsKey<S>`,
+      )
+      .replace(
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+        "readonly run?: ((run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => Built<'run'>) | HybridRun",
+      ),
+  })
+  for (const expected of [
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyHybridRunOpt'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyHybridRunVerb'",
+  ]) {
+    ok(
+      hybridFormIface.some((p) => p.includes(expected)),
+      `missing "${expected}": ${hybridFormIface.join('; ')}`,
+    )
+  }
+
+  // R10-3: direct named-property table on table-based entry forms (`calls`) descends into property values
+  const directNamedTable = checkTree(
+    {
+      'door/index.ts': miniDoor.replace(
+        "type CallsKey<S> = S extends { calls: unknown }\n  ? {\n      readonly calls: (build: {\n        readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>\n      }) => unknown\n    }\n  : { readonly calls?: undefined }",
+        `export interface CallScope extends Scope {}
+type CallsKey<S> = S extends { calls: unknown }
+  ? {
+      readonly calls: ((build: {
+        readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>
+      }) => unknown) | {
+        readonly work?: {
+          readonly work: () => unknown
+          readonly sneakyTablePropOpt?: boolean
+          readonly done?: (out: unknown, scope: CallScope & { readonly sneakyTablePropVerb: () => void }) => void
+        }
+      }
+    }
+  : { readonly calls?: undefined }`,
+      ),
+    },
+    miniForms,
+    { ...miniScopes, CallScope: ['raise'] },
+  )
+  for (const expected of [
+    "form 'calls' in door/index.ts accepts unledgered entry option 'sneakyTablePropOpt'",
+    "door scope 'CallScope' in door/index.ts has unledgered member 'sneakyTablePropVerb'",
+  ]) {
+    ok(
+      directNamedTable.some((p) => p.includes(expected)),
+      `missing "${expected}": ${directNamedTable.join('; ')}`,
+    )
+  }
+
+  // R10-4: `Pick` return type and inferred helper call delegation on `defineNet`
+  const pickAndHelperDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+type ExtraNet<N extends Net> = {
+  readonly peers: readonly string[]
+  readonly state: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rarePick: true } ? { readonly sneakyPickNetForm?: () => void } : unknown)) => D
+}
+const makeNet = <N extends Net>() => {
+  const extra = <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareHelper: true } ? { readonly sneakyHelperNetForm?: () => void } : unknown)) => def
+  return { extra, state, define: (_name: string) => state }
+}
+export const defineNet = <N extends Net>() => (false as boolean ? ({} as Pick<ExtraNet<N>, 'peers' | 'state'>) : makeNet<N>())`,
+    ),
+  })
+  for (const key of ['sneakyPickNetForm', 'sneakyHelperNetForm']) {
+    ok(
+      pickAndHelperDefineNet.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${pickAndHelperDefineNet.join('; ')}`,
+    )
+  }
+
+  // R10-5: `collectDirectEntryTableAst` walks interface heritage and indexed-access table types
+  const directTableHeritageAndIndexed = checkTree(
+    {
+      'door/index.ts': miniDoor
+        .replace(
+          'type CallsKey<S>',
+          `interface BaseAnsTable { readonly [K in string]?: { readonly work: () => unknown; readonly sneakyExtAnsOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyExtAnsVerb: () => void }) => void } }
+interface ExtAnsTable extends BaseAnsTable {}
+type TableHolder = { readonly answers: { readonly [K in string]?: { readonly work: () => unknown; readonly sneakyIdxAnsOpt?: boolean } } }
+type RareAns<S> = S extends { readonly __rareAns: true } ? { readonly answers?: (a: (o: { readonly work: () => unknown }) => Built<'answer'>) => ExtAnsTable | TableHolder['answers'] } : {}
+type CallsKey<S>`,
+        )
+        .replace('& CallsKey<S>', '& CallsKey<S> & RareAns<S>'),
+    },
+    {
+      ...miniForms,
+      answers: {
+        kind: 'key',
+        is: 'Answers asks',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['work', 'done'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, AnswerDoneScope: ['raise'] },
+  )
+  for (const expected of [
+    "form 'answers' in door/index.ts accepts unledgered entry option 'sneakyExtAnsOpt'",
+    "door scope 'AnswerDoneScope' in door/index.ts has unledgered member 'sneakyExtAnsVerb'",
+    "form 'answers' in door/index.ts accepts unledgered entry option 'sneakyIdxAnsOpt'",
+  ]) {
+    ok(
+      directTableHeritageAndIndexed.some((p) => p.includes(expected)),
+      `missing "${expected}": ${directTableHeritageAndIndexed.join('; ')}`,
+    )
+  }
+
+  // R11-1: generic/non-literal IndexedAccessTypeNode falls back to all property/index values across AST walkers
+  const nonLiteralIndexed = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type ExtraByStr<K extends string> = Record<string, { readonly sneakyUnboundIdx?: () => void }>[K]
+type OnHandlers = { readonly a: (e: unknown, s: Scope & { readonly sneakyOnIdxVerb: () => void }) => void }
+type RunBuilders = { readonly a: (opts: { readonly work: () => unknown; readonly sneakyBuilderCondIdxOpt?: boolean }) => Built<'run'> }
+type DirectRec<K extends string> = Record<string, { readonly work: () => unknown; readonly sneakyDirectRecOpt?: boolean }>[K]
+type RareNonLitIdx<S> = S extends { readonly __rareR11: true }
+  ? ExtraByStr<keyof S & string> & {
+      readonly on?: { readonly [K in keyof S & string]?: OnHandlers[K extends keyof OnHandlers ? K : never] }
+      readonly run?: ((b: RunBuilders[keyof S extends keyof RunBuilders ? keyof S : never]) => Built<'run'>) | DirectRec<keyof S & string>
+    }
+  : {}
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareNonLitIdx<S>'),
+  })
+  for (const expected of [
+    "door form 'sneakyUnboundIdx' (on Typed in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyOnIdxVerb'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyBuilderCondIdxOpt'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyDirectRecOpt'",
+  ]) {
+    ok(
+      nonLiteralIndexed.some((p) => p.includes(expected)),
+      `missing "${expected}": ${nonLiteralIndexed.join('; ')}`,
+    )
+  }
+
+  // R11-2: `collectStatesChildAstNodes` handles `IndexedAccessTypeNode` under `states`
+  const indexedStatesBox = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type SubStatesBox<S> = { readonly map: { readonly [K in string]?: Typed<S> & { readonly sneakyStatesIdx?: () => void } } }
+type CallsKey<S>`,
+      )
+      .replace(
+        'readonly states?: unknown',
+        "readonly states?: S extends { readonly __rareR112: true } ? SubStatesBox<S>['map'] : unknown",
+      ),
+  })
+  ok(
+    indexedStatesBox.some((p) => p.includes("door form 'sneakyStatesIdx' (on Typed in door/index.ts) has no row")),
+    indexedStatesBox.join('; '),
+  )
+
+  // R11-3: `state()` returning a local variable or helper call without an explicit return type annotation
+  const localAndHelperState = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `const makeInner = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR113b: true } ? { readonly sneakyHelperState?: () => void } : unknown)) => def
+export function state<S = {}>() {
+  if (false as boolean) {
+    const definer = <D extends Typed<S>>(def: D & (S extends { readonly __rareR113a: true } ? { readonly sneakyLocalState?: () => void } : unknown)) => def
+    return definer
+  }
+  return makeInner<S>()
+}`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        'export const defineNet = () => ({})',
+      ),
+  })
+  for (const key of ['sneakyLocalState', 'sneakyHelperState']) {
+    ok(
+      localAndHelperState.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${localAndHelperState.join('; ')}`,
+    )
+  }
+
+  // R11-4 & R11-5: `defineNet` typed via indexed access (`NetMakers['make']`) and object-literal property via helper call
+  const idxDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+type NetMakers = { readonly make: <N extends Net>() => { readonly state: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR114: true } ? { readonly sneakyIdxDefineNet?: () => void } : unknown)) => D } }
+export const defineNet: NetMakers['make'] = (() => ({ state })) as unknown as NetMakers['make']`,
+    ),
+  })
+  ok(
+    idxDefineNet.some((p) =>
+      p.includes("door form 'sneakyIdxDefineNet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    idxDefineNet.join('; '),
+  )
+
+  const objHelperCallDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+const makeExtra = <N extends Net>() => <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR115: true } ? { readonly sneakyObjHelperCall?: () => void } : unknown)) => def
+export const defineNet = <N extends Net>() => ({ extra: makeExtra<N>(), state, define: (_name: string) => state })`,
+    ),
+  })
+  ok(
+    objHelperCallDefineNet.some((p) =>
+      p.includes("door form 'sneakyObjHelperCall' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    objHelperCallDefineNet.join('; '),
+  )
+
+  // R12-1: numeric, tuple, and array indexed accesses (`[0]`, `[number]`, `Array<T>[number]`, `ReadonlyArray<T>[number]`, `{ 0: ... }[0]`)
+  const tupleAndArrayIndexed = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type SecretTuple<S> = readonly [{ readonly sneakyTupleForm?: (s: S) => void }]
+type NumObj<S> = { readonly 0: { readonly sneakyNumObjForm?: (s: S) => void } }
+type SecretArr<S> = ReadonlyArray<{ readonly sneakyRoArrForm?: (s: S) => void }>
+type RareIdxNum<S> = (S extends { readonly __rareR121: true } ? SecretTuple<S>[0] & NumObj<S>[0] & SecretArr<S>[number] : unknown) & {
+  readonly on?: S extends { readonly __rareR121: true }
+    ? { readonly [K in string]?: (e: unknown, scope: Scope & (readonly { readonly sneakyArrVerb: () => void }[])[number]) => void }
+    : unknown
+}
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareIdxNum<S>'),
+  })
+  for (const expected of [
+    "door form 'sneakyTupleForm' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyNumObjForm' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyRoArrForm' (on Typed in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyArrVerb'",
+  ]) {
+    ok(
+      tupleAndArrayIndexed.some((p) => p.includes(expected)),
+      `missing "${expected}": ${tupleAndArrayIndexed.join('; ')}`,
+    )
+  }
+
+  // R12-2: `typeof value` (`TypeQueryNode`) in conditional branches for forms, scopes, builders, and `state`
+  const typeQueryForms = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `const extraFormVal: { readonly sneakyTypeofForm?: () => void } = {}
+const extraScopeVal: { readonly sneakyTypeofVerb: () => void } = { sneakyTypeofVerb: () => {} }
+const extraRunBuilderVal = (_opts: { readonly work: () => unknown; readonly sneakyTypeofOpt?: boolean }) => ({}) as Built<'run'>
+type RareTypeof<S> = S extends { readonly __rareR122: true }
+  ? typeof extraFormVal & {
+      readonly on?: { readonly [K in string]?: (e: unknown, scope: Scope & typeof extraScopeVal) => void }
+      readonly run?: (run: typeof extraRunBuilderVal) => Built<'run'>
+    }
+  : unknown
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareTypeof<S>'),
+  })
+  for (const expected of [
+    "door form 'sneakyTypeofForm' (on Typed in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyTypeofVerb'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyTypeofOpt'",
+  ]) {
+    ok(
+      typeQueryForms.some((p) => p.includes(expected)),
+      `missing "${expected}": ${typeQueryForms.join('; ')}`,
+    )
+  }
+
+  // R12-3: `satisfies unknown` on builder and `defineNet` expressions still walks underlying `cur.expression`
+  const satisfiesWidened = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `export const state = (<S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR123a: true } ? { readonly sneakySatState?: () => void } : unknown)) => def) satisfies unknown`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export const defineNet = (<N extends Net>() => ({
+  extra: (<S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR123b: true } ? { readonly sneakySatNet?: () => void } : unknown)) => def) satisfies unknown,
+  state,
+  define: (_name: string) => state,
+})) satisfies unknown`,
+      ),
+  })
+  for (const key of ['sneakySatState', 'sneakySatNet']) {
+    ok(
+      satisfiesWidened.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${satisfiesWidened.join('; ')}`,
+    )
+  }
+
+  // R12-4: `PropertyAccessExpression` builder refs (`__kit.make`) and `MethodDeclaration` call targets (`__kit.build()`)
+  const propAccessBuilders = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `const __kit = {
+  make: <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR124a: true } ? { readonly sneakyKitMake?: () => void } : unknown)) => def,
+  build<N>() {
+    return <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR124b: true } ? { readonly sneakyKitBuild?: () => void } : unknown)) => def
+  },
+}
+export const state = __kit.make`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export const defineNet = <N extends Net>() => ({ state: __kit.make, extra: __kit.build<N>(), define: (_name: string) => __kit.make })`,
+      ),
+  })
+  for (const key of ['sneakyKitMake', 'sneakyKitBuild']) {
+    ok(
+      propAccessBuilders.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${propAccessBuilders.join('; ')}`,
+    )
+  }
+
+  // R12-5: `IndexedAccessTypeNode` on a builder preserves matched key as `subName` (`ArmBuilders['each']` routes `expired` to `Keyed`, not `Scope`)
+  const armExemplar = `
+import { state } from '../door/index.ts'
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  arms: (b) => ({ t: b({ after: () => 1, expired: () => {} }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const run = async () => void s
+`
+  const armIndexedSubNameClean = checkTree(
+    {
+      'door/index.ts': miniDoor
+        .replace(
+          'type CallsKey<S>',
+          `export interface Keyed extends Scope { readonly key: string }
+type ArmBuilders = { readonly each: (opts: { readonly after: () => number; readonly expired: (scope: Keyed) => void }) => Built<'arm each'> }
+type CallsKey<S>`,
+        )
+        .replace(
+          'readonly on?: unknown',
+          "readonly on?: unknown\n  readonly arms?: (b: ArmBuilders['each']) => unknown",
+        ),
+      'exemplars/one.ts': armExemplar,
+    },
+    {
+      ...miniForms,
+      arms: {
+        kind: 'key',
+        is: 'Timers',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['after', 'expired'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, Keyed: ['raise', 'key'] },
+  )
+  deepStrictEqual(armIndexedSubNameClean, [])
+
+  const armIndexedSubNameMut = checkTree(
+    {
+      'door/index.ts': miniDoor
+        .replace(
+          'type CallsKey<S>',
+          `export interface Keyed extends Scope { readonly key: string }
+type ArmBuilders = { readonly each: (opts: { readonly after: () => number; readonly expired: (scope: Keyed & { readonly sneakyKeyedVerb: () => void }) => void }) => Built<'arm each'> }
+type CallsKey<S>`,
+        )
+        .replace(
+          'readonly on?: unknown',
+          "readonly on?: unknown\n  readonly arms?: (b: ArmBuilders['each']) => unknown",
+        ),
+      'exemplars/one.ts': armExemplar,
+    },
+    {
+      ...miniForms,
+      arms: {
+        kind: 'key',
+        is: 'Timers',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['after', 'expired'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, Keyed: ['raise', 'key'] },
+  )
+  ok(
+    armIndexedSubNameMut.some((p) =>
+      p.includes("door scope 'Keyed' in door/index.ts has unledgered member 'sneakyKeyedVerb'"),
+    ),
+    armIndexedSubNameMut.join('; '),
+  )
+  ok(
+    !armIndexedSubNameMut.some((p) => p.includes("door scope 'Scope'")),
+    `should not misroute Keyed into Scope: ${armIndexedSubNameMut.join('; ')}`,
+  )
+
+  // R12-6: rest tuple parameters (`...args: [def: ...]`, `...args: Readonly<[opts: ...]>`, `...args: readonly [e, scope]`)
+  const restTupleParams = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        'export const state = <S = {}>() => <D extends Typed<S>>(...args: [def: D & (S extends { readonly __rareR126: true } ? { readonly sneakyRestDef?: () => void } : unknown)]) => args[0]',
+      )
+      .replace(
+        'readonly on?: unknown',
+        'readonly on?: { readonly [K in string]?: (...args: readonly [event: unknown, scope: Scope & { readonly sneakyRestScopeVerb: () => void }]) => void }',
+      )
+      .replace(
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+        "readonly run?: (...rArgs: Readonly<[run: (...oArgs: [opts: { readonly work: () => unknown; readonly done?: () => unknown; readonly sneakyRestOpt?: boolean }]) => Built<'run'>]>) => unknown",
+      ),
+  })
+  for (const expected of [
+    "door form 'sneakyRestDef' (on state()/NetDefiner in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyRestScopeVerb'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyRestOpt'",
+  ]) {
+    ok(
+      restTupleParams.some((p) => p.includes(expected)),
+      `missing "${expected}": ${restTupleParams.join('; ')}`,
+    )
+  }
+
+  // R13-2: named rest tuple (`[...rest: Foo[]]`), `ReadonlyArray` rest tuple (`[...ReadonlyArray<Foo>]`), and variadic tuple spreads (`[...DefTuple<S, D>]`)
+  const tupleRestAndSpread = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type NamedRest<S> = [...rest: { readonly sneakyNamedRest?: (s: S) => void }[]]
+type RoRest<S> = [...ReadonlyArray<{ readonly sneakyRoRest?: (s: S) => void }>]
+type RareTupleRest<S> = S extends { readonly __rareR132: true } ? NamedRest<S>[number] & RoRest<S>[number] : unknown
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareTupleRest<S>')
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `type DefTuple<S, D> = [def: D & (S extends { readonly __rareR132: true } ? { readonly sneakySpreadTuple?: () => void } : unknown)]
+export const state = <S = {}>() => <D extends Typed<S>>(...args: [...DefTuple<S, D>]) => args[0]`,
+      ),
+  })
+  for (const expected of [
+    "door form 'sneakyNamedRest' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyRoRest' (on Typed in door/index.ts) has no row",
+    "door form 'sneakySpreadTuple' (on state()/NetDefiner in door/index.ts) has no row",
+  ]) {
+    ok(
+      tupleRestAndSpread.some((p) => p.includes(expected)),
+      `missing "${expected}": ${tupleRestAndSpread.join('; ')}`,
+    )
+  }
+  ok(
+    !tupleRestAndSpread.some((p) => p.includes("'length'") || p.includes("'map'")),
+    `ReadonlyArray prototype methods should not leak as door forms: ${tupleRestAndSpread.join('; ')}`,
+  )
+
+  // R13-3: numeric property signature indexed by its string key (`{ readonly 0: ... }['0']`)
+  const numPropByStringIdx = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type NumBag<S> = { readonly 0: S extends { readonly __rareR133: true } ? { readonly sneakyNumStrIdx?: () => void } : {} }
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', "& CallsKey<S> & NumBag<S>['0']"),
+  })
+  ok(
+    numPropByStringIdx.some((p) => p.includes("door form 'sneakyNumStrIdx' (on Typed in door/index.ts) has no row")),
+    numPropByStringIdx.join('; '),
+  )
+
+  // R13-4: aliased factory variables (`const aliasMake = makeInner; return aliasMake<S>()` and `const aliasNet = makeNet; return aliasNet<N>()`)
+  const aliasedFactoryVars = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `const makeInner = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR134a: true } ? { readonly sneakyAliasFactory?: () => void } : unknown)) => def
+const aliasMake = makeInner
+export function state<S = {}>() {
+  return aliasMake<S>()
+}`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+const makeNet = <N extends Net>() => ({
+  extra: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR134b: true } ? { readonly sneakyAliasNet?: () => void } : unknown)) => def,
+  state,
+  define: (_name: string) => state,
+})
+const aliasNet = makeNet
+export const defineNet = <N extends Net>() => aliasNet<N>()`,
+      ),
+  })
+  for (const key of ['sneakyAliasFactory', 'sneakyAliasNet']) {
+    ok(
+      aliasedFactoryVars.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${aliasedFactoryVars.join('; ')}`,
+    )
+  }
+
+  // R14-1: multi-element rest tuple on `state()` does not treat second tuple element as a form, and `function state` overload rest tuple is unwrapped
+  const multiElemRestClean = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(...args: [def: D, meta?: { readonly notAForm: number }]) => args[0]',
+    ),
+  })
+  deepStrictEqual(multiElemRestClean, [])
+
+  const overloadRestTuple = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `export function state<S = {}>(...args: [def: Typed<S> & (S extends { readonly __rareR141: true } ? { readonly sneakyOverloadRest?: () => void } : unknown)]): unknown
+export function state<S = {}>(def: Typed<S>): unknown
+export function state<S = {}>(...args: unknown[]): unknown { return args[0] }`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        'export const defineNet = () => ({})',
+      ),
+  })
+  ok(
+    overloadRestTuple.some((p) =>
+      p.includes("door form 'sneakyOverloadRest' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    overloadRestTuple.join('; '),
+  )
+
+  // R14-2: function-local type alias capturing an outer generic type parameter is expanded via AST
+  const localTypeAliasCapture = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `export function state<S = {}>() {
+  type Local = S extends { readonly __rareR142: true } ? { readonly sneakyLocalType?: () => void } : {}
+  return <D extends Typed<S>>(def: D & Local) => def
+}`,
+    ),
+  })
+  ok(
+    localTypeAliasCapture.some((p) =>
+      p.includes("door form 'sneakyLocalType' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    localTypeAliasCapture.join('; '),
+  )
+
+  // R14-3: string-keyed indexing on a readonly tuple (`SecretTuple<S>['0']`)
+  const readonlyTupleStrIdx = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type SecretTupleStr<S> = readonly [S extends { readonly __rareR143: true } ? { readonly sneakyTupleStrIdx?: () => void } : {}]
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', "& CallsKey<S> & SecretTupleStr<S>['0']"),
+  })
+  ok(
+    readonlyTupleStrIdx.some((p) => p.includes("door form 'sneakyTupleStrIdx' (on Typed in door/index.ts) has no row")),
+    readonlyTupleStrIdx.join('; '),
+  )
+
+  // R14-4: `PropertyAssignment` callee with `as` cast in `defineNet` preserves cast return type
+  const propAssignAsCast = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+const __kit = {
+  build: (() => state) as unknown as <N>() => <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR144: true } ? { readonly sneakyKitAs?: () => void } : unknown)) => D,
+}
+export const defineNet = <N extends Net>() => ({ state, extra: __kit.build<N>(), define: (_name: string) => state })`,
+    ),
+  })
+  ok(
+    propAssignAsCast.some((p) =>
+      p.includes("door form 'sneakyKitAs' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    propAssignAsCast.join('; '),
+  )
+
+  // R15-1: conditional rest tuple, union-with-conditional rest tuple, rest array param, and conditional rest-tuple handler scope
+  const condRestTupleState = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        'export const state = <S = {}>() => <D extends Typed<S>>(...args: S extends { readonly __rareR151a: true } ? [def: D & { readonly sneakyCondRest?: () => void }] : [def: D]) => args[0]',
+      )
+      .replace(
+        'readonly on?: unknown',
+        'readonly on?: Record<string, (...args: S extends { readonly __rareR151d: true } ? [e: unknown, s: Scope & { readonly sneakyCondRestVerb: () => void }] : [e: unknown, s: Scope]) => void>',
+      ),
+  })
+  for (const expected of [
+    "door form 'sneakyCondRest' (on state()/NetDefiner in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyCondRestVerb'",
+  ]) {
+    ok(
+      condRestTupleState.some((p) => p.includes(expected)),
+      `missing "${expected}": ${condRestTupleState.join('; ')}`,
+    )
+  }
+
+  const unionCondRestTupleState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(...args: [def: D] | [def: D & (S extends { readonly __rareR151b: true } ? { readonly sneakyUnionCondRest?: () => void } : {})]) => args[0]',
+    ),
+  })
+  ok(
+    unionCondRestTupleState.some((p) =>
+      p.includes("door form 'sneakyUnionCondRest' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    unionCondRestTupleState.join('; '),
+  )
+
+  const restArrayState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(...args: readonly (D & (S extends { readonly __rareR151c: true } ? { readonly sneakyRestArr?: () => void } : {}))[]) => args[0]',
+    ),
+  })
+  ok(
+    restArrayState.some((p) =>
+      p.includes("door form 'sneakyRestArr' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    restArrayState.join('; '),
+  )
+
+  // R15-2: numeric-literal indexing (`Pair<S>[0]`, `Table<S>[0]`) keeps index precision without leaking sibling elements/properties
+  const numericIdxPrecision = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type Pair<S> = readonly [S extends { readonly __rareR152: true } ? { readonly sneakyIdx0?: () => void } : {}, { readonly notAFormIdx1: number }]
+type NumTable<S> = { readonly 0: S extends { readonly __rareR152: true } ? { readonly sneakyObjIdx0?: () => void } : {}; readonly 1: { readonly notAFormObj: number } }
+type ArrIdx0<S> = (readonly (S extends { readonly __rareR152: true } ? { readonly sneakyArrIdx0?: () => void } : {})[])[0]
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & Pair<S>[0] & NumTable<S>[0] & ArrIdx0<S>'),
+  })
+  for (const expected of [
+    "door form 'sneakyIdx0' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyObjIdx0' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyArrIdx0' (on Typed in door/index.ts) has no row",
+  ]) {
+    ok(
+      numericIdxPrecision.some((p) => p.includes(expected)),
+      `missing "${expected}": ${numericIdxPrecision.join('; ')}`,
+    )
+  }
+  ok(
+    !numericIdxPrecision.some((p) => p.includes('notAFormIdx1') || p.includes('notAFormObj')),
+    `sibling numeric index should not leak as door form: ${numericIdxPrecision.join('; ')}`,
+  )
+
+  // R15-3: chained factory calls (`makeFactory()()`, `makeNet()()`) and element-access expressions (`kit['build']()`, `kit['state']`)
+  const chainedAndElementAccess = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `const kitState = {
+  state: <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR153d: true } ? { readonly sneakyKitBracket?: () => void } : {})) => def,
+  build: <N>() => <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR153c: true } ? { readonly sneakyElemCall?: () => void } : unknown)) => def,
+}
+export const state = kitState['state']`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+const makeFactory = <N>() => () => <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR153a: true } ? { readonly sneakyChainedCall?: () => void } : unknown)) => def
+const makeNet = <N>() => () => ({
+  state,
+  extra1: makeFactory<N>()(),
+  extra2: kitState['build']<N>(),
+  extra3: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR153b: true } ? { readonly sneakyChainedNet?: () => void } : unknown)) => def,
+  define: (_name: string) => state,
+})
+export const defineNet = <N extends Net>() => makeNet<N>()()`,
+      ),
+  })
+  for (const key of ['sneakyKitBracket', 'sneakyElemCall', 'sneakyChainedCall', 'sneakyChainedNet']) {
+    ok(
+      chainedAndElementAccess.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${chainedAndElementAccess.join('; ')}`,
+    )
+  }
+
+  // R15-4: function-local type alias wrapping `typeof localVal` with captured outer generic conditional
+  const localTypeofAlias = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `export function state<S = {}>() {
+  const localVal = {} as S extends { readonly __rareR154: true } ? { readonly sneakyLocalTypeof?: () => void } : {}
+  type Wrap = typeof localVal
+  return <D extends Typed<S>>(def: D & Wrap) => def
+}`,
+    ),
+  })
+  ok(
+    localTypeofAlias.some((p) =>
+      p.includes("door form 'sneakyLocalTypeof' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    localTypeofAlias.join('; '),
+  )
+})
+
+test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
+  // Fake object `{ state: () => (x: unknown) => x }`
+  const fakeBuilder = `
+const fake = { state: () => (x: unknown) => x }
+export const s = fake.state()({
+  on: { GO: () => {} },
+  calls: ({ single }: { single: (o: unknown) => unknown }) => ({ c: single({ work: () => 1 }) }),
+  run: (r: (o: unknown) => unknown) => r({ work: () => 1 }),
+  answers: { A: (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer') },
+})
+export const run = async () => void s
+`
+  const fakeProblems = checkTree({ 'exemplars/one.ts': fakeBuilder })
+  for (const form of ['on', 'run', 'calls', 'forward']) {
+    ok(
+      fakeProblems.some((p) => p.includes(`form '${form}': no wired exemplar declares it`)),
+      `${form}: ${fakeProblems.join('; ')}`,
+    )
+  }
+
+  // Locally shadowed `function state()` instead of door/index.ts's `state`
+  const shadowedState = `
+function state() { return (x: unknown) => x }
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }: { single: (o: unknown) => unknown }) => ({ c: single({ work: () => 1 }) }),
+  run: (r: (o: unknown) => unknown) => r({ work: () => 1 }),
+  answers: { A: (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer') },
+})
+export const run = async () => void s
+`
+  const shadowProblems = checkTree({ 'exemplars/one.ts': shadowedState })
+  for (const form of ['on', 'run', 'calls', 'forward']) {
+    ok(
+      shadowProblems.some((p) => p.includes(`form '${form}': no wired exemplar declares it`)),
+      `${form}: ${shadowProblems.join('; ')}`,
+    )
+  }
 })

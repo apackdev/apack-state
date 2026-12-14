@@ -1391,6 +1391,8 @@ type StartsKey<R, H extends string, S, I extends AnyEvent> = [keyof StartsOf<S>]
 
 /** Why a state has no `setup`. */
 type NoSetup = 'a state has no setup: what it does as it is entered is its entered, and what it holds outside its holds'
+/** Why a state has no `invariants`. */
+type NoInvariants = 'a state has no invariants: invariants were removed from the door'
 /** Why an `entered` gives no function. */
 type NoEnteredCleanup = 'an entered gives no function: what is undone as the state is left is given by its holds'
 /** A function, which an `entered` may be written to give, so that what refuses it can say why. */
@@ -2272,6 +2274,8 @@ export type Typed<R, H extends string, S, E extends AnyEvent, A extends Asks, I 
     ) => NamedTable<Readonly<Record<string, Built<'follow'>>>, Names>
     /** A state has no `setup`: what it does as it is entered is its `entered`, and what it holds outside its `holds`. */
     readonly setup?: Refused<NoSetup>
+    /** A state has no `invariants`: invariants were removed from the door. */
+    readonly invariants?: Refused<NoInvariants>
     /**
      * Run as the state is entered, inside the move that enters it, before the states inside it are entered. It may
      * raise, tell, arm and call, and give a change: one of the fields alone is made at once, and a move once the move

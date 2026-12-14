@@ -420,20 +420,23 @@ const keysFor = (name) => (data) => {
   // What could be awaited, and a list of keys that could be
   if (keys === 'thenable') return thenable
   if (keys === 'thenable list') return Object.assign(['k1'], { [THEN]: () => {} })
+  // Depends on `bad` (outside `from: ['want']`), so a reload after flipping `bad` reveals an unbegun key with nothing live
+  if (keys === 'whenBad') return data.bad ? ['k1'] : []
   return keys === undefined ? [] : keys
 }
 
 /** What a declaration is given: what `want` holds for it, under the key where there is one. */
-const given1 = (wanted, key) => {
+const given1 = (wanted, key, data) => {
   const args = key === undefined ? wanted : wanted?.[key]
   if (args === 'throw') throw new Error('the args were asked to throw')
   // Not one value, made here: a change that held it would not have been made
   if (args === 'reads') return reads(false)
   if (args === 'thenable') return thenable
+  if (args === 'whenBad') return data?.bad ? { n: data.n } : null
   return args
 }
-const argsFor = (name) => (data, key) => given1(data.want?.[name]?.args, key)
-const argsOne = (field, name) => (data) => given1(data[field]?.[name], undefined)
+const argsFor = (name) => (data, key) => given1(data.want?.[name]?.args, key, data)
+const argsOne = (field, name) => (data) => given1(data[field]?.[name], undefined, data)
 
 const timers = { t1: { after: 4, expired }, t2: { after: 2, whenArmed: 'ignore', expired } }
 
@@ -1013,9 +1016,10 @@ const drawArgs = (rng) => {
   if (roll < 0.5) return { n: rng.below(2) }
   if (roll < 0.62) return {}
   if (roll < 0.78) return rng.pick([null, false, undefined])
-  if (roll < 0.84) return { n: 1, want: { sub: { n: rng.below(2) }, grand: rng.chance(0.6) ? {} : null, me: {} } }
-  if (roll < 0.88) return { n: { deep: [rng.below(2)] } }
-  if (roll < 0.92) return { zzz: 1 }
+  if (roll < 0.81) return 'whenBad'
+  if (roll < 0.85) return { n: 1, want: { sub: { n: rng.below(2) }, grand: rng.chance(0.6) ? {} : null, me: {} } }
+  if (roll < 0.89) return { n: { deep: [rng.below(2)] } }
+  if (roll < 0.93) return { zzz: 1 }
   // A list, and a table that holds what the list does under the same keys: they are not the same
   if (roll < 0.97) return rng.pick([[1], { 0: 1, length: 1 }])
   return rng.pick([7, 'text', [1], 'throw', 'reads', 'thenable', { n: given }])
@@ -1043,7 +1047,9 @@ const drawKeyed = (rng) => {
           'thenable',
           'thenable list',
         ])
-      : KEYS.filter(() => rng.chance(0.5)).sort(() => rng.next() - 0.5)
+      : roll < 0.14
+        ? 'whenBad'
+        : KEYS.filter(() => rng.chance(0.5)).sort(() => rng.next() - 0.5)
   if (rng.chance(0.05)) return { keys, args: rng.pick(['throw', undefined, null, 7]) }
   const args = {}
   for (const key of KEYS) args[key] = drawArgs(rng)
@@ -1187,6 +1193,10 @@ const drawReloads = (rng) => {
 function drawProgram(rng, depth, shape) {
   if (depth <= 0 || rng.chance(0.15)) return undefined
   if (shape?.wants === true && rng.chance(0.02)) return drawReloads(rng)
+  // Flip a field outside `from: ['want']` and reload `rows` so `again` can reveal an unbegun key while ending nothing live
+  if (shape?.wants === true && rng.chance(0.03)) {
+    return { ops: [['reload', 'rows', undefined]], next: { data: { bad: true } }, bag: { n: 0 } }
+  }
   const ops = []
   for (let count = rng.below(4); count > 0; count--) {
     // A state that declares calls mostly calls them, cancels them and sets its timers for each key
@@ -2818,6 +2828,76 @@ test('C-2: loads, follows, and starts do not re-compare args on steps where no f
       'C-2 deferredDirty: both kernels re-compare on next step after unbegun reload',
     )
     ok(kinds(pingOut, 'defect')[0].message.includes('TRAP_a'), 'C-2 deferredDirty: defect names TRAP_a')
+  }
+
+  // E-7: pure-data reload during reconcile that ends nothing live and leaves an unbegun wanted key
+  for (const [label, loads] of [
+    [
+      'keyed each',
+      {
+        rows: {
+          from: ['a'],
+          each: ({ b }) => (b === 0 ? [] : ['k1']),
+          args: ({ a, b }, key) => ({ a, b, key }),
+          work: () => 1,
+          done: () => {},
+        },
+      },
+    ],
+    [
+      'single load',
+      {
+        rows: {
+          from: ['a'],
+          args: ({ a, b }) => (b === 0 ? null : { a, b }),
+          work: () => 1,
+          done: () => {},
+        },
+      },
+    ],
+  ]) {
+    const def = define({
+      data: { a: 0, b: 0 },
+      on: {
+        REVEAL: (_e, { reload }) => {
+          reload('rows')
+          return { data: { b: 1 } }
+        },
+        PING: () => {},
+      },
+      loads,
+    })
+    const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+    let at = 0
+    const stepBoth = (tag, input) => {
+      at += 1
+      const [theirs, ours] = sides.map((side) => {
+        const s = untouched(() => side.kernel.step(side.config, { at, ...input }))
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(ours.outputs, theirs.outputs, `E-7 deferredDirty (${label}) / ${tag}: outputs differ`)
+      deepStrictEqual(
+        core.snapshot(ours.config),
+        reference.snapshot(theirs.config),
+        `E-7 deferredDirty (${label}) / ${tag}: snapshots differ`,
+      )
+      return ours.outputs
+    }
+    const startOut = stepBoth('start', { kind: 'start', ref: 's', state: def })
+    deepStrictEqual(kinds(startOut, 'launch').length, 0, `E-7 (${label}): nothing launched when b === 0`)
+    const revealOut = stepBoth('REVEAL', { kind: 'event', to: 's', event: { type: 'REVEAL' } })
+    deepStrictEqual(
+      kinds(revealOut, 'launch').length,
+      0,
+      `E-7 (${label}): reload in again ends nothing live, deferring launch to next step`,
+    )
+    const pingOut = stepBoth('PING', { kind: 'event', to: 's', event: { type: 'PING' } })
+    deepStrictEqual(
+      kinds(pingOut, 'launch').length,
+      1,
+      `E-7 (${label}): next step launches the unbegun key preserved by deferredDirty`,
+    )
   }
 
   // R2 Finding 2a (kills askAgain setting dirty = true instead of [key]):
