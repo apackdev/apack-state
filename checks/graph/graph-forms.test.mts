@@ -887,6 +887,30 @@ export const g = lied({ data: { n: 0 } })`,
 export const g = (c ? a : b).state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
         `${netHeader}
 export const g = [b, a][0]!.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
+        `import type { DefinedNet } from '${door}'
+type OptPeers = { here: {}; views: {}; peers?: { target: { events: { type: 'X' } } } }
+type OmittedPeers = { here: {}; views: {} }
+const opt = defineNet<OptPeers>({ peers: { target: true } })
+const lied: DefinedNet<OmittedPeers> = opt
+export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
+        `import type { DefinedNet } from '${door}'
+type OptPeers = { here: {}; views: {}; peers?: { target: { events: { type: 'X' } } } }
+type OmittedPeers = { here: {}; views: {} }
+const om = defineNet<OmittedPeers>()
+const lied: DefinedNet<OptPeers> = om
+export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
+        `import type { DefinedNet } from '${door}'
+type OptPeerKey = { here: {}; views: {}; peers: { target?: { events: { type: 'X' } } } }
+type EmptyPeers = { here: {}; views: {}; peers: {} }
+const opt = defineNet<OptPeerKey>({ peers: { target: true } })
+const lied: DefinedNet<EmptyPeers> = opt
+export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
+        `import type { DefinedNet } from '${door}'
+type OptPeerKey = { here: {}; views: {}; peers: { target?: { events: { type: 'X' } } } }
+type EmptyPeers = { here: {}; views: {}; peers: {} }
+const empty = defineNet<EmptyPeers>()
+const lied: DefinedNet<OptPeerKey> = empty
+export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
       ]) {
         strictEqual(typeErrorsIn(bad).length > 0, true, `expected TS error for:\n${bad}`)
       }

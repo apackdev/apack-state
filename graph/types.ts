@@ -567,7 +567,11 @@ const isDefinedNetMember = (
   const expected = NET_BUILDERS[callCount]
   if (!expected || decl.name.text !== expected) return false
   const parent = decl.parent as TS.Node | undefined
-  return Boolean(parent && ts.isInterfaceDeclaration(parent) && parent.name.text === 'DefinedNet')
+  return Boolean(
+    parent &&
+    ts.isInterfaceDeclaration(parent) &&
+    (parent.name.text === 'DefinedNet' || parent.name.text === 'DefinedNetShape'),
+  )
 }
 
 /** Whether `decl` is a true `const` binding that cannot be reassigned as a namespace property. */
