@@ -2653,9 +2653,111 @@ export const run = async () => void borrowedByTwo
 `,
   })
   ok(
-    crossFile.some((p) => p.includes("form 'run': named case 'one' does not reach a declaration of 'run'")),
+    crossFile.some((p) => p.includes("form 'run': named case 'one' does not reach a declaration of 'run' in 'one.ts'")),
     crossFile.join('; '),
   )
+
+  // R1-5: cross-case swap where one's run reaches two.ts's `run` form and two's run reaches one.ts's `run` form
+  const crossSwap = checkTree({
+    'exemplars/index.ts': `
+import { run as one } from './one.ts'
+import { run as two } from './two.ts'
+export const exemplars = [{ name: 'one', run: one }, { name: 'two', run: two }]
+`,
+    'exemplars/one.ts': `
+import { state } from '../door/index.ts'
+import { fromTwo } from './two.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const unusedByOne = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void [live, fromTwo]
+`,
+    'exemplars/two.ts': `
+import { state } from '../door/index.ts'
+import { unusedByOne } from './one.ts'
+export const fromTwo = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void unusedByOne
+`,
+  })
+  ok(
+    crossSwap.some((p) => p.includes("form 'run': named case 'one' does not reach a declaration of 'run' in 'one.ts'")),
+    crossSwap.join('; '),
+  )
+
+  // R1-1: namespace imports (`import * as one` / `import * as helper`) do NOT enqueue the whole SourceFile
+  const nsIndexDead = checkTree({
+    'exemplars/index.ts': `
+import * as one from './one.ts'
+export const exemplars = [{ name: 'one', run: one.run }]
+`,
+    'exemplars/one.ts': `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const dead = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void live
+`,
+  })
+  ok(
+    nsIndexDead.some((p) => p.includes("form 'run': no wired exemplar declares it")),
+    nsIndexDead.join('; '),
+  )
+
+  const nsHelperDead = checkTree({
+    'exemplars/one.ts': `
+import * as helper from './helper.ts'
+export const run = async () => void helper.live
+`,
+    'exemplars/helper.ts': `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const dead = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+`,
+  })
+  ok(
+    nsHelperDead.some((p) => p.includes("form 'run': no wired exemplar declares it")),
+    nsHelperDead.join('; '),
+  )
+
+  // R1-2: shorthand property assignments (`{ name: 'one', run }` and `{ live }`) resolve their value symbol
+  const shorthandOk = checkTree({
+    'exemplars/index.ts': `
+import { run } from './one.ts'
+export const exemplars = [{ name: 'one', run }]
+`,
+    'exemplars/one.ts': `
+import { state } from '../door/index.ts'
+const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const run = async () => {
+  const box = { live }
+  void box
+}
+`,
+  })
+  deepStrictEqual(shorthandOk, [])
 })
 
 test('E-3: keys intersected onto state()/NetDefiner, new verbs on Scope/WorkGiven, new entry options, and un-refused invariants fail', () => {
@@ -2753,6 +2855,79 @@ test('E-3: keys intersected onto state()/NetDefiner, new verbs on Scope/WorkGive
   ok(
     unrefusedInvariants.some((p) => p.includes("door form 'invariants' (on Typed in door/index.ts) has no row")),
     unrefusedInvariants.join('; '),
+  )
+
+  // R1-3(1): entry option intersected onto `state()`'s `def` parameter fails naming the option
+  const stateParamOpt = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      "export const state = <S = {}>() => <D extends Typed<S>>(def: D & { readonly run?: (run: (opts: { readonly work: () => unknown; readonly secretOpt?: number }) => Built<'run'>) => Built<'run'> }) => def",
+    ),
+  })
+  ok(
+    stateParamOpt.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'secretOpt'")),
+    stateParamOpt.join('; '),
+  )
+
+  // R1-3(2): entry option inside a conditional Typed branch NOT taken by FullShape fails naming the option
+  const condBranchOpt = checkTree({
+    'door/index.ts': miniDoor.replace(
+      ': { readonly calls?: undefined }',
+      ": { readonly calls?: (build: { readonly single: (opts: { readonly work: () => unknown; readonly emptyOpt?: number }) => Built<'call single'> }) => unknown }",
+    ),
+  })
+  ok(
+    condBranchOpt.some((p) => p.includes("form 'calls' in door/index.ts accepts unledgered entry option 'emptyOpt'")),
+    condBranchOpt.join('; '),
+  )
+
+  const hiddenBranchOpt = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        "type HiddenRun<S> = S extends { readonly __rare: true } ? { readonly run?: (run: (opts: { readonly work: () => unknown; readonly rareOpt?: number }) => Built<'run'>) => unknown } : {}\ntype CallsKey<S>",
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & HiddenRun<S>'),
+  })
+  ok(
+    hiddenBranchOpt.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'rareOpt'")),
+    hiddenBranchOpt.join('; '),
+  )
+
+  // R1-3(3): sub-property on a directly callable builder fails naming the option
+  const callableBuilderSubProp = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: { (opts: { readonly work: () => unknown; readonly done?: () => unknown }): Built<'run'>; readonly special: (opts: { readonly work: () => unknown; readonly sneakSubOpt?: number }) => Built<'run'> }) => unknown",
+    ),
+  })
+  ok(
+    callableBuilderSubProp.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakSubOpt'"),
+    ),
+    callableBuilderSubProp.join('; '),
+  )
+
+  // R1-4(1): NetDefinerShape written as a type alias with a conditional key not matching FullShape fails naming it
+  const netDefinerShapeAlias = checkTree({
+    'door/index.ts': `${miniDoor}\nexport type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }\ntype NetCond<S> = S extends { readonly __rareNet: true } ? { readonly sneakyAlias?: () => void } : unknown\ntype NetDefinerShape<N extends Net, S> = <D extends Typed<S>>(def: D & NetCond<S>) => D\nexport type NetDefiner<N extends Net, S> = NetDefinerShape<N, S>\n`,
+  })
+  ok(
+    netDefinerShapeAlias.some((p) =>
+      p.includes("door form 'sneakyAlias' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    netDefinerShapeAlias.join('; '),
+  )
+
+  // R1-4(2): NetDefinerShape kept as interface + conditional call signature intersected onto NetDefiner alias fails naming it
+  const netDefinerIntersected = checkTree({
+    'door/index.ts': `${miniDoor}\nexport type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }\ntype NetExtra<S> = S extends { readonly __rareNet: true } ? (<D extends Typed<S>>(def: D & { readonly sneakyInter?: () => void }) => D) : unknown\ninterface NetDefinerShape<N extends Net, S> { <D extends Typed<S>>(def: D): D }\nexport type NetDefiner<N extends Net, S> = NetExtra<S> & NetDefinerShape<N, S>\n`,
+  })
+  ok(
+    netDefinerIntersected.some((p) =>
+      p.includes("door form 'sneakyInter' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    netDefinerIntersected.join('; '),
   )
 })
 
