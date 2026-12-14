@@ -794,7 +794,20 @@ const untrustedBuilderOfDecl = (
       }
       if (ts.isCallExpression(p) && p.arguments.includes(cur as TS.Expression)) {
         if (isUntrustedStateBuilderCall(env, p, cache.library)) return p.expression
-        // Step through table-builder helper calls (e.g. `arms: ({ single }) => ({ u: single(timer) })`)
+        // Only step through actual table-builder helper calls (e.g. `arms: ({ single }) => ({ u: single(timer) })`),
+        // never arbitrary user functions like `mutate(sub)` which are real escapes.
+        const fn = enclosingFunction(ts, p)
+        if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isMethodDeclaration(fn)))
+          return undefined
+        const fnOuter = outermost(env, fn)
+        const builderProp = ts.isMethodDeclaration(fn)
+          ? fn
+          : fnOuter.parent && ts.isPropertyAssignment(fnOuter.parent) && fnOuter.parent.initializer === fnOuter
+            ? fnOuter.parent
+            : undefined
+        const kind = builderProp ? propName(env, builderProp.name) : undefined
+        if (!kind || !BUILDER_TABLES.has(kind)) return undefined
+        if (!madeByHelper(env, p.expression, fn, kind as TableKind, cache)) return undefined
         cur = p
         continue
       }
@@ -821,11 +834,6 @@ const untrustedBuilderOfDecl = (
         )
           return undefined
         cur = p
-        continue
-      }
-      if (ts.isMethodDeclaration(p) && p.parent && ts.isObjectLiteralExpression(p.parent)) {
-        if (!BUILDER_TABLES.has(propName(env, p.name) ?? '')) return undefined
-        cur = p.parent
         continue
       }
       return undefined

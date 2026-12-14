@@ -991,8 +991,8 @@ const arrState = [realNet.state]
 const arrNamed = [realNet.define('box')]
 const arrDefine = [realNet.define]
 const arrDefiner = [realNet.state<{ data: { n: number } }, { type: 'GO' }>()]
-const mapDefiner = new Map<string, RealDefiner>([['k', realNet.state<{ data: { n: number } }, { type: 'GO' }>()]])
 const nonNullDef = (cond ? realNet.state<{ data: { n: number } }, { type: 'GO' }>() : null)!
+const { ...validCopy } = realNet
 export const n1 = arrState[0]!<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const n2 = arrNamed[0]!<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const n3 = arrDefine[0]!('box')<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
@@ -1001,7 +1001,7 @@ export const n5 = (maybeDef ?? realNet.state<{ data: { n: number } }, { type: 'G
 export const n6 = (maybeBuilder ?? realNet.state)<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const n7 = ((cond && realNet.state<{ data: { n: number } }, { type: 'GO' }>()) || realNet.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const n8 = arrDefiner[0]!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
-export const n9 = mapDefiner.get('k')!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n9 = validCopy.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const n10 = maybeDef!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 const owGuard = Object.assign({}, realNet, { state })
 export const n11 = (owGuard.state<{ data: { n: number } }, { type: 'GO' }>() && realNet.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
@@ -1225,27 +1225,152 @@ interface Forged extends NetDefiner<LocalNet, { data: { n: number } }, { type: '
 const forged = defineNet<LocalNet>().state<{ data: { n: number } }, { type: 'GO' }>() as Forged
 export const g = forged({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
       deepStrictEqual(edges(foreignBrandGraph!), ['tell system target X'])
-      // D-4: sub-interfaces extending `NetDefiner` / `NetNamedBuilder` (and intersected definers) keep peer identity via the net brand.
-      const [subInterface, deepSubInterface, namedSubInterface, intersectedDefiner] = compiled(`
-import type { NetDefiner, NetNamedBuilder } from '${door}'
+      // D-4: sub-interfaces extending `NetDefiner` / `NetNamedBuilder` / `NetStateBuilder` (including same-net unions
+      // and intersected definers) keep peer identity via the net brand.
+      const [subInterface, deepSubInterface, namedSubInterface, intersectedDefiner, sameNetSubUnion] = compiled(`
+import type { NetDefiner, NetNamedBuilder, NetStateBuilder } from '${door}'
 type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
 const realNet = defineNet<RealNet>({ peers: { target: true } })
+declare const cond: boolean
 interface Mine extends NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never> {}
 interface Deep extends Mine {}
 interface NamedSub extends NetNamedBuilder<RealNet, 'box'> {}
+interface SubBuilder1 extends NetStateBuilder<RealNet> { readonly t1?: 1 }
+interface SubBuilder2 extends NetStateBuilder<RealNet> { readonly t2?: 2 }
 type Tagged = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never> & { readonly tag?: string }
 const d1: Mine = realNet.state<{ data: { n: number } }, { type: 'GO' }>()
 const d2: Deep = realNet.state<{ data: { n: number } }, { type: 'GO' }>()
 const d3: NamedSub = realNet.define('box')
 const d4: Tagged = realNet.state<{ data: { n: number } }, { type: 'GO' }>()
+const b1: SubBuilder1 = realNet.state
+const b2: SubBuilder2 = realNet.state
 export const s1 = d1({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const s2 = d2({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const s3 = d3<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
-export const s4 = d4({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+export const s4 = d4({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const s5 = (cond ? b1 : b2)<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
       deepStrictEqual(edges(subInterface!), ['tell peer target X'])
       deepStrictEqual(edges(deepSubInterface!), ['tell peer target X'])
       deepStrictEqual(edges(namedSubInterface!), ['tell peer target X'])
       deepStrictEqual(edges(intersectedDefiner!), ['tell peer target X'])
+      deepStrictEqual(edges(sameNetSubUnion!), ['tell peer target X'])
+      // R5 provenance cases: repeated helper calls, closure/constructor/this wrappers, mutated classes & TS namespaces,
+      // `Object.freeze` wrapping casts, `as any` casts, explicit `this` & defaulted `T | undefined` params, object/array
+      // rest destructuring, parenthesized logical assignment, class inheritance, `Map.get`, aliased/Reflect-mutated boxes,
+      // and erased `{ state } as {}` / opaque `{}` spreads are all rejected as unproven (`tell system`).
+      const r5OwGraphs = compiled(`
+import type { DefinedNet, NetDefiner } from '${door}'
+type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
+type OtherNet = { here: { box: { events: { type: 'GO' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
+type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
+const realNet = defineNet<RealNet>({ peers: { target: true } })
+const otherNet = defineNet<OtherNet>({ peers: { other: true } })
+const owState = Object.assign({}, realNet, { state })
+const narrowedNet: DefinedNet<RealNet> = Object.assign({}, realNet, { state })
+declare const cond: boolean
+declare const maybeNet: DefinedNet<RealNet> | undefined
+const mk = (n: DefinedNet<RealNet>) => n.state<{ data: { n: number } }, { type: 'GO' }>()
+const id = <T>(x: T): T => x
+const mkObj = (n: DefinedNet<RealNet>) => ({ d: n.state<{ data: { n: number } }, { type: 'GO' }>() })
+class CtorDefBox {
+  public d: RealDefiner
+  constructor(n: DefinedNet<RealNet>) { this.d = n.state<{ data: { n: number } }, { type: 'GO' }>() }
+}
+const mkFactory = (n: DefinedNet<RealNet>) => () => n.state<{ data: { n: number } }, { type: 'GO' }>()
+const thisBox = { net: narrowedNet, getBox() { return { d: this.net.state<{ data: { n: number } }, { type: 'GO' }>() } } }
+class StaticMut { static d: RealDefiner = realNet.state<{ data: { n: number } }, { type: 'GO' }>() }
+StaticMut.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+class StaticAssignMut { static d: RealDefiner = realNet.state<{ data: { n: number } }, { type: 'GO' }>() }
+Object.assign(StaticAssignMut, { d: owState.state<{ data: { n: number } }, { type: 'GO' }>() })
+const forgedAny: RealDefiner = state<{ data: { n: number } }, { type: 'GO' }>() as any
+const forgedNetAny: DefinedNet<RealNet> = otherNet as any
+function mkThis(this: void, n: DefinedNet<RealNet>) { return n.state<{ data: { n: number } }, { type: 'GO' }>() }
+const mkDefMaybe = (n: DefinedNet<RealNet> = owState) => n.state<{ data: { n: number } }, { type: 'GO' }>()
+const { ...restCopy } = narrowedNet
+const mkRestObj = ({ ...copy }: DefinedNet<RealNet>) => copy.state<{ data: { n: number } }, { type: 'GO' }>()
+let assignRestCopy: DefinedNet<RealNet> = realNet
+;({ ...assignRestCopy } = narrowedNet)
+const [...arrRestCopy] = [narrowedNet]
+let parenLet: RealDefiner | undefined
+;(parenLet) ??= owState.state<{ data: { n: number } }, { type: 'GO' }>()
+class BaseOw { d = owState.state<{ data: { n: number } }, { type: 'GO' }>() }
+class SubOw extends BaseOw {}
+const mapOw = new Map<string, RealDefiner>([['k', owState.state<{ data: { n: number } }, { type: 'GO' }>()]])
+const erasedAssign = Object.assign({}, realNet, { state } as {})
+const opaqueObj: {} = { state }
+const opaqueSpread = { ...realNet, ...opaqueObj }
+const aliasBox = { d: realNet.state<{ data: { n: number } }, { type: 'GO' }>() }
+const boxAlias = aliasBox
+boxAlias.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+const reflectBox = { d: realNet.state<{ data: { n: number } }, { type: 'GO' }>() }
+Reflect.set(reflectBox, 'd', owState.state<{ data: { n: number } }, { type: 'GO' }>())
+const nestedEscape = { inner: { d: realNet.state<{ data: { n: number } }, { type: 'GO' }>() } }
+const innerRef = nestedEscape.inner
+innerRef.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+export const z1 = (cond ? mk(realNet) : mk(owState))({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z2 = id(id(owState.state<{ data: { n: number } }, { type: 'GO' }>()))({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z3 = mkObj(owState).d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z4 = new CtorDefBox(owState).d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z5 = mkFactory(owState)()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z6 = thisBox.getBox().d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z7 = StaticMut.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z8 = StaticAssignMut.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z9 = Object.freeze(otherNet.state<{ data: { n: number } }, { type: 'GO' }>() as unknown as RealDefiner)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z10 = Object.freeze(state<{ data: { n: number } }, { type: 'GO' }>() as unknown as RealDefiner)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z11 = Object.freeze(otherNet as unknown as DefinedNet<RealNet>).state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z12 = forgedAny({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z13 = forgedNetAny.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z14 = mkThis(owState)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z15 = mkDefMaybe(maybeNet)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z16 = restCopy.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z17 = mkRestObj(narrowedNet)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z18 = assignRestCopy.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z19 = arrRestCopy[0]!.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z20 = parenLet({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z21 = new SubOw().d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z22 = mapOw.get('k')!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z23 = erasedAssign.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z24 = opaqueSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z25 = aliasBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z26 = reflectBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z27 = nestedEscape.inner.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z28 = (cond ? (owState.state<{ data: { n: number } }, { type: 'GO' }>() as never) : realNet.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z29 = ((owState.state<{ data: { n: number } }, { type: 'GO' }>() as unknown as undefined) ?? realNet.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z30 = ((owState.state<{ data: { n: number } }, { type: 'GO' }>() as unknown as false) || realNet.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z31 = (cond ? (owState.state<{ data: { n: number } }, { type: 'GO' }>() as unknown as null) : realNet.state<{ data: { n: number } }, { type: 'GO' }>())!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+const maybeSpread = { ...owState, ...maybeNet }
+export const z32 = maybeSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+      strictEqual(r5OwGraphs.length, 32)
+      for (const each of r5OwGraphs) deepStrictEqual(edges(each), ['tell system target X'])
+      // Mutated TS namespace `export let` (same-file and cross-file, non-erasable syntax -> `graphsIn`).
+      const [nsMutSame, nsMutCross] = graphsIn(
+        `import { NS as ExtNS } from './ns-mut.ts'
+import type { NetDefiner } from '${door}'
+type RealNet = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
+type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
+const realNet = defineNet<RealNet>({ peers: { target: true } })
+const owState = Object.assign({}, realNet, { state })
+namespace NS {
+  export let d: RealDefiner = realNet.state<{ data: { n: number } }, { type: 'GO' }>()
+}
+NS.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+export const a = NS.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const b = ExtNS.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        {
+          'ns-mut.ts': `import { defineNet, state, type NetDefiner } from '${door}'
+type RealNet = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
+type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
+const realNet = defineNet<RealNet>({ peers: { target: true } })
+const owState = Object.assign({}, realNet, { state })
+export namespace NS {
+  export let d: RealDefiner = realNet.state<{ data: { n: number } }, { type: 'GO' }>()
+}
+NS.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+`,
+        },
+      )
+      deepStrictEqual(edges(nsMutSame!), ['tell system target X'])
+      deepStrictEqual(edges(nsMutCross!), ['tell system target X'])
       // D-3: chained ES namespace re-exports (`export * as st`) and ES-module-rooted `import st = S.state` stay
       // trusted read-only builders, while a mutable TS namespace `export const` builder stays untrusted and names the
       // builder in its uncertain finding.
@@ -1445,7 +1570,8 @@ export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single 
         true,
         `expected indirect sub.on spread finding to name NS.s, got: ${messages(indirectSubPropGraph!).join('; ')}`,
       )
-      // Shared `const` passed inside a table-builder callback of `NS.s` (`arms: ({ single }) => ({ u: single(timer) })`) names `NS.s`.
+      // Shared `const` passed inside a table-builder callback of `NS.s` (`arms: ({ single }) => ({ u: single(timer) })`) names `NS.s`,
+      // while a real user function call (`mutate(sub)` or `single(mutate(timer))`) inside `NS.s` does NOT falsely blame `NS.s`.
       const [, tableBuilderNsGraph] = graphsIn(`
 type Shape = { arms: { u: 'single' }; states: { a: {} } }
 const timer = { after: 5, expired: () => {} }
@@ -1461,6 +1587,32 @@ export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single 
         true,
         `expected table-builder spread finding to name NS.s, got: ${messages(tableBuilderNsGraph!).join('; ')}`,
       )
+      for (const userEscapeSrc of [
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const mutate = <T>(x: T): T => x
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: mutate(sub) } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const timer = { after: 5, expired: () => {} }
+const mutate = <T>(x: T): T => x
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single(mutate(timer)) }), states: { a: {} } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ ...timer }) }), states: { a: {} } })`,
+      ]) {
+        const [, escapedGraph] = graphsIn(userEscapeSrc)
+        strictEqual(escapedGraph!.complete, false)
+        strictEqual(
+          messages(escapedGraph!).some((m) => m.includes('not a fixed library builder')),
+          false,
+          `expected arbitrary user call not to blame NS.s, got: ${messages(escapedGraph!).join('; ')}`,
+        )
+      }
     },
   ],
   // holds: graph.reaches

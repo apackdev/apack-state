@@ -472,11 +472,33 @@ const BUILDERS: Readonly<Record<number, string>> = { 1: 'state' }
 /** The builders on `DefinedNet<N>`: `net.state<S>()` is called once before the definition, `net.define(name)<S>()` twice. */
 const NET_BUILDERS: Readonly<Record<number, string>> = { 1: 'state', 2: 'define' }
 
+/** Extracts peer names from a `Net` type's `peers` property. */
+const peersFromNetType = (env: GraphEnv, netType: TS.Type | undefined): ReadonlySet<string> => {
+  const peers = netType?.getProperty('peers')
+  return new Set(
+    peers
+      ? env.checker
+          .getNonNullableType(typeOf(env, peers))
+          .getProperties()
+          .map((each) => each.name)
+      : [],
+  )
+}
+
+/** Whether two `Net` types declare the exact same set of peer names. */
+const samePeerSet = (env: GraphEnv, a: TS.Type, b: TS.Type): boolean => {
+  const pa = peersFromNetType(env, a)
+  const pb = peersFromNetType(env, b)
+  if (pa.size !== pb.size) return false
+  for (const name of pa) if (!pb.has(name)) return false
+  return true
+}
+
 /**
  * Extracts the invariant net type `N` carried by the library's `[NET_BRAND]` property on a callable net builder or
  * definer (including sub-interfaces extending `NetDefiner` / `NetStateBuilder` / `NetNamedBuilder` / `NetDefineBuilder`).
  * Non-callable intersection parts (such as `{ ...realNet.state }`) are ignored so spreading a builder cannot poison
- * another builder or bare `state`.
+ * another builder or bare `state`. Same-net unions of distinct sub-interfaces resolve to their shared net.
  */
 const netBrandStep = (
   env: GraphEnv,
@@ -500,8 +522,14 @@ const netBrandStep = (
   if (type.isUnion()) {
     const nonPrimitive = real(env, type).filter((m) => !(m.flags & env.flags.primitive))
     if (nonPrimitive.length === 1) return netBrandStep(env, nonPrimitive[0]!, library)
-    const anyTagged = nonPrimitive.some((member) => netBrandStep(env, member, library).tagged)
-    return { tagged: anyTagged, net: undefined }
+    if (nonPrimitive.length > 1) {
+      const steps = nonPrimitive.map((member) => netBrandStep(env, member, library))
+      if (steps.every((s) => s.net !== undefined) && steps.every((s) => samePeerSet(env, s.net!, steps[0]!.net!))) {
+        return { tagged: true, net: steps[0]!.net }
+      }
+      return { tagged: steps.some((s) => s.tagged), net: undefined }
+    }
+    return { tagged: false, net: undefined }
   }
   const parts = type.isIntersection() ? type.types : [type]
   let tagged = false
@@ -740,70 +768,276 @@ const isLibraryStateBuilder = (
 }
 
 /** Extracts peer names from a `Net` type's `peers` property. */
-const peersFromNetType = (env: GraphEnv, netType: TS.Type | undefined): ReadonlySet<string> => {
-  const peers = netType?.getProperty('peers')
-  return new Set(
-    peers
-      ? env.checker
-          .getNonNullableType(typeOf(env, peers))
-          .getProperties()
-          .map((each) => each.name)
-      : [],
-  )
-}
-
 /**
  * The names the net of a definition `defineNet<N>()` makes says are peers: the keys of `N`'s `peers`, whether or not
  * it is optional, which the options list, each as `true`, as their type requires. A name a handler tells or asks by
  * is a peer's where it is one of these, and a state of its own system's where it is not. None where the definition is
  * made by `state`.
  *
- * Reads `N` from the invariant library `[NET_BRAND]` on the definer's static type (including sub-interfaces extending
- * a net builder/definer), and rejects call chains whose builder callee is an overloaded intersection (such as
- * `Object.assign({}, net, { state }).state()`), including when stored in a `const` or module export, returned from a
- * wrapper function, or cast inline.
+ * Uses positive provenance: reads `N` from the invariant library `[NET_BRAND]` on the definer's static type (including
+ * sub-interfaces extending a net builder/definer and same-net unions), and accepts those peers only when the definer
+ * traces through immutable, non-overwritten steps to `defineNet<N>()` (or an ambient `declare const` / `.d.ts` binding)
+ * with the same peer set.
  */
 export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.SourceFile): ReadonlySet<string> => {
-  const { ts, checker } = env
+  const { ts, checker, program } = env
+  const isAsConst = (expr: TS.Node): expr is TS.AsExpression =>
+    ts.isAsExpression(expr) &&
+    ts.isTypeReferenceNode(expr.type) &&
+    ts.isIdentifier(expr.type.typeName) &&
+    expr.type.typeName.text === 'const'
   const unwrap = (expr: TS.Node | undefined): TS.Node | undefined => {
     let cur = expr
-    while (cur && (ts.isParenthesizedExpression(cur) || ts.isNonNullExpression(cur) || ts.isSatisfiesExpression(cur)))
-      cur = cur.expression
-    return cur
-  }
-  const unwrapCast = (expr: TS.Node | undefined): TS.Node | undefined => {
-    let cur = expr
-    while (cur) {
-      if (
-        ts.isParenthesizedExpression(cur) ||
+    while (
+      cur &&
+      (ts.isParenthesizedExpression(cur) ||
         ts.isNonNullExpression(cur) ||
         ts.isSatisfiesExpression(cur) ||
-        ts.isAsExpression(cur) ||
-        ts.isTypeAssertionExpression(cur)
-      ) {
-        cur = cur.expression
-      } else if (ts.isCallExpression(cur) && isObjectFreeze(env, cur) && cur.arguments[0]) {
-        cur = cur.arguments[0]
-      } else {
-        break
-      }
+        isAsConst(cur))
+    ) {
+      cur = cur.expression
     }
     return cur
   }
-  const hasTypeCast = (expr: TS.Node | undefined): boolean => {
-    let cur = expr
-    while (cur) {
-      if (ts.isAsExpression(cur) || ts.isTypeAssertionExpression(cur)) return true
-      if (ts.isParenthesizedExpression(cur) || ts.isNonNullExpression(cur) || ts.isSatisfiesExpression(cur)) {
-        cur = cur.expression
-      } else {
-        return false
+  const isObjectAssignCall = (expr: TS.Node): boolean => {
+    if (!ts.isCallExpression(expr) || expr.arguments.length === 0) return false
+    if (expr.arguments.some((arg) => ts.isSpreadElement(arg))) return false
+    const callee = unwrapParens(ts, expr.expression)
+    if (!callee || !ts.isPropertyAccessExpression(callee) || callee.name.text !== 'assign') return false
+    const recv = unwrapParens(ts, callee.expression)
+    if (!recv) return false
+    const recvDecl = checker.getSymbolAtLocation(recv)?.valueDeclaration
+    if (!recvDecl || !program.isSourceFileDefaultLibrary(recvDecl.getSourceFile())) return false
+    const sigDecl = checker.getResolvedSignature(expr)?.declaration
+    return Boolean(sigDecl && program.isSourceFileDefaultLibrary(sigDecl.getSourceFile()))
+  }
+  const isAssignOp = (kind: TS.SyntaxKind): boolean =>
+    kind === ts.SyntaxKind.EqualsToken ||
+    kind === ts.SyntaxKind.PlusEqualsToken ||
+    kind === ts.SyntaxKind.MinusEqualsToken ||
+    kind === ts.SyntaxKind.AsteriskEqualsToken ||
+    kind === ts.SyntaxKind.AsteriskAsteriskEqualsToken ||
+    kind === ts.SyntaxKind.SlashEqualsToken ||
+    kind === ts.SyntaxKind.PercentEqualsToken ||
+    kind === ts.SyntaxKind.LessThanLessThanEqualsToken ||
+    kind === ts.SyntaxKind.GreaterThanGreaterThanEqualsToken ||
+    kind === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken ||
+    kind === ts.SyntaxKind.AmpersandEqualsToken ||
+    kind === ts.SyntaxKind.BarEqualsToken ||
+    kind === ts.SyntaxKind.CaretEqualsToken ||
+    kind === ts.SyntaxKind.BarBarEqualsToken ||
+    kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
+    kind === ts.SyntaxKind.QuestionQuestionEqualsToken
+  const isWrittenTarget = (start: TS.Node, includeProps: boolean): boolean => {
+    let cur: TS.Node = start
+    for (;;) {
+      const p = cur.parent as TS.Node | undefined
+      if (!p) return false
+      if (ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p)) {
+        cur = p
+        continue
+      }
+      if (ts.isBinaryExpression(p) && p.left === cur && isAssignOp(p.operatorToken.kind)) return true
+      if (
+        ts.isDeleteExpression(p) ||
+        ((ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) &&
+          (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken))
+      )
+        return true
+      if ((ts.isForInStatement(p) || ts.isForOfStatement(p)) && p.initializer === cur) return true
+      if (
+        includeProps &&
+        (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) &&
+        p.expression === cur
+      ) {
+        cur = p
+        continue
+      }
+      if (
+        (ts.isShorthandPropertyAssignment(p) && p.name === cur) ||
+        (ts.isPropertyAssignment(p) && p.initializer === cur) ||
+        ((ts.isSpreadAssignment(p) || ts.isSpreadElement(p)) && p.expression === cur) ||
+        ts.isObjectLiteralExpression(p) ||
+        ts.isArrayLiteralExpression(p)
+      ) {
+        cur = p
+        continue
+      }
+      return false
+    }
+  }
+  const statementOfDecl = (decl: TS.VariableDeclaration | TS.BindingElement): TS.Node | undefined => {
+    let cur: TS.Node | undefined = decl
+    while (cur && !ts.isVariableDeclaration(cur)) cur = cur.parent as TS.Node | undefined
+    return cur?.parent?.parent
+  }
+  const isExportedOrInNamespace = (
+    decl: TS.VariableDeclaration | TS.BindingElement | TS.FunctionDeclaration,
+  ): boolean => {
+    const stmt = ts.isFunctionDeclaration(decl) ? decl : statementOfDecl(decl)
+    if (!stmt) return true
+    if (ts.isModuleBlock(stmt.parent)) return true
+    return Boolean(
+      ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
+    )
+  }
+  const isAmbientConst = (decl: TS.VariableDeclaration): boolean => {
+    if (decl.initializer) return false
+    if (!(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)) return false
+    const stmt = statementOfDecl(decl)
+    if (stmt && ts.isModuleBlock(stmt.parent)) return false
+    return isAmbient(env, decl)
+  }
+  const isUnassignedLocalLet = (decl: TS.VariableDeclaration): boolean => {
+    if (!ts.isIdentifier(decl.name) || !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Let)) return false
+    if (isExportedOrInNamespace(decl)) return false
+    const declName = decl.name
+    const sym = checker.getSymbolAtLocation(declName)
+    if (!sym) return false
+    let reassigned = false
+    const visit = (n: TS.Node): void => {
+      if (reassigned) return
+      if (
+        ts.isIdentifier(n) &&
+        n.text === declName.text &&
+        n !== declName &&
+        !isPureTypeNode(ts, n.parent) &&
+        !ts.isQualifiedName(n.parent) &&
+        !ts.isTypeQueryNode(n.parent) &&
+        symbolOfExpr(env, n) === sym
+      ) {
+        if (ts.isExportSpecifier(n.parent) || ts.isExportAssignment(n.parent) || isWrittenTarget(n, false)) {
+          reassigned = true
+          return
+        }
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(decl.getSourceFile())
+    return !reassigned
+  }
+  const isImmutableLocalContainer = (decl: TS.VariableDeclaration | TS.BindingElement, isArray: boolean): boolean => {
+    if (!ts.isIdentifier(decl.name)) return false
+    const declName = decl.name
+    const varDecl = ts.isVariableDeclaration(decl)
+      ? decl
+      : (() => {
+          let cur: TS.Node | undefined = decl.parent
+          while (cur && !ts.isVariableDeclaration(cur)) cur = cur.parent as TS.Node | undefined
+          return cur
+        })()
+    if (!varDecl || !isLocalConst(env, varDecl) || isExportedOrInNamespace(decl)) return false
+    const sym = checker.getSymbolAtLocation(declName)
+    if (!sym) return false
+    let ok = true
+    const visit = (n: TS.Node): void => {
+      if (!ok) return
+      if (
+        ts.isIdentifier(n) &&
+        n.text === declName.text &&
+        n !== declName &&
+        !isPureTypeNode(ts, n.parent) &&
+        !ts.isQualifiedName(n.parent) &&
+        !ts.isTypeQueryNode(n.parent) &&
+        symbolOfExpr(env, n) === sym
+      ) {
+        let top: TS.Node = n
+        while (
+          top.parent &&
+          (ts.isParenthesizedExpression(top.parent) ||
+            ts.isNonNullExpression(top.parent) ||
+            ts.isSatisfiesExpression(top.parent))
+        ) {
+          top = top.parent
+        }
+        const p = top.parent as TS.Node | undefined
+        if (!p) {
+          ok = false
+          return
+        }
+        const allowed =
+          ts.isVoidExpression(p) ||
+          (ts.isSpreadAssignment(p) &&
+            p.expression === top &&
+            Boolean(p.parent && ts.isObjectLiteralExpression(p.parent) && !isWrittenTarget(p.parent, false))) ||
+          (ts.isSpreadElement(p) &&
+            p.expression === top &&
+            Boolean(p.parent && ts.isArrayLiteralExpression(p.parent) && !isWrittenTarget(p.parent, false))) ||
+          (ts.isVariableDeclaration(p) &&
+            p.initializer === top &&
+            (isArray ? ts.isArrayBindingPattern(p.name) : ts.isObjectBindingPattern(p.name))) ||
+          (!isArray &&
+            ts.isCallExpression(p) &&
+            isObjectAssignCall(p) &&
+            p.arguments[0] !== top &&
+            p.arguments.includes(top as TS.Expression)) ||
+          (isArray
+            ? ts.isElementAccessExpression(p) && p.expression === top && !isWrittenTarget(p, true)
+            : (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) &&
+              p.expression === top &&
+              !isWrittenTarget(p, true))
+        if (!allowed) {
+          ok = false
+          return
+        }
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(decl.getSourceFile())
+    return ok
+  }
+  const bindingKey = (decl: TS.BindingElement): string | undefined =>
+    decl.propertyName ? propName(env, decl.propertyName) : ts.isIdentifier(decl.name) ? decl.name.text : undefined
+  const definedNetType = (type: TS.Type): TS.Type | undefined => {
+    const nonNull = checker.getNonNullableType(type)
+    const stateProp = checker.getPropertyOfType(nonNull, 'state')
+    return stateProp ? netBrandStep(env, typeOf(env, stateProp), library).net : undefined
+  }
+  const isLiteralNullish = (expr: TS.Node): boolean => {
+    const cur = unwrap(expr)
+    if (!cur) return false
+    if (cur.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(cur)) return true
+    return ts.isIdentifier(cur) && cur.text === 'undefined' && !checker.getSymbolAtLocation(cur)?.valueDeclaration
+  }
+  const isLiteralFalsy = (expr: TS.Node): boolean => {
+    const cur = unwrap(expr)
+    return Boolean(cur && (cur.kind === ts.SyntaxKind.FalseKeyword || isLiteralNullish(cur)))
+  }
+  const isStrictlyOmitted = (expr: TS.Node, prop: string): boolean => {
+    const cur = unwrap(expr)
+    if (!cur) return false
+    if (ts.isObjectLiteralExpression(cur)) {
+      return cur.properties.every((p) => {
+        if (ts.isSpreadAssignment(p)) return false
+        const name = p.name ? propName(env, p.name) : undefined
+        return name !== undefined && name !== prop
+      })
+    }
+    if (ts.isIdentifier(cur)) {
+      const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
+      const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
+      if (
+        decl &&
+        ts.isBindingElement(decl) &&
+        decl.dotDotDotToken &&
+        ts.isObjectBindingPattern(decl.parent) &&
+        isImmutableLocalContainer(decl, false)
+      ) {
+        return decl.parent.elements.some((el) => !el.dotDotDotToken && bindingKey(el) === prop)
       }
     }
     return false
   }
-  const checkStep = (expr: TS.Node): { readonly tagged: boolean; readonly net: TS.Type | undefined } =>
-    netBrandStep(env, checker.getTypeAtLocation(expr), library)
+  const isGuaranteedPresent = (expr: TS.Node, prop: string): boolean => {
+    const t = checker.getTypeAtLocation(expr)
+    if (t.flags & env.flags.opaque) return false
+    return members(t).every((m) => {
+      const p = m.getProperty(prop)
+      return Boolean(p && !(p.flags & ts.SymbolFlags.Optional))
+    })
+  }
+  const mergeProven = (a: TS.Type | undefined, b: TS.Type | undefined): TS.Type | undefined =>
+    a && b && samePeerSet(env, a, b) ? a : undefined
   const fnReturnExprs = (fn: TS.FunctionLikeDeclaration): readonly TS.Expression[] => {
     if (!fn.body) return []
     if (!ts.isBlock(fn.body)) return [fn.body]
@@ -816,843 +1050,384 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     ts.forEachChild(fn.body, visit)
     return out
   }
-  const bindingKey = (decl: TS.BindingElement): string | undefined =>
-    decl.propertyName ? propName(env, decl.propertyName) : ts.isIdentifier(decl.name) ? decl.name.text : undefined
-  const isAssignOp = (kind: TS.SyntaxKind): boolean =>
-    kind === ts.SyntaxKind.EqualsToken ||
-    kind === ts.SyntaxKind.BarBarEqualsToken ||
-    kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
-    kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken
-  const samePeerSet = (a: TS.Type | undefined, b: TS.Type | undefined): boolean => {
-    if (a === b) return true
-    if (!a || !b) return false
-    const pa = peersFromNetType(env, a)
-    const pb = peersFromNetType(env, b)
-    if (pa.size !== pb.size) return false
-    for (const name of pa) if (!pb.has(name)) return false
+  const isPureZeroArgFn = (
+    fn: TS.Node | undefined,
+  ): fn is TS.ArrowFunction | TS.FunctionExpression | TS.FunctionDeclaration => {
+    if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn))) return false
+    if (!fn.body || fn.parameters.length > 0 || fn.asteriskToken) return false
+    if (ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return false
     return true
   }
-  const isObjectMethod = (call: TS.CallExpression, method: string): boolean => {
-    const callee = unwrapCast(call.expression)
-    if (!callee || !ts.isPropertyAccessExpression(callee) || callee.name.text !== method) return false
-    const receiverExpr = unwrapCast(callee.expression)
-    if (!receiverExpr) return false
-    const receiverDecl = checker.getSymbolAtLocation(receiverExpr)?.valueDeclaration
-    if (!receiverDecl || !env.program.isSourceFileDefaultLibrary(receiverDecl.getSourceFile())) return false
-    const sigDecl = checker.getResolvedSignature(call)?.declaration
-    return Boolean(sigDecl && env.program.isSourceFileDefaultLibrary(sigDecl.getSourceFile()))
-  }
-  const isObjectAssign = (call: TS.CallExpression): boolean => isObjectMethod(call, 'assign')
-  const isObjectCreate = (call: TS.CallExpression): boolean => isObjectMethod(call, 'create')
-  interface ResolvedMembers {
-    readonly exprs: TS.Expression[]
-    readonly fns: TS.FunctionLikeDeclaration[]
-    readonly tainted: boolean
-  }
-  const EMPTY_MEMBERS: ResolvedMembers = { exprs: [], fns: [], tainted: false }
-  const propSeen = new Map<TS.Node, Set<string>>()
-  const paramBindings = new Map<TS.Symbol, ResolvedMembers>()
-  const restParamBindings = new Map<TS.Symbol, readonly TS.Expression[]>()
-  let thisBinding: TS.Node | undefined
-  const withThisBinding = <T>(recv: TS.Node | undefined, run: () => T): T => {
-    const prev = thisBinding
-    thisBinding = recv
-    try {
-      return run()
-    } finally {
-      thisBinding = prev
-    }
-  }
-  const expandCallArgs = (args: readonly TS.Expression[]): TS.Expression[] => {
-    const out: TS.Expression[] = []
-    for (const arg of args) {
-      if (ts.isSpreadElement(arg)) {
-        const inner = unwrapCast(arg.expression)
-        if (inner && ts.isArrayLiteralExpression(inner)) {
-          for (const elem of inner.elements) {
-            if (!ts.isOmittedExpression(elem) && !ts.isSpreadElement(elem)) out.push(elem)
-          }
-        }
-        continue
-      }
-      out.push(arg)
-    }
-    return out
-  }
-  const withParamBindings = <T>(
-    fn: TS.FunctionLikeDeclaration,
-    rawArgs: readonly TS.Expression[],
-    run: () => T,
-    seen: Set<TS.Node>,
-  ): T => {
-    const args = expandCallArgs(rawArgs)
-    const savedParams: Array<[TS.Symbol, ResolvedMembers | undefined]> = []
-    const savedRest: Array<[TS.Symbol, readonly TS.Expression[] | undefined]> = []
-    const bindSym = (sym: TS.Symbol, members: ResolvedMembers): void => {
-      savedParams.push([sym, paramBindings.get(sym)])
-      paramBindings.set(sym, members)
-    }
-    const bindPattern = (pattern: TS.BindingName, source: ResolvedMembers): void => {
-      if (ts.isIdentifier(pattern)) {
-        const sym = checker.getSymbolAtLocation(pattern)
-        if (sym) bindSym(sym, source)
-        return
-      }
-      if (ts.isObjectBindingPattern(pattern)) {
-        for (const elem of pattern.elements) {
-          const key = bindingKey(elem)
-          const exprs: TS.Expression[] = elem.initializer ? [elem.initializer] : []
-          const fns: TS.FunctionLikeDeclaration[] = []
-          let tainted = source.tainted
-          if (key !== undefined) {
-            for (const src of source.exprs) {
-              const sub = resolvePropMembers(src, key, seen)
-              exprs.push(...sub.exprs)
-              fns.push(...sub.fns)
-              tainted ||= sub.tainted
-            }
-          }
-          bindPattern(elem.name, { exprs, fns, tainted })
-        }
-      } else if (ts.isArrayBindingPattern(pattern)) {
-        for (let i = 0; i < pattern.elements.length; i++) {
-          const elem = pattern.elements[i]!
-          if (ts.isOmittedExpression(elem)) continue
-          const exprs: TS.Expression[] = elem.initializer ? [elem.initializer] : []
-          const fns: TS.FunctionLikeDeclaration[] = []
-          let tainted = source.tainted
-          for (const src of source.exprs) {
-            const sub = resolvePropMembers(src, String(i), seen)
-            exprs.push(...sub.exprs)
-            fns.push(...sub.fns)
-            tainted ||= sub.tainted
-          }
-          bindPattern(elem.name, { exprs, fns, tainted })
-        }
-      }
-    }
-    for (let i = 0; i < fn.parameters.length; i++) {
-      const param = fn.parameters[i]!
-      if (param.dotDotDotToken) {
-        if (ts.isIdentifier(param.name)) {
-          const sym = checker.getSymbolAtLocation(param.name)
-          if (sym) {
-            savedRest.push([sym, restParamBindings.get(sym)])
-            restParamBindings.set(sym, args.slice(i))
-          }
-        }
+  const resolveDeclOfSymbol = (symbol: TS.Symbol | undefined): TS.Declaration | undefined => {
+    let cur = symbol
+    const seenSym = new Set<TS.Symbol>()
+    while (cur && cur.flags & ts.SymbolFlags.Alias) {
+      if (seenSym.has(cur)) return undefined
+      seenSym.add(cur)
+      const exportAssign = cur.declarations?.find((d): d is TS.ExportAssignment => ts.isExportAssignment(d))
+      if (exportAssign) return exportAssign
+      const equalsDecl = cur.declarations?.find((d): d is TS.ImportEqualsDeclaration => ts.isImportEqualsDeclaration(d))
+      if (equalsDecl && !isImmutableImportEquals(env, equalsDecl, new Set())) return undefined
+      const next = checker.getImmediateAliasedSymbol(cur)
+      if (!next) {
+        cur = checker.getAliasedSymbol(cur)
         break
       }
-      const exprs: TS.Expression[] = []
-      if (i < args.length) exprs.push(args[i]!)
-      if (param.initializer && (i >= args.length || isUndefined(env, args[i]!))) exprs.push(param.initializer)
-      if (exprs.length > 0) bindPattern(param.name, { exprs, fns: [], tainted: false })
+      cur = next
     }
-    try {
-      return run()
-    } finally {
-      for (let i = savedParams.length - 1; i >= 0; i--) {
-        const [sym, prev] = savedParams[i]!
-        if (prev === undefined) paramBindings.delete(sym)
-        else paramBindings.set(sym, prev)
-      }
-      for (let i = savedRest.length - 1; i >= 0; i--) {
-        const [sym, prev] = savedRest[i]!
-        if (prev === undefined) restParamBindings.delete(sym)
-        else restParamBindings.set(sym, prev)
-      }
-    }
+    return cur?.valueDeclaration ?? cur?.declarations?.[0]
   }
-  const accessChainOf = (expr: TS.Node): { readonly root: TS.Symbol; readonly path: readonly string[] } | undefined => {
-    const path: string[] = []
-    let cur = unwrapParens(ts, expr)
-    while (cur && (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur))) {
-      const k = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
-      if (k === undefined) return undefined
-      path.unshift(k)
-      cur = unwrapParens(ts, cur.expression)
-    }
-    if (!cur || !ts.isIdentifier(cur)) return undefined
-    const root = resolveAlias(env, symbolOfExpr(env, cur))
-    return root ? { root, path } : undefined
-  }
-  const sameChain = (
-    a: { readonly root: TS.Symbol; readonly path: readonly string[] } | undefined,
-    root: TS.Symbol,
-    path: readonly string[],
-  ): boolean =>
-    Boolean(a && a.root === root && a.path.length === path.length && a.path.every((seg, i) => seg === path[i]))
-  const localAssignedExprs = (decl: TS.VariableDeclaration, seen: Set<TS.Node>): ResolvedMembers => {
-    const exprs: TS.Expression[] = []
-    const fns: TS.FunctionLikeDeclaration[] = []
-    let tainted = false
-    if (decl.initializer) exprs.push(decl.initializer)
-    if (isLocalConst(env, decl)) return { exprs, fns, tainted }
-    if (!ts.isIdentifier(decl.name)) return { exprs, fns, tainted }
-    const sym = checker.getSymbolAtLocation(decl.name)
-    if (!sym) return { exprs, fns, tainted }
-    const targetMentionsSym = (target: TS.Node): boolean => {
-      let found = false
-      const walk = (node: TS.Node): void => {
-        if (found) return
-        if (ts.isIdentifier(node) && resolveAlias(env, symbolOfExpr(env, node)) === sym) {
-          found = true
-          return
-        }
-        ts.forEachChild(node, walk)
-      }
-      walk(target)
-      return found
-    }
-    const visitAssignTarget = (target: TS.Expression, rhs: TS.Expression): void => {
-      const lhs = unwrapParens(ts, target)
-      if (!lhs || !targetMentionsSym(lhs)) return
-      if (ts.isIdentifier(lhs) && resolveAlias(env, symbolOfExpr(env, lhs)) === sym) {
-        exprs.push(rhs)
-        return
-      }
-      if (ts.isObjectLiteralExpression(lhs)) {
-        for (const prop of lhs.properties) {
-          if (ts.isShorthandPropertyAssignment(prop)) {
-            if (resolveAlias(env, symbolOfExpr(env, prop.name)) === sym) {
-              if (prop.objectAssignmentInitializer) exprs.push(prop.objectAssignmentInitializer)
-              const sub = resolvePropMembers(rhs, prop.name.text, seen)
-              exprs.push(...sub.exprs)
-              fns.push(...sub.fns)
-              tainted ||= sub.tainted
-            }
-          } else if (ts.isPropertyAssignment(prop)) {
-            if (!targetMentionsSym(prop.initializer)) continue
-            const k = propName(env, prop.name)
-            if (k === undefined) continue
-            const sub = resolvePropMembers(rhs, k, seen)
-            tainted ||= sub.tainted
-            const init = prop.initializer
-            if (ts.isBinaryExpression(init) && init.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-              visitAssignTarget(init.left, init.right)
-              for (const e of sub.exprs) visitAssignTarget(init.left, e)
-            } else {
-              for (const e of sub.exprs) visitAssignTarget(init, e)
-              if (ts.isIdentifier(init) && resolveAlias(env, symbolOfExpr(env, init)) === sym) fns.push(...sub.fns)
-            }
-          }
-        }
-      } else if (ts.isArrayLiteralExpression(lhs)) {
-        for (let i = 0; i < lhs.elements.length; i++) {
-          const elem = lhs.elements[i]!
-          if (ts.isOmittedExpression(elem) || ts.isSpreadElement(elem) || !targetMentionsSym(elem)) continue
-          const sub = resolvePropMembers(rhs, String(i), seen)
-          tainted ||= sub.tainted
-          if (ts.isBinaryExpression(elem) && elem.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-            visitAssignTarget(elem.left, elem.right)
-            for (const e of sub.exprs) visitAssignTarget(elem.left, e)
-          } else {
-            for (const e of sub.exprs) visitAssignTarget(elem, e)
-            if (ts.isIdentifier(elem) && resolveAlias(env, symbolOfExpr(env, elem)) === sym) fns.push(...sub.fns)
-          }
-        }
-      }
-    }
-    const visit = (n: TS.Node): void => {
-      if (ts.isBinaryExpression(n) && isAssignOp(n.operatorToken.kind)) {
-        if (ts.isIdentifier(n.left) && resolveAlias(env, symbolOfExpr(env, n.left)) === sym) {
-          exprs.push(n.right)
-        } else if (n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-          visitAssignTarget(n.left, n.right)
-        }
-      }
-      ts.forEachChild(n, visit)
-    }
-    visit(decl.getSourceFile())
-    return { exprs, fns, tainted }
-  }
-  const chainPropMutations = (
-    file: TS.SourceFile,
-    root: TS.Symbol,
-    path: readonly string[],
-    key: string,
+  const resolveZeroArgFn = (
+    expr: TS.Node | undefined,
     seen: Set<TS.Node>,
-  ): ResolvedMembers => {
-    const exprs: TS.Expression[] = []
-    const fns: TS.FunctionLikeDeclaration[] = []
-    let tainted = false
-    const visit = (n: TS.Node): void => {
-      if (ts.isBinaryExpression(n) && isAssignOp(n.operatorToken.kind)) {
-        const lhs = unwrapParens(ts, n.left)
-        if (lhs && (ts.isPropertyAccessExpression(lhs) || ts.isElementAccessExpression(lhs))) {
-          const propKey = ts.isPropertyAccessExpression(lhs) ? lhs.name.text : writtenKey(env, lhs.argumentExpression)
-          if (propKey === key && sameChain(accessChainOf(lhs.expression), root, path)) {
-            exprs.push(n.right)
-          }
+  ): TS.ArrowFunction | TS.FunctionExpression | TS.FunctionDeclaration | undefined => {
+    const cur = unwrap(expr)
+    if (!cur || seen.has(cur)) return undefined
+    seen.add(cur)
+    try {
+      if (isPureZeroArgFn(cur)) return cur
+      if (ts.isIdentifier(cur)) {
+        const decl = resolveDeclOfSymbol(symbolOfExpr(env, cur))
+        if (!decl) return undefined
+        if (ts.isFunctionDeclaration(decl)) {
+          const exportedInNs =
+            ts.isModuleBlock(decl.parent) &&
+            Boolean(
+              ts.canHaveModifiers(decl) && ts.getModifiers(decl)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
+            )
+          return !exportedInNs && isPureZeroArgFn(decl) ? decl : undefined
         }
-      } else if (ts.isCallExpression(n) && isObjectAssign(n) && n.arguments.length >= 2) {
-        const targetArg = n.arguments[0]!
-        if (!ts.isSpreadElement(targetArg) && sameChain(accessChainOf(targetArg), root, path)) {
-          for (let i = 1; i < n.arguments.length; i++) {
-            const arg = n.arguments[i]!
-            if (ts.isSpreadElement(arg)) {
-              const spreadArr = unwrapCast(arg.expression)
-              if (spreadArr && ts.isArrayLiteralExpression(spreadArr)) {
-                for (const elem of spreadArr.elements) {
-                  if (ts.isOmittedExpression(elem) || ts.isSpreadElement(elem)) continue
-                  const sub = resolvePropMembers(elem, key, seen)
-                  exprs.push(...sub.exprs)
-                  fns.push(...sub.fns)
-                  tainted ||= sub.tainted
-                }
-              }
-              continue
-            }
-            const sub = resolvePropMembers(arg, key, seen)
-            exprs.push(...sub.exprs)
-            fns.push(...sub.fns)
-            tainted ||= sub.tainted
-          }
+        if (ts.isExportAssignment(decl)) return resolveZeroArgFn(decl.expression, seen)
+        if (
+          ts.isVariableDeclaration(decl) &&
+          decl.initializer &&
+          (isLocalConst(env, decl) || isUnassignedLocalLet(decl))
+        )
+          return resolveZeroArgFn(decl.initializer, seen)
+        return undefined
+      }
+      if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
+        const decl = resolveDeclOfSymbol(checker.getSymbolAtLocation(cur))
+        if (!decl) return undefined
+        if (ts.isFunctionDeclaration(decl)) return isPureZeroArgFn(decl) ? decl : undefined
+        if (ts.isExportAssignment(decl)) return resolveZeroArgFn(decl.expression, seen)
+        if (ts.isVariableDeclaration(decl) && decl.initializer && isLocalConst(env, decl))
+          return resolveZeroArgFn(decl.initializer, seen)
+      }
+      return undefined
+    } finally {
+      seen.delete(cur)
+    }
+  }
+  const resolveExportDecl = (nsExpr: TS.Node, prop: string): TS.Declaration | undefined => {
+    const modSym = resolveImmutableAlias(env, checker.getSymbolAtLocation(nsExpr))
+    const rawSym =
+      (modSym ? checker.getExportsOfModule(modSym).find((s) => s.name === prop) : undefined) ??
+      checker.getTypeAtLocation(nsExpr).getProperty(prop)
+    return resolveDeclOfSymbol(rawSym)
+  }
+  const resolveConstArrayElements = (
+    expr: TS.Node | undefined,
+    seen: Set<TS.Node>,
+  ): readonly TS.Expression[] | undefined => {
+    const cur = unwrap(expr)
+    if (!cur || seen.has(cur)) return undefined
+    seen.add(cur)
+    try {
+      if (ts.isCallExpression(cur) && isObjectFreeze(env, cur) && cur.arguments[0]) {
+        return resolveConstArrayElements(cur.arguments[0], seen)
+      }
+      if (ts.isArrayLiteralExpression(cur)) {
+        if (cur.elements.some((el) => ts.isSpreadElement(el) || ts.isOmittedExpression(el))) return undefined
+        return cur.elements
+      }
+      if (ts.isIdentifier(cur)) {
+        const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
+        const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
+        if (decl && ts.isVariableDeclaration(decl) && decl.initializer && isImmutableLocalContainer(decl, true)) {
+          return resolveConstArrayElements(decl.initializer, seen)
         }
       }
-      ts.forEachChild(n, visit)
+      return undefined
+    } finally {
+      seen.delete(cur)
     }
-    visit(file)
-    return { exprs, fns, tainted }
   }
-  const propMemberInLiteral = (obj: TS.ObjectLiteralExpression, key: string, seen: Set<TS.Node>): ResolvedMembers => {
-    const exprs: TS.Expression[] = []
-    const fns: TS.FunctionLikeDeclaration[] = []
-    let tainted = false
-    for (const prop of obj.properties) {
-      if (ts.isSpreadAssignment(prop)) {
-        const sub = resolvePropMembers(prop.expression, key, seen)
-        exprs.push(...sub.exprs)
-        fns.push(...sub.fns)
-        tainted ||= sub.tainted
-        continue
-      }
-      if (!prop.name || propName(env, prop.name) !== key) continue
-      exprs.length = 0
-      fns.length = 0
-      tainted = false
-      if (ts.isPropertyAssignment(prop)) exprs.push(prop.initializer)
-      else if (ts.isShorthandPropertyAssignment(prop)) exprs.push(prop.name)
-      else if (ts.isMethodDeclaration(prop)) fns.push(prop)
-      else if (ts.isGetAccessorDeclaration(prop)) exprs.push(...fnReturnExprs(prop))
+  const provenBranch = (
+    expr: TS.ConditionalExpression | TS.BinaryExpression,
+    check: (branch: TS.Node) => TS.Type | undefined,
+  ): TS.Type | undefined => {
+    if (ts.isConditionalExpression(expr)) {
+      if (isLiteralNullish(expr.whenTrue)) return check(expr.whenFalse)
+      if (isLiteralNullish(expr.whenFalse)) return check(expr.whenTrue)
+      return mergeProven(check(expr.whenTrue), check(expr.whenFalse))
     }
-    return { exprs, fns, tainted }
-  }
-  const propMemberInClass = (
-    cls: TS.ClassLikeDeclaration,
-    key: string,
-    wantStatic: boolean,
-    ctorArgs?: readonly TS.Expression[],
-    seen?: Set<TS.Node>,
-  ): ResolvedMembers => {
-    const exprs: TS.Expression[] = []
-    const fns: TS.FunctionLikeDeclaration[] = []
-    let tainted = false
-    for (const member of cls.members) {
-      if (!wantStatic && ts.isConstructorDeclaration(member)) {
-        const args = ctorArgs ? expandCallArgs(ctorArgs) : []
-        for (let i = 0; i < member.parameters.length; i++) {
-          const param = member.parameters[i]!
-          const isParamProp =
-            ts.canHaveModifiers(param) &&
-            ts
-              .getModifiers(param)
-              ?.some(
-                (m) =>
-                  m.kind === ts.SyntaxKind.PublicKeyword ||
-                  m.kind === ts.SyntaxKind.PrivateKeyword ||
-                  m.kind === ts.SyntaxKind.ProtectedKeyword ||
-                  m.kind === ts.SyntaxKind.ReadonlyKeyword,
-              )
-          if (isParamProp && ts.isIdentifier(param.name) && param.name.text === key) {
-            if (i < args.length) exprs.push(args[i]!)
-            else if (param.initializer) exprs.push(param.initializer)
-          }
-        }
-        if (member.body && seen) {
-          withParamBindings(
-            member,
-            ctorArgs ?? [],
-            () => {
-              const visitCtor = (n: TS.Node): void => {
-                if (ts.isFunctionLike(n) || ts.isClassLike(n)) return
-                if (ts.isBinaryExpression(n) && isAssignOp(n.operatorToken.kind)) {
-                  const lhs = unwrapParens(ts, n.left)
-                  if (lhs && (ts.isPropertyAccessExpression(lhs) || ts.isElementAccessExpression(lhs))) {
-                    const propKey = ts.isPropertyAccessExpression(lhs)
-                      ? lhs.name.text
-                      : writtenKey(env, lhs.argumentExpression)
-                    const recv = unwrapParens(ts, lhs.expression)
-                    if (propKey === key && recv?.kind === ts.SyntaxKind.ThisKeyword) {
-                      const rhs = unwrapCast(n.right)
-                      if (rhs && ts.isIdentifier(rhs)) {
-                        const resolved = resolveDeclMembers(symbolOfExpr(env, rhs), seen)
-                        exprs.push(...resolved.exprs)
-                        fns.push(...resolved.fns)
-                        tainted ||= resolved.tainted
-                      }
-                      exprs.push(n.right)
-                    }
-                  }
-                }
-                ts.forEachChild(n, visitCtor)
-              }
-              ts.forEachChild(member.body!, visitCtor)
-            },
-            seen,
-          )
-        }
-        continue
-      }
-      const isStatic = Boolean(
-        ts.canHaveModifiers(member) && ts.getModifiers(member)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword),
-      )
-      if (isStatic !== wantStatic || !member.name || propName(env, member.name) !== key) continue
-      if (ts.isPropertyDeclaration(member) && member.initializer) exprs.push(member.initializer)
-      else if (ts.isMethodDeclaration(member)) fns.push(member)
-      else if (ts.isGetAccessorDeclaration(member)) exprs.push(...fnReturnExprs(member))
+    const op = expr.operatorToken.kind
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) return check(expr.right)
+    if (op === ts.SyntaxKind.QuestionQuestionToken) {
+      if (isLiteralNullish(expr.left)) return check(expr.right)
+      return mergeProven(check(expr.left), check(expr.right))
     }
-    return { exprs, fns, tainted }
-  }
-  const resolveClassLike = (expr: TS.Node | undefined): TS.ClassLikeDeclaration | undefined => {
-    const cur = unwrapCast(expr)
-    if (!cur) return undefined
-    if (ts.isClassExpression(cur)) return cur
-    if (ts.isIdentifier(cur) || ts.isPropertyAccessExpression(cur)) {
-      const sym = resolveAlias(env, ts.isIdentifier(cur) ? symbolOfExpr(env, cur) : checker.getSymbolAtLocation(cur))
-      const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
-      if (decl && ts.isClassDeclaration(decl)) return decl
+    if (op === ts.SyntaxKind.BarBarToken) {
+      if (isLiteralFalsy(expr.left)) return check(expr.right)
+      return mergeProven(check(expr.left), check(expr.right))
     }
     return undefined
   }
-  const resolveBindingElement = (decl: TS.BindingElement, seen: Set<TS.Node>): ResolvedMembers => {
-    const exprs: TS.Expression[] = []
-    const fns: TS.FunctionLikeDeclaration[] = []
-    let tainted = false
-    if (decl.initializer) exprs.push(decl.initializer)
-    const pattern = decl.parent
-    const containerExprs: TS.Expression[] = []
-    if (ts.isVariableDeclaration(pattern.parent)) {
-      if (pattern.parent.initializer) containerExprs.push(pattern.parent.initializer)
-    } else if (ts.isBindingElement(pattern.parent)) {
-      const parentRes = resolveBindingElement(pattern.parent, seen)
-      containerExprs.push(...parentRes.exprs)
-      tainted ||= parentRes.tainted
-    }
-    const key = ts.isObjectBindingPattern(pattern)
-      ? bindingKey(decl)
-      : ts.isArrayBindingPattern(pattern)
-        ? String(pattern.elements.indexOf(decl))
-        : undefined
-    if (key !== undefined) {
-      for (const container of containerExprs) {
-        const sub = resolvePropMembers(container, key, seen)
-        exprs.push(...sub.exprs)
-        fns.push(...sub.fns)
-        tainted ||= sub.tainted
-      }
-    }
-    return { exprs, fns, tainted }
-  }
-  const resolveDeclMembers = (sym: TS.Symbol | undefined, seen: Set<TS.Node>): ResolvedMembers => {
-    const resolved = resolveAlias(env, sym)
-    if (!resolved) return EMPTY_MEMBERS
-    const bound = paramBindings.get(resolved)
-    if (bound) return bound
-    const fnDecl = resolved.declarations?.find(
-      (d): d is TS.FunctionDeclaration => ts.isFunctionDeclaration(d) && Boolean(d.body),
-    )
-    if (fnDecl)
-      return library && fnDecl.getSourceFile() === library
-        ? EMPTY_MEMBERS
-        : { exprs: [], fns: [fnDecl], tainted: false }
-    const decl = resolved.valueDeclaration ?? resolved.declarations?.[0]
-    if (!decl || (library && decl.getSourceFile() === library)) return EMPTY_MEMBERS
-    if (ts.isExportAssignment(decl)) return { exprs: [decl.expression], fns: [], tainted: false }
-    if (ts.isVariableDeclaration(decl)) return localAssignedExprs(decl, seen)
-    if (ts.isBindingElement(decl)) return resolveBindingElement(decl, seen)
-    return EMPTY_MEMBERS
-  }
-  const resolveArrayAt = (
-    arrExpr: TS.Node,
-    indexExpr: TS.Expression | undefined,
-    seen: Set<TS.Node>,
-  ): ResolvedMembers => {
-    const key = indexExpr ? writtenKey(env, indexExpr) : undefined
-    if (key !== undefined && /^\d+$/.test(key)) return resolvePropMembers(arrExpr, key, seen)
-    const cur = unwrapCast(arrExpr)
-    if (!cur) return EMPTY_MEMBERS
-    if (ts.isArrayLiteralExpression(cur)) {
-      const exprs: TS.Expression[] = []
-      for (const elem of cur.elements) {
-        if (ts.isOmittedExpression(elem)) continue
-        exprs.push(ts.isSpreadElement(elem) ? elem.expression : elem)
-      }
-      return { exprs, fns: [], tainted: false }
-    }
-    if (ts.isIdentifier(cur)) {
-      const sym = resolveAlias(env, symbolOfExpr(env, cur))
-      if (sym && restParamBindings.has(sym)) {
-        return { exprs: [...restParamBindings.get(sym)!], fns: [], tainted: false }
-      }
-      const declRes = resolveDeclMembers(symbolOfExpr(env, cur), seen)
-      const exprs: TS.Expression[] = []
-      let tainted = declRes.tainted
-      for (const target of declRes.exprs) {
-        const sub = resolveArrayAt(target, indexExpr, seen)
-        exprs.push(...sub.exprs)
-        tainted ||= sub.tainted
-      }
-      return { exprs, fns: [], tainted }
-    }
-    return EMPTY_MEMBERS
-  }
-  const resolvePropMembers = (objExpr: TS.Node | undefined, key: string, seen: Set<TS.Node>): ResolvedMembers => {
-    const cur = unwrapCast(objExpr)
-    if (!cur) return EMPTY_MEMBERS
-    // If an inline cast on the receiver claims a net-branded property whose net differs from (or is absent on)
-    // the unwrapped expression's own property, refuse peer identity.
-    if (objExpr && hasTypeCast(objExpr)) {
-      const outerProp = checker.getTypeAtLocation(objExpr).getProperty(key)
-      const outerStep = outerProp ? netBrandStep(env, checker.getTypeOfSymbol(outerProp), library) : undefined
-      if (outerStep?.net) {
-        const innerProp = checker.getTypeAtLocation(cur).getProperty(key)
-        const innerStep = innerProp ? netBrandStep(env, checker.getTypeOfSymbol(innerProp), library) : undefined
-        if (!innerStep?.net || !samePeerSet(innerStep.net, outerStep.net)) {
-          return { exprs: [], fns: [], tainted: true }
-        }
-      }
-    }
-    let keys = propSeen.get(cur)
-    if (keys?.has(key)) return EMPTY_MEMBERS
-    if (!keys) {
-      keys = new Set()
-      propSeen.set(cur, keys)
-    }
-    keys.add(key)
+  const provenNetObj = (expr: TS.Node | undefined, seen: Set<TS.Node>): TS.Type | undefined => {
+    const cur = unwrap(expr)
+    if (!cur || seen.has(cur) || !library) return undefined
+    seen.add(cur)
     try {
-      if (cur.kind === ts.SyntaxKind.ThisKeyword) {
-        return thisBinding ? resolvePropMembers(thisBinding, key, seen) : EMPTY_MEMBERS
+      if (ts.isCallExpression(cur) && isObjectFreeze(env, cur) && cur.arguments[0]) {
+        return provenNetObj(cur.arguments[0], seen)
       }
-      if (ts.isObjectLiteralExpression(cur)) return propMemberInLiteral(cur, key, seen)
-      if (ts.isArrayLiteralExpression(cur)) {
-        const exprs: TS.Expression[] = []
-        const idx = /^\d+$/.test(key) ? Number(key) : -1
-        let hasSpread = false
-        for (let i = 0; i < cur.elements.length; i++) {
-          const elem = cur.elements[i]!
-          if (ts.isSpreadElement(elem)) {
-            hasSpread = true
-            exprs.push(elem.expression)
-          } else if (!ts.isOmittedExpression(elem) && (hasSpread || i === idx)) {
-            exprs.push(elem)
-          }
-        }
-        return { exprs, fns: [], tainted: false }
-      }
-      if (ts.isClassExpression(cur)) return propMemberInClass(cur, key, true)
-      if (ts.isNewExpression(cur)) {
-        const cls = resolveClassLike(cur.expression)
-        return cls ? propMemberInClass(cls, key, false, cur.arguments ?? [], seen) : EMPTY_MEMBERS
-      }
-      if (ts.isConditionalExpression(cur)) {
-        const a = resolvePropMembers(cur.whenTrue, key, seen)
-        const b = resolvePropMembers(cur.whenFalse, key, seen)
-        return { exprs: [...a.exprs, ...b.exprs], fns: [...a.fns, ...b.fns], tainted: a.tainted || b.tainted }
-      }
-      if (ts.isBinaryExpression(cur)) {
-        const kind = cur.operatorToken.kind
-        if (kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken) {
-          const a = resolvePropMembers(cur.left, key, seen)
-          const b = resolvePropMembers(cur.right, key, seen)
-          return { exprs: [...a.exprs, ...b.exprs], fns: [...a.fns, ...b.fns], tainted: a.tainted || b.tainted }
-        }
-        if (kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.CommaToken) {
-          return resolvePropMembers(cur.right, key, seen)
-        }
+      if (ts.isAsExpression(cur) || ts.isTypeAssertionExpression(cur)) {
+        const inner = provenNetObj(cur.expression, seen)
+        if (!inner) return undefined
+        const outer = definedNetType(checker.getTypeAtLocation(cur))
+        return outer && samePeerSet(env, inner, outer) ? inner : undefined
       }
       if (ts.isCallExpression(cur)) {
-        if (isObjectAssign(cur)) {
-          // If the un-narrowed `Object.assign(...)` intersection itself has an overloaded net builder property
-          // (e.g. `const ow: DefinedNet<RealNet> = Object.assign({}, realNet, { state })` or merged nets),
-          // mark it tainted immediately regardless of any narrowing annotation or cast on the outer binding.
-          const assignProp = checker.getTypeAtLocation(cur).getProperty(key)
-          if (assignProp) {
-            const step = netBrandStep(env, checker.getTypeOfSymbol(assignProp), library)
-            if (step.tagged && !step.net) return { exprs: [], fns: [], tainted: true }
-          }
-          const exprs: TS.Expression[] = []
-          const fns: TS.FunctionLikeDeclaration[] = []
-          let tainted = false
-          const inspectSource = (src: TS.Expression): void => {
-            const sub = resolvePropMembers(src, key, seen)
-            exprs.push(...sub.exprs)
-            fns.push(...sub.fns)
-            tainted ||= sub.tainted
-          }
-          for (const arg of cur.arguments) {
-            if (ts.isSpreadElement(arg)) {
-              const spreadArr = unwrapCast(arg.expression)
-              if (spreadArr && ts.isArrayLiteralExpression(spreadArr)) {
-                for (const elem of spreadArr.elements) {
-                  if (!ts.isOmittedExpression(elem) && !ts.isSpreadElement(elem)) inspectSource(elem)
-                }
-              }
-              continue
+        if (isDefineNetRef(env, cur.expression, library)) return definedNetType(checker.getTypeAtLocation(cur))
+        if (cur.arguments.length === 0) {
+          const fn = resolveZeroArgFn(cur.expression, new Set())
+          if (fn) {
+            const returns = fnReturnExprs(fn)
+            if (returns.length === 0) return undefined
+            let acc: TS.Type | undefined
+            for (const ret of returns) {
+              const each = provenNetObj(ret, seen)
+              if (!each) return undefined
+              acc = acc ? mergeProven(acc, each) : each
+              if (!acc) return undefined
             }
-            inspectSource(arg)
-          }
-          return { exprs, fns, tainted }
-        }
-        if (isObjectCreate(cur) && cur.arguments[0] && !ts.isSpreadElement(cur.arguments[0])) {
-          const protoRes = resolvePropMembers(cur.arguments[0], key, seen)
-          const protoProp = checker.getTypeAtLocation(cur.arguments[0]).getProperty(key)
-          if (protoProp) {
-            const step = netBrandStep(env, checker.getTypeOfSymbol(protoProp), library)
-            if (step.tagged && !step.net) return { exprs: [], fns: [], tainted: true }
-          }
-          return protoRes
-        }
-        const callee = unwrapCast(cur.expression)
-        if (callee && ts.isPropertyAccessExpression(callee) && callee.name.text === 'at') {
-          const recvType = checker.getTypeAtLocation(callee.expression)
-          if (real(env, recvType).some((m) => checker.isArrayType(m) || checker.isTupleType(m))) {
-            const elems = resolveArrayAt(callee.expression, cur.arguments[0], seen)
-            const exprs: TS.Expression[] = []
-            const fns: TS.FunctionLikeDeclaration[] = []
-            let tainted = elems.tainted
-            for (const elem of elems.exprs) {
-              const elemProp = checker.getTypeAtLocation(elem).getProperty(key)
-              if (elemProp) {
-                const step = netBrandStep(env, checker.getTypeOfSymbol(elemProp), library)
-                if (step.tagged && !step.net) return { exprs: [], fns: [], tainted: true }
-              }
-              const sub = resolvePropMembers(elem, key, seen)
-              exprs.push(...sub.exprs)
-              fns.push(...sub.fns)
-              tainted ||= sub.tainted
-            }
-            return { exprs, fns, tainted }
+            return acc
           }
         }
-        const recv =
-          callee && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
-            ? callee.expression
-            : undefined
-        const exprs: TS.Expression[] = []
-        const fns: TS.FunctionLikeDeclaration[] = []
-        let tainted = false
-        for (const fn of resolveFns(cur.expression, new Set())) {
-          withThisBinding(recv, () => {
-            withParamBindings(
-              fn,
-              cur.arguments,
-              () => {
-                for (const ret of fnReturnExprs(fn)) {
-                  const sub = resolvePropMembers(ret, key, seen)
-                  exprs.push(...sub.exprs)
-                  fns.push(...sub.fns)
-                  tainted ||= sub.tainted
-                }
-              },
-              seen,
-            )
-          })
-        }
-        return { exprs, fns, tainted }
+        return undefined
       }
-      if (isImmutableModuleNamespace(env, cur)) {
-        return resolveDeclMembers(checker.getTypeAtLocation(cur).getProperty(key), seen)
-      }
-      const exprs: TS.Expression[] = []
-      const fns: TS.FunctionLikeDeclaration[] = []
-      let tainted = false
-      const chain = accessChainOf(cur)
-      if (chain) {
-        const files = new Set<TS.SourceFile>([cur.getSourceFile()])
-        const declFile = (chain.root.valueDeclaration ?? chain.root.declarations?.[0])?.getSourceFile()
-        if (declFile) files.add(declFile)
-        for (const file of files) {
-          const muts = chainPropMutations(file, chain.root, chain.path, key, seen)
-          exprs.push(...muts.exprs)
-          fns.push(...muts.fns)
-          tainted ||= muts.tainted
-        }
+      if (ts.isConditionalExpression(cur) || ts.isBinaryExpression(cur)) {
+        return provenBranch(cur, (b) => provenNetObj(b, seen))
       }
       if (ts.isIdentifier(cur)) {
-        const sym = resolveAlias(env, symbolOfExpr(env, cur))
-        if (sym && restParamBindings.has(sym)) {
-          const rest = restParamBindings.get(sym)!
-          const idx = /^\d+$/.test(key) ? Number(key) : -1
-          if (idx >= 0 && idx < rest.length) return { exprs: [rest[idx]!], fns: [], tainted: false }
-          return EMPTY_MEMBERS
+        const decl = resolveDeclOfSymbol(symbolOfExpr(env, cur))
+        if (!decl) return undefined
+        if (ts.isExportAssignment(decl)) return provenNetObj(decl.expression, seen)
+        if (ts.isVariableDeclaration(decl)) {
+          if (isAmbientConst(decl)) return definedNetType(checker.getTypeAtLocation(decl))
+          if (decl.initializer && (isLocalConst(env, decl) || isUnassignedLocalLet(decl)))
+            return provenNetObj(decl.initializer, seen)
         }
-        const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
-        if (decl && ts.isModuleDeclaration(decl)) {
-          return resolveDeclMembers(checker.getTypeAtLocation(cur).getProperty(key), seen)
-        }
-        if (decl && ts.isClassDeclaration(decl)) {
-          return propMemberInClass(decl, key, true)
-        }
-        const declRes = resolveDeclMembers(symbolOfExpr(env, cur), seen)
-        tainted ||= declRes.tainted
-        for (const target of declRes.exprs) {
-          const targetProp = checker.getTypeAtLocation(target).getProperty(key)
-          if (targetProp) {
-            const step = netBrandStep(env, checker.getTypeOfSymbol(targetProp), library)
-            if (step.tagged && !step.net) return { exprs: [], fns: [], tainted: true }
-          }
-          const sub = resolvePropMembers(target, key, seen)
-          exprs.push(...sub.exprs)
-          fns.push(...sub.fns)
-          tainted ||= sub.tainted
-        }
-      } else if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
-        const sym = resolveAlias(env, checker.getSymbolAtLocation(cur))
-        const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
-        if (decl && ts.isModuleDeclaration(decl)) {
-          return resolveDeclMembers(checker.getTypeAtLocation(cur).getProperty(key), seen)
-        }
-        if (decl && ts.isClassDeclaration(decl)) {
-          return propMemberInClass(decl, key, true)
-        }
-        const subKey = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
-        if (subKey !== undefined) {
-          const parentRes = resolvePropMembers(cur.expression, subKey, seen)
-          tainted ||= parentRes.tainted
-          for (const target of parentRes.exprs) {
-            const targetProp = checker.getTypeAtLocation(target).getProperty(key)
-            if (targetProp) {
-              const step = netBrandStep(env, checker.getTypeOfSymbol(targetProp), library)
-              if (step.tagged && !step.net) return { exprs: [], fns: [], tainted: true }
-            }
-            const sub = resolvePropMembers(target, key, seen)
-            exprs.push(...sub.exprs)
-            fns.push(...sub.fns)
-            tainted ||= sub.tainted
-          }
+        return undefined
+      }
+      if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
+        const decl = resolveExportDecl(cur.expression, cur.name.text)
+        if (!decl) return undefined
+        if (ts.isExportAssignment(decl)) return provenNetObj(decl.expression, seen)
+        if (ts.isVariableDeclaration(decl)) {
+          if (isAmbientConst(decl)) return definedNetType(checker.getTypeAtLocation(decl))
+          if (decl.initializer && isLocalConst(env, decl)) return provenNetObj(decl.initializer, seen)
         }
       }
-      return { exprs, fns, tainted }
+      return undefined
     } finally {
-      keys.delete(key)
+      seen.delete(cur)
     }
   }
-  const resolveFns = (expr: TS.Node | undefined, seen = new Set<TS.Node>()): TS.FunctionLikeDeclaration[] => {
-    const cur = unwrapCast(expr)
-    if (!cur || seen.has(cur)) return []
-    seen.add(cur)
-    if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) return [cur]
-    if (ts.isConditionalExpression(cur)) {
-      return [...resolveFns(cur.whenTrue, seen), ...resolveFns(cur.whenFalse, seen)]
+  const provenFromDecl = (decl: TS.Declaration, seen: Set<TS.Node>): TS.Type | undefined => {
+    if (ts.isExportAssignment(decl)) return provenBuilderNet(decl.expression, seen)
+    if (ts.isVariableDeclaration(decl)) {
+      if (isAmbientConst(decl)) return netBrandStep(env, checker.getTypeAtLocation(decl), library).net
+      if (decl.initializer && (isLocalConst(env, decl) || isUnassignedLocalLet(decl)))
+        return provenBuilderNet(decl.initializer, seen)
+      return undefined
     }
-    if (ts.isBinaryExpression(cur)) {
-      const kind = cur.operatorToken.kind
-      if (kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken) {
-        return [...resolveFns(cur.left, seen), ...resolveFns(cur.right, seen)]
+    if (ts.isBindingElement(decl) && !decl.dotDotDotToken) {
+      const pattern = decl.parent
+      const varDecl = pattern.parent
+      if (!ts.isVariableDeclaration(varDecl) || !isLocalConst(env, varDecl) || !varDecl.initializer) return undefined
+      let srcNet: TS.Type | undefined
+      if (ts.isObjectBindingPattern(pattern)) {
+        const key = bindingKey(decl)
+        if (!key) return undefined
+        srcNet = provenProp(varDecl.initializer, key, seen)
+      } else if (ts.isArrayBindingPattern(pattern)) {
+        const idx = pattern.elements.indexOf(decl)
+        const elements = idx >= 0 ? resolveConstArrayElements(varDecl.initializer, new Set()) : undefined
+        srcNet = elements && idx < elements.length ? provenBuilderNet(elements[idx], seen) : undefined
       }
-      if (kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.CommaToken) {
-        return resolveFns(cur.right, seen)
+      if (decl.initializer) {
+        const defNet = provenBuilderNet(decl.initializer, seen)
+        if (!defNet) return undefined
+        return srcNet ? mergeProven(srcNet, defNet) : undefined
       }
+      return srcNet
     }
-    if (ts.isCallExpression(cur)) {
-      const callee = unwrapCast(cur.expression)
-      const recv =
-        callee && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee))
-          ? callee.expression
-          : undefined
-      const out: TS.FunctionLikeDeclaration[] = []
-      for (const fn of resolveFns(cur.expression, seen)) {
-        withThisBinding(recv, () => {
-          withParamBindings(
-            fn,
-            cur.arguments,
-            () => {
-              for (const ret of fnReturnExprs(fn)) out.push(...resolveFns(ret, seen))
-            },
-            seen,
-          )
-        })
-      }
-      return out
-    }
-    if (ts.isIdentifier(cur)) {
-      const { exprs, fns } = resolveDeclMembers(symbolOfExpr(env, cur), seen)
-      const out = [...fns]
-      for (const e of exprs) out.push(...resolveFns(e, seen))
-      return out
-    }
-    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
-      const key = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
-      if (key === undefined) return []
-      const { exprs, fns } = resolvePropMembers(cur.expression, key, seen)
-      const out = [...fns]
-      for (const e of exprs) out.push(...resolveFns(e, seen))
-      return out
-    }
-    return []
+    return undefined
   }
-  const overwrittenCall = (expr: TS.Node | undefined, seen = new Set<TS.Node>()): boolean => {
-    const cur = unwrapCast(expr)
-    if (!cur || seen.has(cur)) return false
+  const provenProp = (objExpr: TS.Node | undefined, prop: string, seen: Set<TS.Node>): TS.Type | undefined => {
+    const cur = unwrap(objExpr)
+    if (!cur || seen.has(cur) || !library) return undefined
+    if (prop === 'state' || prop === 'define') {
+      const net = provenNetObj(cur, seen)
+      if (net) return net
+    }
     seen.add(cur)
-    const ownStep = checkStep(cur)
-    if (ownStep.tagged && !ownStep.net) return true
-    // An inline `as` or `<T>` cast that claims a net brand with different (or absent) peer identity than the
-    // underlying expression must not manufacture or switch peer identity.
-    if (expr && hasTypeCast(expr)) {
-      const outerStep = checkStep(expr)
-      if (outerStep.net && (!ownStep.net || !samePeerSet(ownStep.net, outerStep.net))) return true
-    }
-    if (ts.isConditionalExpression(cur)) {
-      return overwrittenCall(cur.whenTrue, seen) || overwrittenCall(cur.whenFalse, seen)
-    }
-    if (ts.isBinaryExpression(cur)) {
-      const kind = cur.operatorToken.kind
-      if (kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken) {
-        return overwrittenCall(cur.left, seen) || overwrittenCall(cur.right, seen)
+    try {
+      if (ts.isCallExpression(cur) && isObjectFreeze(env, cur) && cur.arguments[0]) {
+        return provenProp(cur.arguments[0], prop, seen)
       }
-      if (kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.CommaToken) {
-        return overwrittenCall(cur.right, seen)
+      if (isImmutableModuleNamespace(env, cur)) {
+        const decl = resolveExportDecl(cur, prop)
+        return decl ? provenFromDecl(decl, seen) : undefined
       }
-    }
-    if (ts.isCallExpression(cur)) {
-      const callee = unwrapCast(cur.expression)
-      if (!callee) return false
-      if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'at') {
-        const recvType = checker.getTypeAtLocation(callee.expression)
-        if (real(env, recvType).some((m) => checker.isArrayType(m) || checker.isTupleType(m))) {
-          const elems = resolveArrayAt(callee.expression, cur.arguments[0], seen)
-          if (elems.tainted || elems.exprs.some((e) => overwrittenCall(e, seen))) return true
+      if (ts.isObjectLiteralExpression(cur)) {
+        if (cur.properties.some((m) => isNonComputedProtoProp(env, m))) return undefined
+        let acc: TS.Type | undefined
+        for (let i = cur.properties.length - 1; i >= 0; i--) {
+          const member = cur.properties[i]!
+          if (ts.isSpreadAssignment(member)) {
+            if (isStrictlyOmitted(member.expression, prop)) continue
+            const each = provenProp(member.expression, prop, seen)
+            if (!each) return undefined
+            acc = acc ? mergeProven(acc, each) : each
+            if (!acc) return undefined
+            if (isGuaranteedPresent(member.expression, prop)) return acc
+            continue
+          }
+          const name = member.name ? propName(env, member.name) : undefined
+          if (name === undefined) return undefined
+          if (name !== prop) continue
+          const each = ts.isPropertyAssignment(member)
+            ? provenBuilderNet(member.initializer, seen)
+            : ts.isShorthandPropertyAssignment(member)
+              ? provenBuilderNet(member.name, seen)
+              : undefined
+          if (!each) return undefined
+          return acc ? mergeProven(acc, each) : each
+        }
+        return acc
+      }
+      if (ts.isCallExpression(cur) && isObjectAssignCall(cur)) {
+        const target = unwrap(cur.arguments[0])
+        if (!target || !ts.isObjectLiteralExpression(target) || target.properties.length > 0) return undefined
+        let acc: TS.Type | undefined
+        for (let i = cur.arguments.length - 1; i >= 1; i--) {
+          const arg = cur.arguments[i]!
+          if (isStrictlyOmitted(arg, prop)) continue
+          const each = provenProp(arg, prop, seen)
+          if (!each) return undefined
+          acc = acc ? mergeProven(acc, each) : each
+          if (!acc) return undefined
+          if (isGuaranteedPresent(arg, prop)) return acc
+        }
+        return acc
+      }
+      if (ts.isConditionalExpression(cur) || ts.isBinaryExpression(cur)) {
+        return provenBranch(cur, (b) => provenProp(b, prop, seen))
+      }
+      if (ts.isIdentifier(cur)) {
+        const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
+        const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
+        if (!decl) return undefined
+        if (ts.isVariableDeclaration(decl) && decl.initializer && isImmutableLocalContainer(decl, false)) {
+          return provenProp(decl.initializer, prop, seen)
+        }
+        if (
+          ts.isBindingElement(decl) &&
+          decl.dotDotDotToken &&
+          ts.isObjectBindingPattern(decl.parent) &&
+          isImmutableLocalContainer(decl, false)
+        ) {
+          if (decl.parent.elements.some((el) => !el.dotDotDotToken && bindingKey(el) === prop)) return undefined
+          const varDecl = decl.parent.parent
+          if (ts.isVariableDeclaration(varDecl) && varDecl.initializer) {
+            return provenProp(varDecl.initializer, prop, seen)
+          }
         }
       }
-      if (overwrittenCall(cur.expression, seen)) return true
-      const recv =
-        ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? callee.expression : undefined
-      for (const fn of resolveFns(callee, new Set())) {
-        const hit = withThisBinding(recv, () =>
-          withParamBindings(fn, cur.arguments, () => fnReturnExprs(fn).some((ret) => overwrittenCall(ret, seen)), seen),
-        )
-        if (hit) return true
+      return undefined
+    } finally {
+      seen.delete(cur)
+    }
+  }
+  const provenBuilderNet = (expr: TS.Node | undefined, seen: Set<TS.Node>): TS.Type | undefined => {
+    const cur = unwrap(expr)
+    if (!cur || seen.has(cur) || !library) return undefined
+    seen.add(cur)
+    try {
+      if (ts.isCallExpression(cur) && isObjectFreeze(env, cur) && cur.arguments[0]) {
+        return provenBuilderNet(cur.arguments[0], seen)
       }
-      return false
+      if (ts.isAsExpression(cur) || ts.isTypeAssertionExpression(cur)) {
+        const inner = provenBuilderNet(cur.expression, seen)
+        if (!inner) return undefined
+        const outer = netBrandStep(env, checker.getTypeAtLocation(cur), library).net
+        return outer && samePeerSet(env, inner, outer) ? inner : undefined
+      }
+      if (ts.isCallExpression(cur)) {
+        if (isObjectAssignCall(cur)) {
+          for (let i = 1; i < cur.arguments.length; i++) {
+            if (checker.getTypeAtLocation(cur.arguments[i]!).getCallSignatures().length > 0) return undefined
+          }
+          return provenBuilderNet(cur.arguments[0], seen)
+        }
+        const calleeStep = netBrandStep(env, checker.getTypeAtLocation(cur.expression), library)
+        if (calleeStep.tagged) {
+          if (!calleeStep.net) return undefined
+          const calleeProven = provenBuilderNet(cur.expression, seen)
+          return calleeProven && samePeerSet(env, calleeProven, calleeStep.net) ? calleeProven : undefined
+        }
+        if (cur.arguments.length === 0) {
+          const fn = resolveZeroArgFn(cur.expression, new Set())
+          if (fn) {
+            const returns = fnReturnExprs(fn)
+            if (returns.length === 0) return undefined
+            let acc: TS.Type | undefined
+            for (const ret of returns) {
+              const each = provenBuilderNet(ret, seen)
+              if (!each) return undefined
+              acc = acc ? mergeProven(acc, each) : each
+              if (!acc) return undefined
+            }
+            return acc
+          }
+        }
+        return undefined
+      }
+      if (ts.isPropertyAccessExpression(cur)) return provenProp(cur.expression, cur.name.text, seen)
+      if (ts.isElementAccessExpression(cur)) {
+        const key = writtenKey(env, cur.argumentExpression)
+        if (key !== undefined) {
+          const byProp = provenProp(cur.expression, key, seen)
+          if (byProp) return byProp
+          if (/^\d+$/.test(key)) {
+            const elements = resolveConstArrayElements(cur.expression, new Set())
+            const idx = Number(key)
+            if (elements && idx < elements.length) return provenBuilderNet(elements[idx], seen)
+          }
+        }
+        return undefined
+      }
+      if (ts.isConditionalExpression(cur) || ts.isBinaryExpression(cur)) {
+        return provenBranch(cur, (b) => provenBuilderNet(b, seen))
+      }
+      if (ts.isIdentifier(cur)) {
+        const decl = resolveDeclOfSymbol(symbolOfExpr(env, cur))
+        return decl ? provenFromDecl(decl, seen) : undefined
+      }
+      return undefined
+    } finally {
+      seen.delete(cur)
     }
-    if (ts.isIdentifier(cur)) {
-      const resolved = resolveDeclMembers(symbolOfExpr(env, cur), seen)
-      return resolved.tainted || resolved.exprs.some((e) => overwrittenCall(e, seen))
-    }
-    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
-      const key = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
-      if (key === undefined) return false
-      const resolved = resolvePropMembers(cur.expression, key, seen)
-      return resolved.tainted || resolved.exprs.some((e) => overwrittenCall(e, seen))
-    }
-    return false
   }
   const definer = unwrap(node.expression)
-  if (!definer) return new Set()
-  const netType = checkStep(node.expression).net
-  if (!netType || overwrittenCall(definer)) return new Set()
+  if (!definer || !library) return new Set()
+  const netType = netBrandStep(env, checker.getTypeAtLocation(node.expression), library).net
+  if (!netType) return new Set()
+  const proven = provenBuilderNet(definer, new Set())
+  if (!proven || !samePeerSet(env, proven, netType)) return new Set()
   return peersFromNetType(env, netType)
 }
 
