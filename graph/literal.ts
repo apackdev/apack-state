@@ -754,15 +754,34 @@ const untrustedBuilderOfDecl = (
       return undefined
     const symbol = checker.getSymbolAtLocation(decl.name)
     const refs = namesIn(env, decl.getSourceFile(), cache).get(decl.name.text) ?? []
+    const unwrapToContainerParent = (node: TS.Node): TS.Node => {
+      let cur = node
+      for (;;) {
+        const p = cur.parent as TS.Node | undefined
+        if (!p) return cur
+        if (
+          ((ts.isParenthesizedExpression(p) ||
+            ts.isAsExpression(p) ||
+            ts.isTypeAssertionExpression(p) ||
+            ts.isSatisfiesExpression(p) ||
+            ts.isNonNullExpression(p)) &&
+            p.expression === cur) ||
+          (ts.isConditionalExpression(p) && p.condition !== cur) ||
+          (ts.isBinaryExpression(p) &&
+            (p.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+              p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+              p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+              (p.operatorToken.kind === ts.SyntaxKind.CommaToken && p.right === cur))) ||
+          (ts.isCallExpression(p) && isObjectFreeze(env, p) && p.arguments[0] === cur)
+        ) {
+          cur = p
+          continue
+        }
+        return cur
+      }
+    }
     const isUntrustedStateObject = (obj: TS.Node, seenObjs = new Set<TS.Node>()): boolean => {
-      let cur = obj
-      while (
-        cur.parent &&
-        (ts.isParenthesizedExpression(cur.parent) ||
-          ts.isSatisfiesExpression(cur.parent) ||
-          (ts.isCallExpression(cur.parent) && isObjectFreeze(env, cur.parent) && cur.parent.arguments[0] === cur))
-      )
-        cur = cur.parent
+      const cur = unwrapToContainerParent(obj)
       if (seenObjs.has(cur)) return false
       seenObjs.add(cur)
       const p = cur.parent as TS.Node | undefined
@@ -773,18 +792,39 @@ const untrustedBuilderOfDecl = (
         (ts.isPropertyAssignment(p) && p.initializer === cur) ||
         (ts.isShorthandPropertyAssignment(p) && p.name === cur)
       ) {
-        const states = p.parent.parent as TS.Node | undefined
+        const statesTable = unwrapToContainerParent(p.parent)
+        const states = statesTable.parent as TS.Node | undefined
         if (
           states &&
           ((ts.isPropertyAssignment(states) &&
+            states.initializer === statesTable &&
             propName(env, states.name) === 'states' &&
             ts.isObjectLiteralExpression(states.parent)) ||
             (ts.isShorthandPropertyAssignment(states) &&
+              states.name === statesTable &&
               states.name.text === 'states' &&
               ts.isObjectLiteralExpression(states.parent)))
         ) {
           return isUntrustedStateObject(states.parent, seenObjs)
         }
+      }
+      if (
+        ts.isVariableDeclaration(p) &&
+        p.initializer === cur &&
+        ts.isIdentifier(p.name) &&
+        ts.getCombinedNodeFlags(p) & ts.NodeFlags.Const &&
+        !isExported(ts, p)
+      ) {
+        const sym = checker.getSymbolAtLocation(p.name)
+        const varRefs = namesIn(env, p.getSourceFile(), cache).get(p.name.text) ?? []
+        return varRefs.some(
+          (r) =>
+            r !== p.name &&
+            !isPureTypeNode(ts, r.parent) &&
+            !ts.isQualifiedName(r.parent) &&
+            resolveAlias(env, symbolOfExpr(env, r)) === sym &&
+            isUntrustedStateObject(r, seenObjs),
+        )
       }
       return false
     }

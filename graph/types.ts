@@ -905,7 +905,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     if (isExportedOrInNamespace(decl)) return false
     const declName = decl.name
     const sym = checker.getSymbolAtLocation(declName)
-    if (!sym) return false
+    if (!sym || sym.declarations?.length !== 1) return false
     let reassigned = false
     const visit = (n: TS.Node): void => {
       if (reassigned) return
@@ -924,12 +924,40 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     if (!decl.name) return true
     const declName = decl.name
     const sym = checker.getSymbolAtLocation(declName)
-    if (!sym) return false
+    if (!sym || !sym.declarations?.every((d) => ts.isFunctionDeclaration(d))) return false
+    const declScope = enclosingFunction(ts, decl)
     let reassigned = false
     const visit = (n: TS.Node): void => {
       if (reassigned) return
-      if (ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) {
-        if (isWrittenTarget(n, false)) {
+      if (ts.isIdentifier(n) && n.text === declName.text && n !== declName) {
+        if (
+          ts.isVariableDeclaration(n.parent) &&
+          n.parent.name === n &&
+          !(ts.getCombinedNodeFlags(n.parent) & (ts.NodeFlags.Const | ts.NodeFlags.Let)) &&
+          enclosingFunction(ts, n.parent) === declScope
+        ) {
+          reassigned = true
+          return
+        }
+        if (ts.isBindingElement(n.parent) && n.parent.name === n && enclosingFunction(ts, n.parent) === declScope) {
+          let cur: TS.Node | undefined = n.parent.parent
+          while (cur && !ts.isVariableDeclaration(cur)) cur = cur.parent as TS.Node | undefined
+          if (cur && !(ts.getCombinedNodeFlags(cur) & (ts.NodeFlags.Const | ts.NodeFlags.Let))) {
+            reassigned = true
+            return
+          }
+        }
+        if (
+          ts.isFunctionDeclaration(n.parent) &&
+          n.parent.name === n &&
+          n.parent.body &&
+          n.parent !== decl &&
+          enclosingFunction(ts, n.parent) === declScope
+        ) {
+          reassigned = true
+          return
+        }
+        if (isRefToSymbol(n, declName, sym) && isWrittenTarget(n, false)) {
           reassigned = true
           return
         }

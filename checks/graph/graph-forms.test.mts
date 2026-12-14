@@ -1516,6 +1516,22 @@ for ((mkState as unknown) of [() => state]) {}
       deepStrictEqual(edges(expArrGraph!), ['tell system target X'])
       deepStrictEqual(edges(expRestGraph!), ['tell system target X', 'tell system other X'])
       deepStrictEqual(edges(expFnMutGraph!), ['tell system target X'])
+      // R10-2: a `var` redeclaration overwriting a `FunctionDeclaration` must not be trusted as a pure factory.
+      const [varRedeclFnGraph] = graphsIn(
+        `import { getNet } from './var-redecl.ts'
+export const g = getNet().state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        {
+          'var-redecl.ts': `import { defineNet, type DefinedNet } from '${door}'
+type WithPeer = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
+type NoPeers = { here: {}; peers: {}; views: {} }
+const withPeerNet = defineNet<WithPeer>({ peers: { target: true } })
+const noPeersNet = defineNet<NoPeers>()
+export function getNet(): DefinedNet<WithPeer> { return withPeerNet }
+var getNet = (() => noPeersNet) as unknown as () => DefinedNet<WithPeer>
+`,
+        },
+      )
+      deepStrictEqual(edges(varRedeclFnGraph!), ['tell system target X'])
       // Mutated TS namespace `export let` (same-file and cross-file, non-erasable syntax -> `graphsIn`).
       const [nsMutSame, nsMutCross] = graphsIn(
         `import { NS as ExtNS } from './ns-mut.ts'
@@ -1844,6 +1860,75 @@ export const first = NS.s<Shape, { type: 'GO' }>()({
   },
   states: { a: sub },
 })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { states: { a: { arms: { u: 'single' } } } }
+const sub = { GO: () => {} }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  states: ({
+    a: {
+      arms({ single }) {
+        ;(this as any).on.GO = () => {}
+        return { u: single({ after: 5, expired: () => {} }) }
+      },
+      on: sub,
+    },
+  }),
+})
+export const g = state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  states: { a: { arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), on: { ...sub } } },
+})`,
+        `declare const cond: boolean
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()(
+  cond
+    ? {
+        initial: 'a',
+        arms({ single }) {
+          ;(this as any).states.a.on.GO = () => {}
+          return { u: single({ after: 5, expired: () => {} }) }
+        },
+        states: { a: sub },
+      }
+    : { initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: {} } },
+)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms({ single }) {
+    ;(this as any).states.a.on.GO = () => {}
+    return { u: single({ after: 5, expired: () => {} }) }
+  },
+  states: { a: sub },
+} as any)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export namespace NS {
+  export const s = state
+}
+const def = {
+  initial: 'a' as const,
+  arms({ single }: any) {
+    ;(this as any).states.a.on.GO = () => {}
+    return { u: single({ after: 5, expired: () => {} }) }
+  },
+  states: { a: sub },
+}
+export const first = NS.s<Shape, { type: 'GO' }>()(def)
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
       ]) {
         const gs = graphsIn(userEscapeSrc)
