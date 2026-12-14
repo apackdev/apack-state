@@ -1930,6 +1930,49 @@ const def = {
 }
 export const first = NS.s<Shape, { type: 'GO' }>()(def)
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Net = { here: {}; peers: {}; views: {} }
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub: { on: { GO: (e: { type: 'GO' }, s: { arm: (k: 'u') => void }) => void } } = { on: { GO: () => {} } }
+let net = defineNet<Net>()
+net = net
+export const mut = net.state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: {
+    a: ({
+      s: sub,
+      get x() {
+        this.s.on.GO = (_e, { arm }) => arm('u')
+        return this.s
+      },
+    }).x,
+  },
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Net = { here: {}; peers: {}; views: {} }
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+let net = defineNet<Net>()
+net = net
+export const mut = net.state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: { a: ({ x: sub }).x },
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Net = { here: {}; peers: {}; views: {} }
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const timer = { after: 5, expired: () => {} }
+let net = defineNet<Net>()
+net = net
+export const mut = net.state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => {
+    return { u: single(timer) }
+  },
+  states: { a: {} },
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ ...timer }) }), states: { a: {} } })`,
       ]) {
         const gs = graphsIn(userEscapeSrc)
         const escapedGraph = gs[gs.length - 1]!
