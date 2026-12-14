@@ -882,6 +882,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     const stmt = ts.isFunctionDeclaration(decl) ? decl : statementOfDecl(decl)
     if (!stmt) return true
     if (ts.isModuleBlock(stmt.parent)) return true
+    if (!ts.isExternalModule(decl.getSourceFile()) && ts.isSourceFile(stmt.parent)) return true
     return Boolean(
       ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
     )
@@ -922,6 +923,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
   }
   const isUnassignedFunctionDecl = (decl: TS.FunctionDeclaration): boolean => {
     if (!decl.name) return true
+    if (!ts.isExternalModule(decl.getSourceFile()) && ts.isSourceFile(decl.parent)) return false
     const declName = decl.name
     const sym = checker.getSymbolAtLocation(declName)
     if (!sym || !sym.declarations?.every((d) => ts.isFunctionDeclaration(d))) return false
@@ -1111,12 +1113,10 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     const nonNull = checker.getNonNullableType(type)
     const stateProp = checker.getPropertyOfType(nonNull, 'state')
     const defineProp = checker.getPropertyOfType(nonNull, 'define')
-    const stateNet = stateProp ? netBrandStep(env, typeOf(env, stateProp), library).net : undefined
-    const defineNet = defineProp ? netBrandStep(env, typeOf(env, defineProp), library).net : undefined
-    if (stateProp && defineProp) {
-      return stateNet && defineNet && samePeerSet(env, stateNet, defineNet) ? stateNet : undefined
-    }
-    return stateNet ?? defineNet
+    if (!stateProp || !defineProp) return undefined
+    const stateNet = netBrandStep(env, typeOf(env, stateProp), library).net
+    const defineNet = netBrandStep(env, typeOf(env, defineProp), library).net
+    return stateNet && defineNet && samePeerSet(env, stateNet, defineNet) ? stateNet : undefined
   }
   const isLiteralNullish = (expr: TS.Node): boolean => {
     const cur = unwrap(expr)

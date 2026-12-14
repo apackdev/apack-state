@@ -5,9 +5,13 @@
 //
 //   node --test checks/graph/graph-forms.test.mts
 import { deepStrictEqual, strictEqual } from 'node:assert'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { composeGraphs, type StateGraph } from '../../graph/index.ts'
+import { analyseGraphs } from './analyser.mts'
 import { run } from './cases.mts'
-import { door, graphsIn, messages, typeErrorsIn } from './graph-helpers.mts'
+import { door, graphsIn, messages, tsconfig, typeErrorsIn } from './graph-helpers.mts'
 
 /** The graphs of a source that compiles: each form is read as the door types it. */
 const compiled = (source: string, beside?: Record<string, string>): readonly StateGraph[] => {
@@ -1603,6 +1607,69 @@ export declare const bag: { readonly myState: NetStateBuilder<NetB> }
       deepStrictEqual(edges(ambMixedState!), ['tell peer peerA X'])
       deepStrictEqual(edges(ambBagProp!), ['tell peer peerB X'])
       deepStrictEqual(edges(ambNsBagProp!), ['tell peer peerB X'])
+      // R13-1: an ambient object declaring only `define` (or only `state`) plus an index signature must not leak its
+      // brand onto the other unbranded property (`amb.state`, `amb.define`, or namespace-imported `m.amb.state`).
+      const [ambLeakState, ambLeakDefine, ambLeakNs, ambLeakCast] = compiled(
+        `import * as ambIdx from './amb-idx.js'
+import type { NetDefineBuilder, NetStateBuilder } from '${door}'
+type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
+declare const ambDef: { define: NetDefineBuilder<RealNet>; [k: string]: any }
+declare const ambSt: { state: NetStateBuilder<RealNet>; [k: string]: any }
+declare const ambUnk: { define: NetDefineBuilder<RealNet>; [k: string]: unknown }
+const s1: NetStateBuilder<RealNet> = ambDef.state
+const d1: NetDefineBuilder<RealNet> = ambSt.define
+const s2: NetStateBuilder<RealNet> = ambIdx.ambDef.state
+export const g1 = s1<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g2 = d1('box')<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g3 = s2<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g4 = (ambUnk['state'] as NetStateBuilder<RealNet>)<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        {
+          'amb-idx.d.ts': `import type { NetDefineBuilder } from '${door}'
+type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
+export declare const ambDef: { define: NetDefineBuilder<RealNet>; [k: string]: any }
+`,
+        },
+      )
+      for (const each of [ambLeakState!, ambLeakDefine!, ambLeakNs!, ambLeakCast!])
+        deepStrictEqual(edges(each), ['tell system target X'])
+      // R13-3: top-level declarations in a non-module script file are globals mutable from sibling scripts and must not
+      // be trusted as file-private containers, unassigned `let`s, or pure function factories.
+      {
+        const scriptWork = mkdtempSync(join(tmpdir(), 'apack-graph-script-'))
+        try {
+          const mainFile = join(scriptWork, 'main.ts')
+          const mutateFile = join(scriptWork, 'mutate.ts')
+          writeFileSync(
+            mainFile,
+            `type RealNet = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
+declare const realNet: import('${door}').DefinedNet<RealNet>
+declare const bareState: typeof import('${door}').state
+declare const noPeersNet: import('${door}').DefinedNet<{ here: {}; views: {}; peers: {} }>
+const scriptBox = { state: realNet.state }
+const scriptArr = [realNet.state] as const
+let scriptLet = realNet
+function scriptFn() { return realNet }
+const s1 = scriptBox.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+const s2 = scriptArr[0]<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+const s3 = scriptLet.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+const s4 = scriptFn().state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+`,
+          )
+          writeFileSync(
+            mutateFile,
+            `scriptBox.state = bareState as any
+;(scriptArr as any)[0] = bareState
+scriptLet = noPeersNet as any
+scriptFn = (() => noPeersNet) as any
+`,
+          )
+          const scriptGraphs = analyseGraphs([mainFile, mutateFile], { tsconfig }).get(mainFile) ?? []
+          strictEqual(scriptGraphs.length, 4)
+          for (const each of scriptGraphs) deepStrictEqual(edges(each), ['tell system target X'])
+        } finally {
+          rmSync(scriptWork, { recursive: true, force: true })
+        }
+      }
       // D-3: chained ES namespace re-exports (`export * as st`) and ES-module-rooted `import st = S.state` stay
       // trusted read-only builders, while a mutable TS namespace `export const` builder stays untrusted and names the
       // builder in its uncertain finding.
@@ -2041,6 +2108,97 @@ export const mut = net.state<Shape, { type: 'GO' }>()({
   states: { a: bag.sub },
 })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...bag.sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export namespace NS {
+  export const s = state
+}
+const def = {
+  initial: 'a' as const,
+  arms({ single }: any) {
+    ;(this as any).states.a.on.GO = (_e: any, { arm }: any) => arm('u')
+    return { u: single({ after: 5, expired: () => {} }) }
+  },
+  states: { a: sub },
+}
+void def
+export const first = NS.s<Shape, { type: 'GO' }>()(def)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const onA = { GO: () => {} }
+const a = {
+  on: onA,
+  loads(this: { on: { GO: unknown } }) {
+    this.on.GO = (_e: unknown, { arm }: { arm: (n: 'u') => void }) => { arm('u') }
+    return {}
+  },
+}
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: { a } as never,
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const onA = { GO: () => {} }
+const a = {
+  on: onA,
+  loads(this: { on: { GO: unknown } }) {
+    this.on.GO = (_e: unknown, { arm }: { arm: (n: 'u') => void }) => { arm('u') }
+    return {}
+  },
+}
+const wrapped = { a }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: wrapped as any,
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const onA = { GO: () => {} }
+const a = {
+  on: onA,
+  loads(this: { on: { GO: unknown } }) {
+    this.on.GO = (_e: unknown, { arm }: { arm: (n: 'u') => void }) => { arm('u') }
+    return {}
+  },
+}
+const states = { a }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states,
+} as any)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const onA = { GO: () => {} }
+const a = {
+  on: onA,
+  loads(this: { on: { GO: unknown } }) {
+    this.on.GO = (_e: unknown, { arm }: { arm: (n: 'u') => void }) => { arm('u') }
+    return {}
+  },
+}
+const part = { a }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: { ...part } as any,
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
       ]) {
         const gs = graphsIn(userEscapeSrc)
         const escapedGraph = gs[gs.length - 1]!
@@ -2049,6 +2207,122 @@ export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single 
           messages(escapedGraph).some((m) => m.includes('not a fixed library builder')),
           false,
           `expected real escape not to blame builder, got: ${messages(escapedGraph).join('; ')}`,
+        )
+      }
+      // R13-2: direct `state()` calls with an extra `void def` reference, shorthand `states: { a }`, `const wrapped = { a }`,
+      // shorthand `{ states }`, or spread `states: { ...part }` must still run `buildersLeaveAsWritten` and refuse the
+      // mutated spread rather than reporting a false dead timer.
+      for (const directMutSrc of [
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const def = {
+  initial: 'a' as const,
+  arms({ single }: any) {
+    ;(this as any).states.a.on.GO = (_e: any, { arm }: any) => arm('u')
+    return { u: single({ after: 5, expired: () => {} }) }
+  },
+  states: { a: sub },
+}
+void def
+export const first = state<Shape, { type: 'GO' }>()(def)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const onA = { GO: () => {} }
+const a = {
+  on: onA,
+  loads(this: { on: { GO: unknown } }) {
+    this.on.GO = (_e: unknown, { arm }: { arm: (n: 'u') => void }) => { arm('u') }
+    return {}
+  },
+}
+export const first = state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: { a } as never,
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const onA = { GO: () => {} }
+const a = {
+  on: onA,
+  loads(this: { on: { GO: unknown } }) {
+    this.on.GO = (_e: unknown, { arm }: { arm: (n: 'u') => void }) => { arm('u') }
+    return {}
+  },
+}
+const wrapped = { a }
+export const first = state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: wrapped as any,
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const onA = { GO: () => {} }
+const a = {
+  on: onA,
+  loads(this: { on: { GO: unknown } }) {
+    this.on.GO = (_e: unknown, { arm }: { arm: (n: 'u') => void }) => { arm('u') }
+    return {}
+  },
+}
+const states = { a }
+export const first = state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states,
+} as any)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const onA = { GO: () => {} }
+const a = {
+  on: onA,
+  loads(this: { on: { GO: unknown } }) {
+    this.on.GO = (_e: unknown, { arm }: { arm: (n: 'u') => void }) => { arm('u') }
+    return {}
+  },
+}
+const part = { a }
+export const first = state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: { ...part } as any,
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const def = {
+  initial: 'a' as const,
+  arms({ single }: any) {
+    ;(this as any).states.a.on.GO = (_e: any, { arm }: any) => arm('u')
+    return { u: single({ after: 5, expired: () => {} }) }
+  },
+  states: { a: sub },
+}
+const box = { def }
+export const first = state<Shape, { type: 'GO' }>()(box.def)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const def = {
+  initial: 'a' as const,
+  arms({ single }: any) {
+    ;(this as any).states.a.on.GO = (_e: any, { arm }: any) => arm('u')
+    return { u: single({ after: 5, expired: () => {} }) }
+  },
+  states: { a: sub },
+}
+const arr = [def] as const
+export const first = state<Shape, { type: 'GO' }>()(arr[0])
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+      ]) {
+        const gs = graphsIn(directMutSrc)
+        const directGraph = gs[gs.length - 1]!
+        strictEqual(directGraph.complete, false, `expected incomplete graph, got: ${messages(directGraph).join('; ')}`)
+        strictEqual(
+          messages(directGraph).some((m) => m.includes('nothing arms u')),
+          false,
+          `expected no false dead timer, got: ${messages(directGraph).join('; ')}`,
         )
       }
       // R12-2: a `const` also placed in a plain `data` object with a `BUILDER_TABLES` field name (`run`) still names
