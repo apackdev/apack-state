@@ -2234,6 +2234,683 @@ export const data: readonly Case[] = [
         )
         equal(sb.read('sp/kid')?.data['x'], 8, 'child restarts cleanly with new x: 8')
       }
+
+      // 18. C-1: definition whose data is a Proxy throwing on Nth ownKeys call (N = 1..12) never leaks raw error
+      for (let N = 1; N <= 12; N++) {
+        let calls = 0
+        const proxyData = new Proxy(
+          { n: 0 },
+          {
+            ownKeys(t) {
+              calls += 1
+              if (calls >= N) throw new Error('TRAP')
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        let def: ReturnType<typeof define> | undefined
+        let defineErr: unknown
+        try {
+          def = define({
+            data: proxyData,
+            on: { PING: (_e, { data }) => ({ data: { n: Number(data['n']) + 1 } }) },
+          })
+        } catch (err) {
+          defineErr = err
+        }
+        if (defineErr !== undefined) {
+          ok(
+            defineErr instanceof TypeError &&
+              /could not be read|could not be frozen|not plain data/.test(defineErr.message),
+            `C-1 N=${N}: define threw refusal TypeError instead of raw error: ${String(defineErr)}`,
+          )
+          continue
+        }
+        const cb = bench(kernel)
+        const startOut = cb.start('s', def!)
+        const startDefects = of(startOut, 'defect')
+        if (startDefects.length > 0) {
+          equal(startDefects.length, 1, `C-1 N=${N}: refused start emits one defect`)
+          ok(
+            startDefects[0]!.message.includes('could not be read') &&
+              startDefects[0]!.message.includes('so nothing was started'),
+            `C-1 N=${N}: start refusal wording: ${startDefects[0]!.message}`,
+          )
+          equal(cb.read('s'), undefined, `C-1 N=${N}: refused start starts nothing`)
+        } else {
+          const pingOut = cb.event('s', 'PING')
+          equal(of(pingOut, 'defect'), [], `C-1 N=${N}: accepted start handles PING with zero defects`)
+          equal(cb.read('s')?.data['n'], 1, `C-1 N=${N}: accepted start updates n to 1`)
+        }
+      }
+      // C-1 errorText safety: throwing a Proxy whose getPrototypeOf throws inside ownKeys must still throw TypeError from define()
+      {
+        const hostileErr = new Proxy(
+          {},
+          {
+            getPrototypeOf() {
+              throw new Error('RAW_PROTO_BOOM')
+            },
+          },
+        )
+        let caught: unknown
+        try {
+          define({
+            data: new Proxy(
+              { n: 0 },
+              {
+                ownKeys() {
+                  throw hostileErr
+                },
+              },
+            ),
+          })
+        } catch (err) {
+          caught = err
+        }
+        ok(
+          caught instanceof TypeError && caught.message.includes('could not be read'),
+          `C-1 hostile thrown error from ownKeys throws TypeError: ${String(caught)}`,
+        )
+      }
+
+      // 19. C-3: progress updates Proxy returning an endless generator for entries / Symbol.iterator is bounded and refused
+      {
+        let entriesYields = 0
+        let iterYields = 0
+        const makeEndless = (prop: 'entries' | typeof Symbol.iterator) =>
+          new Proxy([1, 2], {
+            get(t, k, r) {
+              if (k === prop) {
+                return function* () {
+                  for (let i = 0; ; i++) {
+                    if (prop === 'entries') entriesYields += 1
+                    else iterYields += 1
+                    yield prop === 'entries' ? [i, i] : i
+                  }
+                }
+              }
+              return Reflect.get(t, k, r)
+            },
+          })
+        for (const [label, prop] of [
+          ['entries', 'entries'],
+          ['Symbol.iterator', Symbol.iterator],
+        ] as const) {
+          const endOut = b.step({ kind: 'progress', work: callWork, updates: makeEndless(prop) as never })
+          equal(of(endOut, 'defect').length, 1, `C-3 ${label}: endless progress iterator produces one defect`)
+          ok(
+            only(endOut, 'defect').message.includes('an input was not taken'),
+            `C-3 ${label}: refusal uses input wording: ${only(endOut, 'defect').message}`,
+          )
+        }
+        ok(entriesYields <= 3, `C-3: endless entries generator bounded by length (got ${entriesYields} yields)`)
+        equal(iterYields, 0, 'C-3: endless Symbol.iterator generator is never entered')
+      }
+
+      // 20. C-5: ask handler throwing an Error whose message mutates across reads reports the same first message in both defect and failure outcome
+      {
+        let msgReads = 0
+        const askState = define({
+          data: {},
+          answers: {
+            FAIL: () => {
+              const err = new Error('initial')
+              Object.defineProperty(err, 'message', {
+                get() {
+                  msgReads += 1
+                  return msgReads === 1 ? 'm1' : 'm2'
+                },
+                configurable: true,
+              })
+              throw err
+            },
+          },
+        })
+        const ab = bench(kernel)
+        ab.start('as', askState)
+        const aOut = ab.ask('as', 'FAIL', 'ask-1', {})
+        equal(msgReads, 1, 'C-5: thrown ask error message is read once')
+        const d = only(aOut, 'defect')
+        const ans = only(aOut, 'answer')
+        ok(d.message.includes('m1') && !d.message.includes('m2'), `C-5 defect says m1: ${d.message}`)
+        ok(!ans.outcome.ok, 'C-5 ask fails')
+        ok(
+          ans.outcome.failure.message.includes('m1') && !ans.outcome.failure.message.includes('m2'),
+          `C-5 answer failure says m1: ${ans.outcome.failure.message}`,
+        )
+      }
+
+      // 21. C-8: runtime enforcement of the 5 unconstrained generic union/intersection shapes (state data changes for the 4 state-data shapes, plus ask args)
+      {
+        let handlerRan = 0
+        const genState = define({
+          data: { cur: null as unknown, xs: [] as unknown[], x: null as unknown },
+          on: {
+            SET_CUR_DATE: () => {
+              handlerRan += 1
+              return { data: { cur: new Date(0) } }
+            },
+            SET_CUR_MAP: () => {
+              handlerRan += 1
+              return { data: { cur: new Map() } }
+            },
+            SET_XS_DATE: () => {
+              handlerRan += 1
+              return { data: { xs: [new Date(0)] } }
+            },
+            SET_X_DATE: () => {
+              handlerRan += 1
+              return { data: { x: { ok: 1, d: new Date(0) } } }
+            },
+          },
+          answers: {
+            F: () => 1,
+          },
+        })
+        const gb = bench(kernel)
+        gb.start('gs', genState)
+        const shapeCases: readonly [string, () => ReturnType<typeof gb.step>, string, string][] = [
+          ['T | Date', () => gb.event('gs', 'SET_CUR_DATE'), 'data.cur', 'not plain data (Date)'],
+          ['T | Map<string, number> | null', () => gb.event('gs', 'SET_CUR_MAP'), 'data.cur', 'not plain data (Map)'],
+          ['(T | Date)[]', () => gb.event('gs', 'SET_XS_DATE'), 'data.xs[0]', 'not plain data (Date)'],
+          ['T & { d: Date }', () => gb.event('gs', 'SET_X_DATE'), 'data.x.d', 'not plain data (Date)'],
+          ['ask args: T | Date', () => gb.ask('gs', 'F', 'c8-ask', new Date(0)), 'args', 'not plain data (Date)'],
+        ]
+        for (const [label, runCase, pathPart, kindPart] of shapeCases) {
+          const out = runCase()
+          const d = only(out, 'defect')
+          ok(
+            d.message.includes(pathPart) && d.message.includes(kindPart),
+            `C-8 ${label}: refused with path and kind: ${d.message}`,
+          )
+        }
+        equal(handlerRan, 4, 'C-8: all 4 state-data handlers actually executed and had their returned data refused')
+      }
+
+      // 22. R2-1 (C-1): loads.<name>.every Proxy never throws out of step() or size() on root or substate
+      {
+        const sharedWork = () => 1
+        const sharedDone = () => {}
+        for (let N = 1; N <= 6; N++) {
+          let gets = 0
+          const every = new Proxy(
+            { ms: 100, first: 'after' as const },
+            {
+              get(t, k, r) {
+                if ((k === 'ms' || k === 'first') && ++gets >= N) throw new Error(`EVERY_GET_${N}`)
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          const eb = bench(kernel)
+          const def = define({ data: { x: 0 }, loads: { l: { every, work: sharedWork, done: sharedDone } } })
+          const out = eb.start('e', def)
+          ok(Array.isArray(out), `C-1 every root get N=${N}: step returned outputs without throwing`)
+          ok(typeof kernel.size(eb.config) === 'number', `C-1 every root get N=${N}: size() did not throw`)
+        }
+        // Substate entry + late-throwing ownKeys / getOwnPropertyDescriptor / getPrototypeOf on loads.l.every
+        for (const trap of ['ownKeys', 'getOwnPropertyDescriptor', 'getPrototypeOf'] as const) {
+          let armed = false
+          const every = new Proxy(
+            { ms: 100, first: 'after' as const },
+            {
+              [trap](...args: unknown[]) {
+                if (armed) throw new Error(`EVERY_LATE_${trap}`)
+                return (Reflect[trap] as (...a: unknown[]) => unknown)(...args)
+              },
+            },
+          )
+          const sb = bench(kernel)
+          const subDef = define({
+            data: { x: 0 },
+            initial: 'a',
+            states: {
+              a: { on: { GO: () => ({ at: 'b' }) } },
+              b: { loads: { l: { every, work: sharedWork, done: sharedDone } } },
+            },
+          })
+          sb.start('sub', subDef)
+          armed = true
+          const goOut = sb.event('sub', 'GO')
+          equal(of(goOut, 'defect').length, 0, `C-1 every substate late ${trap}: GO produces no defect`)
+          ok(typeof kernel.size(sb.config) === 'number', `C-1 every substate late ${trap}: size() did not throw`)
+        }
+      }
+
+      // 23. R4-3 (C-1): define() refuses Proxies throwing on getOwnPropertyDescriptor and 2nd getPrototypeOf (readThrough) with TypeError
+      {
+        const descProxy = new Proxy(
+          { x: 1 },
+          {
+            getOwnPropertyDescriptor() {
+              throw new Error('DESC_BOOM')
+            },
+          },
+        )
+        let descErr: unknown
+        try {
+          define({ data: { box: descProxy } })
+        } catch (err) {
+          descErr = err
+        }
+        ok(descErr instanceof TypeError, 'C-1 define(): throwing getOwnPropertyDescriptor throws TypeError')
+        ok(
+          (descErr as TypeError).message.includes('at box.x') && (descErr as TypeError).message.includes('DESC_BOOM'),
+          `C-1 define(): getOwnPropertyDescriptor TypeError includes path and cause: ${(descErr as TypeError).message}`,
+        )
+
+        for (let N = 1; N <= 4; N++) {
+          let protoCalls = 0
+          const nthProtoProxy = new Proxy(
+            { x: 1 },
+            {
+              getPrototypeOf(t) {
+                if (++protoCalls >= N) throw new Error(`PROTO_${N}_BOOM`)
+                return Reflect.getPrototypeOf(t)
+              },
+            },
+          )
+          let protoErr: unknown
+          try {
+            define({ data: { box: nthProtoProxy } })
+          } catch (err) {
+            protoErr = err
+          }
+          ok(protoErr instanceof TypeError, `C-1 define(): N=${N} getPrototypeOf throw throws TypeError`)
+          if (N >= 2 && N <= 3) {
+            ok(
+              (protoErr as TypeError).message.includes(`PROTO_${N}_BOOM`),
+              `C-1 define(): N=${N} getPrototypeOf TypeError includes cause: ${(protoErr as TypeError).message}`,
+            )
+          }
+        }
+
+        // R6-4: unprintable thrown error (Object.create(null)), nested data ownKeys throw, and def 2nd getOwnPropertyDescriptor throw
+        {
+          let unprintErr: unknown
+          try {
+            define({
+              data: new Proxy(
+                { x: 1 },
+                {
+                  ownKeys() {
+                    throw Object.create(null)
+                  },
+                },
+              ),
+            })
+          } catch (err) {
+            unprintErr = err
+          }
+          ok(unprintErr instanceof TypeError, 'C-1 define(): unprintable error throws TypeError')
+          ok(
+            (unprintErr as TypeError).message.includes('[unprintable]'),
+            `C-1 define(): unprintable error message uses [unprintable]: ${(unprintErr as TypeError).message}`,
+          )
+
+          let nestedKeysErr: unknown
+          try {
+            define({
+              data: {
+                inner: new Proxy(
+                  { a: 1 },
+                  {
+                    ownKeys() {
+                      throw new Error('NESTED_KEYS_BOOM')
+                    },
+                  },
+                ),
+              },
+            })
+          } catch (err) {
+            nestedKeysErr = err
+          }
+          ok(nestedKeysErr instanceof TypeError, 'C-1 define(): nested data ownKeys throw becomes TypeError')
+          ok(
+            (nestedKeysErr as TypeError).message.includes('at inner') &&
+              (nestedKeysErr as TypeError).message.includes('NESTED_KEYS_BOOM'),
+            `C-1 define(): nested data ownKeys TypeError includes path and cause: ${(nestedKeysErr as TypeError).message}`,
+          )
+
+          let defDescCalls = 0
+          let defDescErr: unknown
+          try {
+            define(new Proxy(
+              { data: { x: 1 } },
+              {
+                getOwnPropertyDescriptor(t, k) {
+                  if (++defDescCalls >= 2) throw new Error('DEF_DESC_BOOM')
+                  return Reflect.getOwnPropertyDescriptor(t, k)
+                },
+              },
+            ))
+          } catch (err) {
+            defDescErr = err
+          }
+          ok(defDescErr instanceof TypeError, 'C-1 define(): def 2nd getOwnPropertyDescriptor throw becomes TypeError')
+          ok(
+            (defDescErr as TypeError).message.includes('DEF_DESC_BOOM'),
+            `C-1 define(): def 2nd getOwnPropertyDescriptor TypeError includes cause: ${(defDescErr as TypeError).message}`,
+          )
+
+          // R7-2: descriptorOf across settle, ownEntries, settleDef starts.state, readThrough, freezeThrough, plus errorText non-string message
+          const r7Cases: readonly [string, () => unknown, string][] = [
+            [
+              'settle descriptorOf',
+              () =>
+                define(
+                  new Proxy(
+                    { on: {} },
+                    {
+                      getOwnPropertyDescriptor() {
+                        throw new Error('SETTLE_DESC_BOOM')
+                      },
+                    },
+                  ) as never,
+                ),
+              'SETTLE_DESC_BOOM',
+            ],
+            [
+              'ownEntries descriptorOf',
+              () => {
+                let n = 0
+                return define({
+                  states: new Proxy(
+                    { a: {} },
+                    {
+                      getOwnPropertyDescriptor(t, k) {
+                        if (++n === 2) throw new Error('OWNENTRIES_DESC_BOOM')
+                        return Reflect.getOwnPropertyDescriptor(t, k)
+                      },
+                    },
+                  ) as never,
+                })
+              },
+              'OWNENTRIES_DESC_BOOM',
+            ],
+            [
+              'settleDef starts.state descriptorOf',
+              () => {
+                let n = 0
+                return define({
+                  starts: {
+                    c: new Proxy(
+                      { state: {} },
+                      {
+                        getOwnPropertyDescriptor(t, k) {
+                          if (++n === 2) throw new Error('STARTS_STATE_DESC_BOOM')
+                          return Reflect.getOwnPropertyDescriptor(t, k)
+                        },
+                      },
+                    ) as never,
+                  },
+                })
+              },
+              'STARTS_STATE_DESC_BOOM',
+            ],
+            [
+              'readThrough descriptorOf',
+              () =>
+                define({
+                  extra: new Proxy(
+                    { a: 1 },
+                    {
+                      getOwnPropertyDescriptor() {
+                        throw new Error('READTHROUGH_DESC_BOOM')
+                      },
+                    },
+                  ),
+                } as never),
+              'READTHROUGH_DESC_BOOM',
+            ],
+            [
+              'freezeThrough descriptorOf',
+              () => {
+                let n = 0
+                return define({
+                  extra: new Proxy(
+                    { a: 1 },
+                    {
+                      getOwnPropertyDescriptor(t, k) {
+                        if (++n === 3) throw new Error('FREEZETHROUGH_DESC_BOOM')
+                        return Reflect.getOwnPropertyDescriptor(t, k)
+                      },
+                    },
+                  ),
+                } as never)
+              },
+              'FREEZETHROUGH_DESC_BOOM',
+            ],
+            [
+              'errorText non-string error.message',
+              () =>
+                define({
+                  data: new Proxy(
+                    { x: 1 },
+                    {
+                      ownKeys() {
+                        const err = new Error('ignored')
+                        Object.defineProperty(err, 'message', { value: Object.create(null), configurable: true })
+                        throw err
+                      },
+                    },
+                  ),
+                }),
+              'could not be read:',
+            ],
+          ]
+          for (const [label, fn, expectedPart] of r7Cases) {
+            let caught: unknown
+            try {
+              fn()
+            } catch (err) {
+              caught = err
+            }
+            ok(caught instanceof TypeError, `C-1 define() ${label}: throws TypeError`)
+            ok(
+              (caught as TypeError).message.includes(expectedPart),
+              `C-1 define() ${label}: TypeError includes "${expectedPart}": ${(caught as TypeError).message}`,
+            )
+          }
+
+          // R10-2: define() ignores non-enumerable data, states entries, and starts.<name>.state (own enumerable declarations only)
+          const nonEnumDataDef: Record<string, unknown> = {}
+          Object.defineProperty(nonEnumDataDef, 'data', {
+            value: { when: new Date(0) },
+            enumerable: false,
+            configurable: true,
+          })
+          ok(define(nonEnumDataDef as never) !== undefined, 'C-1 define(): ignores non-enumerable def.data')
+
+          const statesWithHidden: Record<string, unknown> = { a: { data: { n: 0 } } }
+          Object.defineProperty(statesWithHidden, 'hidden', {
+            value: new Date(0),
+            enumerable: false,
+            configurable: true,
+          })
+          ok(
+            define({ initial: 'a', states: statesWithHidden } as never) !== undefined,
+            'C-1 define(): ignores non-enumerable entry on def.states',
+          )
+
+          const startEntryHiddenState: Record<string, unknown> = {}
+          Object.defineProperty(startEntryHiddenState, 'state', {
+            value: new Date(0),
+            enumerable: false,
+            configurable: true,
+          })
+          ok(
+            define({ starts: { c: startEntryHiddenState } } as never) !== undefined,
+            'C-1 define(): ignores non-enumerable starts.c.state',
+          )
+
+          // R11-3: errorText uses Error.message directly (without 'Error: ' prefix and without calling throwing toString)
+          {
+            let errWithBadToString: unknown
+            try {
+              define({
+                data: new Proxy(
+                  { x: 1 },
+                  {
+                    ownKeys() {
+                      const err = new Error('KEEP_ME')
+                      err.toString = () => {
+                        throw new Error('toString boom')
+                      }
+                      throw err
+                    },
+                  },
+                ),
+              })
+            } catch (err) {
+              errWithBadToString = err
+            }
+            ok(errWithBadToString instanceof TypeError, 'C-1 define(): Error with throwing toString throws TypeError')
+            ok(
+              (errWithBadToString as TypeError).message.includes('could not be read: KEEP_ME,'),
+              `C-1 define(): errorText keeps Error.message without Error prefix: ${(errWithBadToString as TypeError).message}`,
+            )
+          }
+
+          // R11-2 & R12-3: copyDef/copyTable/copyEntryTable preserve arrays so both kernels refuse non-table definitions, data, tables, and entries
+          const arrayDefCases: readonly [string, unknown, string][] = [
+            ['array states', { states: [{ data: { x: 1 } }], initial: '0' }, 'declares states that is not a table'],
+            ['array data', { data: [1, 2] }, 'declares data that is not a table'],
+            ['array arms table', { arms: [] }, 'declares arms that is not a table'],
+            ['array arms entry', { arms: { t: Object.assign([], { expired: () => {} }) } }, 'arms t with no expired'],
+            ['array root def', [], 'is not a definition'],
+            [
+              'array-like loads.l.from',
+              { data: { k: 0 }, loads: { l: { from: { length: 1, 0: 'k' }, work: () => 1, done: () => {} } } },
+              'loads l from what is not a list of fields',
+            ],
+            [
+              'array-like postpones',
+              { data: { n: 0 }, postpones: { length: 1, 0: 'X' } },
+              'postpones what is not a list of names',
+            ],
+          ]
+          for (const [label, rawDef, expectedMsg] of arrayDefCases) {
+            const arrDef = define(rawDef as never)
+            const asb = bench(kernel)
+            const asOut = asb.start('arr', arrDef)
+            const asd = only(asOut, 'defect')
+            ok(asd.message.includes(expectedMsg), `C-1 ${label} refused: ${asd.message}`)
+          }
+
+          // R13-2: Proxy revoking itself in ownKeys produces a path-named "could not be read:" TypeError instead of raw V8 IsArray error
+          for (const nested of [false, true]) {
+            const { proxy, revoke } = Proxy.revocable(
+              { a: 1 },
+              {
+                ownKeys(t) {
+                  const k = Reflect.ownKeys(t)
+                  revoke()
+                  return k
+                },
+              },
+            )
+            let revErr: unknown
+            try {
+              define({ data: nested ? { nested: proxy } : (proxy as never) })
+            } catch (err) {
+              revErr = err
+            }
+            const expectedPath = nested ? 'at nested.a' : 'at a'
+            ok(revErr instanceof TypeError, `C-1 define() revoke-in-ownKeys nested=${nested}: throws TypeError`)
+            ok(
+              (revErr as TypeError).message.includes(expectedPath) &&
+                (revErr as TypeError).message.includes('could not be read:'),
+              `C-1 define() revoke-in-ownKeys nested=${nested}: names path and refusal: ${(revErr as TypeError).message}`,
+            )
+          }
+
+          // R12-2: define() ignores enumerable Symbol keys on declaration tables (matching Object.entries / own string declarations)
+          {
+            const symStates: Record<PropertyKey, unknown> = { a: { data: { n: 0 } } }
+            symStates[Symbol('meta')] = { data: { m: 1 } }
+            ok(
+              define({ initial: 'a', states: symStates } as never) !== undefined,
+              'C-1 define(): ignores enumerable Symbol key on def.states',
+            )
+          }
+        }
+      }
+
+      // 24. R6-2 (C-3): fast-path progress refuses a function produced by a sparse-array Proxy hole
+      {
+        let progressCalls = 0
+        const fnProgState = define({
+          data: { n: 0 },
+          loads: {
+            l: {
+              work: () => 1,
+              progress: () => {
+                progressCalls += 1
+              },
+              done: () => {},
+            },
+          },
+        })
+        const fb = bench(kernel)
+        const fStart = fb.start('fp', fnProgState)
+        const fWork = only(fStart, 'launch').work
+        const sparse: unknown[] = []
+        sparse.length = 1
+        const sparseFnUpdates = new Proxy(sparse, {
+          get(t, k, r) {
+            if (k === '0') return () => {}
+            return Reflect.get(t, k, r)
+          },
+        })
+        const fOut = fb.step({ kind: 'progress', work: fWork, updates: sparseFnUpdates })
+        const fd = only(fOut, 'defect')
+        ok(
+          fd.message.includes('progress') && fd.message.includes('function'),
+          `C-3 sparse-array Proxy function refused: ${fd.message}`,
+        )
+        equal(progressCalls, 0, 'C-3 sparse-array Proxy function never reaches progress handler')
+
+        // R8-2: bounded custom-entries progress batch freezes the forwarded updates list on both kernels
+        const ansProgState = define({
+          data: {},
+          answers: { A: { work: () => 1 } },
+        })
+        const ab = bench(kernel)
+        ab.start('ap', ansProgState)
+        const ansWork = only(ab.ask('ap', 'A', 'caller', {}), 'launch').work
+        const customEntriesUpdates = new Proxy([1], {
+          get(t, p, r) {
+            if (p === 'entries') {
+              return function* () {
+                yield [0, 1]
+              }
+            }
+            return Reflect.get(t, p, r)
+          },
+        })
+        const customOut = ab.step({ kind: 'progress', work: ansWork, updates: customEntriesUpdates })
+        equal(of(customOut, 'defect').length, 0, 'C-3 bounded custom-entries progress produces no defect')
+        const progOut = only(customOut, 'progress')
+        ok(Object.isFrozen(progOut.updates), 'C-3 bounded custom-entries progress freezes forwarded updates')
+        equal(progOut.updates, [1], 'C-3 bounded custom-entries progress forwards yielded item')
+      }
+
+      // 25. R6-4 (C-1): copied definition snapshots are skipped by kernel.size() just like defined(def)
+      {
+        const extra: Record<string, unknown> = {}
+        for (let i = 0; i < 50; i++) extra[`k${i}`] = i
+        const baseBench = bench(kernel)
+        baseBench.start('sz', define({ data: { x: 0 } }))
+        const extraBench = bench(kernel)
+        extraBench.start('sz', define({ data: { x: 0 }, ...extra }))
+        equal(
+          kernel.size(extraBench.config),
+          kernel.size(baseBench.config),
+          'C-1 sizeOf skips copied definition snapshots',
+        )
+      }
     },
   },
 ]

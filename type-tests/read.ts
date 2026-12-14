@@ -682,6 +682,18 @@ export const genericStateFactories = [
     state<{}, { type: 'A'; x: T } | { type: 'B'; when: Date }>()({}),
 ]
 
+// Known limit (C-8): unions or intersections of an unconstrained type parameter with a non-plain type compile today
+// and are enforced at run time (conformance/data.ts). Kept without @ts-expect-error so a future TypeScript version
+// or type-level improvement that refuses them is noticed immediately.
+// holds: data.plain-values
+export const unconstrainedGenericNonPlainKnownLimits = [
+  <T>() => state<{ data: { cur: T | Date } }>()({ data: { cur: null as unknown as T | Date } }),
+  <T>() => state<{ data: { cur: T | Map<string, number> | null } }>()({ data: { cur: null } }),
+  <T>() => state<{ data: { xs: (T | Date)[] } }>()({ data: { xs: [] } }),
+  <T>() => state<{ data: { x: T & { d: Date } } }>()({ data: { x: null as unknown as T & { d: Date } } }),
+  <T>() => state<{}, never, { F: { args: T | Date; answer: number } }>()({ answers: { F: () => 1 } }),
+]
+
 // What is declared `unknown` or `any` is read as it was declared: neither is taken to be an object
 declare const loose: Read<{ v: unknown; w: any; p: { x: number } }>
 // holds: data.read-only-through
