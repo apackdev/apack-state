@@ -2929,6 +2929,70 @@ test('E-3: keys intersected onto state()/NetDefiner, new verbs on Scope/WorkGive
     ),
     netDefinerIntersected.join('; '),
   )
+
+  // R2-1(1): conditional key on state()'s <D extends ...> type-parameter constraint fails naming it
+  const dConstraintKey = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S> & (S extends { readonly __rare: true } ? { readonly sneakyConstraint?: () => void } : unknown)>(def: D) => def',
+    ),
+  })
+  ok(
+    dConstraintKey.some((p) =>
+      p.includes("door form 'sneakyConstraint' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    dConstraintKey.join('; '),
+  )
+
+  // R2-1(2): conditional entry option on state()'s <D extends ...> constraint fails naming it
+  const dConstraintOpt = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      "export const state = <S = {}>() => <D extends Typed<S> & (S extends { readonly __rare: true } ? { readonly run?: (run: (opts: { readonly work: () => unknown; readonly rareDOpt?: number }) => Built<'run'>) => Built<'run'> } : unknown)>(def: D) => def",
+    ),
+  })
+  ok(
+    dConstraintOpt.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'rareDOpt'")),
+    dConstraintOpt.join('; '),
+  )
+
+  // R2-1(3): conditional entry option on builder's <O extends ...> type-parameter constraint fails naming it
+  const oConstraintOpt = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: <O extends ({ readonly work: () => unknown; readonly done?: () => unknown } & (S extends { readonly __rare: true } ? { readonly rareOOpt?: number } : {}))>(opts: O) => Built<'run'>) => unknown",
+    ),
+  })
+  ok(
+    oConstraintOpt.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'rareOOpt'")),
+    oConstraintOpt.join('; '),
+  )
+
+  // R2-2(1): inline scope intersection on `on` handler fails naming the verb on Scope
+  const inlineOnScope = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly on?: unknown',
+      'readonly on?: { readonly [K in string]?: (event: unknown, scope: Scope & { readonly sneakyOnVerb: () => void }) => void }',
+    ),
+  })
+  ok(
+    inlineOnScope.some((p) => p.includes("door scope 'Scope' in door/index.ts has unledgered member 'sneakyOnVerb'")),
+    inlineOnScope.join('; '),
+  )
+
+  // R2-2(2): inline scope intersection on `run` entry's `done` callback fails naming the verb on Scope
+  const inlineRunDoneScope = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: (out: unknown, scope: Scope & { readonly sneakyDoneVerb: () => void }) => unknown }) => Built<'run'>) => unknown",
+    ),
+  })
+  ok(
+    inlineRunDoneScope.some((p) =>
+      p.includes("door scope 'Scope' in door/index.ts has unledgered member 'sneakyDoneVerb'"),
+    ),
+    inlineRunDoneScope.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {

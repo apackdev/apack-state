@@ -845,6 +845,8 @@ export function doorForms(root) {
           )
         } else if (ts.isInterfaceDeclaration(decl)) {
           lookupPropertyTypes(decl, keyName, bindTypeParams(decl, objNode.typeArguments, typeEnv), depth + 1, out, seen)
+        } else if (ts.isTypeParameterDeclaration(decl) && decl.constraint !== undefined) {
+          lookupPropertyTypes(decl.constraint, keyName, typeEnv, depth + 1, out, seen)
         }
       }
       seen.delete(objNode)
@@ -1584,6 +1586,8 @@ export function doorForms(root) {
       } else if (ts.isInterfaceDeclaration(decl)) {
         const nextEnv = bindTypeParams(decl, typeArguments, typeEnv)
         collectAst(decl, targetSet, excludedNames, nextEnv, depth + 1, includeNonForm)
+      } else if (ts.isTypeParameterDeclaration(decl) && decl.constraint !== undefined) {
+        collectAst(decl.constraint, targetSet, excludedNames, typeEnv, depth + 1, includeNonForm)
       }
     }
     activeSites.delete(refNode)
@@ -1819,15 +1823,16 @@ export function doorForms(root) {
   }
   for (const baseName of allBaseScopeNames) calls.delete(baseName)
 
-  // Extract HoldScope (2nd parameter of HoldOptions['acquire'] and ShortHold) and AnswerDoneScope (2nd parameter of Phases/DirectPhases['done'])
-  const collectSecondParamScope = (fnType, targetSet) => {
-    if (fnType === undefined) return
+  // Extract scope parameter `paramIndex` of any handler function type (both checker and AST)
+  const collectParamScope = (fnType, paramIndex, targetSet, seen = new Set()) => {
+    if (fnType === undefined || targetSet === undefined || seen.has(fnType)) return
+    seen.add(fnType)
     if (fnType.isUnionOrIntersection()) {
-      for (const part of fnType.types) collectSecondParamScope(part, targetSet)
+      for (const part of fnType.types) collectParamScope(part, paramIndex, targetSet, seen)
       return
     }
     for (const sig of fnType.getCallSignatures()) {
-      const scopeParam = sig.parameters[1]
+      const scopeParam = sig.parameters[paramIndex]
       if (scopeParam === undefined) continue
       addCheckedKeys(checker.getTypeOfSymbol(scopeParam), targetSet, new Set())
       if (
@@ -1839,12 +1844,226 @@ export function doorForms(root) {
       }
     }
   }
-  const collectSecondParamFromAst = (node, targetSet) => {
-    if (node === undefined) return
-    if (ts.isParenthesizedTypeNode(node)) return collectSecondParamFromAst(node.type, targetSet)
-    if (ts.isFunctionTypeNode(node)) {
-      const params = node.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this'))
-      if (params[1]?.type !== undefined) collectAst(params[1].type, targetSet, new Set())
+  const collectTableParamScope = (tableType, paramIndex, targetSet, seen = new Set()) => {
+    if (tableType === undefined || targetSet === undefined || seen.has(tableType)) return
+    seen.add(tableType)
+    if (tableType.isUnionOrIntersection()) {
+      for (const part of tableType.types) collectTableParamScope(part, paramIndex, targetSet, seen)
+      return
+    }
+    for (const info of checker.getIndexInfosOfType(tableType)) {
+      collectParamScope(info.type, paramIndex, targetSet)
+    }
+    for (const prop of tableType.getProperties()) {
+      if (isSymbolPropName(prop.name)) continue
+      collectParamScope(checker.getTypeOfSymbol(prop), paramIndex, targetSet)
+    }
+  }
+  const collectParamScopeAst = (node, paramIndex, env, targetSet, seen = new Set(), depth = 0) => {
+    if (node === undefined || targetSet === undefined || depth > 24 || seen.has(node)) return
+    seen.add(node)
+    if (ts.isParenthesizedTypeNode(node)) {
+      collectParamScopeAst(node.type, paramIndex, env, targetSet, seen, depth + 1)
+      return
+    }
+    if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
+      for (const part of node.types) collectParamScopeAst(part, paramIndex, env, targetSet, seen, depth + 1)
+      return
+    }
+    if (ts.isConditionalTypeNode(node)) {
+      collectParamScopeAst(
+        node.trueType,
+        paramIndex,
+        shadowInferParams(node.extendsType, env),
+        targetSet,
+        seen,
+        depth + 1,
+      )
+      collectParamScopeAst(node.falseType, paramIndex, env, targetSet, seen, depth + 1)
+      return
+    }
+    if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node) || ts.isMethodSignature(node)) {
+      const params = nonThisParams(node.parameters)
+      if (params[paramIndex]?.type !== undefined) collectAst(params[paramIndex].type, targetSet, new Set(), env)
+      return
+    }
+    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
+      const bound = env.get(node.typeName.text)
+      if (bound !== undefined) {
+        collectParamScopeAst(bound.node, paramIndex, bound.env, targetSet, seen, depth + 1)
+        return
+      }
+      const sym = checker.getSymbolAtLocation(node.typeName)
+      const target = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
+      for (const d of target?.declarations ?? []) {
+        if (ts.isTypeAliasDeclaration(d)) {
+          collectParamScopeAst(
+            d.type,
+            paramIndex,
+            bindTypeParams(d, node.typeArguments, env),
+            targetSet,
+            seen,
+            depth + 1,
+          )
+        } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
+          collectParamScopeAst(d.constraint, paramIndex, env, targetSet, seen, depth + 1)
+        }
+      }
+    }
+  }
+  const collectTableParamScopeAst = (node, paramIndex, env, targetSet, seen = new Set(), depth = 0) => {
+    if (node === undefined || targetSet === undefined || depth > 24 || seen.has(node)) return
+    seen.add(node)
+    if (ts.isParenthesizedTypeNode(node)) {
+      collectTableParamScopeAst(node.type, paramIndex, env, targetSet, seen, depth + 1)
+      return
+    }
+    if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
+      for (const part of node.types) collectTableParamScopeAst(part, paramIndex, env, targetSet, seen, depth + 1)
+      return
+    }
+    if (ts.isConditionalTypeNode(node)) {
+      collectTableParamScopeAst(
+        node.trueType,
+        paramIndex,
+        shadowInferParams(node.extendsType, env),
+        targetSet,
+        seen,
+        depth + 1,
+      )
+      collectTableParamScopeAst(node.falseType, paramIndex, env, targetSet, seen, depth + 1)
+      return
+    }
+    if (ts.isMappedTypeNode(node)) {
+      if (node.type !== undefined) collectParamScopeAst(node.type, paramIndex, env, targetSet)
+      return
+    }
+    if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
+      for (const member of node.members) {
+        if (ts.isIndexSignatureDeclaration(member) && member.type !== undefined) {
+          collectParamScopeAst(member.type, paramIndex, env, targetSet)
+        } else if (ts.isPropertySignature(member) && member.type !== undefined) {
+          collectParamScopeAst(member.type, paramIndex, env, targetSet)
+        } else if (ts.isMethodSignature(member)) {
+          collectParamScopeAst(member, paramIndex, env, targetSet)
+        }
+      }
+      return
+    }
+    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
+      const bound = env.get(node.typeName.text)
+      if (bound !== undefined) {
+        collectTableParamScopeAst(bound.node, paramIndex, bound.env, targetSet, seen, depth + 1)
+        return
+      }
+      const sym = checker.getSymbolAtLocation(node.typeName)
+      const target = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
+      for (const d of target?.declarations ?? []) {
+        if (ts.isTypeAliasDeclaration(d)) {
+          collectTableParamScopeAst(
+            d.type,
+            paramIndex,
+            bindTypeParams(d, node.typeArguments, env),
+            targetSet,
+            seen,
+            depth + 1,
+          )
+        } else if (ts.isInterfaceDeclaration(d)) {
+          collectTableParamScopeAst(
+            d,
+            paramIndex,
+            bindTypeParams(d, node.typeArguments, env),
+            targetSet,
+            seen,
+            depth + 1,
+          )
+        }
+      }
+    }
+  }
+
+  /** Option callback -> [paramIndex, targetScopeName] for every entry-bearing form. */
+  const ENTRY_SCOPE_SPECS = {
+    answers: [
+      ['prepare', 1, 'AnswerScope'],
+      ['work', 1, 'WorkGiven'],
+      ['done', 1, 'AnswerDoneScope'],
+    ],
+    holds: [
+      ['acquire', 1, 'HoldScope'],
+      ['acquired', 0, 'Scope'],
+      ['failed', 1, 'Scope'],
+    ],
+    loads: [
+      ['work', 1, 'WorkGiven'],
+      ['done', 1, 'Keyed'],
+      ['progress', 1, 'Keyed'],
+    ],
+    follows: [['updated', 1, 'Keyed']],
+    run: [
+      ['work', 1, 'WorkGiven'],
+      ['done', 1, 'Scope'],
+      ['progress', 1, 'Scope'],
+    ],
+    write: [
+      ['work', 1, 'WorkGiven'],
+      ['done', 1, 'Scope'],
+      ['progress', 1, 'Scope'],
+    ],
+    calls: [
+      ['work', 1, 'WorkGiven'],
+      ['done', 1, 'CallScope'],
+      ['progress', 1, 'CallScope'],
+    ],
+  }
+  const ensureScopeSet = (scopeName) => {
+    if (scopeName === 'HoldScope' || scopeName === 'AnswerDoneScope') {
+      scopes[scopeName] ??= new Set()
+    }
+    return scopes[scopeName]
+  }
+  const harvestEntryScopesChecked = (formName, subName, bsig, optType) => {
+    if (formName === 'holds') {
+      collectParamScope(optType, 1, ensureScopeSet('HoldScope'))
+    }
+    if (formName === 'calls' && bsig.parameters.length >= 3) {
+      collectParamScope(checker.getTypeOfSymbol(bsig.parameters[0]), 0, ensureScopeSet('CallFrom'))
+    }
+    if (formName === 'arms') {
+      const target = ensureScopeSet(subName === 'each' ? 'Keyed' : 'Scope')
+      for (const expType of getPropsAcrossUnion(optType, 'expired')) {
+        if (!isNonFormCheckedType(expType)) collectParamScope(expType, 0, target)
+      }
+    }
+    for (const [optKey, paramIdx, scopeName] of ENTRY_SCOPE_SPECS[formName] ?? []) {
+      const target = ensureScopeSet(scopeName)
+      if (target === undefined) continue
+      for (const cbType of getPropsAcrossUnion(optType, optKey)) {
+        if (!isNonFormCheckedType(cbType)) collectParamScope(cbType, paramIdx, target)
+      }
+    }
+  }
+  const harvestEntryScopesAst = (formName, subName, params, optParamType, env) => {
+    if (formName === 'holds') {
+      collectParamScopeAst(optParamType, 1, env, ensureScopeSet('HoldScope'))
+    }
+    if (formName === 'calls' && params.length >= 3 && params[0]?.type !== undefined) {
+      collectParamScopeAst(params[0].type, 0, env, ensureScopeSet('CallFrom'))
+    }
+    if (formName === 'arms') {
+      const target = ensureScopeSet(subName === 'each' ? 'Keyed' : 'Scope')
+      if (target !== undefined) {
+        for (const hit of lookupPropertyTypes(optParamType, 'expired', env)) {
+          collectParamScopeAst(hit.node, 0, hit.env, target)
+        }
+      }
+    }
+    for (const [optKey, paramIdx, scopeName] of ENTRY_SCOPE_SPECS[formName] ?? []) {
+      const target = ensureScopeSet(scopeName)
+      if (target === undefined) continue
+      for (const hit of lookupPropertyTypes(optParamType, optKey, env)) {
+        collectParamScopeAst(hit.node, paramIdx, hit.env, target)
+      }
     }
   }
 
@@ -1896,7 +2115,7 @@ export function doorForms(root) {
       if (builderSym === undefined) continue
       const builderType = checker.getTypeOfSymbol(builderSym)
       const directSigs = collectCallSigs(builderType)
-      const inspectBuilderSig = (bsig) => {
+      const inspectBuilderSig = (bsig, subName) => {
         if (hasBuiltType && !isBuiltReturn(bsig.getReturnType())) return
         if (!hasBuiltType && bsig.parameters.length === 0) return
         if (bsig.declaration !== undefined && seenSigs.has(bsig.declaration)) return
@@ -1912,28 +2131,14 @@ export function doorForms(root) {
         ) {
           collectAst(optParam.valueDeclaration.type, outSet, new Set())
         }
-        // Also harvest HoldScope and AnswerDoneScope from checked builder signatures
-        if (formName === 'holds') {
-          scopes.HoldScope ??= new Set()
-          collectSecondParamScope(optType, scopes.HoldScope)
-          for (const acqType of getPropsAcrossUnion(optType, 'acquire')) {
-            collectSecondParamScope(acqType, scopes.HoldScope)
-          }
-        } else if (formName === 'answers') {
-          for (const doneType of getPropsAcrossUnion(optType, 'done')) {
-            if (!isNonFormCheckedType(doneType)) {
-              scopes.AnswerDoneScope ??= new Set()
-              collectSecondParamScope(doneType, scopes.AnswerDoneScope)
-            }
-          }
-        }
+        harvestEntryScopesChecked(formName, subName, bsig, optType)
       }
-      for (const bsig of directSigs) inspectBuilderSig(bsig)
+      for (const bsig of directSigs) inspectBuilderSig(bsig, undefined)
       for (const subProp of builderType.getProperties()) {
         if (isSymbolPropName(subProp.name)) continue
         if (!hasBuiltType && allBaseScopeNames.has(subProp.name)) continue
         const subType = checker.getTypeOfSymbol(subProp)
-        for (const bsig of collectCallSigs(subType)) inspectBuilderSig(bsig)
+        for (const bsig of collectCallSigs(subType)) inspectBuilderSig(bsig, subProp.name)
       }
     }
   }
@@ -1966,27 +2171,38 @@ export function doorForms(root) {
     }
     return false
   }
-  const collectBuilderOptionsAst = (node, env, outSet, seen = new Set(), depth = 0) => {
+  const collectBuilderOptionsAst = (formName, subName, node, env, outSet, seen = new Set(), depth = 0) => {
     if (node === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
     if (ts.isParenthesizedTypeNode(node)) {
-      collectBuilderOptionsAst(node.type, env, outSet, seen, depth + 1)
+      collectBuilderOptionsAst(formName, subName, node.type, env, outSet, seen, depth + 1)
       return
     }
     if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      for (const part of node.types) collectBuilderOptionsAst(part, env, outSet, seen, depth + 1)
+      for (const part of node.types) collectBuilderOptionsAst(formName, subName, part, env, outSet, seen, depth + 1)
       return
     }
     if (ts.isConditionalTypeNode(node)) {
-      collectBuilderOptionsAst(node.trueType, shadowInferParams(node.extendsType, env), outSet, seen, depth + 1)
-      collectBuilderOptionsAst(node.falseType, env, outSet, seen, depth + 1)
+      collectBuilderOptionsAst(
+        formName,
+        subName,
+        node.trueType,
+        shadowInferParams(node.extendsType, env),
+        outSet,
+        seen,
+        depth + 1,
+      )
+      collectBuilderOptionsAst(formName, subName, node.falseType, env, outSet, seen, depth + 1)
       return
     }
     if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node)) {
       if (hasBuiltType && !isBuiltReturnAst(node.type)) return
       const params = nonThisParams(node.parameters)
       const optParam = params[params.length - 1]
-      if (optParam?.type !== undefined) collectAst(optParam.type, outSet, new Set(), env)
+      if (optParam?.type !== undefined) {
+        collectAst(optParam.type, outSet, new Set(), env)
+        harvestEntryScopesAst(formName, subName, params, optParam.type, env)
+      }
       return
     }
     if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
@@ -2000,6 +2216,8 @@ export function doorForms(root) {
               for (const d of target?.declarations ?? []) {
                 if (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d)) {
                   collectBuilderOptionsAst(
+                    formName,
+                    subName,
                     ts.isTypeAliasDeclaration(d) ? d.type : d,
                     bindTypeParams(d, expr.typeArguments, env),
                     outSet,
@@ -2014,18 +2232,21 @@ export function doorForms(root) {
       }
       for (const member of node.members) {
         if (ts.isCallSignatureDeclaration(member)) {
-          collectBuilderOptionsAst(member, env, outSet, seen, depth + 1)
+          collectBuilderOptionsAst(formName, subName, member, env, outSet, seen, depth + 1)
         } else if (ts.isPropertySignature(member) && member.type !== undefined) {
           const mName = propNameOf(member.name)
           if (mName !== undefined && !hasBuiltType && allBaseScopeNames.has(mName)) continue
-          collectBuilderOptionsAst(member.type, env, outSet, seen, depth + 1)
+          collectBuilderOptionsAst(formName, mName ?? subName, member.type, env, outSet, seen, depth + 1)
         } else if (ts.isMethodSignature(member)) {
           const mName = propNameOf(member.name)
           if (mName !== undefined && !hasBuiltType && allBaseScopeNames.has(mName)) continue
           if (hasBuiltType && !isBuiltReturnAst(member.type)) continue
           const params = nonThisParams(member.parameters)
           const optParam = params[params.length - 1]
-          if (optParam?.type !== undefined) collectAst(optParam.type, outSet, new Set(), env)
+          if (optParam?.type !== undefined) {
+            collectAst(optParam.type, outSet, new Set(), env)
+            harvestEntryScopesAst(formName, mName ?? subName, params, optParam.type, env)
+          }
         }
       }
       return
@@ -2033,7 +2254,7 @@ export function doorForms(root) {
     if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
       const bound = env.get(node.typeName.text)
       if (bound !== undefined) {
-        collectBuilderOptionsAst(bound.node, bound.env, outSet, seen, depth + 1)
+        collectBuilderOptionsAst(formName, subName, bound.node, bound.env, outSet, seen, depth + 1)
         return
       }
       const sym = checker.getSymbolAtLocation(node.typeName)
@@ -2041,48 +2262,71 @@ export function doorForms(root) {
       for (const d of target?.declarations ?? []) {
         if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
           collectBuilderOptionsAst(
+            formName,
+            subName,
             ts.isTypeAliasDeclaration(d) ? d.type : d,
             bindTypeParams(d, node.typeArguments, env),
             outSet,
             seen,
             depth + 1,
           )
+        } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
+          collectBuilderOptionsAst(formName, subName, d.constraint, env, outSet, seen, depth + 1)
         }
       }
     }
   }
-  const collectFormOuterBuildersAst = (node, env, outSet, seen = new Set(), depth = 0) => {
+  const collectFormOuterBuildersAst = (formName, node, env, outSet, seen = new Set(), depth = 0) => {
     if (node === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
     if (ts.isParenthesizedTypeNode(node)) {
-      collectFormOuterBuildersAst(node.type, env, outSet, seen, depth + 1)
+      collectFormOuterBuildersAst(formName, node.type, env, outSet, seen, depth + 1)
       return
     }
     if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      for (const part of node.types) collectFormOuterBuildersAst(part, env, outSet, seen, depth + 1)
+      for (const part of node.types) collectFormOuterBuildersAst(formName, part, env, outSet, seen, depth + 1)
       return
     }
     if (ts.isConditionalTypeNode(node)) {
-      collectFormOuterBuildersAst(node.trueType, shadowInferParams(node.extendsType, env), outSet, seen, depth + 1)
-      collectFormOuterBuildersAst(node.falseType, env, outSet, seen, depth + 1)
+      collectFormOuterBuildersAst(
+        formName,
+        node.trueType,
+        shadowInferParams(node.extendsType, env),
+        outSet,
+        seen,
+        depth + 1,
+      )
+      collectFormOuterBuildersAst(formName, node.falseType, env, outSet, seen, depth + 1)
       return
     }
     if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node)) {
       const bParam = nonThisParams(node.parameters)[0]
-      if (bParam?.type !== undefined) collectBuilderOptionsAst(bParam.type, env, outSet)
+      if (bParam?.type !== undefined) collectBuilderOptionsAst(formName, undefined, bParam.type, env, outSet)
+      if (formName === 'answers' && node.type !== undefined) {
+        collectTableParamScopeAst(node.type, 1, env, scopes.AnswerScope)
+      }
       return
     }
     if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
       const bound = env.get(node.typeName.text)
       if (bound !== undefined) {
-        collectFormOuterBuildersAst(bound.node, bound.env, outSet, seen, depth + 1)
+        collectFormOuterBuildersAst(formName, bound.node, bound.env, outSet, seen, depth + 1)
         return
       }
       const sym = checker.getSymbolAtLocation(node.typeName)
       const target = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
       for (const d of target?.declarations ?? []) {
         if (ts.isTypeAliasDeclaration(d)) {
-          collectFormOuterBuildersAst(d.type, bindTypeParams(d, node.typeArguments, env), outSet, seen, depth + 1)
+          collectFormOuterBuildersAst(
+            formName,
+            d.type,
+            bindTypeParams(d, node.typeArguments, env),
+            outSet,
+            seen,
+            depth + 1,
+          )
+        } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
+          collectFormOuterBuildersAst(formName, d.constraint, env, outSet, seen, depth + 1)
         }
       }
     }
@@ -2095,39 +2339,40 @@ export function doorForms(root) {
       if (rootType === undefined) continue
       for (const propType of getPropsAcrossUnion(rootType, formName)) {
         collectOptionsFromFormType(formName, propType, outSet, seenSigs)
+        // Harvest direct handler scopes on non-builder and table forms (on, internal, entered, exit, answers)
+        if (formName === 'on' || formName === 'internal') {
+          collectTableParamScope(propType, 1, scopes.Scope)
+        } else if (formName === 'entered' || formName === 'exit') {
+          collectParamScope(propType, 0, scopes.Scope)
+        } else if (formName === 'answers') {
+          collectTableParamScope(propType, 1, scopes.AnswerScope)
+          for (const outerSig of collectCallSigs(propType)) {
+            collectTableParamScope(outerSig.getReturnType(), 1, scopes.AnswerScope)
+          }
+        }
       }
     }
     // Also AST-walk every conditional/intersection branch of `Typed`, `state()`, and `NetDefiner` for `formName`
     for (const rootAst of allDefAstNodes) {
       for (const { node: propAst, env: propEnv } of lookupPropertyTypes(rootAst, formName, new Map())) {
-        collectFormOuterBuildersAst(propAst, propEnv, outSet)
+        collectFormOuterBuildersAst(formName, propAst, propEnv, outSet)
+        if (formName === 'on' || formName === 'internal') {
+          collectTableParamScopeAst(propAst, 1, propEnv, scopes.Scope)
+        } else if (formName === 'entered' || formName === 'exit') {
+          collectParamScopeAst(propAst, 0, propEnv, scopes.Scope)
+        } else if (formName === 'answers') {
+          collectTableParamScopeAst(propAst, 1, propEnv, scopes.AnswerScope)
+        }
       }
     }
     if (outSet.size > 0) entryOptions.set(formName, outSet)
   }
 
-  // AST-walk HoldOptions['acquire'], ShortHold, and Phases/DirectPhases['done'] for conditional scope members
-  const holdOptionsDecl = programDecls.get('HoldOptions')
-  if (holdOptionsDecl !== undefined && ts.isInterfaceDeclaration(holdOptionsDecl)) {
-    const acq = holdOptionsDecl.members.find((m) => ts.isPropertySignature(m) && propNameOf(m.name) === 'acquire')
-    if (acq !== undefined && ts.isPropertySignature(acq)) {
-      scopes.HoldScope ??= new Set()
-      collectSecondParamFromAst(acq.type, scopes.HoldScope)
-    }
-  }
-  const shortHoldDecl = programDecls.get('ShortHold')
-  if (shortHoldDecl !== undefined && ts.isTypeAliasDeclaration(shortHoldDecl)) {
-    scopes.HoldScope ??= new Set()
-    collectSecondParamFromAst(shortHoldDecl.type, scopes.HoldScope)
-  }
-  for (const phaseName of ['Phases', 'DirectPhases']) {
-    const decl = programDecls.get(phaseName)
-    if (decl !== undefined && ts.isInterfaceDeclaration(decl)) {
-      const done = decl.members.find((m) => ts.isPropertySignature(m) && propNameOf(m.name) === 'done')
-      if (done !== undefined && ts.isPropertySignature(done)) {
-        scopes.AnswerDoneScope ??= new Set()
-        collectSecondParamFromAst(done.type, scopes.AnswerDoneScope)
-      }
+  // Re-sync AnswerScope-only calls in case an inline intersection added a member on an answers handler
+  if (scopes.AnswerScope !== undefined) {
+    const allBaseNow = new Set([...allBaseScopeNames, ...(scopes.Scope ?? [])])
+    for (const member of scopes.AnswerScope) {
+      if (!allBaseNow.has(member) && !ANSWER_SCOPE_HELPERS.has(member)) calls.add(member)
     }
   }
 
