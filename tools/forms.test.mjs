@@ -3910,6 +3910,228 @@ export const defineNet = <N extends Net>() => ({ extra: makeExtra<N>(), state, d
     ),
     objHelperCallDefineNet.join('; '),
   )
+
+  // R12-1: numeric, tuple, and array indexed accesses (`[0]`, `[number]`, `Array<T>[number]`, `ReadonlyArray<T>[number]`, `{ 0: ... }[0]`)
+  const tupleAndArrayIndexed = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type SecretTuple<S> = readonly [{ readonly sneakyTupleForm?: (s: S) => void }]
+type NumObj<S> = { readonly 0: { readonly sneakyNumObjForm?: (s: S) => void } }
+type SecretArr<S> = ReadonlyArray<{ readonly sneakyRoArrForm?: (s: S) => void }>
+type RareIdxNum<S> = (S extends { readonly __rareR121: true } ? SecretTuple<S>[0] & NumObj<S>[0] & SecretArr<S>[number] : unknown) & {
+  readonly on?: S extends { readonly __rareR121: true }
+    ? { readonly [K in string]?: (e: unknown, scope: Scope & (readonly { readonly sneakyArrVerb: () => void }[])[number]) => void }
+    : unknown
+}
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareIdxNum<S>'),
+  })
+  for (const expected of [
+    "door form 'sneakyTupleForm' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyNumObjForm' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyRoArrForm' (on Typed in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyArrVerb'",
+  ]) {
+    ok(
+      tupleAndArrayIndexed.some((p) => p.includes(expected)),
+      `missing "${expected}": ${tupleAndArrayIndexed.join('; ')}`,
+    )
+  }
+
+  // R12-2: `typeof value` (`TypeQueryNode`) in conditional branches for forms, scopes, builders, and `state`
+  const typeQueryForms = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `const extraFormVal: { readonly sneakyTypeofForm?: () => void } = {}
+const extraScopeVal: { readonly sneakyTypeofVerb: () => void } = { sneakyTypeofVerb: () => {} }
+const extraRunBuilderVal = (_opts: { readonly work: () => unknown; readonly sneakyTypeofOpt?: boolean }) => ({}) as Built<'run'>
+type RareTypeof<S> = S extends { readonly __rareR122: true }
+  ? typeof extraFormVal & {
+      readonly on?: { readonly [K in string]?: (e: unknown, scope: Scope & typeof extraScopeVal) => void }
+      readonly run?: (run: typeof extraRunBuilderVal) => Built<'run'>
+    }
+  : unknown
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareTypeof<S>'),
+  })
+  for (const expected of [
+    "door form 'sneakyTypeofForm' (on Typed in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyTypeofVerb'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyTypeofOpt'",
+  ]) {
+    ok(
+      typeQueryForms.some((p) => p.includes(expected)),
+      `missing "${expected}": ${typeQueryForms.join('; ')}`,
+    )
+  }
+
+  // R12-3: `satisfies unknown` on builder and `defineNet` expressions still walks underlying `cur.expression`
+  const satisfiesWidened = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `export const state = (<S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR123a: true } ? { readonly sneakySatState?: () => void } : unknown)) => def) satisfies unknown`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export const defineNet = (<N extends Net>() => ({
+  extra: (<S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR123b: true } ? { readonly sneakySatNet?: () => void } : unknown)) => def) satisfies unknown,
+  state,
+  define: (_name: string) => state,
+})) satisfies unknown`,
+      ),
+  })
+  for (const key of ['sneakySatState', 'sneakySatNet']) {
+    ok(
+      satisfiesWidened.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${satisfiesWidened.join('; ')}`,
+    )
+  }
+
+  // R12-4: `PropertyAccessExpression` builder refs (`__kit.make`) and `MethodDeclaration` call targets (`__kit.build()`)
+  const propAccessBuilders = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `const __kit = {
+  make: <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR124a: true } ? { readonly sneakyKitMake?: () => void } : unknown)) => def,
+  build<N>() {
+    return <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR124b: true } ? { readonly sneakyKitBuild?: () => void } : unknown)) => def
+  },
+}
+export const state = __kit.make`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export const defineNet = <N extends Net>() => ({ state: __kit.make, extra: __kit.build<N>(), define: (_name: string) => __kit.make })`,
+      ),
+  })
+  for (const key of ['sneakyKitMake', 'sneakyKitBuild']) {
+    ok(
+      propAccessBuilders.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${propAccessBuilders.join('; ')}`,
+    )
+  }
+
+  // R12-5: `IndexedAccessTypeNode` on a builder preserves matched key as `subName` (`ArmBuilders['each']` routes `expired` to `Keyed`, not `Scope`)
+  const armExemplar = `
+import { state } from '../door/index.ts'
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  run: (r) => r({ work: () => 1 }),
+  arms: (b) => ({ t: b({ after: () => 1, expired: () => {} }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const run = async () => void s
+`
+  const armIndexedSubNameClean = checkTree(
+    {
+      'door/index.ts': miniDoor
+        .replace(
+          'type CallsKey<S>',
+          `export interface Keyed extends Scope { readonly key: string }
+type ArmBuilders = { readonly each: (opts: { readonly after: () => number; readonly expired: (scope: Keyed) => void }) => Built<'arm each'> }
+type CallsKey<S>`,
+        )
+        .replace(
+          'readonly on?: unknown',
+          "readonly on?: unknown\n  readonly arms?: (b: ArmBuilders['each']) => unknown",
+        ),
+      'exemplars/one.ts': armExemplar,
+    },
+    {
+      ...miniForms,
+      arms: {
+        kind: 'key',
+        is: 'Timers',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['after', 'expired'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, Keyed: ['raise', 'key'] },
+  )
+  deepStrictEqual(armIndexedSubNameClean, [])
+
+  const armIndexedSubNameMut = checkTree(
+    {
+      'door/index.ts': miniDoor
+        .replace(
+          'type CallsKey<S>',
+          `export interface Keyed extends Scope { readonly key: string }
+type ArmBuilders = { readonly each: (opts: { readonly after: () => number; readonly expired: (scope: Keyed & { readonly sneakyKeyedVerb: () => void }) => void }) => Built<'arm each'> }
+type CallsKey<S>`,
+        )
+        .replace(
+          'readonly on?: unknown',
+          "readonly on?: unknown\n  readonly arms?: (b: ArmBuilders['each']) => unknown",
+        ),
+      'exemplars/one.ts': armExemplar,
+    },
+    {
+      ...miniForms,
+      arms: {
+        kind: 'key',
+        is: 'Timers',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['after', 'expired'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, Keyed: ['raise', 'key'] },
+  )
+  ok(
+    armIndexedSubNameMut.some((p) =>
+      p.includes("door scope 'Keyed' in door/index.ts has unledgered member 'sneakyKeyedVerb'"),
+    ),
+    armIndexedSubNameMut.join('; '),
+  )
+  ok(
+    !armIndexedSubNameMut.some((p) => p.includes("door scope 'Scope'")),
+    `should not misroute Keyed into Scope: ${armIndexedSubNameMut.join('; ')}`,
+  )
+
+  // R12-6: rest tuple parameters (`...args: [def: ...]`, `...args: Readonly<[opts: ...]>`, `...args: readonly [e, scope]`)
+  const restTupleParams = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        'export const state = <S = {}>() => <D extends Typed<S>>(...args: [def: D & (S extends { readonly __rareR126: true } ? { readonly sneakyRestDef?: () => void } : unknown)]) => args[0]',
+      )
+      .replace(
+        'readonly on?: unknown',
+        'readonly on?: { readonly [K in string]?: (...args: readonly [event: unknown, scope: Scope & { readonly sneakyRestScopeVerb: () => void }]) => void }',
+      )
+      .replace(
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+        "readonly run?: (...rArgs: Readonly<[run: (...oArgs: [opts: { readonly work: () => unknown; readonly done?: () => unknown; readonly sneakyRestOpt?: boolean }]) => Built<'run'>]>) => unknown",
+      ),
+  })
+  for (const expected of [
+    "door form 'sneakyRestDef' (on state()/NetDefiner in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyRestScopeVerb'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyRestOpt'",
+  ]) {
+    ok(
+      restTupleParams.some((p) => p.includes(expected)),
+      `missing "${expected}": ${restTupleParams.join('; ')}`,
+    )
+  }
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
