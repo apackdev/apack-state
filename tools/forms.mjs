@@ -1065,36 +1065,51 @@ export function doorForms(root) {
     if (node === undefined) return false
     const rootFile = node.pos >= 0 ? node.getSourceFile() : undefined
     let found = false
-    const scan = (n) => {
+    const seenDecls = new Set()
+    const scan = (n, scopeRoot) => {
       if (found) return
       if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName)) {
-        if (typeEnv.has(n.typeName.text)) {
+        if (scopeRoot === node && typeEnv.has(n.typeName.text)) {
           found = true
           return
         }
         if (n.pos >= 0) {
           const sym = checker.getSymbolAtLocation(n.typeName)
           if (sym !== undefined && (sym.flags & ts.SymbolFlags.TypeParameter) !== 0) {
+            const scopeFile = scopeRoot.pos >= 0 ? scopeRoot.getSourceFile() : rootFile
             const isLocal =
-              rootFile !== undefined &&
+              scopeFile !== undefined &&
               sym.declarations?.some(
                 (d) =>
                   ts.isTypeParameterDeclaration(d) &&
                   d.pos >= 0 &&
-                  d.getSourceFile() === rootFile &&
-                  d.pos >= node.pos &&
-                  d.end <= node.end,
+                  d.getSourceFile() === scopeFile &&
+                  d.pos >= scopeRoot.pos &&
+                  d.end <= scopeRoot.end,
               )
             if (!isLocal) {
               found = true
               return
             }
+          } else if (sym !== undefined) {
+            const resolved = (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
+            for (const d of resolved.declarations ?? []) {
+              if (
+                (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) &&
+                d.parent !== undefined &&
+                !ts.isSourceFile(d.parent) &&
+                !seenDecls.has(d)
+              ) {
+                seenDecls.add(d)
+                scan(ts.isTypeAliasDeclaration(d) ? d.type : d, d)
+              }
+            }
           }
         }
       }
-      ts.forEachChild(n, scan)
+      ts.forEachChild(n, (child) => scan(child, scopeRoot))
     }
-    scan(node)
+    scan(node, node)
     return found
   }
 
@@ -1329,11 +1344,31 @@ export function doorForms(root) {
   /** Collects every AST type node (and lexical `typeEnv`) of property `keyName` across branches/members of `objNode`. */
   const lookupPropertyTypes = (objNode, keyName, typeEnv, depth = 0, out = [], seen = new Set()) => {
     if (objNode === undefined || depth > 32) return out
-    if (ts.isParenthesizedTypeNode(objNode)) {
+    if (ts.isParenthesizedTypeNode(objNode) || ts.isTypeAliasDeclaration(objNode) || ts.isTypeOperatorNode(objNode)) {
       return lookupPropertyTypes(objNode.type, keyName, typeEnv, depth + 1, out, seen)
     }
-    if (ts.isTypeAliasDeclaration(objNode)) {
-      return lookupPropertyTypes(objNode.type, keyName, typeEnv, depth + 1, out, seen)
+    if (ts.isTupleTypeNode(objNode)) {
+      if (/^(0|[1-9]\d*)$/.test(keyName)) {
+        const targetIdx = Number(keyName)
+        let pos = 0
+        let sawRest = false
+        for (const el of objNode.elements) {
+          if (ts.isRestTypeNode(el) || (ts.isNamedTupleMember(el) && el.dotDotDotToken !== undefined)) {
+            sawRest = true
+            for (const hit of lookupAllPropertyTypes(el.type, typeEnv, depth + 1)) {
+              out.push({ node: hit.node, env: hit.env })
+            }
+            continue
+          }
+          const inner = ts.isNamedTupleMember(el) || ts.isOptionalTypeNode(el) ? el.type : el
+          if (sawRest || pos === targetIdx) {
+            out.push({ node: inner, env: typeEnv })
+            if (!sawRest) break
+          }
+          pos++
+        }
+      }
+      return out
     }
     if (ts.isTypeQueryNode(objNode)) {
       if (seen.has(objNode)) return out
@@ -2958,11 +2993,11 @@ export function doorForms(root) {
       const overloads = fnStmts.filter((s) => s.body === undefined)
       if (overloads.length > 0) {
         for (const ov of overloads) {
-          const params = nonThisParams(ov.parameters)
+          const params = unwrapParamTypesAst(ov.parameters, new Map())
           if (params.length === 0 && ov.type !== undefined) {
             collectDefParamAstNodes(ov.type, new Map(), extraDefParamNodes)
-          } else if (params[0]?.type !== undefined) {
-            extraDefParamNodes.push({ node: params[0].type, env: new Map() })
+          } else if (params[0] !== undefined) {
+            extraDefParamNodes.push(params[0])
           }
         }
       } else {
@@ -2970,9 +3005,8 @@ export function doorForms(root) {
           const found = findStateDefParam(fn, targetName)
           for (const rt of found?.returnTypes ?? []) collectDefParamAstNodes(rt, new Map(), extraDefParamNodes)
           for (const p of found?.params ?? []) {
-            for (const pt of unwrapParamTypesAst([p], new Map())) {
-              if (pt !== undefined) extraDefParamNodes.push(pt)
-            }
+            const p0 = unwrapParamTypesAst([p], new Map())[0]
+            if (p0 !== undefined) extraDefParamNodes.push(p0)
           }
           for (const r of collectBodyReturnExprs(fn)) {
             const u = unwrapExpr(r)
@@ -2993,9 +3027,8 @@ export function doorForms(root) {
         const found = findStateDefParam(varDecl.parent.parent, targetName)
         for (const rt of found?.returnTypes ?? []) collectDefParamAstNodes(rt, new Map(), extraDefParamNodes)
         for (const p of found?.params ?? []) {
-          for (const pt of unwrapParamTypesAst([p], new Map())) {
-            if (pt !== undefined) extraDefParamNodes.push(pt)
-          }
+          const p0 = unwrapParamTypesAst([p], new Map())[0]
+          if (p0 !== undefined) extraDefParamNodes.push(p0)
         }
         if (found?.outer !== undefined) {
           for (const r of collectBodyReturnExprs(found.outer)) {
@@ -3247,6 +3280,47 @@ export function doorForms(root) {
       collectDefParamsFromBuilderExpr(cur.expression, out, seen, stage)
       return
     }
+    const inspectCallTargetExpr = (targetExpr) => {
+      let fn = targetExpr
+      while (fn !== undefined && ts.isParenthesizedExpression(fn)) fn = fn.expression
+      if (fn === undefined) return
+      if (ts.isConditionalExpression(fn)) {
+        inspectCallTargetExpr(fn.whenTrue)
+        inspectCallTargetExpr(fn.whenFalse)
+        return
+      }
+      if (ts.isAsExpression(fn)) {
+        const retNodes = []
+        collectReturnTypeNodes(fn.type, new Map(), retNodes)
+        for (const rn of retNodes) {
+          collectStateOuterTypeDefParams(rn.node, rn.env, out)
+          collectDefParamAstNodes(rn.node, rn.env, out)
+        }
+        return
+      }
+      if (ts.isSatisfiesExpression(fn)) {
+        const retNodes = []
+        collectReturnTypeNodes(fn.type, new Map(), retNodes)
+        for (const rn of retNodes) {
+          collectStateOuterTypeDefParams(rn.node, rn.env, out)
+          collectDefParamAstNodes(rn.node, rn.env, out)
+        }
+        inspectCallTargetExpr(fn.expression)
+        return
+      }
+      if (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) {
+        if (fn.type !== undefined) {
+          collectStateOuterTypeDefParams(fn.type, new Map(), out)
+          collectDefParamAstNodes(fn.type, new Map(), out)
+        }
+        for (const r of collectBodyReturnExprs(fn)) collectDefParamsFromBuilderExpr(r, out, seen, stage)
+      } else if (ts.isIdentifier(fn) || ts.isPropertyAccessExpression(fn)) {
+        const loc = ts.isPropertyAccessExpression(fn) ? fn.name : fn
+        let sym = checker.getSymbolAtLocation(loc)
+        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+        for (const rd of sym?.declarations ?? []) inspectResolvedDecl(rd, true)
+      }
+    }
     const inspectResolvedDecl = (d, fromCall) => {
       if (ts.isVariableDeclaration(d)) {
         const dt = declaredTypeOfVar(d)
@@ -3282,47 +3356,6 @@ export function doorForms(root) {
           if (fromCall) {
             if (!seen.has(d)) {
               seen.add(d)
-              const inspectCallTargetExpr = (targetExpr) => {
-                let fn = targetExpr
-                while (fn !== undefined && ts.isParenthesizedExpression(fn)) fn = fn.expression
-                if (fn === undefined) return
-                if (ts.isConditionalExpression(fn)) {
-                  inspectCallTargetExpr(fn.whenTrue)
-                  inspectCallTargetExpr(fn.whenFalse)
-                  return
-                }
-                if (ts.isAsExpression(fn)) {
-                  const retNodes = []
-                  collectReturnTypeNodes(fn.type, new Map(), retNodes)
-                  for (const rn of retNodes) {
-                    collectStateOuterTypeDefParams(rn.node, rn.env, out)
-                    collectDefParamAstNodes(rn.node, rn.env, out)
-                  }
-                  return
-                }
-                if (ts.isSatisfiesExpression(fn)) {
-                  const retNodes = []
-                  collectReturnTypeNodes(fn.type, new Map(), retNodes)
-                  for (const rn of retNodes) {
-                    collectStateOuterTypeDefParams(rn.node, rn.env, out)
-                    collectDefParamAstNodes(rn.node, rn.env, out)
-                  }
-                  inspectCallTargetExpr(fn.expression)
-                  return
-                }
-                if (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) {
-                  if (fn.type !== undefined) {
-                    collectStateOuterTypeDefParams(fn.type, new Map(), out)
-                    collectDefParamAstNodes(fn.type, new Map(), out)
-                  }
-                  for (const r of collectBodyReturnExprs(fn)) collectDefParamsFromBuilderExpr(r, out, seen, stage)
-                } else if (ts.isIdentifier(fn) || ts.isPropertyAccessExpression(fn)) {
-                  const loc = ts.isPropertyAccessExpression(fn) ? fn.name : fn
-                  let sym = checker.getSymbolAtLocation(loc)
-                  if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
-                  for (const rd of sym?.declarations ?? []) inspectResolvedDecl(rd, true)
-                }
-              }
               inspectCallTargetExpr(d.initializer)
             }
           } else {
@@ -3348,21 +3381,7 @@ export function doorForms(root) {
         if (fromCall) {
           if (!seen.has(d)) {
             seen.add(d)
-            const fn = unwrapExpr(d.initializer)
-            if (fn !== undefined && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
-              if (fn.type !== undefined) {
-                collectStateOuterTypeDefParams(fn.type, new Map(), out)
-                collectDefParamAstNodes(fn.type, new Map(), out)
-              }
-              for (const r of collectBodyReturnExprs(fn)) collectDefParamsFromBuilderExpr(r, out, seen, stage)
-            } else if (fn !== undefined && (ts.isIdentifier(fn) || ts.isPropertyAccessExpression(fn))) {
-              const loc = ts.isPropertyAccessExpression(fn) ? fn.name : fn
-              let sym = checker.getSymbolAtLocation(loc)
-              if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
-              for (const rd of sym?.declarations ?? []) inspectResolvedDecl(rd, true)
-            } else {
-              collectDefParamsFromBuilderExpr(d.initializer, out, seen, stage)
-            }
+            inspectCallTargetExpr(d.initializer)
           }
         } else {
           collectDefParamsFromBuilderExpr(d.initializer, out, seen, stage)
@@ -3399,13 +3418,7 @@ export function doorForms(root) {
       return
     }
     if (ts.isCallExpression(cur)) {
-      const callee = unwrapExpr(cur.expression)
-      if (callee !== undefined) {
-        const calleeLoc = ts.isPropertyAccessExpression(callee) ? callee.name : callee
-        let sym = checker.getSymbolAtLocation(calleeLoc)
-        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
-        for (const d of sym?.declarations ?? []) inspectResolvedDecl(d, true)
-      }
+      inspectCallTargetExpr(cur.expression)
       return
     }
     if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur) || ts.isMethodDeclaration(cur)) {

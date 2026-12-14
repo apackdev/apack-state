@@ -4211,6 +4211,85 @@ export const defineNet = <N extends Net>() => aliasNet<N>()`,
       `missing ${key}: ${aliasedFactoryVars.join('; ')}`,
     )
   }
+
+  // R14-1: multi-element rest tuple on `state()` does not treat second tuple element as a form, and `function state` overload rest tuple is unwrapped
+  const multiElemRestClean = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(...args: [def: D, meta?: { readonly notAForm: number }]) => args[0]',
+    ),
+  })
+  deepStrictEqual(multiElemRestClean, [])
+
+  const overloadRestTuple = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `export function state<S = {}>(...args: [def: Typed<S> & (S extends { readonly __rareR141: true } ? { readonly sneakyOverloadRest?: () => void } : unknown)]): unknown
+export function state<S = {}>(def: Typed<S>): unknown
+export function state<S = {}>(...args: unknown[]): unknown { return args[0] }`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        'export const defineNet = () => ({})',
+      ),
+  })
+  ok(
+    overloadRestTuple.some((p) =>
+      p.includes("door form 'sneakyOverloadRest' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    overloadRestTuple.join('; '),
+  )
+
+  // R14-2: function-local type alias capturing an outer generic type parameter is expanded via AST
+  const localTypeAliasCapture = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `export function state<S = {}>() {
+  type Local = S extends { readonly __rareR142: true } ? { readonly sneakyLocalType?: () => void } : {}
+  return <D extends Typed<S>>(def: D & Local) => def
+}`,
+    ),
+  })
+  ok(
+    localTypeAliasCapture.some((p) =>
+      p.includes("door form 'sneakyLocalType' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    localTypeAliasCapture.join('; '),
+  )
+
+  // R14-3: string-keyed indexing on a readonly tuple (`SecretTuple<S>['0']`)
+  const readonlyTupleStrIdx = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type SecretTupleStr<S> = readonly [S extends { readonly __rareR143: true } ? { readonly sneakyTupleStrIdx?: () => void } : {}]
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', "& CallsKey<S> & SecretTupleStr<S>['0']"),
+  })
+  ok(
+    readonlyTupleStrIdx.some((p) => p.includes("door form 'sneakyTupleStrIdx' (on Typed in door/index.ts) has no row")),
+    readonlyTupleStrIdx.join('; '),
+  )
+
+  // R14-4: `PropertyAssignment` callee with `as` cast in `defineNet` preserves cast return type
+  const propAssignAsCast = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+const __kit = {
+  build: (() => state) as unknown as <N>() => <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR144: true } ? { readonly sneakyKitAs?: () => void } : unknown)) => D,
+}
+export const defineNet = <N extends Net>() => ({ state, extra: __kit.build<N>(), define: (_name: string) => state })`,
+    ),
+  })
+  ok(
+    propAssignAsCast.some((p) =>
+      p.includes("door form 'sneakyKitAs' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    propAssignAsCast.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
