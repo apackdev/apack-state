@@ -3802,6 +3802,114 @@ type CallsKey<S>`,
       `missing "${expected}": ${directTableHeritageAndIndexed.join('; ')}`,
     )
   }
+
+  // R11-1: generic/non-literal IndexedAccessTypeNode falls back to all property/index values across AST walkers
+  const nonLiteralIndexed = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type ExtraByStr<K extends string> = Record<string, { readonly sneakyUnboundIdx?: () => void }>[K]
+type OnHandlers = { readonly a: (e: unknown, s: Scope & { readonly sneakyOnIdxVerb: () => void }) => void }
+type RunBuilders = { readonly a: (opts: { readonly work: () => unknown; readonly sneakyBuilderCondIdxOpt?: boolean }) => Built<'run'> }
+type DirectRec<K extends string> = Record<string, { readonly work: () => unknown; readonly sneakyDirectRecOpt?: boolean }>[K]
+type RareNonLitIdx<S> = S extends { readonly __rareR11: true }
+  ? ExtraByStr<keyof S & string> & {
+      readonly on?: { readonly [K in keyof S & string]?: OnHandlers[K extends keyof OnHandlers ? K : never] }
+      readonly run?: ((b: RunBuilders[keyof S extends keyof RunBuilders ? keyof S : never]) => Built<'run'>) | DirectRec<keyof S & string>
+    }
+  : {}
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareNonLitIdx<S>'),
+  })
+  for (const expected of [
+    "door form 'sneakyUnboundIdx' (on Typed in door/index.ts) has no row",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyOnIdxVerb'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyBuilderCondIdxOpt'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyDirectRecOpt'",
+  ]) {
+    ok(
+      nonLiteralIndexed.some((p) => p.includes(expected)),
+      `missing "${expected}": ${nonLiteralIndexed.join('; ')}`,
+    )
+  }
+
+  // R11-2: `collectStatesChildAstNodes` handles `IndexedAccessTypeNode` under `states`
+  const indexedStatesBox = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type SubStatesBox<S> = { readonly map: { readonly [K in string]?: Typed<S> & { readonly sneakyStatesIdx?: () => void } } }
+type CallsKey<S>`,
+      )
+      .replace(
+        'readonly states?: unknown',
+        "readonly states?: S extends { readonly __rareR112: true } ? SubStatesBox<S>['map'] : unknown",
+      ),
+  })
+  ok(
+    indexedStatesBox.some((p) => p.includes("door form 'sneakyStatesIdx' (on Typed in door/index.ts) has no row")),
+    indexedStatesBox.join('; '),
+  )
+
+  // R11-3: `state()` returning a local variable or helper call without an explicit return type annotation
+  const localAndHelperState = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `const makeInner = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR113b: true } ? { readonly sneakyHelperState?: () => void } : unknown)) => def
+export function state<S = {}>() {
+  if (false as boolean) {
+    const definer = <D extends Typed<S>>(def: D & (S extends { readonly __rareR113a: true } ? { readonly sneakyLocalState?: () => void } : unknown)) => def
+    return definer
+  }
+  return makeInner<S>()
+}`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        'export const defineNet = () => ({})',
+      ),
+  })
+  for (const key of ['sneakyLocalState', 'sneakyHelperState']) {
+    ok(
+      localAndHelperState.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${localAndHelperState.join('; ')}`,
+    )
+  }
+
+  // R11-4 & R11-5: `defineNet` typed via indexed access (`NetMakers['make']`) and object-literal property via helper call
+  const idxDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+type NetMakers = { readonly make: <N extends Net>() => { readonly state: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR114: true } ? { readonly sneakyIdxDefineNet?: () => void } : unknown)) => D } }
+export const defineNet: NetMakers['make'] = (() => ({ state })) as unknown as NetMakers['make']`,
+    ),
+  })
+  ok(
+    idxDefineNet.some((p) =>
+      p.includes("door form 'sneakyIdxDefineNet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    idxDefineNet.join('; '),
+  )
+
+  const objHelperCallDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+const makeExtra = <N extends Net>() => <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR115: true } ? { readonly sneakyObjHelperCall?: () => void } : unknown)) => def
+export const defineNet = <N extends Net>() => ({ extra: makeExtra<N>(), state, define: (_name: string) => state })`,
+    ),
+  })
+  ok(
+    objHelperCallDefineNet.some((p) =>
+      p.includes("door form 'sneakyObjHelperCall' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    objHelperCallDefineNet.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
