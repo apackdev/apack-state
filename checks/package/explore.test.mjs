@@ -145,6 +145,9 @@ test('exemplar-style editor with a seeded lost-dirty-flag race: explore finds it
   ok(formatted.includes('unreduced, one system'), formatted)
   ok(formatted.includes(`replay with [${found.failure.choices.join(', ')}]`), formatted)
   ok(formatted.includes('lost dirty flag'), formatted)
+  for (const step of found.failure.taken) {
+    ok(formatted.includes(`  ${step}`), `formatted failure must include taken step "${step}":\n${formatted}`)
+  }
 
   // Replaying with the plain choices reaches the exact same failure and trace.
   const replayed = await replay(racyScenario, found.failure.choices)
@@ -481,6 +484,7 @@ test('Row 2 store faults are scheduled choices, find unguarded commit failures, 
   ok(sawTimerFired && sawCancelled, 'explored both timer-before-cancel and cancel-before-timer')
   // Choice [1] picks `u: cancel` before `the clock: 10 ms`. With lateTimers: true the cancelled timer still fires.
   const lateTrace = await replay(timerScenario, [1], { lateTimers: true, faults: { clock: ['duplicate-expiry'] } })
+  strictEqual('error' in lateTrace, false, 'passing replay must not attach an own error property')
   ok(
     lateTrace.taken[0] === 'u: cancel' &&
       lateTrace.taken.some((step) => step.includes('the clock: 10 ms')) &&
@@ -488,6 +492,7 @@ test('Row 2 store faults are scheduled choices, find unguarded commit failures, 
     `lateTimers + duplicate-expiry must run late and duplicate timer steps: ${lateTrace.taken.join(', ')}`,
   )
   const normalTrace = await replay(timerScenario, [1], { lateTimers: false })
+  strictEqual('error' in normalTrace, false, 'passing replay must not attach an own error property')
   ok(
     normalTrace.taken[0] === 'u: cancel' && !normalTrace.taken.some((step) => step.includes('the clock: 10 ms')),
     `without lateTimers, cancelled timer must not run: ${normalTrace.taken.join(', ')}`,
@@ -905,9 +910,10 @@ test('startup store faults (throw-watch and throw-durable) explore both startup 
 })
 
 // holds: package.explore-one-system
-test('callbacks are invoked unbound (this === undefined), null-prototype throws format safely, and traces/works/holds are observable', async () => {
-  // 1. All callbacks (scenario, after, expects, expectsFault) receive `this === undefined`.
+test('callbacks are invoked unbound (this === undefined), async post-conditions/ref-less defects/null-proto throws behave, and traces/works/holds are observable', async () => {
+  // 1. All callbacks (scenario, after, deliver, frame, log, expects, expectsFault) receive `this === undefined`.
   const seenThis = {}
+  const called = { scenario: 0, after: 0, deliver: 0, frame: 0, log: 0, expects: 0, expectsFault: 0 }
   const broken = state()({
     data: { n: 0 },
     on: {
@@ -916,9 +922,28 @@ test('callbacks are invoked unbound (this === undefined), null-prototype throws 
       },
       INC: (_e, { data }) => ({ data: { n: data.n + 1 } }),
     },
+    answers: (answer) => ({
+      PING: answer({
+        work: (_args, { progress }) => {
+          progress(1)
+          return 'pong'
+        },
+        done: () => {},
+      }),
+    }),
+    run: (run) =>
+      run({
+        work: (_input, { progress }) => {
+          progress(1)
+          return 'ok'
+        },
+        progress: () => {},
+        done: () => {},
+      }),
   })
   const unboundRes = await everyOrder(
     function (run) {
+      called.scenario += 1
       seenThis.scenario = this
       const h = run.system.start('b', broken)
       run.system.subscribe(() => {
@@ -927,28 +952,75 @@ test('callbacks are invoked unbound (this === undefined), null-prototype throws 
       run.schedule.does(
         'u',
         ['inc', () => void run.system.send(h, { type: 'INC' })],
+        ['ask', () => void run.system.ask(h, 'PING', {}, () => {}, { delivery: 'ctx' })],
         ['boom', () => void run.system.send(h, { type: 'BOOM' })],
       )
       return function () {
+        called.after += 1
         seenThis.after = this
       }
     },
     {
+      deliver: function (_delivery, run) {
+        called.deliver += 1
+        seenThis.deliver = this
+        return run()
+      },
+      frame: function (run) {
+        called.frame += 1
+        seenThis.frame = this
+        run()
+      },
+      log: function () {
+        called.log += 1
+        seenThis.log = this
+      },
       expects: function (d) {
+        called.expects += 1
         seenThis.expects = this
         return d.message.includes('boom')
       },
       expectsFault: function (_err, what) {
+        called.expectsFault += 1
         seenThis.expectsFault = this
         return what === 'subscriber'
       },
     },
   )
   strictEqual(unboundRes.complete, true)
-  strictEqual(seenThis.scenario, undefined)
-  strictEqual(seenThis.after, undefined)
-  strictEqual(seenThis.expects, undefined)
-  strictEqual(seenThis.expectsFault, undefined)
+  for (const key of ['scenario', 'after', 'deliver', 'frame', 'log', 'expects', 'expectsFault']) {
+    ok(called[key] > 0, `expected ${key} callback to run`)
+    strictEqual(seenThis[key], undefined, `expected ${key} callback to be invoked with this === undefined`)
+  }
+
+  // 1b. A rejecting async post-condition fails the ordering loudly and replays to the same failure.
+  const asyncFailScenario = () => async () => {
+    await Promise.resolve()
+    throw new Error('async post-condition failed')
+  }
+  const asyncFail = await explore(asyncFailScenario)
+  strictEqual(asyncFail.complete, false)
+  strictEqual(asyncFail.stoppedBy, 'failure')
+  ok(asyncFail.failure?.error instanceof Error && asyncFail.failure.error.message === 'async post-condition failed')
+  const asyncReplay = await replay(asyncFailScenario, asyncFail.failure.choices)
+  ok(asyncReplay.error instanceof Error && asyncReplay.error.message === 'async post-condition failed')
+
+  // 1c. A ref-less unexpected defect (e.g. store abort) formats without a `[undefined]` prefix.
+  const refLessFail = await explore(
+    ({ system, schedule }) => {
+      const h = system.start(
+        'r',
+        state()({ data: { n: 0 }, on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) } }),
+      )
+      schedule.does('u', ['inc', () => void system.send(h, { type: 'INC' })])
+    },
+    { faults: { store: ['aborted'] } },
+  )
+  strictEqual(refLessFail.complete, false)
+  strictEqual(refLessFail.stoppedBy, 'failure')
+  ok(refLessFail.failure?.error instanceof Error, String(refLessFail.failure?.error))
+  ok(refLessFail.failure.error.message.startsWith('unexpected defect: '), refLessFail.failure.error.message)
+  strictEqual(refLessFail.failure.error.message.includes('[undefined]'), false, refLessFail.failure.error.message)
 
   // 2. Null-prototype thrown objects never crash errorText / formatExplored / onFault handling.
   const nullProtoScenario = () => () => {

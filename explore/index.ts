@@ -234,7 +234,7 @@ const errorText = (error: unknown): string => {
 const buildScenario =
   <N extends Net>(scenario: ExploreScenario<N>, options: RunOptions): OrderingsScenario =>
   (schedule) => {
-    const { expects, expectsFault } = options
+    const { deliver, expects, expectsFault, frame, log } = options
     const storeFaults = options.faults?.store ?? []
     const hasStartupFault = storeFaults.includes('throw-watch') || storeFaults.includes('throw-durable')
 
@@ -260,10 +260,10 @@ const buildScenario =
         clock: s.clock,
         calls: s.calls,
         ...(options.limits === undefined ? {} : { limits: options.limits }),
-        ...(options.deliver === undefined ? {} : { deliver: options.deliver }),
-        ...(options.frame === undefined ? {} : { frame: options.frame }),
+        ...(deliver === undefined ? {} : { deliver: (delivery, run) => deliver(delivery, run) }),
+        ...(frame === undefined ? {} : { frame: (run) => frame(run) }),
         ...(options.views === undefined ? {} : { views: options.views }),
-        ...(options.log === undefined ? {} : { log: options.log }),
+        ...(log === undefined ? {} : { log: (step, from) => log(step, from) }),
         onDefect: (defect) => {
           defects.push(defect)
         },

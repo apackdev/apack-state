@@ -100,6 +100,22 @@ export const callbacksAreUnbound = (): void => {
   // @ts-expect-error expectsFault callback must not declare a `this`
   void explore(() => {}, { expectsFault: boundExpectsFault })
 
+  function boundLog(this: { readonly x: number }): void {}
+  // @ts-expect-error log callback must not declare a `this`
+  void explore(() => {}, { log: boundLog })
+
+  function boundDeliver<T>(this: { readonly x: number }, _delivery: unknown, run: () => T): T {
+    return run()
+  }
+  // @ts-expect-error deliver callback must not declare a `this`
+  void explore(() => {}, { deliver: boundDeliver })
+
+  function boundFrame(this: { readonly x: number }, run: () => void): void {
+    run()
+  }
+  // @ts-expect-error frame callback must not declare a `this`
+  void explore(() => {}, { frame: boundFrame })
+
   // @ts-expect-error sample requires seed and runs
   void sample(() => {}, {})
 }
