@@ -1631,6 +1631,42 @@ export declare const bag: { readonly myState: NetStateBuilder<NetB> }
       deepStrictEqual(edges(ambMixedState!), ['tell peer peerA X'])
       deepStrictEqual(edges(ambBagProp!), ['tell peer peerB X'])
       deepStrictEqual(edges(ambNsBagProp!), ['tell peer peerB X'])
+      // R17: ambient `export default` builder bags and partial nets (`Pick<DefinedNet<N>, 'define'>`) resolve peers
+      // through default imports, destructuring, and `ns.default`, while non-ambient `export default { state }` does not.
+      const [ambDefBag, ambDefPick, ambDefNsBag, ambDefNsPick, ambDefDestr, nonAmbDefObj] = compiled(
+        `import bag from './amb-def-bag.js'
+import defineOnly from './amb-def-pick.js'
+import * as bagNs from './amb-def-bag.js'
+import * as defNs from './amb-def-pick.js'
+import mutObj from './non-amb-obj.ts'
+const { myState } = bag
+export const b1 = bag.myState<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } } })
+export const b2 = defineOnly.define('box')<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } } })
+export const b3 = bagNs.default.myState<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } } })
+export const b4 = defNs.default.define('box')<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } } })
+export const b5 = myState<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } } })
+export const b6 = mutObj.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } } })`,
+        {
+          'amb-def-bag.d.ts': `import type { NetStateBuilder } from '${door}'
+type NetB = { here: { box: { events: { type: 'GO' } } }; peers: { peerB: { events: { type: 'X' } } }; views: {} }
+declare const bag: { readonly myState: NetStateBuilder<NetB> }
+export default bag
+`,
+          'amb-def-pick.d.ts': `import type { DefinedNet } from '${door}'
+type NetB = { here: { box: { events: { type: 'GO' } } }; peers: { peerB: { events: { type: 'X' } } }; views: {} }
+declare const defineOnly: Pick<DefinedNet<NetB>, 'define'>
+export default defineOnly
+`,
+          'non-amb-obj.ts': `import { defineNet } from '${door}'
+type NetB = { here: { box: { events: { type: 'GO' } } }; peers: { peerB: { events: { type: 'X' } } }; views: {} }
+const realNet = defineNet<NetB>({ peers: { peerB: true } })
+export default { state: realNet.state }
+`,
+        },
+      )
+      for (const each of [ambDefBag!, ambDefPick!, ambDefNsBag!, ambDefNsPick!, ambDefDestr!])
+        deepStrictEqual(edges(each), ['tell peer peerB X'])
+      deepStrictEqual(edges(nonAmbDefObj!), ['tell system peerB X'])
       // R13-1: an ambient object declaring only `define` (or only `state`) plus an index signature must not leak its
       // brand onto the other unbranded property (`amb.state`, `amb.define`, or namespace-imported `m.amb.state`).
       const [ambLeakState, ambLeakDefine, ambLeakNs, ambLeakCast] = compiled(

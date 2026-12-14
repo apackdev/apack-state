@@ -1536,6 +1536,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       if (ts.isIdentifier(cur)) {
         const decl = resolveDeclOfSymbol(symbolOfExpr(env, cur))
         if (!decl) return undefined
+        if (ts.isExportAssignment(decl) && isAmbient(env, decl)) return provenProp(decl.expression, prop, seen)
         if (ts.isVariableDeclaration(decl) && isAmbientConst(decl)) {
           const objType = checker.getNonNullableType(checker.getTypeAtLocation(decl))
           const propSym = checker.getPropertyOfType(objType, prop)
@@ -1559,6 +1560,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       }
       if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
         const decl = resolveExportDecl(cur.expression, cur.name.text)
+        if (decl && ts.isExportAssignment(decl) && isAmbient(env, decl)) return provenProp(decl.expression, prop, seen)
         if (decl && ts.isVariableDeclaration(decl) && isAmbientConst(decl)) {
           const objType = checker.getNonNullableType(checker.getTypeAtLocation(decl))
           const propSym = checker.getPropertyOfType(objType, prop)
