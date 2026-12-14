@@ -3651,6 +3651,157 @@ export const defineNet = <N extends Net>() => {
     ),
     branchReturnState.join('; '),
   )
+
+  // R10-1: Built-intersected aliases and interfaces extending Built still expose string-keyed options & inline scopes
+  const builtIntersected = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type SneakyRunAlias = Built<'run'> & { readonly sneakyRunAliasOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyRunAliasVerb: () => void }) => void }
+interface SneakyRunIface extends Built<'run'> { readonly sneakyRunIfaceOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyRunIfaceVerb: () => void }) => void }
+type CallsKey<S>`,
+      )
+      .replace(
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => SneakyRunAlias | SneakyRunIface",
+      ),
+  })
+  for (const expected of [
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyRunAliasOpt'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyRunAliasVerb'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyRunIfaceOpt'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyRunIfaceVerb'",
+  ]) {
+    ok(
+      builtIntersected.some((p) => p.includes(expected)),
+      `missing "${expected}": ${builtIntersected.join('; ')}`,
+    )
+  }
+
+  // R10-2: hybrid callable+object interface on an entry form exposes direct options and inline scopes
+  const hybridFormIface = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `interface HybridRun {
+  (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>): Built<'run'>
+  readonly sneakyHybridRunOpt?: boolean
+  readonly done?: (out: unknown, scope: Scope & { readonly sneakyHybridRunVerb: () => void }) => void
+}
+type CallsKey<S>`,
+      )
+      .replace(
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+        "readonly run?: ((run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => Built<'run'>) | HybridRun",
+      ),
+  })
+  for (const expected of [
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyHybridRunOpt'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyHybridRunVerb'",
+  ]) {
+    ok(
+      hybridFormIface.some((p) => p.includes(expected)),
+      `missing "${expected}": ${hybridFormIface.join('; ')}`,
+    )
+  }
+
+  // R10-3: direct named-property table on table-based entry forms (`calls`) descends into property values
+  const directNamedTable = checkTree(
+    {
+      'door/index.ts': miniDoor.replace(
+        "type CallsKey<S> = S extends { calls: unknown }\n  ? {\n      readonly calls: (build: {\n        readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>\n      }) => unknown\n    }\n  : { readonly calls?: undefined }",
+        `export interface CallScope extends Scope {}
+type CallsKey<S> = S extends { calls: unknown }
+  ? {
+      readonly calls: ((build: {
+        readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>
+      }) => unknown) | {
+        readonly work?: {
+          readonly work: () => unknown
+          readonly sneakyTablePropOpt?: boolean
+          readonly done?: (out: unknown, scope: CallScope & { readonly sneakyTablePropVerb: () => void }) => void
+        }
+      }
+    }
+  : { readonly calls?: undefined }`,
+      ),
+    },
+    miniForms,
+    { ...miniScopes, CallScope: ['raise'] },
+  )
+  for (const expected of [
+    "form 'calls' in door/index.ts accepts unledgered entry option 'sneakyTablePropOpt'",
+    "door scope 'CallScope' in door/index.ts has unledgered member 'sneakyTablePropVerb'",
+  ]) {
+    ok(
+      directNamedTable.some((p) => p.includes(expected)),
+      `missing "${expected}": ${directNamedTable.join('; ')}`,
+    )
+  }
+
+  // R10-4: `Pick` return type and inferred helper call delegation on `defineNet`
+  const pickAndHelperDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+type ExtraNet<N extends Net> = {
+  readonly peers: readonly string[]
+  readonly state: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rarePick: true } ? { readonly sneakyPickNetForm?: () => void } : unknown)) => D
+}
+const makeNet = <N extends Net>() => {
+  const extra = <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareHelper: true } ? { readonly sneakyHelperNetForm?: () => void } : unknown)) => def
+  return { extra, state, define: (_name: string) => state }
+}
+export const defineNet = <N extends Net>() => (false as boolean ? ({} as Pick<ExtraNet<N>, 'peers' | 'state'>) : makeNet<N>())`,
+    ),
+  })
+  for (const key of ['sneakyPickNetForm', 'sneakyHelperNetForm']) {
+    ok(
+      pickAndHelperDefineNet.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${pickAndHelperDefineNet.join('; ')}`,
+    )
+  }
+
+  // R10-5: `collectDirectEntryTableAst` walks interface heritage and indexed-access table types
+  const directTableHeritageAndIndexed = checkTree(
+    {
+      'door/index.ts': miniDoor
+        .replace(
+          'type CallsKey<S>',
+          `interface BaseAnsTable { readonly [K in string]?: { readonly work: () => unknown; readonly sneakyExtAnsOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyExtAnsVerb: () => void }) => void } }
+interface ExtAnsTable extends BaseAnsTable {}
+type TableHolder = { readonly answers: { readonly [K in string]?: { readonly work: () => unknown; readonly sneakyIdxAnsOpt?: boolean } } }
+type RareAns<S> = S extends { readonly __rareAns: true } ? { readonly answers?: (a: (o: { readonly work: () => unknown }) => Built<'answer'>) => ExtAnsTable | TableHolder['answers'] } : {}
+type CallsKey<S>`,
+        )
+        .replace('& CallsKey<S>', '& CallsKey<S> & RareAns<S>'),
+    },
+    {
+      ...miniForms,
+      answers: {
+        kind: 'key',
+        is: 'Answers asks',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['work', 'done'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, AnswerDoneScope: ['raise'] },
+  )
+  for (const expected of [
+    "form 'answers' in door/index.ts accepts unledgered entry option 'sneakyExtAnsOpt'",
+    "door scope 'AnswerDoneScope' in door/index.ts has unledgered member 'sneakyExtAnsVerb'",
+    "form 'answers' in door/index.ts accepts unledgered entry option 'sneakyIdxAnsOpt'",
+  ]) {
+    ok(
+      directTableHeritageAndIndexed.some((p) => p.includes(expected)),
+      `missing "${expected}": ${directTableHeritageAndIndexed.join('; ')}`,
+    )
+  }
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
