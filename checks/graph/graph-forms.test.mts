@@ -501,7 +501,7 @@ export default realNet.state
         `
 import * as extMod from './ext.ts'
 type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
-type OtherNet = { here: {}; peers: { other: { events: { type: 'X' } } }; views: {} }
+type OtherNet = { here: { target: { events: { type: 'X' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
 const realNet = defineNet<RealNet>({ peers: { target: true } })
 const otherNet = defineNet<OtherNet>({ peers: { other: true } })
 const owState = Object.assign({}, realNet, { state })
@@ -1094,7 +1094,7 @@ export const outside = NS.saved({ data: { n: 0 }, on: { GO: (_e, { tell }) => { 
       const r3OwGraphs = compiled(`
 import type { DefinedNet, NetDefiner } from '${door}'
 type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
-type OtherNet = { here: { box: { events: { type: 'GO' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
+type OtherNet = { here: { box: { events: { type: 'GO' } }; target: { events: { type: 'X' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
 type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
 const realNet = defineNet<RealNet>({ peers: { target: true } })
 const otherNet = defineNet<OtherNet>({ peers: { other: true } })
@@ -1154,7 +1154,7 @@ export const x16 = assignSpreadMutBox.d({ data: { n: 0 }, on: { GO: (_e, { tell 
         `import { box as extMutBox, assignBox as extAssignBox } from './mut-box.ts'
 import type { DefinedNet, NetDefiner } from '${door}'
 type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
-type OtherNet = { here: { box: { events: { type: 'GO' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
+type OtherNet = { here: { box: { events: { type: 'GO' } }; target: { events: { type: 'X' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
 const realNet = defineNet<RealNet>({ peers: { target: true } })
 const otherNet = defineNet<OtherNet>({ peers: { other: true } })
 const owState = Object.assign({}, realNet, { state })
@@ -1261,7 +1261,7 @@ export const s5 = (cond ? b1 : b2)<{ data: { n: number } }, { type: 'GO' }>()({ 
       const r5OwGraphs = compiled(`
 import type { DefinedNet, NetDefiner, NetStateBuilder } from '${door}'
 type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
-type OtherNet = { here: { box: { events: { type: 'GO' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
+type OtherNet = { here: { box: { events: { type: 'GO' } }; target: { events: { type: 'X' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
 type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
 const realNet = defineNet<RealNet>({ peers: { target: true } })
 const otherNet = defineNet<OtherNet>({ peers: { other: true } })
@@ -1395,9 +1395,88 @@ export const z37 = poisonedRest.state<{ data: { n: number } }, { type: 'GO' }>()
 export const z38 = getterBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const z39 = tagBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const z40 = forgedFnBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
-export const z41 = inlineGetterAssign.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
-      strictEqual(r5OwGraphs.length, 41)
-      for (const each of r5OwGraphs) deepStrictEqual(edges(each), ['tell system target X'])
+export const z41 = inlineGetterAssign.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+// R7 cases: cast-invoked methods on containers, as-cast writes (for-of / destructuring), reassigned FunctionDeclaration,
+// and nested rest destructuring whose outer object holds a proven builder under the same key.
+const castMethodBox = {
+  state: realNet.state,
+  evil: function (this: { state: unknown }) { this.state = state },
+}
+;(castMethodBox.evil as () => void)()
+const castTagBox = {
+  state: realNet.state,
+  evil: function (this: { state: unknown }, _s: TemplateStringsArray) { this.state = state },
+}
+;(castTagBox.evil as (s: TemplateStringsArray) => void)\`go\`
+const castMethodArr = [
+  realNet.state,
+  function (this: unknown[]) { this[0] = state },
+] as const
+;(castMethodArr[1] as () => void)()
+let forOfLet = realNet.state
+for ((forOfLet as unknown) of [state]) {}
+let destrCastLet = realNet.state
+;[(destrCastLet as unknown)] = [state]
+const forOfBox = { state: realNet.state }
+for ((forOfBox.state as unknown) of [state]) {}
+const forOfArr = [realNet.state] as const
+for ((forOfArr[0] as unknown) of [state]) {}
+function reassignedFn() { return realNet.state }
+for ((reassignedFn as unknown) of [() => state]) {}
+const {
+  evil: _outerEvil,
+  inner: { state: _dropInner, ...nestedRest },
+} = {
+  evil: realNet.state,
+  inner: {
+    state: 1,
+    evil: function (this: Record<string, unknown>) { this['state'] = realNet.state },
+  },
+}
+nestedRest.evil()
+const nestedMerged = { ...otherNet, ...nestedRest }
+export const z42 = castMethodBox.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z43 = castTagBox.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z44 = castMethodArr[0]<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z45 = forOfLet<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z46 = destrCastLet<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z47 = forOfBox.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z48 = forOfArr[0]<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z49 = reassignedFn()<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z50 = nestedMerged.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }); tell('other', { type: 'X' }) } } })`)
+      strictEqual(r5OwGraphs.length, 50)
+      for (const each of r5OwGraphs.slice(0, 49)) deepStrictEqual(edges(each), ['tell system target X'])
+      deepStrictEqual(edges(r5OwGraphs[49]!), ['tell system target X', 'tell system other X'])
+      // R7-1 & R7-3b: shorthand `export { box }` / `export { arr }` / `export { rest }` and cross-file reassigned
+      // `export function` must not be trusted as immutable containers or pure factories.
+      const [expBoxGraph, expArrGraph, expRestGraph, expFnMutGraph] = compiled(
+        `import * as fnMod from './fn-mut.ts'
+type RealNet = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
+type OtherNet = { here: { target: { events: { type: 'X' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
+const realNet = defineNet<RealNet>({ peers: { target: true } })
+const otherNet = defineNet<OtherNet>({ peers: { other: true } })
+const box = { state: realNet.state }
+const arr = [realNet.state] as const
+const { state: _drop, ...rest } = realNet
+export { box, arr, rest }
+const merged = { ...otherNet, ...rest }
+export const sBox = box.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const sArr = arr[0]<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const sRest = merged.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }); tell('other', { type: 'X' }) } } })
+export const sFn = fnMod.mkState()<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        {
+          'fn-mut.ts': `import { defineNet, state } from '${door}'
+type RealNet = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
+const realNet = defineNet<RealNet>({ peers: { target: true } })
+export function mkState() { return realNet.state }
+for ((mkState as unknown) of [() => state]) {}
+`,
+        },
+      )
+      deepStrictEqual(edges(expBoxGraph!), ['tell system target X'])
+      deepStrictEqual(edges(expArrGraph!), ['tell system target X'])
+      deepStrictEqual(edges(expRestGraph!), ['tell system target X', 'tell system other X'])
+      deepStrictEqual(edges(expFnMutGraph!), ['tell system target X'])
       // Mutated TS namespace `export let` (same-file and cross-file, non-erasable syntax -> `graphsIn`).
       const [nsMutSame, nsMutCross] = graphsIn(
         `import { NS as ExtNS } from './ns-mut.ts'
@@ -1665,13 +1744,23 @@ export namespace NS {
 }
 export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single(mutate(timer)) }), states: { a: {} } })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ ...timer }) }), states: { a: {} } })`,
+        `let st = state
+type Shape = { data: { n: number }; states: { a: {}; b: {} } }
+const sub = { on: { GO: () => ({ data: { n: 1 } }) } }
+export const g = st<Shape, { type: 'GO' }, { run: { args: {}; answer: unknown } }>()({
+  data: { n: 0 },
+  initial: 'a',
+  answers: { run: () => sub },
+  states: { a: { ...sub }, b: {} },
+})`,
       ]) {
-        const [, escapedGraph] = graphsIn(userEscapeSrc)
-        strictEqual(escapedGraph!.complete, false)
+        const gs = graphsIn(userEscapeSrc)
+        const escapedGraph = gs[gs.length - 1]!
+        strictEqual(escapedGraph.complete, false)
         strictEqual(
-          messages(escapedGraph!).some((m) => m.includes('not a fixed library builder')),
+          messages(escapedGraph).some((m) => m.includes('not a fixed library builder')),
           false,
-          `expected arbitrary user call not to blame NS.s, got: ${messages(escapedGraph!).join('; ')}`,
+          `expected real escape not to blame builder, got: ${messages(escapedGraph).join('; ')}`,
         )
       }
     },

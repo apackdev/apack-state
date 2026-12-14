@@ -753,6 +753,55 @@ const untrustedBuilderOfDecl = (
     if (!ownCodeLeavesAsWritten(env, initializer, cache, depth)) return undefined
     const symbol = checker.getSymbolAtLocation(decl.name)
     const refs = namesIn(env, decl.getSourceFile(), cache).get(decl.name.text) ?? []
+    const isUntrustedStateObject = (obj: TS.Node, seenObjs = new Set<TS.Node>()): boolean => {
+      let cur = obj
+      while (
+        cur.parent &&
+        (ts.isParenthesizedExpression(cur.parent) ||
+          ts.isSatisfiesExpression(cur.parent) ||
+          (ts.isCallExpression(cur.parent) && isObjectFreeze(env, cur.parent) && cur.parent.arguments[0] === cur))
+      )
+        cur = cur.parent
+      if (seenObjs.has(cur)) return false
+      seenObjs.add(cur)
+      const p = cur.parent as TS.Node | undefined
+      if (!p) return false
+      if (ts.isCallExpression(p))
+        return p.arguments.includes(cur as TS.Expression) && isUntrustedStateBuilderCall(env, p, cache.library)
+      if (
+        (ts.isPropertyAssignment(p) && p.initializer === cur) ||
+        (ts.isShorthandPropertyAssignment(p) && p.name === cur)
+      ) {
+        const states = p.parent.parent as TS.Node | undefined
+        if (
+          states &&
+          ((ts.isPropertyAssignment(states) &&
+            propName(env, states.name) === 'states' &&
+            ts.isObjectLiteralExpression(states.parent)) ||
+            (ts.isShorthandPropertyAssignment(states) &&
+              states.name.text === 'states' &&
+              ts.isObjectLiteralExpression(states.parent)))
+        ) {
+          return isUntrustedStateObject(states.parent, seenObjs)
+        }
+      }
+      return false
+    }
+    const builderTableKindOf = (fn: TS.SignatureDeclaration): TableKind | undefined => {
+      if (!(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isMethodDeclaration(fn))) return undefined
+      if (ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Async || fn.asteriskToken) return undefined
+      const fnOuter = ts.isMethodDeclaration(fn) ? fn : outermost(env, fn)
+      const builderProp = ts.isMethodDeclaration(fn)
+        ? fn
+        : fnOuter.parent && ts.isPropertyAssignment(fnOuter.parent) && fnOuter.parent.initializer === fnOuter
+          ? fnOuter.parent
+          : undefined
+      if (!builderProp || !ts.isObjectLiteralExpression(builderProp.parent)) return undefined
+      const kind = propName(env, builderProp.name)
+      if (!kind || !BUILDER_TABLES.has(kind)) return undefined
+      if (!isUntrustedStateObject(builderProp.parent)) return undefined
+      return kind as TableKind
+    }
     const enclosingUntrusted = (start: TS.Node): TS.Expression | undefined => {
       let cur = start
       for (;;) {
@@ -798,42 +847,19 @@ const untrustedBuilderOfDecl = (
           // Only step through actual table-builder helper calls (e.g. `arms: ({ single }) => ({ u: single(timer) })`),
           // never arbitrary user functions like `mutate(sub)` which are real escapes.
           const fn = enclosingFunction(ts, p)
-          if (!fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isMethodDeclaration(fn)))
-            return undefined
-          const fnOuter = outermost(env, fn)
-          const builderProp = ts.isMethodDeclaration(fn)
-            ? fn
-            : fnOuter.parent && ts.isPropertyAssignment(fnOuter.parent) && fnOuter.parent.initializer === fnOuter
-              ? fnOuter.parent
-              : undefined
-          const kind = builderProp ? propName(env, builderProp.name) : undefined
-          if (!kind || !BUILDER_TABLES.has(kind)) return undefined
-          if (!madeByHelper(env, p.expression, fn, kind as TableKind, cache)) return undefined
+          const kind = fn ? builderTableKindOf(fn) : undefined
+          if (!fn || !kind || !madeByHelper(env, p.expression, fn as TableFn, kind, cache)) return undefined
           cur = p
           continue
         }
         if (ts.isReturnStatement(p)) {
           const fn = enclosingFunction(ts, p)
-          if (!fn) return undefined
-          const fnOuter = outermost(env, fn)
-          const builderProp = ts.isMethodDeclaration(fn)
-            ? fn
-            : fnOuter.parent && ts.isPropertyAssignment(fnOuter.parent) && fnOuter.parent.initializer === fnOuter
-              ? fnOuter.parent
-              : undefined
-          if (!builderProp || !BUILDER_TABLES.has(propName(env, builderProp.name) ?? '')) return undefined
+          if (!fn || !builderTableKindOf(fn)) return undefined
           cur = fn
           continue
         }
         if (ts.isArrowFunction(p) && p.body === cur) {
-          const fnOuter = outermost(env, p)
-          if (
-            !fnOuter.parent ||
-            !ts.isPropertyAssignment(fnOuter.parent) ||
-            fnOuter.parent.initializer !== fnOuter ||
-            !BUILDER_TABLES.has(propName(env, fnOuter.parent.name) ?? '')
-          )
-            return undefined
+          if (!builderTableKindOf(p)) return undefined
           cur = p
           continue
         }

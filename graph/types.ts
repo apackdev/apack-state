@@ -833,7 +833,13 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     for (;;) {
       const p = cur.parent as TS.Node | undefined
       if (!p) return false
-      if (ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p)) {
+      if (
+        ts.isParenthesizedExpression(p) ||
+        ts.isNonNullExpression(p) ||
+        ts.isAsExpression(p) ||
+        ts.isTypeAssertionExpression(p) ||
+        ts.isSatisfiesExpression(p)
+      ) {
         cur = p
         continue
       }
@@ -888,6 +894,13 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     if (stmt && ts.isModuleBlock(stmt.parent)) return false
     return isAmbient(env, decl)
   }
+  const isRefToSymbol = (n: TS.Identifier, declName: TS.Identifier, sym: TS.Symbol): boolean => {
+    if (n.text !== declName.text || n === declName) return false
+    if (isPureTypeNode(ts, n.parent) || ts.isQualifiedName(n.parent) || ts.isTypeQueryNode(n.parent)) return false
+    if (ts.isExportSpecifier(n.parent) && n.parent.propertyName && n.parent.propertyName !== n) return false
+    const s = symbolOfExpr(env, n)
+    return s === sym || resolveAlias(env, s) === sym
+  }
   const isUnassignedLocalLet = (decl: TS.VariableDeclaration): boolean => {
     if (!ts.isIdentifier(decl.name) || !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Let)) return false
     if (isExportedOrInNamespace(decl)) return false
@@ -897,16 +910,27 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     let reassigned = false
     const visit = (n: TS.Node): void => {
       if (reassigned) return
-      if (
-        ts.isIdentifier(n) &&
-        n.text === declName.text &&
-        n !== declName &&
-        !isPureTypeNode(ts, n.parent) &&
-        !ts.isQualifiedName(n.parent) &&
-        !ts.isTypeQueryNode(n.parent) &&
-        symbolOfExpr(env, n) === sym
-      ) {
+      if (ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) {
         if (ts.isExportSpecifier(n.parent) || ts.isExportAssignment(n.parent) || isWrittenTarget(n, false)) {
+          reassigned = true
+          return
+        }
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(decl.getSourceFile())
+    return !reassigned
+  }
+  const isUnassignedFunctionDecl = (decl: TS.FunctionDeclaration): boolean => {
+    if (!decl.name) return true
+    const declName = decl.name
+    const sym = checker.getSymbolAtLocation(declName)
+    if (!sym) return false
+    let reassigned = false
+    const visit = (n: TS.Node): void => {
+      if (reassigned) return
+      if (ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) {
+        if (isWrittenTarget(n, false)) {
           reassigned = true
           return
         }
@@ -931,7 +955,8 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       (ts.isParenthesizedExpression(cur.parent) ||
         ts.isNonNullExpression(cur.parent) ||
         ts.isSatisfiesExpression(cur.parent) ||
-        isAsConst(cur.parent))
+        ts.isAsExpression(cur.parent) ||
+        ts.isTypeAssertionExpression(cur.parent))
     ) {
       cur = cur.parent
     }
@@ -970,15 +995,11 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       let ok = true
       const visit = (n: TS.Node): void => {
         if (!ok) return
-        if (
-          ts.isIdentifier(n) &&
-          n.text === declName.text &&
-          n !== declName &&
-          !isPureTypeNode(ts, n.parent) &&
-          !ts.isQualifiedName(n.parent) &&
-          !ts.isTypeQueryNode(n.parent) &&
-          symbolOfExpr(env, n) === sym
-        ) {
+        if (ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) {
+          if (ts.isExportSpecifier(n.parent) || ts.isExportAssignment(n.parent)) {
+            ok = false
+            return
+          }
           let top: TS.Node = n
           while (
             top.parent &&
@@ -1019,6 +1040,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
             if (
               decl.dotDotDotToken &&
               ts.isObjectBindingPattern(decl.parent) &&
+              decl.parent.parent === varDecl &&
               !decl.parent.elements.some((el) => !el.dotDotDotToken && bindingKey(el) === key)
             ) {
               return Boolean(varDecl.initializer && provenProp(varDecl.initializer, key, seen))
@@ -1165,7 +1187,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
             Boolean(
               ts.canHaveModifiers(decl) && ts.getModifiers(decl)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
             )
-          return !exportedInNs && isPureZeroArgFn(decl) ? decl : undefined
+          return !exportedInNs && isPureZeroArgFn(decl) && isUnassignedFunctionDecl(decl) ? decl : undefined
         }
         if (ts.isExportAssignment(decl)) return resolveZeroArgFn(decl.expression, seen)
         if (
@@ -1179,7 +1201,8 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
         const decl = resolveDeclOfSymbol(checker.getSymbolAtLocation(cur))
         if (!decl) return undefined
-        if (ts.isFunctionDeclaration(decl)) return isPureZeroArgFn(decl) ? decl : undefined
+        if (ts.isFunctionDeclaration(decl))
+          return isPureZeroArgFn(decl) && isUnassignedFunctionDecl(decl) ? decl : undefined
         if (ts.isExportAssignment(decl)) return resolveZeroArgFn(decl.expression, seen)
         if (ts.isVariableDeclaration(decl) && decl.initializer && isLocalConst(env, decl))
           return resolveZeroArgFn(decl.initializer, seen)
