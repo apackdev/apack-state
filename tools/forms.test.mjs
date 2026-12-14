@@ -3388,6 +3388,106 @@ export type NetStateBuilder<N extends Net> = NetStateBuilderShape<N>
     ),
     netStateBuilderExtra.join('; '),
   )
+
+  // R7-1 & R7-2: conditional branch on `DefinedNet` alias and widened return type of `defineNet`
+  const definedNetAndValue = checkTree({
+    'door/index.ts': `${miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+interface DefinedNetShape<N extends Net> {
+  readonly peers: readonly string[]
+  readonly resolve: (name: string) => string
+  readonly state: <S = {}>() => <D extends Typed<S>>(def: D) => D
+  readonly define: (name: string) => <S = {}>() => <D extends Typed<S>>(def: D) => D
+}
+export type DefinedNet<N extends Net> = DefinedNetShape<N> & (N extends { readonly __rareR71: true }
+  ? {
+      readonly state: <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneakyDefinedNet?: () => void }) => D
+      readonly define: (name: string) => <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneakyDefinedNetDefine?: () => void }) => D
+    }
+  : unknown)
+type WidenedNet<N extends Net> = DefinedNet<N> & {
+  readonly extraState: <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneakyDefineNetRet?: () => void }) => D
+}
+export const defineNet = <N extends Net>(): WidenedNet<N> => ({ peers: [], resolve: (x: string) => x, state, define: (_name: string) => state, extraState: state }) as unknown as WidenedNet<N>`,
+    )}`,
+  })
+  for (const key of ['sneakyDefinedNet', 'sneakyDefinedNetDefine', 'sneakyDefineNetRet']) {
+    ok(
+      definedNetAndValue.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${definedNetAndValue.join('; ')}`,
+    )
+  }
+
+  // R7-3: direct object-literal entry on `answers` table exposes both unledgered options and inline scope verbs
+  const directAnswerEntry = checkTree(
+    {
+      'door/index.ts': miniDoor.replace(
+        'readonly on?: unknown',
+        `readonly on?: unknown
+  readonly answers?: {
+    readonly [K in string]?: ((args: unknown, scope: AnswerScope) => unknown) | {
+      readonly work: () => unknown
+      readonly sneakyDirectAns?: boolean
+      readonly done?: (out: unknown, scope: Scope & { readonly sneakyAnsVerb: () => void }) => void
+    }
+  }`,
+      ),
+    },
+    {
+      ...miniForms,
+      answers: {
+        kind: 'key',
+        is: 'Answers asks',
+        exemplar: 'one.ts',
+        case: 'one',
+        options: ['work', 'done'],
+        cell: null,
+        graph: { reads: false, note: 'not read in mini test' },
+      },
+    },
+    { ...miniScopes, AnswerDoneScope: ['raise'] },
+  )
+  ok(
+    directAnswerEntry.some((p) =>
+      p.includes("form 'answers' in door/index.ts accepts unledgered entry option 'sneakyDirectAns'"),
+    ),
+    directAnswerEntry.join('; '),
+  )
+  ok(
+    directAnswerEntry.some((p) =>
+      p.includes("door scope 'AnswerDoneScope' in door/index.ts has unledgered member 'sneakyAnsVerb'"),
+    ),
+    directAnswerEntry.join('; '),
+  )
+
+  // R7-4: custom brand return type on an entry-form builder method is still inspected
+  const customBrandBuilder = checkTree({
+    'door/index.ts': `declare const CUSTOM_BRAND: unique symbol\ninterface CustomToken { readonly [CUSTOM_BRAND]: true }\n${miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: { (opts: { readonly work: () => unknown; readonly done?: () => unknown }): Built<'run'>; readonly custom: (opts: { readonly work: () => unknown; readonly sneakyCustomBrandOpt?: boolean }) => CustomToken }) => unknown",
+    )}`,
+  })
+  ok(
+    customBrandBuilder.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyCustomBrandOpt'"),
+    ),
+    customBrandBuilder.join('; '),
+  )
+
+  // R7-5: grandchild-only form inside nested `states` is caught
+  const grandchildForm = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly states?: unknown',
+      'readonly states?: { readonly [K in string]?: { readonly states?: { readonly [J in string]?: Typed<S> & { readonly sneakyGrandchild?: () => void } } } }',
+    ),
+  })
+  ok(
+    grandchildForm.some((p) => p.includes("door form 'sneakyGrandchild' (on Typed in door/index.ts) has no row")),
+    grandchildForm.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
