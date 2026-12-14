@@ -3301,6 +3301,93 @@ export const state: StateMakers['make'] = (() => (def: unknown) => def) as unkno
     ),
     indexedStateMaker.join('; '),
   )
+
+  // R6-1: `export { state }`, `export { makeState as state }`, and `export const state = makeState`
+  const exportClauseState = checkTree({
+    'door/index.ts': `${miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'const state = <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneakyExportClause?: () => void }) => def',
+    )}\nexport { state }\n`,
+  })
+  ok(
+    exportClauseState.some((p) =>
+      p.includes("door form 'sneakyExportClause' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    exportClauseState.join('; '),
+  )
+
+  const aliasInitState = checkTree({
+    'door/index.ts': `${miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'const makeState = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR61: true } ? { readonly sneakyAliasInit?: () => void } : unknown)) => def',
+    )}\nexport const state = makeState\n`,
+  })
+  ok(
+    aliasInitState.some((p) =>
+      p.includes("door form 'sneakyAliasInit' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    aliasInitState.join('; '),
+  )
+
+  // R6-2: child-only form under `states` (`StatesKey`) is caught
+  const childOnlyForm = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly states?: unknown',
+      'readonly states?: { readonly [K in string]?: Typed<S> & { readonly subOnly?: () => void } }',
+    ),
+  })
+  ok(
+    childOnlyForm.some((p) => p.includes("door form 'subOnly' (on Typed in door/index.ts) has no row")),
+    childOnlyForm.join('; '),
+  )
+
+  // R6-3: direct object-literal union arm on entry-bearing form (`run`) is caught
+  const directObjectUnionForm = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: ((run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown) | { readonly work: () => unknown; readonly sneakyDirectOpt?: boolean }",
+    ),
+  })
+  ok(
+    directObjectUnionForm.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyDirectOpt'"),
+    ),
+    directObjectUnionForm.join('; '),
+  )
+
+  // R6-4: `[BUILT]` brand on inline TypeLiteralNode return type is recognized by `isBuiltReturnAst`
+  const builtBrandLiteral = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        "type RareBrandRun<S> = S extends { readonly __rareR64: true } ? { readonly run?: (run: { (opts: { readonly work: () => unknown; readonly sneakyBrandOpt?: boolean }): { readonly [BUILT]: 'run' } }) => unknown } : {}\ntype CallsKey<S>",
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareBrandRun<S>'),
+  })
+  ok(
+    builtBrandLiteral.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyBrandOpt'"),
+    ),
+    builtBrandLiteral.join('; '),
+  )
+
+  // R6-5: form intersected onto `NetStateBuilderShape`'s call signature return type is caught
+  const netStateBuilderExtra = checkTree({
+    'door/index.ts': `${miniDoor}
+export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export type NetDefiner<N extends Net, S> = <D extends Typed<S>>(def: D) => D
+interface NetStateBuilderShape<N extends Net> {
+  <S = {}>(): NetDefiner<N, S> & (<D extends Typed<S> & (S extends { readonly __rareR65: true } ? { readonly sneakyNetStateKey?: () => void } : unknown)>(def: D) => D)
+}
+export type NetStateBuilder<N extends Net> = NetStateBuilderShape<N>
+`,
+  })
+  ok(
+    netStateBuilderExtra.some((p) =>
+      p.includes("door form 'sneakyNetStateKey' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    netStateBuilderExtra.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
