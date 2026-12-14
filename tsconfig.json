@@ -38,6 +38,9 @@
       "path": "package"
     },
     {
+      "path": "explore"
+    },
+    {
       "path": "graph"
     }
   ]

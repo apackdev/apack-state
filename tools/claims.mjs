@@ -1394,6 +1394,12 @@ export const CLAIMS = [
     from: 'held-at-the-edge RFC §7; execution plan, row 10',
     needs: PACKAGE,
   },
+  {
+    id: 'package.explore-one-system',
+    says: 'Exploring one system through `@apackdev/state/explore` drives `runtime(core)` over `sim/`’s ports (including Row 2 store, clock and calls faults) under `@apackdev/orderings` without folding equivalent orderings (`reduced: false`, `scope: "one-system"`). Every result reports `orderings`, `complete` (`false` on failure, `limit`, or `sample`, never printed or asserted as complete), `reduced: false`, and `scope: "one-system"`, and hands back any failure with plain `choices` that `replay` reproduces identically. An unscheduled async fake (such as a real timer) left pending at rest fails loudly.',
+    from: 'held-at-the-edge RFC §8, item 1; execution plan, row 13',
+    needs: { ...PACKAGE, ...PACKAGE_TYPES },
+  },
 
   // ---- Decided as the direction, and not yet as part of the first build ----
   {
