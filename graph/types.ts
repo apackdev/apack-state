@@ -584,9 +584,21 @@ const isLocalConst = (env: GraphEnv, decl: TS.VariableDeclaration): boolean => {
   return !(exported && ts.isModuleBlock(statement.parent))
 }
 
-/** Whether `decl` represents an immutable ES module namespace (`import * as`, `export * as`, or the module file). */
+/** Whether `node` is the body of a TS `namespace` (identifier-named `ModuleDeclaration`), not an ambient ES `declare module "..."`. */
+const isNamespaceBlock = (ts: TsModule, node: TS.Node | undefined): boolean =>
+  Boolean(
+    node && ts.isModuleBlock(node) && !(ts.isModuleDeclaration(node.parent) && ts.isStringLiteral(node.parent.name)),
+  )
+
+/** Whether `decl` represents an immutable ES module namespace (`import * as`, `export * as`, `SourceFile`, or `declare module "..."`). */
 const isModuleNamespaceDecl = (ts: TsModule, decl: TS.Declaration | undefined): boolean =>
-  Boolean(decl && (ts.isNamespaceImport(decl) || ts.isNamespaceExport(decl) || ts.isSourceFile(decl)))
+  Boolean(
+    decl &&
+    (ts.isNamespaceImport(decl) ||
+      ts.isNamespaceExport(decl) ||
+      ts.isSourceFile(decl) ||
+      (ts.isModuleDeclaration(decl) && ts.isStringLiteral(decl.name))),
+  )
 
 /** Whether a TypeScript `import x = A.B` declaration is non-namespace-exported and rooted strictly in immutable ES module namespaces. */
 const isImmutableImportEquals = (env: GraphEnv, decl: TS.ImportEqualsDeclaration, seen: Set<TS.Node>): boolean => {
@@ -596,7 +608,7 @@ const isImmutableImportEquals = (env: GraphEnv, decl: TS.ImportEqualsDeclaration
   try {
     const exported =
       ts.canHaveModifiers(decl) && ts.getModifiers(decl)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
-    if (exported && ts.isModuleBlock(decl.parent)) return false
+    if (exported && isNamespaceBlock(ts, decl.parent)) return false
     if (!ts.isEntityName(decl.moduleReference)) return false
     const isImmutableQualifier = (name: TS.EntityName): boolean => {
       if (ts.isQualifiedName(name) && !isImmutableQualifier(name.left)) return false
@@ -670,7 +682,10 @@ const resolveImmutableDecl = (env: GraphEnv, symbol: TS.Symbol | undefined): TS.
     }
     cur = next
   }
-  return cur?.valueDeclaration ?? cur?.declarations?.[0]
+  const fnImpl = cur?.declarations?.find(
+    (d): d is TS.FunctionDeclaration => ts.isFunctionDeclaration(d) && Boolean(d.body),
+  )
+  return fnImpl ?? cur?.valueDeclaration ?? cur?.declarations?.[0]
 }
 
 /** Whether `expr` traces strictly through parens, `satisfies`, `const` aliases, and namespace imports to `defineNet` in `stateFile`. */
@@ -916,7 +931,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     if (decl.initializer) return false
     if (!(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const)) return false
     const stmt = statementOfDecl(decl)
-    if (stmt && ts.isModuleBlock(stmt.parent)) return false
+    if (stmt && isNamespaceBlock(ts, stmt.parent)) return false
     return isAmbient(env, decl)
   }
   const isRefToSymbol = (n: TS.Identifier, declName: TS.Identifier, sym: TS.Symbol): boolean => {

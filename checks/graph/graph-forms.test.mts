@@ -1667,6 +1667,70 @@ export default { state: realNet.state }
       for (const each of [ambDefBag!, ambDefPick!, ambDefNsBag!, ambDefNsPick!, ambDefDestr!])
         deepStrictEqual(edges(each), ['tell peer peerB X'])
       deepStrictEqual(edges(nonAmbDefObj!), ['tell system peerB X'])
+      // R18-1: ambient ES module declarations (`declare module "..."`) resolve named, default, bag, and `import * as`
+      // peers, while a mutable `export namespace NS` inside `declare module "..."` remains untrusted.
+      {
+        const ambWork = mkdtempSync(join(tmpdir(), 'apack-graph-ambmod-'))
+        try {
+          const dtsFile = join(ambWork, 'ambient-mod.d.ts')
+          const appFile = join(ambWork, 'app.ts')
+          writeFileSync(
+            dtsFile,
+            `declare module 'my-ambient-nets' {
+  export type WithPeer = {
+    here: { box: { events: { type: 'GO' } } }
+    views: {}
+    peers: { target: { events: { type: 'X' } } }
+  }
+  export const appNet: import('${door}').DefinedNet<WithPeer>
+  export const bag: { readonly state: import('${door}').NetStateBuilder<WithPeer> }
+  export namespace NS {
+    export const appNet: import('${door}').DefinedNet<WithPeer>
+  }
+  export default appNet
+}
+`,
+          )
+          writeFileSync(
+            appFile,
+            `/// <reference path="./ambient-mod.d.ts" />
+import appNetDefault, { appNet, bag, NS } from 'my-ambient-nets'
+import * as nets from 'my-ambient-nets'
+export const m1 = appNet.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const m2 = appNetDefault.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const m3 = bag.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const m4 = nets.appNet.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const m5 = NS.appNet.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export declare namespace AmbNS {
+  export const ambNet: import('${door}').DefinedNet<import('my-ambient-nets').WithPeer>
+}
+export namespace AmbNS {
+  export const m6 = ambNet.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+}
+`,
+          )
+          const [ambModNamed, ambModDefault, ambModBag, ambModStar, ambModNestedNs, ambMergedNs] =
+            analyseGraphs([appFile], { tsconfig }).get(appFile) ?? []
+          for (const each of [ambModNamed!, ambModDefault!, ambModBag!, ambModStar!])
+            deepStrictEqual(edges(each), ['tell peer target X'])
+          deepStrictEqual(edges(ambModNestedNs!), ['tell system target X'])
+          deepStrictEqual(edges(ambMergedNs!), ['tell system target X'])
+        } finally {
+          rmSync(ambWork, { recursive: true, force: true })
+        }
+      }
+      // R18-2: overloaded zero-argument function factories resolve their implementation body and keep peers.
+      const [overloadedFnGraph] = compiled(`
+import type { DefinedNet } from '${door}'
+type WithPeer = { here: { box: { events: { type: 'GO' } } }; views: {}; peers: { target: { events: { type: 'X' } } } }
+const realNet = defineNet<WithPeer>({ peers: { target: true } })
+function getNet(): DefinedNet<WithPeer>
+function getNet() { return realNet }
+export const box = getNet().state<{ data: { n: number } }, { type: 'GO' }>()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})`)
+      deepStrictEqual(edges(overloadedFnGraph!), ['tell peer target X'])
       // R13-1: an ambient object declaring only `define` (or only `state`) plus an index signature must not leak its
       // brand onto the other unbranded property (`amb.state`, `amb.define`, or namespace-imported `m.amb.state`).
       const [ambLeakState, ambLeakDefine, ambLeakNs, ambLeakCast] = compiled(
