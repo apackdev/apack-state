@@ -4132,6 +4132,85 @@ type CallsKey<S>`,
       `missing "${expected}": ${restTupleParams.join('; ')}`,
     )
   }
+
+  // R13-2: named rest tuple (`[...rest: Foo[]]`), `ReadonlyArray` rest tuple (`[...ReadonlyArray<Foo>]`), and variadic tuple spreads (`[...DefTuple<S, D>]`)
+  const tupleRestAndSpread = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type NamedRest<S> = [...rest: { readonly sneakyNamedRest?: (s: S) => void }[]]
+type RoRest<S> = [...ReadonlyArray<{ readonly sneakyRoRest?: (s: S) => void }>]
+type RareTupleRest<S> = S extends { readonly __rareR132: true } ? NamedRest<S>[number] & RoRest<S>[number] : unknown
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareTupleRest<S>')
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `type DefTuple<S, D> = [def: D & (S extends { readonly __rareR132: true } ? { readonly sneakySpreadTuple?: () => void } : unknown)]
+export const state = <S = {}>() => <D extends Typed<S>>(...args: [...DefTuple<S, D>]) => args[0]`,
+      ),
+  })
+  for (const expected of [
+    "door form 'sneakyNamedRest' (on Typed in door/index.ts) has no row",
+    "door form 'sneakyRoRest' (on Typed in door/index.ts) has no row",
+    "door form 'sneakySpreadTuple' (on state()/NetDefiner in door/index.ts) has no row",
+  ]) {
+    ok(
+      tupleRestAndSpread.some((p) => p.includes(expected)),
+      `missing "${expected}": ${tupleRestAndSpread.join('; ')}`,
+    )
+  }
+  ok(
+    !tupleRestAndSpread.some((p) => p.includes("'length'") || p.includes("'map'")),
+    `ReadonlyArray prototype methods should not leak as door forms: ${tupleRestAndSpread.join('; ')}`,
+  )
+
+  // R13-3: numeric property signature indexed by its string key (`{ readonly 0: ... }['0']`)
+  const numPropByStringIdx = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type NumBag<S> = { readonly 0: S extends { readonly __rareR133: true } ? { readonly sneakyNumStrIdx?: () => void } : {} }
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', "& CallsKey<S> & NumBag<S>['0']"),
+  })
+  ok(
+    numPropByStringIdx.some((p) => p.includes("door form 'sneakyNumStrIdx' (on Typed in door/index.ts) has no row")),
+    numPropByStringIdx.join('; '),
+  )
+
+  // R13-4: aliased factory variables (`const aliasMake = makeInner; return aliasMake<S>()` and `const aliasNet = makeNet; return aliasNet<N>()`)
+  const aliasedFactoryVars = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `const makeInner = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR134a: true } ? { readonly sneakyAliasFactory?: () => void } : unknown)) => def
+const aliasMake = makeInner
+export function state<S = {}>() {
+  return aliasMake<S>()
+}`,
+      )
+      .replace(
+        'export const defineNet = () => ({ state, define: (_name: string) => state })',
+        `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+const makeNet = <N extends Net>() => ({
+  extra: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareR134b: true } ? { readonly sneakyAliasNet?: () => void } : unknown)) => def,
+  state,
+  define: (_name: string) => state,
+})
+const aliasNet = makeNet
+export const defineNet = <N extends Net>() => aliasNet<N>()`,
+      ),
+  })
+  for (const key of ['sneakyAliasFactory', 'sneakyAliasNet']) {
+    ok(
+      aliasedFactoryVars.some((p) =>
+        p.includes(`door form '${key}' (on state()/NetDefiner in door/index.ts) has no row`),
+      ),
+      `missing ${key}: ${aliasedFactoryVars.join('; ')}`,
+    )
+  }
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
