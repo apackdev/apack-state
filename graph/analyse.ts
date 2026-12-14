@@ -15,6 +15,7 @@ import {
   type TableFn,
   resolveStaticFrom,
   typesAsHeld,
+  untrustedBuilderOf,
   unwrapTransparentOrFreeze,
   type FlattenedEntry,
   type SpreadCache,
@@ -2032,8 +2033,12 @@ const analyseState = (
   }
 
   /** What a spread that is not read is, and how to make it one that is. */
-  const spreadNote = (spread: TS.SpreadAssignment, container: string): string =>
-    `spread in ${container} could not be statically read: ${shown(spread.expression)} is not an object literal written out, or a const one nothing writes; spread one, or write its entries out`
+  const spreadNote = (spread: TS.SpreadAssignment, container: string): string => {
+    const builder = untrustedBuilderOf(env, spread.expression, spreadCache)
+    if (builder)
+      return `spread in ${container} could not be statically read: ${shown(spread.expression)} is passed to builder ${shown(builder)}, which is not a fixed library builder and may write it; call state or defineNet directly, or write its entries out`
+    return `spread in ${container} could not be statically read: ${shown(spread.expression)} is not an object literal written out, or a const one nothing writes; spread one, or write its entries out`
+  }
   const unreadPropNote = (prop: TS.ObjectLiteralElementLike, container: string): string =>
     ts.isSpreadAssignment(prop)
       ? spreadNote(prop, container)

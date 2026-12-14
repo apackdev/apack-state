@@ -14,6 +14,7 @@ import {
   isObjectFreeze,
   isPureTypeNode,
   isStateDefinitionCall,
+  isUntrustedStateBuilderCall,
   members,
   propName,
   real,
@@ -722,6 +723,107 @@ export const isReadOnlyConst = (
   }
   cache.readOnly.set(decl, answer)
   return answer
+}
+
+/**
+ * If a non-exported `const` literal was refused as read-only solely because it was handed to a mutable/untrusted
+ * library state builder (such as a builder held in a TS `namespace` `export const` or `let`), returns that builder's
+ * call expression so the analyser's finding can name the builder rather than blaming the literal alone.
+ */
+const untrustedBuilderOfDecl = (
+  env: GraphEnv,
+  decl: TS.VariableDeclaration,
+  cache: SpreadCache,
+  depth: number,
+  seen: Set<TS.VariableDeclaration>,
+): TS.Expression | undefined => {
+  const { ts, checker } = env
+  if (
+    depth >= DEEPEST ||
+    seen.has(decl) ||
+    !decl.initializer ||
+    !ts.isIdentifier(decl.name) ||
+    decl.getSourceFile().isDeclarationFile ||
+    isExported(ts, decl)
+  )
+    return undefined
+  seen.add(decl)
+  const { initializer } = decl
+  if (!ownCodeLeavesAsWritten(env, initializer, cache, depth)) return undefined
+  const symbol = checker.getSymbolAtLocation(decl.name)
+  const refs = namesIn(env, decl.getSourceFile(), cache).get(decl.name.text) ?? []
+  const enclosingUntrusted = (start: TS.Node): TS.Expression | undefined => {
+    let cur = start
+    for (;;) {
+      const p = cur.parent as TS.Node | undefined
+      if (!p) return undefined
+      if (
+        ((ts.isParenthesizedExpression(p) ||
+          ts.isAsExpression(p) ||
+          ts.isTypeAssertionExpression(p) ||
+          ts.isSatisfiesExpression(p) ||
+          ts.isNonNullExpression(p)) &&
+          p.expression === cur) ||
+        (ts.isConditionalExpression(p) && p.condition !== cur) ||
+        (ts.isBinaryExpression(p) &&
+          (p.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+            p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+            p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+            (p.operatorToken.kind === ts.SyntaxKind.CommaToken && p.right === cur))) ||
+        (ts.isCallExpression(p) && isObjectFreeze(env, p) && p.arguments[0] === cur)
+      ) {
+        cur = p
+        continue
+      }
+      if (
+        (ts.isPropertyAssignment(p) && p.initializer === cur) ||
+        (ts.isShorthandPropertyAssignment(p) && p.name === cur) ||
+        ((ts.isSpreadAssignment(p) || ts.isSpreadElement(p)) && p.expression === cur)
+      ) {
+        cur = p.parent
+        continue
+      }
+      if (ts.isObjectLiteralExpression(p) || ts.isArrayLiteralExpression(p)) {
+        cur = p
+        continue
+      }
+      if (ts.isVariableDeclaration(p) && p.initializer === cur && ts.getCombinedNodeFlags(p) & ts.NodeFlags.Const) {
+        return untrustedBuilderOfDecl(env, p, cache, depth + 1, seen)
+      }
+      if (
+        ts.isCallExpression(p) &&
+        p.arguments.includes(cur as TS.Expression) &&
+        isUntrustedStateBuilderCall(env, p, cache.library)
+      ) {
+        return p.expression
+      }
+      return undefined
+    }
+  }
+  let found: TS.Expression | undefined
+  for (const ref of refs) {
+    if (ref === decl.name) continue
+    if (isPureTypeNode(ts, ref.parent) || ts.isQualifiedName(ref.parent)) continue
+    if (ts.isExportSpecifier(ref.parent) || ts.isExportAssignment(ref.parent)) return undefined
+    if (resolveAlias(env, symbolOfExpr(env, ref)) !== symbol) continue
+    if (leavesAsWritten(env, ref, cache, depth, initializer)) continue
+    const builder = enclosingUntrusted(ref)
+    if (!builder) return undefined
+    found ??= builder
+  }
+  return found
+}
+
+export const untrustedBuilderOf = (
+  env: GraphEnv,
+  node: TS.Node | undefined,
+  cache: SpreadCache,
+): TS.Expression | undefined => {
+  const cur = unwrapTransparentOrFreeze(env, node)
+  if (!cur) return undefined
+  const decl = constOf(env, cur)
+  if (!decl) return undefined
+  return untrustedBuilderOfDecl(env, decl, cache, 0, new Set())
 }
 
 /**

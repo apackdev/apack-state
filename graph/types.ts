@@ -472,27 +472,56 @@ const BUILDERS: Readonly<Record<number, string>> = { 1: 'state' }
 /** The builders on `DefinedNet<N>`: `net.state<S>()` is called once before the definition, `net.define(name)<S>()` twice. */
 const NET_BUILDERS: Readonly<Record<number, string>> = { 1: 'state', 2: 'define' }
 
-const NET_BUILDER_INTERFACES = new Set(['NetDefiner', 'NetStateBuilder', 'NetNamedBuilder', 'NetDefineBuilder'])
-
-/** Collects library net-builder interface references (`NetDefiner`/`NetStateBuilder`/`NetNamedBuilder`/`NetDefineBuilder`) in `type`. */
-const netBuilderRefs = (
+/**
+ * Extracts the invariant net type `N` carried by the library's `[NET_BRAND]` property on a callable net builder or
+ * definer (including sub-interfaces extending `NetDefiner` / `NetStateBuilder` / `NetNamedBuilder` / `NetDefineBuilder`).
+ * Non-callable intersection parts (such as `{ ...realNet.state }`) are ignored so spreading a builder cannot poison
+ * another builder or bare `state`.
+ */
+const netBrandStep = (
   env: GraphEnv,
   type: TS.Type,
   library: TS.SourceFile | undefined,
-): readonly TS.TypeReference[] => {
-  if (!library) return []
-  const { ts } = env
+): { readonly tagged: boolean; readonly net: TS.Type | undefined } => {
+  if (!library) return { tagged: false, net: undefined }
+  const { checker } = env
+  const inspectCallable = (part: TS.Type): { readonly tagged: boolean; readonly net: TS.Type | undefined } => {
+    const sigs = part.getCallSignatures()
+    if (sigs.length === 0) return { tagged: false, net: undefined }
+    if (!sigs.some((sig) => sig.declaration?.getSourceFile() === library)) return { tagged: false, net: undefined }
+    for (const prop of part.getProperties()) {
+      if (!prop.name.startsWith('__@NET_BRAND@')) continue
+      if (!prop.declarations?.some((decl) => decl.getSourceFile() === library)) continue
+      const brandSigs = checker.getTypeOfSymbol(prop).getCallSignatures()
+      return { tagged: true, net: brandSigs.length === 1 ? brandSigs[0]!.getReturnType() : undefined }
+    }
+    return { tagged: false, net: undefined }
+  }
+  if (type.isUnion()) {
+    const anyTagged = type.types.some((member) => netBrandStep(env, member, library).tagged)
+    return { tagged: anyTagged, net: undefined }
+  }
   const parts = type.isIntersection() ? type.types : [type]
-  const found: TS.TypeReference[] = []
+  let tagged = false
+  let foundNet: TS.Type | undefined
+  let ambiguous = false
   for (const part of parts) {
-    const sym = part.symbol
-    if (!sym || !NET_BUILDER_INTERFACES.has(sym.name)) continue
-    const decl = sym.declarations?.[0]
-    if (decl && decl.getSourceFile() === library && ts.isInterfaceDeclaration(decl)) {
-      found.push(part as TS.TypeReference)
+    const step = inspectCallable(part)
+    if (!step.tagged) continue
+    tagged = true
+    if (!step.net) {
+      ambiguous = true
+    } else if (foundNet && foundNet !== step.net) {
+      ambiguous = true
+    } else {
+      foundNet = step.net
     }
   }
-  return found
+  if (!tagged) return { tagged: false, net: undefined }
+  return {
+    tagged: true,
+    net: !ambiguous && type.getCallSignatures().length === 1 ? foundNet : undefined,
+  }
 }
 
 /** Whether `decl` is the `state` or `define` property of `DefinedNet` in `stateFile` for the given call count. */
@@ -521,29 +550,71 @@ const isLocalConst = (env: GraphEnv, decl: TS.VariableDeclaration): boolean => {
   return !(exported && ts.isModuleBlock(statement.parent))
 }
 
-/** Whether `expr` is an identifier referring directly to an immutable ES `import * as ns` namespace import. */
-const isNamespaceImportExpr = (env: GraphEnv, expr: TS.Node): boolean => {
-  const { ts } = env
-  if (!ts.isIdentifier(expr)) return false
-  const baseSym = symbolOfExpr(env, expr)
-  const baseDecl = baseSym?.valueDeclaration ?? baseSym?.declarations?.[0]
-  return Boolean(baseDecl && ts.isNamespaceImport(baseDecl))
+/** Whether `decl` represents an immutable ES module namespace (`import * as`, `export * as`, or the module file). */
+const isModuleNamespaceDecl = (ts: TsModule, decl: TS.Declaration | undefined): boolean =>
+  Boolean(decl && (ts.isNamespaceImport(decl) || ts.isNamespaceExport(decl) || ts.isSourceFile(decl)))
+
+/** Whether a TypeScript `import x = A.B` declaration is non-namespace-exported and rooted strictly in immutable ES module namespaces. */
+const isImmutableImportEquals = (env: GraphEnv, decl: TS.ImportEqualsDeclaration, seen: Set<TS.Node>): boolean => {
+  const { ts, checker } = env
+  if (seen.has(decl)) return false
+  seen.add(decl)
+  const exported =
+    ts.canHaveModifiers(decl) && ts.getModifiers(decl)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+  if (exported && ts.isModuleBlock(decl.parent)) return false
+  if (!ts.isEntityName(decl.moduleReference)) return false
+  const isImmutableQualifier = (name: TS.EntityName): boolean => {
+    if (ts.isIdentifier(name)) {
+      const sym = resolveImmutableAlias(env, checker.getSymbolAtLocation(name), seen)
+      return isModuleNamespaceDecl(ts, sym?.valueDeclaration ?? sym?.declarations?.[0])
+    }
+    if (!isImmutableQualifier(name.left)) return false
+    const sym = resolveImmutableAlias(env, checker.getSymbolAtLocation(name), seen)
+    return isModuleNamespaceDecl(ts, sym?.valueDeclaration ?? sym?.declarations?.[0])
+  }
+  return isImmutableQualifier(
+    ts.isQualifiedName(decl.moduleReference) ? decl.moduleReference.left : decl.moduleReference,
+  )
 }
 
-/** Resolves an ES import/export alias symbol, refusing TypeScript `import x = ...` aliases that read mutable namespace properties. */
-const resolveImmutableAlias = (env: GraphEnv, symbol: TS.Symbol | undefined): TS.Symbol | undefined => {
+/** Resolves an ES import/export alias symbol, allowing `import x = ...` only when non-namespace-exported and rooted in immutable ES module namespaces. */
+const resolveImmutableAlias = (
+  env: GraphEnv,
+  symbol: TS.Symbol | undefined,
+  seenEquals = new Set<TS.Node>(),
+): TS.Symbol | undefined => {
   const { ts, checker } = env
   let cur = symbol
   const seen = new Set<TS.Symbol>()
   while (cur && cur.flags & ts.SymbolFlags.Alias) {
     if (seen.has(cur)) return undefined
     seen.add(cur)
-    if (cur.declarations?.some((d) => ts.isImportEqualsDeclaration(d))) return undefined
+    const equalsDecl = cur.declarations?.find((d): d is TS.ImportEqualsDeclaration => ts.isImportEqualsDeclaration(d))
+    if (equalsDecl && !isImmutableImportEquals(env, equalsDecl, seenEquals)) return undefined
     const next = checker.getImmediateAliasedSymbol(cur)
     if (!next) return checker.getAliasedSymbol(cur)
     cur = next
   }
   return cur
+}
+
+/** Whether `expr` refers strictly to an immutable ES module namespace (`import * as ns`, `export * as ns`, or a chain of them). */
+const isImmutableModuleNamespace = (env: GraphEnv, expr: TS.Node, seen = new Set<TS.Node>()): boolean => {
+  const { ts, checker } = env
+  let cur = expr
+  while (ts.isParenthesizedExpression(cur) || ts.isSatisfiesExpression(cur)) cur = cur.expression
+  if (seen.has(cur)) return false
+  seen.add(cur)
+  if (ts.isIdentifier(cur)) {
+    const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
+    return isModuleNamespaceDecl(ts, sym?.valueDeclaration ?? sym?.declarations?.[0])
+  }
+  if (ts.isPropertyAccessExpression(cur)) {
+    if (!isImmutableModuleNamespace(env, cur.expression, seen)) return false
+    const sym = resolveImmutableAlias(env, checker.getSymbolAtLocation(cur))
+    return isModuleNamespaceDecl(ts, sym?.valueDeclaration ?? sym?.declarations?.[0])
+  }
+  return false
 }
 
 /** Whether `expr` traces strictly through parens, `satisfies`, `const` aliases, and namespace imports to `defineNet` in `stateFile`. */
@@ -567,7 +638,7 @@ const isDefineNetRef = (env: GraphEnv, expr: TS.Node, stateFile: TS.SourceFile, 
     const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
     return checkDecl(sym?.valueDeclaration ?? sym?.declarations?.[0])
   }
-  if (ts.isPropertyAccessExpression(cur) && isNamespaceImportExpr(env, cur.expression)) {
+  if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
     const sym = resolveImmutableAlias(env, checker.getSymbolAtLocation(cur))
     return checkDecl(sym?.valueDeclaration ?? sym?.declarations?.[0])
   }
@@ -596,7 +667,7 @@ const isDirectDefineNet = (
       return isDirectDefineNet(env, decl.initializer, stateFile, seen)
     }
   }
-  if (ts.isPropertyAccessExpression(cur) && isNamespaceImportExpr(env, cur.expression)) {
+  if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
     const sym = resolveImmutableAlias(env, checker.getSymbolAtLocation(cur))
     const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
     if (decl && ts.isVariableDeclaration(decl) && isLocalConst(env, decl) && decl.initializer) {
@@ -633,7 +704,7 @@ const isLibraryStateBuilder = (
   if (decl.getSourceFile() === stateFile && isDefinedNetMember(env, decl, stateFile, callCount)) {
     return ts.isPropertyAccessExpression(cur) && isDirectDefineNet(env, cur.expression, stateFile, seen)
   }
-  if (ts.isPropertyAccessExpression(cur) && !isNamespaceImportExpr(env, cur.expression)) return false
+  if (ts.isPropertyAccessExpression(cur) && !isImmutableModuleNamespace(env, cur.expression)) return false
   if (decl.getSourceFile() === stateFile) {
     const name = BUILDERS[callCount]
     return name !== undefined && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.name.text === name
@@ -685,11 +756,10 @@ const peersFromNetType = (env: GraphEnv, netType: TS.Type | undefined): Readonly
  * is a peer's where it is one of these, and a state of its own system's where it is not. None where the definition is
  * made by `state`.
  *
- * Reads `N` from the library net-builder interface reference on the definer's static type and rejects direct inline
- * call chains whose builder callee is an overloaded intersection (such as `Object.assign({}, net, { state }).state()`).
- * As with `graph/declared.ts`, a value whose static type already erased an unsound `Object.assign` overwrite into a
- * single-signature `NetDefiner<N>` (for instance after storing or returning the result of that call) is read by its
- * declared static type.
+ * Reads `N` from the invariant library `[NET_BRAND]` on the definer's static type (including sub-interfaces extending
+ * a net builder/definer), and rejects call chains whose builder callee is an overloaded intersection (such as
+ * `Object.assign({}, net, { state }).state()`), including when stored in a `const` or module export, returned from a
+ * wrapper function, or cast inline.
  */
 export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.SourceFile): ReadonlySet<string> => {
   const { ts, checker } = env
@@ -699,26 +769,115 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
       cur = cur.expression
     return cur
   }
-  const checkStep = (expr: TS.Node): { readonly tagged: boolean; readonly net: TS.Type | undefined } => {
-    const type = checker.getTypeAtLocation(expr)
-    const refs = netBuilderRefs(env, type, library)
-    if (refs.length === 0) return { tagged: false, net: undefined }
-    return {
-      tagged: true,
-      net: type.getCallSignatures().length === 1 ? checker.getTypeArguments(refs[0]!)[0] : undefined,
+  const unwrapCast = (expr: TS.Node | undefined): TS.Node | undefined => {
+    let cur = expr
+    while (
+      cur &&
+      (ts.isParenthesizedExpression(cur) ||
+        ts.isNonNullExpression(cur) ||
+        ts.isSatisfiesExpression(cur) ||
+        ts.isAsExpression(cur) ||
+        ts.isTypeAssertionExpression(cur))
+    )
+      cur = cur.expression
+    return cur
+  }
+  const checkStep = (expr: TS.Node): { readonly tagged: boolean; readonly net: TS.Type | undefined } =>
+    netBrandStep(env, checker.getTypeAtLocation(expr), library)
+  const fnReturnExprs = (fn: TS.FunctionLikeDeclaration): readonly TS.Expression[] => {
+    if (!fn.body) return []
+    if (!ts.isBlock(fn.body)) return [fn.body]
+    const out: TS.Expression[] = []
+    const visit = (n: TS.Node): void => {
+      if (ts.isFunctionLike(n) || ts.isClassLike(n)) return
+      if (ts.isReturnStatement(n) && n.expression) out.push(n.expression)
+      ts.forEachChild(n, visit)
     }
+    ts.forEachChild(fn.body, visit)
+    return out
+  }
+  const resolveFn = (expr: TS.Node | undefined, seen = new Set<TS.Node>()): TS.FunctionLikeDeclaration | undefined => {
+    const cur = unwrapCast(expr)
+    if (!cur || seen.has(cur)) return undefined
+    seen.add(cur)
+    if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) return cur
+    if (
+      ts.isIdentifier(cur) ||
+      (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression))
+    ) {
+      const sym = resolveImmutableAlias(
+        env,
+        ts.isIdentifier(cur) ? symbolOfExpr(env, cur) : checker.getSymbolAtLocation(cur),
+      )
+      const fnDecl = sym?.declarations?.find(
+        (d): d is TS.FunctionDeclaration => ts.isFunctionDeclaration(d) && Boolean(d.body),
+      )
+      if (fnDecl) return fnDecl
+      const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
+      if (decl && ts.isVariableDeclaration(decl) && isLocalConst(env, decl) && decl.initializer) {
+        return resolveFn(decl.initializer, seen)
+      }
+    }
+    return undefined
+  }
+  const overwrittenCall = (expr: TS.Node | undefined, seen = new Set<TS.Node>()): boolean => {
+    const cur = unwrapCast(expr)
+    if (!cur || seen.has(cur)) return false
+    seen.add(cur)
+    if (ts.isCallExpression(cur)) {
+      const callee = unwrapCast(cur.expression)
+      if (!callee) return false
+      const step = checkStep(callee)
+      if (step.tagged && !step.net) return true
+      if (overwrittenCall(callee, seen)) return true
+      const fn = resolveFn(callee)
+      if (fn && fnReturnExprs(fn).some((ret) => overwrittenCall(ret, seen))) return true
+      return false
+    }
+    if (
+      ts.isIdentifier(cur) ||
+      (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression))
+    ) {
+      const sym = resolveImmutableAlias(
+        env,
+        ts.isIdentifier(cur) ? symbolOfExpr(env, cur) : checker.getSymbolAtLocation(cur),
+      )
+      const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
+      if (decl && ts.isVariableDeclaration(decl) && isLocalConst(env, decl) && decl.initializer) {
+        return overwrittenCall(decl.initializer, seen)
+      }
+      if (decl && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent)) {
+        const varDecl = decl.parent.parent
+        if (
+          ts.isVariableDeclaration(varDecl) &&
+          isLocalConst(env, varDecl) &&
+          varDecl.initializer &&
+          isImmutableModuleNamespace(env, varDecl.initializer)
+        ) {
+          const key = decl.propertyName
+            ? ts.isIdentifier(decl.propertyName) || ts.isStringLiteralLike(decl.propertyName)
+              ? decl.propertyName.text
+              : undefined
+            : ts.isIdentifier(decl.name)
+              ? decl.name.text
+              : undefined
+          if (key) {
+            const prop = checker.getTypeAtLocation(varDecl.initializer).getProperty(key)
+            const propSym = resolveImmutableAlias(env, prop)
+            const propDecl = propSym?.valueDeclaration ?? propSym?.declarations?.[0]
+            if (propDecl && ts.isVariableDeclaration(propDecl) && isLocalConst(env, propDecl) && propDecl.initializer) {
+              return overwrittenCall(propDecl.initializer, seen)
+            }
+          }
+        }
+      }
+    }
+    return false
   }
   const definer = unwrap(node.expression)
   if (!definer) return new Set()
   const netType = checkStep(definer).net
-  if (!netType) return new Set()
-  let cur: TS.Node | undefined = definer
-  while (cur && ts.isCallExpression(cur)) {
-    cur = unwrap(cur.expression)
-    if (!cur) break
-    const step = checkStep(cur)
-    if (step.tagged && !step.net) return new Set()
-  }
+  if (!netType || overwrittenCall(definer)) return new Set()
   return peersFromNetType(env, netType)
 }
 
@@ -729,4 +888,17 @@ export const isStateDefinitionCall = (env: GraphEnv, node: TS.CallExpression, li
   if (!made || (library && made.library !== library)) return false
   const sigFile = env.checker.getResolvedSignature(node)?.declaration?.getSourceFile()
   return sigFile === made.library && isLibraryStateBuilder(env, node.expression, made.library)
+}
+
+/** Whether a call looks like a library state definition call by return type and signature, but its builder is mutable/untrusted. */
+export const isUntrustedStateBuilderCall = (
+  env: GraphEnv,
+  node: TS.CallExpression,
+  library?: TS.SourceFile,
+): boolean => {
+  if (node.arguments.length !== 1) return false
+  const made = stateTypeOf(env, env.checker.getTypeAtLocation(node))
+  if (!made || (library && made.library !== library)) return false
+  const sigFile = env.checker.getResolvedSignature(node)?.declaration?.getSourceFile()
+  return sigFile === made.library && !isLibraryStateBuilder(env, node.expression, made.library)
 }

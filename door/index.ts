@@ -2808,8 +2808,11 @@ type HereAsks<N extends Net, K extends keyof N['here']> = 'asks' extends keyof N
       : None
   : None
 
+declare const NET_BRAND: unique symbol
+
 /** Inner definition builder returned by a `DefinedNet<N>`'s `.state<...>()` or `.define(name)<...>()`. */
 export interface NetDefiner<N extends Net, S extends Shape, E extends AnyEvent, A extends Asks, I extends AnyEvent> {
+  readonly [NET_BRAND]: (net: N) => N
   <D extends Typed<In<S, N>, '', In<S, N>, E, A, I>>(
     def: D &
       OnlyStarts<D, S> &
@@ -2823,6 +2826,7 @@ export interface NetDefiner<N extends Net, S extends Shape, E extends AnyEvent, 
 
 /** Builder for any state inside a `DefinedNet<N>` (`net.state<S, E, A, I>()(def)`). */
 export interface NetStateBuilder<N extends Net> {
+  readonly [NET_BRAND]: (net: N) => N
   <S extends Shape, E extends AnyEvent = never, A extends Asks = None, I extends AnyEvent = never>(): NetDefiner<
     N,
     S,
@@ -2834,11 +2838,13 @@ export interface NetStateBuilder<N extends Net> {
 
 /** Builder for a named state `K` of a `DefinedNet<N>` (`net.define(name)<S, I>()(def)`). */
 export interface NetNamedBuilder<N extends Net, K extends keyof N['here'] & string> {
+  readonly [NET_BRAND]: (net: N) => N
   <S extends Shape = {}, I extends AnyEvent = never>(): NetDefiner<N, S, N['here'][K]['events'], HereAsks<N, K>, I>
 }
 
 /** Named-state factory on a `DefinedNet<N>` (`net.define(name)`). */
 export interface NetDefineBuilder<N extends Net> {
+  readonly [NET_BRAND]: (net: N) => N
   <K extends keyof N['here'] & string>(name: Single<K>): NetNamedBuilder<N, K>
 }
 

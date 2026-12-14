@@ -58,11 +58,12 @@ export const net = defineNet<Net>()
 export const { state: netState, define: netDefine } = net
 export const logNamed = net.define('log')
 export const logDefiner = net.define('log')<{ data: { n: number } }>()
+export const stateDefiner = net.state<{ data: { n: number } }>()
 const counter = state<{ data: { n: number } }, { type: 'ADD' }>()({
   data: { n: 0 },
   on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }) },
 })
-const inferredData = { id: givenOf<string>(), count: 0 }
+export const inferredData = { id: givenOf<string>(), count: 0 }
 type Inferred = InferShape<{ data: typeof inferredData }>
 export const inferred = state<Inferred>()({ data: inferredData })
 export const told = net.state<{ data: { kid: Started | null } }, { type: 'GO' }>()({

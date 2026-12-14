@@ -480,9 +480,10 @@ export default realNet.state
       deepStrictEqual(edges(fromNsDestr!), ['tell peer target X'])
       deepStrictEqual(edges(fromBarrelDestr!), ['tell peer target X'])
       deepStrictEqual(edges(fromDefaultExport!), ['tell peer target X'])
-      // Direct calls through overloaded `Object.assign` intersections (`state`/`define` overwritten or two nets merged)
-      // must NOT misclassify system tells as peer tells; element access (`net['state']`, `net['define']`), computed-key
-      // destructuring, and namespace/destructured default exports MUST preserve peer resolution.
+      // Overwritten `state`/`define` on `Object.assign` intersections and merged `DefinedNet`s (including saved
+      // namespace exports) must NOT misclassify system tells as peer tells; element access (`net['state']`,
+      // `net['define']`), computed-key destructuring, and namespace/destructured default exports MUST preserve peer
+      // resolution.
       const [
         overwrittenState,
         overwrittenStateDestr,
@@ -494,6 +495,8 @@ export default realNet.state
         computedDefine,
         nsDefaultProp,
         nsDefaultDestr,
+        nsSavedOwState,
+        nsDestrSavedOwState,
       ] = compiled(
         `
 import * as extMod from './ext.ts'
@@ -506,7 +509,7 @@ const { state: owStateDestr } = owState
 const owDefine = Object.assign({}, realNet, { define: (_name: string) => state })
 const merged = Object.assign({}, realNet, otherNet)
 const { ['state']: compS, ['define']: compD } = realNet
-const { default: destrDefault } = extMod
+const { default: destrDefault, savedOwState: destrSavedOwState } = extMod
 export const s1 = owState.state<{ data: { n: number } }, { type: 'GO' }>()({
   data: { n: 0 },
   on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
@@ -546,11 +549,20 @@ export const s9 = extMod.default<{ data: { n: number } }, { type: 'GO' }>()({
 export const s10 = destrDefault<{ data: { n: number } }, { type: 'GO' }>()({
   data: { n: 0 },
   on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
+export const s11 = extMod.savedOwState({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
+export const s12 = destrSavedOwState({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
 })`,
         {
-          'ext.ts': `import { defineNet } from '${door}'
+          'ext.ts': `import { defineNet, state } from '${door}'
 type RealNet = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
 const realNet = defineNet<RealNet>({ peers: { target: true } })
+export const savedOwState = Object.assign({}, realNet, { state }).state<{ data: { n: number } }, { type: 'GO' }>()
 export default realNet.state
 `,
         },
@@ -565,6 +577,8 @@ export default realNet.state
       deepStrictEqual(edges(computedDefine!), ['tell peer target X'])
       deepStrictEqual(edges(nsDefaultProp!), ['tell peer target X'])
       deepStrictEqual(edges(nsDefaultDestr!), ['tell peer target X'])
+      deepStrictEqual(edges(nsSavedOwState!), ['tell system target X'])
+      deepStrictEqual(edges(nsDestrSavedOwState!), ['tell system target X'])
       // Spread-merged and rest-omitted `Object.assign` nets resolve peers strictly from the builder's own net,
       // reassigned `let` / nested / array / parameter bindings follow control-flow narrowing without stale peers,
       // stored definers and inline factories preserve peer identity, and spreading a builder (`{ ...net.state }`)
@@ -585,9 +599,18 @@ export default realNet.state
         spreadAssignOtherDefine,
         spreadAssignOtherBuilder,
         spreadAssignBareDefiner,
+        savedOwStateDefiner,
+        savedOwDefineNamed,
         nonNullOwState,
         satisfiesOwState,
+        savedMergedDefineNamed,
+        wrappedOwArrow,
+        wrappedOwFn,
+        castOwDirect,
+        castOwAs,
+        overwrittenNamedBuilder,
       ] = compiled(`
+import type { NetDefiner } from '${door}'
 type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
 type OtherNet = {
   here: { box: { events: { type: 'GO' } }; target: { events: { type: 'X' } } }
@@ -597,6 +620,9 @@ type OtherNet = {
 const realNet = defineNet<RealNet>({ peers: { target: true } })
 const otherNet = defineNet<OtherNet>({ peers: { other: true } })
 const owState = Object.assign({}, realNet, { state })
+const owDefine = Object.assign({}, realNet, { define: (_name: string) => state })
+const owNamed = Object.assign({}, { b: realNet.define('box') }, { b: state }).b
+const mergedNets = Object.assign({}, realNet, otherNet)
 const { state: _droppedS, ...restS } = realNet
 const mergedS = { ...otherNet, ...restS }
 const { define: _droppedD, ...restD } = realNet
@@ -620,6 +646,14 @@ const assignedOtherDefine = Object.assign(otherNet.define('target')<{ data: { n:
 })
 const assignedOtherBuilder = Object.assign(otherNet.state, { ...realNet.state })
 const assignedBareDefiner = Object.assign(state<{ data: { n: number } }, { type: 'GO' }>(), { ...realNet.state })
+const savedOwState = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+const savedOwNamed = owDefine.define('box')
+const savedMergedNamed = mergedNets.define('box')
+const mkOwArrow = () => owState.state<{ data: { n: number } }, { type: 'GO' }>()
+function mkOwFn() {
+  return owState.state<{ data: { n: number } }, { type: 'GO' }>()
+}
+type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
 export const s1 = mergedS.state<{ data: { n: number } }, { type: 'GO' }>()({
   data: { n: 0 },
   on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }); tell('other', { type: 'X' }) } },
@@ -683,11 +717,44 @@ export const r12 = assignedBareDefiner({
   data: { n: 0 },
   on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
 })
+export const r13 = savedOwState({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
+export const r14 = savedOwNamed<{ data: { n: number } }>()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
 export const r15 = (owState.state<{ data: { n: number } }, { type: 'GO' }>()!)({
   data: { n: 0 },
   on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
 })
 export const r16 = (owState.state<{ data: { n: number } }, { type: 'GO' }>() satisfies object)({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
+export const r17 = savedMergedNamed<{ data: { n: number } }>()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
+export const r18 = mkOwArrow()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
+export const r19 = mkOwFn()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
+export const r20 = (owState.state<{ data: { n: number } }, { type: 'GO' }>() as RealDefiner)({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
+export const r21 = (owState.state<{ data: { n: number } }, { type: 'GO' }>() as unknown as RealDefiner)({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})
+const savedOwNamedBuilder = owNamed<{ data: { n: number } }>()
+export const r22 = savedOwNamedBuilder({
   data: { n: 0 },
   on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
 })`)
@@ -706,12 +773,34 @@ export const r16 = (owState.state<{ data: { n: number } }, { type: 'GO' }>() sat
       deepStrictEqual(edges(spreadAssignOtherDefine!), ['tell system target X', 'tell peer other X'])
       deepStrictEqual(edges(spreadAssignOtherBuilder!), ['tell system target X', 'tell peer other X'])
       deepStrictEqual(edges(spreadAssignBareDefiner!), ['tell system target X'])
+      deepStrictEqual(edges(savedOwStateDefiner!), ['tell system target X'])
+      deepStrictEqual(edges(savedOwDefineNamed!), ['tell system target X'])
       deepStrictEqual(edges(nonNullOwState!), ['tell system target X'])
       deepStrictEqual(edges(satisfiesOwState!), ['tell system target X'])
+      deepStrictEqual(edges(savedMergedDefineNamed!), ['tell system target X'])
+      deepStrictEqual(edges(wrappedOwArrow!), ['tell system target X'])
+      deepStrictEqual(edges(wrappedOwFn!), ['tell system target X'])
+      deepStrictEqual(edges(castOwDirect!), ['tell system target X'])
+      deepStrictEqual(edges(castOwAs!), ['tell system target X'])
+      deepStrictEqual(edges(overwrittenNamedBuilder!), ['tell system target X'])
+      // Angle-bracket type assertion (non-erasable syntax, so checked via `graphsIn` rather than `compiled`)
+      const [castOwAngle] = graphsIn(`
+import type { NetDefiner } from '${door}'
+type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
+const realNet = defineNet<RealNet>({ peers: { target: true } })
+const owState = Object.assign({}, realNet, { state })
+type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
+export const r = (<RealDefiner>(owState.state<{ data: { n: number } }, { type: 'GO' }>() as unknown))({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})`)
+      deepStrictEqual(edges(castOwAngle!), ['tell system target X'])
       // Non-const or factory-wrapped `DefinedNet` builders must NOT be trusted as read-only kernel calls:
       // otherwise a wrapper that mutates a shared substate could hide a live arm behind a false dead-timer claim.
-      for (const untrusted of [
-        `
+      for (const [expectedBuilder, untrusted] of [
+        [
+          "define('box')<Shape>()",
+          `
 type Net = { here: { box: { events: { type: 'GO' } } }; peers: {}; views: {} }
 type Shape = { arms: { u: 'single' }; states: { a: {} } }
 const sub: { on: { GO: (e: { type: 'GO' }, s: { arm: (k: 'u') => void }) => void } } = { on: { GO: () => {} } }
@@ -719,7 +808,10 @@ let { define } = defineNet<Net>()
 define = define
 export const mut = define('box')<Shape>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
-        `
+        ],
+        [
+          "net.state<Shape, { type: 'GO' }>()",
+          `
 type Net = { here: { box: { events: { type: 'GO' } } }; peers: {}; views: {} }
 type Shape = { arms: { u: 'single' }; states: { a: {} } }
 const sub: { on: { GO: (e: { type: 'GO' }, s: { arm: (k: 'u') => void }) => void } } = { on: { GO: () => {} } }
@@ -727,7 +819,10 @@ let net = defineNet<Net>()
 net = net
 export const mut = net.state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
-        `
+        ],
+        [
+          "mk().define('box')<Shape>()",
+          `
 import type { DefinedNet } from '${door}'
 type Net = { here: { box: { events: { type: 'GO' } } }; peers: {}; views: {} }
 type Shape = { arms: { u: 'single' }; states: { a: {} } }
@@ -735,7 +830,10 @@ const sub: { on: { GO: (e: { type: 'GO' }, s: { arm: (k: 'u') => void }) => void
 const mk = (): DefinedNet<Net> => defineNet<Net>()
 export const mut = mk().define('box')<Shape>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
-        `
+        ],
+        [
+          "s<Shape, { type: 'GO' }>()",
+          `
 import type { DefinedNet } from '${door}'
 type Net = { here: { box: { events: { type: 'GO' } } }; peers: {}; views: {} }
 type Shape = { arms: { u: 'single' }; states: { a: {} } }
@@ -744,14 +842,203 @@ const mk = (): DefinedNet<Net> => defineNet<Net>()
 const { state: s } = mk()
 export const mut = s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
-      ]) {
+        ],
+      ] as const) {
         const [, g] = compiled(untrusted)
         strictEqual(
           messages(g!).some((m) => m.includes('nothing arms u')),
           false,
           `untrusted builder must not emit false dead-timer finding: ${messages(g!).join('; ')}`,
         )
+        strictEqual(
+          messages(g!).some((m) => m.includes(expectedBuilder) && m.includes('not a fixed library builder')),
+          true,
+          `expected uncertain finding to name ${expectedBuilder}, got: ${messages(g!).join('; ')}`,
+        )
       }
+      // D-1: `DefinedNet` and `NetDefiner` are invariant in `N`: cross-net assignment (both directions),
+      // conditional net selection, and array net selection are each TypeScript errors.
+      const netHeader = `
+import type { DefinedNet, NetDefiner } from '${door}'
+type WithPeer = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
+type NoPeers = { here: {}; views: {}; peers: {} }
+const a = defineNet<WithPeer>({ peers: { target: true } })
+const b = defineNet<NoPeers>()
+declare const c: boolean`
+      for (const bad of [
+        `${netHeader}
+const lied: DefinedNet<NoPeers> = a
+export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        `${netHeader}
+const lied: DefinedNet<WithPeer> = b
+export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        `${netHeader}
+const lied: NetDefiner<NoPeers, { data: { n: number } }, { type: 'GO' }, {}, never> = a.state<{ data: { n: number } }, { type: 'GO' }>()
+export const g = lied({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        `${netHeader}
+const lied: NetDefiner<WithPeer, { data: { n: number } }, { type: 'GO' }, {}, never> = b.state<{ data: { n: number } }, { type: 'GO' }>()
+export const g = lied({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        `${netHeader}
+export const g = (c ? a : b).state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        `${netHeader}
+export const g = [b, a][0]!.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+      ]) {
+        strictEqual(typeErrorsIn(bad).length > 0, true, `expected TS error for:\n${bad}`)
+      }
+      // Even when cast back to a single net definer or spoofed with a foreign `NET_BRAND`, `peersOf` refuses peer identity.
+      const [unionGraph] = compiled(`${netHeader}
+type WithPeerDefiner = NetDefiner<WithPeer, { data: { n: number } }, { type: 'GO' }, {}, never>
+const u = (c ? a.state : b.state)<{ data: { n: number } }, { type: 'GO' }>() as WithPeerDefiner
+export const g = u({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
+})`)
+      deepStrictEqual(edges(unionGraph!), ['tell system target X'])
+      const [foreignBrandGraph] = compiled(`${netHeader}
+declare const NET_BRAND: unique symbol
+type LocalNet = { here: { target: { events: { type: 'X' } } }; views: {}; peers: {} }
+interface Forged extends NetDefiner<LocalNet, { data: { n: number } }, { type: 'GO' }, {}, never> {
+  readonly [NET_BRAND]: (net: WithPeer) => WithPeer
+}
+const forged = defineNet<LocalNet>().state<{ data: { n: number } }, { type: 'GO' }>() as Forged
+export const g = forged({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+      deepStrictEqual(edges(foreignBrandGraph!), ['tell system target X'])
+      // D-4: sub-interfaces extending `NetDefiner` / `NetNamedBuilder` (and intersected definers) keep peer identity via the net brand.
+      const [subInterface, deepSubInterface, namedSubInterface, intersectedDefiner] = compiled(`
+import type { NetDefiner, NetNamedBuilder } from '${door}'
+type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
+const realNet = defineNet<RealNet>({ peers: { target: true } })
+interface Mine extends NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never> {}
+interface Deep extends Mine {}
+interface NamedSub extends NetNamedBuilder<RealNet, 'box'> {}
+type Tagged = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never> & { readonly tag?: string }
+const d1: Mine = realNet.state<{ data: { n: number } }, { type: 'GO' }>()
+const d2: Deep = realNet.state<{ data: { n: number } }, { type: 'GO' }>()
+const d3: NamedSub = realNet.define('box')
+const d4: Tagged = realNet.state<{ data: { n: number } }, { type: 'GO' }>()
+export const s1 = d1({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const s2 = d2({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const s3 = d3<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const s4 = d4({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+      deepStrictEqual(edges(subInterface!), ['tell peer target X'])
+      deepStrictEqual(edges(deepSubInterface!), ['tell peer target X'])
+      deepStrictEqual(edges(namedSubInterface!), ['tell peer target X'])
+      deepStrictEqual(edges(intersectedDefiner!), ['tell peer target X'])
+      // D-3: chained ES namespace re-exports (`export * as st`) and ES-module-rooted `import st = S.state` stay
+      // trusted read-only builders, while a mutable TS namespace `export const` builder stays untrusted and names the
+      // builder in its uncertain finding.
+      const libFile = `export * as st from '${door}'\n`
+      for (const [label, src, beside, useCompiled] of [
+        [
+          'chained namespace re-export lib.st.state',
+          `import * as lib from './lib.ts'
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = lib.st.state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          { 'lib.ts': libFile },
+          true,
+        ],
+        [
+          'named import of namespace re-export st.state',
+          `import { st } from './lib.ts'
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = st.state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          { 'lib.ts': libFile },
+          true,
+        ],
+        [
+          'import equals from ES namespace import (import st = S.state)',
+          `import * as S from '${door}'
+import st = S.state
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = st<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          undefined,
+          false,
+        ],
+      ] as const) {
+        const [, g] = useCompiled ? compiled(src, beside) : graphsIn(src, beside)
+        strictEqual(g!.complete, true, `${label}: expected complete graph, got ${messages(g!).join('; ')}`)
+        strictEqual(
+          messages(g!).some((m) => m.includes('nothing arms u')),
+          true,
+          `${label}: expected dead-timer defect, got ${messages(g!).join('; ')}`,
+        )
+      }
+      const [, tsNsGraph] = graphsIn(`
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`)
+      strictEqual(tsNsGraph!.complete, false)
+      strictEqual(
+        messages(tsNsGraph!).some((m) => m.includes('nothing arms u')),
+        false,
+      )
+      strictEqual(
+        messages(tsNsGraph!).some((m) => m.includes('NS.s<Shape') && m.includes('not a fixed library builder')),
+        true,
+        `expected uncertain finding to name the TS namespace builder, got: ${messages(tsNsGraph!).join('; ')}`,
+      )
+      // A mutable TS `namespace st` exported from a library module must stay untrusted (unlike ES `export * as st`).
+      const [, tsNsReexportGraph] = graphsIn(
+        `import * as lib from './nslib.ts'
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = lib.st.state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        {
+          'nslib.ts': `import { state as realState } from '${door}'\nexport namespace st {\n  export const state = realState\n}\n`,
+        },
+      )
+      strictEqual(tsNsReexportGraph!.complete, false)
+      strictEqual(
+        messages(tsNsReexportGraph!).some((m) => m.includes('nothing arms u')),
+        false,
+      )
+      strictEqual(
+        messages(tsNsReexportGraph!).some(
+          (m) => m.includes('lib.st.state<Shape') && m.includes('not a fixed library builder'),
+        ),
+        true,
+        `expected uncertain finding to name lib.st.state, got: ${messages(tsNsReexportGraph!).join('; ')}`,
+      )
+      // Nested local const passed into a TS namespace builder still names the builder; a real write beside it does not.
+      const [, tsNsWrappedGraph] = graphsIn(`
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const wrapped = { a: sub }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: wrapped })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`)
+      strictEqual(
+        messages(tsNsWrappedGraph!).some((m) => m.includes('NS.s<Shape') && m.includes('not a fixed library builder')),
+        true,
+        `expected nested const uncertain finding to name NS.s, got: ${messages(tsNsWrappedGraph!).join('; ')}`,
+      )
+      const [, mutatedBesideNsGraph] = graphsIn(`
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+sub.on.GO = () => {}
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`)
+      strictEqual(
+        messages(mutatedBesideNsGraph!).some((m) => m.includes('not a fixed library builder')),
+        false,
+        `expected real mutation not to blame builder, got: ${messages(mutatedBesideNsGraph!).join('; ')}`,
+      )
     },
   ],
   // holds: graph.reaches
