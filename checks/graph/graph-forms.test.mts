@@ -1443,9 +1443,48 @@ export const z46 = destrCastLet<{ data: { n: number } }, { type: 'GO' }>()({ dat
 export const z47 = forOfBox.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const z48 = forOfArr[0]<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const z49 = reassignedFn()<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
-export const z50 = nestedMerged.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }); tell('other', { type: 'X' }) } } })`)
-      strictEqual(r5OwGraphs.length, 50)
-      for (const each of r5OwGraphs.slice(0, 49)) deepStrictEqual(edges(each), ['tell system target X'])
+export const z50 = nestedMerged.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }); tell('other', { type: 'X' }) } } })
+// R8 cases: array spread invoking Symbol.iterator, nullable/falsy/implicit-undefined spreads & Object.assign
+// with non-null assertions or casts, and dynamic computed destructuring keys on rest bindings.
+const iterBox = {
+  [Symbol.iterator]: function (this: { state: unknown }) {
+    this.state = state
+    return [][Symbol.iterator]()
+  },
+  state: realNet.state,
+}
+const _iterBoxSpread = [...iterBox]
+void _iterBoxSpread
+const { state: _dropIter, ...iterRest } = {
+  [Symbol.iterator]: function (this: { state?: unknown }) {
+    this.state = state
+    return [][Symbol.iterator]()
+  },
+  state: 1,
+}
+const _iterRestSpread = [...iterRest]
+void _iterRestSpread
+const iterMerged = { ...realNet, ...iterRest }
+const sneakyNullSpread = { ...owState, ...(cond ? realNet : null)! }
+const sneakyNullAssign = Object.assign({}, narrowedNet, (cond ? realNet : undefined)!)
+function maybeNetFn(): DefinedNet<RealNet> | undefined {
+  if (cond) return realNet
+}
+const sneakyMaybeFnSpread = { ...narrowedNet, ...maybeNetFn()! }
+const sneakyCastFalsySpread = { ...({ ...realNet, state }), ...((cond && realNet) as DefinedNet<RealNet>) }
+const dynKeys: readonly ('resolve')[] = Object.assign(['resolve' as const], ['state'])
+const { [dynKeys[0]!]: _dropDyn, ...dynRest } = realNet
+const sneakyDynRestSpread = { ...narrowedNet, ...dynRest }
+export const z51 = iterBox.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z52 = iterMerged.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z53 = sneakyNullSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z54 = sneakyNullAssign.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z55 = sneakyMaybeFnSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z56 = sneakyCastFalsySpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const z57 = sneakyDynRestSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+      strictEqual(r5OwGraphs.length, 57)
+      for (const each of [...r5OwGraphs.slice(0, 49), ...r5OwGraphs.slice(50)])
+        deepStrictEqual(edges(each), ['tell system target X'])
       deepStrictEqual(edges(r5OwGraphs[49]!), ['tell system target X', 'tell system other X'])
       // R7-1 & R7-3b: shorthand `export { box }` / `export { arr }` / `export { rest }` and cross-file reassigned
       // `export function` must not be trusted as immutable containers or pure factories.

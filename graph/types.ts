@@ -739,7 +739,7 @@ const isLibraryStateBuilder = (
     const name = BUILDERS[callCount]
     return name !== undefined && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.name.text === name
   }
-  if (ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent)) {
+  if (ts.isBindingElement(decl) && !decl.dotDotDotToken && ts.isObjectBindingPattern(decl.parent)) {
     const varDecl = decl.parent.parent
     if (
       !ts.isVariableDeclaration(varDecl) ||
@@ -1041,7 +1041,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
               decl.dotDotDotToken &&
               ts.isObjectBindingPattern(decl.parent) &&
               decl.parent.parent === varDecl &&
-              !decl.parent.elements.some((el) => !el.dotDotDotToken && bindingKey(el) === key)
+              !restPatternMayOmit(decl.parent, key)
             ) {
               return Boolean(varDecl.initializer && provenProp(varDecl.initializer, key, seen))
             }
@@ -1052,7 +1052,8 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
             (ts.isSpreadAssignment(p) &&
               p.expression === top &&
               Boolean(p.parent && ts.isObjectLiteralExpression(p.parent) && !isWrittenTarget(p.parent, false))) ||
-            (ts.isSpreadElement(p) &&
+            (isArray &&
+              ts.isSpreadElement(p) &&
               p.expression === top &&
               Boolean(p.parent && ts.isArrayLiteralExpression(p.parent) && !isWrittenTarget(p.parent, false))) ||
             (ts.isVariableDeclaration(p) &&
@@ -1120,13 +1121,93 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     }
     return false
   }
-  const isGuaranteedPresent = (expr: TS.Node, prop: string): boolean => {
-    const t = checker.getTypeAtLocation(expr)
-    if (t.flags & env.flags.opaque) return false
-    return members(t).every((m) => {
-      const p = m.getProperty(prop)
-      return Boolean(p && !(p.flags & ts.SymbolFlags.Optional))
+  const restPatternMayOmit = (pattern: TS.ObjectBindingPattern, prop: string): boolean =>
+    pattern.elements.some((el) => {
+      if (el.dotDotDotToken) return false
+      const k = bindingKey(el)
+      return k === undefined || k === prop
     })
+  const isAlwaysObjectWithProp = (expr: TS.Node | undefined, prop: string, seen: Set<TS.Node>): boolean => {
+    let cur = expr
+    while (cur) {
+      if (ts.isParenthesizedExpression(cur) || ts.isSatisfiesExpression(cur) || isAsConst(cur)) {
+        cur = cur.expression
+      } else if (ts.isCallExpression(cur) && isObjectFreeze(env, cur) && cur.arguments[0]) {
+        cur = cur.arguments[0]
+      } else {
+        break
+      }
+    }
+    if (!cur || seen.has(cur) || !library) return false
+    seen.add(cur)
+    try {
+      if (ts.isCallExpression(cur) && isDefineNetRef(env, cur.expression, library)) {
+        return prop === 'state' || prop === 'define'
+      }
+      if (ts.isObjectLiteralExpression(cur)) {
+        if (hasUnsafeObjectMember(cur)) return false
+        for (let i = cur.properties.length - 1; i >= 0; i--) {
+          const member = cur.properties[i]!
+          if (ts.isSpreadAssignment(member)) {
+            if (isAlwaysObjectWithProp(member.expression, prop, seen)) return true
+            continue
+          }
+          const name = member.name ? propName(env, member.name) : undefined
+          if (name === prop && (ts.isPropertyAssignment(member) || ts.isShorthandPropertyAssignment(member)))
+            return true
+        }
+        return false
+      }
+      if (ts.isIdentifier(cur)) {
+        const decl = resolveDeclOfSymbol(symbolOfExpr(env, cur))
+        if (!decl) return false
+        if (ts.isExportAssignment(decl)) return isAlwaysObjectWithProp(decl.expression, prop, seen)
+        if (ts.isVariableDeclaration(decl)) {
+          if (isAmbientConst(decl)) {
+            const t = checker.getTypeAtLocation(decl)
+            if (t.flags & env.flags.opaque) return false
+            return members(t).every((m) => {
+              if (m.flags & (env.flags.empty | env.flags.primitive)) return false
+              const p = m.getProperty(prop)
+              return Boolean(p && !(p.flags & ts.SymbolFlags.Optional))
+            })
+          }
+          if (decl.initializer && (isLocalConst(env, decl) || isUnassignedLocalLet(decl))) {
+            return (
+              ((prop === 'state' || prop === 'define') && isDirectDefineNet(env, decl.initializer, library)) ||
+              (isImmutableLocalContainer(decl, false, seen) && isAlwaysObjectWithProp(decl.initializer, prop, seen))
+            )
+          }
+          return false
+        }
+        if (
+          ts.isBindingElement(decl) &&
+          decl.dotDotDotToken &&
+          ts.isObjectBindingPattern(decl.parent) &&
+          isImmutableLocalContainer(decl, false, seen)
+        ) {
+          if (restPatternMayOmit(decl.parent, prop)) return false
+          const varDecl = decl.parent.parent
+          return Boolean(
+            ts.isVariableDeclaration(varDecl) &&
+            varDecl.initializer &&
+            isAlwaysObjectWithProp(varDecl.initializer, prop, seen),
+          )
+        }
+        return false
+      }
+      if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
+        const decl = resolveExportDecl(cur.expression, cur.name.text)
+        if (!decl) return false
+        if (ts.isExportAssignment(decl)) return isAlwaysObjectWithProp(decl.expression, prop, seen)
+        if (ts.isVariableDeclaration(decl) && decl.initializer && isLocalConst(env, decl)) {
+          return (prop === 'state' || prop === 'define') && isDirectDefineNet(env, decl.initializer, library)
+        }
+      }
+      return false
+    } finally {
+      seen.delete(cur)
+    }
   }
   const mergeProven = (a: TS.Type | undefined, b: TS.Type | undefined): TS.Type | undefined =>
     a && b && samePeerSet(env, a, b) ? a : undefined
@@ -1386,7 +1467,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
             if (!each) return undefined
             acc = acc ? mergeProven(acc, each) : each
             if (!acc) return undefined
-            if (isGuaranteedPresent(member.expression, prop)) return acc
+            if (isAlwaysObjectWithProp(member.expression, prop, new Set())) return acc
             continue
           }
           const name = member.name ? propName(env, member.name) : undefined
@@ -1413,7 +1494,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
           if (!each) return undefined
           acc = acc ? mergeProven(acc, each) : each
           if (!acc) return undefined
-          if (isGuaranteedPresent(arg, prop)) return acc
+          if (isAlwaysObjectWithProp(arg, prop, new Set())) return acc
         }
         return acc
       }
@@ -1433,7 +1514,7 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
           ts.isObjectBindingPattern(decl.parent) &&
           isImmutableLocalContainer(decl, false, seen)
         ) {
-          if (decl.parent.elements.some((el) => !el.dotDotDotToken && bindingKey(el) === prop)) return undefined
+          if (restPatternMayOmit(decl.parent, prop)) return undefined
           const varDecl = decl.parent.parent
           if (ts.isVariableDeclaration(varDecl) && varDecl.initializer) {
             return provenProp(varDecl.initializer, prop, seen)
