@@ -2780,6 +2780,16 @@ export const data: readonly Case[] = [
             ['array arms table', { arms: [] }, 'declares arms that is not a table'],
             ['array arms entry', { arms: { t: Object.assign([], { expired: () => {} }) } }, 'arms t with no expired'],
             ['array root def', [], 'is not a definition'],
+            [
+              'array-like loads.l.from',
+              { data: { k: 0 }, loads: { l: { from: { length: 1, 0: 'k' }, work: () => 1, done: () => {} } } },
+              'loads l from what is not a list of fields',
+            ],
+            [
+              'array-like postpones',
+              { data: { n: 0 }, postpones: { length: 1, 0: 'X' } },
+              'postpones what is not a list of names',
+            ],
           ]
           for (const [label, rawDef, expectedMsg] of arrayDefCases) {
             const arrDef = define(rawDef as never)
@@ -2787,6 +2797,33 @@ export const data: readonly Case[] = [
             const asOut = asb.start('arr', arrDef)
             const asd = only(asOut, 'defect')
             ok(asd.message.includes(expectedMsg), `C-1 ${label} refused: ${asd.message}`)
+          }
+
+          // R13-2: Proxy revoking itself in ownKeys produces a path-named "could not be read:" TypeError instead of raw V8 IsArray error
+          for (const nested of [false, true]) {
+            const { proxy, revoke } = Proxy.revocable(
+              { a: 1 },
+              {
+                ownKeys(t) {
+                  const k = Reflect.ownKeys(t)
+                  revoke()
+                  return k
+                },
+              },
+            )
+            let revErr: unknown
+            try {
+              define({ data: nested ? { nested: proxy } : (proxy as never) })
+            } catch (err) {
+              revErr = err
+            }
+            const expectedPath = nested ? 'at nested.a' : 'at a'
+            ok(revErr instanceof TypeError, `C-1 define() revoke-in-ownKeys nested=${nested}: throws TypeError`)
+            ok(
+              (revErr as TypeError).message.includes(expectedPath) &&
+                (revErr as TypeError).message.includes('could not be read:'),
+              `C-1 define() revoke-in-ownKeys nested=${nested}: names path and refusal: ${(revErr as TypeError).message}`,
+            )
           }
 
           // R12-2: define() ignores enumerable Symbol keys on declaration tables (matching Object.entries / own string declarations)

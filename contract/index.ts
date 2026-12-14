@@ -573,14 +573,19 @@ const kindOf = (value: object, proto: unknown): string => {
   return 'non-plain object'
 }
 
-const pathOf = (
-  open: readonly { readonly value: object; readonly keys: readonly PropertyKey[]; readonly next: number }[],
-): string => {
+interface PlainFrame {
+  readonly value: object
+  readonly array: boolean
+  readonly keys: readonly PropertyKey[]
+  next: number
+}
+
+const pathOf = (open: readonly PlainFrame[]): string => {
   let out = ''
   for (let i = 0; i < open.length; i++) {
-    const frame = open[i] as { readonly value: object; readonly keys: readonly PropertyKey[]; readonly next: number }
+    const frame = open[i] as PlainFrame
     const key = frame.keys[frame.next - 1] as PropertyKey
-    if (Array.isArray(frame.value) && typeof key === 'string' && /^\d+$/.test(key)) {
+    if (frame.array && typeof key === 'string' && /^\d+$/.test(key)) {
       out += `[${key}]`
     } else if (typeof key === 'string' && IDENT.test(key)) {
       out += out.length === 0 ? key : `.${key}`
@@ -593,18 +598,15 @@ const pathOf = (
   return out
 }
 
-const safeCheckPlain = (
-  value: object,
-  what: string,
-  open?: readonly { readonly value: object; readonly keys: readonly PropertyKey[]; readonly next: number }[],
-): void => {
+const safeCheckPlain = (value: object, what: string, open?: readonly PlainFrame[]): boolean => {
   let ok: boolean
+  let array = false
   let proto: unknown
   try {
     proto = Object.getPrototypeOf(value)
+    array = Array.isArray(value)
     ok =
-      !ArrayBuffer.isView(value) &&
-      (Array.isArray(value) ? proto === Array.prototype : proto === null || proto === Object.prototype)
+      !ArrayBuffer.isView(value) && (array ? proto === Array.prototype : proto === null || proto === Object.prototype)
   } catch {
     throw new TypeError(
       `${open !== undefined ? `${what} at ${pathOf(open)}` : what} is not plain data (non-plain object)`,
@@ -615,6 +617,7 @@ const safeCheckPlain = (
       `${open !== undefined ? `${what} at ${pathOf(open)}` : what} is not plain data (${kindOf(value, proto)})`,
     )
   }
+  return array
 }
 
 const isExtensible = (value: object): boolean => {
@@ -674,16 +677,14 @@ const safePlainFlag = (value: object, where: string): boolean => {
 const checkPlainData = (value: unknown, what: string, frozen: boolean): void => {
   if (typeof value === 'function') throw new TypeError(`${what} is not plain data (function)`)
   if (typeof value !== 'object' || value === null) return
-  safeCheckPlain(value, what)
+  const rootArray = safeCheckPlain(value, what)
   if (frozen && isExtensible(value))
     throw new TypeError(`${what} could not be frozen, so it could change after it was defined`)
   const seen = new Set<object>([value])
   const onStack = new Set<object>([value])
-  const open: { readonly value: object; readonly keys: readonly PropertyKey[]; next: number }[] = [
-    { value, keys: ownKeysOf(value, what), next: 0 },
-  ]
+  const open: PlainFrame[] = [{ value, array: rootArray, keys: ownKeysOf(value, what), next: 0 }]
   while (open.length > 0) {
-    const top = open[open.length - 1] as { readonly value: object; readonly keys: readonly PropertyKey[]; next: number }
+    const top = open[open.length - 1] as PlainFrame
     if (top.next === top.keys.length) {
       open.pop()
       onStack.delete(top.value)
@@ -702,12 +703,12 @@ const checkPlainData = (value: unknown, what: string, frozen: boolean): void => 
     if (typeof inner !== 'object' || inner === null) continue
     if (onStack.has(inner)) throw new TypeError(`${here} holds itself, so it is not plain data`)
     if (seen.has(inner)) continue
-    safeCheckPlain(inner, what, open)
+    const innerArray = safeCheckPlain(inner, what, open)
     if (frozen && isExtensible(inner))
       throw new TypeError(`${here} could not be frozen, so it could change after it was defined`)
     seen.add(inner)
     onStack.add(inner)
-    open.push({ value: inner, keys: ownKeysOf(inner, here), next: 0 })
+    open.push({ value: inner, array: innerArray, keys: ownKeysOf(inner, here), next: 0 })
   }
 }
 
