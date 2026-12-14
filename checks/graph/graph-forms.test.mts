@@ -2199,6 +2199,25 @@ export const first = NS.s<Shape, { type: 'GO' }>()({
   states: { ...part } as any,
 })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const outer = {
+  inner: {
+    def: {
+      initial: 'a' as const,
+      arms({ single }: any) {
+        ;(this as any).states.a.on.GO = (_e: any, { arm }: any) => arm('u')
+        return { u: single({ after: 5, expired: () => {} }) }
+      },
+      states: { a: sub },
+    },
+  },
+}
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()(outer.inner.def as any)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
       ]) {
         const gs = graphsIn(userEscapeSrc)
         const escapedGraph = gs[gs.length - 1]!
@@ -2314,6 +2333,83 @@ const def = {
 }
 const arr = [def] as const
 export const first = state<Shape, { type: 'GO' }>()(arr[0])
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const outer = {
+  inner: {
+    def: {
+      initial: 'a' as const,
+      arms({ single }: any) {
+        ;(this as any).states.a.on.GO = (_e: any, { arm }: any) => arm('u')
+        return { u: single({ after: 5, expired: () => {} }) }
+      },
+      states: { a: sub },
+    },
+  },
+}
+export const first = state<Shape, { type: 'GO' }>()(outer.inner.def as any)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const arr1 = [[{
+  initial: 'a' as const,
+  arms({ single }: any) {
+    ;(this as any).states.a.on.GO = (_e: any, { arm }: any) => arm('u')
+    return { u: single({ after: 5, expired: () => {} }) }
+  },
+  states: { a: sub },
+}]]
+export const first = state<Shape, { type: 'GO' }>()(arr1[0]![0] as any)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const onA = { GO: () => {} }
+const a = {
+  on: onA,
+  loads(this: { on: { GO: unknown } }) {
+    this.on.GO = (_e: unknown, { arm }: { arm: (n: 'u') => void }) => { arm('u') }
+    return {}
+  },
+}
+const outerS = { inner: { s: { a } } }
+export const first = state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: outerS.inner.s,
+} as any)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...onA } } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+let k = 'def'
+const box = {
+  [k]: {
+    initial: 'a' as const,
+    arms({ single }: any) {
+      ;(this as any).states.a.on.GO = (_e: any, { arm }: any) => arm('u')
+      return { u: single({ after: 5, expired: () => {} }) }
+    },
+    states: { a: sub },
+  },
+}
+export const first = state<Shape, { type: 'GO' }>()((box as any).def)
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type OuterShape = { states: { p: { states: { a: {} } } } }
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+let sk = 'states'
+export const first = state<OuterShape, { type: 'GO' }>()({
+  initial: 'p',
+  [sk]: {
+    p: {
+      initial: 'a',
+      arms({ single }: any) {
+        ;(this as any).states.a.on.GO = (_e: any, { arm }: any) => arm('u')
+        return { u: single({ after: 5, expired: () => {} }) }
+      },
+      states: { a: sub },
+    },
+  },
+} as any)
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
       ]) {
         const gs = graphsIn(directMutSrc)
