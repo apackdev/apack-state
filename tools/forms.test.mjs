@@ -6,20 +6,29 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { test } from 'node:test'
-import { FORMS, doorForms, exemplarDeclarations, formsProblems } from './forms.mjs'
+import { FORMS, SCOPE_MEMBERS, doorForms, exemplarDeclarations, formsProblems } from './forms.mjs'
 import { ROOT } from './tree.mjs'
 
 const miniDoor = `
 declare const REFUSED: unique symbol
 export interface Refused<T extends string> { readonly [REFUSED]: T }
-type CallsKey<S> = S extends { calls: unknown } ? { readonly calls: unknown } : { readonly calls?: undefined }
+declare const BUILT: unique symbol
+export interface Built<Kind extends string> { readonly [BUILT]: Kind }
+type CallsKey<S> = S extends { calls: unknown }
+  ? {
+      readonly calls: (build: {
+        readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>
+      }) => unknown
+    }
+  : { readonly calls?: undefined }
 export type Typed<S> = {
   readonly data?: unknown
   readonly initial?: string
   readonly states?: unknown
   readonly on?: unknown
-  readonly run?: unknown
+  readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown
   readonly setup?: Refused<'no setup'>
+  readonly invariants?: Refused<'no invariants'>
 } & CallsKey<S>
 export interface Scope {
   readonly raise: () => void
@@ -28,7 +37,19 @@ export interface AnswerScope extends Scope {
   readonly refuse: () => unknown
   readonly forward: (to: string) => unknown
 }
+export interface WorkGiven {
+  readonly signal: AbortSignal
+  readonly defer: (fn: () => unknown) => () => void
+}
+export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def
+export const defineNet = () => ({ state, define: (_name: string) => state })
 `
+
+const miniScopes = {
+  Scope: ['raise'],
+  AnswerScope: ['raise', 'refuse', 'forward'],
+  WorkGiven: ['signal', 'defer'],
+}
 
 const miniGraphTables = `
 export const STATE_KEYS = {
@@ -47,6 +68,7 @@ export const exemplars = [{ name: 'one', run: one }]
 `
 
 const miniExemplar = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -57,7 +79,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
 
 const miniForms = {
@@ -65,6 +87,8 @@ const miniForms = {
     kind: 'key',
     is: 'Handles incoming events',
     exemplar: 'one.ts',
+    case: 'one',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'walks on handlers' },
   },
@@ -72,6 +96,8 @@ const miniForms = {
     kind: 'key',
     is: 'Runs standing read work',
     exemplar: 'one.ts',
+    case: 'one',
+    options: ['work', 'done'],
     cell: { exists: 'while active', owes: 'read: may drop' },
     graph: { reads: true, note: 'walks run work' },
   },
@@ -79,6 +105,8 @@ const miniForms = {
     kind: 'key',
     is: 'Launches named work on call',
     exemplar: 'one.ts',
+    case: 'one',
+    options: ['work', 'done'],
     cell: { exists: 'when called', owes: 'read: may drop' },
     graph: { reads: true, note: 'walks calls' },
   },
@@ -86,12 +114,14 @@ const miniForms = {
     kind: 'call',
     is: 'Forwards an ask as plain data',
     exemplar: 'one.ts',
+    case: 'one',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'reads forward calls in answers' },
   },
 }
 
-const checkTree = (files = {}, forms = miniForms) => {
+const checkTree = (files = {}, forms = miniForms, scopes = miniScopes) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forms-test-'))
   try {
     const base = {
@@ -107,7 +137,7 @@ const checkTree = (files = {}, forms = miniForms) => {
       fs.mkdirSync(path.dirname(full), { recursive: true })
       fs.writeFileSync(full, content)
     }
-    return formsProblems(root, forms)
+    return formsProblems(root, forms, scopes)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -121,9 +151,12 @@ test('this repository passes the ledger of forms check with every form derived f
   deepStrictEqual([...door.calls], ['forward'])
   ok(!door.keys.has('invariants'), 'removed form invariants is absent from Typed')
   ok(!door.keys.has('setup'), 'refused key setup is not treated as an accepted form')
+  for (const [scopeName, expected] of Object.entries(SCOPE_MEMBERS)) {
+    deepStrictEqual([...(door.scopes[scopeName] ?? [])].sort(), [...expected].sort(), `scope ${scopeName} matches`)
+  }
   const decls = exemplarDeclarations(ROOT, FORMS)
   for (const name of Object.keys(FORMS)) {
-    ok((decls.hits[name]?.length ?? 0) > 0, `form ${name} has at least one AST declaration in exemplars/`)
+    ok((decls.hits[name]?.length ?? 0) > 0, `form ${name} has at least one reachable AST declaration in exemplars/`)
   }
 })
 
@@ -136,10 +169,7 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
     [
       'inline key',
       {
-        'door/index.ts': miniDoor.replace(
-          'readonly run?: unknown',
-          'readonly run?: unknown\n  readonly bogus?: unknown',
-        ),
+        'door/index.ts': miniDoor.replace('readonly on?: unknown', 'readonly on?: unknown\n  readonly bogus?: unknown'),
       },
       'bogus',
     ],
@@ -197,8 +227,8 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'string-literal property signature',
       {
         'door/index.ts': miniDoor.replace(
-          'readonly run?: unknown',
-          "readonly run?: unknown\n  readonly 'sneaky'?: () => void",
+          'readonly on?: unknown',
+          "readonly on?: unknown\n  readonly 'sneaky'?: () => void",
         ),
       },
       'sneaky',
@@ -1697,6 +1727,7 @@ export const exemplars = [...group]
 
 test('empty/no-op declarations (undefined, {}, [], () => ({})) and non-state decoys do not satisfy the ledger', () => {
   const fakeRun = `
+import { state } from '../door/index.ts'
 // run: this comment mentions run
 const note = 'run'
 const helper = { run: () => 1 }
@@ -1705,7 +1736,7 @@ export const s = state()({
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const missingRun = checkTree({ 'exemplars/one.ts': fakeRun })
   ok(
@@ -1715,13 +1746,14 @@ export const run = async () => {}
 
   // Empty builder `calls: () => ({})`, `calls: undefined`, and `on: {}` do not count
   const emptyStubs = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: {},
   calls: () => ({}),
   run: undefined,
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const stubProblems = checkTree({ 'exemplars/one.ts': emptyStubs })
   ok(
@@ -1740,6 +1772,7 @@ export const run = async () => {}
   // Empty methods (`calls() { return {} }`, `run() {}`), `() => undefined`, `() => void 0`, and empty shorthand bindings
   // (`const on = {}; state()({ on })`) do not satisfy the ledger, while side-effecting `() => void fn()` does.
   const emptyVariants = `
+import { state } from '../door/index.ts'
 const on = {}
 const emptyCalls = () => void 0
 export const s = state()({
@@ -1748,7 +1781,7 @@ export const s = state()({
   run() {},
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const variantProblems = checkTree({ 'exemplars/one.ts': emptyVariants })
   ok(
@@ -1765,13 +1798,14 @@ export const run = async () => {}
   )
 
   const emptyMethodReturnAndUndef = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: () => undefined,
   calls() { return {} },
   run: () => void 0,
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const methodProblems = checkTree({ 'exemplars/one.ts': emptyMethodReturnAndUndef })
   ok(
@@ -1789,6 +1823,7 @@ export const run = async () => {}
 
   // Empty function declaration passed by reference (`function emptyRun() {}`) does not satisfy the ledger
   const emptyFnDecl = `
+import { state } from '../door/index.ts'
 function emptyRun() {}
 export const s = state()({
   on: { GO: () => {} },
@@ -1796,7 +1831,7 @@ export const s = state()({
   run: emptyRun,
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const emptyFnDeclProblems = checkTree({ 'exemplars/one.ts': emptyFnDecl })
   ok(
@@ -1806,6 +1841,7 @@ export const run = async () => {}
 
   // Non-empty method, non-empty shorthand binding, and side-effecting `() => void fn()` DO satisfy the ledger
   const nonEmptyVariants = `
+import { state } from '../door/index.ts'
 const on = { GO: () => {} }
 const sideEffect = () => {}
 export const s = state()({
@@ -1814,7 +1850,7 @@ export const s = state()({
   run: () => void sideEffect(),
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': nonEmptyVariants }), [])
 
@@ -1828,7 +1864,7 @@ export const exemplars = [{ name: 'one', run: one }, { name: 'two', run: two }]
 `,
       'exemplars/one.ts': fakeRun,
       'exemplars/two.ts':
-        'export const s2 = state()({ run: (r) => r({ work: () => 1 }) })\nexport const run = async () => {}',
+        "import { state } from '../door/index.ts'\nexport const s2 = state()({ run: (r) => r({ work: () => 1 }) })\nexport const run = async () => void s2",
     },
     miniForms,
   )
@@ -1840,6 +1876,7 @@ export const exemplars = [{ name: 'one', run: one }, { name: 'two', run: two }]
 
 test('forward outside answers, decoy.forward(), and shadowed forward() do not count; scope/prepare forward() does', () => {
   const decoyForward = `
+import { state } from '../door/index.ts'
 const forward = (x: string) => x
 const outside = forward('not-in-answers')
 export const s = state()({
@@ -1858,7 +1895,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const problems = checkTree({ 'exemplars/one.ts': decoyForward })
   ok(
@@ -1868,6 +1905,7 @@ export const run = async () => {}
 
   // Two-phase prepare using destructured aliased forward DOES count
   const prepareForward = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1879,13 +1917,14 @@ export const s = state()({
     }),
   }),
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': prepareForward }), [])
 
   // Block-level destructuring `const { forward } = scope` and aliasing `const s = scope; s.forward(...)` count,
   // while `const { forward } = decoy` does not.
   const blockDestructure = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1897,11 +1936,12 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': blockDestructure }), [])
 
   const blockAlias = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1913,11 +1953,12 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': blockAlias }), [])
 
   const blockDecoy = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1931,7 +1972,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const blockDecoyProblems = checkTree({ 'exemplars/one.ts': blockDecoy })
   ok(
@@ -1941,6 +1982,7 @@ export const run = async () => {}
 
   // Local const/function references for individual answers entries and prepare handlers count
   const localAnswerRef = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -1948,11 +1990,12 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: { A: handleA },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': localAnswerRef }), [])
 
   const localPrepareFnDecl = `
+import { state } from '../door/index.ts'
 function prepareA(_a: unknown, { forward }: { forward: (t: string) => unknown }) {
   return forward('peer')
 }
@@ -1964,12 +2007,13 @@ export const s = state()({
     A: answer({ prepare: prepareA, work: () => 1 }),
   }),
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': localPrepareFnDecl }), [])
 
   // Two-phase answer calling forward in `done` counts
   const doneForward = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -1981,12 +2025,13 @@ export const s = state()({
     }),
   }),
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': doneForward }), [])
 
   // Lexical scope isolation: sibling-function bindings must not satisfy `forward` or falsely reject a parameter `on`
   const siblingForwardDecoy = `
+import { state } from '../door/index.ts'
 const unusedHelper = () => {
   const handleA = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
   return handleA
@@ -1998,7 +2043,7 @@ export const make = (handleA: () => number) =>
     run: (r) => r({ work: () => 1 }),
     answers: { A: handleA },
   })
-export const run = async () => void unusedHelper
+export const run = async () => void [make, unusedHelper]
 `
   const siblingForwardProblems = checkTree({ 'exemplars/one.ts': siblingForwardDecoy })
   ok(
@@ -2007,6 +2052,7 @@ export const run = async () => void unusedHelper
   )
 
   const siblingEmptyOn = `
+import { state } from '../door/index.ts'
 const unusedHelper = () => {
   const on = {}
   return on
@@ -2018,12 +2064,13 @@ export const make = (on: { GO: () => void }) =>
     run: (r) => r({ work: () => 1 }),
     answers: { A: (_a, { forward }) => forward('peer') },
   })
-export const run = async () => void unusedHelper
+export const run = async () => void [make, unusedHelper]
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': siblingEmptyOn }), [])
 
   // Parameter shadowing a module-level empty `on = {}` must NOT be treated as empty
   const paramShadowsModuleEmpty = `
+import { state } from '../door/index.ts'
 const on = {}
 export const make = (on: { GO: () => void }) =>
   state()({
@@ -2032,12 +2079,13 @@ export const make = (on: { GO: () => void }) =>
     run: (r) => r({ work: () => 1 }),
     answers: { A: (_a, { forward }) => forward('peer') },
   })
-export const run = async () => void on
+export const run = async () => void [make, on]
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': paramShadowsModuleEmpty }), [])
 
   // Sibling block-scoped binding must NOT leak into an adjacent declaration
   const siblingBlockForwardDecoy = `
+import { state } from '../door/index.ts'
 {
   const handleA = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
   void handleA
@@ -2048,7 +2096,7 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: { A: handleA },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const siblingBlockProblems = checkTree({ 'exemplars/one.ts': siblingBlockForwardDecoy })
   ok(
@@ -2058,6 +2106,7 @@ export const run = async () => {}
 
   // Parameter shadowing outer empty binding inside a form arrow/method must not be rejected as empty
   const paramShadowsOuterEmptyInFormFn = `
+import { state } from '../door/index.ts'
 const r = {}
 export const s = state()({
   on: { GO: () => {} },
@@ -2065,13 +2114,14 @@ export const s = state()({
   run: (r) => r,
   answers: { A: (_a, { forward }) => forward('peer') },
 })
-export const run = async () => void r
+export const run = async () => void [s, r]
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': paramShadowsOuterEmptyInFormFn }), [])
 
   // Answers builder lexical scope: block-shadowed handler and parameter-shadowed handler must not credit forward;
   // block-local two-phase answer variable inside builder body must credit forward.
   const builderBlockShadow = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -2082,7 +2132,7 @@ export const s = state()({
     return { A: handleA }
   },
 })
-export const run = async () => void handleA
+export const run = async () => void [s, handleA]
 `
   const builderBlockShadowProblems = checkTree({ 'exemplars/one.ts': builderBlockShadow })
   ok(
@@ -2091,6 +2141,7 @@ export const run = async () => void handleA
   )
 
   const builderParamShadow = `
+import { state } from '../door/index.ts'
 const answer = (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -2098,7 +2149,7 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: (answer) => ({ A: answer }),
 })
-export const run = async () => void answer
+export const run = async () => void [s, answer]
 `
   const builderParamShadowProblems = checkTree({ 'exemplars/one.ts': builderParamShadow })
   ok(
@@ -2107,6 +2158,7 @@ export const run = async () => void answer
   )
 
   const builderLocalAnswer = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2116,12 +2168,13 @@ export const s = state()({
     return { A: a }
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': builderLocalAnswer }), [])
 
   // for-of, catch, and hoisted function declarations shadow scope-bound forward
   const forCatchHoistShadows = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2164,7 +2217,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const forCatchHoistProblems = checkTree({ 'exemplars/one.ts': forCatchHoistShadows })
   ok(
@@ -2174,6 +2227,7 @@ export const run = async () => {}
 
   // Reassigning scope or an aliased forward binding invalidates it
   const reassignedScopeAndAlias = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2196,7 +2250,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const reassignedProblems = checkTree({ 'exemplars/one.ts': reassignedScopeAndAlias })
   ok(
@@ -2206,6 +2260,7 @@ export const run = async () => {}
 
   // Explicit TypeScript `this: void` parameter shifts scope from parameters[1] to parameters[2]
   const thisParamValid = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2216,11 +2271,12 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': thisParamValid }), [])
 
   const thisParamArgsDecoy = `
+import { state } from '../door/index.ts'
 export const s = state()({
   on: { GO: () => {} },
   calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
@@ -2232,7 +2288,7 @@ export const s = state()({
     },
   },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const thisParamDecoyProblems = checkTree({ 'exemplars/one.ts': thisParamArgsDecoy })
   ok(
@@ -2242,6 +2298,7 @@ export const run = async () => {}
 
   // Arbitrary decoy calls inside plain `answers: { ... }` or `answers: (answer) => ...` must NOT count as two-phase
   const decoyCallInPlainAnswers = `
+import { state } from '../door/index.ts'
 const decoyHelper = (_x: unknown) => () => 1
 export const s = state()({
   on: { GO: () => {} },
@@ -2249,7 +2306,7 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: { A: decoyHelper({ prepare: (_a: unknown, { forward }: any) => forward('peer') }) },
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const decoyCallProblems = checkTree({ 'exemplars/one.ts': decoyCallInPlainAnswers })
   ok(
@@ -2258,6 +2315,7 @@ export const run = async () => {}
   )
 
   const decoyCallInBuilderAnswers = `
+import { state } from '../door/index.ts'
 const decoyHelper = (_x: unknown) => () => 1
 export const s = state()({
   on: { GO: () => {} },
@@ -2265,7 +2323,7 @@ export const s = state()({
   run: (r) => r({ work: () => 1 }),
   answers: (_answer) => ({ A: decoyHelper({ prepare: (_a: unknown, { forward }: any) => forward('peer') }) }),
 })
-export const run = async () => {}
+export const run = async () => void s
 `
   const decoyBuilderProblems = checkTree({ 'exemplars/one.ts': decoyCallInBuilderAnswers })
   ok(
@@ -2278,6 +2336,7 @@ export const run = async () => {}
   // 2) unrelated reassignment of `let a` in another function must NOT invalidate `const a = answer(...)`
   // 3) compound assignment `on ??= { GO: () => {} }` marks `on` non-empty
   const lexicalMutations = `
+import { state } from '../door/index.ts'
 let on: any = undefined
 on ??= { GO: () => {} }
 export const s = state()({
@@ -2301,6 +2360,7 @@ export const s = state()({
   },
 })
 export const run = async () => {
+  void s
   let a = 1
   a = 2
   void a
@@ -2311,6 +2371,7 @@ export const run = async () => {
   // CaseBlock and ForOf lexical scoping in walkReturns, visit, and isMutatedInScope:
   // 1) switch/case and for-of shadowing inside answers builder must NOT credit outer forward handler
   const switchShadowInBuilder = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: any) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -2324,7 +2385,7 @@ export const s = state()({
     }
   },
 })
-export const run = async () => void handleA
+export const run = async () => void [s, handleA]
 `
   ok(
     checkTree({ 'exemplars/one.ts': switchShadowInBuilder }).some((p) =>
@@ -2333,6 +2394,7 @@ export const run = async () => void handleA
   )
 
   const forOfShadowInBuilder = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: any) => forward('peer')
 export const s = state()({
   on: { GO: () => {} },
@@ -2345,7 +2407,7 @@ export const s = state()({
     return {}
   },
 })
-export const run = async () => void handleA
+export const run = async () => void [s, handleA]
 `
   ok(
     checkTree({ 'exemplars/one.ts': forOfShadowInBuilder }).some((p) =>
@@ -2355,6 +2417,7 @@ export const run = async () => void handleA
 
   // 2) switch/case shadowing in visit must NOT credit outer forward handler
   const switchShadowInVisit = `
+import { state } from '../door/index.ts'
 const handleA = (_a: unknown, { forward }: any) => forward('peer')
 export const run = async () => {
   switch (1) {
@@ -2379,6 +2442,7 @@ void handleA
 
   // 3) shadowed switch/case mutation must NOT invalidate outer forward; for-of shadowing outer empty on must pass
   const switchCaseMutAndForOfOn = `
+import { state } from '../door/index.ts'
 const on = {}
 export const run = async () => {
   for (const on of [{ GO: () => {} }]) {
@@ -2433,10 +2497,7 @@ test('forbidden grid cell, undefined cell, shared cell without differs, duplicat
     undefCell.join('; '),
   )
 
-  const sharedCellDoor = miniDoor.replace(
-    'readonly run?: unknown',
-    'readonly run?: unknown\n  readonly other?: unknown',
-  )
+  const sharedCellDoor = miniDoor.replace('readonly on?: unknown', 'readonly on?: unknown\n  readonly other?: unknown')
   const sharedCellTables = miniGraphTables.replace(
     "calls: { holds: 'entries', built: true },",
     "calls: { holds: 'entries', built: true },\n  other: { holds: 'entry', built: true },",
@@ -2500,6 +2561,8 @@ test('forbidden grid cell, undefined cell, shared cell without differs, duplicat
 
 test('local state builder const and net.define() builders are counted by syntax tree', () => {
   const aliasedExemplar = `
+import { defineNet, state } from '../door/index.ts'
+const net = defineNet()
 const build = state()
 export const a = build({
   on: { GO: () => {} },
@@ -2509,7 +2572,226 @@ export const b = net.define('x')()({
   run: (r) => r({ work: () => 1 }),
   answers: { A: (_a, scope) => scope.forward('peer') },
 })
-export const run = async () => {}
+export const run = async () => void [a, b]
 `
   deepStrictEqual(checkTree({ 'exemplars/one.ts': aliasedExemplar }), [])
+})
+
+test('E-2: dead/unreachable state definitions, type-only references, and mismatched ledger case names fail', () => {
+  // Dead export `neverStarted` is not reachable from the wired `run` export
+  const deadState = `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const neverStarted = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void live
+`
+  const deadProblems = checkTree({ 'exemplars/one.ts': deadState })
+  ok(
+    deadProblems.some((p) => p.includes("form 'run': no wired exemplar declares it")),
+    deadProblems.join('; '),
+  )
+
+  // Type-only reference (`typeof neverStarted`) inside `run` does not make `neverStarted` reachable at run time
+  const typeOnlyRef = `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const neverStarted = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => {
+  type T = typeof neverStarted
+  void (live as unknown as T)
+}
+`
+  const typeOnlyProblems = checkTree({ 'exemplars/one.ts': typeOnlyRef })
+  ok(
+    typeOnlyProblems.some((p) => p.includes("form 'run': no wired exemplar declares it")),
+    typeOnlyProblems.join('; '),
+  )
+
+  // Mismatched running case name fails naming the form and case
+  const wrongCase = checkTree({}, { ...miniForms, run: { ...miniForms.run, case: 'does not exist' } })
+  ok(
+    wrongCase.some((p) =>
+      p.includes("form 'run': named case 'does not exist' does not match any wired entry for 'one.ts'"),
+    ),
+    wrongCase.join('; '),
+  )
+
+  // State in one.ts unused by one.ts's own `run` (even if imported by two.ts's `run`) does not satisfy one.ts's `case`
+  const crossFile = checkTree({
+    'exemplars/index.ts': `
+import { run as one } from './one.ts'
+import { run as two } from './two.ts'
+export const exemplars = [{ name: 'one', run: one }, { name: 'two', run: two }]
+`,
+    'exemplars/one.ts': `
+import { state } from '../door/index.ts'
+export const live = state()({
+  on: { GO: () => {} },
+  calls: ({ single }) => ({ c: single({ work: () => 1 }) }),
+  answers: { A: (_a, { forward }) => forward('peer') },
+})
+export const borrowedByTwo = state()({
+  run: (r) => r({ work: () => 1 }),
+})
+export const run = async () => void live
+`,
+    'exemplars/two.ts': `
+import { borrowedByTwo } from './one.ts'
+export const run = async () => void borrowedByTwo
+`,
+  })
+  ok(
+    crossFile.some((p) => p.includes("form 'run': named case 'one' does not reach a declaration of 'run'")),
+    crossFile.join('; '),
+  )
+})
+
+test('E-3: keys intersected onto state()/NetDefiner, new verbs on Scope/WorkGiven, new entry options, and un-refused invariants fail', () => {
+  // Key intersected directly onto `state()` parameter
+  const stateParamSneaky = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D & { readonly sneaky?: () => void }) => def',
+    ),
+  })
+  ok(
+    stateParamSneaky.some((p) => p.includes("door form 'sneaky' (on state()/NetDefiner in door/index.ts) has no row")),
+    stateParamSneaky.join('; '),
+  )
+
+  // Conditional helper intersected onto `state()` parameter whose branch does not fire on FullShape
+  const stateParamCondSneaky = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'type SecretCheck<S> = S extends { readonly __hidden: true } ? { readonly sneaky?: () => void } : unknown\nexport const state = <S = {}>() => <D extends Typed<S>>(def: D & SecretCheck<S>) => def',
+    ),
+  })
+  ok(
+    stateParamCondSneaky.some((p) =>
+      p.includes("door form 'sneaky' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    stateParamCondSneaky.join('; '),
+  )
+
+  // Key intersected onto `NetDefiner` parameter
+  const netDefinerSneaky = checkTree({
+    'door/index.ts': `${miniDoor}\nexport type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }\nexport interface NetDefiner<N extends Net, S> { <D extends Typed<S>>(def: D & { readonly sneaky?: () => void }): D }\n`,
+  })
+  ok(
+    netDefinerSneaky.some((p) => p.includes("door form 'sneaky' (on state()/NetDefiner in door/index.ts) has no row")),
+    netDefinerSneaky.join('; '),
+  )
+
+  // New verb on Scope (`readonly spawn: (what: string) => void`)
+  const scopeVerb = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly raise: () => void',
+      'readonly raise: () => void\n  readonly spawn: (what: string) => void',
+    ),
+  })
+  ok(
+    scopeVerb.some((p) => p.includes("door scope 'Scope' in door/index.ts has unledgered member 'spawn'")),
+    scopeVerb.join('; '),
+  )
+
+  // New verb on WorkGiven (`readonly fork: () => void`)
+  const workScopeVerb = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'readonly defer: (fn: () => unknown) => () => void',
+      'readonly defer: (fn: () => unknown) => () => void\n  readonly fork: () => void',
+    ),
+  })
+  ok(
+    workScopeVerb.some((p) => p.includes("door scope 'WorkGiven' in door/index.ts has unledgered member 'fork'")),
+    workScopeVerb.join('; '),
+  )
+
+  // New option inside an existing form's entry (`run` and `calls`, inline and conditional)
+  const newRunOption = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown; readonly retry?: number }) => Built<'run'>) => unknown",
+    ),
+  })
+  ok(
+    newRunOption.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'retry'")),
+    newRunOption.join('; '),
+  )
+
+  const newCallsCondOption = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>",
+      "readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown } & (S extends { extra: true } ? { readonly priority?: number } : {})) => Built<'call single'>",
+    ),
+  })
+  ok(
+    newCallsCondOption.some((p) =>
+      p.includes("form 'calls' in door/index.ts accepts unledgered entry option 'priority'"),
+    ),
+    newCallsCondOption.join('; '),
+  )
+
+  // E-5: un-refusing `invariants` fails naming `invariants`
+  const unrefusedInvariants = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly invariants?: Refused<'no invariants'>",
+      'readonly invariants?: () => void',
+    ),
+  })
+  ok(
+    unrefusedInvariants.some((p) => p.includes("door form 'invariants' (on Typed in door/index.ts) has no row")),
+    unrefusedInvariants.join('; '),
+  )
+})
+
+test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
+  // Fake object `{ state: () => (x: unknown) => x }`
+  const fakeBuilder = `
+const fake = { state: () => (x: unknown) => x }
+export const s = fake.state()({
+  on: { GO: () => {} },
+  calls: ({ single }: { single: (o: unknown) => unknown }) => ({ c: single({ work: () => 1 }) }),
+  run: (r: (o: unknown) => unknown) => r({ work: () => 1 }),
+  answers: { A: (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer') },
+})
+export const run = async () => void s
+`
+  const fakeProblems = checkTree({ 'exemplars/one.ts': fakeBuilder })
+  for (const form of ['on', 'run', 'calls', 'forward']) {
+    ok(
+      fakeProblems.some((p) => p.includes(`form '${form}': no wired exemplar declares it`)),
+      `${form}: ${fakeProblems.join('; ')}`,
+    )
+  }
+
+  // Locally shadowed `function state()` instead of door/index.ts's `state`
+  const shadowedState = `
+function state() { return (x: unknown) => x }
+export const s = state()({
+  on: { GO: () => {} },
+  calls: ({ single }: { single: (o: unknown) => unknown }) => ({ c: single({ work: () => 1 }) }),
+  run: (r: (o: unknown) => unknown) => r({ work: () => 1 }),
+  answers: { A: (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer') },
+})
+export const run = async () => void s
+`
+  const shadowProblems = checkTree({ 'exemplars/one.ts': shadowedState })
+  for (const form of ['on', 'run', 'calls', 'forward']) {
+    ok(
+      shadowProblems.some((p) => p.includes(`form '${form}': no wired exemplar declares it`)),
+      `${form}: ${shadowProblems.join('; ')}`,
+    )
+  }
 })

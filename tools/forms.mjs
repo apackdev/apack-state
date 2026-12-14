@@ -23,11 +23,47 @@ const FORBIDDEN_CELLS = new Map([
 const STRUCTURAL_KEYS = new Set(['data', 'initial', 'states'])
 // AnswerScope helpers that construct an outcome rather than declaring an answer form
 const ANSWER_SCOPE_HELPERS = new Set(['refuse'])
+// Diagnostic refusal-sentinel type aliases used as mapped-type keys in `state()` / `NetDefiner` intersections
+const REFUSAL_SENTINEL_ALIASES = new Set(['NoArgs', 'UntoldFix'])
+
+const BASE_SCOPE_MEMBERS = [
+  'ref',
+  'at',
+  'data',
+  'snapshot',
+  'now',
+  'read',
+  'raise',
+  'tell',
+  'report',
+  'child',
+  'call',
+  'cancel',
+  'arm',
+  'disarm',
+  'reload',
+]
+
+/** Every member each door scope hands out, checked against `door/index.ts` so no new verb slips onto any scope. */
+export const SCOPE_MEMBERS = {
+  Scope: [...BASE_SCOPE_MEMBERS],
+  Keyed: [...BASE_SCOPE_MEMBERS, 'key'],
+  CallScope: [...BASE_SCOPE_MEMBERS, 'key', 'input'],
+  CallFrom: ['data', 'child', 'key', 'input'],
+  AnswerScope: [...BASE_SCOPE_MEMBERS, 'refuse', 'forward'],
+  AnswerDoneScope: [...BASE_SCOPE_MEMBERS, 'refuse', 'forward', 'args', 'input'],
+  WorkGiven: ['signal', 'ask', 'defer', 'defect', 'progress'],
+  HoldScope: ['signal', 'report'],
+}
 
 /**
  * Every form the door accepts.
- * - `kind`: `'key'` on `Typed` in `door/index.ts`, or `'call'` on `AnswerScope`.
- * - `exemplar`: an exemplar file wired into `export const exemplars` in `exemplars/index.ts` that declares the form.
+ * - `kind`: `'key'` on `Typed` / `state()` in `door/index.ts`, or `'call'` on `AnswerScope`.
+ * - `exemplar`: an exemplar file wired into `export const exemplars` in `exemplars/index.ts` whose `run` reaches it.
+ * - `case`: the exact wired exemplar test name in `exemplars/index.ts` (run on both `reference` and `core`) that
+ *   exercises this form.
+ * - `options`: every entry option key accepted by this form's builder (`null` for non-entry forms), derived from
+ *   `door/index.ts` so no new option slips inside an existing form.
  * - `cell`: `null` for an in-system form (not declared outside the state), or one or more `{ exists, owes }` grid
  *   cells from `GRID`.
  * - `differs`: required for every pair of forms sharing a cell, naming how this form differs from each cell-mate.
@@ -38,6 +74,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Handles events sent to the state from outside or from peers and siblings',
     exemplar: 'listing.ts',
+    case: 'a read that a newer one replaces, with no handler cancelling it',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'walks handler bodies for moves, tells, raises, arms, calls and reports' },
   },
@@ -45,6 +83,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Handles events the state raised itself or received from its holds and children',
     exemplar: 'open-files.ts',
+    case: 'a watcher held for as long as its state runs, reporting what changes',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'walks internal handler bodies as step handlers' },
   },
@@ -52,6 +92,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Answers asks sent to the state, as a synchronous step or two-phase prepare/work/done',
     exemplar: 'library.ts',
+    case: 'apack library answers declared over DB and disk without commit callbacks',
+    options: ['prepare', 'work', 'done'],
     cell: { exists: 'when asked', owes: 'write: owed' },
     graph: { reads: true, note: 'walks synchronous answer steps and two-phase prepare/done steps' },
   },
@@ -59,13 +101,19 @@ export const FORMS = {
     kind: 'key',
     is: 'Runs as a step when the state is entered, inside the entering move',
     exemplar: 'flow-runs.ts',
+    case: 'flows run one at a time from a queue, each followed and locked while it runs',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'walks entry step for moves, raises, tells, arms and calls' },
   },
   exit: {
     kind: 'key',
+    // Replaces all 15 ENTITY_OPEN_FINISHED leave-reports in apack's entity-opening.ts (1b6afd4107):
+    // lines 144, 148, 153, 162, 177, 183, 189, 196, 204, 217, 224, 247, 255, 277, 301.
     is: 'Runs as a step when the state is left, inside the leaving move',
     exemplar: 'entity-opening.ts',
+    case: 'apack entity opening reporting finish once through exit on every way out',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'walks exit step for tells, raises, reports and cancels' },
   },
@@ -73,6 +121,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Acquires an external resource while the state is active and releases it when left',
     exemplar: 'open-files.ts',
+    case: 'a watcher held for as long as its state runs, reporting what changes',
+    options: ['args', 'acquire', 'release', 'acquired', 'failed'],
     cell: { exists: 'while active', owes: 'hold: acquire and release' },
     graph: { reads: true, note: 'walks acquired/failed steps and report calls from acquire' },
   },
@@ -80,6 +130,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Reconciled read work launched from data fields (or once without from), re-run on input change, reload or interval',
     exemplar: 'surface-data.ts',
+    case: 'a surface loading what it shows by asking the state that holds it',
+    options: ['from', 'each', 'args', 'work', 'done', 'progress', 'every', 'concurrency'],
     cell: [
       { exists: 'while a field asks, per key', owes: 'read: may drop' },
       { exists: 'while active', owes: 'read: may drop' },
@@ -95,6 +147,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Subscribes to a named store or peer view while active and delivers each pushed update',
     exemplar: 'actions.ts',
+    case: 'apack actions surface following list and detail views across filter, edit and remote delete',
+    options: ['from', 'each', 'args', 'feature', 'view', 'updated'],
     cell: { exists: 'while a field asks, per key', owes: 'read: may drop' },
     differs: {
       loads:
@@ -106,6 +160,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Standing read work launched once when the state is entered and aborted when left',
     exemplar: 'listing.ts',
+    case: 'a read that a newer one replaces, with no handler cancelling it',
+    options: ['args', 'work', 'progress', 'done'],
     cell: { exists: 'while active', owes: 'read: may drop' },
     differs: {
       loads:
@@ -117,6 +173,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Owed work owned by a state that cannot be left until its work settles and done runs',
     exemplar: 'transaction.ts',
+    case: 'a write of a state’s own, with the next one postponed and none cancelled',
+    options: ['args', 'work', 'progress', 'done'],
     cell: { exists: 'while active', owes: 'write: owed' },
     graph: { reads: true, note: 'walks args, work asks, and done/progress steps' },
   },
@@ -124,6 +182,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Named external work launched imperatively by handlers via call and cancelled via cancel',
     exemplar: 'staging.ts',
+    case: 'a call for each file, one at a time, and a call that a newer one replaces',
+    options: ['whenPending', 'concurrency', 'args', 'work', 'progress', 'done'],
     cell: { exists: 'when called', owes: 'read: may drop' },
     differs: {
       arms: 'calls launches external async work or asks; arms schedules a clock timer owned by the state',
@@ -134,6 +194,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Named clock timers armed and disarmed by handlers, firing expired when due',
     exemplar: 'staging.ts',
+    case: 'a call for each file, one at a time, and a call that a newer one replaces',
+    options: ['after', 'whenArmed', 'expired'],
     cell: { exists: 'when called', owes: 'read: may drop' },
     differs: {
       calls: 'arms waits on the host clock with no external work; calls launches external async work',
@@ -144,6 +206,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Holds named events or asks queued unhandled while the state is active',
     exemplar: 'transaction.ts',
+    case: 'a write of a state’s own, with the next one postponed and none cancelled',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'reads postponed event/ask names to track deferred handling' },
   },
@@ -151,6 +215,8 @@ export const FORMS = {
     kind: 'key',
     is: 'Reconciles owned child states (single or per-key) from state data fields',
     exemplar: 'tabs.ts',
+    case: 'a state for each open file, started and stopped by the list of them',
+    options: ['from', 'each', 'state', 'args'],
     cell: { exists: 'while a field asks, per key', owes: 'state' },
     graph: { reads: true, note: 'reads started child state definitions and connects child reports/tells' },
   },
@@ -158,6 +224,8 @@ export const FORMS = {
     kind: 'call',
     is: 'Answers an ask by forwarding it as plain data to a peer or child state',
     exemplar: 'forwarding.ts',
+    case: 'an editor that saves each note after a pause, and passes on what it is asked to the system it names bare',
+    options: null,
     cell: null,
     graph: { reads: true, note: 'tracks forwarded ask targets and dynamic target uncertainty in graph/analyse.ts' },
   },
@@ -187,79 +255,182 @@ const isNonFormCheckedType = (type) => {
   return false
 }
 
-const buildDoorProbeSource = (exportsFound, typedParamCount, answerScopeParamCount, scopeParamCount) => {
-  const imports = ['Typed', 'AnswerScope']
-  if (exportsFound.has('Scope')) imports.push('Scope')
-  if (exportsFound.has('State')) imports.push('State')
-  if (exportsFound.has('Shape')) imports.push('Shape')
-  if (exportsFound.has('Asks')) imports.push('Asks')
+const isSymbolPropName = (name) => name.startsWith('__@')
+
+const buildDoorProbeSource = (exportsFound, declInfo) => {
+  const typeImports = ['Typed', 'AnswerScope']
+  for (const name of [
+    'Scope',
+    'Keyed',
+    'CallScope',
+    'CallFrom',
+    'WorkGiven',
+    'NetDefiner',
+    'Net',
+    'State',
+    'Shape',
+    'Asks',
+  ]) {
+    if (exportsFound.has(name)) typeImports.push(name)
+  }
+  const hasStateValue = declInfo.stateDecl !== undefined
 
   const childType =
     exportsFound.has('State') && exportsFound.has('Shape') && exportsFound.has('Asks')
       ? 'State<Shape, { readonly type: string }, Asks>'
       : 'unknown'
   const lines = [
-    `import type { ${imports.join(', ')} } from './door/index.ts'`,
+    `import type { ${typeImports.join(', ')} } from './door/index.ts'`,
+    ...(hasStateValue ? [`import { state as __doorState } from './door/index.ts'`] : []),
     `type Child = ${childType}`,
     `type FullShape = {`,
-    `  data: { n: number }`,
+    `  data: { n: number; ks: readonly string[] }`,
     `  initial: 'a'`,
     `  states: { a: {} }`,
     `  starts: { k: Child }`,
-    `  calls: { c: 'single' }`,
+    `  calls: { c: { each: number } }`,
     `  arms: { t: 'single' }`,
-    `  loads: { l: 'single' }`,
+    `  loads: { l: 'each' }`,
+    `  progress: string`,
+    `}`,
+    `type AskQ = { args: { x: number }; answer: number; progress: string }`,
+    `type FullAsks = { Q: AskQ }`,
+    `type FullNet = {`,
+    `  here: { h: { events: { type: 'E' }; asks: FullAsks } }`,
+    `  peers: { p: { events: { type: 'E' }; asks: FullAsks } }`,
+    `  views: { f: { v: { args: { x: number }; rows: readonly number[] } } }`,
     `}`,
   ]
   const typedArgs =
-    typedParamCount === 0
+    declInfo.typedParamCount === 0
       ? ''
-      : typedParamCount === 1
+      : declInfo.typedParamCount === 1
         ? '<FullShape>'
-        : `<${['FullShape', "''", 'FullShape', "{ type: 'E' }", '{ Q: { answer: number } }', "{ type: 'I' }"].slice(0, typedParamCount).join(', ')}>`
+        : `<${['FullShape', "''", 'FullShape', "{ type: 'E' }", 'FullAsks', "{ type: 'I' }"].slice(0, declInfo.typedParamCount).join(', ')}>`
   lines.push(`export type __FullTyped = Typed${typedArgs}`)
 
+  if (hasStateValue) {
+    const stateArgs =
+      declInfo.stateOuterParamCount === 0
+        ? ''
+        : `<${['FullShape', "{ type: 'E' }", 'FullAsks', "{ type: 'I' }"].slice(0, declInfo.stateOuterParamCount).join(', ')}>`
+    if (declInfo.stateCurried) {
+      lines.push(`type __StateDefiner = ReturnType<typeof __doorState${stateArgs}>`)
+      lines.push(`export type __StateDef = Parameters<__StateDefiner>[0]`)
+    } else {
+      lines.push(`export type __StateDef = Parameters<typeof __doorState${stateArgs}>[0]`)
+    }
+  }
+
+  if (exportsFound.has('NetDefiner') && exportsFound.has('Net')) {
+    const netArgs =
+      declInfo.netDefinerParamCount === 0
+        ? ''
+        : `<${['FullNet', 'FullShape', "{ type: 'E' }", 'FullAsks', "{ type: 'I' }"].slice(0, declInfo.netDefinerParamCount).join(', ')}>`
+    lines.push(`export type __NetDef = Parameters<NetDefiner${netArgs}>[0]`)
+  }
+
   const answerArgs =
-    answerScopeParamCount === 0
+    declInfo.answerScopeParamCount === 0
       ? ''
-      : `<${['FullShape', "''", "{ type: 'E' }", "{ type: 'I' }", '{ answer: number }', "'Q'"].slice(0, answerScopeParamCount).join(', ')}>`
+      : `<${['FullShape', "''", "{ type: 'E' }", "{ type: 'I' }", 'AskQ', "'Q'"].slice(0, declInfo.answerScopeParamCount).join(', ')}>`
   lines.push(`export type __AnswerScope = AnswerScope${answerArgs}`)
 
   if (exportsFound.has('Scope')) {
     const scopeArgs =
-      scopeParamCount === 0
+      declInfo.scopeParamCount === 0
         ? ''
-        : `<${['FullShape', "''", "{ type: 'E' }", "{ type: 'I' }"].slice(0, scopeParamCount).join(', ')}>`
+        : `<${['FullShape', "''", "{ type: 'E' }", "{ type: 'I' }"].slice(0, declInfo.scopeParamCount).join(', ')}>`
     lines.push(`export type __BaseScope = Scope${scopeArgs}`)
+  }
+  if (exportsFound.has('Keyed')) {
+    const keyedArgs =
+      declInfo.keyedParamCount === 0
+        ? ''
+        : `<${['FullShape', "''", "{ type: 'E' }", "{ type: 'I' }", 'string'].slice(0, declInfo.keyedParamCount).join(', ')}>`
+    lines.push(`export type __KeyedScope = Keyed${keyedArgs}`)
+  }
+  if (exportsFound.has('CallScope')) {
+    const callScopeArgs =
+      declInfo.callScopeParamCount === 0
+        ? ''
+        : `<${['FullShape', "''", "{ type: 'E' }", "{ type: 'I' }", "'each'", 'number'].slice(0, declInfo.callScopeParamCount).join(', ')}>`
+    lines.push(`export type __CallScope = CallScope${callScopeArgs}`)
+  }
+  if (exportsFound.has('CallFrom')) {
+    const callFromArgs =
+      declInfo.callFromParamCount === 0
+        ? ''
+        : `<${['FullShape', "''", "'each'", 'number'].slice(0, declInfo.callFromParamCount).join(', ')}>`
+    lines.push(`export type __CallFrom = CallFrom${callFromArgs}`)
+  }
+  if (exportsFound.has('WorkGiven')) {
+    const workGivenArgs =
+      declInfo.workGivenParamCount === 0
+        ? ''
+        : exportsFound.has('Net')
+          ? `<${['string', 'FullNet'].slice(0, declInfo.workGivenParamCount).join(', ')}>`
+          : `<${['string'].slice(0, declInfo.workGivenParamCount).join(', ')}>`
+    lines.push(`export type __WorkGiven = WorkGiven${workGivenArgs}`)
   }
   return `${lines.join('\n')}\n`
 }
 
+const findStateDefParam = (stmt) => {
+  if (ts.isFunctionDeclaration(stmt)) {
+    const inner = stmt.body?.statements.find((s) => ts.isReturnStatement(s))?.expression
+    const fn = inner !== undefined ? unwrapExpr(inner) : undefined
+    if (fn !== undefined && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
+      return { outer: stmt, inner: fn, curried: true, param: fn.parameters[0] }
+    }
+    return { outer: stmt, inner: stmt, curried: false, param: stmt.parameters[0] }
+  }
+  if (ts.isVariableStatement(stmt)) {
+    for (const d of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(d.name) || d.name.text !== 'state' || d.initializer === undefined) continue
+      const outer = unwrapExpr(d.initializer)
+      if (outer === undefined || (!ts.isArrowFunction(outer) && !ts.isFunctionExpression(outer))) continue
+      const bodyExpr = ts.isBlock(outer.body)
+        ? outer.body.statements.find((s) => ts.isReturnStatement(s))?.expression
+        : outer.body
+      const inner = bodyExpr !== undefined ? unwrapExpr(bodyExpr) : undefined
+      if (inner !== undefined && (ts.isArrowFunction(inner) || ts.isFunctionExpression(inner))) {
+        return { outer, inner, curried: true, param: inner.parameters[0] }
+      }
+      return { outer, inner: outer, curried: false, param: outer.parameters[0] }
+    }
+  }
+  return undefined
+}
+
 /**
- * Derives the door's accepted forms directly from `door/index.ts` using both:
- * 1. The TypeScript 6 type checker on an in-memory probe instantiating `Typed`, `AnswerScope`, and `Scope` — resolving
- *    utility types (`Partial`, `Readonly`, `Record`), mapped types, string-literal keys, generic aliases, imported
- *    types, intersections, and interface heritage (`extends`).
- * 2. A syntactic walk of `Typed`'s conditional branches so even a new conditional key whose true branch does not match
- *    `FullShape` is caught.
+ * Derives the door's accepted forms, scope members, and entry options directly from `door/index.ts` using both:
+ * 1. The TypeScript 6 type checker on an in-memory probe instantiating `Typed`, `state()`, `NetDefiner`, and every
+ *    door scope — resolving utility types (`Partial`, `Readonly`, `Record`), mapped types, string-literal keys,
+ *    generic aliases, imported types, intersections, and interface heritage (`extends`).
+ * 2. A syntactic walk of conditional branches on `Typed`, `state()` / `NetDefiner` `def` parameters, every scope,
+ *    and every entry builder parameter so even a conditional key/verb/option that does not fire on `FullShape` is caught.
  */
 export function doorForms(root) {
   const file = path.join(root, 'door', 'index.ts')
   if (!fs.existsSync(file)) return { error: 'door/index.ts not found', keys: new Set(), calls: new Set() }
   const src = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true)
   const exportsFound = new Set()
-  let typedDecl
-  let answerScopeDecl
-  let scopeDecl
+  const declsByName = new Map()
+  let stateInfo
   for (const stmt of src.statements) {
     const exported = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false
     if (ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)) {
       if (exported) exportsFound.add(stmt.name.text)
-      if (stmt.name.text === 'Typed') typedDecl = stmt
-      if (stmt.name.text === 'AnswerScope') answerScopeDecl = stmt
-      if (stmt.name.text === 'Scope') scopeDecl = stmt
+      declsByName.set(stmt.name.text, stmt)
+    } else if (exported) {
+      const found = findStateDefParam(stmt)
+      if (found !== undefined) stateInfo = found
     }
   }
+  const typedDecl = declsByName.get('Typed')
+  const answerScopeDecl = declsByName.get('AnswerScope')
+  const scopeDecl = declsByName.get('Scope')
   if (typedDecl === undefined) {
     return { error: 'door/index.ts declares no Typed type', keys: new Set(), calls: new Set() }
   }
@@ -269,15 +440,24 @@ export function doorForms(root) {
 
   const keys = new Set()
   const calls = new Set()
+  const scopes = {}
+  const entryOptions = new Map()
 
   // 1. Type-checker extraction via an in-memory probe file (resolves all TS type constructs)
   const probeFile = path.resolve(root, '__forms_probe__.ts')
-  const probeText = buildDoorProbeSource(
-    exportsFound,
-    typedDecl.typeParameters?.length ?? 0,
-    answerScopeDecl.typeParameters?.length ?? 0,
-    scopeDecl?.typeParameters?.length ?? 0,
-  )
+  const probeText = buildDoorProbeSource(exportsFound, {
+    typedParamCount: typedDecl.typeParameters?.length ?? 0,
+    answerScopeParamCount: answerScopeDecl.typeParameters?.length ?? 0,
+    scopeParamCount: scopeDecl?.typeParameters?.length ?? 0,
+    keyedParamCount: declsByName.get('Keyed')?.typeParameters?.length ?? 0,
+    callScopeParamCount: declsByName.get('CallScope')?.typeParameters?.length ?? 0,
+    callFromParamCount: declsByName.get('CallFrom')?.typeParameters?.length ?? 0,
+    workGivenParamCount: declsByName.get('WorkGiven')?.typeParameters?.length ?? 0,
+    netDefinerParamCount: declsByName.get('NetDefiner')?.typeParameters?.length ?? 0,
+    stateDecl: stateInfo,
+    stateOuterParamCount: stateInfo?.outer.typeParameters?.length ?? 0,
+    stateCurried: stateInfo?.curried ?? false,
+  })
   const compilerOptions = {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.NodeNext,
@@ -317,13 +497,38 @@ export function doorForms(root) {
     return sym !== undefined ? checker.getDeclaredTypeOfSymbol(sym) : undefined
   }
 
+  // Collect exact string values of refusal-sentinel key aliases (`NoArgs`, `UntoldFix`) declared in door/index.ts
+  const doorSource = program.getSourceFile(path.resolve(file))
+  const refusalSentinelKeys = new Set()
+  const programDecls = new Map()
+  let programStateInfo
+  if (doorSource !== undefined) {
+    for (const stmt of doorSource.statements) {
+      if (ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)) {
+        programDecls.set(stmt.name.text, stmt)
+        if (
+          ts.isTypeAliasDeclaration(stmt) &&
+          REFUSAL_SENTINEL_ALIASES.has(stmt.name.text) &&
+          ts.isLiteralTypeNode(stmt.type) &&
+          ts.isStringLiteral(stmt.type.literal)
+        ) {
+          refusalSentinelKeys.add(stmt.type.literal.text)
+        }
+      } else if (stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+        const found = findStateDefParam(stmt)
+        if (found !== undefined) programStateInfo = found
+      }
+    }
+  }
+  const excludedStateKeys = new Set([...STRUCTURAL_KEYS, ...refusalSentinelKeys])
+
   const addCheckedKeys = (type, targetSet, excludedNames, includeNonForm = false) => {
     if (type === undefined) return
     if (type.isUnionOrIntersection()) {
       for (const part of type.types) addCheckedKeys(part, targetSet, excludedNames, includeNonForm)
     }
     for (const prop of type.getProperties()) {
-      if (excludedNames.has(prop.name)) continue
+      if (isSymbolPropName(prop.name) || excludedNames.has(prop.name)) continue
       if (!includeNonForm) {
         const propType = checker.getTypeOfSymbol(prop)
         if (isNonFormCheckedType(propType)) continue
@@ -333,32 +538,45 @@ export function doorForms(root) {
   }
 
   const fullTyped = exportedType('__FullTyped')
-  addCheckedKeys(fullTyped, keys, STRUCTURAL_KEYS)
+  const stateDefType = exportedType('__StateDef')
+  const netDefType = exportedType('__NetDef')
+  const typedKeys = new Set()
+  addCheckedKeys(fullTyped, typedKeys, excludedStateKeys)
+  for (const k of typedKeys) keys.add(k)
+  addCheckedKeys(stateDefType, keys, excludedStateKeys)
+  addCheckedKeys(netDefType, keys, excludedStateKeys)
 
   const answerScopeType = exportedType('__AnswerScope')
   const baseScopeType = exportedType('__BaseScope')
-  const baseScopeNames = new Set(baseScopeType !== undefined ? baseScopeType.getProperties().map((p) => p.name) : [])
+  const baseScopeNames = new Set(
+    baseScopeType !== undefined
+      ? baseScopeType
+          .getProperties()
+          .map((p) => p.name)
+          .filter((n) => !isSymbolPropName(n))
+      : [],
+  )
   const answerScopeExcluded = new Set([...baseScopeNames, ...ANSWER_SCOPE_HELPERS])
   addCheckedKeys(answerScopeType, calls, answerScopeExcluded)
 
-  // 2. AST + type-checker walk of Typed's and AnswerScope's conditional/utility/mapped branches in program's
-  //    door/index.ts (catches conditional keys/calls whose true branch does not fire on FullShape, including
-  //    Partial/Readonly/Required/Omit/Pick/Record/mapped/generic/imported types)
-  const doorSource = program.getSourceFile(path.resolve(file))
-  let programTypedDecl
-  let programAnswerScopeDecl
-  if (doorSource !== undefined) {
-    for (const stmt of doorSource.statements) {
-      if ((ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)) && stmt.name.text === 'Typed') {
-        programTypedDecl = stmt
-      } else if (
-        (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) &&
-        stmt.name.text === 'AnswerScope'
-      ) {
-        programAnswerScopeDecl = stmt
-      }
-    }
+  // Collect every door scope's members from the checker
+  const scopeExports = [
+    ['Scope', baseScopeType],
+    ['Keyed', exportedType('__KeyedScope')],
+    ['CallScope', exportedType('__CallScope')],
+    ['CallFrom', exportedType('__CallFrom')],
+    ['AnswerScope', answerScopeType],
+    ['WorkGiven', exportedType('__WorkGiven')],
+  ]
+  for (const [scopeName, scopeType] of scopeExports) {
+    if (scopeType === undefined) continue
+    scopes[scopeName] = new Set()
+    addCheckedKeys(scopeType, scopes[scopeName], new Set())
   }
+
+  // 2. AST + type-checker walk of conditional/utility/mapped branches in program's door/index.ts
+  const programTypedDecl = programDecls.get('Typed')
+  const programAnswerScopeDecl = programDecls.get('AnswerScope')
 
   /** Whether a type AST subtree references any type parameter bound in `typeEnv` or free outside `node`. */
   const usesTypeEnv = (node, typeEnv) => {
@@ -1494,19 +1712,201 @@ export function doorForms(root) {
   if (programTypedDecl !== undefined) {
     collectAst(
       ts.isTypeAliasDeclaration(programTypedDecl) ? programTypedDecl.type : programTypedDecl,
-      keys,
-      STRUCTURAL_KEYS,
+      typedKeys,
+      excludedStateKeys,
     )
+    for (const k of typedKeys) keys.add(k)
   }
+  if (programStateInfo?.param?.type !== undefined) {
+    collectAst(programStateInfo.param.type, keys, excludedStateKeys)
+  }
+  const programNetDefinerShape = programDecls.get('NetDefinerShape') ?? programDecls.get('NetDefiner')
+  if (programNetDefinerShape !== undefined && ts.isInterfaceDeclaration(programNetDefinerShape)) {
+    for (const member of programNetDefinerShape.members) {
+      if (ts.isCallSignatureDeclaration(member) && member.parameters[0]?.type !== undefined) {
+        collectAst(member.parameters[0].type, keys, excludedStateKeys)
+      }
+    }
+  }
+
+  // AST-walk every door scope so conditional scope members are caught too
+  for (const scopeName of ['Scope', 'Keyed', 'CallScope', 'CallFrom', 'AnswerScope', 'WorkGiven']) {
+    const decl = programDecls.get(scopeName)
+    if (decl === undefined) continue
+    scopes[scopeName] ??= new Set()
+    collectAst(ts.isTypeAliasDeclaration(decl) ? decl.type : decl, scopes[scopeName], new Set())
+  }
+  // Recompute AnswerScope-only calls from both checker and AST-walked Scope
+  const allBaseScopeNames = new Set([...baseScopeNames, ...(scopes.Scope ?? [])])
+  const fullAnswerScopeExcluded = new Set([...allBaseScopeNames, ...ANSWER_SCOPE_HELPERS])
   if (programAnswerScopeDecl !== undefined) {
     collectAst(
       ts.isTypeAliasDeclaration(programAnswerScopeDecl) ? programAnswerScopeDecl.type : programAnswerScopeDecl,
       calls,
-      answerScopeExcluded,
+      fullAnswerScopeExcluded,
     )
   }
+  for (const baseName of allBaseScopeNames) calls.delete(baseName)
 
-  return { keys, calls }
+  // Extract HoldScope (2nd parameter of HoldOptions['acquire'] and ShortHold) and AnswerDoneScope (2nd parameter of Phases/DirectPhases['done'])
+  const collectSecondParamScope = (fnType, targetSet) => {
+    if (fnType === undefined) return
+    if (fnType.isUnionOrIntersection()) {
+      for (const part of fnType.types) collectSecondParamScope(part, targetSet)
+      return
+    }
+    for (const sig of fnType.getCallSignatures()) {
+      const scopeParam = sig.parameters[1]
+      if (scopeParam === undefined) continue
+      addCheckedKeys(checker.getTypeOfSymbol(scopeParam), targetSet, new Set())
+      if (
+        scopeParam.valueDeclaration !== undefined &&
+        ts.isParameter(scopeParam.valueDeclaration) &&
+        scopeParam.valueDeclaration.type !== undefined
+      ) {
+        collectAst(scopeParam.valueDeclaration.type, targetSet, new Set())
+      }
+    }
+  }
+  const collectSecondParamFromAst = (node, targetSet) => {
+    if (node === undefined) return
+    if (ts.isParenthesizedTypeNode(node)) return collectSecondParamFromAst(node.type, targetSet)
+    if (ts.isFunctionTypeNode(node)) {
+      const params = node.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this'))
+      if (params[1]?.type !== undefined) collectAst(params[1].type, targetSet, new Set())
+    }
+  }
+
+  // 3. Extract entry options for every entry-bearing form from both __FullTyped and __NetDef (checker + AST)
+  const hasBuiltType = programDecls.has('Built')
+  const isBuiltReturn = (type, seen = new Set()) => {
+    if (type === undefined || seen.has(type)) return false
+    seen.add(type)
+    if (type.isUnionOrIntersection()) return type.types.some((part) => isBuiltReturn(part, seen))
+    const symName = type.symbol?.name ?? type.aliasSymbol?.name
+    if (
+      symName === 'Built' ||
+      symName === 'BuiltFor' ||
+      symName === 'BuiltStart' ||
+      symName === 'Called' ||
+      symName === 'ArmBuilt' ||
+      symName === 'TwoPhase'
+    ) {
+      return true
+    }
+    return type.getProperties().some((p) => p.name.startsWith('__@BUILT'))
+  }
+  const getPropsAcrossUnion = (type, propName, out = [], seen = new Set()) => {
+    if (type === undefined || seen.has(type)) return out
+    seen.add(type)
+    if (type.isUnionOrIntersection()) {
+      for (const part of type.types) getPropsAcrossUnion(part, propName, out, seen)
+      return out
+    }
+    const p = type.getProperty(propName)
+    if (p !== undefined) out.push(checker.getTypeOfSymbol(p))
+    return out
+  }
+  const collectCallSigs = (type, out = [], seen = new Set()) => {
+    if (type === undefined || seen.has(type)) return out
+    seen.add(type)
+    if (type.isUnionOrIntersection()) {
+      for (const part of type.types) collectCallSigs(part, out, seen)
+      return out
+    }
+    for (const sig of type.getCallSignatures()) out.push(sig)
+    return out
+  }
+  const collectOptionsFromFormType = (formName, propType, outSet, seenSigs) => {
+    if (propType === undefined) return
+    const outerSigs = collectCallSigs(propType)
+    for (const outerSig of outerSigs) {
+      const builderSym = outerSig.parameters[0]
+      if (builderSym === undefined) continue
+      const builderType = checker.getTypeOfSymbol(builderSym)
+      const directSigs = collectCallSigs(builderType)
+      const inspectBuilderSig = (bsig) => {
+        if (hasBuiltType && !isBuiltReturn(bsig.getReturnType())) return
+        if (!hasBuiltType && bsig.parameters.length === 0) return
+        if (bsig.declaration !== undefined && seenSigs.has(bsig.declaration)) return
+        if (bsig.declaration !== undefined) seenSigs.add(bsig.declaration)
+        const optParam = bsig.parameters[bsig.parameters.length - 1]
+        if (optParam === undefined) return
+        const optType = checker.getTypeOfSymbol(optParam)
+        addCheckedKeys(optType, outSet, new Set())
+        if (
+          optParam.valueDeclaration !== undefined &&
+          ts.isParameter(optParam.valueDeclaration) &&
+          optParam.valueDeclaration.type !== undefined
+        ) {
+          collectAst(optParam.valueDeclaration.type, outSet, new Set())
+        }
+        // Also harvest HoldScope and AnswerDoneScope from checked builder signatures
+        if (formName === 'holds') {
+          scopes.HoldScope ??= new Set()
+          collectSecondParamScope(optType, scopes.HoldScope)
+          for (const acqType of getPropsAcrossUnion(optType, 'acquire')) {
+            collectSecondParamScope(acqType, scopes.HoldScope)
+          }
+        } else if (formName === 'answers') {
+          for (const doneType of getPropsAcrossUnion(optType, 'done')) {
+            if (!isNonFormCheckedType(doneType)) {
+              scopes.AnswerDoneScope ??= new Set()
+              collectSecondParamScope(doneType, scopes.AnswerDoneScope)
+            }
+          }
+        }
+      }
+      if (directSigs.length > 0) {
+        for (const bsig of directSigs) inspectBuilderSig(bsig)
+      } else {
+        for (const subProp of builderType.getProperties()) {
+          if (isSymbolPropName(subProp.name)) continue
+          const subType = checker.getTypeOfSymbol(subProp)
+          for (const bsig of collectCallSigs(subType)) inspectBuilderSig(bsig)
+        }
+      }
+    }
+  }
+
+  for (const formName of keys) {
+    const outSet = new Set()
+    const seenSigs = new Set()
+    for (const rootType of [fullTyped, netDefType]) {
+      if (rootType === undefined) continue
+      const prop = rootType.getProperty(formName)
+      if (prop === undefined) continue
+      collectOptionsFromFormType(formName, checker.getTypeOfSymbol(prop), outSet, seenSigs)
+    }
+    if (outSet.size > 0) entryOptions.set(formName, outSet)
+  }
+
+  // AST-walk HoldOptions['acquire'], ShortHold, and Phases/DirectPhases['done'] for conditional scope members
+  const holdOptionsDecl = programDecls.get('HoldOptions')
+  if (holdOptionsDecl !== undefined && ts.isInterfaceDeclaration(holdOptionsDecl)) {
+    const acq = holdOptionsDecl.members.find((m) => ts.isPropertySignature(m) && propNameOf(m.name) === 'acquire')
+    if (acq !== undefined && ts.isPropertySignature(acq)) {
+      scopes.HoldScope ??= new Set()
+      collectSecondParamFromAst(acq.type, scopes.HoldScope)
+    }
+  }
+  const shortHoldDecl = programDecls.get('ShortHold')
+  if (shortHoldDecl !== undefined && ts.isTypeAliasDeclaration(shortHoldDecl)) {
+    scopes.HoldScope ??= new Set()
+    collectSecondParamFromAst(shortHoldDecl.type, scopes.HoldScope)
+  }
+  for (const phaseName of ['Phases', 'DirectPhases']) {
+    const decl = programDecls.get(phaseName)
+    if (decl !== undefined && ts.isInterfaceDeclaration(decl)) {
+      const done = decl.members.find((m) => ts.isPropertySignature(m) && propNameOf(m.name) === 'done')
+      if (done !== undefined && ts.isPropertySignature(done)) {
+        scopes.AnswerDoneScope ??= new Set()
+        collectSecondParamFromAst(done.type, scopes.AnswerDoneScope)
+      }
+    }
+  }
+
+  return { keys, typedKeys, calls, scopes, entryOptions }
 }
 
 /** Reads `STATE_KEYS` property names from `graph/tables.ts` by syntax tree. */
@@ -1604,6 +2004,7 @@ export function wiredExemplars(root) {
   }
 
   const wired = new Set()
+  const entries = []
   const visitedArrays = new Set()
   const collectBlockShadowNames = (stmts, into) => {
     for (const stmt of stmts) {
@@ -1616,8 +2017,8 @@ export function wiredExemplars(root) {
       }
     }
   }
-  const scanExpr = (node, shadowed = new Set()) => {
-    if (node === undefined || ts.isTypeNode(node)) return
+  const collectReferencedFiles = (node, shadowed = new Set(), into = new Set()) => {
+    if (node === undefined || ts.isTypeNode(node)) return into
     if (ts.isFunctionLike(node)) {
       const inner = new Set(shadowed)
       if (ts.isFunctionExpression(node) && node.name !== undefined && ts.isIdentifier(node.name)) {
@@ -1626,28 +2027,28 @@ export function wiredExemplars(root) {
       for (const p of node.parameters) {
         for (const b of boundNamesOf(p.name)) inner.add(b)
       }
-      scanExpr(node.body, inner)
-      return
+      collectReferencedFiles(node.body, inner, into)
+      return into
     }
     if (ts.isBlock(node)) {
       const inner = new Set(shadowed)
       collectBlockShadowNames(node.statements, inner)
-      for (const stmt of node.statements) scanExpr(stmt, inner)
-      return
+      for (const stmt of node.statements) collectReferencedFiles(stmt, inner, into)
+      return into
     }
     if (ts.isCaseBlock(node)) {
       const inner = new Set(shadowed)
       for (const clause of node.clauses) collectBlockShadowNames(clause.statements, inner)
-      for (const clause of node.clauses) scanExpr(clause, inner)
-      return
+      for (const clause of node.clauses) collectReferencedFiles(clause, inner, into)
+      return into
     }
     if (ts.isCatchClause(node)) {
       const inner = new Set(shadowed)
       if (node.variableDeclaration !== undefined) {
         for (const b of boundNamesOf(node.variableDeclaration.name)) inner.add(b)
       }
-      scanExpr(node.block, inner)
-      return
+      collectReferencedFiles(node.block, inner, into)
+      return into
     }
     if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
       const inner = new Set(shadowed)
@@ -1656,8 +2057,8 @@ export function wiredExemplars(root) {
           for (const b of boundNamesOf(d.name)) inner.add(b)
         }
       }
-      ts.forEachChild(node, (child) => scanExpr(child, inner))
-      return
+      ts.forEachChild(node, (child) => collectReferencedFiles(child, inner, into))
+      return into
     }
     if (ts.isSpreadElement(node)) {
       const spread = unwrapExpr(node.expression)
@@ -1669,8 +2070,8 @@ export function wiredExemplars(root) {
         !visitedArrays.has(spread.text)
       ) {
         visitedArrays.add(spread.text)
-        scanExpr(localArrays.get(spread.text), shadowed)
-        return
+        collectReferencedFiles(localArrays.get(spread.text), shadowed, into)
+        return into
       }
     }
     if (ts.isIdentifier(node)) {
@@ -1689,32 +2090,61 @@ export function wiredExemplars(root) {
         !shadowed.has(node.text) &&
         importedByLocal.has(node.text)
       ) {
-        wired.add(importedByLocal.get(node.text))
+        into.add(importedByLocal.get(node.text))
       }
     }
-    ts.forEachChild(node, (child) => scanExpr(child, shadowed))
+    ts.forEachChild(node, (child) => collectReferencedFiles(child, shadowed, into))
+    return into
   }
-  scanExpr(exemplarsInit)
-
-  return { files: [...wired] }
-}
-
-const isStateBuilderExpr = (expr) => {
-  const unwrapped = unwrapExpr(expr)
-  if (unwrapped === undefined || !ts.isCallExpression(unwrapped)) return false
-  const callee = unwrapExpr(unwrapped.expression)
-  if (callee === undefined) return false
-  if (ts.isIdentifier(callee) && callee.text === 'state') return true
-  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'state') return true
-  // net.define('name')<Shape>()
-  if (
-    ts.isCallExpression(callee) &&
-    ts.isPropertyAccessExpression(unwrapExpr(callee.expression)) &&
-    unwrapExpr(callee.expression).name.text === 'define'
-  ) {
-    return true
+  const scanArrayElements = (arr) => {
+    for (const el of arr.elements) {
+      if (ts.isSpreadElement(el)) {
+        const spread = unwrapExpr(el.expression)
+        if (
+          spread !== undefined &&
+          ts.isIdentifier(spread) &&
+          localArrays.has(spread.text) &&
+          !visitedArrays.has(spread.text)
+        ) {
+          visitedArrays.add(spread.text)
+          scanArrayElements(localArrays.get(spread.text))
+        }
+        continue
+      }
+      const item = unwrapExpr(el)
+      if (item !== undefined && ts.isObjectLiteralExpression(item)) {
+        let entryName
+        let runInit
+        for (const prop of item.properties) {
+          if (ts.isPropertyAssignment(prop)) {
+            const key = propNameOf(prop.name)
+            const val = unwrapExpr(prop.initializer)
+            if (
+              key === 'name' &&
+              val !== undefined &&
+              (ts.isStringLiteral(val) || ts.isNoSubstitutionTemplateLiteral(val))
+            ) {
+              entryName = val.text
+            } else if (key === 'run') {
+              runInit = val
+            }
+          } else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === 'run') {
+            runInit = prop.name
+          }
+        }
+        const refFiles = collectReferencedFiles(runInit ?? item, new Set(), new Set())
+        for (const f of refFiles) {
+          wired.add(f)
+          entries.push({ file: f, name: entryName })
+        }
+        continue
+      }
+      for (const f of collectReferencedFiles(el, new Set(), new Set())) wired.add(f)
+    }
   }
-  return false
+  scanArrayElements(exemplarsInit)
+
+  return { files: [...wired], entries }
 }
 
 const isPropKey = (node) =>
@@ -2323,18 +2753,21 @@ const extendBlockScope = (outerScope, scopeRoot, statements) => {
 }
 
 /**
- * Counts non-empty declarations of each form across all wired exemplar files by syntax tree:
- * - key forms are counted only as non-empty keys (not `undefined`, `void <lit>`, `{}`, `[]`, empty methods/builders, or
- *   in-scope local aliases to them) of a state definition object literal passed to a state builder (`state()({...})`,
- *   `net.state()({...})`, `net.define(...)()({...})`, or an in-scope local binding holding such a builder) or nested
- *   inside its `states: { ... }` table;
+ * Counts non-empty declarations of each form across all wired exemplar files by syntax tree and TypeScript symbol
+ * resolution:
+ * - only state definitions reachable from the `run` functions wired into `export const exemplars` in
+ *   `exemplars/index.ts` are scanned (dead/unstarted `export const neverStarted = state()(...)` declarations are
+ *   ignored);
+ * - state-builder calls are recognized by resolving the call signature back to `door/index.ts` (never by matching a
+ *   callee name like `fake.state()`);
+ * - key forms are counted only as non-empty keys of a state definition object literal passed to a resolved door state
+ *   builder (or nested inside its `states: { ... }` table);
  * - call forms (such as `forward`) are counted only when invoked through an `answers` handler or a two-phase answer's
- *   `prepare`/`done` function's second (scope) parameter (including block-level destructuring or aliasing from it),
- *   ignoring shadowed bindings and unrelated decoy objects.
+ *   `prepare`/`done` function's second (scope) parameter.
  */
 export function exemplarDeclarations(root, forms = FORMS) {
   const wired = wiredExemplars(root)
-  if (wired.error !== undefined) return { error: wired.error, hits: {} }
+  if (wired.error !== undefined) return { error: wired.error, hits: {}, entries: [] }
   const keyForms = new Set(
     Object.entries(forms)
       .filter(([, v]) => v.kind === 'key')
@@ -2347,115 +2780,337 @@ export function exemplarDeclarations(root, forms = FORMS) {
   )
   const hits = Object.fromEntries(Object.keys(forms).map((name) => [name, []]))
 
+  const doorFileAbs = path.resolve(root, 'door', 'index.ts')
+  const indexFileAbs = path.resolve(root, 'exemplars', 'index.ts')
+  const exemplarsDirAbs = path.resolve(root, 'exemplars')
+  const hostFileAbs = path.resolve(root, 'exemplars', 'host.ts')
+  const rootFiles = [doorFileAbs, indexFileAbs]
   for (const file of wired.files) {
-    const full = path.join(root, 'exemplars', file)
-    if (!fs.existsSync(full)) continue
-    const src = ts.createSourceFile(file, fs.readFileSync(full, 'utf8'), ts.ScriptTarget.Latest, true)
-    const at = (node) => `${file}:${src.getLineAndCharacterOfPosition(node.getStart(src)).line + 1}`
+    const full = path.resolve(root, 'exemplars', file)
+    if (fs.existsSync(full)) rootFiles.push(full)
+  }
 
-    const isBuilderRef = (callee, scope) => {
-      if (isStateBuilderExpr(callee)) return true
-      let cur = callee
-      const seen = new Set()
-      while (cur !== undefined && ts.isIdentifier(cur) && !seen.has(cur.text) && scope.has(cur.text)) {
-        const target = scope.get(cur.text)
-        if (target === null || ts.isFunctionDeclaration(target)) return false
-        seen.add(cur.text)
-        const next = unwrapExpr(target)
-        if (isStateBuilderExpr(next)) return true
-        cur = next
+  const compilerOptions = {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    allowImportingTsExtensions: true,
+    noEmit: true,
+    strict: true,
+    skipLibCheck: true,
+    types: [],
+  }
+  const program = ts.createProgram(rootFiles, compilerOptions)
+  const checker = program.getTypeChecker()
+
+  // Identify canonical door state-builder call signature declarations in door/index.ts
+  const doorSource = program.getSourceFile(doorFileAbs)
+  const doorBuilderDecls = new Set()
+  if (doorSource !== undefined) {
+    for (const stmt of doorSource.statements) {
+      if (stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+        const stateInfo = findStateDefParam(stmt)
+        if (stateInfo !== undefined) doorBuilderDecls.add(stateInfo.inner)
       }
-      return false
-    }
-
-    const scanStateLiteral = (lit, scope) => {
-      for (const prop of lit.properties) {
-        if (!isPropKey(prop)) continue
-        const name = propNameOf(prop.name)
-        if (name === undefined) continue
-        if (keyForms.has(name)) {
-          if (!isEmptyFormMember(prop, scope)) {
-            hits[name].push(at(prop))
-          }
+      if (
+        ts.isInterfaceDeclaration(stmt) &&
+        (stmt.name.text === 'NetDefinerShape' || stmt.name.text === 'NetDefiner')
+      ) {
+        for (const member of stmt.members) {
+          if (ts.isCallSignatureDeclaration(member)) doorBuilderDecls.add(member)
         }
-        if (name === 'states' && ts.isPropertyAssignment(prop)) {
-          const table = unwrapExpr(prop.initializer)
-          if (table !== undefined && ts.isObjectLiteralExpression(table)) {
-            for (const sub of table.properties) {
-              if (ts.isPropertyAssignment(sub)) {
-                const subLit = unwrapExpr(sub.initializer)
-                if (subLit !== undefined && ts.isObjectLiteralExpression(subLit)) scanStateLiteral(subLit, scope)
+      }
+    }
+  }
+
+  const returnsDoorState = (sig) => {
+    const ret = sig.getReturnType()
+    const sym = ret.aliasSymbol ?? ret.symbol
+    if (sym === undefined || sym.name !== 'State') return false
+    return (sym.declarations ?? []).some((d) => path.resolve(d.getSourceFile().fileName) === doorFileAbs)
+  }
+
+  const isDoorStateBuilderCall = (callNode) => {
+    const sig = checker.getResolvedSignature(callNode)
+    const decl = sig?.declaration
+    if (decl === undefined) return false
+    if (path.resolve(decl.getSourceFile().fileName) !== doorFileAbs) return false
+    if (doorBuilderDecls.has(decl)) return true
+    return returnsDoorState(sig)
+  }
+
+  const isExemplarModuleFile = (fileName) => {
+    const abs = path.resolve(fileName)
+    if (abs === indexFileAbs || abs === hostFileAbs) return false
+    const rel = path.relative(exemplarsDirAbs, abs)
+    return !rel.startsWith('..') && !path.isAbsolute(rel) && rel.endsWith('.ts')
+  }
+
+  const resolveSymbolDecls = (sym) => {
+    if (sym === undefined) return []
+    let target = sym
+    if ((target.flags & ts.SymbolFlags.Alias) !== 0) {
+      target = checker.getAliasedSymbol(target)
+    }
+    const decls = target.declarations ?? []
+    const out = []
+    for (const d of decls) {
+      const sf = d.getSourceFile()
+      if (sf === undefined || !isExemplarModuleFile(sf.fileName)) continue
+      if (ts.isImportSpecifier(d) || ts.isImportClause(d) || ts.isNamespaceImport(d)) continue
+      out.push(d)
+    }
+    return out
+  }
+
+  // Collect per-entry seeds from `export const exemplars = [...]` in exemplars/index.ts
+  const indexSource = program.getSourceFile(indexFileAbs)
+  const seedEntries = []
+
+  if (indexSource !== undefined) {
+    const localArrays = new Map()
+    let exemplarsInit
+    for (const stmt of indexSource.statements) {
+      if (!ts.isVariableStatement(stmt)) continue
+      const exported = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) continue
+        const init = unwrapExpr(decl.initializer)
+        if (exported && decl.name.text === 'exemplars') exemplarsInit = init
+        else if (init !== undefined && ts.isArrayLiteralExpression(init)) localArrays.set(decl.name.text, init)
+      }
+    }
+    const visitedArrays = new Set()
+    const collectSeedEntries = (arr) => {
+      for (const el of arr.elements) {
+        if (ts.isSpreadElement(el)) {
+          const spread = unwrapExpr(el.expression)
+          if (
+            spread !== undefined &&
+            ts.isIdentifier(spread) &&
+            localArrays.has(spread.text) &&
+            !visitedArrays.has(spread.text)
+          ) {
+            visitedArrays.add(spread.text)
+            collectSeedEntries(localArrays.get(spread.text))
+          }
+          continue
+        }
+        const item = unwrapExpr(el)
+        if (item !== undefined && ts.isObjectLiteralExpression(item)) {
+          let entryName
+          let runInit
+          for (const prop of item.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+              const key = propNameOf(prop.name)
+              const val = unwrapExpr(prop.initializer)
+              if (
+                key === 'name' &&
+                val !== undefined &&
+                (ts.isStringLiteral(val) || ts.isNoSubstitutionTemplateLiteral(val))
+              ) {
+                entryName = val.text
+              } else if (key === 'run') {
+                runInit = prop.initializer
+              }
+            } else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === 'run') {
+              runInit = prop.name
+            }
+          }
+          seedEntries.push({ name: entryName, seedNode: runInit ?? item })
+        } else {
+          seedEntries.push({ name: undefined, seedNode: el })
+        }
+      }
+    }
+    if (exemplarsInit !== undefined && ts.isArrayLiteralExpression(exemplarsInit)) {
+      collectSeedEntries(exemplarsInit)
+    }
+  }
+
+  // Cache module-level lexical scopes per exemplar source file
+  const fileScopeCache = new Map()
+  const fileScopeOf = (sf) => {
+    let cached = fileScopeCache.get(sf)
+    if (cached === undefined) {
+      cached = extendBlockScope(new Map(), sf, sf.statements)
+      fileScopeCache.set(sf, cached)
+    }
+    return cached
+  }
+
+  const hitsSet = Object.fromEntries(Object.keys(forms).map((name) => [name, new Set()]))
+  const caseHits = new Map()
+
+  for (const seed of seedEntries) {
+    const entryHits = Object.fromEntries(Object.keys(forms).map((name) => [name, []]))
+    const queue = []
+    const queuedDecls = new Set()
+    const scannedCalls = new Set()
+    const enqueueDecl = (decl) => {
+      if (decl === undefined || queuedDecls.has(decl)) return
+      queuedDecls.add(decl)
+      queue.push(decl)
+    }
+    const enqueueReferences = (node) => {
+      if (node === undefined || ts.isTypeNode(node)) return
+      if (ts.isPropertyAccessExpression(node)) {
+        enqueueReferences(node.expression)
+        const sym = checker.getSymbolAtLocation(node.name)
+        for (const d of resolveSymbolDecls(sym)) enqueueDecl(d)
+        return
+      }
+      if (ts.isIdentifier(node)) {
+        const parent = node.parent
+        const isPropKeyName = ts.isPropertyAssignment(parent) && parent.name === node
+        const isDeclName =
+          (ts.isVariableDeclaration(parent) && parent.name === node) ||
+          (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+          (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node))
+        if (!isPropKeyName && !isDeclName) {
+          const sym = checker.getSymbolAtLocation(node)
+          for (const d of resolveSymbolDecls(sym)) enqueueDecl(d)
+        }
+        return
+      }
+      ts.forEachChild(node, enqueueReferences)
+    }
+    enqueueReferences(seed.seedNode)
+
+    while (queue.length > 0) {
+      const decl = queue.shift()
+      const src = decl.getSourceFile()
+      const file = path.basename(src.fileName)
+      const at = (node) => `${file}:${src.getLineAndCharacterOfPosition(node.getStart(src)).line + 1}`
+
+      const scanStateLiteral = (lit, scope) => {
+        for (const prop of lit.properties) {
+          if (!isPropKey(prop)) continue
+          const name = propNameOf(prop.name)
+          if (name === undefined) continue
+          if (keyForms.has(name)) {
+            if (!isEmptyFormMember(prop, scope)) {
+              const loc = at(prop)
+              entryHits[name].push(loc)
+              hitsSet[name].add(loc)
+            }
+          }
+          if (name === 'states' && ts.isPropertyAssignment(prop)) {
+            const table = unwrapExpr(prop.initializer)
+            if (table !== undefined && ts.isObjectLiteralExpression(table)) {
+              for (const sub of table.properties) {
+                if (ts.isPropertyAssignment(sub)) {
+                  const subLit = unwrapExpr(sub.initializer)
+                  if (subLit !== undefined && ts.isObjectLiteralExpression(subLit)) scanStateLiteral(subLit, scope)
+                }
               }
             }
           }
-        }
-        if (name === 'answers') scanAnswersForScopeCalls(prop, callForms, at, hits, scope)
-      }
-    }
-
-    const visit = (node, scope) => {
-      if (ts.isSourceFile(node) || ts.isBlock(node)) {
-        const inner = extendBlockScope(scope, node, node.statements)
-        for (const stmt of node.statements) visit(stmt, inner)
-        return
-      }
-      if (ts.isCaseBlock(node)) {
-        const allStmts = node.clauses.flatMap((c) => c.statements)
-        const inner = extendBlockScope(scope, node, allStmts)
-        for (const clause of node.clauses) visit(clause, inner)
-        return
-      }
-      if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
-        const inner = new Map(scope)
-        if (node.initializer !== undefined && ts.isVariableDeclarationList(node.initializer)) {
-          for (const d of node.initializer.declarations) {
-            for (const b of boundNamesOf(d.name)) inner.set(b, null)
+          if (name === 'answers') {
+            const before = Object.fromEntries([...callForms].map((c) => [c, entryHits[c].length]))
+            scanAnswersForScopeCalls(prop, callForms, at, entryHits, scope)
+            for (const c of callForms) {
+              for (let i = before[c]; i < entryHits[c].length; i++) hitsSet[c].add(entryHits[c][i])
+            }
           }
         }
-        ts.forEachChild(node, (child) => visit(child, inner))
-        return
       }
-      if (ts.isFunctionLike(node)) {
-        const inner = new Map(scope)
-        if (node.name !== undefined && ts.isIdentifier(node.name) && ts.isFunctionExpression(node)) {
-          inner.set(node.name.text, null)
+
+      const visit = (node, scope) => {
+        if (node === undefined || ts.isTypeNode(node)) return
+        if (ts.isBlock(node)) {
+          const inner = extendBlockScope(scope, node, node.statements)
+          for (const stmt of node.statements) visit(stmt, inner)
+          return
         }
-        for (const p of node.parameters) {
-          for (const b of boundNamesOf(p.name)) inner.set(b, null)
+        if (ts.isCaseBlock(node)) {
+          const allStmts = node.clauses.flatMap((c) => c.statements)
+          const inner = extendBlockScope(scope, node, allStmts)
+          for (const clause of node.clauses) visit(clause, inner)
+          return
         }
-        if (node.body !== undefined) visit(node.body, inner)
-        return
+        if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+          const inner = new Map(scope)
+          if (node.initializer !== undefined && ts.isVariableDeclarationList(node.initializer)) {
+            for (const d of node.initializer.declarations) {
+              for (const b of boundNamesOf(d.name)) inner.set(b, null)
+            }
+          }
+          ts.forEachChild(node, (child) => visit(child, inner))
+          return
+        }
+        if (ts.isFunctionLike(node)) {
+          const inner = new Map(scope)
+          if (node.name !== undefined && ts.isIdentifier(node.name) && ts.isFunctionExpression(node)) {
+            inner.set(node.name.text, null)
+          }
+          for (const p of node.parameters) {
+            for (const b of boundNamesOf(p.name)) inner.set(b, null)
+          }
+          if (node.body !== undefined) visit(node.body, inner)
+          return
+        }
+        if (ts.isCatchClause(node)) {
+          const inner = new Map(scope)
+          if (node.variableDeclaration !== undefined) {
+            for (const b of boundNamesOf(node.variableDeclaration.name)) inner.set(b, null)
+          }
+          visit(node.block, inner)
+          return
+        }
+        if (ts.isPropertyAccessExpression(node)) {
+          const sym = checker.getSymbolAtLocation(node.name)
+          for (const d of resolveSymbolDecls(sym)) enqueueDecl(d)
+        } else if (ts.isIdentifier(node)) {
+          const parent = node.parent
+          const isPropKeyName = ts.isPropertyAssignment(parent) && parent.name === node
+          const isMemberName = ts.isPropertyAccessExpression(parent) && parent.name === node
+          const isDeclName =
+            (ts.isVariableDeclaration(parent) && parent.name === node) ||
+            (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+            (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node))
+          if (!isPropKeyName && !isMemberName && !isDeclName) {
+            const sym = checker.getSymbolAtLocation(node)
+            for (const d of resolveSymbolDecls(sym)) enqueueDecl(d)
+          }
+        }
+        if (ts.isCallExpression(node) && node.arguments.length >= 1 && !scannedCalls.has(node)) {
+          if (isDoorStateBuilderCall(node)) {
+            scannedCalls.add(node)
+            const arg = unwrapExpr(node.arguments[0])
+            if (arg !== undefined && ts.isObjectLiteralExpression(arg)) scanStateLiteral(arg, scope)
+          }
+        }
+        ts.forEachChild(node, (child) => visit(child, scope))
       }
-      if (ts.isCatchClause(node)) {
-        const inner = new Map(scope)
-        if (node.variableDeclaration !== undefined) {
-          for (const b of boundNamesOf(node.variableDeclaration.name)) inner.set(b, null)
-        }
-        visit(node.block, inner)
-        return
+
+      const baseScope = fileScopeOf(src)
+      if (ts.isVariableDeclaration(decl)) {
+        if (decl.initializer !== undefined) visit(decl.initializer, baseScope)
+      } else {
+        visit(decl, baseScope)
       }
-      if (ts.isCallExpression(node) && node.arguments.length >= 1) {
-        const callee = unwrapExpr(node.expression)
-        if (isBuilderRef(callee, scope)) {
-          const arg = unwrapExpr(node.arguments[0])
-          if (arg !== undefined && ts.isObjectLiteralExpression(arg)) scanStateLiteral(arg, scope)
-        }
-      }
-      ts.forEachChild(node, (child) => visit(child, scope))
     }
-    visit(src, new Map())
+
+    if (seed.name !== undefined) {
+      caseHits.set(seed.name, entryHits)
+    }
   }
 
-  return { files: wired.files, hits }
+  for (const name of Object.keys(forms)) {
+    hits[name] = [...hitsSet[name]]
+  }
+
+  return { files: wired.files, entries: wired.entries, hits, caseHits }
 }
 
 const cellsOf = (cell) => (cell === null ? [] : Array.isArray(cell) ? cell : [cell])
 
 /** Every discrepancy between the ledger (`FORMS`), `door/index.ts`, `graph/tables.ts`, and `exemplars/`. */
-export function formsProblems(root, forms = FORMS) {
+export function formsProblems(root, forms = FORMS, scopeMembers = undefined) {
   const problems = []
 
-  // 1. Derive forms from door/index.ts and match against FORMS
+  // 1. Derive forms, scopes, and entry options from door/index.ts and match against FORMS / SCOPE_MEMBERS
   const door = doorForms(root)
   if (door.error !== undefined) {
     problems.push(door.error)
@@ -2463,10 +3118,11 @@ export function formsProblems(root, forms = FORMS) {
   }
   const declaredNames = new Set(Object.keys(forms))
   for (const key of door.keys) {
+    const where = door.typedKeys === undefined || door.typedKeys.has(key) ? 'Typed' : 'state()/NetDefiner'
     if (!declaredNames.has(key)) {
-      problems.push(`door form '${key}' (on Typed in door/index.ts) has no row in tools/forms.mjs`)
+      problems.push(`door form '${key}' (on ${where} in door/index.ts) has no row in tools/forms.mjs`)
     } else if (forms[key].kind !== 'key') {
-      problems.push(`form '${key}' is on Typed in door/index.ts, so its ledger kind must be 'key'`)
+      problems.push(`form '${key}' is on ${where} in door/index.ts, so its ledger kind must be 'key'`)
     }
   }
   for (const call of door.calls) {
@@ -2483,6 +3139,46 @@ export function formsProblems(root, forms = FORMS) {
       problems.push(`ledger row '${name}' is not declared on AnswerScope in door/index.ts`)
     } else if (row.kind !== 'key' && row.kind !== 'call') {
       problems.push(`ledger row '${name}' has unknown kind '${String(row.kind)}'`)
+    }
+  }
+
+  // 1b. Validate every door scope's members against SCOPE_MEMBERS
+  const expectedScopes = scopeMembers ?? (forms === FORMS ? SCOPE_MEMBERS : undefined)
+  if (expectedScopes !== undefined) {
+    for (const [scopeName, expectedList] of Object.entries(expectedScopes)) {
+      const actual = door.scopes?.[scopeName]
+      if (actual === undefined) {
+        problems.push(`ledger scope '${scopeName}' is not declared in door/index.ts`)
+        continue
+      }
+      const expectedSet = new Set(expectedList)
+      for (const member of actual) {
+        if (!expectedSet.has(member)) {
+          problems.push(`door scope '${scopeName}' in door/index.ts has unledgered member '${member}'`)
+        }
+      }
+      for (const member of expectedSet) {
+        if (!actual.has(member)) {
+          problems.push(`ledger scope '${scopeName}' lists '${member}', which is absent from door/index.ts`)
+        }
+      }
+    }
+  }
+
+  // 1c. Validate entry options inside every existing form
+  for (const [name, row] of Object.entries(forms)) {
+    if (row.options === undefined && forms !== FORMS) continue
+    const expectedOpts = new Set(row.options ?? [])
+    const actualOpts = door.entryOptions?.get(name) ?? new Set()
+    for (const opt of actualOpts) {
+      if (!expectedOpts.has(opt)) {
+        problems.push(`form '${name}' in door/index.ts accepts unledgered entry option '${opt}'`)
+      }
+    }
+    for (const opt of expectedOpts) {
+      if (!actualOpts.has(opt)) {
+        problems.push(`form '${name}' ledger option '${opt}' is not accepted in door/index.ts`)
+      }
     }
   }
 
@@ -2569,7 +3265,7 @@ export function formsProblems(root, forms = FORMS) {
     }
   }
 
-  // 3. AST-count declarations in wired exemplars
+  // 3. AST-count reachable declarations in wired exemplars and verify each row's named running case
   const decls = exemplarDeclarations(root, forms)
   if (decls.error !== undefined) {
     problems.push(decls.error)
@@ -2581,6 +3277,20 @@ export function formsProblems(root, forms = FORMS) {
     if (typeof row.exemplar !== 'string' || !wiredSet.has(row.exemplar)) {
       problems.push(`form '${name}': named exemplar '${String(row.exemplar)}' is not wired in exemplars/index.ts`)
       continue
+    }
+    if (forms === FORMS || row.case !== undefined) {
+      if (typeof row.case !== 'string' || row.case.trim() === '') {
+        problems.push(`form '${name}': missing running case ('case')`)
+      } else if (!decls.entries.some((e) => e.file === row.exemplar && e.name === row.case)) {
+        problems.push(
+          `form '${name}': named case '${row.case}' does not match any wired entry for '${row.exemplar}' in exemplars/index.ts`,
+        )
+      } else {
+        const fromCase = decls.caseHits?.get(row.case)?.[name] ?? []
+        if (fromCase.length === 0) {
+          problems.push(`form '${name}': named case '${row.case}' does not reach a declaration of '${name}'`)
+        }
+      }
     }
     if (hits.length === 0) {
       problems.push(`form '${name}': no wired exemplar declares it`)

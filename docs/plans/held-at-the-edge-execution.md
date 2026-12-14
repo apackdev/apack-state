@@ -524,7 +524,11 @@ door's definition type on a copy: the check fails.
   is launched again when what it is given changes, when a handler reloads it, and on its interval where it has one.
 - **`follows`, `exit` and `invariants` get exemplars**, each transcribing a real use in apack at `1b6afd4107` and
   naming it. A form with no real use there is removed in this row, from every layer it is in, which is what the
-  check is for.
+  check is for. `invariants` has 0 uses in apack and is removed. `exit` stays: `exemplars/entity-opening.ts`
+  transcribes `packages/apack-host/src/features/application/fe/entity-opening.ts:137-307` in full (including
+  `UNLOADED`, `RUNTIMES_UPDATED`, `CHANGED`, `READY`, and both `DELIVER` refusals) under a compound `opening` state
+  whose single `exit` replaces all 15 `ENTITY_OPEN_FINISHED` leave-reports (lines `144`, `148`, `153`, `162`, `177`,
+  `183`, `189`, `196`, `204`, `217`, `224`, `247`, `255`, `277`, `301`).
 
 ## 9. The binding, a field at a time
 

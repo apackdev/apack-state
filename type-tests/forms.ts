@@ -62,6 +62,21 @@ export const entering = [
       empty: {},
     },
   }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a state has no invariants: invariants were removed from the door
+    invariants: { ok: () => false },
+  }),
+  state<Loading, E>()({
+    data: { ready: false, count: 0 },
+    initial: 'loading',
+    states: {
+      // @ts-expect-error a state has no invariants: invariants were removed from the door
+      loading: { invariants: { ok: () => true } },
+      shown: { data: { since: given } },
+      empty: {},
+    },
+  }),
   state<Loading, E>()({
     data: { ready: false, count: 0 },
     initial: 'loading',
@@ -104,12 +119,14 @@ export const enteringUnread = state<Loading, E>()({
 type Refusal<T> = T extends Refused<infer W> ? W : 'none'
 declare const watching: ReturnType<typeof state<{ data: { n: number } }, E>>
 type SetupRefused = Refusal<NonNullable<Typed<Loading, '', Loading, E, {}, never>['setup']>>
+type InvariantsRefused = Refusal<NonNullable<Typed<Loading, '', Loading, E, {}, never>['invariants']>>
 type EnteredRefused = Refusal<
   Parameters<typeof watching<{ data: { n: number }; entered: () => () => void }>>[0]['entered']
 >
 export const enteringSaid = [
   (): SetupRefused =>
     'a state has no setup: what it does as it is entered is its entered, and what it holds outside its holds',
+  (): InvariantsRefused => 'a state has no invariants: invariants were removed from the door',
   (): EnteredRefused => 'an entered gives no function: what is undone as the state is left is given by its holds',
 ]
 
