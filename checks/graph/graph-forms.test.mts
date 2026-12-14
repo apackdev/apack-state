@@ -1561,6 +1561,48 @@ NS.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
       )
       deepStrictEqual(edges(nsMutSame!), ['tell system target X'])
       deepStrictEqual(edges(nsMutCross!), ['tell system target X'])
+      // R12-3: valid ambient net-builder bindings (`Pick<DefinedNet<N>, 'define'>`, mixed builder bags, custom property
+      // names, and namespace-imported ambient bags) resolve their own net's peers cleanly.
+      const [ambDefineOnly, ambMixedDefine, ambMixedState, ambBagProp, ambNsBagProp] = compiled(
+        `import * as ambNs from './amb-bag.js'
+import type { DefinedNet, NetDefineBuilder, NetStateBuilder } from '${door}'
+type NetA = { here: { box: { events: { type: 'GO' } } }; peers: { peerA: { events: { type: 'X' } } }; views: {} }
+type NetB = { here: { box: { events: { type: 'GO' } } }; peers: { peerB: { events: { type: 'X' } } }; views: {} }
+declare const defineOnly: Pick<DefinedNet<NetB>, 'define'>
+declare const mixed: { readonly state: NetStateBuilder<NetA>; readonly define: NetDefineBuilder<NetB> }
+declare const bag: { readonly myState: NetStateBuilder<NetB> }
+export const s1 = defineOnly.define('box')<{ data: { n: number } }>()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } },
+})
+export const s2 = mixed.define('box')<{ data: { n: number } }>()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } },
+})
+export const s3 = mixed.state<{ data: { n: number } }, { type: 'GO' }>()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('peerA', { type: 'X' }) } },
+})
+export const s4 = bag.myState<{ data: { n: number } }, { type: 'GO' }>()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } },
+})
+export const s5 = ambNs.bag.myState<{ data: { n: number } }, { type: 'GO' }>()({
+  data: { n: 0 },
+  on: { GO: (_e, { tell }) => { tell('peerB', { type: 'X' }) } },
+})`,
+        {
+          'amb-bag.d.ts': `import type { NetStateBuilder } from '${door}'
+type NetB = { here: { box: { events: { type: 'GO' } } }; peers: { peerB: { events: { type: 'X' } } }; views: {} }
+export declare const bag: { readonly myState: NetStateBuilder<NetB> }
+`,
+        },
+      )
+      deepStrictEqual(edges(ambDefineOnly!), ['tell peer peerB X'])
+      deepStrictEqual(edges(ambMixedDefine!), ['tell peer peerB X'])
+      deepStrictEqual(edges(ambMixedState!), ['tell peer peerA X'])
+      deepStrictEqual(edges(ambBagProp!), ['tell peer peerB X'])
+      deepStrictEqual(edges(ambNsBagProp!), ['tell peer peerB X'])
       // D-3: chained ES namespace re-exports (`export * as st`) and ES-module-rooted `import st = S.state` stay
       // trusted read-only builders, while a mutable TS namespace `export const` builder stays untrusted and names the
       // builder in its uncertain finding.
@@ -1973,6 +2015,32 @@ export const mut = net.state<Shape, { type: 'GO' }>()({
   states: { a: {} },
 })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ ...timer }) }), states: { a: {} } })`,
+        `type Net = { here: {}; peers: {}; views: {} }
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const bag = { sub }
+declare const mutate: (x: unknown) => void
+mutate(sub)
+let net = defineNet<Net>()
+net = net
+export const mut = net.state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: { a: bag.sub },
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...bag.sub } } })`,
+        `type Net = { here: {}; peers: {}; views: {} }
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+declare const getSub: () => { on: { GO: () => void } }
+const bag = { sub: getSub() }
+let net = defineNet<Net>()
+net = net
+export const mut = net.state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: { a: bag.sub },
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...bag.sub } } })`,
       ]) {
         const gs = graphsIn(userEscapeSrc)
         const escapedGraph = gs[gs.length - 1]!
@@ -1983,6 +2051,35 @@ export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single 
           `expected real escape not to blame builder, got: ${messages(escapedGraph).join('; ')}`,
         )
       }
+      // R12-2: a `const` also placed in a plain `data` object with a `BUILDER_TABLES` field name (`run`) still names
+      // the untrusted builder when `mut` is the sole refusal reason.
+      const [, , dataRunUntrustedGraph] = graphsIn(`
+type Net = { here: {}; peers: {}; views: {} }
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const runId = 'r1'
+let net = defineNet<Net>()
+net = net
+export const ok = state<{ data: { run: string; meta: { x: number } } }>()({
+  data: { run: runId, meta: sub as unknown as { x: number } },
+})
+export const mut = net.state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: { a: sub },
+})
+export const g = state<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }),
+  states: { a: { ...sub } },
+})`)
+      strictEqual(
+        messages(dataRunUntrustedGraph!).some(
+          (m) => m.includes('net.state<Shape') && m.includes('not a fixed library builder'),
+        ),
+        true,
+        `expected data.run sibling not to suppress net.state blame, got: ${messages(dataRunUntrustedGraph!).join('; ')}`,
+      )
     },
   ],
   // holds: graph.reaches

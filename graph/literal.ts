@@ -326,12 +326,37 @@ const isTableEntry = (
  * Whether an object written out is a state's: the definition the kernel is given, one of the states written in one,
  * or a `const` nothing can write whose every name is spread into one of those.
  */
-const isStateObject = (env: GraphEnv, obj: TS.Node, cache: SpreadCache, depth: number): boolean => {
+const unwrapStateHolder = (env: GraphEnv, node: TS.Node): TS.Node => {
   const { ts } = env
+  let cur = node
+  for (;;) {
+    const p = cur.parent as TS.Node | undefined
+    if (!p) return cur
+    if (
+      ((ts.isParenthesizedExpression(p) ||
+        ts.isAsExpression(p) ||
+        ts.isTypeAssertionExpression(p) ||
+        ts.isSatisfiesExpression(p) ||
+        ts.isNonNullExpression(p)) &&
+        p.expression === cur) ||
+      (ts.isConditionalExpression(p) && p.condition !== cur) ||
+      (ts.isBinaryExpression(p) &&
+        (p.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+          p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+          p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          (p.operatorToken.kind === ts.SyntaxKind.CommaToken && p.right === cur))) ||
+      (ts.isCallExpression(p) && isObjectFreeze(env, p) && p.arguments[0] === cur)
+    ) {
+      cur = p
+      continue
+    }
+    return cur
+  }
+}
+
+const isStateObject = (env: GraphEnv, obj: TS.Node, cache: SpreadCache, depth: number): boolean => {
   if (depth > DEEPEST) return false
-  let cur = obj
-  while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isSatisfiesExpression(cur.parent)))
-    cur = cur.parent
+  const cur = unwrapStateHolder(env, obj)
   const known = cache.stateObjects.get(cur)
   if (known !== undefined) return known
   // Asked again while it is being answered, through spreads of one another, it is not known to be.
@@ -347,24 +372,34 @@ const isStateObjectAt = (env: GraphEnv, cur: TS.Node, cache: SpreadCache, depth:
   if (!p) return false
   if (ts.isCallExpression(p)) return p.arguments.includes(cur as TS.Expression) && isKernelCall(env, p, cache)
   if (ts.isPropertyAssignment(p) && p.initializer === cur) {
-    const states = p.parent.parent
-    return (
+    const statesTable = unwrapStateHolder(env, p.parent)
+    const states = statesTable.parent
+    return Boolean(
+      states &&
       ts.isPropertyAssignment(states) &&
+      states.initializer === statesTable &&
       propName(env, states.name) === 'states' &&
-      isStateObject(env, states.parent, cache, depth + 1)
+      isStateObject(env, states.parent, cache, depth + 1),
     )
   }
   if (ts.isVariableDeclaration(p) && p.initializer === cur && ts.isIdentifier(p.name)) {
     if (!(ts.getCombinedNodeFlags(p) & ts.NodeFlags.Const) || isExported(ts, p)) return false
     const symbol = env.checker.getSymbolAtLocation(p.name)
     const refs = (namesIn(env, p.getSourceFile(), cache).get(p.name.text) ?? []).filter(
-      (ref) => ref !== p.name && resolveAlias(env, symbolOfExpr(env, ref)) === symbol,
+      (ref) =>
+        ref !== p.name &&
+        !isPureTypeNode(ts, ref.parent) &&
+        !ts.isQualifiedName(ref.parent) &&
+        resolveAlias(env, symbolOfExpr(env, ref)) === symbol,
     )
     return (
       refs.length > 0 &&
       refs.every((ref) => {
         const spread = ref.parent
-        return ts.isSpreadAssignment(spread) && isStateObject(env, spread.parent, cache, depth + 1)
+        return (
+          (ts.isSpreadAssignment(spread) && isStateObject(env, spread.parent, cache, depth + 1)) ||
+          isStateObject(env, ref, cache, depth + 1)
+        )
       })
     )
   }
@@ -443,7 +478,7 @@ const heldByKernel = (env: GraphEnv, value: TS.Node, cache: SpreadCache, depth: 
     // A state's builders are each called on the object they are written in, which holds what goes inside it.
     if (
       ts.isObjectLiteralExpression(cur) &&
-      (isStateObject(env, cur, cache, depth) || Boolean(cache.probeUntrusted)) &&
+      isStateObject(env, cur, cache, depth) &&
       !buildersLeaveAsWritten(env, cur, cache, depth)
     )
       return false
@@ -734,72 +769,32 @@ export const isReadOnlyConst = (
 }
 
 /**
- * If a non-exported `const` literal was refused as read-only solely because it was handed to a mutable/untrusted
- * library state builder (such as a builder held in a TS `namespace` `export const` or `let`), returns that builder's
- * call expression so the analyser's finding can name the builder rather than blaming the literal alone.
+ * If a spread expression was refused as a static object literal solely because it (or a `const` it reads through) was
+ * handed to a mutable/untrusted library state builder (such as a builder held in a TS `namespace` `export const` or
+ * `let`), returns that builder's call expression so the analyser's finding can name the builder rather than blaming
+ * the spread expression alone.
  */
-const untrustedBuilderOfDecl = (
-  env: GraphEnv,
-  decl: TS.VariableDeclaration,
-  cache: SpreadCache,
-  depth: number,
-): TS.Expression | undefined => {
-  if (depth >= DEEPEST) return undefined
-  const probe: { builder: TS.Expression | undefined } = { builder: undefined }
-  const probeCache: SpreadCache = {
-    library: cache.library,
-    readOnly: new Map(),
-    names: cache.names,
-    flattened: cache.flattened,
-    stateObjects: new Map(),
-    keys: cache.keys,
-    written: cache.written,
-    unassigned: cache.unassigned,
-    probeUntrusted: probe,
-  }
-  return isReadOnlyConst(env, decl, probeCache, depth) ? probe.builder : undefined
-}
-
 export const untrustedBuilderOf = (
   env: GraphEnv,
   node: TS.Node | undefined,
   cache: SpreadCache,
   depth = 0,
 ): TS.Expression | undefined => {
-  const { ts } = env
-  if (depth >= DEEPEST) return undefined
-  let cur = unwrapTransparentOrFreeze(env, node)
-  while (cur && (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur))) {
-    const decl = constOf(env, cur)
-    if (decl) {
-      const hit = untrustedBuilderOfDecl(env, decl, cache, depth)
-      if (hit) return hit
-    }
-    const key = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
-    if (key !== undefined) {
-      const under = literalOf(env, cur.expression, cache, depth + 1)
-      if (under && ts.isObjectLiteralExpression(under)) {
-        const found = findFlattenedOption(flattenObjectLiteral(env, under, cache), key)
-        if (found && !found.overwrittenByUnread && found.entry.kind === 'prop') {
-          const entry = found.entry.node
-          const target = ts.isPropertyAssignment(entry)
-            ? entry.initializer
-            : ts.isShorthandPropertyAssignment(entry)
-              ? entry.name
-              : undefined
-          if (target) {
-            const nested = untrustedBuilderOf(env, target, cache, depth + 1)
-            if (nested) return nested
-          }
-        }
-      }
-    }
-    cur = unwrapTransparentOrFreeze(env, cur.expression)
+  if (!node || depth >= DEEPEST) return undefined
+  const probe: { builder: TS.Expression | undefined } = { builder: undefined }
+  const probeCache: SpreadCache = {
+    library: cache.library,
+    readOnly: new Map(),
+    names: cache.names,
+    flattened: new Map(),
+    stateObjects: new Map(),
+    keys: new Map(),
+    written: cache.written,
+    unassigned: cache.unassigned,
+    probeUntrusted: probe,
   }
-  if (!cur) return undefined
-  const decl = constOf(env, cur)
-  if (!decl) return undefined
-  return untrustedBuilderOfDecl(env, decl, cache, depth)
+  const resolved = literalOf(env, node, probeCache, depth)
+  return resolved && env.ts.isObjectLiteralExpression(resolved) ? probe.builder : undefined
 }
 
 /**

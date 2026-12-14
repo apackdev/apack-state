@@ -1110,7 +1110,13 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
   const definedNetType = (type: TS.Type): TS.Type | undefined => {
     const nonNull = checker.getNonNullableType(type)
     const stateProp = checker.getPropertyOfType(nonNull, 'state')
-    return stateProp ? netBrandStep(env, typeOf(env, stateProp), library).net : undefined
+    const defineProp = checker.getPropertyOfType(nonNull, 'define')
+    const stateNet = stateProp ? netBrandStep(env, typeOf(env, stateProp), library).net : undefined
+    const defineNet = defineProp ? netBrandStep(env, typeOf(env, defineProp), library).net : undefined
+    if (stateProp && defineProp) {
+      return stateNet && defineNet && samePeerSet(env, stateNet, defineNet) ? stateNet : undefined
+    }
+    return stateNet ?? defineNet
   }
   const isLiteralNullish = (expr: TS.Node): boolean => {
     const cur = unwrap(expr)
@@ -1529,9 +1535,13 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
         return provenBranch(cur, (b) => provenProp(b, prop, seen))
       }
       if (ts.isIdentifier(cur)) {
-        const sym = resolveImmutableAlias(env, symbolOfExpr(env, cur))
-        const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
+        const decl = resolveDeclOfSymbol(symbolOfExpr(env, cur))
         if (!decl) return undefined
+        if (ts.isVariableDeclaration(decl) && isAmbientConst(decl)) {
+          const objType = checker.getNonNullableType(checker.getTypeAtLocation(decl))
+          const propSym = checker.getPropertyOfType(objType, prop)
+          return propSym ? netBrandStep(env, typeOf(env, propSym), library).net : undefined
+        }
         if (ts.isVariableDeclaration(decl) && decl.initializer && isImmutableLocalContainer(decl, false, seen)) {
           return provenProp(decl.initializer, prop, seen)
         }
@@ -1546,6 +1556,14 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
           if (ts.isVariableDeclaration(varDecl) && varDecl.initializer) {
             return provenProp(varDecl.initializer, prop, seen)
           }
+        }
+      }
+      if (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression)) {
+        const decl = resolveExportDecl(cur.expression, cur.name.text)
+        if (decl && ts.isVariableDeclaration(decl) && isAmbientConst(decl)) {
+          const objType = checker.getNonNullableType(checker.getTypeAtLocation(decl))
+          const propSym = checker.getPropertyOfType(objType, prop)
+          return propSym ? netBrandStep(env, typeOf(env, propSym), library).net : undefined
         }
       }
       return undefined
