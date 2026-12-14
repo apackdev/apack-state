@@ -978,6 +978,116 @@ export const mkOw = () => ow.state<{ data: { n: number } }, { type: 'GO' }>()
       ]) {
         deepStrictEqual(edges(each!), ['tell system target X'])
       }
+      // Legitimate nullable, non-null-asserted, coalescing, and guarded `DefinedNet` builders/definers keep peers.
+      const nullableGraphs = compiled(`
+import type { NetDefiner, NetStateBuilder } from '${door}'
+type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
+type RealDefiner = NetDefiner<RealNet, { data: { n: number } }, { type: 'GO' }, {}, never>
+const realNet = defineNet<RealNet>({ peers: { target: true } })
+declare const cond: boolean
+declare const maybeDef: RealDefiner | undefined
+declare const maybeBuilder: NetStateBuilder<RealNet> | undefined
+const arrState = [realNet.state]
+const arrNamed = [realNet.define('box')]
+const arrDefine = [realNet.define]
+const arrDefiner = [realNet.state<{ data: { n: number } }, { type: 'GO' }>()]
+const mapDefiner = new Map<string, RealDefiner>([['k', realNet.state<{ data: { n: number } }, { type: 'GO' }>()]])
+const nonNullDef = (cond ? realNet.state<{ data: { n: number } }, { type: 'GO' }>() : null)!
+export const n1 = arrState[0]!<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n2 = arrNamed[0]!<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n3 = arrDefine[0]!('box')<{ data: { n: number } }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n4 = nonNullDef({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n5 = (maybeDef ?? realNet.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n6 = (maybeBuilder ?? realNet.state)<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n7 = ((cond && realNet.state<{ data: { n: number } }, { type: 'GO' }>()) || realNet.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n8 = arrDefiner[0]!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n9 = mapDefiner.get('k')!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const n10 = maybeDef!({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+const owGuard = Object.assign({}, realNet, { state })
+export const n11 = (owGuard.state<{ data: { n: number } }, { type: 'GO' }>() && realNet.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+      strictEqual(nullableGraphs.length, 11)
+      for (const each of nullableGraphs) deepStrictEqual(edges(each), ['tell peer target X'])
+      // Additional `overwrittenCall` forms: computed-key / nested / default / array destructuring, tuple indexing,
+      // object-returning factories, getters, logical/destructuring/property assignments, `Object.assign` copies,
+      // class static fields/methods, cross-file same-offset aliases, and TS namespace `export const`s.
+      const extraOwGraphs = compiled(
+        `import { box } from './same-offset.ts'
+import type { NetDefiner } from '${door}'
+type WithPeer = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
+type RealDefiner = NetDefiner<WithPeer, { data: { n: number } }, { type: 'GO' }, {}, never>
+const a = defineNet<WithPeer>({ peers: { target: true } })
+const owState = Object.assign({}, a, { state })
+const { ['d']: compDestr } = { d: owState.state<{ data: { n: number } }, { type: 'GO' }>() }
+const { nested: { d: nestedDestr } } = { nested: { d: owState.state<{ data: { n: number } }, { type: 'GO' }>() } }
+const { d: defaultDestr = owState.state<{ data: { n: number } }, { type: 'GO' }>() } = {} as { d?: RealDefiner }
+const [arrDestr] = [owState.state<{ data: { n: number } }, { type: 'GO' }>()] as const
+const tupleOw: readonly [RealDefiner] = [owState.state<{ data: { n: number } }, { type: 'GO' }>()]
+const mkObj = () => ({ d: owState.state<{ data: { n: number } }, { type: 'GO' }>() })
+const getterObj = { get d() { return owState.state<{ data: { n: number } }, { type: 'GO' }>() } }
+let coalesceLet: RealDefiner | undefined
+coalesceLet ??= owState.state<{ data: { n: number } }, { type: 'GO' }>()
+let destrAssigned = a.state<{ data: { n: number } }, { type: 'GO' }>()
+;({ destrAssigned } = { destrAssigned: owState.state<{ data: { n: number } }, { type: 'GO' }>() })
+const propBox = { d: a.state<{ data: { n: number } }, { type: 'GO' }>() }
+propBox.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+const saved = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+const assignCopy = Object.assign({}, { saved })
+class StaticBox {
+  static d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+  static mk() {
+    return owState.state<{ data: { n: number } }, { type: 'GO' }>()
+  }
+}
+export const e1 = compDestr({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e2 = nestedDestr({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e3 = defaultDestr({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e4 = arrDestr({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e5 = tupleOw[0]({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e6 = ([owState.state<{ data: { n: number } }, { type: 'GO' }>()] as const)[0]({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e7 = mkObj().d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e8 = getterObj.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e9 = coalesceLet({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e10 = destrAssigned({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e11 = propBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e12 = assignCopy.saved({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e13 = StaticBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e14 = StaticBox.mk()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const e15 = box.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        {
+          'same-offset.ts': `import { defineNet, state } from '${door}'
+type WithPeer = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
+const a = defineNet<WithPeer>({ peers: { target: true } })
+const ow = Object.assign({}, a, { state })
+const inn = { d: ow.state<{ data: { n: number } }, { type: 'GO' }>() }
+export const box = inn
+`,
+        },
+      )
+      strictEqual(extraOwGraphs.length, 15)
+      for (const each of extraOwGraphs) deepStrictEqual(edges(each), ['tell system target X'])
+      // Exact cross-file byte-offset collision probe: `box` in `states.ts` and `inn` in `pad.ts` share `(pos, end)`
+      // including leading trivia (the single space after `=`).
+      const callerSrc = `import { box } from './pad.ts'\nexport const s = box.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })\n`
+      const preludeLen = `import { answered, given, prepared, state, defineNet } from '${door}'\n`.length
+      const boxPos = preludeLen + callerSrc.indexOf(' box.d')
+      const padHead = `import { defineNet, state } from '${door}'\n/*`
+      const padTail = `*/\nexport const box =`
+      const commentLen = Math.max(0, boxPos - (padHead.length + padTail.length))
+      const padSrc = `${padHead}${' '.repeat(commentLen)}${padTail} inn\ntype W = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }\nconst a = defineNet<W>({ peers: { target: true } })\nconst inn = { d: Object.assign({}, a, { state }).state<{ data: { n: number } }, { type: 'GO' }>() }\n`
+      const [sameOffsetGraph] = compiled(callerSrc, { 'pad.ts': padSrc })
+      deepStrictEqual(edges(sameOffsetGraph!), ['tell system target X'])
+      // Overwritten call stored in a TS `namespace` `export const` (non-erasable syntax, checked via `graphsIn`).
+      const [nsOwInside, nsOwOutside] = graphsIn(`
+type WithPeer = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
+const a = defineNet<WithPeer>({ peers: { target: true } })
+const owState = Object.assign({}, a, { state })
+namespace NS {
+  export const saved = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+  export const inside = saved({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+}
+export const outside = NS.saved({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+      deepStrictEqual(edges(nsOwInside!), ['tell system target X'])
+      deepStrictEqual(edges(nsOwOutside!), ['tell system target X'])
       const [foreignBrandGraph] = compiled(`${netHeader}
 declare const NET_BRAND: unique symbol
 type LocalNet = { here: { target: { events: { type: 'X' } } }; views: {}; peers: {} }
