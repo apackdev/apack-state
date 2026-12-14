@@ -3103,6 +3103,94 @@ export type Sneaky<S> = S extends { readonly __rareNs: true }
     nsQualified.some((p) => p.includes("door scope 'Scope' in door/index.ts has unledgered member 'sneakyNsVerb'")),
     nsQualified.join('; '),
   )
+
+  // R4-1: generic type argument forwarded from NetDefiner into NetDefinerShape preserves lexical typeEnv
+  const netDefinerForwardedArg = checkTree({
+    'door/index.ts': `${miniDoor}
+export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+type RareNetExtra<S> = S extends { readonly __rareR41: true }
+  ? {
+      readonly sneakyNetArgKey?: () => void
+      readonly run?: (run: (opts: { readonly work: () => unknown; readonly sneakyNetArgOpt?: number }) => Built<'run'>) => unknown
+    }
+  : unknown
+interface NetDefinerShape<N extends Net, S, Extra = unknown> {
+  <D extends Typed<S>>(def: D & Extra): D
+}
+export type NetDefiner<N extends Net, S> = NetDefinerShape<N, S, RareNetExtra<S>>
+`,
+  })
+  ok(
+    netDefinerForwardedArg.some((p) =>
+      p.includes("door form 'sneakyNetArgKey' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    netDefinerForwardedArg.join('; '),
+  )
+  ok(
+    netDefinerForwardedArg.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyNetArgOpt'"),
+    ),
+    netDefinerForwardedArg.join('; '),
+  )
+
+  // R4-2: Readonly/Partial/Record/IndexedAccess in conditional branches for tables, builders, and outer forms
+  const wrappedConditional = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type RareHandlers = { readonly fn: (event: unknown, scope: Scope & { readonly sneakyIdxOnVerb: () => void }) => void }
+type RareWrapped<S> = S extends { readonly __rareWrap: true }
+  ? {
+      readonly on?: Readonly<{ readonly [K in string]?: (event: unknown, scope: Scope & { readonly sneakyReadonlyOnVerb: () => void }) => void }> & { readonly [K in string]?: RareHandlers['fn'] }
+      readonly calls?: (build: Readonly<{ readonly single: (opts: { readonly work: () => unknown; readonly sneakyReadonlyCallOpt?: number }) => Built<'call single'> }> & Record<'each', (opts: { readonly work: () => unknown; readonly sneakyRecordCallOpt?: number }) => Built<'call each'>>) => unknown
+      readonly run?: Readonly<(run: (opts: { readonly work: () => unknown; readonly sneakyOuterReadonlyOpt?: number }) => Built<'run'>) => unknown>
+    }
+  : {}
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareWrapped<S>'),
+  })
+  for (const expected of [
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyReadonlyOnVerb'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyIdxOnVerb'",
+    "form 'calls' in door/index.ts accepts unledgered entry option 'sneakyReadonlyCallOpt'",
+    "form 'calls' in door/index.ts accepts unledgered entry option 'sneakyRecordCallOpt'",
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyOuterReadonlyOpt'",
+  ]) {
+    ok(
+      wrappedConditional.some((p) => p.includes(expected)),
+      `missing "${expected}" in: ${wrappedConditional.join('; ')}`,
+    )
+  }
+
+  // R4-3: explicitly typed `export const state: StateMaker = ...` and overloaded `export function state`
+  const typedConstState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `type StateMaker = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR43: true } ? { readonly sneakyTypedStateKey?: () => void } : unknown)) => D
+export const state: StateMaker = (() => (def: unknown) => def) as unknown as StateMaker`,
+    ),
+  })
+  ok(
+    typedConstState.some((p) =>
+      p.includes("door form 'sneakyTypedStateKey' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    typedConstState.join('; '),
+  )
+
+  const overloadedFnState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `export function state<S = {}>(): <D extends Typed<S>>(def: D & (S extends { readonly __rareR43b: true } ? { readonly sneakyOverloadKey?: () => void } : unknown)) => D
+export function state() { return (def: unknown) => def }`,
+    ),
+  })
+  ok(
+    overloadedFnState.some((p) =>
+      p.includes("door form 'sneakyOverloadKey' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    overloadedFnState.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
