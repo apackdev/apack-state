@@ -767,7 +767,6 @@ const isLibraryStateBuilder = (
   return false
 }
 
-/** Extracts peer names from a `Net` type's `peers` property. */
 /**
  * The names the net of a definition `defineNet<N>()` makes says are peers: the keys of `N`'s `peers`, whether or not
  * it is optional, which the options list, each as `true`, as their type requires. A name a handler tells or asks by

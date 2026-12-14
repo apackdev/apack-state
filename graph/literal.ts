@@ -750,7 +750,8 @@ const untrustedBuilderOfDecl = (
   seen.add(decl)
   try {
     const { initializer } = decl
-    if (!ownCodeLeavesAsWritten(env, initializer, cache, depth)) return undefined
+    if (frozenOf(env, initializer) === 'not all' || !ownCodeLeavesAsWritten(env, initializer, cache, depth))
+      return undefined
     const symbol = checker.getSymbolAtLocation(decl.name)
     const refs = namesIn(env, decl.getSourceFile(), cache).get(decl.name.text) ?? []
     const isUntrustedStateObject = (obj: TS.Node, seenObjs = new Set<TS.Node>()): boolean => {
@@ -807,6 +808,21 @@ const untrustedBuilderOfDecl = (
       for (;;) {
         const p = cur.parent as TS.Node | undefined
         if (!p) return undefined
+        if (ts.isObjectLiteralExpression(cur) && isLeftUnfrozen(env, cur)) return undefined
+        if (
+          ts.isObjectLiteralExpression(cur) &&
+          isUntrustedStateObject(cur) &&
+          !buildersLeaveAsWritten(env, cur, cache, depth)
+        )
+          return undefined
+        if (
+          ts.isSpreadElement(p) &&
+          (!ts.isArrayLiteralExpression(p.parent) ||
+            !real(env, env.checker.getTypeAtLocation(cur)).every(
+              (m) => env.checker.isArrayType(m) || env.checker.isTupleType(m),
+            ))
+        )
+          return undefined
         if (
           ((ts.isParenthesizedExpression(p) ||
             ts.isAsExpression(p) ||

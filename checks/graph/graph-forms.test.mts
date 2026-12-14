@@ -1792,6 +1792,59 @@ export const g = st<Shape, { type: 'GO' }, { run: { args: {}; answer: unknown } 
   answers: { run: () => sub },
   states: { a: { ...sub }, b: {} },
 })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const mutate = <T>(...args: T[]): T => args[0]!
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: mutate(...[sub]) } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+const arr = [sub]
+const mutate = <T>(...args: T[]): T => args[0]!
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: mutate(...arr) } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const timer = { after: 5, expired: () => {} }
+const mutate = <T>(...args: T[]): T => args[0]!
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single(mutate(...[timer])) }), states: { a: {} } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ ...timer }) }), states: { a: {} } })`,
+        `type Shape = { data: { xs: unknown[] }; arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} }, [Symbol.iterator]() { return [][Symbol.iterator]() } }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ data: { xs: [...sub] }, initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: {} } })
+export const g = state<Shape, { type: 'GO' }>()({ data: { xs: [] }, initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { __proto__: Object.prototype, a: sub } as any })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+        `type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({
+  initial: 'a',
+  arms({ single }) {
+    ;(this as any).states.a.on.GO = () => {}
+    return { u: single({ after: 5, expired: () => {} }) }
+  },
+  states: { a: sub },
+})
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
       ]) {
         const gs = graphsIn(userEscapeSrc)
         const escapedGraph = gs[gs.length - 1]!
