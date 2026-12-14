@@ -2654,6 +2654,32 @@ export function doorForms(root) {
       seen.delete(node)
     }
   }
+  const collectInferredReturnTypeNodes = (fnNode, out) => {
+    const visitBody = (n) => {
+      if (n === undefined) return
+      if (ts.isReturnStatement(n) && n.expression !== undefined) {
+        let expr = n.expression
+        while (ts.isParenthesizedExpression(expr)) expr = expr.expression
+        if (ts.isAsExpression(expr) || ts.isSatisfiesExpression(expr)) {
+          out.push({ node: expr.type, env: new Map() })
+        }
+        return
+      }
+      if (ts.isFunctionLike(n) && n !== fnNode) return
+      ts.forEachChild(n, visitBody)
+    }
+    if (fnNode.body !== undefined) {
+      if (ts.isBlock(fnNode.body)) {
+        visitBody(fnNode.body)
+      } else {
+        let expr = fnNode.body
+        while (ts.isParenthesizedExpression(expr)) expr = expr.expression
+        if (ts.isAsExpression(expr) || ts.isSatisfiesExpression(expr)) {
+          out.push({ node: expr.type, env: new Map() })
+        }
+      }
+    }
+  }
   const collectDefineNetReturnNodes = (fnStmts, varDecl) => {
     const netRetNodes = []
     if (fnStmts.length > 0) {
@@ -2661,6 +2687,7 @@ export function doorForms(root) {
       const sigs = overloads.length > 0 ? overloads : fnStmts
       for (const s of sigs) {
         if (s.type !== undefined) netRetNodes.push({ node: s.type, env: new Map() })
+        else collectInferredReturnTypeNodes(s, netRetNodes)
       }
     }
     if (varDecl !== undefined) {
@@ -2672,8 +2699,9 @@ export function doorForms(root) {
         if (satType !== undefined) collectReturnTypeNodes(satType, new Map(), netRetNodes)
         if (varDecl.initializer !== undefined) {
           const fn = unwrapExpr(varDecl.initializer)
-          if (fn !== undefined && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && fn.type !== undefined) {
-            netRetNodes.push({ node: fn.type, env: new Map() })
+          if (fn !== undefined && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
+            if (fn.type !== undefined) netRetNodes.push({ node: fn.type, env: new Map() })
+            else collectInferredReturnTypeNodes(fn, netRetNodes)
           }
         }
       }
@@ -2729,7 +2757,7 @@ export function doorForms(root) {
   const seenChildAstNodes = new Set()
   for (let i = 0; i < statesQueue.length; i++) {
     const { node: rootAst, env: rootEnv, fromTyped, depth } = statesQueue[i]
-    if (depth > 4) continue
+    if (depth > 2) continue
     if (rootEnv.size === 0) {
       if (seenStatesRootAst.has(rootAst)) continue
       seenStatesRootAst.add(rootAst)
@@ -2738,12 +2766,9 @@ export function doorForms(root) {
       const childNodes = []
       collectStatesChildAstNodes(statesHit.node, statesHit.env, childNodes)
       for (const child of childNodes) {
-        const isBoundRef =
-          ts.isTypeReferenceNode(child.node) &&
-          ts.isIdentifier(child.node.typeName) &&
-          child.env.has(child.node.typeName.text)
-        if (!isBoundRef && seenChildAstNodes.has(child.node)) continue
-        if (!isBoundRef) seenChildAstNodes.add(child.node)
+        const dependsOnEnv = child.env.size > 0 && usesTypeEnv(child.node, child.env)
+        if (!dependsOnEnv && seenChildAstNodes.has(child.node)) continue
+        if (!dependsOnEnv) seenChildAstNodes.add(child.node)
         if (fromTyped) {
           collectAst(child.node, typedKeys, excludedStateKeys, child.env)
           for (const k of typedKeys) keys.add(k)
@@ -3188,31 +3213,68 @@ export function doorForms(root) {
   const ALL_ENTRY_FORMS = new Set(['answers', 'holds', 'loads', 'follows', 'run', 'write', 'calls', 'arms', 'starts'])
   const ENTRY_OPTION_FORMS = new Set(['run', 'write', 'holds', 'loads', 'follows', 'calls', 'arms', 'starts'])
   const SINGLE_ENTRY_OPTION_FORMS = new Set(['run', 'write'])
-  const collectDirectAnswerEntryValueChecked = (valType, outSet, seen = new Set()) => {
+  const PRIMITIVE_OR_TOP_FLAGS =
+    ts.TypeFlags.StringLike |
+    ts.TypeFlags.NumberLike |
+    ts.TypeFlags.BooleanLike |
+    ts.TypeFlags.BigIntLike |
+    ts.TypeFlags.ESSymbolLike |
+    ts.TypeFlags.Null |
+    ts.TypeFlags.Undefined |
+    ts.TypeFlags.Void |
+    ts.TypeFlags.Never |
+    ts.TypeFlags.Any |
+    ts.TypeFlags.Unknown
+
+  const isStringLikeChecked = (t) => {
+    if (t === undefined) return false
+    if ((t.flags & ts.TypeFlags.StringLike) !== 0) return true
+    if (t.isUnion()) return t.types.length > 0 && t.types.every(isStringLikeChecked)
+    const base = checker.getBaseConstraintOfType(t)
+    return base !== undefined && base !== t && isStringLikeChecked(base)
+  }
+
+  const addCheckedObjectKeys = (type, targetSet, excludedNames, seen = new Set()) => {
+    if (type === undefined || seen.has(type)) return
+    seen.add(type)
+    if ((type.flags & PRIMITIVE_OR_TOP_FLAGS) !== 0) return
+    if (type.isUnionOrIntersection()) {
+      for (const part of type.types) addCheckedObjectKeys(part, targetSet, excludedNames, seen)
+      return
+    }
+    if (type.getCallSignatures().length > 0 && type.getProperties().length === 0) return
+    for (const prop of type.getProperties()) {
+      if (isSymbolPropName(prop.name) || excludedNames.has(prop.name)) continue
+      const propType = checker.getTypeOfSymbol(prop)
+      if (isNonFormCheckedType(propType)) continue
+      targetSet.add(prop.name)
+    }
+  }
+  const collectDirectEntryValueChecked = (formName, valType, outSet, seen = new Set()) => {
     if (valType === undefined || seen.has(valType) || isNonFormCheckedType(valType)) return
     seen.add(valType)
     if (valType.isUnion()) {
-      for (const part of valType.types) collectDirectAnswerEntryValueChecked(part, outSet, seen)
+      for (const part of valType.types) collectDirectEntryValueChecked(formName, part, outSet, seen)
       return
     }
     if (valType.getCallSignatures().length > 0 || isBuiltReturn(valType)) return
-    addCheckedKeys(valType, outSet, new Set())
-    harvestEntryScopesChecked('answers', undefined, { parameters: [] }, valType)
+    addCheckedObjectKeys(valType, outSet, new Set())
+    harvestEntryScopesChecked(formName, undefined, { parameters: [] }, valType)
   }
-  const collectDirectAnswerTableChecked = (tableType, outSet, seen = new Set()) => {
+  const collectDirectEntryTableChecked = (formName, tableType, outSet, seen = new Set()) => {
     if (tableType === undefined || seen.has(tableType) || isNonFormCheckedType(tableType)) return
     seen.add(tableType)
     if (tableType.isUnionOrIntersection()) {
-      for (const part of tableType.types) collectDirectAnswerTableChecked(part, outSet, seen)
+      for (const part of tableType.types) collectDirectEntryTableChecked(formName, part, outSet, seen)
       return
     }
     if (tableType.getCallSignatures().length > 0) return
     for (const info of checker.getIndexInfosOfType(tableType)) {
-      collectDirectAnswerEntryValueChecked(info.type, outSet)
+      collectDirectEntryValueChecked(formName, info.type, outSet)
     }
     for (const prop of tableType.getProperties()) {
       if (isSymbolPropName(prop.name)) continue
-      collectDirectAnswerEntryValueChecked(checker.getTypeOfSymbol(prop), outSet)
+      collectDirectEntryValueChecked(formName, checker.getTypeOfSymbol(prop), outSet)
     }
   }
   const collectDirectEntryOptionsChecked = (formName, type, outSet, seen = new Set()) => {
@@ -3222,16 +3284,16 @@ export function doorForms(root) {
       for (const part of type.types) collectDirectEntryOptionsChecked(formName, part, outSet, seen)
       return
     }
-    if (type.getCallSignatures().length > 0) return
+    if (type.getCallSignatures().length > 0 || isBuiltReturn(type)) return
     if (SINGLE_ENTRY_OPTION_FORMS.has(formName)) {
-      addCheckedKeys(type, outSet, new Set())
+      addCheckedObjectKeys(type, outSet, new Set())
       harvestEntryScopesChecked(formName, undefined, { parameters: [] }, type)
       return
     }
-    addCheckedKeys(type, outSet, new Set())
+    addCheckedObjectKeys(type, outSet, new Set())
     for (const info of checker.getIndexInfosOfType(type)) {
-      if (!isNonFormCheckedType(info.type)) {
-        addCheckedKeys(info.type, outSet, new Set())
+      if (!isNonFormCheckedType(info.type) && !isBuiltReturn(info.type)) {
+        addCheckedObjectKeys(info.type, outSet, new Set())
         harvestEntryScopesChecked(formName, undefined, { parameters: [] }, info.type)
       }
     }
@@ -3241,12 +3303,14 @@ export function doorForms(root) {
     if (ENTRY_OPTION_FORMS.has(formName)) {
       collectDirectEntryOptionsChecked(formName, propType, outSet)
     } else if (formName === 'answers') {
-      collectDirectAnswerTableChecked(propType, outSet)
+      collectDirectEntryTableChecked('answers', propType, outSet)
     }
     const outerSigs = collectCallSigs(propType)
     for (const outerSig of outerSigs) {
-      if (formName === 'answers') {
-        collectDirectAnswerTableChecked(outerSig.getReturnType(), outSet)
+      if (SINGLE_ENTRY_OPTION_FORMS.has(formName)) {
+        collectDirectEntryValueChecked(formName, outerSig.getReturnType(), outSet)
+      } else if (ALL_ENTRY_FORMS.has(formName)) {
+        collectDirectEntryTableChecked(formName, outerSig.getReturnType(), outSet)
       }
       const builderSym = outerSig.parameters[0]
       if (builderSym === undefined) continue
@@ -3263,18 +3327,27 @@ export function doorForms(root) {
         }
         if (seenForSub.has(bsig)) return
         seenForSub.add(bsig)
-        const optParam = bsig.parameters[bsig.parameters.length - 1]
-        if (optParam === undefined) return
-        const optType = checker.getTypeOfSymbol(optParam)
-        addCheckedKeys(optType, outSet, new Set())
-        if (
-          optParam.valueDeclaration !== undefined &&
-          ts.isParameter(optParam.valueDeclaration) &&
-          optParam.valueDeclaration.type !== undefined
-        ) {
-          collectAst(optParam.valueDeclaration.type, outSet, new Set())
+        if (formName === 'calls' && bsig.parameters.length >= 3) {
+          collectParamScope(checker.getTypeOfSymbol(bsig.parameters[0]), 0, ensureScopeSet('CallFrom'))
         }
-        harvestEntryScopesChecked(formName, subName, bsig, optType)
+        const isAskOverload =
+          (formName === 'loads' || formName === 'calls') &&
+          bsig.parameters.length >= 3 &&
+          isStringLikeChecked(checker.getTypeOfSymbol(bsig.parameters[1]))
+        for (let pi = 0; pi < bsig.parameters.length; pi++) {
+          if (isAskOverload && pi < 2) continue
+          const optParam = bsig.parameters[pi]
+          const optType = checker.getTypeOfSymbol(optParam)
+          addCheckedObjectKeys(optType, outSet, new Set())
+          if (
+            optParam.valueDeclaration !== undefined &&
+            ts.isParameter(optParam.valueDeclaration) &&
+            optParam.valueDeclaration.type !== undefined
+          ) {
+            collectAst(optParam.valueDeclaration.type, outSet, new Set())
+          }
+          harvestEntryScopesChecked(formName, subName, { parameters: [] }, optType)
+        }
       }
       for (const bsig of directSigs) inspectBuilderSig(bsig, undefined)
       for (const subProp of builderType.getProperties()) {
@@ -3421,10 +3494,21 @@ export function doorForms(root) {
         const params = nonThisParams(node.parameters)
         if (params.length === 0) return
         if (!ALL_ENTRY_FORMS.has(formName) && hasBuiltType && !isBuiltReturnAst(node.type, env)) return
-        const optParam = params[params.length - 1]
-        if (optParam?.type !== undefined) {
-          collectAst(optParam.type, outSet, new Set(), env)
-          harvestEntryScopesAst(formName, subName, params, optParam.type, env)
+        if (formName === 'calls' && params.length >= 3 && params[0]?.type !== undefined) {
+          collectParamScopeAst(params[0].type, 0, env, ensureScopeSet('CallFrom'))
+        }
+        const isAskOverload =
+          (formName === 'loads' || formName === 'calls') &&
+          params.length >= 3 &&
+          params[1]?.type !== undefined &&
+          isStringLikeChecked(checker.getTypeFromTypeNode(params[1].type))
+        for (let pi = 0; pi < params.length; pi++) {
+          if (isAskOverload && pi < 2) continue
+          const optParam = params[pi]
+          if (optParam?.type !== undefined) {
+            collectAst(optParam.type, outSet, new Set(), env)
+            harvestEntryScopesAst(formName, subName, [], optParam.type, env)
+          }
         }
         return
       }
@@ -3513,10 +3597,21 @@ export function doorForms(root) {
             const params = nonThisParams(member.parameters)
             if (params.length === 0) continue
             if (!ALL_ENTRY_FORMS.has(formName) && hasBuiltType && !isBuiltReturnAst(member.type, env)) continue
-            const optParam = params[params.length - 1]
-            if (optParam?.type !== undefined) {
-              collectAst(optParam.type, outSet, new Set(), env)
-              harvestEntryScopesAst(formName, mName ?? subName, params, optParam.type, env)
+            if (formName === 'calls' && params.length >= 3 && params[0]?.type !== undefined) {
+              collectParamScopeAst(params[0].type, 0, env, ensureScopeSet('CallFrom'))
+            }
+            const isAskOverload =
+              (formName === 'loads' || formName === 'calls') &&
+              params.length >= 3 &&
+              params[1]?.type !== undefined &&
+              isStringLikeChecked(checker.getTypeFromTypeNode(params[1].type))
+            for (let pi = 0; pi < params.length; pi++) {
+              if (isAskOverload && pi < 2) continue
+              const optParam = params[pi]
+              if (optParam?.type !== undefined) {
+                collectAst(optParam.type, outSet, new Set(), env)
+                harvestEntryScopesAst(formName, mName ?? subName, [], optParam.type, env)
+              }
             }
           }
         }
@@ -3602,21 +3697,28 @@ export function doorForms(root) {
       seen.delete(node)
     }
   }
-  const collectAnswerEntryValueAst = (node, env, outSet, seen = new Set(), depth = 0) => {
+  const collectDirectEntryValueAst = (formName, node, env, outSet, seen = new Set(), depth = 0) => {
     if (node === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
     try {
       if (ts.isParenthesizedTypeNode(node)) {
-        collectAnswerEntryValueAst(node.type, env, outSet, seen, depth + 1)
+        collectDirectEntryValueAst(formName, node.type, env, outSet, seen, depth + 1)
         return
       }
       if (ts.isUnionTypeNode(node) || ts.isIntersectionTypeNode(node)) {
-        for (const part of node.types) collectAnswerEntryValueAst(part, env, outSet, seen, depth + 1)
+        for (const part of node.types) collectDirectEntryValueAst(formName, part, env, outSet, seen, depth + 1)
         return
       }
       if (ts.isConditionalTypeNode(node)) {
-        collectAnswerEntryValueAst(node.trueType, shadowInferParams(node.extendsType, env), outSet, seen, depth + 1)
-        collectAnswerEntryValueAst(node.falseType, env, outSet, seen, depth + 1)
+        collectDirectEntryValueAst(
+          formName,
+          node.trueType,
+          shadowInferParams(node.extendsType, env),
+          outSet,
+          seen,
+          depth + 1,
+        )
+        collectDirectEntryValueAst(formName, node.falseType, env, outSet, seen, depth + 1)
         return
       }
       if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node) || ts.isMethodSignature(node)) return
@@ -3625,7 +3727,7 @@ export function doorForms(root) {
         const hasCallSig = node.members.some((m) => ts.isCallSignatureDeclaration(m))
         if (!hasCallSig) {
           collectAst(node, outSet, new Set(), env)
-          harvestEntryScopesAst('answers', undefined, [], node, env)
+          harvestEntryScopesAst(formName, undefined, [], node, env)
         }
         return
       }
@@ -3634,18 +3736,19 @@ export function doorForms(root) {
         if (refName !== undefined) {
           const bound = env.get(refName)
           if (bound !== undefined) {
-            collectAnswerEntryValueAst(bound.node, bound.env, outSet, seen, depth + 1)
+            collectDirectEntryValueAst(formName, bound.node, bound.env, outSet, seen, depth + 1)
             return
           }
           if (PASS_THROUGH_WRAPPERS.has(refName) && node.typeArguments?.length === 1) {
-            collectAnswerEntryValueAst(node.typeArguments[0], env, outSet, seen, depth + 1)
+            collectDirectEntryValueAst(formName, node.typeArguments[0], env, outSet, seen, depth + 1)
             return
           }
         }
         const target = resolveTypeNameSymbol(node.typeName)
         for (const d of target?.declarations ?? []) {
           if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
-            collectAnswerEntryValueAst(
+            collectDirectEntryValueAst(
+              formName,
               ts.isTypeAliasDeclaration(d) ? d.type : d,
               bindTypeParams(d, node.typeArguments, env),
               outSet,
@@ -3659,33 +3762,40 @@ export function doorForms(root) {
       seen.delete(node)
     }
   }
-  const collectAnswerDirectTableAst = (node, env, outSet, seen = new Set(), depth = 0) => {
+  const collectDirectEntryTableAst = (formName, node, env, outSet, seen = new Set(), depth = 0) => {
     if (node === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
     try {
       if (ts.isParenthesizedTypeNode(node)) {
-        collectAnswerDirectTableAst(node.type, env, outSet, seen, depth + 1)
+        collectDirectEntryTableAst(formName, node.type, env, outSet, seen, depth + 1)
         return
       }
       if (ts.isUnionTypeNode(node) || ts.isIntersectionTypeNode(node)) {
-        for (const part of node.types) collectAnswerDirectTableAst(part, env, outSet, seen, depth + 1)
+        for (const part of node.types) collectDirectEntryTableAst(formName, part, env, outSet, seen, depth + 1)
         return
       }
       if (ts.isConditionalTypeNode(node)) {
-        collectAnswerDirectTableAst(node.trueType, shadowInferParams(node.extendsType, env), outSet, seen, depth + 1)
-        collectAnswerDirectTableAst(node.falseType, env, outSet, seen, depth + 1)
+        collectDirectEntryTableAst(
+          formName,
+          node.trueType,
+          shadowInferParams(node.extendsType, env),
+          outSet,
+          seen,
+          depth + 1,
+        )
+        collectDirectEntryTableAst(formName, node.falseType, env, outSet, seen, depth + 1)
         return
       }
       if (ts.isMappedTypeNode(node)) {
-        if (node.type !== undefined) collectAnswerEntryValueAst(node.type, env, outSet)
+        if (node.type !== undefined) collectDirectEntryValueAst(formName, node.type, env, outSet)
         return
       }
       if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
         for (const member of node.members) {
           if (ts.isIndexSignatureDeclaration(member) && member.type !== undefined) {
-            collectAnswerEntryValueAst(member.type, env, outSet)
+            collectDirectEntryValueAst(formName, member.type, env, outSet)
           } else if (ts.isPropertySignature(member) && member.type !== undefined) {
-            collectAnswerEntryValueAst(member.type, env, outSet)
+            collectDirectEntryValueAst(formName, member.type, env, outSet)
           }
         }
         return
@@ -3695,22 +3805,23 @@ export function doorForms(root) {
         if (refName !== undefined) {
           const bound = env.get(refName)
           if (bound !== undefined) {
-            collectAnswerDirectTableAst(bound.node, bound.env, outSet, seen, depth + 1)
+            collectDirectEntryTableAst(formName, bound.node, bound.env, outSet, seen, depth + 1)
             return
           }
           if (PASS_THROUGH_WRAPPERS.has(refName) && node.typeArguments?.length === 1) {
-            collectAnswerDirectTableAst(node.typeArguments[0], env, outSet, seen, depth + 1)
+            collectDirectEntryTableAst(formName, node.typeArguments[0], env, outSet, seen, depth + 1)
             return
           }
           if (refName === 'Record' && node.typeArguments?.length === 2) {
-            collectAnswerEntryValueAst(node.typeArguments[1], env, outSet)
+            collectDirectEntryValueAst(formName, node.typeArguments[1], env, outSet)
             return
           }
         }
         const target = resolveTypeNameSymbol(node.typeName)
         for (const d of target?.declarations ?? []) {
           if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
-            collectAnswerDirectTableAst(
+            collectDirectEntryTableAst(
+              formName,
               ts.isTypeAliasDeclaration(d) ? d.type : d,
               bindTypeParams(d, node.typeArguments, env),
               outSet,
@@ -3751,9 +3862,13 @@ export function doorForms(root) {
       if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node) || ts.isMethodSignature(node)) {
         const bParam = nonThisParams(node.parameters)[0]
         if (bParam?.type !== undefined) collectBuilderOptionsAst(formName, undefined, bParam.type, env, outSet)
-        if (formName === 'answers' && node.type !== undefined) {
-          collectTableParamScopeAst(node.type, 1, env, scopes.AnswerScope)
-          collectAnswerDirectTableAst(node.type, env, outSet)
+        if (node.type !== undefined) {
+          if (formName === 'answers') collectTableParamScopeAst(node.type, 1, env, scopes.AnswerScope)
+          if (SINGLE_ENTRY_OPTION_FORMS.has(formName)) {
+            collectDirectEntryValueAst(formName, node.type, env, outSet)
+          } else if (ALL_ENTRY_FORMS.has(formName)) {
+            collectDirectEntryTableAst(formName, node.type, env, outSet)
+          }
         }
         return
       }
@@ -3771,11 +3886,8 @@ export function doorForms(root) {
         return
       }
       if (ts.isMappedTypeNode(node)) {
-        if (ENTRY_OPTION_FORMS.has(formName) && node.type !== undefined) {
-          collectAst(node.type, outSet, new Set(), env)
-          harvestEntryScopesAst(formName, undefined, [], node.type, env)
-        } else if (formName === 'answers' && node.type !== undefined) {
-          collectAnswerEntryValueAst(node.type, env, outSet)
+        if (ALL_ENTRY_FORMS.has(formName) && node.type !== undefined) {
+          collectDirectEntryValueAst(formName, node.type, env, outSet)
         }
         return
       }
@@ -3808,19 +3920,17 @@ export function doorForms(root) {
         }
         if (!hasCallSig && ENTRY_OPTION_FORMS.has(formName)) {
           if (SINGLE_ENTRY_OPTION_FORMS.has(formName)) {
-            collectAst(node, outSet, new Set(), env)
-            harvestEntryScopesAst(formName, undefined, [], node, env)
+            collectDirectEntryValueAst(formName, node, env, outSet)
           } else {
             collectAst(node, outSet, new Set(), env)
             for (const member of node.members) {
               if (ts.isIndexSignatureDeclaration(member) && member.type !== undefined) {
-                collectAst(member.type, outSet, new Set(), env)
-                harvestEntryScopesAst(formName, undefined, [], member.type, env)
+                collectDirectEntryValueAst(formName, member.type, env, outSet)
               }
             }
           }
         } else if (!hasCallSig && formName === 'answers') {
-          collectAnswerDirectTableAst(node, env, outSet)
+          collectDirectEntryTableAst('answers', node, env, outSet)
         }
         return
       }
@@ -3836,13 +3946,8 @@ export function doorForms(root) {
             collectFormOuterBuildersAst(formName, node.typeArguments[0], env, outSet, seen, depth + 1)
             return
           }
-          if (refName === 'Record' && node.typeArguments?.length === 2 && ENTRY_OPTION_FORMS.has(formName)) {
-            collectAst(node.typeArguments[1], outSet, new Set(), env)
-            harvestEntryScopesAst(formName, undefined, [], node.typeArguments[1], env)
-            return
-          }
-          if (refName === 'Record' && node.typeArguments?.length === 2 && formName === 'answers') {
-            collectAnswerEntryValueAst(node.typeArguments[1], env, outSet)
+          if (refName === 'Record' && node.typeArguments?.length === 2 && ALL_ENTRY_FORMS.has(formName)) {
+            collectDirectEntryValueAst(formName, node.typeArguments[1], env, outSet)
             return
           }
         }

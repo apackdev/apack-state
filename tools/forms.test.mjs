@@ -3488,6 +3488,90 @@ export const defineNet = <N extends Net>(): WidenedNet<N> => ({ peers: [], resol
     grandchildForm.some((p) => p.includes("door form 'sneakyGrandchild' (on Typed in door/index.ts) has no row")),
     grandchildForm.join('; '),
   )
+
+  // R8-1: direct entry objects and inline scope verbs returned from builder functions on `run` and `calls` are caught
+  const builderReturnEntry = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+        "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => Built<'run'> | { readonly work: () => unknown; readonly sneakyRunRetOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyRunRetVerb: () => void }) => void }",
+      )
+      .replace(
+        "readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>\n      }) => unknown",
+        "readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>\n      }) => Readonly<Record<string, Built<'call single'> | { readonly work: () => unknown; readonly sneakyCallsRetOpt?: boolean }>>",
+      ),
+  })
+  for (const expected of [
+    "form 'run' in door/index.ts accepts unledgered entry option 'sneakyRunRetOpt'",
+    "door scope 'Scope' in door/index.ts has unledgered member 'sneakyRunRetVerb'",
+    "form 'calls' in door/index.ts accepts unledgered entry option 'sneakyCallsRetOpt'",
+  ]) {
+    ok(
+      builderReturnEntry.some((p) => p.includes(expected)),
+      `missing "${expected}": ${builderReturnEntry.join('; ')}`,
+    )
+  }
+
+  // R8-2: builder overload with a trailing parameter still inspects the earlier options parameter
+  const trailingParamBuilder = checkTree({
+    'door/index.ts': miniDoor.replace(
+      "readonly run?: (run: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'run'>) => unknown",
+      "readonly run?: (run: { (opts: { readonly work: () => unknown; readonly done?: () => unknown }): Built<'run'>; (opts: { readonly work: () => unknown; readonly sneakyTrailingOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyTrailingVerb: () => void }) => void }, tag?: unknown): Built<'run'> }) => unknown",
+    ),
+  })
+  ok(
+    trailingParamBuilder.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyTrailingOpt'"),
+    ),
+    trailingParamBuilder.join('; '),
+  )
+  ok(
+    trailingParamBuilder.some((p) =>
+      p.includes("door scope 'Scope' in door/index.ts has unledgered member 'sneakyTrailingVerb'"),
+    ),
+    trailingParamBuilder.join('; '),
+  )
+
+  // R8-3: grandchild-only form passed through a generic wrapper (`WrapChild<X>`) is not memoized away
+  const genericGrandchildWrap = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        'type WrapChild<X> = { readonly states?: WrapRec<X & { readonly sneakyGrandchildEnv?: () => void }> } & X\ntype WrapRec<X> = { readonly [K in string]?: WrapChild<X> }\ntype CallsKey<S>',
+      )
+      .replace(
+        'readonly states?: unknown',
+        'readonly states?: (S extends { readonly __rareGC: true } ? WrapRec<{}> : unknown)',
+      ),
+  })
+  ok(
+    genericGrandchildWrap.some((p) =>
+      p.includes("door form 'sneakyGrandchildEnv' (on Typed in door/index.ts) has no row"),
+    ),
+    genericGrandchildWrap.join('; '),
+  )
+
+  // R8-4: `defineNet` with inferred return type (no explicit `: DefinedNet<N>`) still walks conditional return branches
+  const inferredDefineNet = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const defineNet = () => ({ state, define: (_name: string) => state })',
+      `export type Net = { readonly here: unknown; readonly peers: unknown; readonly views: unknown }
+export const defineNet = <N extends Net>() => {
+  if (false as boolean) {
+    return null as unknown as {
+      readonly extra: <S = {}>() => <D extends Typed<S>>(def: D & (N extends { readonly __rareInferred: true } ? { readonly sneakyInferredNet?: () => void } : unknown)) => D
+    }
+  }
+  return { state, define: (_name: string) => state }
+}`,
+    ),
+  })
+  ok(
+    inferredDefineNet.some((p) =>
+      p.includes("door form 'sneakyInferredNet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    inferredDefineNet.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
