@@ -564,11 +564,7 @@ const isImmutableImportEquals = (env: GraphEnv, decl: TS.ImportEqualsDeclaration
   if (exported && ts.isModuleBlock(decl.parent)) return false
   if (!ts.isEntityName(decl.moduleReference)) return false
   const isImmutableQualifier = (name: TS.EntityName): boolean => {
-    if (ts.isIdentifier(name)) {
-      const sym = resolveImmutableAlias(env, checker.getSymbolAtLocation(name), seen)
-      return isModuleNamespaceDecl(ts, sym?.valueDeclaration ?? sym?.declarations?.[0])
-    }
-    if (!isImmutableQualifier(name.left)) return false
+    if (ts.isQualifiedName(name) && !isImmutableQualifier(name.left)) return false
     const sym = resolveImmutableAlias(env, checker.getSymbolAtLocation(name), seen)
     return isModuleNamespaceDecl(ts, sym?.valueDeclaration ?? sym?.declarations?.[0])
   }
@@ -796,81 +792,202 @@ export const peersOf = (env: GraphEnv, node: TS.CallExpression, library?: TS.Sou
     ts.forEachChild(fn.body, visit)
     return out
   }
-  const resolveFn = (expr: TS.Node | undefined, seen = new Set<TS.Node>()): TS.FunctionLikeDeclaration | undefined => {
-    const cur = unwrapCast(expr)
-    if (!cur || seen.has(cur)) return undefined
-    seen.add(cur)
-    if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) return cur
-    if (
-      ts.isIdentifier(cur) ||
-      (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression))
-    ) {
-      const sym = resolveImmutableAlias(
-        env,
-        ts.isIdentifier(cur) ? symbolOfExpr(env, cur) : checker.getSymbolAtLocation(cur),
-      )
-      const fnDecl = sym?.declarations?.find(
-        (d): d is TS.FunctionDeclaration => ts.isFunctionDeclaration(d) && Boolean(d.body),
-      )
-      if (fnDecl) return fnDecl
-      const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
-      if (decl && ts.isVariableDeclaration(decl) && isLocalConst(env, decl) && decl.initializer) {
-        return resolveFn(decl.initializer, seen)
+  const bindingKey = (decl: TS.BindingElement): string | undefined =>
+    decl.propertyName
+      ? ts.isIdentifier(decl.propertyName) || ts.isStringLiteralLike(decl.propertyName)
+        ? decl.propertyName.text
+        : undefined
+      : ts.isIdentifier(decl.name)
+        ? decl.name.text
+        : undefined
+  const localAssignedExprs = (decl: TS.VariableDeclaration): readonly TS.Expression[] => {
+    const out: TS.Expression[] = []
+    if (decl.initializer) out.push(decl.initializer)
+    if (isLocalConst(env, decl)) return out
+    if (!ts.isIdentifier(decl.name)) return out
+    const statement = decl.parent.parent
+    const exported =
+      ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+    if (exported && ts.isModuleBlock(statement.parent)) return []
+    const sym = checker.getSymbolAtLocation(decl.name)
+    if (!sym) return out
+    const visit = (n: TS.Node): void => {
+      if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(n.left) &&
+        resolveAlias(env, symbolOfExpr(env, n.left)) === sym
+      ) {
+        out.push(n.right)
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(decl.getSourceFile())
+    return out
+  }
+  const propMemberInLiteral = (
+    obj: TS.ObjectLiteralExpression,
+    key: string,
+    seen: Set<TS.Node>,
+  ): { readonly exprs: TS.Expression[]; readonly fns: TS.FunctionLikeDeclaration[] } => {
+    const exprs: TS.Expression[] = []
+    const fns: TS.FunctionLikeDeclaration[] = []
+    for (const prop of obj.properties) {
+      if (ts.isSpreadAssignment(prop)) {
+        const sub = resolvePropMembers(prop.expression, key, seen)
+        exprs.push(...sub.exprs)
+        fns.push(...sub.fns)
+        continue
+      }
+      if (!prop.name || propName(env, prop.name) !== key) continue
+      exprs.length = 0
+      fns.length = 0
+      if (ts.isPropertyAssignment(prop)) exprs.push(prop.initializer)
+      else if (ts.isShorthandPropertyAssignment(prop)) exprs.push(prop.name)
+      else if (ts.isMethodDeclaration(prop)) fns.push(prop)
+    }
+    return { exprs, fns }
+  }
+  const resolveDeclMembers = (
+    sym: TS.Symbol | undefined,
+    seen: Set<TS.Node>,
+  ): { readonly exprs: TS.Expression[]; readonly fns: TS.FunctionLikeDeclaration[] } => {
+    const resolved = resolveImmutableAlias(env, sym)
+    if (!resolved) return { exprs: [], fns: [] }
+    const fnDecl = resolved.declarations?.find(
+      (d): d is TS.FunctionDeclaration => ts.isFunctionDeclaration(d) && Boolean(d.body),
+    )
+    if (fnDecl) return { exprs: [], fns: [fnDecl] }
+    const decl = resolved.valueDeclaration ?? resolved.declarations?.[0]
+    if (!decl) return { exprs: [], fns: [] }
+    if (ts.isExportAssignment(decl)) return { exprs: [decl.expression], fns: [] }
+    if (ts.isVariableDeclaration(decl)) return { exprs: [...localAssignedExprs(decl)], fns: [] }
+    if (ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent)) {
+      const varDecl = decl.parent.parent
+      const key = bindingKey(decl)
+      if (key && ts.isVariableDeclaration(varDecl) && varDecl.initializer) {
+        return resolvePropMembers(varDecl.initializer, key, seen)
       }
     }
-    return undefined
+    return { exprs: [], fns: [] }
+  }
+  const resolvePropMembers = (
+    objExpr: TS.Node | undefined,
+    key: string,
+    seen: Set<TS.Node>,
+  ): { readonly exprs: TS.Expression[]; readonly fns: TS.FunctionLikeDeclaration[] } => {
+    const cur = unwrapCast(objExpr)
+    if (!cur) return { exprs: [], fns: [] }
+    const guardKey = `${key}@${cur.pos}:${cur.end}`
+    if (propSeen.has(guardKey)) return { exprs: [], fns: [] }
+    propSeen.add(guardKey)
+    try {
+      if (ts.isObjectLiteralExpression(cur)) return propMemberInLiteral(cur, key, seen)
+      if (isImmutableModuleNamespace(env, cur)) {
+        return resolveDeclMembers(checker.getTypeAtLocation(cur).getProperty(key), seen)
+      }
+      const exprs: TS.Expression[] = []
+      const fns: TS.FunctionLikeDeclaration[] = []
+      if (ts.isIdentifier(cur)) {
+        for (const target of resolveDeclMembers(symbolOfExpr(env, cur), seen).exprs) {
+          const sub = resolvePropMembers(target, key, seen)
+          exprs.push(...sub.exprs)
+          fns.push(...sub.fns)
+        }
+      } else if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+        const subKey = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
+        if (subKey !== undefined) {
+          for (const target of resolvePropMembers(cur.expression, subKey, seen).exprs) {
+            const sub = resolvePropMembers(target, key, seen)
+            exprs.push(...sub.exprs)
+            fns.push(...sub.fns)
+          }
+        }
+      }
+      return { exprs, fns }
+    } finally {
+      propSeen.delete(guardKey)
+    }
+  }
+  const propSeen = new Set<string>()
+  const resolveFns = (expr: TS.Node | undefined, seen = new Set<TS.Node>()): TS.FunctionLikeDeclaration[] => {
+    const cur = unwrapCast(expr)
+    if (!cur || seen.has(cur)) return []
+    seen.add(cur)
+    if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) return [cur]
+    if (ts.isConditionalExpression(cur)) {
+      return [...resolveFns(cur.whenTrue, seen), ...resolveFns(cur.whenFalse, seen)]
+    }
+    if (ts.isBinaryExpression(cur)) {
+      const kind = cur.operatorToken.kind
+      if (
+        kind === ts.SyntaxKind.BarBarToken ||
+        kind === ts.SyntaxKind.QuestionQuestionToken ||
+        kind === ts.SyntaxKind.AmpersandAmpersandToken
+      ) {
+        return [...resolveFns(cur.left, seen), ...resolveFns(cur.right, seen)]
+      }
+      if (kind === ts.SyntaxKind.CommaToken) return resolveFns(cur.right, seen)
+    }
+    if (ts.isCallExpression(cur)) {
+      const out: TS.FunctionLikeDeclaration[] = []
+      for (const fn of resolveFns(cur.expression, seen)) {
+        for (const ret of fnReturnExprs(fn)) out.push(...resolveFns(ret, seen))
+      }
+      return out
+    }
+    if (ts.isIdentifier(cur)) {
+      const { exprs, fns } = resolveDeclMembers(symbolOfExpr(env, cur), seen)
+      const out = [...fns]
+      for (const e of exprs) out.push(...resolveFns(e, seen))
+      return out
+    }
+    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+      const key = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
+      if (key === undefined) return []
+      const { exprs, fns } = resolvePropMembers(cur.expression, key, seen)
+      const out = [...fns]
+      for (const e of exprs) out.push(...resolveFns(e, seen))
+      return out
+    }
+    return []
   }
   const overwrittenCall = (expr: TS.Node | undefined, seen = new Set<TS.Node>()): boolean => {
     const cur = unwrapCast(expr)
     if (!cur || seen.has(cur)) return false
     seen.add(cur)
+    const ownStep = checkStep(cur)
+    if (ownStep.tagged && !ownStep.net) return true
+    if (ts.isConditionalExpression(cur)) {
+      return overwrittenCall(cur.whenTrue, seen) || overwrittenCall(cur.whenFalse, seen)
+    }
+    if (ts.isBinaryExpression(cur)) {
+      const kind = cur.operatorToken.kind
+      if (
+        kind === ts.SyntaxKind.BarBarToken ||
+        kind === ts.SyntaxKind.QuestionQuestionToken ||
+        kind === ts.SyntaxKind.AmpersandAmpersandToken
+      ) {
+        return overwrittenCall(cur.left, seen) || overwrittenCall(cur.right, seen)
+      }
+      if (kind === ts.SyntaxKind.CommaToken) return overwrittenCall(cur.right, seen)
+    }
     if (ts.isCallExpression(cur)) {
       const callee = unwrapCast(cur.expression)
       if (!callee) return false
-      const step = checkStep(callee)
-      if (step.tagged && !step.net) return true
       if (overwrittenCall(callee, seen)) return true
-      const fn = resolveFn(callee)
-      if (fn && fnReturnExprs(fn).some((ret) => overwrittenCall(ret, seen))) return true
+      for (const fn of resolveFns(callee, new Set())) {
+        if (fnReturnExprs(fn).some((ret) => overwrittenCall(ret, seen))) return true
+      }
       return false
     }
-    if (
-      ts.isIdentifier(cur) ||
-      (ts.isPropertyAccessExpression(cur) && isImmutableModuleNamespace(env, cur.expression))
-    ) {
-      const sym = resolveImmutableAlias(
-        env,
-        ts.isIdentifier(cur) ? symbolOfExpr(env, cur) : checker.getSymbolAtLocation(cur),
-      )
-      const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
-      if (decl && ts.isVariableDeclaration(decl) && isLocalConst(env, decl) && decl.initializer) {
-        return overwrittenCall(decl.initializer, seen)
-      }
-      if (decl && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent)) {
-        const varDecl = decl.parent.parent
-        if (
-          ts.isVariableDeclaration(varDecl) &&
-          isLocalConst(env, varDecl) &&
-          varDecl.initializer &&
-          isImmutableModuleNamespace(env, varDecl.initializer)
-        ) {
-          const key = decl.propertyName
-            ? ts.isIdentifier(decl.propertyName) || ts.isStringLiteralLike(decl.propertyName)
-              ? decl.propertyName.text
-              : undefined
-            : ts.isIdentifier(decl.name)
-              ? decl.name.text
-              : undefined
-          if (key) {
-            const prop = checker.getTypeAtLocation(varDecl.initializer).getProperty(key)
-            const propSym = resolveImmutableAlias(env, prop)
-            const propDecl = propSym?.valueDeclaration ?? propSym?.declarations?.[0]
-            if (propDecl && ts.isVariableDeclaration(propDecl) && isLocalConst(env, propDecl) && propDecl.initializer) {
-              return overwrittenCall(propDecl.initializer, seen)
-            }
-          }
-        }
-      }
+    if (ts.isIdentifier(cur)) {
+      return resolveDeclMembers(symbolOfExpr(env, cur), seen).exprs.some((e) => overwrittenCall(e, seen))
+    }
+    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+      const key = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
+      if (key === undefined) return false
+      return resolvePropMembers(cur.expression, key, seen).exprs.some((e) => overwrittenCall(e, seen))
     }
     return false
   }

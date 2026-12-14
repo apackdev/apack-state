@@ -762,7 +762,9 @@ const untrustedBuilderOfDecl = (
           ts.isAsExpression(p) ||
           ts.isTypeAssertionExpression(p) ||
           ts.isSatisfiesExpression(p) ||
-          ts.isNonNullExpression(p)) &&
+          ts.isNonNullExpression(p) ||
+          ts.isPropertyAccessExpression(p) ||
+          ts.isElementAccessExpression(p)) &&
           p.expression === cur) ||
         (ts.isConditionalExpression(p) && p.condition !== cur) ||
         (ts.isBinaryExpression(p) &&
@@ -819,7 +821,13 @@ export const untrustedBuilderOf = (
   node: TS.Node | undefined,
   cache: SpreadCache,
 ): TS.Expression | undefined => {
-  const cur = unwrapTransparentOrFreeze(env, node)
+  const { ts } = env
+  let cur = unwrapTransparentOrFreeze(env, node)
+  while (cur && (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur))) {
+    const decl = constOf(env, cur)
+    if (decl) return untrustedBuilderOfDecl(env, decl, cache, 0, new Set())
+    cur = unwrapTransparentOrFreeze(env, cur.expression)
+  }
   if (!cur) return undefined
   const decl = constOf(env, cur)
   if (!decl) return undefined

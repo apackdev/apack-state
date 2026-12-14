@@ -857,9 +857,10 @@ export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single 
         )
       }
       // D-1: `DefinedNet` and `NetDefiner` are invariant in `N`: cross-net assignment (both directions),
-      // conditional net selection, and array net selection are each TypeScript errors.
+      // conditional net selection, and array net selection are each TypeScript errors on their own (no `tell` error
+      // masking invariance under a covariant-only or contravariant-only brand).
       const netHeader = `
-import type { DefinedNet, NetDefiner } from '${door}'
+import type { DefinedNet, NetDefiner, NetStateBuilder } from '${door}'
 type WithPeer = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
 type NoPeers = { here: {}; views: {}; peers: {} }
 const a = defineNet<WithPeer>({ peers: { target: true } })
@@ -868,32 +869,115 @@ declare const c: boolean`
       for (const bad of [
         `${netHeader}
 const lied: DefinedNet<NoPeers> = a
-export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
         `${netHeader}
 const lied: DefinedNet<WithPeer> = b
-export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+export const g = lied.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
         `${netHeader}
 const lied: NetDefiner<NoPeers, { data: { n: number } }, { type: 'GO' }, {}, never> = a.state<{ data: { n: number } }, { type: 'GO' }>()
-export const g = lied({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+export const g = lied({ data: { n: 0 } })`,
         `${netHeader}
 const lied: NetDefiner<WithPeer, { data: { n: number } }, { type: 'GO' }, {}, never> = b.state<{ data: { n: number } }, { type: 'GO' }>()
-export const g = lied({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+export const g = lied({ data: { n: 0 } })`,
         `${netHeader}
-export const g = (c ? a : b).state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+export const g = (c ? a : b).state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
         `${netHeader}
-export const g = [b, a][0]!.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+export const g = [b, a][0]!.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 } })`,
       ]) {
         strictEqual(typeErrorsIn(bad).length > 0, true, `expected TS error for:\n${bad}`)
       }
-      // Even when cast back to a single net definer or spoofed with a foreign `NET_BRAND`, `peersOf` refuses peer identity.
-      const [unionGraph] = compiled(`${netHeader}
+      // Even when cast back to a single net definer or builder, wrapped via export default / currying / conditionals /
+      // logical ops / let / objects, or spoofed with a foreign `NET_BRAND`, `peersOf` refuses peer identity.
+      const [
+        unionGraph,
+        castBuilderGraph,
+        castCondDefinerGraph,
+        castAssignedDefinerGraph,
+        defaultExportGraph,
+        nsDefaultOwGraph,
+        destrDefaultOwGraph,
+        defaultFnExportGraph,
+        destrNsFnGraph,
+        curriedFnGraph,
+        condNoCastGraph,
+        orNoCastGraph,
+        letOwGraph,
+        objPropOwGraph,
+        destrObjOwGraph,
+        objMethodOwGraph,
+      ] = compiled(
+        `${netHeader}
+import defaultOwDefiner from './ow-default.ts'
+import * as owDefaultMod from './ow-default.ts'
+import defaultOwFn from './ow-default-fn.ts'
+import * as owNamedMod from './ow-named.ts'
 type WithPeerDefiner = NetDefiner<WithPeer, { data: { n: number } }, { type: 'GO' }, {}, never>
+const owState = Object.assign({}, a, { state })
 const u = (c ? a.state : b.state)<{ data: { n: number } }, { type: 'GO' }>() as WithPeerDefiner
-export const g = u({
-  data: { n: 0 },
-  on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } },
-})`)
-      deepStrictEqual(edges(unionGraph!), ['tell system target X'])
+const castBuilder = owState.state as NetStateBuilder<WithPeer>
+const { default: destrDefaultOw } = owDefaultMod
+const { mkOw } = owNamedMod
+const mkCurried = () => () => owState.state<{ data: { n: number } }, { type: 'GO' }>()
+let letOw = owState.state<{ data: { n: number } }, { type: 'GO' }>()
+const objOw = { d: owState.state<{ data: { n: number } }, { type: 'GO' }>() }
+const { d: destrObjOw } = { d: owState.state<{ data: { n: number } }, { type: 'GO' }>() }
+const apiOw = { mk() { return owState.state<{ data: { n: number } }, { type: 'GO' }>() } }
+export const g1 = u({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g2 = castBuilder<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g3 = ((c ? a.state<{ data: { n: number } }, { type: 'GO' }>() : b.state<{ data: { n: number } }, { type: 'GO' }>()) as WithPeerDefiner)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g4 = (Object.assign(a.state<{ data: { n: number } }, { type: 'GO' }>(), state<{ data: { n: number } }, { type: 'GO' }>()) as WithPeerDefiner)({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g5 = defaultOwDefiner({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g6 = owDefaultMod.default({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g7 = destrDefaultOw({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g8 = defaultOwFn()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g9 = mkOw()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g10 = mkCurried()()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g11 = (c ? owState.state<{ data: { n: number } }, { type: 'GO' }>() : a.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g12 = (owState.state<{ data: { n: number } }, { type: 'GO' }>() || a.state<{ data: { n: number } }, { type: 'GO' }>())({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g13 = letOw({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g14 = objOw.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g15 = destrObjOw({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
+export const g16 = apiOw.mk()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
+        {
+          'ow-default.ts': `import { defineNet, state } from '${door}'
+type WithPeer = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
+const a = defineNet<WithPeer>({ peers: { target: true } })
+export default Object.assign({}, a, { state }).state<{ data: { n: number } }, { type: 'GO' }>()
+`,
+          'ow-default-fn.ts': `import { defineNet, state } from '${door}'
+type WithPeer = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
+const a = defineNet<WithPeer>({ peers: { target: true } })
+const ow = Object.assign({}, a, { state })
+export default () => ow.state<{ data: { n: number } }, { type: 'GO' }>()
+`,
+          'ow-named.ts': `import { defineNet, state } from '${door}'
+type WithPeer = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
+const a = defineNet<WithPeer>({ peers: { target: true } })
+const ow = Object.assign({}, a, { state })
+export const mkOw = () => ow.state<{ data: { n: number } }, { type: 'GO' }>()
+`,
+        },
+      )
+      for (const each of [
+        unionGraph,
+        castBuilderGraph,
+        castCondDefinerGraph,
+        castAssignedDefinerGraph,
+        defaultExportGraph,
+        nsDefaultOwGraph,
+        destrDefaultOwGraph,
+        defaultFnExportGraph,
+        destrNsFnGraph,
+        curriedFnGraph,
+        condNoCastGraph,
+        orNoCastGraph,
+        letOwGraph,
+        objPropOwGraph,
+        destrObjOwGraph,
+        objMethodOwGraph,
+      ]) {
+        deepStrictEqual(edges(each!), ['tell system target X'])
+      }
       const [foreignBrandGraph] = compiled(`${netHeader}
 declare const NET_BRAND: unique symbol
 type LocalNet = { here: { target: { events: { type: 'X' } } }; views: {}; peers: {} }
@@ -958,6 +1042,17 @@ const sub = { on: { GO: () => {} } }
 export const first = st<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
 export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
           undefined,
+          false,
+        ],
+        [
+          'multi-level import equals from chained ES namespace re-export (import st = lib.st.state)',
+          `import * as lib from './lib.ts'
+import st = lib.st.state
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export const first = st<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`,
+          { 'lib.ts': libFile },
           false,
         ],
       ] as const) {
@@ -1039,6 +1134,37 @@ export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single 
         false,
         `expected real mutation not to blame builder, got: ${messages(mutatedBesideNsGraph!).join('; ')}`,
       )
+      // Sub-property spreads (`...sub.on`) also name the TS namespace builder in both directions.
+      const [, subPropSpreadGraph] = graphsIn(`
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: sub } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...sub.on } } } })`)
+      strictEqual(
+        messages(subPropSpreadGraph!).some(
+          (m) => m.includes('NS.s<Shape') && m.includes('not a fixed library builder'),
+        ),
+        true,
+        `expected sub.on spread finding to name NS.s, got: ${messages(subPropSpreadGraph!).join('; ')}`,
+      )
+      const [nsSubPropFirst, nsSubPropSecond] = graphsIn(`
+type Shape = { arms: { u: 'single' }; states: { a: {} } }
+const sub = { on: { GO: () => {} } }
+export namespace NS {
+  export const s = state
+}
+export const first = NS.s<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { on: { ...sub.on } } } })
+export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', arms: ({ single }) => ({ u: single({ after: 5, expired: () => {} }) }), states: { a: { ...sub } } })`)
+      for (const each of [nsSubPropFirst!, nsSubPropSecond!]) {
+        strictEqual(
+          messages(each).some((m) => m.includes('NS.s<Shape') && m.includes('not a fixed library builder')),
+          true,
+          `expected sub.on-in-NS.s finding to name NS.s, got: ${messages(each).join('; ')}`,
+        )
+      }
     },
   ],
   // holds: graph.reaches
