@@ -3327,6 +3327,76 @@ test('C-2: loads, follows, and starts do not re-compare args on steps where no f
     const touchOut = stepBoth('TOUCH_K on a', () => ({ kind: 'event', to: 'a', event: { type: 'TOUCH_K' } }))
     deepStrictEqual(kinds(touchOut, 'defect').length, 0, 'C-2 sibling dirtyDecls: a writing k does not re-compare b')
   }
+
+  // R11 Finding 1 (kills dropping `dirty: true` on evaluate's success path at reference/index.ts:2848):
+  // double-reload('l') in one step where child.setup queues RELOAD_AGAIN after l re-begins with live.id > w.since
+  {
+    const sharedWork = () => 1
+    const sharedDone = () => {}
+    const makePair = () => {
+      let version = 1
+      const child = define({
+        data: { k: 0 },
+        setup: ({ data, tell }) => {
+          if (data.k === 1) tell('p', { type: 'RELOAD_AGAIN' })
+        },
+      })
+      const parent = define({
+        data: { k: 0 },
+        on: {
+          GO: (_e, { reload }) => {
+            reload('l')
+            return { data: { k: 1 } }
+          },
+          RELOAD_AGAIN: (_e, { reload }) => {
+            version = 2
+            reload('l')
+          },
+        },
+        loads: {
+          l: {
+            args: () => ({ v: version }),
+            work: sharedWork,
+            done: sharedDone,
+          },
+        },
+        starts: {
+          c: {
+            from: ['k'],
+            args: (d) => ({ k: d.k }),
+            state: child,
+          },
+        },
+      })
+      return { parent }
+    }
+    const pairs = [makePair(), makePair()]
+    const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create() }))
+    let at = 0
+    const stepBoth = (tag, makeInput) => {
+      at += 1
+      const [theirs, ours] = sides.map((side, i) => {
+        const s = untouched(() => side.kernel.step(side.config, { at, ...makeInput(i) }))
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(ours.outputs, theirs.outputs, `C-2 double-reload evaluate dirty / ${tag}: outputs differ`)
+      deepStrictEqual(
+        core.snapshot(ours.config),
+        reference.snapshot(theirs.config),
+        `C-2 double-reload evaluate dirty / ${tag}: snapshots differ`,
+      )
+      return ours.outputs
+    }
+    stepBoth('start p', (i) => ({ kind: 'start', ref: 'p', state: pairs[i].parent }))
+    const goOut = stepBoth('GO (re-begins l then RELOAD_AGAIN)', () => ({
+      kind: 'event',
+      to: 'p',
+      event: { type: 'GO' },
+    }))
+    const launches = kinds(goOut, 'launch').map((o) => o.input)
+    deepStrictEqual(launches, [{ v: 1 }, { v: 2 }], 'C-2 double-reload evaluate dirty: both kernels launch v:1 and v:2')
+  }
 })
 
 // holds: data.plain-values

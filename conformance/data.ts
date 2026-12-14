@@ -2744,6 +2744,46 @@ export const data: readonly Case[] = [
             define({ starts: { c: startEntryHiddenState } } as never) !== undefined,
             'C-1 define(): ignores non-enumerable starts.c.state',
           )
+
+          // R11-3: errorText uses Error.message directly (without 'Error: ' prefix and without calling throwing toString)
+          {
+            let errWithBadToString: unknown
+            try {
+              define({
+                data: new Proxy(
+                  { x: 1 },
+                  {
+                    ownKeys() {
+                      const err = new Error('KEEP_ME')
+                      err.toString = () => {
+                        throw new Error('toString boom')
+                      }
+                      throw err
+                    },
+                  },
+                ),
+              })
+            } catch (err) {
+              errWithBadToString = err
+            }
+            ok(errWithBadToString instanceof TypeError, 'C-1 define(): Error with throwing toString throws TypeError')
+            ok(
+              (errWithBadToString as TypeError).message.includes('could not be read: KEEP_ME,'),
+              `C-1 define(): errorText keeps Error.message without Error prefix: ${(errWithBadToString as TypeError).message}`,
+            )
+          }
+
+          // R11-2: copyDef preserves array states so both kernels refuse array states as "not a table"
+          {
+            const arrStatesDef = define({ states: [{ data: { x: 1 } }], initial: '0' } as never)
+            const asb = bench(kernel)
+            const asOut = asb.start('arrStates', arrStatesDef)
+            const asd = only(asOut, 'defect')
+            ok(
+              asd.message.includes('declares states that is not a table'),
+              `C-1 array states refused as not a table: ${asd.message}`,
+            )
+          }
         }
       }
 
