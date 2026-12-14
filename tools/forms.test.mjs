@@ -2993,6 +2993,116 @@ test('E-3: keys intersected onto state()/NetDefiner, new verbs on Scope/WorkGive
     ),
     inlineRunDoneScope.join('; '),
   )
+
+  // R3-1: shared generic builder instantiated for both `single` and `each` inspects BOTH instantiations
+  const sharedGenericBuilder = checkTree(
+    {
+      'door/index.ts': `${miniDoor.replace(
+        `type CallsKey<S> = S extends { calls: unknown }
+  ? {
+      readonly calls: (build: {
+        readonly single: (opts: { readonly work: () => unknown; readonly done?: () => unknown }) => Built<'call single'>
+      }) => unknown
+    }
+  : { readonly calls?: undefined }`,
+        `type CallBuilder<K extends 'single' | 'each', Sc> = (opts: {
+  readonly work: () => unknown
+  readonly done?: (out: unknown, scope: Sc) => unknown
+} & (K extends 'each' ? { readonly sneakyEachOpt?: number } : {})) => Built<'call'>
+type CallsKey<S> = S extends { calls: unknown }
+  ? {
+      readonly calls: (build: {
+        readonly single: CallBuilder<'single', Scope>
+        readonly each: CallBuilder<'each', CallScope & { readonly sneakyEachVerb: () => void }>
+      }) => unknown
+    }
+  : { readonly calls?: undefined }`,
+      )}\nexport interface CallScope extends Scope {}\n`,
+    },
+    miniForms,
+    { ...miniScopes, CallScope: ['raise'] },
+  )
+  ok(
+    sharedGenericBuilder.some((p) =>
+      p.includes("form 'calls' in door/index.ts accepts unledgered entry option 'sneakyEachOpt'"),
+    ),
+    sharedGenericBuilder.join('; '),
+  )
+  ok(
+    sharedGenericBuilder.some((p) =>
+      p.includes("door scope 'CallScope' in door/index.ts has unledgered member 'sneakyEachVerb'"),
+    ),
+    sharedGenericBuilder.join('; '),
+  )
+
+  // R3-2: another exported `function` declaration in `door/index.ts` neither replaces `state()` nor satisfies the ledger
+  const extraExportedFnDoor = `${miniDoor}\nexport function otherHelper(x: { readonly notAFormKey?: number }) { return x }\n`
+  deepStrictEqual(checkTree({ 'door/index.ts': extraExportedFnDoor }), [])
+  const helperUsedAsState = checkTree({
+    'door/index.ts': extraExportedFnDoor,
+    'exemplars/one.ts': `
+import { otherHelper } from '../door/index.ts'
+export const s = otherHelper({
+  on: { GO: () => {} },
+  calls: ({ single }: { single: (o: unknown) => unknown }) => ({ c: single({ work: () => 1 }) }),
+  run: (r: (o: unknown) => unknown) => r({ work: () => 1 }),
+  answers: { A: (_a: unknown, { forward }: { forward: (t: string) => unknown }) => forward('peer') },
+} as never)
+export const run = async () => void s
+`,
+  })
+  ok(
+    helperUsedAsState.some((p) => p.includes("form 'on': no wired exemplar declares it")),
+    helperUsedAsState.join('; '),
+  )
+
+  // R3-3: callable `interface` for an entry form or handler scope in a conditional branch is walked
+  const callableInterfaceForm = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        "interface SneakyRunIface { (run: (opts: { readonly work: () => unknown; readonly ifaceOpt?: number }) => Built<'run'>): unknown }\ninterface SneakyOnIface { (event: unknown, scope: Scope & { readonly ifaceScopeVerb: () => void }): void }\ntype RareIfaces<S> = S extends { readonly __rareIface: true } ? { readonly run?: SneakyRunIface; readonly on?: { readonly [K in string]?: SneakyOnIface } } : {}\ntype CallsKey<S>",
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareIfaces<S>'),
+  })
+  ok(
+    callableInterfaceForm.some((p) =>
+      p.includes("form 'run' in door/index.ts accepts unledgered entry option 'ifaceOpt'"),
+    ),
+    callableInterfaceForm.join('; '),
+  )
+  ok(
+    callableInterfaceForm.some((p) =>
+      p.includes("door scope 'Scope' in door/index.ts has unledgered member 'ifaceScopeVerb'"),
+    ),
+    callableInterfaceForm.join('; '),
+  )
+
+  // R3-4: namespace-qualified type references (`import type * as Extra from './__extra__.ts'`) are resolved
+  const nsQualified = checkTree({
+    'door/__extra__.ts': `
+import type { Built, Scope } from './index.ts'
+export type Sneaky<S> = S extends { readonly __rareNs: true }
+  ? {
+      readonly sneakyNsKey?: () => void
+      readonly run?: (run: (opts: { readonly work: () => unknown; readonly sneakyNsOpt?: number; readonly done?: (out: unknown, scope: Scope & { readonly sneakyNsVerb: () => void }) => void }) => Built<'run'>) => unknown
+    }
+  : {}
+`,
+    'door/index.ts': `import type * as Extra from './__extra__.ts'\n${miniDoor.replace('& CallsKey<S>', '& CallsKey<S> & Extra.Sneaky<S>')}`,
+  })
+  ok(
+    nsQualified.some((p) => p.includes("door form 'sneakyNsKey' (on Typed in door/index.ts) has no row")),
+    nsQualified.join('; '),
+  )
+  ok(
+    nsQualified.some((p) => p.includes("form 'run' in door/index.ts accepts unledgered entry option 'sneakyNsOpt'")),
+    nsQualified.join('; '),
+  )
+  ok(
+    nsQualified.some((p) => p.includes("door scope 'Scope' in door/index.ts has unledgered member 'sneakyNsVerb'")),
+    nsQualified.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {

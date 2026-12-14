@@ -242,8 +242,14 @@ const propNameOf = (name) => {
   return undefined
 }
 
-const isRefusedTypeNode = (node) =>
-  ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && node.typeName.text === 'Refused'
+const typeNameRightText = (nameNode) => {
+  if (ts.isIdentifier(nameNode)) return nameNode.text
+  if (ts.isQualifiedName(nameNode)) return nameNode.right.text
+  if (ts.isPropertyAccessExpression(nameNode)) return nameNode.name.text
+  return undefined
+}
+
+const isRefusedTypeNode = (node) => ts.isTypeReferenceNode(node) && typeNameRightText(node.typeName) === 'Refused'
 
 const isUndefinedTypeNode = (node) => node.kind === ts.SyntaxKind.UndefinedKeyword
 
@@ -387,7 +393,7 @@ const buildDoorProbeSource = (exportsFound, declInfo) => {
 }
 
 const findStateDefParam = (stmt) => {
-  if (ts.isFunctionDeclaration(stmt)) {
+  if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'state') {
     const inner = stmt.body?.statements.find((s) => ts.isReturnStatement(s))?.expression
     const fn = inner !== undefined ? unwrapExpr(inner) : undefined
     if (fn !== undefined && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
@@ -590,6 +596,16 @@ export function doorForms(root) {
   const programTypedDecl = programDecls.get('Typed')
   const programAnswerScopeDecl = programDecls.get('AnswerScope')
 
+  const resolveTypeNameSymbol = (nameNode) => {
+    const loc = ts.isQualifiedName(nameNode)
+      ? nameNode.right
+      : ts.isPropertyAccessExpression(nameNode)
+        ? nameNode.name
+        : nameNode
+    const sym = checker.getSymbolAtLocation(loc)
+    return sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
+  }
+
   /** Whether a type AST subtree references any type parameter bound in `typeEnv` or free outside `node`. */
   const usesTypeEnv = (node, typeEnv) => {
     if (node === undefined) return false
@@ -699,8 +715,7 @@ export function doorForms(root) {
             seen.delete(expr)
             continue
           }
-          let sym = checker.getSymbolAtLocation(expr.expression)
-          if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+          const sym = resolveTypeNameSymbol(expr.expression)
           seen.add(expr)
           for (const decl of sym?.declarations ?? []) {
             if (ts.isTypeAliasDeclaration(decl)) {
@@ -830,8 +845,7 @@ export function doorForms(root) {
         }
         return out
       }
-      let sym = checker.getSymbolAtLocation(objNode.typeName)
-      if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+      const sym = resolveTypeNameSymbol(objNode.typeName)
       seen.add(objNode)
       for (const decl of sym?.declarations ?? []) {
         if (ts.isTypeAliasDeclaration(decl)) {
@@ -992,8 +1006,7 @@ export function doorForms(root) {
         return isNonFormAstType(bound.node, bound.env, depth + 1)
       }
       if (usesTypeEnv(node, typeEnv)) {
-        let sym = checker.getSymbolAtLocation(node.typeName)
-        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+        const sym = resolveTypeNameSymbol(node.typeName)
         for (const decl of sym?.declarations ?? []) {
           if (ts.isTypeAliasDeclaration(decl)) {
             return isNonFormAstType(decl.type, bindTypeParams(decl, node.typeArguments, typeEnv), depth + 1)
@@ -1034,8 +1047,7 @@ export function doorForms(root) {
       const keep = extractStringLiterals(typeArguments[1], env, d + 1, mode, seen, strictStringOnly)
       return intersectLiteralSets(base, keep)
     }
-    let sym = checker.getSymbolAtLocation(nameNode)
-    if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+    const sym = resolveTypeNameSymbol(nameNode)
     const decls = (sym?.declarations ?? []).filter(
       (decl) => ts.isTypeAliasDeclaration(decl) || ts.isInterfaceDeclaration(decl),
     )
@@ -1063,8 +1075,7 @@ export function doorForms(root) {
     if (cur === undefined) return false
     if (ts.isInterfaceDeclaration(cur)) return true
     if (ts.isTypeReferenceNode(cur)) {
-      let sym = checker.getSymbolAtLocation(cur.typeName)
-      if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+      const sym = resolveTypeNameSymbol(cur.typeName)
       return Boolean(sym?.declarations?.some((decl) => ts.isInterfaceDeclaration(decl)))
     }
     return false
@@ -1281,8 +1292,7 @@ export function doorForms(root) {
       }
       if (usesTypeEnv(node, typeEnv)) {
         if (seen.has(node)) return mode === 'may' ? undefined : new Set()
-        let sym = checker.getSymbolAtLocation(node.typeName)
-        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+        const sym = resolveTypeNameSymbol(node.typeName)
         if (sym !== undefined && (sym.flags & ts.SymbolFlags.TypeParameter) !== 0) {
           if (mode === 'must') return new Set()
           const paramDecl = sym.declarations?.find((d) => ts.isTypeParameterDeclaration(d))
@@ -1455,8 +1465,7 @@ export function doorForms(root) {
       }
       if (usesTypeEnv(node, typeEnv)) {
         if (seen.has(node)) return mode === 'may' ? undefined : new Set()
-        let sym = checker.getSymbolAtLocation(node.typeName)
-        if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+        const sym = resolveTypeNameSymbol(node.typeName)
         if (sym !== undefined && (sym.flags & ts.SymbolFlags.TypeParameter) !== 0) {
           if (mode === 'must') return new Set()
           const paramDecl = sym.declarations?.find((d) => ts.isTypeParameterDeclaration(d))
@@ -1517,8 +1526,7 @@ export function doorForms(root) {
       activeSites.delete(refNode)
       return
     }
-    let sym = checker.getSymbolAtLocation(nameNode)
-    if (sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0) sym = checker.getAliasedSymbol(sym)
+    const sym = resolveTypeNameSymbol(nameNode)
     if (ts.isTypeReferenceNode(refNode) && !usesTypeEnv(refNode, typeEnv)) {
       addCheckedKeys(checker.getTypeFromTypeNode(refNode), targetSet, excludedNames, includeNonForm)
       if (!sym?.declarations?.some((d) => ts.isInterfaceDeclaration(d))) return
@@ -1743,55 +1751,60 @@ export function doorForms(root) {
   const collectDefParamAstNodes = (node, out, seen = new Set(), depth = 0) => {
     if (node === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
-    if (ts.isParenthesizedTypeNode(node)) {
-      collectDefParamAstNodes(node.type, out, seen, depth + 1)
-      return
-    }
-    if (ts.isTypeAliasDeclaration(node)) {
-      collectDefParamAstNodes(node.type, out, seen, depth + 1)
-      return
-    }
-    if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      for (const part of node.types) collectDefParamAstNodes(part, out, seen, depth + 1)
-      return
-    }
-    if (ts.isConditionalTypeNode(node)) {
-      collectDefParamAstNodes(node.trueType, out, seen, depth + 1)
-      collectDefParamAstNodes(node.falseType, out, seen, depth + 1)
-      return
-    }
-    if (ts.isFunctionTypeNode(node)) {
-      const p0 = nonThisParams(node.parameters)[0]
-      if (p0?.type !== undefined) out.push(p0.type)
-      return
-    }
-    if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
-      if (ts.isInterfaceDeclaration(node)) {
-        for (const clause of node.heritageClauses ?? []) {
-          for (const expr of clause.types) {
-            if (ts.isIdentifier(expr.expression)) {
-              const target = programDecls.get(expr.expression.text)
-              if (target !== undefined) collectDefParamAstNodes(target, out, seen, depth + 1)
+    try {
+      if (ts.isParenthesizedTypeNode(node)) {
+        collectDefParamAstNodes(node.type, out, seen, depth + 1)
+        return
+      }
+      if (ts.isTypeAliasDeclaration(node)) {
+        collectDefParamAstNodes(node.type, out, seen, depth + 1)
+        return
+      }
+      if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
+        for (const part of node.types) collectDefParamAstNodes(part, out, seen, depth + 1)
+        return
+      }
+      if (ts.isConditionalTypeNode(node)) {
+        collectDefParamAstNodes(node.trueType, out, seen, depth + 1)
+        collectDefParamAstNodes(node.falseType, out, seen, depth + 1)
+        return
+      }
+      if (ts.isFunctionTypeNode(node)) {
+        const p0 = nonThisParams(node.parameters)[0]
+        if (p0?.type !== undefined) out.push(p0.type)
+        return
+      }
+      if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
+        if (ts.isInterfaceDeclaration(node)) {
+          for (const clause of node.heritageClauses ?? []) {
+            for (const expr of clause.types) {
+              const target = resolveTypeNameSymbol(expr.expression)
+              for (const d of target?.declarations ?? []) {
+                if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
+                  collectDefParamAstNodes(d, out, seen, depth + 1)
+                }
+              }
             }
           }
         }
+        for (const member of node.members) {
+          if (ts.isCallSignatureDeclaration(member)) {
+            const p0 = nonThisParams(member.parameters)[0]
+            if (p0?.type !== undefined) out.push(p0.type)
+          }
+        }
+        return
       }
-      for (const member of node.members) {
-        if (ts.isCallSignatureDeclaration(member)) {
-          const p0 = nonThisParams(member.parameters)[0]
-          if (p0?.type !== undefined) out.push(p0.type)
+      if (ts.isTypeReferenceNode(node)) {
+        const target = resolveTypeNameSymbol(node.typeName)
+        for (const d of target?.declarations ?? []) {
+          if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
+            collectDefParamAstNodes(d, out, seen, depth + 1)
+          }
         }
       }
-      return
-    }
-    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
-      const sym = checker.getSymbolAtLocation(node.typeName)
-      const target = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
-      for (const d of target?.declarations ?? []) {
-        if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
-          collectDefParamAstNodes(d, out, seen, depth + 1)
-        }
-      }
+    } finally {
+      seen.delete(node)
     }
   }
   const netDefParamNodes = []
@@ -1862,123 +1875,172 @@ export function doorForms(root) {
   const collectParamScopeAst = (node, paramIndex, env, targetSet, seen = new Set(), depth = 0) => {
     if (node === undefined || targetSet === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
-    if (ts.isParenthesizedTypeNode(node)) {
-      collectParamScopeAst(node.type, paramIndex, env, targetSet, seen, depth + 1)
-      return
-    }
-    if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      for (const part of node.types) collectParamScopeAst(part, paramIndex, env, targetSet, seen, depth + 1)
-      return
-    }
-    if (ts.isConditionalTypeNode(node)) {
-      collectParamScopeAst(
-        node.trueType,
-        paramIndex,
-        shadowInferParams(node.extendsType, env),
-        targetSet,
-        seen,
-        depth + 1,
-      )
-      collectParamScopeAst(node.falseType, paramIndex, env, targetSet, seen, depth + 1)
-      return
-    }
-    if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node) || ts.isMethodSignature(node)) {
-      const params = nonThisParams(node.parameters)
-      if (params[paramIndex]?.type !== undefined) collectAst(params[paramIndex].type, targetSet, new Set(), env)
-      return
-    }
-    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
-      const bound = env.get(node.typeName.text)
-      if (bound !== undefined) {
-        collectParamScopeAst(bound.node, paramIndex, bound.env, targetSet, seen, depth + 1)
+    try {
+      if (ts.isParenthesizedTypeNode(node)) {
+        collectParamScopeAst(node.type, paramIndex, env, targetSet, seen, depth + 1)
         return
       }
-      const sym = checker.getSymbolAtLocation(node.typeName)
-      const target = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
-      for (const d of target?.declarations ?? []) {
-        if (ts.isTypeAliasDeclaration(d)) {
-          collectParamScopeAst(
-            d.type,
-            paramIndex,
-            bindTypeParams(d, node.typeArguments, env),
-            targetSet,
-            seen,
-            depth + 1,
-          )
-        } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
-          collectParamScopeAst(d.constraint, paramIndex, env, targetSet, seen, depth + 1)
+      if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
+        for (const part of node.types) collectParamScopeAst(part, paramIndex, env, targetSet, seen, depth + 1)
+        return
+      }
+      if (ts.isConditionalTypeNode(node)) {
+        collectParamScopeAst(
+          node.trueType,
+          paramIndex,
+          shadowInferParams(node.extendsType, env),
+          targetSet,
+          seen,
+          depth + 1,
+        )
+        collectParamScopeAst(node.falseType, paramIndex, env, targetSet, seen, depth + 1)
+        return
+      }
+      if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node) || ts.isMethodSignature(node)) {
+        const params = nonThisParams(node.parameters)
+        if (params[paramIndex]?.type !== undefined) collectAst(params[paramIndex].type, targetSet, new Set(), env)
+        return
+      }
+      if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
+        if (ts.isInterfaceDeclaration(node)) {
+          for (const clause of node.heritageClauses ?? []) {
+            for (const expr of clause.types) {
+              const target = resolveTypeNameSymbol(expr.expression)
+              for (const d of target?.declarations ?? []) {
+                if (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d)) {
+                  collectParamScopeAst(
+                    ts.isTypeAliasDeclaration(d) ? d.type : d,
+                    paramIndex,
+                    bindTypeParams(d, expr.typeArguments, env),
+                    targetSet,
+                    seen,
+                    depth + 1,
+                  )
+                }
+              }
+            }
+          }
+        }
+        for (const member of node.members) {
+          if (ts.isCallSignatureDeclaration(member)) {
+            collectParamScopeAst(member, paramIndex, env, targetSet, seen, depth + 1)
+          }
+        }
+        return
+      }
+      if (ts.isTypeReferenceNode(node)) {
+        if (ts.isIdentifier(node.typeName)) {
+          const bound = env.get(node.typeName.text)
+          if (bound !== undefined) {
+            collectParamScopeAst(bound.node, paramIndex, bound.env, targetSet, seen, depth + 1)
+            return
+          }
+        }
+        const target = resolveTypeNameSymbol(node.typeName)
+        for (const d of target?.declarations ?? []) {
+          if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
+            collectParamScopeAst(
+              ts.isTypeAliasDeclaration(d) ? d.type : d,
+              paramIndex,
+              bindTypeParams(d, node.typeArguments, env),
+              targetSet,
+              seen,
+              depth + 1,
+            )
+          } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
+            collectParamScopeAst(d.constraint, paramIndex, env, targetSet, seen, depth + 1)
+          }
         }
       }
+    } finally {
+      seen.delete(node)
     }
   }
   const collectTableParamScopeAst = (node, paramIndex, env, targetSet, seen = new Set(), depth = 0) => {
     if (node === undefined || targetSet === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
-    if (ts.isParenthesizedTypeNode(node)) {
-      collectTableParamScopeAst(node.type, paramIndex, env, targetSet, seen, depth + 1)
-      return
-    }
-    if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      for (const part of node.types) collectTableParamScopeAst(part, paramIndex, env, targetSet, seen, depth + 1)
-      return
-    }
-    if (ts.isConditionalTypeNode(node)) {
-      collectTableParamScopeAst(
-        node.trueType,
-        paramIndex,
-        shadowInferParams(node.extendsType, env),
-        targetSet,
-        seen,
-        depth + 1,
-      )
-      collectTableParamScopeAst(node.falseType, paramIndex, env, targetSet, seen, depth + 1)
-      return
-    }
-    if (ts.isMappedTypeNode(node)) {
-      if (node.type !== undefined) collectParamScopeAst(node.type, paramIndex, env, targetSet)
-      return
-    }
-    if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
-      for (const member of node.members) {
-        if (ts.isIndexSignatureDeclaration(member) && member.type !== undefined) {
-          collectParamScopeAst(member.type, paramIndex, env, targetSet)
-        } else if (ts.isPropertySignature(member) && member.type !== undefined) {
-          collectParamScopeAst(member.type, paramIndex, env, targetSet)
-        } else if (ts.isMethodSignature(member)) {
-          collectParamScopeAst(member, paramIndex, env, targetSet)
-        }
-      }
-      return
-    }
-    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
-      const bound = env.get(node.typeName.text)
-      if (bound !== undefined) {
-        collectTableParamScopeAst(bound.node, paramIndex, bound.env, targetSet, seen, depth + 1)
+    try {
+      if (ts.isParenthesizedTypeNode(node)) {
+        collectTableParamScopeAst(node.type, paramIndex, env, targetSet, seen, depth + 1)
         return
       }
-      const sym = checker.getSymbolAtLocation(node.typeName)
-      const target = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
-      for (const d of target?.declarations ?? []) {
-        if (ts.isTypeAliasDeclaration(d)) {
-          collectTableParamScopeAst(
-            d.type,
-            paramIndex,
-            bindTypeParams(d, node.typeArguments, env),
-            targetSet,
-            seen,
-            depth + 1,
-          )
-        } else if (ts.isInterfaceDeclaration(d)) {
-          collectTableParamScopeAst(
-            d,
-            paramIndex,
-            bindTypeParams(d, node.typeArguments, env),
-            targetSet,
-            seen,
-            depth + 1,
-          )
+      if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
+        for (const part of node.types) collectTableParamScopeAst(part, paramIndex, env, targetSet, seen, depth + 1)
+        return
+      }
+      if (ts.isConditionalTypeNode(node)) {
+        collectTableParamScopeAst(
+          node.trueType,
+          paramIndex,
+          shadowInferParams(node.extendsType, env),
+          targetSet,
+          seen,
+          depth + 1,
+        )
+        collectTableParamScopeAst(node.falseType, paramIndex, env, targetSet, seen, depth + 1)
+        return
+      }
+      if (ts.isMappedTypeNode(node)) {
+        if (node.type !== undefined) collectParamScopeAst(node.type, paramIndex, env, targetSet)
+        return
+      }
+      if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
+        if (ts.isInterfaceDeclaration(node)) {
+          for (const clause of node.heritageClauses ?? []) {
+            for (const expr of clause.types) {
+              const target = resolveTypeNameSymbol(expr.expression)
+              for (const d of target?.declarations ?? []) {
+                if (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d)) {
+                  collectTableParamScopeAst(
+                    ts.isTypeAliasDeclaration(d) ? d.type : d,
+                    paramIndex,
+                    bindTypeParams(d, expr.typeArguments, env),
+                    targetSet,
+                    seen,
+                    depth + 1,
+                  )
+                }
+              }
+            }
+          }
+        }
+        for (const member of node.members) {
+          if (ts.isIndexSignatureDeclaration(member) && member.type !== undefined) {
+            collectParamScopeAst(member.type, paramIndex, env, targetSet)
+          } else if (ts.isPropertySignature(member) && member.type !== undefined) {
+            collectParamScopeAst(member.type, paramIndex, env, targetSet)
+          } else if (ts.isMethodSignature(member)) {
+            collectParamScopeAst(member, paramIndex, env, targetSet)
+          }
+        }
+        return
+      }
+      if (ts.isTypeReferenceNode(node)) {
+        if (ts.isIdentifier(node.typeName)) {
+          const bound = env.get(node.typeName.text)
+          if (bound !== undefined) {
+            collectTableParamScopeAst(bound.node, paramIndex, bound.env, targetSet, seen, depth + 1)
+            return
+          }
+        }
+        const target = resolveTypeNameSymbol(node.typeName)
+        for (const d of target?.declarations ?? []) {
+          if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
+            collectTableParamScopeAst(
+              ts.isTypeAliasDeclaration(d) ? d.type : d,
+              paramIndex,
+              bindTypeParams(d, node.typeArguments, env),
+              targetSet,
+              seen,
+              depth + 1,
+            )
+          } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
+            collectTableParamScopeAst(d.constraint, paramIndex, env, targetSet, seen, depth + 1)
+          }
         }
       }
+    } finally {
+      seen.delete(node)
     }
   }
 
@@ -2118,8 +2180,14 @@ export function doorForms(root) {
       const inspectBuilderSig = (bsig, subName) => {
         if (hasBuiltType && !isBuiltReturn(bsig.getReturnType())) return
         if (!hasBuiltType && bsig.parameters.length === 0) return
-        if (bsig.declaration !== undefined && seenSigs.has(bsig.declaration)) return
-        if (bsig.declaration !== undefined) seenSigs.add(bsig.declaration)
+        const sigKey = subName ?? ''
+        let seenForSub = seenSigs.get(sigKey)
+        if (seenForSub === undefined) {
+          seenForSub = new Set()
+          seenSigs.set(sigKey, seenForSub)
+        }
+        if (seenForSub.has(bsig)) return
+        seenForSub.add(bsig)
         const optParam = bsig.parameters[bsig.parameters.length - 1]
         if (optParam === undefined) return
         const optType = checker.getTypeOfSymbol(optParam)
@@ -2147,72 +2215,92 @@ export function doorForms(root) {
   const isBuiltReturnAst = (node, depth = 0, seen = new Set()) => {
     if (node === undefined || depth > 16 || seen.has(node)) return false
     seen.add(node)
-    if (ts.isParenthesizedTypeNode(node)) return isBuiltReturnAst(node.type, depth + 1, seen)
-    if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      return node.types.some((part) => isBuiltReturnAst(part, depth + 1, seen))
-    }
-    if (ts.isConditionalTypeNode(node)) {
-      return isBuiltReturnAst(node.trueType, depth + 1, seen) || isBuiltReturnAst(node.falseType, depth + 1, seen)
-    }
-    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
-      if (BUILT_TYPE_NAMES.has(node.typeName.text)) return true
-      const sym = checker.getSymbolAtLocation(node.typeName)
-      const target = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
-      for (const d of target?.declarations ?? []) {
-        if (ts.isTypeAliasDeclaration(d) && isBuiltReturnAst(d.type, depth + 1, seen)) return true
-        if (ts.isInterfaceDeclaration(d)) {
-          for (const clause of d.heritageClauses ?? []) {
-            for (const expr of clause.types) {
-              if (ts.isIdentifier(expr.expression) && BUILT_TYPE_NAMES.has(expr.expression.text)) return true
+    try {
+      if (ts.isParenthesizedTypeNode(node)) return isBuiltReturnAst(node.type, depth + 1, seen)
+      if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
+        return node.types.some((part) => isBuiltReturnAst(part, depth + 1, seen))
+      }
+      if (ts.isConditionalTypeNode(node)) {
+        return isBuiltReturnAst(node.trueType, depth + 1, seen) || isBuiltReturnAst(node.falseType, depth + 1, seen)
+      }
+      if (ts.isTypeReferenceNode(node)) {
+        const rightName = typeNameRightText(node.typeName)
+        if (rightName !== undefined && BUILT_TYPE_NAMES.has(rightName)) return true
+        const target = resolveTypeNameSymbol(node.typeName)
+        for (const d of target?.declarations ?? []) {
+          if (ts.isTypeAliasDeclaration(d) && isBuiltReturnAst(d.type, depth + 1, seen)) return true
+          if (ts.isInterfaceDeclaration(d)) {
+            for (const clause of d.heritageClauses ?? []) {
+              for (const expr of clause.types) {
+                const exprName = typeNameRightText(expr.expression)
+                if (exprName !== undefined && BUILT_TYPE_NAMES.has(exprName)) return true
+                const base = resolveTypeNameSymbol(expr.expression)
+                for (const bd of base?.declarations ?? []) {
+                  if (
+                    (ts.isTypeAliasDeclaration(bd) && isBuiltReturnAst(bd.type, depth + 1, seen)) ||
+                    (ts.isInterfaceDeclaration(bd) && isBuiltReturnAst(bd, depth + 1, seen))
+                  ) {
+                    return true
+                  }
+                }
+              }
             }
           }
         }
       }
+      if (ts.isInterfaceDeclaration(node)) {
+        for (const clause of node.heritageClauses ?? []) {
+          for (const expr of clause.types) {
+            const exprName = typeNameRightText(expr.expression)
+            if (exprName !== undefined && BUILT_TYPE_NAMES.has(exprName)) return true
+          }
+        }
+      }
+      return false
+    } finally {
+      seen.delete(node)
     }
-    return false
   }
   const collectBuilderOptionsAst = (formName, subName, node, env, outSet, seen = new Set(), depth = 0) => {
     if (node === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
-    if (ts.isParenthesizedTypeNode(node)) {
-      collectBuilderOptionsAst(formName, subName, node.type, env, outSet, seen, depth + 1)
-      return
-    }
-    if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      for (const part of node.types) collectBuilderOptionsAst(formName, subName, part, env, outSet, seen, depth + 1)
-      return
-    }
-    if (ts.isConditionalTypeNode(node)) {
-      collectBuilderOptionsAst(
-        formName,
-        subName,
-        node.trueType,
-        shadowInferParams(node.extendsType, env),
-        outSet,
-        seen,
-        depth + 1,
-      )
-      collectBuilderOptionsAst(formName, subName, node.falseType, env, outSet, seen, depth + 1)
-      return
-    }
-    if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node)) {
-      if (hasBuiltType && !isBuiltReturnAst(node.type)) return
-      const params = nonThisParams(node.parameters)
-      const optParam = params[params.length - 1]
-      if (optParam?.type !== undefined) {
-        collectAst(optParam.type, outSet, new Set(), env)
-        harvestEntryScopesAst(formName, subName, params, optParam.type, env)
+    try {
+      if (ts.isParenthesizedTypeNode(node)) {
+        collectBuilderOptionsAst(formName, subName, node.type, env, outSet, seen, depth + 1)
+        return
       }
-      return
-    }
-    if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
-      if (ts.isInterfaceDeclaration(node)) {
-        for (const clause of node.heritageClauses ?? []) {
-          for (const expr of clause.types) {
-            if (ts.isIdentifier(expr.expression)) {
-              const sym = checker.getSymbolAtLocation(expr.expression)
-              const target =
-                sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
+      if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
+        for (const part of node.types) collectBuilderOptionsAst(formName, subName, part, env, outSet, seen, depth + 1)
+        return
+      }
+      if (ts.isConditionalTypeNode(node)) {
+        collectBuilderOptionsAst(
+          formName,
+          subName,
+          node.trueType,
+          shadowInferParams(node.extendsType, env),
+          outSet,
+          seen,
+          depth + 1,
+        )
+        collectBuilderOptionsAst(formName, subName, node.falseType, env, outSet, seen, depth + 1)
+        return
+      }
+      if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node)) {
+        if (hasBuiltType && !isBuiltReturnAst(node.type)) return
+        const params = nonThisParams(node.parameters)
+        const optParam = params[params.length - 1]
+        if (optParam?.type !== undefined) {
+          collectAst(optParam.type, outSet, new Set(), env)
+          harvestEntryScopesAst(formName, subName, params, optParam.type, env)
+        }
+        return
+      }
+      if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
+        if (ts.isInterfaceDeclaration(node)) {
+          for (const clause of node.heritageClauses ?? []) {
+            for (const expr of clause.types) {
+              const target = resolveTypeNameSymbol(expr.expression)
               for (const d of target?.declarations ?? []) {
                 if (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d)) {
                   collectBuilderOptionsAst(
@@ -2229,112 +2317,147 @@ export function doorForms(root) {
             }
           }
         }
+        for (const member of node.members) {
+          if (ts.isCallSignatureDeclaration(member)) {
+            collectBuilderOptionsAst(formName, subName, member, env, outSet, seen, depth + 1)
+          } else if (ts.isPropertySignature(member) && member.type !== undefined) {
+            const mName = propNameOf(member.name)
+            if (mName !== undefined && !hasBuiltType && allBaseScopeNames.has(mName)) continue
+            collectBuilderOptionsAst(formName, mName ?? subName, member.type, env, outSet, seen, depth + 1)
+          } else if (ts.isMethodSignature(member)) {
+            const mName = propNameOf(member.name)
+            if (mName !== undefined && !hasBuiltType && allBaseScopeNames.has(mName)) continue
+            if (hasBuiltType && !isBuiltReturnAst(member.type)) continue
+            const params = nonThisParams(member.parameters)
+            const optParam = params[params.length - 1]
+            if (optParam?.type !== undefined) {
+              collectAst(optParam.type, outSet, new Set(), env)
+              harvestEntryScopesAst(formName, mName ?? subName, params, optParam.type, env)
+            }
+          }
+        }
+        return
       }
-      for (const member of node.members) {
-        if (ts.isCallSignatureDeclaration(member)) {
-          collectBuilderOptionsAst(formName, subName, member, env, outSet, seen, depth + 1)
-        } else if (ts.isPropertySignature(member) && member.type !== undefined) {
-          const mName = propNameOf(member.name)
-          if (mName !== undefined && !hasBuiltType && allBaseScopeNames.has(mName)) continue
-          collectBuilderOptionsAst(formName, mName ?? subName, member.type, env, outSet, seen, depth + 1)
-        } else if (ts.isMethodSignature(member)) {
-          const mName = propNameOf(member.name)
-          if (mName !== undefined && !hasBuiltType && allBaseScopeNames.has(mName)) continue
-          if (hasBuiltType && !isBuiltReturnAst(member.type)) continue
-          const params = nonThisParams(member.parameters)
-          const optParam = params[params.length - 1]
-          if (optParam?.type !== undefined) {
-            collectAst(optParam.type, outSet, new Set(), env)
-            harvestEntryScopesAst(formName, mName ?? subName, params, optParam.type, env)
+      if (ts.isTypeReferenceNode(node)) {
+        if (ts.isIdentifier(node.typeName)) {
+          const bound = env.get(node.typeName.text)
+          if (bound !== undefined) {
+            collectBuilderOptionsAst(formName, subName, bound.node, bound.env, outSet, seen, depth + 1)
+            return
+          }
+        }
+        const target = resolveTypeNameSymbol(node.typeName)
+        for (const d of target?.declarations ?? []) {
+          if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
+            collectBuilderOptionsAst(
+              formName,
+              subName,
+              ts.isTypeAliasDeclaration(d) ? d.type : d,
+              bindTypeParams(d, node.typeArguments, env),
+              outSet,
+              seen,
+              depth + 1,
+            )
+          } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
+            collectBuilderOptionsAst(formName, subName, d.constraint, env, outSet, seen, depth + 1)
           }
         }
       }
-      return
-    }
-    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
-      const bound = env.get(node.typeName.text)
-      if (bound !== undefined) {
-        collectBuilderOptionsAst(formName, subName, bound.node, bound.env, outSet, seen, depth + 1)
-        return
-      }
-      const sym = checker.getSymbolAtLocation(node.typeName)
-      const target = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
-      for (const d of target?.declarations ?? []) {
-        if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
-          collectBuilderOptionsAst(
-            formName,
-            subName,
-            ts.isTypeAliasDeclaration(d) ? d.type : d,
-            bindTypeParams(d, node.typeArguments, env),
-            outSet,
-            seen,
-            depth + 1,
-          )
-        } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
-          collectBuilderOptionsAst(formName, subName, d.constraint, env, outSet, seen, depth + 1)
-        }
-      }
+    } finally {
+      seen.delete(node)
     }
   }
   const collectFormOuterBuildersAst = (formName, node, env, outSet, seen = new Set(), depth = 0) => {
     if (node === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
-    if (ts.isParenthesizedTypeNode(node)) {
-      collectFormOuterBuildersAst(formName, node.type, env, outSet, seen, depth + 1)
-      return
-    }
-    if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      for (const part of node.types) collectFormOuterBuildersAst(formName, part, env, outSet, seen, depth + 1)
-      return
-    }
-    if (ts.isConditionalTypeNode(node)) {
-      collectFormOuterBuildersAst(
-        formName,
-        node.trueType,
-        shadowInferParams(node.extendsType, env),
-        outSet,
-        seen,
-        depth + 1,
-      )
-      collectFormOuterBuildersAst(formName, node.falseType, env, outSet, seen, depth + 1)
-      return
-    }
-    if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node)) {
-      const bParam = nonThisParams(node.parameters)[0]
-      if (bParam?.type !== undefined) collectBuilderOptionsAst(formName, undefined, bParam.type, env, outSet)
-      if (formName === 'answers' && node.type !== undefined) {
-        collectTableParamScopeAst(node.type, 1, env, scopes.AnswerScope)
-      }
-      return
-    }
-    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
-      const bound = env.get(node.typeName.text)
-      if (bound !== undefined) {
-        collectFormOuterBuildersAst(formName, bound.node, bound.env, outSet, seen, depth + 1)
+    try {
+      if (ts.isParenthesizedTypeNode(node)) {
+        collectFormOuterBuildersAst(formName, node.type, env, outSet, seen, depth + 1)
         return
       }
-      const sym = checker.getSymbolAtLocation(node.typeName)
-      const target = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym) : sym
-      for (const d of target?.declarations ?? []) {
-        if (ts.isTypeAliasDeclaration(d)) {
-          collectFormOuterBuildersAst(
-            formName,
-            d.type,
-            bindTypeParams(d, node.typeArguments, env),
-            outSet,
-            seen,
-            depth + 1,
-          )
-        } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
-          collectFormOuterBuildersAst(formName, d.constraint, env, outSet, seen, depth + 1)
+      if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
+        for (const part of node.types) collectFormOuterBuildersAst(formName, part, env, outSet, seen, depth + 1)
+        return
+      }
+      if (ts.isConditionalTypeNode(node)) {
+        collectFormOuterBuildersAst(
+          formName,
+          node.trueType,
+          shadowInferParams(node.extendsType, env),
+          outSet,
+          seen,
+          depth + 1,
+        )
+        collectFormOuterBuildersAst(formName, node.falseType, env, outSet, seen, depth + 1)
+        return
+      }
+      if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node) || ts.isMethodSignature(node)) {
+        const bParam = nonThisParams(node.parameters)[0]
+        if (bParam?.type !== undefined) collectBuilderOptionsAst(formName, undefined, bParam.type, env, outSet)
+        if (formName === 'answers' && node.type !== undefined) {
+          collectTableParamScopeAst(node.type, 1, env, scopes.AnswerScope)
+        }
+        return
+      }
+      if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
+        if (ts.isInterfaceDeclaration(node)) {
+          for (const clause of node.heritageClauses ?? []) {
+            for (const expr of clause.types) {
+              const target = resolveTypeNameSymbol(expr.expression)
+              for (const d of target?.declarations ?? []) {
+                if (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d)) {
+                  collectFormOuterBuildersAst(
+                    formName,
+                    ts.isTypeAliasDeclaration(d) ? d.type : d,
+                    bindTypeParams(d, expr.typeArguments, env),
+                    outSet,
+                    seen,
+                    depth + 1,
+                  )
+                }
+              }
+            }
+          }
+        }
+        for (const member of node.members) {
+          if (ts.isCallSignatureDeclaration(member)) {
+            collectFormOuterBuildersAst(formName, member, env, outSet, seen, depth + 1)
+          }
+        }
+        return
+      }
+      if (ts.isTypeReferenceNode(node)) {
+        if (ts.isIdentifier(node.typeName)) {
+          const bound = env.get(node.typeName.text)
+          if (bound !== undefined) {
+            collectFormOuterBuildersAst(formName, bound.node, bound.env, outSet, seen, depth + 1)
+            return
+          }
+        }
+        const target = resolveTypeNameSymbol(node.typeName)
+        for (const d of target?.declarations ?? []) {
+          if (ts.isTypeAliasDeclaration(d) || ts.isInterfaceDeclaration(d)) {
+            collectFormOuterBuildersAst(
+              formName,
+              ts.isTypeAliasDeclaration(d) ? d.type : d,
+              bindTypeParams(d, node.typeArguments, env),
+              outSet,
+              seen,
+              depth + 1,
+            )
+          } else if (ts.isTypeParameterDeclaration(d) && d.constraint !== undefined) {
+            collectFormOuterBuildersAst(formName, d.constraint, env, outSet, seen, depth + 1)
+          }
         }
       }
+    } finally {
+      seen.delete(node)
     }
   }
 
   for (const formName of keys) {
     const outSet = new Set()
-    const seenSigs = new Set()
+    const seenSigs = new Map()
     for (const rootType of [fullTyped, emptyTyped, stateDefType, netDefType]) {
       if (rootType === undefined) continue
       for (const propType of getPropsAcrossUnion(rootType, formName)) {
