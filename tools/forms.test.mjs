@@ -3191,6 +3191,116 @@ export function state() { return (def: unknown) => def }`,
     ),
     overloadedFnState.join('; '),
   )
+
+  // R5-1: `this: void` on `state()`, outer return-type annotation (including helper body), and `satisfies StateMaker`
+  const thisVoidState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>() => <D extends Typed<S>>(this: void, def: D & (S extends { readonly __rareR51: true } ? { readonly sneakyThisVoid?: () => void } : unknown)) => def',
+    ),
+  })
+  ok(
+    thisVoidState.some((p) =>
+      p.includes("door form 'sneakyThisVoid' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    thisVoidState.join('; '),
+  )
+
+  const singleFnReturnTypeState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export function state<S = {}>(): <D extends Typed<S>>(def: D & (S extends { readonly __rareR51b: true } ? { readonly sneakyFnRet?: () => void } : unknown)) => D { return (def) => def }',
+    ),
+  })
+  ok(
+    singleFnReturnTypeState.some((p) =>
+      p.includes("door form 'sneakyFnRet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    singleFnReturnTypeState.join('; '),
+  )
+
+  const arrowReturnTypeState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'export const state = <S = {}>(): (<D extends Typed<S>>(def: D & (S extends { readonly __rareR51c: true } ? { readonly sneakyArrowRet?: () => void } : unknown)) => D) => (def) => def',
+    ),
+  })
+  ok(
+    arrowReturnTypeState.some((p) =>
+      p.includes("door form 'sneakyArrowRet' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    arrowReturnTypeState.join('; '),
+  )
+
+  const helperReturnBodyState = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      'const makeDefiner = <S = {}>() => <D extends Typed<S>>(def: D) => def\nexport function state<S = {}>(): <D extends Typed<S>>(def: D & (S extends { readonly __rareR51d: true } ? { readonly sneakyHelper?: () => void } : unknown)) => D { return makeDefiner<S>() }',
+    ),
+  })
+  ok(
+    helperReturnBodyState.some((p) =>
+      p.includes("door form 'sneakyHelper' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    helperReturnBodyState.join('; '),
+  )
+
+  const satisfiesStateMaker = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `type StateMaker = <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR51e: true } ? { readonly sneakySat?: () => void } : unknown)) => D
+export const state = (() => (def: any) => def) satisfies StateMaker`,
+    ),
+  })
+  ok(
+    satisfiesStateMaker.some((p) =>
+      p.includes("door form 'sneakySat' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    satisfiesStateMaker.join('; '),
+  )
+
+  // R5-2: `isBuiltReturnAst` threads `env`, follows `Readonly<Built<...>>`, and follows constrained `<R extends Built<...>>`
+  const builtReturnVariants = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        `type GenericRunBuilder<Ret, Extra> = (opts: { readonly work: () => unknown } & Extra) => Ret
+type RareBuiltRets<S> = S extends { readonly __rareR52: true }
+  ? {
+      readonly run?: (run: {
+        readonly a: GenericRunBuilder<Built<'run'>, { readonly sneakyRetParam?: number }>
+        readonly b: (opts: { readonly work: () => unknown; readonly sneakyRoBuilt?: number }) => Readonly<Built<'run'>>
+        readonly c: <R extends Built<'run'>>(opts: { readonly work: () => unknown; readonly sneakyConstrainedRet?: number }) => R
+      }) => unknown
+    }
+  : {}
+type CallsKey<S>`,
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & RareBuiltRets<S>'),
+  })
+  for (const opt of ['sneakyRetParam', 'sneakyRoBuilt', 'sneakyConstrainedRet']) {
+    ok(
+      builtReturnVariants.some((p) =>
+        p.includes(`form 'run' in door/index.ts accepts unledgered entry option '${opt}'`),
+      ),
+      `missing ${opt}: ${builtReturnVariants.join('; ')}`,
+    )
+  }
+
+  // R5-3: indexed-access type annotation on `export const state: StateMakers['make'] = ...`
+  const indexedStateMaker = checkTree({
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      `type StateMakers = { readonly make: <S = {}>() => <D extends Typed<S>>(def: D & (S extends { readonly __rareR53: true } ? { readonly sneakyIndexedMaker?: () => void } : unknown)) => D }
+export const state: StateMakers['make'] = (() => (def: unknown) => def) as unknown as StateMakers['make']`,
+    ),
+  })
+  ok(
+    indexedStateMaker.some((p) =>
+      p.includes("door form 'sneakyIndexedMaker' (on state()/NetDefiner in door/index.ts) has no row"),
+    ),
+    indexedStateMaker.join('; '),
+  )
 })
 
 test('E-4: fake or locally shadowed state/define builders do not satisfy the ledger', () => {
