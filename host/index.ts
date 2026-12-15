@@ -854,7 +854,6 @@ export const host = (ports: Ports): Host => {
       return
     }
     busy = true
-    stepsInTurn = 0
     try {
       run()
       while (true) {

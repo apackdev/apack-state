@@ -2992,6 +2992,72 @@ for (const [name, kernel] of kernels) {
       h.close('done')
     }
 
+    // 2c. stepsInTurn resets between separate turns (held steps from earlier turns do not carry into a later turn)
+    {
+      let commit = 0
+      let durable = 0
+      let told
+      const syncTargets = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: (upTo) => {
+            syncTargets.push(upTo)
+          },
+        },
+        clock: manualClock(),
+        sync: { turnSteps: 4 },
+      })
+      const st = define({
+        initial: 'busy',
+        data: { n: 0 },
+        states: {
+          busy: {
+            run: { work: () => new Promise(() => {}), done: () => {} },
+            on: {
+              SILENT: () => {
+                commit += 1
+              },
+              LOUD: (_e, { data }) => {
+                commit += 1
+                return { data: { n: data.n + 1 } }
+              },
+            },
+          },
+        },
+      })
+      h.start('s', st)
+      // 3 separate single-step silent turns (each ends with stepsInTurn reset to 0)
+      void h.send('s', { type: 'SILENT' })
+      void h.send('s', { type: 'SILENT' })
+      void h.send('s', { type: 'SILENT' })
+      equal(syncTargets, [], '3 silent turns while work runs ask 0 syncs')
+      durable = 3
+      told.durable(3)
+      // Now queue 4 LOUD steps in one turn (k=4 <= turnSteps): must NOT carry over stepsInTurn=3 from earlier turns
+      let startedBatch = false
+      h.subscribe(() => {
+        if (startedBatch) return
+        startedBatch = true
+        for (let i = 0; i < 4; i++) void h.send('s', { type: 'LOUD' })
+      })
+      h.start('trigger', define({ data: { go: false }, on: { GO: () => ({ data: { go: true } }) } }))
+      void h.send('trigger', { type: 'GO' })
+      equal(syncTargets, [7], '4 steps in one turn after 3 prior silent turns ask only sync(7), never mid-turn sync(4)')
+      h.close('done')
+    }
+
     // 3. N steps arriving during one sync = at most 2 syncs
     {
       const { s, flushQueued } = makeManualSim()
@@ -3332,6 +3398,59 @@ for (const [name, kernel] of kernels) {
       flushQueued()
       await p2
       equal(s.store.durableCount(), 2, 'second sync reverted to default syncMode after one-shot answerSyncNext')
+      h.close('done')
+    }
+
+    // 5g. Trailing write-only step after an output step in the same turn is NOT synced while work is running
+    {
+      let commit = 0
+      const syncTargets = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => 0,
+          watch: () => () => {},
+          sync: (upTo) => {
+            syncTargets.push(upTo)
+          },
+        },
+        clock: manualClock(),
+      })
+      const st = define({
+        initial: 'busy',
+        data: { n: 0 },
+        states: {
+          busy: {
+            run: { work: () => new Promise(() => {}), done: () => {} },
+            on: {
+              LOUD: (_e, { data }) => {
+                commit += 1
+                return { data: { n: data.n + 1 } }
+              },
+              SILENT: () => {
+                commit += 1
+              },
+            },
+          },
+        },
+      })
+      h.start('s', st)
+      let startedBatch = false
+      h.subscribe(() => {
+        if (startedBatch) return
+        startedBatch = true
+        void h.send('s', { type: 'LOUD' }) // commit 1 (hasOutput: true)
+        void h.send('s', { type: 'SILENT' }) // commit 2 (hasOutput: false)
+      })
+      h.start('trigger', define({ data: { go: false }, on: { GO: () => ({ data: { go: true } }) } }))
+      void h.send('trigger', { type: 'GO' })
+      equal(syncTargets, [1], 'wantedSyncTarget asks sync(1) for LOUD and skips trailing SILENT commit 2')
       h.close('done')
     }
   })
@@ -3960,6 +4079,47 @@ for (const [name, kernel] of kernels) {
       equal(closed.length, 1)
       ok(!closed[0].startsWith('lost: '), 'stop() softMs timeout closes as stop, not loss')
     }
+
+    // 5b. Overlapping stop() calls keep `stopping = true` until ALL stop() calls finish, so the second still times out at softMs
+    {
+      const clock = manualClock()
+      let commit = 0
+      let durable = 0
+      let told
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit: ++commit }
+          },
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: () => {},
+        },
+        clock,
+        sync: { softMs: 200, hardMs: 5000 },
+      })
+      h.start('s', define({ data: {} })) // commit 1
+      durable = 1
+      told.durable(1)
+      const stop1 = h.stop() // commit 2
+      const stop2 = h.stop() // commit 3
+      // Confirm only commit 2 -> resolves stop1 while stop2 remains pending on commit 3
+      durable = 2
+      told.durable(2)
+      await stop1
+      equal(h.closed(), false, 'host still open waiting for stop2')
+      // Advancing clock by softMs (200ms) must time out stop2 (not wait 5000ms for hardMs)
+      clock.advance(200)
+      await stop2
+      ok(h.closed(), 'overlapping second stop() still timed out at softMs')
+    }
   })
 
   // holds: host.step-ended-lost
@@ -3994,7 +4154,11 @@ for (const [name, kernel] of kernels) {
     // Next step returns { kind: 'lost', durable: 1, why: 'epoch rolled back' }
     await rejects(
       () => h.send('s', { type: 'PUT' }),
-      (err) => err instanceof CommitFailed && err.kind === 'lost',
+      (err) =>
+        err instanceof CommitFailed &&
+        err.kind === 'lost' &&
+        err.cause === 'epoch rolled back' &&
+        err.message.includes('epoch rolled back'),
     )
     ok(h.closed(), 'host closed as loss')
     const out2 = await a2.outcome
@@ -4005,6 +4169,46 @@ for (const [name, kernel] of kernels) {
     ok(!defects[0].includes('step event commit'), 'no failed-commit defect emitted')
     equal(closed.length, 1)
     ok(closed[0].startsWith('lost: '), `onClose begins with "lost: " (got "${closed[0]}")`)
+
+    // StepEnded 'lost' passes ended.durable (not host's stale cached durable) to the gate so held steps <= ended.durable leave first
+    {
+      let commit = 0
+      const lossCause = new Error('real tail loss cause')
+      const defects4 = []
+      const h4 = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            if (commit >= 2) return { kind: 'lost', durable: 1, why: lossCause }
+            run((f) => f())
+            return { kind: 'committed', commit: ++commit }
+          },
+          committed: () => commit,
+          durable: () => 0,
+          watch: () => () => {},
+        },
+        clock,
+        outside: { defect: (d) => void defects4.push(d.message) },
+      })
+      h4.start('s', st) // commit 1 (held; cached durable is 0)
+      const ask2 = h4.ask('s', 'SAVE', {}) // commit 2 (held)
+      await rejects(
+        () => h4.send('s', { type: 'PUT' }),
+        (err) =>
+          err instanceof CommitFailed &&
+          err.kind === 'lost' &&
+          err.cause === lossCause &&
+          err.message.includes('real tail loss cause'),
+      )
+      ok(h4.closed(), 'host closed as loss')
+      equal(h4.read('s')?.data.n, 0, 'commit 1 (<= ended.durable 1) left before halting')
+      const ask2Out = await ask2.outcome
+      equal(ask2Out.ok, false)
+      equal(ask2Out.failure.kind, 'lost', 'commit 2 (> ended.durable 1) ended lost')
+      equal(defects4.length, 1)
+      ok(defects4[0].includes('committed after 1'), `defect names ended.durable 1: ${defects4[0]}`)
+    }
 
     // A start whose own step ends lost calls taken(false)
     const s2 = sim({ later: () => {}, clock }, { watermark: true })

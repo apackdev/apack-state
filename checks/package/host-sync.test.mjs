@@ -413,7 +413,11 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
 
     await rejects(
       () => sys.send(h, { type: 'PUT' }),
-      (err) => err instanceof CommitFailed && err.kind === 'lost',
+      (err) =>
+        err instanceof CommitFailed &&
+        err.kind === 'lost' &&
+        err.cause === 'recovery dropped k2' &&
+        err.message.includes('recovery dropped k2'),
     )
     ok(sys.closed())
     const out2 = await a2.outcome
