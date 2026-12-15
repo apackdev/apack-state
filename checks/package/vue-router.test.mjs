@@ -3113,6 +3113,7 @@ test('R3 regressions: external navigation during lazy/async normalization or rol
       history: createMemoryHistory(),
       routes: [{ name: 'detail', path: '/threads/:id', component: Stub }],
     })
+    router.onError(() => {})
     let pauseA = false
     router.beforeEach((to) => {
       if (pauseA && to.params.id === 'a') {
@@ -3605,6 +3606,7 @@ test('R5 regressions: syncToRouter external route before stopRoute (1a/1b/M18), 
       history: createMemoryHistory(),
       routes: [{ name: 'detail', path: '/threads/:id', component: Stub }],
     })
+    router.onError(() => {})
     let pauseFirst = false
     let rejectFirst
     router.beforeEach((to) => {
@@ -3954,5 +3956,273 @@ test('R5 regressions: syncToRouter external route before stopRoute (1a/1b/M18), 
     strictEqual(s74b.value, 'a')
     release74?.()
     stop74b()
+  }
+})
+
+// holds: package.vue-router-sync
+test('R6 regressions: external navigation to same slice (changed unmanaged query/hash) supersedes pendingNav, plus M23/M24/M01/M10/M14/M15 mutants', async () => {
+  const Stub = defineComponent({ setup: () => () => h('div') })
+
+  // 1a. Real vue-router 4: external navigation to same slice with changed unmanaged query (`/threads/a?utm=1`)
+  //     during a paused state push (`/threads/b`) updates state back to `'a'` and suppresses superseded `onError`.
+  {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ name: 'detail', path: '/threads/:id', component: Stub }],
+    })
+    router.onError(() => {})
+    let pauseB = false
+    let rejectB
+    router.beforeEach((to) => {
+      if (pauseB && to.params.id === 'b') {
+        pauseB = false
+        return new Promise((_res, rej) => {
+          rejectB = () => rej(new Error('superseded slow push b threw'))
+        })
+      }
+      return true
+    })
+    await router.push('/threads/a')
+    await router.isReady()
+    const stateRef = ref('a')
+    const errors = []
+    const stop = useRouteSync(
+      router,
+      {
+        state: stateRef,
+        send: (id) => {
+          stateRef.value = id
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ name: 'detail', params: { id } }),
+        onError: (err) => errors.push(err),
+      },
+    )
+    pauseB = true
+    stateRef.value = 'b'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(rejectB !== undefined, 'push to b should be paused')
+    await router.push('/threads/a?utm=1')
+    await nextTick()
+    strictEqual(stateRef.value, 'a', '1a: external /threads/a?utm=1 must supersede paused push b and pull state to a')
+    strictEqual(router.currentRoute.value.fullPath, '/threads/a?utm=1')
+    rejectB()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(errors.length, 0, '1a: superseded slow push b throw must not reach onError')
+    stop()
+  }
+
+  // 1b. Real vue-router 4: external navigation to `/threads/b?retry=1` during a paused failed-commit rollback to
+  //     `/threads/a` cancels the rollback and applies `'b'` (no permanent desync at quiescence).
+  {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ name: 'detail', path: '/threads/:id', component: Stub }],
+    })
+    let pauseA = false
+    let releaseA
+    router.beforeEach((to) => {
+      if (pauseA && to.params.id === 'a') {
+        pauseA = false
+        return new Promise((res) => {
+          releaseA = () => res(true)
+        })
+      }
+      return true
+    })
+    await router.push('/threads/a')
+    await router.isReady()
+    const stateRef = ref('a')
+    let sends = 0
+    const stop = useRouteSync(
+      router,
+      {
+        state: stateRef,
+        send: (id) => {
+          sends++
+          if (sends === 1) return Promise.reject(new Error('transient reject b'))
+          stateRef.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ name: 'detail', params: { id } }),
+      },
+    )
+    pauseA = true
+    await router.push('/threads/b')
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(releaseA !== undefined, 'rollback to a should be paused')
+    await router.push('/threads/b?retry=1')
+    await nextTick()
+    releaseA()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(stateRef.value, 'b', '1b: external /threads/b?retry=1 during paused rollback must apply')
+    strictEqual(router.currentRoute.value.fullPath, '/threads/b?retry=1')
+    strictEqual(sends, 2)
+    stop()
+  }
+
+  // 1c. syncToRouter `!Object.is(actualRoute, startRoute)` check: when syncToRouter resumes BEFORE stopRoute flushes
+  //     after an external navigation committed a new route object with the same projected slice (`b?retry=1`),
+  //     syncToRouter treats it as an external navigation and applies `'b'` instead of stopping under `onAbort: 'stop'`.
+  {
+    let resolveReplace
+    const cur = shallowRef({ id: 'a', q: '' })
+    const stateRef = ref('a')
+    let sends = 0
+    const stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => {
+          cur.value = { id: to, q: '' }
+        },
+        replace: () =>
+          new Promise((res) => {
+            resolveReplace = res
+          }),
+      },
+      {
+        state: stateRef,
+        send: (id) => {
+          sends++
+          if (sends === 1) return Promise.reject(new Error('transient fail b'))
+          stateRef.value = id
+          return Promise.resolve()
+        },
+      },
+      { readRoute: (r) => r.id, readState: (v) => v, toEvent: (v) => v, toLocation: (v) => v },
+    )
+    cur.value = { id: 'b', q: '' }
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(resolveReplace !== undefined)
+    resolveReplace()
+    cur.value = { id: 'b', q: 'retry=1' }
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(stateRef.value, 'b', '1c: syncToRouter must detect new route object via startRoute even for same slice')
+    strictEqual(sends, 2)
+    stop()
+  }
+
+  // M23, M24, and M15: syncToRouter `ownOutcome` guard when resuming before stopRoute flushes.
+  {
+    const runSyncResumeProbe = async (nextRoute) => {
+      let resolveReplace
+      const cur = shallowRef({ id: 'a' })
+      const stateRef = ref('a')
+      const sent = []
+      const stop = useRouteSync(
+        {
+          currentRoute: cur,
+          push: async (to) => {
+            cur.value = { id: to }
+          },
+          replace: () =>
+            new Promise((res) => {
+              resolveReplace = res
+            }),
+        },
+        {
+          state: stateRef,
+          send: (id) => {
+            sent.push(id)
+            if (sent.length === 1) return Promise.reject(new Error('fail b'))
+            stateRef.value = id
+            return Promise.resolve()
+          },
+        },
+        {
+          readRoute: (r) => {
+            if (r === null || r === undefined) throw new TypeError('readRoute received nullish')
+            return r.id
+          },
+          readState: (v) => v,
+          toEvent: (v) => v,
+          toLocation: (v) => v,
+        },
+      )
+      cur.value = { id: 'b' }
+      await nextTick()
+      await new Promise((r) => setTimeout(r, 0))
+      ok(resolveReplace !== undefined)
+      resolveReplace()
+      cur.value = nextRoute
+      await nextTick()
+      await new Promise((r) => setTimeout(r, 0))
+      await nextTick()
+      stop()
+      return { state: stateRef.value, sent }
+    }
+
+    const r23 = await runSyncResumeProbe({ id: 'c', redirectedFrom: { id: 'a' } })
+    deepStrictEqual(r23.sent, ['b'], 'M23: own rollback redirect must not re-send to failed store')
+    strictEqual(r23.state, 'a')
+
+    const r24 = await runSyncResumeProbe({ id: 'c', redirectedFrom: { id: 'x' } })
+    deepStrictEqual(r24.sent, ['b', 'c'], 'M24: independent external redirect must apply')
+    strictEqual(r24.state, 'c')
+
+    const r15 = await runSyncResumeProbe({ id: 'c', redirectedFrom: null })
+    deepStrictEqual(r15.sent, ['b', 'c'], 'M15: redirectedFrom: null must not pass null into readRoute')
+    strictEqual(r15.state, 'c')
+  }
+
+  // M01 (`undefined` vs `{ a: 1 }` in isPlain), M10 (`Object.hasOwn` vs `in`), and M14 (`bound.send` returning `null`).
+  {
+    const r = shallowRef(undefined)
+    let pushes = 0
+    const s = shallowRef(undefined)
+    const stop = useRouteSync(
+      {
+        currentRoute: r,
+        push: async (v) => {
+          pushes++
+          r.value = v
+        },
+        replace: async (v) => {
+          r.value = v
+        },
+      },
+      {
+        state: s,
+        send: (v) => {
+          s.value = v
+          return null
+        },
+      },
+      { readRoute: (x) => x, readState: (x) => x, toEvent: (x) => x, toLocation: (x) => x },
+    )
+    s.value = { a: 1 }
+    await nextTick()
+    strictEqual(pushes, 1, 'M01: undefined vs plain object compares cleanly')
+    s.value = undefined
+    await nextTick()
+    strictEqual(pushes, 2)
+
+    s.value = { x: 1 }
+    await nextTick()
+    strictEqual(pushes, 3)
+    s.value = { toString: Object.prototype.toString }
+    await nextTick()
+    strictEqual(pushes, 4, 'M10: inherited prototype key must not match via `in`')
+
+    r.value = 'from-route'
+    await nextTick()
+    strictEqual(s.value, 'from-route', 'M14: bound.send returning null works cleanly')
+    stop()
   }
 })

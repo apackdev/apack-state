@@ -118,16 +118,17 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   const { readRoute, readState, equal, toEvent, toLocation, mode, onError } = spec
   const same = equal ?? shallowEqual
   let active = true
-  let pendingNav: { readonly target: Slice; readonly onAbort: AbortPolicy } | undefined
+  let pendingNav: { readonly target: Slice; readonly onAbort: AbortPolicy; readonly startRoute: Route } | undefined
   let pendingSend: object | undefined
   let lastStateSlice = readState(bound.state.value)
   let lastRouteSlice = readRoute(router.currentRoute.value)
 
   const syncToRouter = async (slice: Slice, replace: boolean, onAbort: AbortPolicy = 'apply'): Promise<void> => {
-    const token = (pendingNav = { target: slice, onAbort })
+    const startRoute = router.currentRoute.value
+    const token = (pendingNav = { target: slice, onAbort, startRoute })
     let caught: { readonly error: unknown } | undefined
     try {
-      const loc = toLocation(slice, router.currentRoute.value)
+      const loc = toLocation(slice, startRoute)
       await (replace ? router.replace(loc) : router.push(loc))
     } catch (error) {
       caught = { error }
@@ -145,11 +146,11 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     // No newer state intent: pull state back to the actual route whenever they disagree
     // (covers guard aborts, redirects, redirects back to the current route, cancelled navs, and rejections).
     // Preserve `onAbort` (`'apply-no-normalize'` / `'stop'`) only when the route stayed unchanged (aborted/rejected
-    // in place) or was redirected from `slice`; an independent external navigation that updated `currentRoute` before
-    // Vue's `stopRoute` flushed supersedes `onAbort` and applies normally.
+    // in place) or was redirected from `slice`; an independent external navigation that updated `currentRoute` (even
+    // to the same projected slice with different unmanaged query/hash) supersedes `onAbort` and applies normally.
     const actualRoute = router.currentRoute.value
     const actual = readRoute(actualRoute)
-    const routeChanged = !same(actual, lastRouteSlice)
+    const routeChanged = !same(actual, lastRouteSlice) || !Object.is(actualRoute, startRoute)
     lastRouteSlice = actual
     if (!same(actual, current)) {
       const from = redirectedFromOf(actualRoute)
@@ -271,9 +272,12 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   const stopRoute = watch(
     () => [readRoute(router.currentRoute.value)] as const,
     ([next]) => {
+      const route = router.currentRoute.value
       const prevRoute = lastRouteSlice
       lastRouteSlice = next
-      if (same(next, prevRoute)) return
+      // Skip no-op unmanaged query/hash updates when idle (or still on the route `pendingNav` started from);
+      // when a new `currentRoute` committed during an in-flight `pendingNav`, it supersedes `pendingNav`.
+      if (same(next, prevRoute) && (pendingNav === undefined || Object.is(route, pendingNav.startRoute))) return
       const current = readState(bound.state.value)
       // When no route-driven send is in flight, skip already-matching routes, echoes of our own committed
       // `lastStateSlice`, and routes when state already has an unflushed change (`!same(current, lastStateSlice)`)
@@ -293,7 +297,7 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
       // to the redirected target. Preserve `nav.onAbort` only when the route was actually redirected from `nav.target`,
       // so independent external navigations during an in-flight lazy/async navigation still supersede cleanly.
       if (nav !== undefined && nav.onAbort !== 'apply') {
-        const from = redirectedFromOf(router.currentRoute.value)
+        const from = redirectedFromOf(route)
         if (from !== undefined && same(readRoute(from), nav.target)) {
           if (nav.onAbort === 'stop') return
           applyRoute(next, false)
