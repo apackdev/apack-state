@@ -1823,6 +1823,37 @@ test('all RouteSyncSpec callbacks are invoked unbound (this === undefined) and a
   await bound.send({ type: 'OPEN', id: 't-2', panel: 'diff' })
   await flushMicrotasks(sys)
 
+  // Also exercise `handleSendFailure`'s `onError` path so mutating `onError(error)` -> `spec.onError(error)` is killed.
+  const curFail = shallowRef('a')
+  const stateFail = ref('a')
+  let sendFailOnErrorCalls = 0
+  const stopFail = useRouteSync(
+    {
+      currentRoute: curFail,
+      push: async (to) => void (curFail.value = to),
+      replace: async (to) => void (curFail.value = to),
+    },
+    {
+      state: stateFail,
+      send: () => Promise.reject(new Error('send err')),
+    },
+    {
+      readRoute: (x) => x,
+      readState: (x) => x,
+      toEvent: (x) => x,
+      toLocation: (x) => x,
+      onError: function () {
+        sendFailOnErrorCalls++
+        if (this !== undefined) badThis.push('handleSendFailure.onError')
+      },
+    },
+  )
+  curFail.value = 'b'
+  await nextTick()
+  await new Promise((r) => setTimeout(r, 0))
+  strictEqual(sendFailOnErrorCalls, 1, 'handleSendFailure onError must run on rejected send')
+  stopFail()
+
   for (const key of ['readRoute', 'readState', 'equal', 'toEvent', 'toLocation', 'mode', 'onError']) {
     ok(calls[key] > 0, `expected ${key} to run`)
   }
@@ -5124,5 +5155,307 @@ test('R9 regressions: toEvent/onError throws after deferred pendingSend state fl
     strictEqual(cur.value, 'c')
     strictEqual(state.value, 'c')
     stop()
+  }
+})
+
+// holds: package.vue-router-sync
+test('R10 regressions: already-stopped EffectScope, mount-time equal throw cleanup, and stop() inside mode/toLocation/toEvent/equal', async () => {
+  // 1a. Already-stopped EffectScope (`scope.active === false`) returns a no-op without reading, sending, or leaking watchers.
+  {
+    const cur = shallowRef('b')
+    const state = ref('a')
+    let reads = 0
+    let sends = 0
+    let navs = 0
+    const scope = effectScope()
+    const stop = scope.run(() => {
+      scope.stop()
+      return useRouteSync(
+        {
+          currentRoute: cur,
+          push: async (to) => {
+            navs++
+            cur.value = to
+          },
+          replace: async (to) => {
+            navs++
+            cur.value = to
+          },
+        },
+        {
+          state,
+          send: (v) => {
+            sends++
+            state.value = v
+          },
+        },
+        {
+          readRoute: (x) => {
+            reads++
+            return x
+          },
+          readState: (x) => {
+            reads++
+            return x
+          },
+          toEvent: (x) => x,
+          toLocation: (x) => x,
+        },
+      )
+    })
+    strictEqual(reads, 0, '1a: inactive scope must not run initial reads')
+    strictEqual(sends, 0, '1a: inactive scope must not fire mount-time send')
+    state.value = 'c'
+    cur.value = 'd'
+    await nextTick()
+    strictEqual(navs, 0, '1a: inactive scope must not leak state watcher')
+    strictEqual(sends, 0, '1a: inactive scope must not leak route watcher')
+    stop()
+  }
+
+  // 1b. Scope stopped during initial `readState`/`readRoute` must not register leaked watchers or fire mount-time send.
+  {
+    const cur = shallowRef('b')
+    const state = ref('a')
+    let sends = 0
+    let navs = 0
+    const scope = effectScope()
+    const stop = scope.run(() =>
+      useRouteSync(
+        {
+          currentRoute: cur,
+          push: async (to) => {
+            navs++
+            cur.value = to
+          },
+          replace: async (to) => {
+            navs++
+            cur.value = to
+          },
+        },
+        {
+          state,
+          send: (v) => {
+            sends++
+            state.value = v
+          },
+        },
+        {
+          readRoute: (x) => x,
+          readState: (x) => {
+            scope.stop()
+            return x
+          },
+          toEvent: (x) => x,
+          toLocation: (x) => x,
+        },
+      ),
+    )
+    strictEqual(sends, 0, '1b: scope disposed during initial read must not fire mount-time send')
+    state.value = 'c'
+    cur.value = 'd'
+    await nextTick()
+    strictEqual(navs, 0, '1b: scope disposed during initial read must not leak state watcher')
+    strictEqual(sends, 0, '1b: scope disposed during initial read must not leak route watcher')
+    stop()
+  }
+
+  // 2. Synchronous throw from `spec.equal` during mount-time reconciliation cleans up both watchers (no leak).
+  {
+    const cur = shallowRef('b')
+    const state = ref('a')
+    let navs = 0
+    let sends = 0
+    let equalCalls = 0
+    let threw = false
+    try {
+      useRouteSync(
+        {
+          currentRoute: cur,
+          push: async (to) => {
+            navs++
+            cur.value = to
+          },
+          replace: async (to) => {
+            navs++
+            cur.value = to
+          },
+        },
+        {
+          state,
+          send: (v) => {
+            sends++
+            state.value = v
+          },
+        },
+        {
+          readRoute: (x) => x,
+          readState: (x) => x,
+          equal: (a, b) => {
+            equalCalls++
+            if (equalCalls === 1) throw new Error('mount equal boom')
+            return a === b
+          },
+          toEvent: (x) => x,
+          toLocation: (x) => x,
+        },
+      )
+    } catch (err) {
+      threw = err instanceof Error && err.message === 'mount equal boom'
+    }
+    strictEqual(threw, true, '2: mount-time equal throw must propagate')
+    state.value = 'c'
+    cur.value = 'd'
+    await nextTick()
+    strictEqual(navs, 0, '2: mount-time equal throw must clean up state watcher')
+    strictEqual(sends, 0, '2: mount-time equal throw must clean up route watcher')
+  }
+
+  // 3a. Calling `stop()` inside `mode` suppresses `toLocation` and `router.push`/`replace`.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    let toLocations = 0
+    let navs = 0
+    let stop
+    stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => {
+          navs++
+          cur.value = to
+        },
+        replace: async (to) => {
+          navs++
+          cur.value = to
+        },
+      },
+      { state, send: (v) => void (state.value = v) },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => {
+          toLocations++
+          return x
+        },
+        mode: () => {
+          stop()
+          return 'push'
+        },
+      },
+    )
+    state.value = 'b'
+    await nextTick()
+    strictEqual(toLocations, 0, '3a: stop() inside mode must not call toLocation')
+    strictEqual(navs, 0, '3a: stop() inside mode must not dispatch router navigation')
+  }
+
+  // 3b. Calling `stop()` inside `toLocation` suppresses `router.push`/`replace`.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    let navs = 0
+    let stop
+    stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => {
+          navs++
+          cur.value = to
+        },
+        replace: async (to) => {
+          navs++
+          cur.value = to
+        },
+      },
+      { state, send: (v) => void (state.value = v) },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => {
+          stop()
+          return x
+        },
+      },
+    )
+    state.value = 'b'
+    await nextTick()
+    strictEqual(navs, 0, '3b: stop() inside toLocation must not dispatch router navigation')
+  }
+
+  // 3c. Calling `stop()` inside `toEvent` suppresses `bound.send`.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    let sends = 0
+    let stop
+    stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => void (cur.value = to),
+        replace: async (to) => void (cur.value = to),
+      },
+      {
+        state,
+        send: (v) => {
+          sends++
+          state.value = v
+        },
+      },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        toEvent: (x) => {
+          stop()
+          return x
+        },
+        toLocation: (x) => x,
+      },
+    )
+    cur.value = 'b'
+    await nextTick()
+    strictEqual(sends, 0, '3c: stop() inside toEvent must not call bound.send')
+  }
+
+  // 3d. Calling `stop()` inside `equal` (e.g. during `stopRoute`) suppresses `toEvent` and `bound.send`.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    let toEvents = 0
+    let sends = 0
+    let stop
+    stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => void (cur.value = to),
+        replace: async (to) => void (cur.value = to),
+      },
+      {
+        state,
+        send: (v) => {
+          sends++
+          state.value = v
+        },
+      },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        equal: (a, b) => {
+          if (a === 'b') stop()
+          return a === b
+        },
+        toEvent: (x) => {
+          toEvents++
+          return x
+        },
+        toLocation: (x) => x,
+      },
+    )
+    cur.value = 'b'
+    await nextTick()
+    strictEqual(toEvents, 0, '3d: stop() inside equal must not call toEvent')
+    strictEqual(sends, 0, '3d: stop() inside equal must not call bound.send')
   }
 })

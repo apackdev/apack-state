@@ -115,6 +115,8 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   bound: RouteSyncBound<V, E>,
   spec: RouteSyncSpec<V, E, Slice, Route, To>,
 ): () => void {
+  const scope = getCurrentScope()
+  if (scope !== undefined && !scope.active) return () => {}
   const { readRoute, readState, equal, toEvent, toLocation, mode, onError } = spec
   const same = equal ?? shallowEqual
   let active = true
@@ -122,13 +124,16 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   let pendingSend: object | undefined
   let lastStateSlice = readState(bound.state.value)
   let lastRouteSlice = readRoute(router.currentRoute.value)
+  if (scope !== undefined && !scope.active) return () => {}
 
   const syncToRouter = async (slice: Slice, replace: boolean, onAbort: AbortPolicy = 'apply'): Promise<void> => {
+    if (!active) return
     const startRoute = router.currentRoute.value
     const token = (pendingNav = { target: slice, onAbort, startRoute })
     let caught: { readonly error: unknown } | undefined
     try {
       const loc = toLocation(slice, startRoute)
+      if (token !== pendingNav) return
       await (replace ? router.replace(loc) : router.push(loc))
     } catch (error) {
       caught = { error }
@@ -227,6 +232,7 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   }
 
   const applyRoute = (next: Slice, allowNormalize = true): void => {
+    if (!active) return
     const beforeRaw = toRaw(bound.state.value)
     // Clear any earlier in-flight send before calling `toEvent(next)` so a synchronous throw from `toEvent`
     // still supersedes the older send without leaving `pendingSend` stuck truthy or `lastStateSlice` stale.
@@ -238,6 +244,7 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
       lastStateSlice = readState(bound.state.value)
       throw error
     }
+    if (!active) return
     const token = (pendingSend = {})
     let sent: void | Promise<unknown>
     try {
@@ -332,17 +339,15 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
 
   // Register scope disposal BEFORE mount-time reconciliation so disposing the scope inside mount-time
   // `bound.send`, `onError`, or a sync watcher immediately stops watchers and suppresses further navigations.
-  if (getCurrentScope()) onScopeDispose(stop)
+  if (scope !== undefined) onScopeDispose(stop)
 
   // 3. Mount-time self-healing if mounted before `router.isReady()` settled.
   // Clean up both watchers if mount-time reconciliation throws synchronously (avoids leaks in standalone calls).
-  if (!same(lastRouteSlice, lastStateSlice)) {
-    try {
-      applyRoute(lastRouteSlice)
-    } catch (error) {
-      stop()
-      throw error
-    }
+  try {
+    if (!same(lastRouteSlice, lastStateSlice)) applyRoute(lastRouteSlice)
+  } catch (error) {
+    stop()
+    throw error
   }
 
   return stop
