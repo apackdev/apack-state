@@ -67,7 +67,7 @@ const release = (cfg: Cfg, durable: number, out: GateOutput[]): Pick<Cfg, 'held'
   let { held, first, left } = cfg
   for (; first < cfg.next; first++) {
     const step = must(get(held, first))
-    if (!(step.commit <= durable)) break
+    if (!(Number.isFinite(step.commit) && step.commit <= durable)) break
     out.push(go(step))
     held = drop(held, first)
     left = Math.max(left, step.commit)

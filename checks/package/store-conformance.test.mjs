@@ -3422,4 +3422,46 @@ test('checkStore has a firing lying store for every store-reachable contract ass
       },
     )
   }
+  // Row 16: checkStore wrappers (observeBasicStore & Cases 3/4/5) forward Store.sync(upTo) with `this === rawStore`
+  {
+    const seenSyncCases = new Set()
+    const nextCase = caseCounter()
+    const results = await checkStore({
+      create: () => {
+        const c = nextCase()
+        const { schedule } = manualSchedule()
+        const s = sim(schedule, { watermark: true })
+        const rawStore = {
+          watermark: true,
+          step: (run) => s.store.step(run),
+          committed: () => s.store.committed(),
+          durable: () => s.store.durable(),
+          watch: (t) => s.store.watch(t),
+          sync(upTo) {
+            equal(this, rawStore, `case ${c}: Store.sync called with this === rawStore`)
+            equal(typeof upTo, 'number', `case ${c}: Store.sync called with numeric upTo`)
+            seenSyncCases.add(c)
+            return s.store.sync(upTo)
+          },
+        }
+        return {
+          store: rawStore,
+          put: s.store.put,
+          get: s.store.get,
+          sync: () => s.store.sync(),
+          crash: () => s.store.crash().durable,
+          crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
+          loseTail: () => s.store.loseTail(),
+        }
+      },
+    })
+    equal(
+      results.every((r) => r.status === 'passed'),
+      true,
+    )
+    // Case 1, Case 6, Case 7 use observeBasicStore; Cases 3, 4, 5 use their own wrappers
+    for (const c of [1, 3, 4, 5, 6, 7]) {
+      ok(seenSyncCases.has(c), `case ${c} forwarded Store.sync(upTo) to rawStore`)
+    }
+  }
 })

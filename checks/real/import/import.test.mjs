@@ -464,3 +464,30 @@ for (const [name, makeSystem] of runners) {
     equal(defects, [], 'zero defects across SQLite named-run binding scenarios')
   })
 }
+
+// holds: gate.host-asks-sync
+test('sqliteStore.sync(upTo) caps durable at asked upTo (not commit at resolve time) and ignores non-finite upTo', async (t) => {
+  const store = sqliteStore()
+  t.after(() => store.close())
+  const told = []
+  store.watch({
+    durable: (upTo) => void told.push(upTo),
+    lost: () => {},
+  })
+  const e1 = store.step((unit) => unit(() => store.put('a', 1)))
+  equal(e1, { kind: 'committed', commit: 1 })
+  // Ask sync(1) (queues microtask), then commit step 2 BEFORE that microtask runs
+  store.sync(1)
+  const e2 = store.step((unit) => unit(() => store.put('b', 2)))
+  equal(e2, { kind: 'committed', commit: 2 })
+  await Promise.resolve()
+  equal(store.durable(), 1, 'sync(1) caps durable at 1 even though commit 2 landed before checkpoint ran')
+  equal(told, [1])
+
+  // Non-finite upTo falls back safely to finite commit rather than corrupting durable to NaN
+  store.sync(Number.NaN)
+  await Promise.resolve()
+  equal(Number.isFinite(store.durable()), true, 'sync(NaN) never corrupts durable to NaN')
+  equal(store.durable(), 2)
+  equal(told, [1, 2])
+})

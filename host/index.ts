@@ -411,18 +411,6 @@ const safeReason = (value: unknown): string => {
   return safeText(value)
 }
 
-const isPromiseLike = (value: unknown): value is PromiseLike<unknown> => {
-  try {
-    return (
-      (typeof value === 'object' || typeof value === 'function') &&
-      value !== null &&
-      typeof (value as { readonly then?: unknown }).then === 'function'
-    )
-  } catch {
-    return false
-  }
-}
-
 const hasOutput = (outputs: readonly Output[]): boolean =>
   outputs.some((output) => output.kind !== 'log' && output.kind !== 'ended')
 
@@ -663,7 +651,7 @@ export const host = (ports: Ports): Host => {
   const faults: unknown[] = []
   const open = new Map<string, Open>()
   /** How far the store has said it is durable, which is how far the gate has let go. */
-  let durable = 0
+  let durable = Number.NEGATIVE_INFINITY
   const signals = new Map<number, Aborts>()
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
@@ -764,11 +752,22 @@ export const host = (ports: Ports): Host => {
 
   const wantedSyncTarget = (forceAll: boolean): number | undefined => {
     if (leaving.length === 0) return undefined
-    if (forceAll) return leaving[leaving.length - 1]!.commit
-    for (let i = leaving.length - 1; i >= 0; i--) {
-      if (leaving[i]!.hasOutput) return leaving[i]!.commit
+    let last = forceAll ? leaving.length - 1 : -1
+    if (!forceAll) {
+      for (let i = leaving.length - 1; i >= 0; i--) {
+        if (leaving[i]!.hasOutput) {
+          last = i
+          break
+        }
+      }
     }
-    return undefined
+    if (last < 0) return undefined
+    let target = Number.NEGATIVE_INFINITY
+    for (let i = 0; i <= last; i++) {
+      const commit = leaving[i]!.commit
+      if (commit > target) target = commit
+    }
+    return Number.isFinite(target) ? target : undefined
   }
 
   const maybeAskSync = (forceAll: boolean): void => {
@@ -808,18 +807,23 @@ export const host = (ports: Ports): Host => {
         }
       }),
     )
-    let gave: void | Promise<void>
+    let gave: unknown
     try {
       gave = store.sync(target)
+      const thenFn =
+        gave !== null && (typeof gave === 'object' || typeof gave === 'function')
+          ? (gave as { readonly then?: unknown }).then
+          : undefined
+      if (typeof thenFn === 'function') {
+        ;(thenFn as (onFulfilled: () => void, onRejected: (error: unknown) => void) => void).call(
+          gave,
+          () => {},
+          (error: unknown) => turn(() => failSync(mine, error)),
+        )
+      }
     } catch (error) {
       failSync(mine, error)
       return
-    }
-    if (isPromiseLike(gave)) {
-      void gave.then(
-        () => {},
-        (error: unknown) => turn(() => failSync(mine, error)),
-      )
     }
   }
 
@@ -839,20 +843,6 @@ export const host = (ports: Ports): Host => {
     (closed !== undefined || (kernel.idle(config) && kernel.gate.idle(gate)))
 
   const rest = (): void => {
-    if (
-      !busy &&
-      waiting.length === 0 &&
-      landing === 0 &&
-      closed === undefined &&
-      store.watermark &&
-      store.sync !== undefined &&
-      kernel.idle(config) &&
-      leaving.length > 0 &&
-      syncAsk === undefined
-    ) {
-      const target = wantedSyncTarget(true)
-      if (target !== undefined && target > durable) turn(() => maybeAskSync(true))
-    }
     if (!quiet()) return
     for (const settle of rests.splice(0)) settle()
   }

@@ -465,6 +465,51 @@ export const gate: readonly Case[] = [
           `stop(${String(bad)}) drops held step`,
         )
       }
+
+      // 4. Non-finite commit numbers (-Infinity, +Infinity, NaN) never leave immediately or on durable / stop / lost
+      for (const bad of [Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, Number.NaN]) {
+        const b4 = gateBench(kernel)
+        b4.tell({ kind: 'durable', upTo: 5 })
+        equal(went(b4.committed(bad, [publish], 'a1')), [], `committed(${String(bad)}) is held even when durable is 5`)
+        equal(went(b4.tell({ kind: 'durable', upTo: 10 })), [], `durable(10) never releases commit ${String(bad)}`)
+
+        const b5 = gateBench(kernel)
+        equal(went(b5.committed(bad, [publish], 'a1')), [], `fresh gate holds commit ${String(bad)}`)
+        const stopped = b5.tell({ kind: 'stop', durable: Number.NaN, why: 'closing' })
+        equal(went(stopped), [], `stop(NaN) never releases commit ${String(bad)}`)
+        equal(dropped(stopped).length, 1, `stop(NaN) drops commit ${String(bad)}`)
+
+        const b6 = gateBench(kernel)
+        b6.committed(bad, [publish], 'a1')
+        const lostOut = b6.tell({ kind: 'lost', durable: Number.NaN, why: 'corrupt' })
+        equal(went(lostOut), [], `lost(NaN) never releases commit ${String(bad)}`)
+        equal(dropped(lostOut).length, 1, `lost(NaN) drops commit ${String(bad)}`)
+      }
+
+      // 5. After closing, non-finite durable/lost/stop neither corrupts durable nor raises a bogus loss
+      {
+        const b7 = gateBench(kernel)
+        b7.tell({ kind: 'durable', upTo: 2 })
+        equal(went(b7.committed(2, [publish])), [2], 'step 2 leaves when durable is already 2')
+        b7.tell({ kind: 'stop', durable: 2, why: 'shutting down' })
+        // Post-close durable(+Infinity) must be ignored (must not overwrite durable=2)
+        equal(b7.tell({ kind: 'durable', upTo: Number.POSITIVE_INFINITY }), [], 'post-close durable(+Infinity) ignored')
+        // Post-close lost(-Infinity) and stop(-Infinity) must fall back to durable=2 (no bogus loss)
+        equal(
+          b7.tell({ kind: 'lost', durable: Number.NEGATIVE_INFINITY, why: 'corrupt' }),
+          [],
+          'post-close lost(-Infinity) ignored',
+        )
+        equal(
+          b7.tell({ kind: 'stop', durable: Number.NEGATIVE_INFINITY, why: 'corrupt' }),
+          [],
+          'post-close stop(-Infinity) ignored',
+        )
+        // A real post-close loss below 2 still reports durable up to 2 (not Infinity)
+        const realLoss = b7.tell({ kind: 'lost', durable: 1, why: 'disk lost 2' })
+        const defect = realLoss.find((o) => o.kind === 'defect')
+        ok(defect?.kind === 'defect' && defect.message.includes('durable up to 2'), 'durable stayed 2, not Infinity')
+      }
     },
   },
 ]

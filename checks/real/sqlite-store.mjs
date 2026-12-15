@@ -107,7 +107,7 @@ export const sqliteStore = ({ holdSync = false } = {}) => {
     sync: (upTo) => {
       syncCalls += 1
       if (holdSync) return
-      const target = typeof upTo === 'number' ? upTo : commit
+      const target = typeof upTo === 'number' && Number.isFinite(upTo) ? upTo : commit
       queueMicrotask(() => checkpoint(target))
     },
     syncCount: () => syncCalls,

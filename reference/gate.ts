@@ -43,7 +43,7 @@ const drop = (step: Held, kind: string, because: string): GateOutput => {
 
 /** The steps at the front that are durable up to `durable`, and the rest. */
 const split = (held: readonly Held[], durable: number): [readonly Held[], readonly Held[]] => {
-  const first = held.findIndex((step) => !(step.commit <= durable))
+  const first = held.findIndex((step) => !(Number.isFinite(step.commit) && step.commit <= durable))
   return first === -1 ? [held, []] : [held.slice(0, first), held.slice(first)]
 }
 
