@@ -4954,5 +4954,45 @@ for (const [name, kernel] of kernels) {
       equal(defs.length, 1)
       ok(defs[0].endsWith(': plain watch loss'), `watch.lost should use error.message, got: ${defs[0]}`)
     }
+    // Error with non-string message (Symbol or throwing toString) formats via safeText(value.message)
+    {
+      const symErr = new Error('x')
+      Object.defineProperty(symErr, 'message', { value: Symbol('boom') })
+      const cf = new CommitFailed('lost', symErr)
+      equal(cf.message, 'lost: Symbol(boom)')
+
+      const badMsgErr = new Error('y')
+      Object.defineProperty(badMsgErr, 'message', {
+        value: {
+          toString() {
+            throw new Error('no-str')
+          },
+        },
+      })
+      const cf2 = new CommitFailed('lost', badMsgErr)
+      equal(cf2.message, 'lost: [object Object]')
+
+      let told
+      const defs = []
+      const hh = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((f) => f()), { kind: 'committed', commit: 0 }),
+          committed: () => 0,
+          durable: () => 0,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+        },
+        clock,
+        outside: { defect: (d) => void defs.push(d.message) },
+      })
+      told.lost(0, symErr)
+      ok(hh.closed())
+      equal(defs.length, 1)
+      ok(defs[0].endsWith(': Symbol(boom)'), `watch.lost should coerce Symbol error.message, got: ${defs[0]}`)
+    }
   })
 }
