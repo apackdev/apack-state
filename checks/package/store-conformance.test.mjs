@@ -3471,4 +3471,36 @@ test('checkStore has a firing lying store for every store-reachable contract ass
       ok(seenSyncCases.has(c), `case ${c} forwarded Store.sync(upTo) to rawStore`)
     }
   }
+  // Row 16: checkStore Case 7 surfaces post-SAVE(k1) store-contract violations (postObserved on SAVE(k2))
+  {
+    const nextCase = caseCounter()
+    await rejects(
+      () =>
+        checkStore({
+          create: () => {
+            const c = nextCase()
+            const { schedule } = manualSchedule()
+            const s = sim(schedule, { watermark: true })
+            let steps = 0
+            return {
+              store: {
+                ...s.store,
+                step: (run) => {
+                  steps += 1
+                  const ended = s.store.step(run)
+                  // steps===1 is start, steps===2 is SAVE(k1), steps===3 is SAVE(k2)
+                  if (c === 7 && steps === 3 && ended.kind === 'committed') return { kind: 'committed', commit: 99 }
+                  return ended
+                },
+              },
+              put: s.store.put,
+              get: s.store.get,
+              sync: () => s.store.sync(),
+              loseTail: () => s.store.loseTail(),
+            }
+          },
+        }),
+      /store check "tail loss closes the system.*failed: store\.step\(\) returned commit 99 but store\.committed\(\) is 2/,
+    )
+  }
 })

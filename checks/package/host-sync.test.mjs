@@ -502,6 +502,48 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     s.store.sync(1)
     flushQueued()
     equal(lostCalls, 1, 'second lost sync callback does not re-notify watch.lost')
+    // Calling loseTail() after an earlier non-loseTail loss is a no-op (does not overwrite lostWhy or re-notify)
+    s.store.loseTail('second loss')
+    s.store.sync()
+    equal(lostCalls, 1, 'loseTail() after prior loss does not trigger a second watch.lost')
+    equal(
+      s.store.step(() => {}),
+      { kind: 'lost', durable: 0, why: 'lost once' },
+    )
+  }
+  {
+    // No-arg harness sync() flushes synchronously without incrementing host-asked syncCount()
+    const { s } = makeManualSim()
+    s.store.step((unit) => unit(() => s.store.put('h', 1)))
+    s.store.sync()
+    equal(s.store.durableCount(), 1)
+    equal(s.store.syncCount(), 0, 'no-arg harness sync() does not increment host-asked syncCount()')
+  }
+  {
+    // watermark: false store never emits watch.lost even under syncAnswer: { kind: 'lost' }
+    const { s, flushQueued } = makeManualSim({ watermark: false, syncAnswer: { kind: 'lost', why: 'boom' } })
+    let lostCalls = 0
+    s.store.watch({
+      durable: () => {},
+      lost: () => {
+        lostCalls += 1
+      },
+    })
+    s.store.sync(1)
+    flushQueued()
+    equal(lostCalls, 0, 'watermark: false store does not emit watch.lost')
+  }
+  {
+    // Clean-epoch loseTail() (commit <= durable) discards uncommitted put() rows and clears dirty flag
+    const { s } = makeManualSim()
+    s.store.put('uncommitted', 42)
+    s.store.loseTail()
+    equal(s.store.get('uncommitted'), undefined, 'clean-epoch loseTail() discards uncommitted put() rows')
+    equal(
+      s.store.step(() => {}),
+      { kind: 'committed', commit: 0 },
+      'clean-epoch loseTail() clears dirty flag',
+    )
   }
   {
     // Crashing before a queued syncAnswer: { kind: 'lost' } callback runs suppresses watch.lost
