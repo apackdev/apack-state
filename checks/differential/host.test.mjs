@@ -3713,11 +3713,13 @@ for (const [name, kernel] of kernels) {
         { watermark: true, syncAnswer: { kind: 'late', afterMs: 1500 } },
       )
       const defects = []
+      const endedAsks = []
       const h = host({
         kernel,
         store: s.store,
         clock,
         calls: s.calls,
+        watch: { ended: (to, outcome) => void endedAsks.push([to, outcome.ok ? 'ok' : outcome.failure.kind]) },
         outside: { defect: (d) => void defects.push(d.message) },
       })
       const st = define({
@@ -3731,10 +3733,11 @@ for (const [name, kernel] of kernels) {
       equal(h.closed(), false, 'soft time bound does NOT close gate')
       equal(defects.length, 1, 'soft time raises 1 defect')
       ok(defects[0].includes('1000 ms'), `soft time defect names bound: ${defects[0]}`)
-      const refused = await h.ask('s', 'GET', {}).outcome
+      const refused = await h.ask('s', 'GET', {}, { from: 'req-soft' }).outcome
       equal(refused.ok, false)
       equal(refused.failure.kind, 'unavailable', 'ask past soft time ends unavailable')
       ok(refused.failure.message.includes('1000 ms'), 'refusal names soft time bound')
+      equal(endedAsks, [['req-soft', 'unavailable']], 'soft-bound refusal invokes end(from) and notifies watch.ended')
       // Send is still taken during soft stall
       const p2 = h.send('s', { type: 'PUT' })
       equal(s.store.count(), 2, 'send still taken past soft time')
@@ -3746,9 +3749,15 @@ for (const [name, kernel] of kernels) {
       s.store.sync()
       await p2
       equal(h.closed(), false, 'late sync answering after soft time is ordinary success')
-      const okAsk = await h.ask('s', 'GET', {}).outcome
-      equal(okAsk, { ok: true, value: 2 }, 'asks work again after late sync answers')
+      // Retrying the exact same `{ from }` name after recovery succeeds (refused ask was removed from `open`)
+      const okAsk = await h.ask('s', 'GET', {}, { from: 'req-soft' }).outcome
+      equal(okAsk, { ok: true, value: 2 }, 'asks work again after late sync answers (reusing refused from name)')
+      equal(endedAsks, [
+        ['req-soft', 'unavailable'],
+        ['req-soft', 'ok'],
+      ])
       h.close('done')
+      equal(endedAsks.length, 2, 'closing does not re-end previously refused ask')
     }
 
     // 2. Hard time bound closes gate as stop (unconfirmed, NEVER lost), resolves pre-registered settled(), and does not cancel an already-expired hard timer
@@ -4026,6 +4035,10 @@ for (const [name, kernel] of kernels) {
       ok(defects[0].message.includes(`sync ${mode} boom`), `sync ${mode} defect carries reason`)
       equal(defects[0].error, syncErr, `sync ${mode} defect attaches the thrown/rejected error`)
       ok(!closed[0].startsWith('lost: '), `sync ${mode} does not close as loss`)
+      ok(
+        closed[0].startsWith('sync failed: ') && closed[0].includes(`sync ${mode} boom`),
+        `sync ${mode} onClose carries "sync failed: " prefix and reason (got "${closed[0]}")`,
+      )
     }
 
     // 4b. Store.sync returning a hostile/throwing thenable (object or function thenable, throwing .then() or getter)
@@ -4506,7 +4519,10 @@ for (const [name, kernel] of kernels) {
       equal(out.failure.kind, 'unconfirmed', 'stop() softMs timeout ends held ask unconfirmed, never lost')
       equal(defects, [], 'stop() softMs timeout emits no defect')
       equal(closed.length, 1)
-      ok(!closed[0].startsWith('lost: '), 'stop() softMs timeout closes as stop, not loss')
+      ok(
+        !closed[0].startsWith('lost: ') && closed[0].includes('500 ms'),
+        `stop() softMs timeout closes with stop timeout reason (got "${closed[0]}")`,
+      )
     }
 
     // 5b. Overlapping stop() calls keep `stopping = true` until ALL stop() calls finish, so the second still times out at softMs

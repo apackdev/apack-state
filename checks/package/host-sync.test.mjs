@@ -80,7 +80,8 @@ test('package system: host-asked sync counts, commitBeside read, method this-bin
   const readExt = sys.ask(h, 'GET')
   equal(s.store.syncCount(), 1, 'read on unsynced commitBeside asks 1 sync')
   equal(seenThis, wrapped, 'Store.sync is invoked as a method with this === store')
-  equal(s.store.syncTargets(), [1])
+  const targetsSnap = s.store.syncTargets()
+  equal(targetsSnap, [1])
   flushQueued()
   equal(await readExt.outcome, { ok: true, value: 0 })
   equal(s.store.syncCount(), 1)
@@ -91,6 +92,7 @@ test('package system: host-asked sync counts, commitBeside read, method this-bin
   const p3 = sys.send(h, { type: 'PUT' }) // commit 4 during sync(2)
   equal(s.store.syncCount(), 2, 'only one sync in flight during commits 3 and 4')
   equal(s.store.syncTargets(), [1, 2])
+  equal(targetsSnap, [1], 'syncTargets() returns a defensive snapshot copy unaffected by later syncs')
   // Run ONLY the first queued sync (sync(2)): must advance durable only to 2, not 4!
   const firstSync = s.store.syncCount()
   equal(firstSync, 2)
@@ -278,15 +280,18 @@ test('package system: default bounds (1000ms / 30000ms / 1024 held), soft recove
     equal(defects.length, 2, 'softHeld + hardHeld each raise one defect')
   }
 
-  // 4. stop() after softTimeTripped already fired closes immediately without waiting for hardMs
+  // 4. stop() after softTimeTripped already fired closes immediately without waiting for hardMs, with no extra defect
   {
     const { s, clock } = makeManualSim({ syncAnswer: { kind: 'never' } })
+    const defects = []
+    const closed = []
     const sys = system({
       store: s.store,
       clock,
       sync: { softMs: 500, hardMs: 30_000 },
-      onDefect: () => {},
+      onDefect: (d) => void defects.push(d.message),
     })
+    sys.onClose((why) => void closed.push(why))
     t.after(() => sys.close())
     const h = sys.start(
       's',
@@ -298,8 +303,15 @@ test('package system: default bounds (1000ms / 30000ms / 1024 held), soft recove
     void sys.send(h, { type: 'PUT' })
     clock.advance(500)
     equal(sys.closed(), false)
+    equal(defects.length, 1, 'prior soft time raised 1 defect')
     await sys.stop()
     ok(sys.closed(), 'stop() after soft time already tripped closes immediately without waiting 29.5s')
+    equal(defects.length, 1, 'stop() after softTimeTripped raises no extra defect')
+    equal(closed.length, 1)
+    ok(
+      !closed[0].startsWith('lost: ') && closed[0].includes('500 ms'),
+      `stop() after softTimeTripped reports stop timeout reason (got "${closed[0]}")`,
+    )
   }
 
   // 5. Open system with healthy syncs: stop() waits for slow work/release beyond softMs (never cuts off healthy work)
