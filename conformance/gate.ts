@@ -415,4 +415,56 @@ export const gate: readonly Case[] = [
       equal(b.tell({ kind: 'durable', upTo: 9 }), [], 'being told how far it is durable does nothing')
     },
   },
+
+  // holds: gate.watermark-order
+  {
+    name: 'non-finite durable or commit numbers never release unsynced held steps',
+    run: (kernel) => {
+      // 1. durable(NaN) / durable(Infinity) / durable(-Infinity) release nothing
+      const b1 = gateBench(kernel)
+      b1.committed(1, [publish])
+      equal(went(b1.tell({ kind: 'durable', upTo: Number.NaN })), [], 'durable(NaN) releases nothing')
+      equal(
+        went(b1.tell({ kind: 'durable', upTo: Number.POSITIVE_INFINITY })),
+        [],
+        'durable(+Infinity) releases nothing',
+      )
+      equal(
+        went(b1.tell({ kind: 'durable', upTo: Number.NEGATIVE_INFINITY })),
+        [],
+        'durable(-Infinity) releases nothing',
+      )
+      equal(went(b1.tell({ kind: 'durable', upTo: 1 })), [1], 'valid durable(1) still releases held step afterwards')
+
+      // 2. lost(NaN) and lost(+Infinity) drop all held steps without releasing any
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
+        const b2 = gateBench(kernel)
+        b2.committed(1, [publish], 'a1')
+        const out = b2.tell({ kind: 'lost', durable: bad, why: 'corrupt' })
+        equal(went(out), [], `lost(${String(bad)}) releases nothing`)
+        equal(
+          dropped(out).map((s) => s.commit),
+          [1],
+          `lost(${String(bad)}) drops held step`,
+        )
+        ok(
+          out.some((o) => o.kind === 'halt'),
+          `lost(${String(bad)}) halts`,
+        )
+      }
+
+      // 3. stop(NaN) and stop(+Infinity) drop all held steps without releasing any
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
+        const b3 = gateBench(kernel)
+        b3.committed(1, [publish], 'a1')
+        const out = b3.tell({ kind: 'stop', durable: bad, why: 'closing' })
+        equal(went(out), [], `stop(${String(bad)}) releases nothing`)
+        equal(
+          dropped(out).map((s) => s.commit),
+          [1],
+          `stop(${String(bad)}) drops held step`,
+        )
+      }
+    },
+  },
 ]

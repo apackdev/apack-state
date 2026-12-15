@@ -22,10 +22,10 @@ const runners = [
 ]
 
 /** Starts the import feature on SQLite, a real temp directory, real promises, and a mounted Vue reader. */
-const setupFeature = (t, makeSystem, { checkpointAfter = 30, readWrap } = {}) => {
+const setupFeature = (t, makeSystem, { holdSync = false, readWrap } = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'apack-state-import-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const store = sqliteStore({ checkpointAfter })
+  const store = sqliteStore({ holdSync })
   t.after(() => store.close())
   const defects = []
   const traces = []
@@ -83,10 +83,11 @@ const deferred = () => {
   return { promise, resolve }
 }
 
+// holds: gate.host-asks-sync
 for (const [name, makeSystem] of runners) {
   test(`${name}: an import succeeds, writes its row in SQLite, and answers only once durable`, async (t) => {
     const sawSaved = deferred()
-    const ctx = setupFeature(t, makeSystem, { checkpointAfter: 40 })
+    const ctx = setupFeature(t, makeSystem, { holdSync: true })
     const file = ctx.writeDoc('hello.txt', 'hello world')
 
     const originalPut = ctx.store.put
@@ -106,13 +107,15 @@ for (const [name, makeSystem] of runners) {
       return outcome
     })
 
-    // Once done has written and the step has committed, SQLite has not checkpointed yet (40ms): the answer must wait.
+    // Once done has written and the step has committed, SQLite has not checkpointed yet: the answer must wait,
+    // and the host has asked SQLite for a sync via Store.sync.
     await sawSaved.promise
     await turn()
     ok(ctx.store.committed() >= 1, 'the step committed its row to SQLite')
-    if (ctx.store.durable() < ctx.store.committed()) {
-      equal(answered, false, 'the answer has not left while the store has not confirmed durability')
-    }
+    ok(ctx.store.syncCount() >= 1, 'the host asked SQLite to sync via Store.sync')
+    equal(ctx.store.durable() < ctx.store.committed(), true, 'SQLite did not self-checkpoint on a timer')
+    equal(answered, false, 'the answer has not left while the store has not confirmed durability')
+    ctx.store.flush()
 
     const outcome = await settled
     equal(outcome.ok, true, 'the import ask ends done')
@@ -130,7 +133,6 @@ for (const [name, makeSystem] of runners) {
     const started = deferred()
     const release = deferred()
     const ctx = setupFeature(t, makeSystem, {
-      checkpointAfter: 5,
       readWrap: async (readNow) => {
         const text = await readNow()
         started.resolve()
@@ -165,7 +167,6 @@ for (const [name, makeSystem] of runners) {
     const started = deferred()
     const release = deferred()
     const ctx = setupFeature(t, makeSystem, {
-      checkpointAfter: 5,
       readWrap: async (readNow) => {
         const text = await readNow()
         started.resolve()
@@ -201,7 +202,7 @@ for (const [name, makeSystem] of runners) {
   })
 
   test(`${name}: a Vue reader shows the accepted document and does not re-run on unrelated state or field changes`, async (t) => {
-    const ctx = setupFeature(t, makeSystem, { checkpointAfter: 5 })
+    const ctx = setupFeature(t, makeSystem)
     const file = ctx.writeDoc('vue.txt', 'shown in vue')
 
     const beforeRuns = ctx.views.length
@@ -239,7 +240,6 @@ for (const [name, makeSystem] of runners) {
   test(`${name}: a commit SQLite refuses during import closes the system, ends the ask unconfirmed, and keeps the last accepted document in Vue`, async (t) => {
     let gate = undefined
     const ctx = setupFeature(t, makeSystem, {
-      checkpointAfter: 5,
       readWrap: async (readNow) => {
         const text = await readNow()
         if (gate !== undefined) {
@@ -287,7 +287,7 @@ for (const [name, makeSystem] of runners) {
 
   // holds: step.named-run
   test(`${name}: a click sent while SQLite holds a stop and restart reaches nothing, and reaches the new run once shown`, async (t) => {
-    const ctx = setupFeature(t, makeSystem, { checkpointAfter: 60_000 })
+    const ctx = setupFeature(t, makeSystem, { holdSync: true })
     const file = ctx.writeDoc('run1.txt', 'first run')
     const imported = ctx.sys.ask(ctx.docs, 'IMPORT', { path: file })
     // Wait until the import work has written its row, then flush so run 1 is durable and shown in Vue
@@ -344,7 +344,7 @@ for (const [name, makeSystem] of runners) {
 
   // holds: step.named-run
   test(`${name}: SQLite binding cases for keyed-child restart, never-shown reader, and moving source`, async (t) => {
-    const store = sqliteStore({ checkpointAfter: 60_000 })
+    const store = sqliteStore({ holdSync: true })
     t.after(() => store.close())
     const defects = []
     const traces = []

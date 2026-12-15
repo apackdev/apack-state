@@ -195,9 +195,13 @@ for (const [name, kernel] of kernels) {
       'what was held is released once, and the work in flight is aborted',
     )
     equal(
-      timers.map(({ takenBack }) => takenBack),
+      timers.filter(({ ms }) => ms === 600_000).map(({ takenBack }) => takenBack),
       [true],
       'the timer that was set is taken back',
+    )
+    ok(
+      timers.every(({ takenBack }) => takenBack),
+      'every timer (including host sync bound timers) is taken back on close',
     )
     // A timer that runs as it is taken back, as one already due may, is not a step either
     for (const { run } of timers) run()
@@ -1647,7 +1651,7 @@ for (const [name, kernel] of kernels) {
     let again = 0
     const sys = runtime(kernel)({
       clock,
-      transact: (run) => run(),
+      volatile: (run) => run(),
       onDefect: () => fail('defect'),
       log: (step) => {
         order.push(`step ${step.number}`)
@@ -1705,7 +1709,7 @@ for (const [name, kernel] of kernels) {
 
   // holds: work.asks-a-peer
   test(`${name}: work in one system asks a state of another, is answered once that is durable, and gives up with it`, async (t) => {
-    const window = runtime(kernel)({ name: 'window', clock, transact: (run) => run() })
+    const window = runtime(kernel)({ name: 'window', clock, volatile: (run) => run() })
     const { sys: backend, store, defects } = on(t, kernel)
     t.after(() => window.close())
     window.attach(backend.port)
@@ -1827,7 +1831,7 @@ for (const [name, kernel] of kernels) {
       runtime(kernel)({
         name: side,
         clock,
-        transact: (run) => run(),
+        volatile: (run) => run(),
         onDefect: (defect) => (defects.push(defect.message), faulted.reject(new Error(defect.message))),
         onFault: (error, what) => faulted.reject(new Error(`a fault in ${what}`, { cause: error })),
       })
@@ -1877,7 +1881,7 @@ for (const [name, kernel] of kernels) {
 
   // holds: package.called-unbound
   test(`${name}: a peer that is a function is called with no \`this\``, async (t) => {
-    const sys = runtime(kernel)({ clock, transact: (run) => run() })
+    const sys = runtime(kernel)({ clock, volatile: (run) => run() })
     t.after(() => sys.close())
     const seen = []
     sys.peer('log', function (event) {
@@ -1898,7 +1902,7 @@ for (const [name, kernel] of kernels) {
       runtime(kernel)({
         name: side,
         clock,
-        transact: (run) => run(),
+        volatile: (run) => run(),
         log: (step, from) => void logs[side].push({ number: step.number, from }),
       })
     const [window, backend] = [make('window'), make('backend')]

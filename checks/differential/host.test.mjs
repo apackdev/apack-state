@@ -102,6 +102,9 @@ const outside =
       schedule.does('asker', ['saves', () => ask('SAVE', 'one')])
       // With a loss, a put is what is lost, so that the ask is one no step that was dropped had answered
       if (loses !== undefined) schedule.does('user', puts)
+    } else if (has === 'view') {
+      schedule.does('user', puts)
+      if (loses !== undefined) schedule.does('asker', ['saves', () => ask('SAVE', 'one')])
     } else schedule.does('user', puts)
     if (loses === undefined) schedule.does('system', ['stops', () => h.close('it was stopped')])
     return async () => {
@@ -2591,5 +2594,654 @@ for (const [name, kernel] of kernels) {
     equal(freshOutcome, { ok: true, value: 1 }, 'ask naming run2 is answered')
     equal(defects, [], 'no defects')
     h.close('done')
+  })
+
+  // holds: gate.watermark-order
+  test(`${name}: non-finite store numbers (committed, commit, durable, watch.durable, watch.lost) never release unsynced steps`, async () => {
+    const manualClock = () => {
+      let now = 0
+      return { now: () => now, after: () => () => {} }
+    }
+    const writer = (put) =>
+      define({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (put('n', data.n + 1), { data: { n: data.n + 1 } }) },
+      })
+
+    // 1. watch.durable(NaN) and watch.lost(NaN) close as unknown without releasing held step
+    for (const which of ['durable', 'lost']) {
+      let told
+      let commit = 0
+      const defects = []
+      const closed = []
+      const store = {
+        watermark: true,
+        step: (run) => {
+          run((fn) => fn())
+          commit += 1
+          return { kind: 'committed', commit }
+        },
+        committed: () => commit,
+        durable: () => 0,
+        watch: (t) => {
+          told = t
+          return () => {}
+        },
+      }
+      const h = host({
+        kernel,
+        store,
+        clock: manualClock(),
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      h.onClose((why) => void closed.push(why))
+      h.start(
+        's',
+        writer(() => {}),
+      )
+      equal(h.read('s'), undefined, `${which}: held start has not left`)
+      if (which === 'durable') told.durable(Number.NaN)
+      else told.lost(Number.NaN, 'corrupt')
+      ok(h.closed(), `${which}(NaN) closed host`)
+      equal(h.read('s'), undefined, `${which}(NaN) released no unsynced step`)
+      ok(closed[0]?.startsWith('unknown: '), `${which}(NaN) closed as unknown`)
+      ok(defects.length >= 1, `${which}(NaN) raised a defect`)
+    }
+
+    // 2. Startup store.durable() returning NaN closes host cleanly without releasing
+    {
+      const closed = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((fn) => fn()), { kind: 'committed', commit: 1 }),
+          committed: () => 0,
+          durable: () => Number.NaN,
+          watch: () => () => {},
+        },
+        clock: manualClock(),
+      })
+      h.onClose((why) => void closed.push(why))
+      ok(h.closed(), 'startup durable()=NaN closed host')
+      ok(closed[0]?.startsWith('unknown: '), 'startup durable()=NaN closed as unknown')
+    }
+
+    // 3. store.committed() returning NaN closes host and rejects send with CommitFailed('unknown')
+    {
+      const h = host({
+        kernel,
+        store: {
+          watermark: false,
+          step: (run) => (run((fn) => fn()), { kind: 'committed', commit: 1 }),
+          committed: () => Number.NaN,
+          durable: () => 0,
+          watch: () => () => {},
+        },
+        clock: manualClock(),
+      })
+      await rejects(
+        () => h.send('s', { type: 'PUT' }),
+        (err) => err instanceof CommitFailed && err.kind === 'unknown',
+      )
+      ok(h.closed(), 'committed()=NaN closed host')
+    }
+
+    // 4. close() seeing store.durable()=Infinity closes cleanly without releasing held steps
+    {
+      let commit = 0
+      let durableCalls = 0
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((fn) => fn()), { kind: 'committed', commit: ++commit }),
+          committed: () => commit,
+          durable: () => (++durableCalls === 1 ? 0 : Number.POSITIVE_INFINITY),
+          watch: () => () => {},
+        },
+        clock: manualClock(),
+      })
+      h.start(
+        's',
+        writer(() => {}),
+      )
+      h.close('closing')
+      ok(h.closed(), 'close() with non-finite durable() closed host')
+      equal(h.read('s'), undefined, 'close() with durable()=+Infinity released no unsynced step')
+    }
+  })
+
+  // holds: gate.host-asks-sync
+  test(`${name}: host-asked sync counts hold (read durable=0, read beside=1, k<=64 in turn=1, N during sync<=2, write-only=0 until output/quiescence/stop)`, async () => {
+    const manualClock = () => {
+      let now = 0
+      const timers = []
+      return {
+        now: () => now,
+        after: (ms, run) => {
+          const entry = { due: now + ms, run, cancelled: false }
+          timers.push(entry)
+          return () => {
+            entry.cancelled = true
+          }
+        },
+        advance: (ms) => {
+          now += ms
+          for (const entry of timers.slice()) {
+            if (!entry.cancelled && entry.due <= now) {
+              entry.cancelled = true
+              entry.run()
+            }
+          }
+        },
+      }
+    }
+    const makeManualSim = () => {
+      const queued = []
+      const clock = manualClock()
+      const schedule = {
+        later: (_lane, run) => void queued.push(run),
+        clock: {
+          now: clock.now,
+          after: (ms, run) => {
+            if (ms === 0) {
+              let cancelled = false
+              queued.push(() => {
+                if (!cancelled) run()
+              })
+              return () => {
+                cancelled = true
+              }
+            }
+            return clock.after(ms, run)
+          },
+        },
+      }
+      const s = sim(schedule, { watermark: true })
+      const flushQueued = () => {
+        while (queued.length > 0) queued.shift()()
+      }
+      return { s, clock, queued, flushQueued }
+    }
+
+    // 1. Read-only on durable commit = 0 syncs; read-only on commitBeside = 1 sync; covered by in-flight wait = 0 extra
+    {
+      const { s, flushQueued } = makeManualSim()
+      const h = host({ kernel, store: s.store, clock: s.clock, calls: s.calls })
+      const st = define({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (s.store.put('n', data.n + 1), { data: { n: data.n + 1 } }) },
+        answers: { GET: (_a, { data }) => data.n },
+      })
+      h.start('s', st)
+      equal(s.store.syncCount(), 0, 'start without write asks 0 syncs')
+      const r0 = await h.ask('s', 'GET', {}).outcome
+      equal(r0, { ok: true, value: 0 })
+      equal(s.store.syncCount(), 0, 'read-only on durable commit asks 0 syncs')
+
+      // External commit beside the system
+      const besideCommit = s.store.commitBeside('ext', 42)
+      equal(besideCommit, 1)
+      equal(s.store.syncCount(), 0, 'external commit itself asks 0 syncs')
+      const a1 = h.ask('s', 'GET', {})
+      equal(s.store.syncCount(), 1, 'read-only step on unsynced commitBeside asks 1 sync')
+      equal(s.store.syncTargets(), [1], 'sync target is the commit read at')
+      // A second read while sync(1) is in flight asks 0 additional syncs
+      const a2 = h.ask('s', 'GET', {})
+      equal(s.store.syncCount(), 1, 'second read covered by in-flight wait asks 0 extra syncs')
+      flushQueued()
+      equal(await a1.outcome, { ok: true, value: 0 })
+      equal(await a2.outcome, { ok: true, value: 0 })
+      equal(s.store.syncCount(), 1, 'total 1 sync for both reads')
+      h.close('done')
+    }
+
+    // 2. k writing steps in one turn = 1 sync for k <= 64, and 2 syncs for k = 65
+    for (const [k, expectedSyncs] of [
+      [10, 1],
+      [64, 1],
+      [65, 2],
+    ]) {
+      const { s, flushQueued } = makeManualSim()
+      let remaining = k
+      const h = host({ kernel, store: s.store, clock: s.clock, calls: s.calls })
+      const st = define({
+        data: { n: 0 },
+        on: {
+          PUT: (_e, { data }) => (s.store.put(`k${data.n + 1}`, data.n + 1), { data: { n: data.n + 1 } }),
+        },
+      })
+      h.start('s', st)
+      // Trigger all k steps synchronously inside a single host turn by chaining from a subscriber on a trigger state
+      let startedBatch = false
+      h.subscribe(() => {
+        if (startedBatch) return
+        startedBatch = true
+        while (remaining > 0) {
+          remaining -= 1
+          void h.send('s', { type: 'PUT' })
+        }
+      })
+      const trigger = define({ data: { go: false }, on: { GO: () => ({ data: { go: true } }) } })
+      h.start('trigger', trigger)
+      // GO writes nothing (commit 0 <= durable 0), publishes immediately inside `turn()`, and subscriber queues k PUTs in the SAME turn
+      void h.send('trigger', { type: 'GO' })
+      equal(s.store.syncCount(), 1, `k=${k}: 1 sync asked during/at end of turn (one in flight)`)
+      flushQueued()
+      equal(s.store.syncCount(), expectedSyncs, `k=${k}: total syncs === ${expectedSyncs}`)
+      equal(h.read('s')?.data.n, k, `k=${k}: all ${k} steps published`)
+      h.close('done')
+    }
+
+    // 3. N steps arriving during one sync = at most 2 syncs
+    {
+      const { s, flushQueued } = makeManualSim()
+      const h = host({ kernel, store: s.store, clock: s.clock, calls: s.calls })
+      const st = define({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (s.store.put(`k${data.n + 1}`, data.n + 1), { data: { n: data.n + 1 } }) },
+      })
+      h.start('s', st)
+      const p1 = h.send('s', { type: 'PUT' })
+      equal(s.store.syncCount(), 1, 'first step asks 1 sync')
+      const rest = []
+      for (let i = 0; i < 20; i++) rest.push(h.send('s', { type: 'PUT' }))
+      equal(s.store.syncCount(), 1, '20 steps arriving while sync 1 is in flight ask 0 extra syncs')
+      flushQueued()
+      await Promise.all([p1, ...rest])
+      equal(s.store.syncCount(), 2, 'at most 2 syncs total (sync 1 for commit 1, sync 2 for commits 2..21)')
+      equal(s.store.syncTargets(), [1, 21], 'sync 1 confirmed only what it was asked for (1), sync 2 confirmed 21')
+      h.close('done')
+    }
+
+    // 4. Write with no output asks 0 syncs while work is in flight until (a) an output, (b) quiescence, or (c) stop()
+    for (const trigger of ['output', 'quiescence', 'stop']) {
+      const { s, flushQueued } = makeManualSim()
+      let finishWork
+      const h = host({
+        kernel,
+        store: s.store,
+        clock: s.clock,
+        calls: (what, _id, job, landed) => {
+          if (what === 'work') {
+            finishWork = () => landed({ ok: true, value: 'done' })
+            void job()
+          } else {
+            landed({ ok: true, value: job() })
+          }
+        },
+      })
+      const st = define({
+        initial: 'idle',
+        data: { n: 0 },
+        states: {
+          idle: { on: { GO: () => ({ at: 'busy' }) } },
+          busy: {
+            run: { work: () => new Promise(() => {}), done: () => ({ at: 'idle' }) },
+            on: {
+              SILENT: () => {
+                s.store.put('silent', 1)
+              },
+              LOUD: (_e, { data }) => ({ data: { n: data.n + 1 } }),
+            },
+          },
+        },
+      })
+      h.start('s', st)
+      await h.send('s', { type: 'GO' })
+      equal(s.store.syncCount(), 0, `${trigger}: GO without write asks 0 syncs`)
+      void h.send('s', { type: 'SILENT' })
+      void h.send('s', { type: 'SILENT' })
+      equal(s.store.count(), 2, `${trigger}: silent writes committed`)
+      equal(s.store.syncCount(), 0, `${trigger}: write with no output asks 0 syncs while work is in flight`)
+
+      if (trigger === 'output') {
+        void h.send('s', { type: 'LOUD' })
+        equal(s.store.syncCount(), 1, 'output step triggers 1 sync covering prior silent writes')
+      } else if (trigger === 'quiescence') {
+        finishWork()
+        equal(s.store.syncCount(), 1, 'quiescence triggers 1 sync for held silent writes')
+      } else {
+        void h.stop()
+        equal(s.store.syncCount(), 1, 'stop() triggers 1 sync for held silent writes')
+      }
+      flushQueued()
+      h.close('done')
+    }
+  })
+
+  // holds: gate.sync-bounds
+  test(`${name}: two-tier sync time and held-step bounds, sync throw/reject as stop, and stop() bounded by softMs`, async () => {
+    const manualClock = () => {
+      let now = 0
+      const timers = []
+      return {
+        now: () => now,
+        after: (ms, run) => {
+          const entry = { due: now + ms, run, cancelled: false }
+          timers.push(entry)
+          return () => {
+            entry.cancelled = true
+          }
+        },
+        advance: (ms) => {
+          now += ms
+          for (let progressed = true; progressed;) {
+            progressed = false
+            for (const entry of timers) {
+              if (!entry.cancelled && entry.due <= now) {
+                entry.cancelled = true
+                entry.run()
+                progressed = true
+                break
+              }
+            }
+          }
+        },
+      }
+    }
+
+    // Invalid sync options throw TypeError
+    for (const bad of [
+      { turnSteps: 0 },
+      { softMs: -1 },
+      { softMs: 2000, hardMs: 1000 },
+      { softHeld: 10, hardHeld: 5 },
+      { hardHeld: 1.5 },
+    ]) {
+      let threw = false
+      try {
+        host({
+          kernel,
+          store: {
+            watermark: false,
+            step: (r) => (r((f) => f()), { kind: 'committed', commit: 0 }),
+            committed: () => 0,
+            durable: () => 0,
+            watch: () => () => {},
+          },
+          clock: manualClock(),
+          sync: bad,
+        })
+      } catch (err) {
+        threw = err instanceof TypeError
+      }
+      ok(threw, `invalid sync option ${JSON.stringify(bad)} throws TypeError`)
+    }
+
+    // 1. Soft time -> refuses outside asks naming bound + 1 defect, send still taken, late sync recovers; hard time -> stop (never loss)
+    {
+      const clock = manualClock()
+      const s = sim(
+        { later: () => {}, clock: { now: clock.now, after: clock.after } },
+        { watermark: true, syncAnswer: { kind: 'late', afterMs: 1500 } },
+      )
+      const defects = []
+      const h = host({
+        kernel,
+        store: s.store,
+        clock,
+        calls: s.calls,
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      const st = define({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (s.store.put(`k${data.n + 1}`, data.n + 1), { data: { n: data.n + 1 } }) },
+        answers: { GET: (_a, { data }) => data.n },
+      })
+      h.start('s', st)
+      const p1 = h.send('s', { type: 'PUT' })
+      clock.advance(1000)
+      equal(h.closed(), false, 'soft time bound does NOT close gate')
+      equal(defects.length, 1, 'soft time raises 1 defect')
+      ok(defects[0].includes('1000 ms'), `soft time defect names bound: ${defects[0]}`)
+      const refused = await h.ask('s', 'GET', {}).outcome
+      equal(refused.ok, false)
+      equal(refused.failure.kind, 'unavailable', 'ask past soft time ends unavailable')
+      ok(refused.failure.message.includes('1000 ms'), 'refusal names soft time bound')
+      // Send is still taken during soft stall
+      const p2 = h.send('s', { type: 'PUT' })
+      equal(s.store.count(), 2, 'send still taken past soft time')
+      // Late sync answers at 1500ms -> ordinary success
+      clock.advance(500)
+      await p1
+      s.store.sync()
+      await p2
+      equal(h.closed(), false, 'late sync answering after soft time is ordinary success')
+      const okAsk = await h.ask('s', 'GET', {}).outcome
+      equal(okAsk, { ok: true, value: 2 }, 'asks work again after late sync answers')
+      h.close('done')
+    }
+
+    // 2. Hard time bound closes gate as stop (unconfirmed, NEVER lost)
+    {
+      const clock = manualClock()
+      const s = sim(
+        { later: () => {}, clock: { now: clock.now, after: clock.after } },
+        { watermark: true, syncAnswer: { kind: 'never' } },
+      )
+      const defects = []
+      const closed = []
+      const h = host({
+        kernel,
+        store: s.store,
+        clock,
+        calls: s.calls,
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      h.onClose((why) => void closed.push(why))
+      const st = define({
+        data: { n: 0 },
+        answers: { SAVE: (_a, { data }) => (s.store.put('k', 1), data.n + 1) },
+      })
+      h.start('s', st)
+      const asking = h.ask('s', 'SAVE', {})
+      clock.advance(1000)
+      equal(h.closed(), false, 'still open at 1000ms')
+      clock.advance(29_000)
+      ok(h.closed(), 'closed at hard time 30000ms')
+      const out = await asking.outcome
+      equal(out.ok, false)
+      equal(out.failure.kind, 'unconfirmed', 'hard time closes as unconfirmed, never lost')
+      ok(!closed[0].startsWith('lost: '), 'hard time onClose is not a loss')
+      ok(
+        defects.some((m) => m.includes('30000 ms')),
+        'hard time defect names bound',
+      )
+    }
+
+    // 3. Soft and hard held-step bounds
+    {
+      const clock = manualClock()
+      const s = sim(
+        { later: () => {}, clock: { now: clock.now, after: clock.after } },
+        { watermark: true, syncAnswer: { kind: 'never' } },
+      )
+      const defects = []
+      const h = host({
+        kernel,
+        store: s.store,
+        clock,
+        calls: s.calls,
+        sync: { softHeld: 2, hardHeld: 4 },
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      const st = define({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (s.store.put(`k${data.n + 1}`, data.n + 1), { data: { n: data.n + 1 } }) },
+        answers: { GET: (_a, { data }) => data.n },
+      })
+      h.start('s', st)
+      const a1 = h.ask('s', 'GET', {}) // durable=0 -> leaves immediately
+      equal(await a1.outcome, { ok: true, value: 0 })
+      void h.send('s', { type: 'PUT' }) // held: 1
+      equal(defects.length, 0)
+      void h.send('s', { type: 'PUT' }) // held: 2 -> softHeld
+      equal(h.closed(), false)
+      equal(defects.length, 1)
+      ok(defects[0].includes('2 held steps'), `soft held defect names bound: ${defects[0]}`)
+      const ref = await h.ask('s', 'GET', {}).outcome
+      equal(ref.ok, false)
+      equal(ref.failure.kind, 'unavailable')
+      ok(ref.failure.message.includes('2 held steps'))
+      void h.send('s', { type: 'PUT' }) // held: 3 -> still taken, no duplicate soft defect
+      equal(defects.length, 1)
+      equal(h.closed(), false)
+      void h.send('s', { type: 'PUT' }) // held: 4 -> hardHeld closes as stop
+      ok(h.closed(), 'hardHeld closed gate as stop')
+      equal(defects.length, 2)
+      ok(defects[1].includes('4 held steps'))
+    }
+
+    // 4. Store.sync throw and Promise rejection both close as stop (unconfirmed, NEVER loss) with 1 defect
+    for (const mode of ['throw', 'reject']) {
+      const clock = manualClock()
+      const s = sim(
+        { later: () => {}, clock: { now: clock.now, after: clock.after } },
+        { watermark: true, syncAnswer: { kind: mode, error: new Error(`sync ${mode} boom`) } },
+      )
+      const defects = []
+      const closed = []
+      const h = host({
+        kernel,
+        store: s.store,
+        clock,
+        calls: s.calls,
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      h.onClose((why) => void closed.push(why))
+      const st = define({
+        data: {},
+        answers: { SAVE: () => (s.store.put('k', 1), 'ok') },
+      })
+      h.start('s', st)
+      const out = await h.ask('s', 'SAVE', {}).outcome
+      ok(h.closed(), `sync ${mode} closed host`)
+      equal(out.ok, false)
+      equal(out.failure.kind, 'unconfirmed', `sync ${mode} ends ask unconfirmed, never lost`)
+      equal(defects.length, 1, `sync ${mode} raises exactly 1 defect`)
+      ok(defects[0].includes(`sync ${mode} boom`), `sync ${mode} defect carries reason`)
+      ok(!closed[0].startsWith('lost: '), `sync ${mode} does not close as loss`)
+    }
+
+    // 5. Graceful stop() waits for last sync no longer than softMs (never waits for hardMs)
+    {
+      const clock = manualClock()
+      const s = sim(
+        { later: () => {}, clock: { now: clock.now, after: clock.after } },
+        { watermark: true, syncAnswer: { kind: 'never' } },
+      )
+      const h = host({
+        kernel,
+        store: s.store,
+        clock,
+        calls: s.calls,
+        sync: { softMs: 500, hardMs: 30_000 },
+      })
+      const st = define({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (s.store.put('k', 1), { data: { n: data.n + 1 } }) },
+      })
+      h.start('s', st)
+      void h.send('s', { type: 'PUT' })
+      let stopped = false
+      const stopP = h.stop().then(() => {
+        stopped = true
+      })
+      clock.advance(499)
+      await Promise.resolve()
+      equal(stopped, false, 'stop() waits up to softMs')
+      clock.advance(1)
+      await stopP
+      equal(stopped, true, 'stop() closes at softMs (500ms) instead of waiting for hardMs (30000ms)')
+      ok(h.closed(), 'gate closed as stop after stop() softMs timeout')
+    }
+  })
+
+  // holds: host.step-ended-lost
+  test(`${name}: StepEnded lost closes gate as loss in same turn, rejects send with CommitFailed('lost'), ends asks lost, and calls taken(false)`, async () => {
+    const clock = { now: () => 0, after: () => () => {} }
+    const s = sim({ later: () => {}, clock }, { watermark: true })
+    const defects = []
+    const closed = []
+    const h = host({
+      kernel,
+      store: s.store,
+      clock,
+      calls: s.calls,
+      outside: { defect: (d) => void defects.push(d.message) },
+    })
+    h.onClose((why) => void closed.push(why))
+    const st = define({
+      data: { n: 0 },
+      on: { PUT: (_e, { data }) => (s.store.put(`k${data.n + 1}`, data.n + 1), { data: { n: data.n + 1 } }) },
+      answers: { SAVE: (_a, { data }) => (s.store.put(`s${data.n + 1}`, data.n + 1), data.n + 1) },
+    })
+    h.start('s', st)
+    const r1 = h.ask('s', 'SAVE', {})
+    s.store.sync()
+    equal(await r1.outcome, { ok: true, value: 1 })
+
+    // Commit step 2 unsynced, then lose tail in a new epoch
+    const a2 = h.ask('s', 'SAVE', {})
+    s.store.loseTail('epoch rolled back')
+    equal(h.closed(), false, 'tail loss discovered on next step')
+
+    // Next step returns { kind: 'lost', durable: 1, why: 'epoch rolled back' }
+    await rejects(
+      () => h.send('s', { type: 'PUT' }),
+      (err) => err instanceof CommitFailed && err.kind === 'lost',
+    )
+    ok(h.closed(), 'host closed as loss')
+    const out2 = await a2.outcome
+    equal(out2.ok, false)
+    equal(out2.failure.kind, 'lost', 'open ask ended as lost')
+    equal(defects.length, 1, 'exactly 1 defect raised (loss defect only, no failed-commit defect)')
+    ok(defects[0].includes('the store lost what was committed after 1'), `loss defect wording: ${defects[0]}`)
+    ok(!defects[0].includes('step event commit'), 'no failed-commit defect emitted')
+    equal(closed.length, 1)
+    ok(closed[0].startsWith('lost: '), `onClose begins with "lost: " (got "${closed[0]}")`)
+
+    // A start whose own step ends lost calls taken(false)
+    const s2 = sim({ later: () => {}, clock }, { watermark: true })
+    const st2 = define({
+      data: { n: 0 },
+      on: { PUT: (_e, { data }) => (s2.store.put(`k${data.n + 1}`, data.n + 1), { data: { n: data.n + 1 } }) },
+    })
+    const h2 = host({ kernel, store: s2.store, clock, calls: s2.calls })
+    h2.start('base', st2)
+    void h2.send('base', { type: 'PUT' }) // commit 1 unsynced
+    s2.store.loseTail('tail gone before start')
+    let startTaken
+    h2.start('second', st2, undefined, undefined, (started) => {
+      startTaken = started
+    })
+    equal(startTaken, false, 'start whose step ends lost calls taken(false)')
+    ok(h2.closed())
+
+    // Non-finite ended.durable on lost falls back safely to unknown without releasing held steps
+    let commit = 0
+    const s3 = {
+      watermark: true,
+      step: (run) => {
+        if (commit === 0) {
+          run((f) => f())
+          commit = 1
+          return { kind: 'committed', commit: 1 }
+        }
+        return { kind: 'lost', durable: Number.NaN, why: 'bad durable' }
+      },
+      committed: () => commit,
+      durable: () => 0,
+      watch: () => () => {},
+    }
+    const h3 = host({ kernel, store: s3, clock })
+    h3.start('s', st)
+    await rejects(
+      () => h3.send('s', { type: 'PUT' }),
+      (err) => err instanceof CommitFailed && err.kind === 'unknown',
+    )
+    equal(h3.read('s'), undefined, 'non-finite ended.durable released no held step')
   })
 }

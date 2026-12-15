@@ -1,7 +1,7 @@
 // Every model: a small system run under every order its parts can land in, with what must hold in each.
 import { ended, ends, kept } from './asks.ts'
 import { clockAndCallsFaults, storeMemberFaults, storeStepFaults, watcherAnomalies } from './faults.ts'
-import { loss, prefixEquivalence, stop, watermark } from './gate.ts'
+import { loss, prefixEquivalence, stop, watermark, watermarkOrder } from './gate.ts'
 import type { Model } from './kit.ts'
 import { coherent, drain, follows, reentry } from './observed.ts'
 import { stale, timers } from './stale.ts'
@@ -56,6 +56,12 @@ export const models: readonly Model[] = [
   {
     name: 'under every schedule of syncs and crashes, every output that left came from a kept commit and is a prefix of durable-on-return',
     run: prefixEquivalence,
+  },
+  // holds: gate.watermark-order
+  // holds: gate.host-asks-sync
+  {
+    name: 'left <= durable <= committed holds monotonically and the host asks for syncs only on held output or quiescence',
+    run: watermarkOrder,
   },
   // holds: publish.coherent
   // holds: publish.rows-before-messages

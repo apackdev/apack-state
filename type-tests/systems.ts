@@ -467,3 +467,57 @@ export const noPublicRunSurface = [
   // @ts-expect-error Delivering carries no run field publicly
   { run: 1 } satisfies PkgRoot.Delivering,
 ]
+
+// holds: package.transact-wraps-step
+export const volatileOption = [
+  system({ volatile: (run) => run() }),
+  system({
+    // @ts-expect-error `volatile` is called unbound
+    volatile(this: Bound, run: () => unknown) {
+      void this.n
+      return run()
+    },
+  }),
+  // @ts-expect-error `transact` was renamed to `volatile` so the caller writes the word
+  system({ transact: (run: () => unknown) => run() }),
+]
+
+// holds: gate.sync-bounds
+export const syncBoundsAndStoreTypes = [
+  system({
+    sync: {
+      turnSteps: 64,
+      softMs: 1_000,
+      hardMs: 30_000,
+      softHeld: 1_024,
+      hardHeld: 16_384,
+    },
+  }),
+  system({ sync: { softMs: 250 } }),
+  // @ts-expect-error unknown sync bound key is refused
+  system({ sync: { unknownBound: 1 } }),
+  // @ts-expect-error sync bound values are numbers
+  system({ sync: { softMs: '1000' } }),
+  {
+    watermark: true,
+    step: (run) => {
+      run((fn) => fn())
+      return { kind: 'committed', commit: 1 }
+    },
+    committed: () => 1,
+    durable: () => 1,
+    watch: () => () => {},
+    sync: (_upTo: number) => {},
+  } satisfies Store,
+  {
+    watermark: true,
+    step: () => ({ kind: 'lost', durable: 0, why: 'tail lost' }),
+    committed: () => 0,
+    durable: () => 0,
+    watch: () => () => {},
+    sync: async (_upTo: number) => {},
+  } satisfies Store,
+  // @ts-expect-error StepEnded 'lost' requires a finite durable number and why
+  { kind: 'lost', why: 'missing durable' } satisfies PkgRoot.StepEnded,
+  true satisfies Exact<PkgRoot.CommitFailed['kind'], 'aborted' | 'unknown' | 'lost'>,
+]

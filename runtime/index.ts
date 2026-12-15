@@ -183,10 +183,27 @@ export interface Options {
   /** The store its steps commit to. One that says how far it is durable holds each step back until it is. */
   readonly store?: Store
   /**
-   * Without a store: wraps each whole step in one outer call and each handler in a nested call inside it, so a handler
-   * that throws rolls back its own unit while leaving earlier handlers of the same step intact. Must support nesting.
+   * Without a store: declares the runtime's built-in store as volatile, wrapping each whole step in one outer call
+   * and each handler in a nested call inside it so a throwing handler rolls back its own unit while leaving earlier
+   * handlers of the same step intact. Must support nesting. Outputs leave without waiting for disk.
    */
-  readonly transact?: Unit
+  readonly volatile?: Unit
+  /**
+   * Sync pacing and two-tier stall bounds for a watermark store. Does not cover a synchronous `Store.step` call
+   * blocking the JS thread (a blocked thread runs no timer).
+   */
+  readonly sync?: {
+    /** Steps in one turn before the host asks for a sync. Default `64`. */
+    readonly turnSteps?: number
+    /** Soft time bound (ms) since a sync was asked for. Default `1_000`. */
+    readonly softMs?: number
+    /** Hard time bound (ms) since a sync was asked for. Default `30_000`. */
+    readonly hardMs?: number
+    /** Soft held-step count bound. Default `1_024`. */
+    readonly softHeld?: number
+    /** Hard held-step count bound. Default `16_384`. */
+    readonly hardHeld?: number
+  }
   readonly clock: Clock
   /** Calls what is outside the kernel: work, acquire and release. Without it, the host runs them as promises. */
   readonly calls?: Calls
@@ -425,9 +442,9 @@ const mayStart = (def: unknown, rest: string): boolean => {
 }
 
 /**
- * A store for a system given none, or given `transact`: one outer call of `transact` wraps each step, with each
- * handler nested inside it, counting one commit per step that ran at least one handler and durable as it returns.
- * If a handler throws and its nested `transact` fails to roll back (throwing a different error), the outer call is
+ * A volatile store for a system given none, or given `volatile`: one outer call wraps each step, with each
+ * handler nested inside it, counting one commit per step that ran at least one handler and letting outputs leave on
+ * return. If a handler throws and its nested call fails to roll back (throwing a different error), the outer call is
  * aborted rather than committed and the step ends `unknown`.
  */
 const kept = (transact: Unit): Store => {
@@ -510,13 +527,14 @@ export const runtime =
 
     const h = host({
       kernel,
-      store: options.store ?? kept(options.transact ?? ((run) => run())),
+      store: options.store ?? kept(options.volatile ?? ((run) => run())),
       clock: options.clock,
       ...(options.calls === undefined ? {} : { calls: options.calls }),
       ...(options.deliver === undefined ? {} : { deliver: options.deliver }),
       ...(options.frame === undefined ? {} : { frame: options.frame }),
       ...(options.name === undefined ? {} : { name: options.name }),
       ...(options.limits === undefined ? {} : { limits: options.limits }),
+      ...(options.sync === undefined ? {} : { sync: options.sync }),
       outside: {
         peer: (name, event, tie) => {
           // What a state tells as a peer under the name of a state of this system is told to neither

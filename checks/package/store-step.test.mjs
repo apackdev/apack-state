@@ -33,7 +33,7 @@ const noUnhandled = async (run) => {
 /** Builds either a real SQLite store or a deterministic simulated store with a common fault hook. */
 const makeStore = (t, backend) => {
   if (backend === 'sqlite') {
-    const store = sqliteStore({ checkpointAfter: 5 })
+    const store = sqliteStore()
     t.after(() => store.close())
     return {
       store,
@@ -454,7 +454,7 @@ test('Appendix A.10: Options.transact wraps the whole step once, with each handl
     }
   }
   const defects = []
-  const sys = system({ transact, clock: manualClock(), onDefect: (d) => void defects.push(d) })
+  const sys = system({ volatile: transact, clock: manualClock(), onDefect: (d) => void defects.push(d) })
   t.after(() => sys.close())
   const s = sys.start(
     's',
@@ -503,7 +503,7 @@ test('nested transact rolls back a throwing second handler while keeping the fir
     }
   }
   const defects = []
-  const sys = system({ transact, clock: manualClock(), onDefect: (d) => void defects.push(d) })
+  const sys = system({ volatile: transact, clock: manualClock(), onDefect: (d) => void defects.push(d) })
   t.after(() => sys.close())
   const s = sys.start(
     's',
@@ -564,7 +564,7 @@ test('nested transact whose rollback throws does not commit the outer unit and e
   }
   const defects = []
   const closed = []
-  const sys = system({ transact, clock: manualClock(), onDefect: (d) => void defects.push(d) })
+  const sys = system({ volatile: transact, clock: manualClock(), onDefect: (d) => void defects.push(d) })
   t.after(() => sys.close())
   sys.onClose((why) => void closed.push(why))
 

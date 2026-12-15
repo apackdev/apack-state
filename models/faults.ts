@@ -408,10 +408,10 @@ export const watcherAnomalies: Model['run'] = async (kernel) => {
   // 2. Lost commit with duplicate `lost` and `durable`-after-`lost` notifications
   let sawDuplicateLost = 0
   let sawDirectDurableAfterLost = 0
-  total += await every(kernel, { watermark: true, loses: 2, faults: { watch: 'both' } }, (w, schedule) => {
+  total += await every(kernel, { watermark: true, loses: 1, faults: { watch: 'both' } }, (w, schedule) => {
     w.start('s', writer(w))
     schedule.does('caller', ['put 1', () => w.event('s', 'PUT')], ['put 2', () => w.event('s', 'PUT')])
-    w.leaving(({ commit }) => ok(commit < 2, 'lost commit never leaves'))
+    w.leaving(({ commit }) => ok(commit < 1, 'lost commit never leaves'))
     return () => {
       let lostCount = 0
       let durableBeforeLost = 0
@@ -422,11 +422,11 @@ export const watcherAnomalies: Model['run'] = async (kernel) => {
         else durableAfterLost += 1
       }
       if (lostCount >= 2) sawDuplicateLost += 1
-      // Group confirmation hits loses: 2 directly with zero prior durable, so durable-after-lost proves the `loses` ooo branch.
+      // First sync hits loses: 1 directly with zero prior durable, so durable-after-lost proves the `loses` ooo branch.
       if (durableBeforeLost === 0 && durableAfterLost > 0) sawDirectDurableAfterLost += 1
       ok(w.closed(), 'lost commit closes the system')
       equal(w.defects.length, 1, 'duplicate lost / durable-after-lost produces only one defect')
-      ok((w.read('s')?.data['n'] as number | undefined) !== 2, 'lost commit never shown to readers')
+      ok((w.read('s')?.data['n'] as number | undefined) !== 1, 'lost commit never shown to readers')
     }
   })
   ok(sawDuplicateLost > 0, 'watch: both actually delivered duplicate lost notifications')

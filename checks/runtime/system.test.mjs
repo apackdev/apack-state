@@ -24,7 +24,7 @@ const make = (t, kernel, options = {}) => {
   const units = []
   const sys = runtime(kernel)({
     clock,
-    transact: (run) => (units.push('unit'), run()),
+    volatile: (run) => (units.push('unit'), run()),
     onDefect: (defect) => void defects.push(defect.message),
     ...options,
   })

@@ -4,8 +4,8 @@
 // file is what a model reads of that host: every step taken, every output that left, and how each ask ended.
 import type { Schedule } from '@apackdev/orderings'
 import type { AnyEvent, Data, Def, Kernel, Limits, Outcome, Output, Value } from '../contract/index.ts'
-import { host, type Body } from '../host/index.ts'
-import { sim, type CrashRecovery, type Faults, type NextStepFault } from '../sim/index.ts'
+import { host, type Body, type Ports } from '../host/index.ts'
+import { sim, type CrashRecovery, type Faults, type NextStepFault, type SyncAnswer } from '../sim/index.ts'
 
 export type { Body }
 
@@ -56,6 +56,12 @@ export interface Options {
   readonly flushes?: boolean
   /** Schedule-driven port faults on the simulated store, clock and calls ports. */
   readonly faults?: Faults
+  /** How the simulated store answers host-asked syncs. */
+  readonly syncAnswer?: SyncAnswer
+  /** Sync pacing and stall bounds passed to the host. */
+  readonly sync?: Ports['sync']
+  /** Whether cancelled timers still fire late (defaults to `true` when `watermark` is false). */
+  readonly lateTimers?: boolean
   /** Whether to collect rejected `event()` promises into `sendRejections` instead of letting them fail unhandled. */
   readonly catchSendRejections?: boolean
 }
@@ -112,6 +118,12 @@ export interface World {
   readonly sendRejections: readonly unknown[]
   /** Every store watcher notification delivered to the host, in delivery order. */
   readonly watchEvents: readonly (readonly ['durable' | 'lost', number])[]
+  /** Number of host-asked `Store.sync(upTo)` calls made on the simulated store. */
+  readonly syncCount: () => number
+  /** Targets passed to host-asked `Store.sync(upTo)` calls, in order. */
+  readonly syncTargets: () => readonly number[]
+  /** Commits a row beside the system without advancing durability. */
+  readonly commitBeside: (key: string, value: unknown) => number
   readonly idle: () => boolean
 }
 
@@ -120,8 +132,9 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
   const s = sim(schedule, {
     watermark: options.watermark === true,
     ...(options.syncsLater === undefined ? {} : { syncsLater: options.syncsLater }),
-    lateTimers: true,
+    lateTimers: options.lateTimers ?? options.watermark !== true,
     ...(options.loses === undefined ? {} : { loses: options.loses }),
+    ...(options.syncAnswer === undefined ? {} : { syncAnswer: options.syncAnswer }),
     ...(options.faults === undefined ? {} : { faults: options.faults }),
   })
   const took: Took[] = []
@@ -167,6 +180,7 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
       return s.calls(kind, id, run, done)
     },
     ...(options.limits === undefined ? {} : { limits: options.limits }),
+    ...(options.sync === undefined ? {} : { sync: options.sync }),
     outside: {
       defect: ({ message }) => void defects.push(message),
       trace: (about, line) => void traces.push({ about, line }),
@@ -271,6 +285,9 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
     faults: h.faults,
     sendRejections,
     watchEvents,
+    syncCount: s.store.syncCount,
+    syncTargets: s.store.syncTargets,
+    commitBeside: s.store.commitBeside,
     idle: h.idle,
   }
 }

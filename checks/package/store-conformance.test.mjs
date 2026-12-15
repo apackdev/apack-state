@@ -78,7 +78,7 @@ test('checkStore passes on sim store set to durable on return (watermark: false)
 test('checkStore runs all non-crash cases on real SQLite WAL store (sqlite-store.mjs)', async () => {
   const results = await checkStore({
     create: () => {
-      const store = sqliteStore({ checkpointAfter: 2 })
+      const store = sqliteStore()
       return {
         store,
         put: store.put,
@@ -103,7 +103,7 @@ test('firing case: checkStore fails on built-in store over simTransact syncing l
           const { schedule } = manualSchedule()
           const t = simTransact(schedule)
           return {
-            transact: t.transact,
+            volatile: t.transact,
             put: t.put,
             get: t.get,
             sync: t.sync,
@@ -134,7 +134,7 @@ test('firing case: checkStore fails on built-in store over simTransact syncing l
       const { schedule } = manualSchedule()
       const t = simTransact(schedule, { durableOnReturn: true })
       return {
-        transact: t.transact,
+        volatile: t.transact,
         put: t.put,
         get: t.get,
         sync: t.sync,
@@ -163,7 +163,7 @@ for (const [name, kernel] of [
         const sys = runtime(kernel)({
           clock: s.clock,
           calls: s.calls,
-          transact: t.transact,
+          volatile: t.transact,
         })
         sys.peer('out', (event) => void peerSent.push(event))
         const h = sys.start(
@@ -3375,6 +3375,51 @@ test('checkStore has a firing lying store for every store-reachable contract ass
           },
         }),
       /store check "crash between commit and sync lets no unsynced output leave \(prefix equivalence\)" failed: SAVE\(k1\) did not settle after sync\(\): by the time sync\(\) returns or resolves, what it flushed must have been told to watch\.durable/,
+    )
+  }
+  // Row 16: a store that raises the watermark across an epoch on the number after tail loss fails Case 7
+  {
+    const nextCase = caseCounter()
+    await rejects(
+      () =>
+        checkStore({
+          create: () => {
+            const c = nextCase()
+            const { schedule } = manualSchedule()
+            const s = sim(schedule, { watermark: true })
+            let told
+            return {
+              store: {
+                ...s.store,
+                watch: (t) => {
+                  told = t
+                  return s.store.watch(t)
+                },
+              },
+              put: s.store.put,
+              get: s.store.get,
+              sync: () => s.store.sync(),
+              loseTail: () => {
+                if (c === 7) {
+                  // Drop the unsynced tail, then raise the watermark to a later epoch's number (> commit2)
+                  s.store.crash()
+                  told?.durable(1_000_000)
+                  return
+                }
+                s.store.loseTail()
+              },
+            }
+          },
+        }),
+      (error) => {
+        ok(error instanceof Error)
+        ok(
+          error.message.includes('lost step ask SAVE(k2) answered ok') &&
+            error.message.includes('lost/post-loss output left'),
+          `expected epoch-crossing watermark after tail loss to fail Case 7, got: ${error.message}`,
+        )
+        return true
+      },
     )
   }
 })

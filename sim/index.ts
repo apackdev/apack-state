@@ -38,6 +38,15 @@ export interface Faults {
   readonly calls?: readonly CallsFault[]
 }
 
+/** How the simulated store answers a host-asked `Store.sync(upTo)` call. */
+export type SyncAnswer =
+  | { readonly kind: 'durable' }
+  | { readonly kind: 'lost'; readonly why?: string }
+  | { readonly kind: 'throw'; readonly error?: unknown }
+  | { readonly kind: 'reject'; readonly error?: unknown }
+  | { readonly kind: 'never' }
+  | { readonly kind: 'late'; readonly afterMs: number }
+
 export interface Options {
   /** Whether the store says how far it is durable. Without it a step leaves as it commits. */
   readonly watermark?: boolean
@@ -49,6 +58,8 @@ export interface Options {
   readonly syncsLater?: boolean
   /** The commit the store loses, with every one after it. */
   readonly loses?: number
+  /** How the store answers host-asked `Store.sync(upTo)` calls. Defaults to `{ kind: 'durable' }`. */
+  readonly syncAnswer?: SyncAnswer
   /** Whether a timer that was taken back still expires, as one whose expiry was already on its way does. */
   readonly lateTimers?: boolean
   /** Schedule-driven faults on the simulated store, clock and calls ports. */
@@ -93,13 +104,31 @@ export interface SimStore extends Store {
   readonly count: () => number
   /** How far the store is durable (observer helper: never triggers `Store.durable` faults). */
   readonly durableCount: () => number
-  /** Runs a sync now up to the latest commit, updating durable rows and notifying the watcher if `watermark` is set. */
-  readonly sync: () => void
+  /**
+   * With `upTo` (host asking): schedules or answers the sync ask for `upTo` per the store's `SyncAnswer` mode and
+   * increments `syncCount()`. With no argument (test harness flush): runs a sync synchronously up to the latest commit.
+   */
+  readonly sync: (upTo?: number) => void | Promise<void>
+  /** Number of host-asked `sync(upTo)` calls received. */
+  readonly syncCount: () => number
+  /** Sequence numbers asked for by host `sync(upTo)` calls, in order. */
+  readonly syncTargets: () => readonly number[]
+  /** Sets how subsequent host-asked `sync(upTo)` calls are answered. */
+  readonly setSyncAnswer: (answer: SyncAnswer) => void
+  /** Sets how the next single host-asked `sync(upTo)` call is answered. */
+  readonly answerSyncNext: (answer: SyncAnswer) => void
+  /** Commits a row outside any step (as a pack writing beside the system) without advancing durability. */
+  readonly commitBeside: (key: string, value: unknown) => number
+  /** Current commit epoch (starts at 0 and advances on `loseTail`). */
+  readonly epoch: () => number
   /** Makes it durable up to all it was given, as a store that is flushed as it closes is. */
   readonly flush: () => void
   /** Simulates a crash: drops all uncommitted and unsynced commits, returning the recovered watermark and rows. */
   readonly crash: () => CrashRecovery
-  /** Simulates tail loss at recovery: discards unsynced commits, notifies `lost`, and refuses further writes. */
+  /**
+   * Simulates tail loss at recovery in a new epoch: advances the epoch, discards unsynced commits above `durable`, and
+   * marks any uncommitted tail as lost so the next `step` writes nothing and returns `{ kind: 'lost', durable, why }`.
+   */
   readonly loseTail: (why?: string) => void
   /** Tells the store how its next step ends. Cleared once that step runs. */
   readonly failNext: (how: NextStepFault) => void
@@ -122,16 +151,24 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
   const clockFaults = new Set(faults?.clock ?? [])
   const callsFaults = new Set(faults?.calls ?? [])
 
+  const EPOCH_STRIDE = 1_000_000
   let rows = new Map<string, unknown>()
   let durableRows = new Map<string, unknown>()
   const snapshots = new Map<number, Map<string, unknown>>([[0, new Map()]])
   let dirty = false
+  let epochNum = 0
   let commit = 0
   let durable = 0
   let notifiedDurable = 0
   let lost = false
+  let lostWhy = 'the store lost its uncommitted tail'
+  let tailLost: { readonly durable: number; readonly why: string; notified: boolean } | undefined
   let crashed = false
   let told: StoreTold | undefined
+  let syncMode: SyncAnswer = options.syncAnswer ?? { kind: 'durable' }
+  let nextSyncAnswer: SyncAnswer | undefined
+  let syncCalls = 0
+  const syncHistory: number[] = []
   let nextFault: NextStepFault | undefined
   let committedFault: Error | undefined
   let durableFault: Error | undefined
@@ -243,24 +280,42 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
     }
   }
 
+  const nextCommitNumber = (): number => {
+    const base = epochNum * EPOCH_STRIDE
+    return commit < base ? base + 1 : commit + 1
+  }
+
+  const notifyTailLost = (): void => {
+    if (tailLost === undefined || tailLost.notified || !watermark) return
+    tailLost.notified = true
+    notifiedDurable = Math.max(notifiedDurable, tailLost.durable)
+    told?.lost(tailLost.durable, tailLost.why)
+  }
+
   const advanceDurable = (reach: number, notify: boolean): void => {
-    if (crashed || lost) return
-    if (reach <= durable) {
+    if (crashed) return
+    if (tailLost !== undefined) {
+      if (notify) notifyTailLost()
+      return
+    }
+    if (lost) return
+    const bounded = Math.min(reach, commit)
+    if (bounded <= durable) {
       if (notify) notifyDurable(durable)
       return
     }
     const loses = options.loses
-    if (loses !== undefined && loses <= reach) {
+    if (loses !== undefined && loses <= bounded) {
       const kept = Math.max(durable, loses - 1)
       durable = kept
       durableRows = new Map(snapshots.get(kept) ?? durableRows)
       lost = true
-      const why = `the store lost commit ${loses}`
+      lostWhy = `the store lost commit ${loses}`
       if (notify && watermark) {
         notifiedDurable = Math.max(notifiedDurable, durable)
-        told?.lost(durable, why)
+        told?.lost(durable, lostWhy)
         if (watchFault === 'duplicate' || watchFault === 'both') {
-          schedule.later(lane('store dup'), () => told?.lost(kept, why))
+          schedule.later(lane('store dup'), () => told?.lost(kept, lostWhy))
         }
         if (watchFault === 'out-of-order' || watchFault === 'both') {
           schedule.later(lane('store ooo'), () => told?.durable(kept))
@@ -268,16 +323,19 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
       }
       return
     }
-    durable = reach
-    durableRows = new Map(snapshots.get(reach) ?? rows)
+    durable = bounded
+    durableRows = new Map(snapshots.get(bounded) ?? rows)
     if (notify) notifyDurable(durable)
   }
 
   const store: SimStore = {
     watermark,
     step: (run): StepEnded => {
+      if (tailLost !== undefined) {
+        return { kind: 'lost', durable: tailLost.durable, why: tailLost.why }
+      }
       if (lost) {
-        return { kind: 'unknown', why: new Error('the store lost its uncommitted tail') }
+        return { kind: 'lost', durable, why: lostWhy }
       }
       const fault = nextFault
       nextFault = undefined
@@ -321,7 +379,7 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
         // `throw` (default or `when: 'after'`): rows committed before throwing
         if (dirty) {
           dirty = false
-          commit += 1
+          commit = nextCommitNumber()
           snapshots.set(commit, new Map(rows))
           if (!syncsLater) {
             durable = commit
@@ -332,20 +390,11 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
       }
       if (!dirty) return { kind: 'committed', commit }
       dirty = false
-      commit += 1
+      commit = nextCommitNumber()
       snapshots.set(commit, new Map(rows))
       if (!syncsLater) {
         durable = commit
         durableRows = new Map(rows)
-        if (watermark) {
-          const mine = commit
-          schedule.later(lane('store'), () => notifyDurable(mine))
-        }
-      } else {
-        const mine = commit
-        // A store confirms a commit by itself, or a group at once: all it was given by the time it gets to it
-        schedule.later(lane('store'), () => advanceDurable(mine, true))
-        schedule.later(lane('store group'), () => advanceDurable(commit, true))
       }
       return { kind: 'committed', commit }
     },
@@ -372,9 +421,62 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
     durableGet: (key) => durableRows.get(key),
     count: () => commit,
     durableCount: () => durable,
-    sync: () => {
-      advanceDurable(commit, true)
+    sync: (upTo) => {
+      if (upTo === undefined) {
+        advanceDurable(commit, true)
+        return
+      }
+      syncCalls += 1
+      syncHistory.push(upTo)
+      const answer = nextSyncAnswer ?? syncMode
+      nextSyncAnswer = undefined
+      if (answer.kind === 'throw') {
+        throw answer.error ?? new Error('simulated sync throw')
+      }
+      if (answer.kind === 'reject') {
+        return Promise.reject(answer.error ?? new Error('simulated sync rejection'))
+      }
+      if (answer.kind === 'never') {
+        return
+      }
+      if (answer.kind === 'lost') {
+        const why = answer.why ?? 'the store lost uncommitted rows'
+        schedule.clock.after(0, () => {
+          if (crashed || lost) return
+          lost = true
+          lostWhy = why
+          if (watermark) {
+            notifiedDurable = Math.max(notifiedDurable, durable)
+            told?.lost(durable, why)
+          }
+        })
+        return
+      }
+      if (answer.kind === 'late') {
+        schedule.clock.after(answer.afterMs, () => advanceDurable(upTo, true))
+        return
+      }
+      schedule.clock.after(0, () => advanceDurable(upTo, true))
     },
+    syncCount: () => syncCalls,
+    syncTargets: () => syncHistory.slice(),
+    setSyncAnswer: (answer) => {
+      syncMode = answer
+    },
+    answerSyncNext: (answer) => {
+      nextSyncAnswer = answer
+    },
+    commitBeside: (key, value) => {
+      rows.set(key, value)
+      commit = nextCommitNumber()
+      snapshots.set(commit, new Map(rows))
+      if (!syncsLater) {
+        durable = commit
+        durableRows = new Map(rows)
+      }
+      return commit
+    },
+    epoch: () => epochNum,
     flush: () => {
       if (crashed || lost) return
       durable = commit
@@ -382,15 +484,22 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
     },
     crash: performCrash,
     loseTail: (why = 'the store lost its uncommitted tail') => {
+      epochNum += 1
+      if (commit <= durable) {
+        rows = new Map(durableRows)
+        dirty = false
+        return
+      }
       if (lost) return
       lost = true
+      lostWhy = why
+      tailLost = { durable, why, notified: false }
       rows = new Map(durableRows)
       commit = durable
       dirty = false
       for (const seq of snapshots.keys()) {
         if (seq > durable) snapshots.delete(seq)
       }
-      if (watermark) told?.lost(durable, why)
     },
     failNext: (how) => {
       nextFault = how
