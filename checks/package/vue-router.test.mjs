@@ -3301,4 +3301,187 @@ test('R3 regressions: external navigation during lazy/async normalization or rol
     strictEqual(pushes13, 0, 'M13: { n: NaN } property equality uses Object.is and emits 0 pushes')
     stop13()
   }
+
+  // 4: R4 mutant killers (M76, M34, M27, M41).
+  {
+    // M76: external redirected navigation (`/old/c` -> `/threads/c`, where `redirectedFrom` does not match
+    // `nav.target`) during an in-flight async failed-commit rollback to `/threads/a` still supersedes and applies.
+    let releaseGuard76
+    const router76 = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { name: 'detail', path: '/threads/:id', component: Stub },
+        {
+          name: 'old',
+          path: '/old/:id',
+          redirect: (to) => ({ name: 'detail', params: { id: to.params.id } }),
+        },
+      ],
+    })
+    let pauseA76 = false
+    router76.beforeEach((to) => {
+      if (pauseA76 && to.params.id === 'a') {
+        pauseA76 = false
+        return new Promise((resolve) => {
+          releaseGuard76 = () => resolve(true)
+        })
+      }
+      return true
+    })
+    await router76.push('/threads/a')
+    await router76.isReady()
+    const state76 = ref('a')
+    const stop76 = useRouteSync(
+      router76,
+      {
+        state: state76,
+        send: (id) => {
+          if (id === 'b') return Promise.reject(new Error('reject b'))
+          state76.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => (r.name === 'old' ? `old:${readSingle(r.params.id)}` : readSingle(r.params.id)),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ name: 'detail', params: { id } }),
+      },
+    )
+    pauseA76 = true
+    await router76.push('/threads/b')
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(releaseGuard76 !== undefined)
+    await router76.push('/old/c')
+    await nextTick()
+    releaseGuard76()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(state76.value, 'c', 'M76: external redirect from /old/c during rollback to a must apply')
+    strictEqual(router76.currentRoute.value.fullPath, '/threads/c')
+    stop76()
+
+    // M34: CommitFailed rollback (`allowRevert = true`) after an earlier state commit landed during pendingSend
+    // uses `replace` + `onAbort: 'stop'` (hostile abort must NOT re-send to the failed store).
+    const fake34 = makeFakeRouter({ id: 't-1', panel: 'chat' })
+    const state34 = ref('t-1')
+    let rej34
+    let sends34 = 0
+    const stop34 = useRouteSync(
+      fake34.router,
+      {
+        state: state34,
+        send: () => {
+          sends34++
+          return new Promise((_res, rej) => {
+            rej34 = rej
+          })
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+      },
+    )
+    fake34.setRoute({ id: 't-doomed', panel: 'chat' })
+    await nextTick()
+    state34.value = 't-landed'
+    await nextTick()
+    fake34.setNextDecision({ kind: 'abort' })
+    rej34(new Error('commit failed'))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(fake34.counts.replaces, 1, 'M34: failed-commit rollback after earlier landed state must use replace')
+    strictEqual(fake34.counts.pushes, 0, 'M34: failed-commit rollback after earlier landed state must not push')
+    strictEqual(sends34, 1, 'M34: aborted rollback must stop without re-sending to the failed store')
+    stop34()
+
+    // M27: onError recovery move (`a -> recovered`) vs same-tick external route (`ext`): stopState wins with `recovered`.
+    const fake27 = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const state27 = ref('a')
+    let rej27
+    const stop27 = useRouteSync(
+      fake27.router,
+      {
+        state: state27,
+        send: (id) => {
+          if (id === 'b') {
+            return new Promise((_res, rej) => {
+              rej27 = rej
+            })
+          }
+          state27.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+        onError: () => {
+          state27.value = 'recovered'
+          // Same-tick external route mutation before Vue flushes stopState/stopRoute:
+          fake27.setRoute({ id: 'ext', panel: 'chat' })
+        },
+      },
+    )
+    fake27.setRoute({ id: 'b', panel: 'chat' })
+    await nextTick()
+    rej27(new Error('fail b'))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(state27.value, 'recovered', 'M27: onError recovery must not be clobbered by same-tick external route')
+    strictEqual(fake27.readFakeSlice(fake27.router.currentRoute.value).id, 'recovered')
+    stop27()
+
+    // M41: onError recovery push (`mid -> a`, matching `lastStateSlice`) aborted by a router guard rolls state back
+    // to the actual route (`b`) because recovery uses `onAbort: 'apply'` rather than `'stop'`.
+    const fake41 = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const state41 = ref('a')
+    let rej41
+    let first41 = true
+    const stop41 = useRouteSync(
+      fake41.router,
+      {
+        state: state41,
+        send: (id) => {
+          if (first41) {
+            first41 = false
+            return new Promise((_res, rej) => {
+              rej41 = rej
+            })
+          }
+          state41.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+        onError: () => {
+          state41.value = 'a'
+        },
+      },
+    )
+    fake41.setRoute({ id: 'b', panel: 'chat' })
+    await nextTick()
+    state41.value = 'mid'
+    await nextTick()
+    fake41.setNextDecision({ kind: 'abort' })
+    rej41(new Error('fail b'))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(state41.value, 'b', 'M41: aborted onError recovery push must roll state back to actual route b')
+    strictEqual(fake41.readFakeSlice(fake41.router.currentRoute.value).id, 'b')
+    stop41()
+  }
 })
