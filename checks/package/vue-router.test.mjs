@@ -2963,3 +2963,342 @@ test('R2 regressions: real vue-router 4 guard redirects on normalization/rollbac
     stopDirect12()
   }
 })
+
+// holds: package.vue-router-sync
+test('R3 regressions: external navigation during lazy/async normalization or rollback, mount-time scope disposal, and M56/M05/M13 mutants', async (t) => {
+  const Stub = defineComponent({ setup: () => () => h('div') })
+  const normSurface = state()({
+    data: { selectedId: given, missingId: null },
+    initial: ({ selectedId }) => (selectedId ? 'detail' : 'list'),
+    on: {
+      ROUTE_SYNCED: ({ id }) => {
+        if (id?.startsWith('missing')) return { at: 'notFound', data: { selectedId: null, missingId: id } }
+        if (id?.startsWith('alias')) return { at: 'detail', data: { selectedId: 't-canonical', missingId: null } }
+        return { at: id ? 'detail' : 'list', data: { selectedId: id, missingId: null } }
+      },
+    },
+    states: { list: {}, detail: {}, notFound: {} },
+  })
+
+  // 1a & 1b: Standard lazy `/threads` route component (zero beforeEach guards):
+  //   - External `/threads/missing-2` during in-flight lazy replace('/threads') still replaces URL back to `/threads`.
+  //   - External `/threads/alias-x` normalizing cross-slice to `detail('t-canonical')` uses `replace` (0 pushes).
+  {
+    const { sys } = makeWatchedSystem(t)
+    const hdl = sys.start('threads', normSurface, { selectedId: 't-1' })
+    const pendingChunks = []
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          name: 'list',
+          path: '/threads',
+          component: () =>
+            new Promise((resolve) => {
+              pendingChunks.push(() => resolve(Stub))
+            }),
+        },
+        { name: 'detail', path: '/threads/:id', component: Stub },
+      ],
+    })
+    await router.push('/threads/t-1')
+    await router.isReady()
+    let pushes = 0
+    let replaces = 0
+    const origPush = router.push.bind(router)
+    const origReplace = router.replace.bind(router)
+    router.push = (to) => {
+      pushes++
+      return origPush(to)
+    }
+    router.replace = (to) => {
+      replaces++
+      return origReplace(to)
+    }
+
+    const binding = vueBinding()
+    const app = createApp({ render: () => null })
+    app.use(router)
+    binding.provide(app, sys)
+    const scope = effectScope()
+    const bound = scope.run(() => app.runWithContext(() => binding.useState('threads')))
+    const stop = scope.run(() =>
+      useRouteSync(router, bound, {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v.data.selectedId,
+        toEvent: (id) => ({ type: 'ROUTE_SYNCED', id }),
+        toLocation: (id) => (id ? { name: 'detail', params: { id } } : { name: 'list' }),
+      }),
+    )
+    await flushMicrotasks(sys)
+
+    // 1a: missing-1 starts lazy replace('/threads'); while chunk loads, user navigates to missing-2.
+    await origPush('/threads/missing-1')
+    await flushMicrotasks(sys)
+    strictEqual(replaces, 1)
+    await origPush('/threads/missing-2')
+    await flushMicrotasks(sys)
+    strictEqual(replaces, 2, 'external missing-2 during lazy normalization must still replace URL')
+    while (pendingChunks.length > 0) pendingChunks.shift()()
+    await flushMicrotasks(sys)
+    strictEqual(bound.state.value.at, 'notFound')
+    strictEqual(bound.state.value.data.missingId, 'missing-2')
+    strictEqual(router.currentRoute.value.fullPath, '/threads')
+    strictEqual(pushes, 0, 'lazy normalization must never push')
+
+    // 1b: Reset to detail('t-1'), start lazy replace('/threads') via missing-3, then external alias-x -> t-canonical.
+    //     Must use replace (0 pushes, +1 replace) rather than pushing.
+    await origPush('/threads/t-1')
+    await flushMicrotasks(sys)
+    const router2 = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          name: 'list',
+          path: '/threads',
+          component: () =>
+            new Promise((resolve) => {
+              pendingChunks.push(() => resolve(Stub))
+            }),
+        },
+        { name: 'detail', path: '/threads/:id', component: Stub },
+      ],
+    })
+    await router2.push('/threads/t-1')
+    await router2.isReady()
+    let pushes2 = 0
+    let replaces2 = 0
+    const origPush2 = router2.push.bind(router2)
+    const origReplace2 = router2.replace.bind(router2)
+    router2.push = (to) => {
+      pushes2++
+      return origPush2(to)
+    }
+    router2.replace = (to) => {
+      replaces2++
+      return origReplace2(to)
+    }
+    stop()
+    const stop2 = scope.run(() =>
+      useRouteSync(router2, bound, {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v.data.selectedId,
+        toEvent: (id) => ({ type: 'ROUTE_SYNCED', id }),
+        toLocation: (id) => (id ? { name: 'detail', params: { id } } : { name: 'list' }),
+      }),
+    )
+    await flushMicrotasks(sys)
+    await origPush2('/threads/missing-3')
+    await flushMicrotasks(sys)
+    const pushesBeforeAlias = pushes2
+    const replacesBeforeAlias = replaces2
+    await origPush2('/threads/alias-x')
+    await flushMicrotasks(sys)
+    while (pendingChunks.length > 0) pendingChunks.shift()()
+    await flushMicrotasks(sys)
+    strictEqual(bound.state.value.data.selectedId, 't-canonical')
+    strictEqual(router2.currentRoute.value.fullPath, '/threads/t-canonical')
+    strictEqual(pushes2, pushesBeforeAlias, 'cross-slice normalization during lazy replace must not push')
+    strictEqual(replaces2, replacesBeforeAlias + 1, 'cross-slice normalization during lazy replace must replace')
+
+    stop2()
+    scope.stop()
+    await sys.stop(hdl)
+  }
+
+  // 1c: External navigation during async failed-commit rollback is NOT dropped.
+  {
+    let releaseGuard
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ name: 'detail', path: '/threads/:id', component: Stub }],
+    })
+    let pauseA = false
+    router.beforeEach((to) => {
+      if (pauseA && to.params.id === 'a') {
+        pauseA = false
+        return new Promise((resolve) => {
+          releaseGuard = () => resolve(true)
+        })
+      }
+      return true
+    })
+    await router.push('/threads/a')
+    await router.isReady()
+
+    const stateRef = ref('a')
+    const stop = useRouteSync(
+      router,
+      {
+        state: stateRef,
+        send: (id) => {
+          if (id === 'b') return Promise.reject(new Error('reject b'))
+          stateRef.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ name: 'detail', params: { id } }),
+      },
+    )
+    pauseA = true
+    await router.push('/threads/b')
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(releaseGuard !== undefined, 'rollback to /threads/a should be paused in guard')
+    // While rollback is paused, user navigates externally to /threads/c: must supersede and apply!
+    await router.push('/threads/c')
+    await nextTick()
+    releaseGuard()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(stateRef.value, 'c', 'external /threads/c during async rollback must apply')
+    strictEqual(router.currentRoute.value.fullPath, '/threads/c')
+    stop()
+  }
+
+  // 2: Disposing the active Vue effect scope inside mount-time onError (sync bound.send throw) suppresses rollback.
+  {
+    const fake = makeFakeRouter({ id: 'b', panel: 'chat' })
+    const stateRef = ref('a')
+    const scope = effectScope()
+    scope.run(() =>
+      useRouteSync(
+        fake.router,
+        {
+          state: stateRef,
+          send: () => {
+            throw new Error('mount sync send throw')
+          },
+        },
+        {
+          readRoute: (r) => readSingle(r.params.id),
+          readState: (v) => v,
+          toEvent: (id) => id,
+          toLocation: (id) => ({ id, panel: 'chat' }),
+          onError: () => {
+            scope.stop()
+          },
+        },
+      ),
+    )
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    strictEqual(fake.counts.replaces, 0, 'mount-time scope.stop() must suppress post-disposal router.replace')
+    strictEqual(fake.counts.pushes, 0)
+    strictEqual(fake.readFakeSlice(fake.router.currentRoute.value).id, 'b')
+  }
+
+  // 3: Mutant killers M56, M05, and M13.
+  {
+    // M56: synchronous throw in bound.send clears pendingSend so subsequent state moves still drive the router.
+    const fake56 = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const state56 = ref('a')
+    let throwOnce = true
+    const stop56 = useRouteSync(
+      fake56.router,
+      {
+        state: state56,
+        send: (id) => {
+          if (throwOnce) {
+            throwOnce = false
+            throw new Error('sync boom')
+          }
+          state56.value = id
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+      },
+    )
+    // M56: synchronous throw in bound.send clears pendingSend even when revert is aborted (no stopRoute fires),
+    //      so subsequent state moves still drive the router.
+    fake56.setNextDecision({ kind: 'abort' })
+    fake56.setRoute({ id: 'b', panel: 'chat' })
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(fake56.readFakeSlice(fake56.router.currentRoute.value).id, 'b')
+    // Now move state to 'after-sync-throw': must NOT be blocked by a stuck pendingSend!
+    state56.value = 'after-sync-throw'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(
+      fake56.readFakeSlice(fake56.router.currentRoute.value).id,
+      'after-sync-throw',
+      'M56: sync throw catch must clear pendingSend so stopState stays active',
+    )
+    stop56()
+
+    // M05: non-plain instances (Date / class instances with identical own keys) must NOT compare equal in shallowEqual.
+    class Box {
+      constructor(x) {
+        this.x = x
+      }
+    }
+    const r05 = shallowRef(new Date(1))
+    let pushes05 = 0
+    const s05 = shallowRef(new Date(1))
+    const stop05 = useRouteSync(
+      {
+        currentRoute: r05,
+        push: async (v) => {
+          pushes05++
+          r05.value = v
+        },
+        replace: async (v) => {
+          r05.value = v
+        },
+      },
+      { state: s05, send: (v) => void (s05.value = v) },
+      { readRoute: (x) => x, readState: (x) => x, toEvent: (x) => x, toLocation: (x) => x },
+    )
+    s05.value = new Date(2)
+    await nextTick()
+    strictEqual(pushes05, 1, 'M05: distinct Date instances must not compare equal')
+    s05.value = new Box(1)
+    await nextTick()
+    s05.value = new Box(1)
+    await nextTick()
+    strictEqual(pushes05, 3, 'M05: distinct class instances with same own keys must not compare equal')
+    stop05()
+
+    // M13: plain object property with NaN uses Object.is(av, bv) and emits 0 pushes.
+    const r13 = shallowRef({ n: Number.NaN })
+    let pushes13 = 0
+    const s13 = shallowRef({ n: Number.NaN, rev: 0 })
+    const stop13 = useRouteSync(
+      {
+        currentRoute: r13,
+        push: async (v) => {
+          pushes13++
+          r13.value = v
+        },
+        replace: async (v) => {
+          r13.value = v
+        },
+      },
+      { state: s13, send: (v) => void (s13.value = { n: v.n, rev: s13.value.rev + 1 }) },
+      {
+        readRoute: (x) => ({ n: x.n }),
+        readState: (x) => {
+          void x.rev
+          return { n: x.n }
+        },
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+      },
+    )
+    s13.value = { n: Number.NaN, rev: 1 }
+    await nextTick()
+    strictEqual(pushes13, 0, 'M13: { n: NaN } property equality uses Object.is and emits 0 pushes')
+    stop13()
+  }
+})

@@ -88,6 +88,14 @@ const isPromiseLike = (value: unknown): value is PromiseLike<unknown> =>
   value !== null &&
   typeof (value as { readonly then?: unknown }).then === 'function'
 
+const redirectedFromOf = <Route>(route: Route): Route | undefined => {
+  if (typeof route === 'object' && route !== null && 'redirectedFrom' in route) {
+    const from: unknown = (route as { readonly redirectedFrom?: unknown }).redirectedFrom
+    if (typeof from === 'object' && from !== null) return from as Route
+  }
+  return undefined
+}
+
 /**
  * Reconciles a reactive router bidirectionally with a running `@apackdev/state/vue` surface using superseding
  * latest-wins semantics.
@@ -110,13 +118,13 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   const { readRoute, readState, equal, toEvent, toLocation, mode, onError } = spec
   const same = equal ?? shallowEqual
   let active = true
-  let pendingNav: { readonly onAbort: AbortPolicy } | undefined
+  let pendingNav: { readonly target: Slice; readonly onAbort: AbortPolicy } | undefined
   let pendingSend: object | undefined
   let lastStateSlice = readState(bound.state.value)
   let lastRouteSlice = readRoute(router.currentRoute.value)
 
   const syncToRouter = async (slice: Slice, replace: boolean, onAbort: AbortPolicy = 'apply'): Promise<void> => {
-    const token = (pendingNav = { onAbort })
+    const token = (pendingNav = { target: slice, onAbort })
     let caught: { readonly error: unknown } | undefined
     try {
       const loc = toLocation(slice, router.currentRoute.value)
@@ -268,10 +276,18 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
       if (pendingSend === undefined && (same(next, current) || !same(current, lastStateSlice))) return
       const nav = pendingNav
       pendingNav = undefined
-      // Real `vue-router` 4 guard redirects fire `stopRoute` before `syncToRouter` resumes; preserve the active
-      // navigation's `onAbort` policy so rollback redirects never re-send and normalization redirects end in 1 step.
-      if (nav?.onAbort === 'stop') return
-      applyRoute(next, nav?.onAbort !== 'apply-no-normalize')
+      // Real `vue-router` 4 guard redirects fire `stopRoute` before `syncToRouter` resumes and set `redirectedFrom`
+      // to the redirected target. Preserve `nav.onAbort` only when the route was actually redirected from `nav.target`,
+      // so independent external navigations during an in-flight lazy/async navigation still supersede cleanly.
+      if (nav !== undefined && nav.onAbort !== 'apply') {
+        const from = redirectedFromOf(router.currentRoute.value)
+        if (from !== undefined && same(readRoute(from), nav.target)) {
+          if (nav.onAbort === 'stop') return
+          applyRoute(next, false)
+          return
+        }
+      }
+      applyRoute(next)
     },
   )
 
@@ -282,6 +298,10 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     stopState()
     stopRoute()
   }
+
+  // Register scope disposal BEFORE mount-time reconciliation so disposing the scope inside mount-time
+  // `bound.send`, `onError`, or a sync watcher immediately stops watchers and suppresses further navigations.
+  if (getCurrentScope()) onScopeDispose(stop)
 
   // 3. Mount-time self-healing if mounted before `router.isReady()` settled.
   // Clean up both watchers if mount-time reconciliation throws synchronously (avoids leaks in standalone calls).
@@ -294,6 +314,5 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     }
   }
 
-  if (getCurrentScope()) onScopeDispose(stop)
   return stop
 }
