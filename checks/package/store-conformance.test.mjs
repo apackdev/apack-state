@@ -60,6 +60,8 @@ test('checkStore passes on sim store set to durable on return (watermark: false)
         get: s.store.get,
         crash: () => s.store.crash().durable,
         crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
+        // Supplying loseTail on a watermark: false store still skips Case 7 with the watermark reason
+        loseTail: () => s.store.loseTail(),
       }
     },
   })
@@ -70,15 +72,20 @@ test('checkStore passes on sim store set to durable on return (watermark: false)
     'all 6 non-tail-loss cases passed on durable-on-return sim store',
   )
   equal(
-    results.filter((r) => r.status === 'skipped').map((r) => r.name),
-    ['tail loss closes the system, writes no step on top of the lost commit, and lets nothing of the lost step leave'],
+    results.filter((r) => r.status === 'skipped').map((r) => [r.name, r.reason]),
+    [
+      [
+        'tail loss closes the system, writes no step on top of the lost commit, and lets nothing of the lost step leave',
+        'tail loss applies to a watermark store',
+      ],
+    ],
   )
 })
 
 test('checkStore runs all non-crash cases on real SQLite WAL store (sqlite-store.mjs)', async () => {
   const results = await checkStore({
     create: () => {
-      const store = sqliteStore({ checkpointAfter: 2 })
+      const store = sqliteStore()
       return {
         store,
         put: store.put,
@@ -103,7 +110,7 @@ test('firing case: checkStore fails on built-in store over simTransact syncing l
           const { schedule } = manualSchedule()
           const t = simTransact(schedule)
           return {
-            transact: t.transact,
+            volatile: t.transact,
             put: t.put,
             get: t.get,
             sync: t.sync,
@@ -134,7 +141,7 @@ test('firing case: checkStore fails on built-in store over simTransact syncing l
       const { schedule } = manualSchedule()
       const t = simTransact(schedule, { durableOnReturn: true })
       return {
-        transact: t.transact,
+        volatile: t.transact,
         put: t.put,
         get: t.get,
         sync: t.sync,
@@ -163,7 +170,7 @@ for (const [name, kernel] of [
         const sys = runtime(kernel)({
           clock: s.clock,
           calls: s.calls,
-          transact: t.transact,
+          volatile: t.transact,
         })
         sys.peer('out', (event) => void peerSent.push(event))
         const h = sys.start(
@@ -3375,6 +3382,164 @@ test('checkStore has a firing lying store for every store-reachable contract ass
           },
         }),
       /store check "crash between commit and sync lets no unsynced output leave \(prefix equivalence\)" failed: SAVE\(k1\) did not settle after sync\(\): by the time sync\(\) returns or resolves, what it flushed must have been told to watch\.durable/,
+    )
+  }
+  // Row 16: a store that raises the watermark across an epoch on the number after tail loss fails Case 7
+  {
+    const nextCase = caseCounter()
+    await rejects(
+      () =>
+        checkStore({
+          create: () => {
+            const c = nextCase()
+            const { schedule } = manualSchedule()
+            const s = sim(schedule, { watermark: true })
+            let told
+            return {
+              store: {
+                ...s.store,
+                watch: (t) => {
+                  told = t
+                  return s.store.watch(t)
+                },
+              },
+              put: s.store.put,
+              get: s.store.get,
+              sync: () => s.store.sync(),
+              loseTail: () => {
+                if (c === 7) {
+                  // Drop the unsynced tail, then raise the watermark to a later epoch's number (> commit2)
+                  s.store.crash()
+                  told?.durable(1_000_000)
+                  return
+                }
+                s.store.loseTail()
+              },
+            }
+          },
+        }),
+      (error) => {
+        ok(error instanceof Error)
+        ok(
+          error.message.includes('lost step ask SAVE(k2) answered ok') &&
+            error.message.includes('lost/post-loss output left'),
+          `expected epoch-crossing watermark after tail loss to fail Case 7, got: ${error.message}`,
+        )
+        return true
+      },
+    )
+  }
+  // Row 16: checkStore wrappers (observeBasicStore & Cases 3/4/5) forward Store.sync(upTo) with `this === rawStore`
+  {
+    const seenSyncCases = new Set()
+    const nextCase = caseCounter()
+    const results = await checkStore({
+      create: () => {
+        const c = nextCase()
+        const { schedule } = manualSchedule()
+        const s = sim(schedule, { watermark: true })
+        const rawStore = {
+          watermark: true,
+          step: (run) => s.store.step(run),
+          committed: () => s.store.committed(),
+          durable: () => s.store.durable(),
+          watch: (t) => s.store.watch(t),
+          sync(upTo) {
+            equal(this, rawStore, `case ${c}: Store.sync called with this === rawStore`)
+            equal(typeof upTo, 'number', `case ${c}: Store.sync called with numeric upTo`)
+            seenSyncCases.add(c)
+            return s.store.sync(upTo)
+          },
+        }
+        return {
+          store: rawStore,
+          put: s.store.put,
+          get: s.store.get,
+          sync: () => s.store.sync(),
+          crash: () => s.store.crash().durable,
+          crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
+          loseTail: () => s.store.loseTail(),
+        }
+      },
+    })
+    equal(
+      results.every((r) => r.status === 'passed'),
+      true,
+    )
+    // Case 1, Case 6, Case 7 use observeBasicStore; Cases 3, 4, 5 use their own wrappers
+    for (const c of [1, 3, 4, 5, 6, 7]) {
+      ok(seenSyncCases.has(c), `case ${c} forwarded Store.sync(upTo) to rawStore`)
+    }
+  }
+  // Row 16: checkStore Case 7 surfaces post-SAVE(k1) store-contract violations (postObserved on SAVE(k2))
+  {
+    const nextCase = caseCounter()
+    await rejects(
+      () =>
+        checkStore({
+          create: () => {
+            const c = nextCase()
+            const { schedule } = manualSchedule()
+            const s = sim(schedule, { watermark: true })
+            let steps = 0
+            return {
+              store: {
+                ...s.store,
+                step: (run) => {
+                  steps += 1
+                  const ended = s.store.step(run)
+                  // steps===1 is start, steps===2 is SAVE(k1), steps===3 is SAVE(k2)
+                  if (c === 7 && steps === 3 && ended.kind === 'committed') return { kind: 'committed', commit: 99 }
+                  return ended
+                },
+              },
+              put: s.store.put,
+              get: s.store.get,
+              sync: () => s.store.sync(),
+              loseTail: () => s.store.loseTail(),
+            }
+          },
+        }),
+      /store check "tail loss closes the system.*failed: store\.step\(\) returned commit 99 but store\.committed\(\) is 2/,
+    )
+  }
+  // Row 16: checkStore Case 6 surfaces post-BASE store-contract violations (postObserved on MULTI step)
+  {
+    const nextCase = caseCounter()
+    await rejects(
+      () =>
+        checkStore({
+          create: () => {
+            const c = nextCase()
+            const { schedule } = manualSchedule()
+            const s = sim(schedule, { watermark: true })
+            let steps = 0
+            return {
+              store: {
+                ...s.store,
+                step: (run) => {
+                  steps += 1
+                  // steps===1 is start, steps===2 is BASE, steps===3 is MULTI (after crashBetweenHandlers)
+                  if (c === 6 && steps === 3) {
+                    // Roll back h1/h2 via crashBetweenHandlers, but return invalid non-finite commit instead of throwing
+                    try {
+                      s.store.step(run)
+                    } catch {
+                      // rolled back by sim
+                    }
+                    return { kind: 'committed', commit: Number.NaN }
+                  }
+                  return s.store.step(run)
+                },
+              },
+              put: s.store.put,
+              get: s.store.get,
+              sync: () => s.store.sync(),
+              crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
+            }
+          },
+        }),
+      /store check "crash between two handlers.*failed: store\.step\(\) returned non-finite commit \(NaN\)/,
     )
   }
 })

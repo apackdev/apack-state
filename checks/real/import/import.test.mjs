@@ -22,10 +22,10 @@ const runners = [
 ]
 
 /** Starts the import feature on SQLite, a real temp directory, real promises, and a mounted Vue reader. */
-const setupFeature = (t, makeSystem, { checkpointAfter = 30, readWrap } = {}) => {
+const setupFeature = (t, makeSystem, { holdSync = false, readWrap } = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'apack-state-import-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const store = sqliteStore({ checkpointAfter })
+  const store = sqliteStore({ holdSync })
   t.after(() => store.close())
   const defects = []
   const traces = []
@@ -83,10 +83,11 @@ const deferred = () => {
   return { promise, resolve }
 }
 
+// holds: gate.host-asks-sync
 for (const [name, makeSystem] of runners) {
   test(`${name}: an import succeeds, writes its row in SQLite, and answers only once durable`, async (t) => {
     const sawSaved = deferred()
-    const ctx = setupFeature(t, makeSystem, { checkpointAfter: 40 })
+    const ctx = setupFeature(t, makeSystem, { holdSync: true })
     const file = ctx.writeDoc('hello.txt', 'hello world')
 
     const originalPut = ctx.store.put
@@ -106,13 +107,15 @@ for (const [name, makeSystem] of runners) {
       return outcome
     })
 
-    // Once done has written and the step has committed, SQLite has not checkpointed yet (40ms): the answer must wait.
+    // Once done has written and the step has committed, SQLite has not checkpointed yet: the answer must wait,
+    // and the host has asked SQLite for a sync via Store.sync.
     await sawSaved.promise
     await turn()
     ok(ctx.store.committed() >= 1, 'the step committed its row to SQLite')
-    if (ctx.store.durable() < ctx.store.committed()) {
-      equal(answered, false, 'the answer has not left while the store has not confirmed durability')
-    }
+    ok(ctx.store.syncCount() >= 1, 'the host asked SQLite to sync via Store.sync')
+    equal(ctx.store.durable() < ctx.store.committed(), true, 'SQLite did not self-checkpoint on a timer')
+    equal(answered, false, 'the answer has not left while the store has not confirmed durability')
+    ctx.store.flush()
 
     const outcome = await settled
     equal(outcome.ok, true, 'the import ask ends done')
@@ -130,7 +133,6 @@ for (const [name, makeSystem] of runners) {
     const started = deferred()
     const release = deferred()
     const ctx = setupFeature(t, makeSystem, {
-      checkpointAfter: 5,
       readWrap: async (readNow) => {
         const text = await readNow()
         started.resolve()
@@ -165,7 +167,6 @@ for (const [name, makeSystem] of runners) {
     const started = deferred()
     const release = deferred()
     const ctx = setupFeature(t, makeSystem, {
-      checkpointAfter: 5,
       readWrap: async (readNow) => {
         const text = await readNow()
         started.resolve()
@@ -201,7 +202,7 @@ for (const [name, makeSystem] of runners) {
   })
 
   test(`${name}: a Vue reader shows the accepted document and does not re-run on unrelated state or field changes`, async (t) => {
-    const ctx = setupFeature(t, makeSystem, { checkpointAfter: 5 })
+    const ctx = setupFeature(t, makeSystem)
     const file = ctx.writeDoc('vue.txt', 'shown in vue')
 
     const beforeRuns = ctx.views.length
@@ -239,7 +240,6 @@ for (const [name, makeSystem] of runners) {
   test(`${name}: a commit SQLite refuses during import closes the system, ends the ask unconfirmed, and keeps the last accepted document in Vue`, async (t) => {
     let gate = undefined
     const ctx = setupFeature(t, makeSystem, {
-      checkpointAfter: 5,
       readWrap: async (readNow) => {
         const text = await readNow()
         if (gate !== undefined) {
@@ -287,7 +287,7 @@ for (const [name, makeSystem] of runners) {
 
   // holds: step.named-run
   test(`${name}: a click sent while SQLite holds a stop and restart reaches nothing, and reaches the new run once shown`, async (t) => {
-    const ctx = setupFeature(t, makeSystem, { checkpointAfter: 60_000 })
+    const ctx = setupFeature(t, makeSystem, { holdSync: true })
     const file = ctx.writeDoc('run1.txt', 'first run')
     const imported = ctx.sys.ask(ctx.docs, 'IMPORT', { path: file })
     // Wait until the import work has written its row, then flush so run 1 is durable and shown in Vue
@@ -344,7 +344,7 @@ for (const [name, makeSystem] of runners) {
 
   // holds: step.named-run
   test(`${name}: SQLite binding cases for keyed-child restart, never-shown reader, and moving source`, async (t) => {
-    const store = sqliteStore({ checkpointAfter: 60_000 })
+    const store = sqliteStore({ holdSync: true })
     t.after(() => store.close())
     const defects = []
     const traces = []
@@ -464,3 +464,69 @@ for (const [name, makeSystem] of runners) {
     equal(defects, [], 'zero defects across SQLite named-run binding scenarios')
   })
 }
+
+// holds: gate.host-asks-sync
+test('sqliteStore.sync(upTo) caps durable at asked upTo (not commit at resolve time) and ignores non-finite upTo', async (t) => {
+  const store = sqliteStore()
+  t.after(() => store.close())
+  const told = []
+  store.watch({
+    durable: (upTo) => void told.push(upTo),
+    lost: () => {},
+  })
+  const e1 = store.step((unit) => unit(() => store.put('a', 1)))
+  equal(e1, { kind: 'committed', commit: 1 })
+  // Ask sync(1) (queues microtask), then commit step 2 BEFORE that microtask runs
+  store.sync(1)
+  const e2 = store.step((unit) => unit(() => store.put('b', 2)))
+  equal(e2, { kind: 'committed', commit: 2 })
+  await Promise.resolve()
+  equal(store.durable(), 1, 'sync(1) caps durable at 1 even though commit 2 landed before checkpoint ran')
+  equal(told, [1])
+
+  // Calling sync(2) when commit 3 is already committed still caps at asked upTo=2 (never commit=3)
+  const e3 = store.step((unit) => unit(() => store.put('c', 3)))
+  equal(e3, { kind: 'committed', commit: 3 })
+  store.sync(2)
+  await Promise.resolve()
+  equal(store.durable(), 2, 'sync(2) while commit is already 3 caps durable at asked upTo=2')
+  equal(told, [1, 2])
+
+  // Non-finite upTo falls back safely to finite commit rather than corrupting durable to NaN
+  store.sync(Number.NaN)
+  await Promise.resolve()
+  equal(Number.isFinite(store.durable()), true, 'sync(NaN) never corrupts durable to NaN')
+  equal(store.durable(), 3)
+  equal(told, [1, 2, 3])
+
+  // Stale queued microtask checkpoint(4) after flush() already reached 5 must NOT regress durable from 5 to 4
+  const e4 = store.step((unit) => unit(() => store.put('d', 4)))
+  equal(e4, { kind: 'committed', commit: 4 })
+  store.sync(4)
+  const e5 = store.step((unit) => unit(() => store.put('e', 5)))
+  equal(e5, { kind: 'committed', commit: 5 })
+  store.flush()
+  equal(store.durable(), 5)
+  await Promise.resolve()
+  equal(store.durable(), 5, 'stale microtask checkpoint(4) must not regress durable below 5')
+  equal(told, [1, 2, 3, 5], 'stale microtask checkpoint(4) must not re-notify watch.durable(4)')
+
+  // Syncing at already-durable commit 5 must NOT emit a duplicate watch.durable(5) notification
+  store.sync(5)
+  await Promise.resolve()
+  equal(told, [1, 2, 3, 5], 'sync(5) when already durable at 5 emits no duplicate notification')
+
+  // Syncing past committed (999 > 5) clamps durable to committed 5 (never exceeds committed)
+  store.sync(999)
+  await Promise.resolve()
+  equal(store.durable(), 5, 'sync(999) clamps durable to committed 5')
+  equal(told, [1, 2, 3, 5], 'sync(999) emits no notification above committed 5')
+
+  // Closing the store while a sync() microtask is still queued is a clean no-op (never throws on closed db)
+  const store2 = sqliteStore()
+  const e6 = store2.step((unit) => unit(() => store2.put('f', 6)))
+  equal(e6, { kind: 'committed', commit: 1 })
+  store2.sync(1)
+  store2.close()
+  await Promise.resolve()
+})

@@ -1,7 +1,7 @@
 // What a test of a state uses: a clock moved by hand, a wait for a state to be some way, a guard that fails on a
 // defect, two systems joined as a backend and its window are, and runs of events drawn from a seed.
 
-import type { AnyEvent, Def, Unit } from '../contract/index.ts'
+import type { AnyEvent, Def } from '../contract/index.ts'
 import { answered, state, type Asks, type Read, type Shape, type State } from '../door/index.ts'
 import {
   CommitFailed,
@@ -343,12 +343,12 @@ interface StoreHarnessBase {
 }
 
 /**
- * One fresh store instance handed to a store conformance case: either a `Store` port or a `transact` unit wired
+ * One fresh store instance handed to a store conformance case: either a `Store` port or a `volatile` unit wired
  * through the runtime's built-in store.
  */
 export type StoreHarness =
-  | (StoreHarnessBase & { readonly store: Store; readonly transact?: undefined })
-  | (StoreHarnessBase & { readonly transact: Unit; readonly store?: undefined })
+  | (StoreHarnessBase & { readonly store: Store; readonly volatile?: undefined })
+  | (StoreHarnessBase & { readonly volatile: <T>(this: void, run: () => T) => T; readonly store?: undefined })
 
 export interface CheckStoreOptions {
   /** Creates a fresh store harness for one conformance case. */
@@ -432,7 +432,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
       })
     }
     return made({
-      transact: harness.transact,
+      volatile: harness.volatile,
       clock,
       ...(opts.onDefect === undefined ? {} : { onDefect: opts.onDefect }),
       ...(opts.onFault === undefined ? {} : { onFault: opts.onFault }),
@@ -490,6 +490,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
             },
             lost: (durable, why) => told.lost(durable, why),
           }),
+        ...(rawStore.sync === undefined ? {} : { sync: (upTo) => rawStore.sync!(upTo) }),
       },
       violation: () => (violations.length > 0 ? violations.join('; ') : undefined),
     }
@@ -610,6 +611,10 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
         assertThat(harness.store!.committed() === c0, 'committed() changed without a step')
       }
       await finish(sys.send(h, { type: 'PUT', value: 'a' }), harness, 'PUT', observed.violation)
+      if (sys.closed()) {
+        const closedViolation = observed.violation()
+        assertThat(closedViolation === undefined, closedViolation ?? '')
+      }
       const c1 = harness.store?.committed()
       if (c0 !== undefined && c1 !== undefined) {
         assertThat(Number.isFinite(c1), `committed() after writing step returned non-finite number (${String(c1)})`)
@@ -686,7 +691,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
 
   // 3. what a store calls durable never goes back
   await runCase('what a store calls durable never goes back', async (harness) => {
-    if (harness.store === undefined) return { skipped: 'transact harness has no Store.durable/watch port' }
+    if (harness.store === undefined) return { skipped: 'volatile harness has no Store.durable/watch port' }
     const rawStore = harness.store
     const { put, sync } = harness
     const defects: Defect[] = []
@@ -743,6 +748,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
           },
           lost: (durable, why) => told.lost(durable, why),
         }),
+      ...(rawStore.sync === undefined ? {} : { sync: (upTo) => rawStore.sync!(upTo) }),
     }
 
     const sys = openSystem(harness, { store: observedStore, onDefect: (d) => void defects.push(d) })
@@ -761,6 +767,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
         }),
       )
       checkRead('after start')
+      assertThat(regression === undefined, regression ?? '')
       for (let i = 1; i <= 3; i++) {
         await finish(
           sys.send(h, { type: 'PUT' }),
@@ -816,6 +823,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
                   },
                   lost: (durable, why) => told.lost(durable, why),
                 }),
+              ...(rawStore.sync === undefined ? {} : { sync: (upTo) => rawStore.sync!(upTo) }),
             }
       const sys = openSystem(harness, {
         ...(observedStore === undefined ? {} : { store: observedStore }),
@@ -907,6 +915,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
                 },
                 lost: (durable, why) => told.lost(durable, why),
               }),
+            ...(rawStore.sync === undefined ? {} : { sync: (upTo) => rawStore.sync!(upTo) }),
           }
     const sys = openSystem(harness, {
       ...(observedStore === undefined ? {} : { store: observedStore }),
@@ -953,6 +962,12 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
         }
         return reasons.length > 0 ? reasons.join('; ') : undefined
       })
+      if (stepViolations.length > 0) {
+        assertThat(false, `prefix equivalence violated: ${stepViolations.join('; ')}`)
+      }
+      if (maxToldDurable !== undefined && !Number.isFinite(maxToldDurable)) {
+        assertThat(false, `watch.durable() reported non-finite number before crash (${String(maxToldDurable)})`)
+      }
       assertThat(r1.ok && r1.value === 'k1', 'step 1 SAVE(k1) did not succeed')
       assertThat(peerKeys.length === 1 && peerKeys[0] === 'k1', `expected peer ['k1'], got [${peerKeys.join(', ')}]`)
       assertThat(defects.length === 0, `unexpected step 1 defects: ${defects.map((d) => d.message).join('; ')}`)
@@ -1118,6 +1133,8 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
       )
       await settleTurn()
       const violations: string[] = []
+      const postObserved = observed.violation()
+      if (postObserved !== undefined) violations.push(postObserved)
       if (get('h1') !== undefined) violations.push(`handler 1 row h1 survived mid-step crash: ${String(get('h1'))}`)
       if (get('h2') !== undefined) violations.push(`handler 2 row h2 survived mid-step crash: ${String(get('h2'))}`)
       if (!sys.closed()) violations.push('system closed after crash between handlers')
@@ -1206,6 +1223,8 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
         // (1) no step is written on top of the lost one, (2) nothing of the lost step leaves, (3) the system is closed.
         const step3 = sys.send(h, { type: 'WRITE', key: 'k3', value: 'v3' }).catch(() => {})
         const violations: string[] = []
+        const postObserved = observed.violation()
+        if (postObserved !== undefined) violations.push(postObserved)
         if (get('k3') !== undefined) {
           violations.push(`step 3 row k3 was written on top of lost commit: ${String(get('k3'))}`)
         }

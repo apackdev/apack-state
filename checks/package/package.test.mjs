@@ -2244,7 +2244,7 @@ test('what a store runs once a step has committed sends in its turn: after that 
   const sys = system({
     clock: manualClock(),
     // A store that, as a database does, runs what waited on a commit once the commit is made, still inside the step
-    transact: (run) => {
+    volatile: (run) => {
       const kept = run()
       for (const hook of hooks.splice(0)) hook()
       return kept

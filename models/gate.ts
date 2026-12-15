@@ -2,6 +2,7 @@
 import { define, prepared, type Def, type Kernel, type Outcome, type Output, type Unit } from '../contract/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
 import { host, type Store } from '../host/index.ts'
+import type { SyncAnswer } from '../sim/index.ts'
 import { every, type Model } from './kit.ts'
 import type { Left, Took, World } from './world.ts'
 
@@ -237,10 +238,15 @@ const replayDurable = (
     rows.set(key, value)
     dirty = true
   })
+  const stepTimes = kept.map(({ outputs }) => {
+    const logged = outputs.find((o) => o.kind === 'log')
+    return logged?.kind === 'log' ? logged.step.now : 0
+  })
+  let stepIdx = 0
   const h = host({
     kernel,
     store,
-    clock: { now: () => 0, after: () => () => {} },
+    clock: { now: () => stepTimes[stepIdx] ?? 0, after: () => () => {} },
     outside: {
       defect: ({ message }) => void defects.push(message),
       trace: (about, line) => void traces.push({ about, line }),
@@ -253,6 +259,7 @@ const replayDurable = (
   for (const { input } of kept) {
     if (input.kind === 'start') h.input({ ...input, state: refDef })
     else h.input(input)
+    stepIdx += 1
   }
   const shown = h.read('s')?.data['n'] as number | undefined
   h.close('reference replay done')
@@ -420,5 +427,146 @@ export const prefixEquivalence: Model['run'] = async (kernel) => {
   })
   ok(sawCrashMidStep > 0, 'explored crashes between two handlers of one step')
 
-  return betweenCommitAndSync + betweenHandlers
+  // 3. Every SyncAnswer kind (lost, throw, reject, never, late) preserves prefix equivalence against durable-on-return
+  const syncAnswers: readonly SyncAnswer[] = [
+    { kind: 'lost', why: 'sync lost' },
+    { kind: 'throw', error: new Error('sync threw') },
+    { kind: 'reject', error: new Error('sync rejected') },
+    { kind: 'never' },
+    { kind: 'late', afterMs: 1_500 },
+  ]
+  let bySyncAnswer = 0
+  for (const syncAnswer of syncAnswers) {
+    bySyncAnswer += await every(
+      kernel,
+      { watermark: true, syncAnswer, sync: { softMs: 1_000, hardMs: 3_000 } },
+      (w, schedule) => {
+        w.start('s', crashable(w.put))
+        schedule.does('user', ['puts', () => w.event('s', 'PUT')], ['multi', () => w.event('s', 'MULTI')])
+        schedule.does('asker', ['reads', () => w.ask('s', 'GET', 'reader')])
+        return () => {
+          const durableRows = new Map<string, unknown>()
+          for (const k of ['put:1', 'm1', 'm2']) {
+            const v = w.durableGet(k)
+            if (v !== undefined) durableRows.set(k, v)
+          }
+          const isHostCloseDefect = (m: string): boolean => m.startsWith('sync ') || m.startsWith('the store lost ')
+          const keptEnds = new Map<string, readonly Outcome[]>()
+          for (const [asker, outcomes] of w.ends) {
+            // Asks ended by close/loss/bound are how the run ended, not step outputs in the prefix
+            const stepOutcomes = outcomes.filter((o) => o.ok)
+            if (stepOutcomes.length > 0) keptEnds.set(asker, stepOutcomes)
+          }
+          assertPrefix(
+            kernel,
+            w.took,
+            w.left,
+            { durable: w.durable(), rows: durableRows },
+            {
+              defects: w.defects.filter((m) => !isHostCloseDefect(m)),
+              traces: w.traces,
+              ends: keptEnds,
+              shown: w.read('s')?.data['n'] as number | undefined,
+            },
+          )
+        }
+      },
+    )
+  }
+
+  return betweenCommitAndSync + betweenHandlers + bySyncAnswer
+}
+
+/**
+ * Invariant `left <= durable <= committed`, each only rising, plus host-asked sync counts under every schedule:
+ * - read-only step on durable commit: 0 syncs
+ * - read-only step on commit made beside the system: 1 sync
+ * - N writing steps arriving during one sync: at most 2 syncs
+ * - write-only step with no output while work is in flight: 0 syncs until output or quiescence
+ */
+export const watermarkOrder: Model['run'] = async (kernel) => {
+  let total = 0
+
+  // 1. `left <= durable <= committed`, each only rising, across writes, reads, and beside-system commits
+  total += await every(kernel, { watermark: true }, (w, schedule) => {
+    w.start('s', counter(w))
+    schedule.does('user', ['put 1', () => w.event('s', 'PUT')], ['put 2', () => w.event('s', 'PUT')])
+    schedule.does('pack', ['writes beside', () => void w.commitBeside('ext', 1)])
+    schedule.does('asker', ['reads', () => w.ask('s', 'GET', 'reader')])
+    let maxLeft = 0
+    let prevLeft = 0
+    let prevDurable = 0
+    let prevCommitted = 0
+    w.leaving(({ commit }) => {
+      ok(commit >= maxLeft, `left went back from ${maxLeft} to ${commit}`)
+      maxLeft = commit
+    })
+    w.always(() => {
+      const d = w.durable()
+      const c = w.commit()
+      ok(maxLeft >= prevLeft, `left decreased (${prevLeft} -> ${maxLeft})`)
+      ok(d >= prevDurable, `durable decreased (${prevDurable} -> ${d})`)
+      ok(c >= prevCommitted, `committed decreased (${prevCommitted} -> ${c})`)
+      ok(maxLeft <= d, `left (${maxLeft}) exceeded durable (${d})`)
+      ok(d <= c, `durable (${d}) exceeded committed (${c})`)
+      prevLeft = maxLeft
+      prevDurable = d
+      prevCommitted = c
+    })
+    return () => {
+      ok(w.idle(), 'at rest nothing is held')
+      ok(w.syncCount() >= 1 && w.syncCount() <= 3, `bounded host-asked syncs (got ${w.syncCount()})`)
+      const targets = w.syncTargets()
+      for (let i = 1; i < targets.length; i++) {
+        ok(targets[i]! > targets[i - 1]!, `sync targets strictly rise: [${targets.join(', ')}]`)
+      }
+    }
+  })
+
+  // 2. Write with no output asks for 0 syncs while work is in flight, and 1 at quiescence
+  let sawZeroWhileBusy = 0
+  total += await every(kernel, { watermark: true }, (w, schedule) => {
+    const writeOnly = define({
+      data: { started: false },
+      on: {
+        BEGIN: () => ({ data: { started: true } }),
+        WRITE_SILENT: () => {
+          w.put('silent', 1)
+        },
+      },
+      states: {
+        idle: { on: { GO: () => ({ at: 'working' }) } },
+        working: {
+          run: {
+            work: () => 'ok',
+            done: () => ({ at: 'idle' }),
+          },
+          on: {
+            WRITE_SILENT: () => {
+              w.put('silent', 1)
+            },
+          },
+        },
+      },
+      initial: 'idle',
+    })
+    w.start('s', writeOnly)
+    w.event('s', 'GO')
+    schedule.does('writer', [
+      'writes silently',
+      () => {
+        const syncsBefore = w.syncCount()
+        w.event('s', 'WRITE_SILENT')
+        if (!w.idle() && w.syncCount() === syncsBefore) sawZeroWhileBusy += 1
+      },
+    ])
+    return () => {
+      ok(w.idle(), 'quiescence synced the silent write and reached idle')
+      equal(w.durableGet('silent'), 1, 'silent write is durable at rest')
+      ok(w.syncCount() <= 2, `at most 2 syncs across GO + silent write + quiescence (got ${w.syncCount()})`)
+    }
+  })
+  ok(sawZeroWhileBusy > 0, 'silent write asked for 0 syncs while work was in flight')
+
+  return total
 }

@@ -921,7 +921,30 @@ export const CLAIMS = [
     says: 'For every schedule of syncs and every crash point, with the store coming back to R, every output that left came from a commit at or below R, and the outputs are an exact prefix of what a store durable on return gives on the same inputs taken in the same order for the steps that were kept.',
     from: 'held-at-the-edge RFC §5.5',
     needs: { model: 6, differential: 6, package: 6 },
-    open: 'the runtime built-in store over transact syncs later without a watermark (firing case in checks/package/store-conformance.test.mjs; closed by row 16)',
+  },
+  {
+    id: 'gate.watermark-order',
+    says: 'On a store with a watermark, `left <= durable <= committed` holds at every point while the gate is open, and each of the three numbers only rises; non-finite commit or durable values never release unsynced steps.',
+    from: 'held-at-the-edge RFC §5.5',
+    needs: { conformance: 6, model: 6, differential: 6 },
+  },
+  {
+    id: 'gate.host-asks-sync',
+    says: 'The host asks a watermark store for a sync (`Store.sync`) when the gate holds an output—at the end of a turn or after `turnSteps` steps (default 64) in a long turn—at quiescence, or on `stop()`, with at most one ask in flight and re-asking when a held output remains past the watermark; a write with no output asks for none until an output, quiescence or `stop()`, and a read-only step asks for one only when what it read (including a commit made beside the system) is not durable and uncovered by an in-flight wait.',
+    from: 'held-at-the-edge RFC §5.5',
+    needs: { model: 6, differential: 6, real: 6, package: 6 },
+  },
+  {
+    id: 'gate.sync-bounds',
+    says: 'Two two-tier stall bounds guard sync waits (configurable via runtime `sync` options: time since a sync was asked, soft 1,000 ms / hard 30,000 ms; held steps, soft 1,024 / hard 16,384; does not cover a synchronous `Store.step` blocking the JS thread): past a soft bound new asks from outside end `unavailable` naming the bound and a defect is raised while sends are still taken and a late sync still succeeds; past a hard bound or when `Store.sync` throws or rejects, the gate closes at once as a stop (never as a loss) with one defect; a program `stop()` asks for one last sync and waits no longer than the soft time.',
+    from: 'held-at-the-edge RFC §5.5',
+    needs: { differential: 6, package: 6, types: 6 },
+  },
+  {
+    id: 'host.step-ended-lost',
+    says: "A store’s `step` may end `{ kind: 'lost', durable, why }`; the host gives the gate `lost` at `durable` in the same turn (closing as a loss, not a stop), raises only the loss defect and not a failed-commit defect, ends open asks `lost`, rejects the step’s `send` with `CommitFailed` (`kind: 'lost'`), notifies `onClose` with a reason beginning `lost: `, and tells a failed `start`’s `taken(false)`.",
+    from: 'held-at-the-edge RFC §5.5',
+    needs: { differential: 6, package: 6 },
   },
 
   // ---- Drain and stop ----
@@ -1318,9 +1341,9 @@ export const CLAIMS = [
   },
   {
     id: 'package.transact-wraps-step',
-    says: 'Under `Options.transact`, one outer call of `transact` wraps each whole step and each handler runs in a nested call inside it, counting one commit per committed step that ran a handler. A handler that throws rolls back its own nested unit while leaving earlier handlers of the same step intact, matching the kernel’s configuration; where that nested rollback itself throws, the outer call is not committed and the step ends `unknown` rather than as a handler cleanly refused.',
-    from: 'held-at-the-edge RFC §5.1',
-    needs: { ...PACKAGE, real: 5 },
+    says: 'Under `Options.volatile` (which replaces `Options.transact`, now a compile error, declaring the runtime’s built-in store volatile), one outer call of `volatile` wraps each whole step and each handler runs in a nested call inside it, counting one commit per committed step that ran a handler. A handler that throws rolls back its own nested unit while leaving earlier handlers of the same step intact, matching the kernel’s configuration; where that nested rollback itself throws, the outer call is not committed and the step ends `unknown` rather than as a handler cleanly refused.',
+    from: 'held-at-the-edge RFC §5.1, §5.5',
+    needs: { ...PACKAGE, real: 5, types: 6 },
   },
   {
     id: 'package.peer-port',
