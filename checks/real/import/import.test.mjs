@@ -484,10 +484,18 @@ test('sqliteStore.sync(upTo) caps durable at asked upTo (not commit at resolve t
   equal(store.durable(), 1, 'sync(1) caps durable at 1 even though commit 2 landed before checkpoint ran')
   equal(told, [1])
 
+  // Calling sync(2) when commit 3 is already committed still caps at asked upTo=2 (never commit=3)
+  const e3 = store.step((unit) => unit(() => store.put('c', 3)))
+  equal(e3, { kind: 'committed', commit: 3 })
+  store.sync(2)
+  await Promise.resolve()
+  equal(store.durable(), 2, 'sync(2) while commit is already 3 caps durable at asked upTo=2')
+  equal(told, [1, 2])
+
   // Non-finite upTo falls back safely to finite commit rather than corrupting durable to NaN
   store.sync(Number.NaN)
   await Promise.resolve()
   equal(Number.isFinite(store.durable()), true, 'sync(NaN) never corrupts durable to NaN')
-  equal(store.durable(), 2)
-  equal(told, [1, 2])
+  equal(store.durable(), 3)
+  equal(told, [1, 2, 3])
 })

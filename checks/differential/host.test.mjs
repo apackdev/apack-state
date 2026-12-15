@@ -3453,6 +3453,67 @@ for (const [name, kernel] of kernels) {
       equal(syncTargets, [1], 'wantedSyncTarget asks sync(1) for LOUD and skips trailing SILENT commit 2')
       h.close('done')
     }
+
+    // 5h. Same turn launching work (kernel.idle === false, landing === 0 while launch is held in gate) + silent write skips silent commit 2
+    {
+      let commit = 0
+      const syncTargets = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => 0,
+          watch: () => () => {},
+          sync: (upTo) => {
+            syncTargets.push(upTo)
+          },
+        },
+        clock: manualClock(),
+      })
+      const st = define({
+        initial: 'idle',
+        data: {},
+        states: {
+          idle: {
+            on: {
+              ENTER_BUSY: () => {
+                commit += 1
+                return { at: 'busy' }
+              },
+            },
+          },
+          busy: {
+            run: { work: () => new Promise(() => {}), done: () => {} },
+            on: {
+              SILENT: () => {
+                commit += 1
+              },
+            },
+          },
+        },
+      })
+      h.start('s', st)
+      let startedBatch = false
+      h.subscribe(() => {
+        if (startedBatch) return
+        startedBatch = true
+        void h.send('s', { type: 'ENTER_BUSY' }) // commit 1: launches work -> kernel.idle === false, landing === 0 (launch held in gate)
+        void h.send('s', { type: 'SILENT' }) // commit 2: write-only (hasOutput === false)
+      })
+      h.start('trigger', define({ data: { go: false }, on: { GO: () => ({ data: { go: true } }) } }))
+      void h.send('trigger', { type: 'GO' })
+      equal(
+        syncTargets,
+        [1],
+        'kernel.idle(config) === false keeps quiescent false even while launch is still held in gate (landing === 0)',
+      )
+      h.close('done')
+    }
   })
 
   // holds: gate.sync-bounds
@@ -3722,7 +3783,14 @@ for (const [name, kernel] of kernels) {
         answers: { SAVE: () => (s.store.put('k', 1), 'ok') },
       })
       h.start('s', st)
-      const out = await h.ask('s', 'SAVE', {}).outcome
+      const asking = h.ask('s', 'SAVE', {})
+      // Synchronous throw closes immediately before any microtask; Promise rejection closes asynchronously on rejection turn
+      equal(
+        h.closed(),
+        mode === 'throw',
+        `sync ${mode}: closed synchronously before microtask === ${String(mode === 'throw')}`,
+      )
+      const out = await asking.outcome
       ok(h.closed(), `sync ${mode} closed host`)
       equal(out.ok, false)
       equal(out.failure.kind, 'unconfirmed', `sync ${mode} ends ask unconfirmed, never lost`)
@@ -4169,6 +4237,7 @@ for (const [name, kernel] of kernels) {
     ok(!defects[0].includes('step event commit'), 'no failed-commit defect emitted')
     equal(closed.length, 1)
     ok(closed[0].startsWith('lost: '), `onClose begins with "lost: " (got "${closed[0]}")`)
+    ok(closed[0].includes('epoch rolled back'), `onClose carries store loss reason (got "${closed[0]}")`)
 
     // StepEnded 'lost' passes ended.durable (not host's stale cached durable) to the gate so held steps <= ended.durable leave first
     {

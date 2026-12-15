@@ -428,7 +428,37 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     ok(!defects[0].includes('step event commit'))
     equal(closed.length, 1)
     ok(closed[0].startsWith('lost: '), `onClose begins with "lost: " (got "${closed[0]}")`)
+    ok(closed[0].includes('recovery dropped k2'), `onClose includes store loss reason (got "${closed[0]}")`)
     equal(s.store.get('k3'), undefined, 'nothing written on top of lost tail')
+  }
+
+  // 1c. syncAnswer: { kind: 'lost' } in flight + loseTail() before callback runs still notifies watch.lost via notifyTailLost
+  {
+    const { s, clock, flushQueued } = makeManualSim({ syncAnswer: { kind: 'lost', why: 'sync lost' } })
+    const defects = []
+    const closed = []
+    const sys = system({ store: s.store, clock, onDefect: (d) => void defects.push(d.message) })
+    sys.onClose((why) => void closed.push(why))
+    t.after(() => sys.close())
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (s.store.put(`k${data.n + 1}`, data.n + 1), { data: { n: data.n + 1 } }) },
+      }),
+    )
+    const p = sys.send(h, { type: 'PUT' })
+    s.store.loseTail('tail lost before sync callback ran')
+    equal(sys.closed(), false)
+    flushQueued()
+    await p
+    ok(sys.closed(), 'in-flight lost sync callback still calls notifyTailLost after loseTail()')
+    equal(defects.length, 1)
+    ok(defects[0].includes('tail lost before sync callback ran'))
+    equal(closed.length, 1)
+    ok(closed[0].startsWith('lost: ') && closed[0].includes('tail lost before sync callback ran'))
+    // Subsequent step() on lost store returns { kind: 'lost' } directly
+    equal(s.store.step(() => {}).kind, 'lost')
   }
 
   // 1b. In-flight sync resolving after loseTail (with no step 3) notifies watch.lost once and closes the host as lost

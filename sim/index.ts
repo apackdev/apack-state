@@ -331,9 +331,6 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
   const store: SimStore = {
     watermark,
     step: (run): StepEnded => {
-      if (tailLost !== undefined) {
-        return { kind: 'lost', durable: tailLost.durable, why: tailLost.why }
-      }
       if (lost) {
         return { kind: 'lost', durable, why: lostWhy }
       }
@@ -442,7 +439,12 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
       if (answer.kind === 'lost') {
         const why = answer.why ?? 'the store lost uncommitted rows'
         schedule.clock.after(0, () => {
-          if (crashed || lost) return
+          if (crashed) return
+          if (tailLost !== undefined) {
+            notifyTailLost()
+            return
+          }
+          if (lost) return
           lost = true
           lostWhy = why
           if (watermark) {
