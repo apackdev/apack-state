@@ -144,15 +144,17 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   }
 
   const handleSendFailure = (error: unknown, allowRevert: boolean): void => {
-    const beforeErrorRaw = toRaw(bound.state.value)
+    const beforeErrorSlice = readState(bound.state.value)
     if (onError !== undefined) {
       onError(error)
       if (!active) return
     }
     const afterErrorValue = bound.state.value
     const current = readState(afterErrorValue)
-    // If `onError` synchronously moved state ahead of `lastStateSlice`, let `stopState` drive the router.
-    if (!Object.is(toRaw(afterErrorValue), beforeErrorRaw) && !same(current, lastStateSlice)) return
+    // If `onError` synchronously changed the projected slice away from both its pre-error value and `lastStateSlice`,
+    // `stopState` is guaranteed to fire (even under per-field tracking) and drive the router. An unrelated field
+    // update (which leaves `readState` unchanged) will not trigger `stopState`, so we reconcile the route here.
+    if (!same(current, beforeErrorSlice) && !same(current, lastStateSlice)) return
     lastStateSlice = current
     const routeSlice = readRoute(router.currentRoute.value)
     lastRouteSlice = routeSlice
@@ -167,20 +169,24 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     const afterValue = bound.state.value
     const afterRaw = toRaw(afterValue)
     const after = readState(afterValue)
-    // - Accepted `next` (`same(after, next)`): advance `lastStateSlice`.
-    // - Ignored/refused/stopped (`Object.is(afterRaw, beforeRaw)`): keep `lastStateSlice` unpoisoned.
-    // - Normalized (`!same(after, next)` with `!Object.is(afterRaw, beforeRaw)`, whether `after` matches the
-    //   previous slice like `list -> notFound` or differs like `detail -> notFound`): advance `lastStateSlice`
-    //   and reconcile the URL directly (defaulting to `'replace'`), bounded to 1 step via `allowNormalize`.
-    if (same(after, next)) {
-      lastStateSlice = after
-    } else if (!Object.is(afterRaw, beforeRaw)) {
-      lastStateSlice = after
-      if (allowNormalize) {
-        const routeSlice = readRoute(router.currentRoute.value)
-        lastRouteSlice = routeSlice
-        if (!same(after, routeSlice)) {
+    const prevStateSlice = lastStateSlice
+    // Always sync `lastStateSlice` to the actual committed state slice `after` (never the rejected route slice `next`),
+    // so an earlier commit whose `stopState` was deferred during `pendingSend` never leaves `lastStateSlice` stale.
+    lastStateSlice = after
+    // - Accepted `next` (`same(after, next)`): nothing to reconcile.
+    // - Ignored/refused/stopped (`Object.is(afterRaw, beforeRaw)`): do not fight the router.
+    // - Normalized or superseded by a concurrent state commit (`!same(after, next)` with `!Object.is(afterRaw, beforeRaw)`):
+    //   reconcile the URL directly (defaulting to `'replace'` when `allowNormalize` is true; if `allowNormalize` is
+    //   false after an aborted normalization, still drive the router when state moved to a new slice away from
+    //   `prevStateSlice` so a user-initiated move behind a watermark is never swallowed).
+    if (!same(after, next) && !Object.is(afterRaw, beforeRaw)) {
+      const routeSlice = readRoute(router.currentRoute.value)
+      lastRouteSlice = routeSlice
+      if (!same(after, routeSlice)) {
+        if (allowNormalize) {
           void syncToRouter(after, mode?.(after, routeSlice, afterValue) !== 'push', 'apply-no-normalize')
+        } else if (!same(after, prevStateSlice)) {
+          void syncToRouter(after, mode?.(after, routeSlice, afterValue) === 'replace', 'apply')
         }
       }
     }
@@ -194,7 +200,8 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     try {
       sent = bound.send(event)
     } catch (error) {
-      if (pendingSend === token) pendingSend = undefined
+      if (pendingSend !== token) return
+      pendingSend = undefined
       handleSendFailure(error, allowNormalize)
       return
     }
@@ -212,7 +219,7 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     finishRouteSend(token, next, beforeRaw, allowNormalize)
   }
 
-  // 1. State -> route (registered first so same-tick state intent runs ahead of route watcher).
+  // 1. State -> route.
   // Wrap in a fresh 1-tuple so Vue never swallows a same-tick `A -> B -> A` round-trip on primitive or cached slices
   // behind `lastStateSlice`'s back; `same(next, lastStateSlice)` below performs the exact deduplication.
   const stopState = watch(
@@ -240,11 +247,13 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
       lastRouteSlice = next
       if (same(next, prevRoute)) return
       const current = readState(bound.state.value)
-      // When no route-driven send is in flight, skip both already-matching routes and echoes of our own
-      // committed `lastStateSlice` (so an echo never clobbers a newer unflushed state intent).
+      // When no route-driven send is in flight, skip already-matching routes, echoes of our own committed
+      // `lastStateSlice`, and routes when state already has an unflushed change (`!same(current, lastStateSlice)`)
+      // queued for `stopState` (Vue 3.5 flushes same-component / standalone watchers in queue-insertion order, so
+      // `stopRoute` can run before `stopState` when a route mutates before a later same-tick state move).
       // While a route-driven send IS in flight (e.g. awaiting a watermark commit), a back/re-navigation to
       // `current` or `lastStateSlice` must supersede the in-flight send instead of being dropped.
-      if (pendingSend === undefined && (same(next, current) || same(next, lastStateSlice))) return
+      if (pendingSend === undefined && (same(next, current) || !same(current, lastStateSlice))) return
       pendingNav = undefined
       applyRoute(next)
     },
