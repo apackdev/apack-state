@@ -99,6 +99,11 @@ test('package system: host-asked sync counts, commitBeside read, method this-bin
   equal(s.store.syncCount(), 3, 'second sync asked for commit 4 after sync(2) answered')
   equal(s.store.syncTargets(), [1, 2, 4])
   equal(sys.read(h)?.data.n, 3)
+
+  // Calling sim().store.sync(upTo) with upTo > commit clamps durable to commit (never exceeds committed)
+  s.store.sync(999)
+  flushQueued()
+  equal(s.store.durableCount(), 4, 'sim store clamps sync(999) to committed 4')
 })
 
 // holds: gate.sync-bounds

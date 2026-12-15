@@ -3514,6 +3514,56 @@ for (const [name, kernel] of kernels) {
       )
       h.close('done')
     }
+
+    // 5i. While stop() is active (stopping === true) and a hold release is still landing (quiescent === false),
+    //     a silent write still forces maybeAskSync(true) immediately
+    {
+      let commit = 0
+      const syncTargets = []
+      let finishRelease
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => 0,
+          watch: () => () => {},
+          sync: (upTo) => {
+            syncTargets.push(upTo)
+          },
+        },
+        clock: manualClock(),
+        calls: (what, _id, job, landed) => {
+          if (what === 'release') {
+            finishRelease = () => landed({ ok: true, value: job() })
+            return
+          }
+          landed({ ok: true, value: job() })
+        },
+      })
+      h.start('s1', define({ data: {}, holds: { h1: { acquire: () => 'r', release: () => {} } } }))
+      // stop() stops s1 (commit 0 <= durable 0), starts async release (landing === 1, quiescent === false), and sets stopping = true
+      void h.stop()
+      ok(finishRelease !== undefined, 's1 release is landing while stop() is active')
+      h.start(
+        's2',
+        define({
+          data: {},
+          on: {
+            SILENT: () => {
+              commit += 1
+            },
+          },
+        }),
+      )
+      void h.send('s2', { type: 'SILENT' })
+      equal(syncTargets, [1], 'stopping === true forces sync(1) on write-only step even while quiescent is false')
+      h.close('done')
+    }
   })
 
   // holds: gate.sync-bounds
@@ -4188,6 +4238,59 @@ for (const [name, kernel] of kernels) {
       await stop2
       ok(h.closed(), 'overlapping second stop() still timed out at softMs')
     }
+
+    // 5c. Out-of-order watch.durable(lower) does NOT regress host's cached durable watermark, so a later sync rejection
+    //     closes as stop (unconfirmed, never false loss)
+    {
+      let commit = 0
+      let durable = 0
+      let told
+      let syncCalls = 0
+      const defects = []
+      const closed = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit: ++commit }
+          },
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: () => {
+            syncCalls += 1
+            if (syncCalls === 2) return Promise.reject(new Error('second sync rejected'))
+          },
+        },
+        clock: manualClock(),
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      h.onClose((why) => void closed.push(why))
+      const st = define({
+        data: {},
+        answers: { SAVE: () => 'ok' },
+      })
+      h.start('s', st) // commit 1 -> sync 1
+      durable = 1
+      told.durable(1)
+      equal(h.read('s')?.at, '', 'commit 1 left')
+      // Out-of-order stale watch.durable(0) arrives after durable=1
+      told.durable(0)
+      // Step 2 sync rejects -> must close as stop (unconfirmed), NEVER a false loss from regressed durable
+      const a2 = h.ask('s', 'SAVE', {})
+      const out2 = await a2.outcome
+      ok(h.closed(), 'sync rejection closed host')
+      equal(out2.ok, false)
+      equal(out2.failure.kind, 'unconfirmed', 'out-of-order durable(0) must not turn later stop into false loss')
+      equal(defects.length, 1, 'only the sync failure defect is raised, no spurious loss defect')
+      equal(closed.length, 1)
+      ok(!closed[0].startsWith('lost: '), `expected stop close, got: ${closed[0]}`)
+    }
   })
 
   // holds: host.step-ended-lost
@@ -4319,5 +4422,110 @@ for (const [name, kernel] of kernels) {
       (err) => err instanceof CommitFailed && err.kind === 'unknown',
     )
     equal(h3.read('s'), undefined, 'non-finite ended.durable released no held step')
+
+    // close() when store.durable() regressed below what already left halts with onClose starting "lost: "
+    {
+      let commit = 0
+      let durable = 0
+      let told
+      const closedRegress = []
+      const hRegress = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((f) => f()), { kind: 'committed', commit: ++commit }),
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: () => {},
+        },
+        clock,
+        outside: { defect: () => {} },
+      })
+      hRegress.onClose((why) => void closedRegress.push(why))
+      hRegress.start('s', st) // commit 1
+      durable = 1
+      told.durable(1)
+      equal(hRegress.read('s')?.data.n, 0, 'commit 1 left')
+      // Now store.durable() regresses to 0 when close() inspects it -> gate turns stop into halt
+      durable = 0
+      hRegress.close('closing after regression')
+      ok(hRegress.closed())
+      equal(closedRegress.length, 1)
+      ok(
+        closedRegress[0].startsWith('lost: '),
+        `stop-induced halt must prefix onClose with "lost: " (got "${closedRegress[0]}")`,
+      )
+    }
+
+    // Hostile error reasons (Error whose .message getter throws, null-prototype object, revoked Proxy)
+    // in Store.sync throw and StepEnded 'lost' close cleanly via safeReason without throwing out of turn()
+    const throwingMessageErr = new Error('hidden')
+    Object.defineProperty(throwingMessageErr, 'message', {
+      get() {
+        throw new Error('message getter blew up')
+      },
+    })
+    const nullProtoReason = Object.create(null)
+    const { proxy: revokedReason, revoke } = Proxy.revocable({}, {})
+    revoke()
+    for (const hostile of [throwingMessageErr, nullProtoReason, revokedReason]) {
+      // Through Store.sync throw
+      {
+        let c = 0
+        const defs = []
+        const hh = host({
+          kernel,
+          store: {
+            watermark: true,
+            step: (run) => (run((f) => f()), { kind: 'committed', commit: ++c }),
+            committed: () => c,
+            durable: () => 0,
+            watch: () => () => {},
+            sync: () => {
+              throw hostile
+            },
+          },
+          clock,
+          outside: { defect: (d) => void defs.push(d.message) },
+        })
+        hh.start('s', st)
+        ok(hh.closed(), 'hostile Store.sync throw closed host cleanly without throwing')
+        equal(defs.length, 1)
+      }
+      // Through StepEnded 'lost'
+      {
+        let c = 0
+        const defs = []
+        const hh = host({
+          kernel,
+          store: {
+            watermark: true,
+            step: (run) => {
+              if (c === 0) {
+                run((f) => f())
+                return { kind: 'committed', commit: ++c }
+              }
+              return { kind: 'lost', durable: 0, why: hostile }
+            },
+            committed: () => c,
+            durable: () => 0,
+            watch: () => () => {},
+          },
+          clock,
+          outside: { defect: (d) => void defs.push(d.message) },
+        })
+        hh.start('s', st)
+        await rejects(
+          () => hh.send('s', { type: 'PUT' }),
+          (err) => err instanceof CommitFailed && err.kind === 'lost' && err.cause === hostile,
+        )
+        ok(hh.closed(), 'hostile StepEnded lost reason closed host cleanly without throwing')
+        equal(defs.length, 1)
+      }
+    }
   })
 }
