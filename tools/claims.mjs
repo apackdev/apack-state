@@ -1400,6 +1400,12 @@ export const CLAIMS = [
     from: 'held-at-the-edge RFC §8, item 1; execution plan, row 13',
     needs: { ...PACKAGE, ...PACKAGE_TYPES },
   },
+  {
+    id: 'package.vue-router-sync',
+    says: 'Bidirectional route sync (`@apackdev/state/vue-router`) reconciles a reactive router with a bound state without importing `vue-router` at run time, requiring a `vue-router` peer, or altering the state’s definition: it awaits the promise `Bound.send` returns so a host that commits later converges once its commit becomes durable, puts the route back to what the state says when a route-driven commit fails, detects route-driven state changes through the underlying snapshot identity (`toRaw`) even when per-field tracking keeps `bound.state.value` identical, calls every spec callback unbound (`this: void`), supersedes stale navigations and sends, and stops cleanly on `stop()` or scope disposal.',
+    from: 'held-at-the-edge RFC §7; execution plan, row 14',
+    needs: { ...PACKAGE, ...PACKAGE_TYPES },
+  },
 
   // ---- Decided as the direction, and not yet as part of the first build ----
   {
