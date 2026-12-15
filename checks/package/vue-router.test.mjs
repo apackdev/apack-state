@@ -5458,4 +5458,148 @@ test('R10 regressions: already-stopped EffectScope, mount-time equal throw clean
     strictEqual(toEvents, 0, '3d: stop() inside equal must not call toEvent')
     strictEqual(sends, 0, '3d: stop() inside equal must not call bound.send')
   }
+
+  // 4a (M99): standalone stop() cancels stopState independently (zero post-stop readState/mode calls).
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    let readStates = 0
+    let modeCalls = 0
+    const stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => void (cur.value = to),
+        replace: async (to) => void (cur.value = to),
+      },
+      { state, send: (v) => void (state.value = v) },
+      {
+        readRoute: (x) => x,
+        readState: (x) => {
+          readStates++
+          return x
+        },
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+        mode: () => {
+          modeCalls++
+          return 'push'
+        },
+      },
+    )
+    stop()
+    const readStatesAfterStop = readStates
+    state.value = 'b'
+    await nextTick()
+    strictEqual(readStates, readStatesAfterStop, 'M99: stop() must cancel stopState watcher so readState does not run')
+    strictEqual(modeCalls, 0, 'M99: stop() must cancel stopState watcher so mode does not run')
+  }
+
+  // 4b (M36): stop() inside handleSendFailure onError exits immediately without running readState/readRoute/mode.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    let stopped = false
+    let postStopReads = 0
+    let postStopModes = 0
+    let stop
+    stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => void (cur.value = to),
+        replace: async (to) => void (cur.value = to),
+      },
+      { state, send: () => Promise.reject(new Error('fail')) },
+      {
+        readRoute: (x) => {
+          if (stopped) postStopReads++
+          return x
+        },
+        readState: (x) => {
+          if (stopped) postStopReads++
+          return x
+        },
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+        mode: () => {
+          if (stopped) postStopModes++
+          return 'replace'
+        },
+        onError: () => {
+          stopped = true
+          stop()
+        },
+      },
+    )
+    cur.value = 'b'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    strictEqual(stopped, true)
+    strictEqual(postStopReads, 0, 'M36: handleSendFailure must return immediately after onError calls stop()')
+    strictEqual(postStopModes, 0, 'M36: handleSendFailure must not call mode after onError calls stop()')
+  }
+
+  // 4c (M21): stop() inside syncToRouter onError exits immediately without running post-stop readState/readRoute.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    let stopped = false
+    let postStopReads = 0
+    let stop
+    stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: () => Promise.reject(new Error('nav fail')),
+        replace: async (to) => void (cur.value = to),
+      },
+      { state, send: (v) => void (state.value = v) },
+      {
+        readRoute: (x) => {
+          if (stopped) postStopReads++
+          return x
+        },
+        readState: (x) => {
+          if (stopped) postStopReads++
+          return x
+        },
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+        onError: () => {
+          stopped = true
+          stop()
+        },
+      },
+    )
+    state.value = 'b'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    strictEqual(stopped, true)
+    strictEqual(postStopReads, 0, 'M21: syncToRouter must return immediately after onError calls stop()')
+  }
+
+  // 4d (B03): sameArray distinguishes [undefined] from [] (a.length > b.length with trailing undefined).
+  {
+    const cur = shallowRef([])
+    const state = shallowRef([])
+    let navs = 0
+    const stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => {
+          navs++
+          cur.value = to
+        },
+        replace: async (to) => {
+          navs++
+          cur.value = to
+        },
+      },
+      { state, send: (v) => void (state.value = v) },
+      { readRoute: (x) => x, readState: (x) => x, toEvent: (x) => x, toLocation: (x) => x },
+    )
+    state.value = [undefined]
+    await nextTick()
+    strictEqual(navs, 1, 'B03: [undefined] vs [] must compare unequal in sameArray')
+    strictEqual(cur.value.length, 1)
+    stop()
+  }
 })
