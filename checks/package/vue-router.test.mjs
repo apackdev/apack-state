@@ -2060,12 +2060,16 @@ test('R1 regressions: same-tick route+state order, watermark partial-flush lock,
     await nextTick()
     strictEqual(bound.state.value.at, 'notFound')
 
-    // User now sends OPEN('t-77', 'diff') before that allowNormalize=false send syncs.
+    // User now sends OPEN('t-77', 'diff') before that allowNormalize=false send syncs: must push (not replace).
+    const pushesBeforeUserMove = fake.counts.pushes
+    const replacesBeforeUserMove = fake.counts.replaces
     void bound.send({ type: 'OPEN', id: 't-77', panel: 'diff' })
     ctrl.flushSync()
     await flushMicrotasks(sys)
     strictEqual(bound.state.value.data.selectedId, 't-77')
     deepStrictEqual(fake.readFakeSlice(fake.router.currentRoute.value), { id: 't-77', panel: 'diff' })
+    strictEqual(fake.counts.pushes, pushesBeforeUserMove + 1, 'user OPEN during allowNormalize=false must push')
+    strictEqual(fake.counts.replaces, replacesBeforeUserMove, 'user OPEN during allowNormalize=false must not replace')
 
     stop()
     scope.stop()
@@ -2360,5 +2364,602 @@ test('watermark interleaving fuzz: 300 seeded random sequences with partial/full
     ctrl.flushSync()
     await stopping
     sys.close()
+  }
+})
+
+// holds: package.vue-router-sync
+test('R2 regressions: real vue-router 4 guard redirects on normalization/rollback, allowRevert=false user/onError moves, same-tick external route precedence, sync toEvent throw superseding, and shallowEqual/pendingNav mutants', async (t) => {
+  const Stub = defineComponent({ setup: () => () => h('div') })
+  const missingPrefixSurface = state()({
+    data: { selectedId: given, missingId: null },
+    initial: ({ selectedId }) => (selectedId ? 'detail' : 'list'),
+    on: {
+      ROUTE_SYNCED: ({ id }) =>
+        id?.startsWith('missing') || id?.startsWith('bad')
+          ? { at: 'notFound', data: { selectedId: null, missingId: id } }
+          : { at: id ? 'detail' : 'list', data: { selectedId: id, missingId: null } },
+    },
+    states: { list: {}, detail: {}, notFound: {} },
+  })
+
+  // 1a. Real vue-router 4 dynamic `beforeEach` redirect during normalization terminates in 1 step (no infinite loop).
+  {
+    const { sys } = makeWatchedSystem(t)
+    const hdl = sys.start('threads', missingPrefixSurface, { selectedId: null })
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { name: 'list', path: '/threads', component: Stub },
+        { name: 'detail', path: '/threads/:id', component: Stub },
+      ],
+    })
+    let redirects = 0
+    let enableRedirect = false
+    router.beforeEach((to) => {
+      if (enableRedirect && to.name === 'list' && redirects < 10) {
+        redirects++
+        return { name: 'detail', params: { id: `missing-${redirects}` } }
+      }
+      return true
+    })
+    await router.push('/threads')
+    await router.isReady()
+    let replaces = 0
+    const origReplace = router.replace.bind(router)
+    router.replace = (to) => {
+      replaces++
+      return origReplace(to)
+    }
+
+    const binding = vueBinding()
+    const app = createApp({ render: () => null })
+    app.use(router)
+    binding.provide(app, sys)
+    const scope = effectScope()
+    const bound = scope.run(() => app.runWithContext(() => binding.useState('threads')))
+    let sends = 0
+    const stop = scope.run(() =>
+      useRouteSync(router, bound, {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v.data.selectedId,
+        toEvent: (id) => {
+          sends++
+          return { type: 'ROUTE_SYNCED', id }
+        },
+        toLocation: (id) => (id ? { name: 'detail', params: { id } } : { name: 'list' }),
+      }),
+    )
+    await flushMicrotasks(sys)
+
+    // Trigger initial missing route -> normalizes -> replace('/threads') -> redirected to 'missing-1' -> stops in 1 step!
+    enableRedirect = true
+    await router.push('/threads/missing-0')
+    await flushMicrotasks(sys)
+    strictEqual(replaces, 1, `dynamic redirect normalization must end in 1 replace, got ${replaces}`)
+    strictEqual(redirects, 1, `dynamic redirect normalization must redirect once, got ${redirects}`)
+    strictEqual(sends, 2, `must send missing-0 and redirected missing-1 only, got ${sends}`)
+    strictEqual(bound.state.value.at, 'notFound')
+    strictEqual(bound.state.value.data.missingId, 'missing-1')
+
+    stop()
+    scope.stop()
+    await sys.stop(hdl)
+  }
+
+  // 1b. Real vue-router 4 `beforeEach` redirect during Row 1 CommitFailed rollback never re-sends to the failed store.
+  {
+    const ctrl = makeControllableStore({ watermark: false })
+    const sys = system({ store: ctrl.store, clock: manualClock(), onDefect: () => {} })
+    t.after(() => sys.close())
+    sys.start('threads', threadsSurface, { selectedId: 't-1', panel: 'chat' })
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { name: 'list', path: '/threads', component: Stub },
+        { name: 'detail', path: '/threads/:id', component: Stub },
+        { name: 'login', path: '/login', component: Stub },
+      ],
+    })
+    let redirectBackToLogin = false
+    router.beforeEach((to) => {
+      if (redirectBackToLogin && to.params.id === 't-1') {
+        redirectBackToLogin = false
+        return { name: 'login' }
+      }
+      return true
+    })
+    await router.push('/threads/t-1')
+    await router.isReady()
+
+    const binding = vueBinding()
+    const app = createApp({ render: () => null })
+    app.use(router)
+    binding.provide(app, sys)
+    const scope = effectScope()
+    const bound = scope.run(() => app.runWithContext(() => binding.useState('threads')))
+    const toEvents = []
+    const stop = scope.run(() =>
+      useRouteSync(router, bound, {
+        readRoute: (r) => ({ id: r.name === 'login' ? 'login' : readSingle(r.params.id), panel: 'chat' }),
+        readState: (v) => ({ id: v.data.selectedId, panel: v.data.panel }),
+        toEvent: ({ id, panel }) => {
+          toEvents.push(id)
+          return { type: 'ROUTE_SYNCED', id, panel }
+        },
+        toLocation: ({ id }) => (id ? { name: 'detail', params: { id } } : { name: 'list' }),
+      }),
+    )
+    await flushMicrotasks(sys)
+
+    ctrl.failNext({ kind: 'aborted', why: new Error('disk full') })
+    redirectBackToLogin = true
+    await router.push('/threads/t-2')
+    await flushMicrotasks(sys)
+    deepStrictEqual(toEvents, ['t-2'], 'rollback guard redirect must not re-send to failed store')
+    strictEqual(router.currentRoute.value.name, 'login')
+
+    stop()
+    scope.stop()
+  }
+
+  // 2a. Probe B1: watermark store + allowRevert=false + user OPEN('t-77') lands before send rejects -> pushes 't-77'.
+  {
+    const ctrl = makeControllableStore({ watermark: true, syncsLater: true })
+    const sys = system({ store: ctrl.store, clock: manualClock(), onDefect: () => {} })
+    t.after(() => sys.close())
+    sys.start('threads', threadsSurface, { selectedId: null, panel: 'chat' })
+    ctrl.flushSync()
+    await sys.settled()
+
+    const fake = makeFakeRouter({ id: null, panel: 'chat' })
+    const binding = vueBinding()
+    const app = createApp({ render: () => null })
+    binding.provide(app, sys)
+    const scope = effectScope()
+    const realBound = scope.run(() => app.runWithContext(() => binding.useState('threads')))
+    let rejectNext = false
+    let rejectHandle
+    const wrappedBound = {
+      state: realBound.state,
+      send: (ev) => {
+        if (rejectNext) {
+          rejectNext = false
+          return new Promise((_res, rej) => {
+            rejectHandle = rej
+          })
+        }
+        return realBound.send(ev)
+      },
+    }
+    const stop = scope.run(() =>
+      useRouteSync(fake.router, wrappedBound, {
+        readRoute: fake.readFakeSlice,
+        readState: (v) => ({ id: v.data.selectedId, panel: v.data.panel }),
+        toEvent: ({ id, panel }) => ({ type: 'ROUTE_SYNCED', id, panel }),
+        toLocation: (s) => s,
+      }),
+    )
+    await flushMicrotasks(sys)
+
+    // First: abort normalization so applyRoute('missing', false) runs and returns a pending promise we will reject.
+    fake.setNextDecision({ kind: 'abort' })
+    fake.setRoute({ id: 'missing', panel: 'chat' })
+    await nextTick()
+    rejectNext = true
+    ctrl.flushSync()
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    ok(rejectHandle !== undefined, 'expected allowRevert=false send to be pending')
+
+    // User sends OPEN('t-77', 'diff') and it publishes while allowRevert=false send is pending; then send rejects.
+    const pushesBefore = fake.counts.pushes
+    const replacesBefore = fake.counts.replaces
+    void realBound.send({ type: 'OPEN', id: 't-77', panel: 'diff' })
+    ctrl.flushSync()
+    await nextTick()
+    rejectHandle(new Error('aborted-norm send rejected'))
+    await flushMicrotasks(sys)
+    deepStrictEqual(fake.readFakeSlice(fake.router.currentRoute.value), { id: 't-77', panel: 'diff' })
+    strictEqual(fake.counts.pushes, pushesBefore + 1)
+    strictEqual(fake.counts.replaces, replacesBefore)
+
+    stop()
+    scope.stop()
+  }
+
+  // 2b. Probe B2 + M19 + M21 + M23:
+  //     - allowRevert=false rejection with unchanged slice does NOT revert (kills M23).
+  //     - allowRevert=false + earlier commit a -> b + onError moving b -> a (=== lastStateSlice) pushes 'a' (kills M19 + Finding 2).
+  //     - After handleSendFailure reconciles earlier commit t-1 -> t-landed, moving state back to t-1 drives router (kills M21).
+  {
+    const fake = makeFakeRouter({ id: null, panel: 'chat' })
+    const stateRef = ref({ id: null, note: 'init' })
+    let mode = 'norm'
+    let rejectPending
+    let onErrorCb
+    const stop = useRouteSync(
+      fake.router,
+      {
+        state: stateRef,
+        send: (id) => {
+          if (mode === 'norm') {
+            mode = 'pendingReject'
+            stateRef.value = { id: null, note: `notFound:${id}` }
+            return Promise.resolve()
+          }
+          if (mode === 'pendingReject') {
+            mode = 'normal'
+            return new Promise((_res, rej) => {
+              rejectPending = rej
+            })
+          }
+          stateRef.value = { id, note: 'ok' }
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v.id,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+        onError: () => onErrorCb?.(),
+      },
+    )
+
+    // M23: allowRevert=false rejection with no state change must NOT replace route again.
+    fake.setNextDecision({ kind: 'abort' })
+    fake.setRoute({ id: 'missing', panel: 'chat' })
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    const replacesBeforeRej = fake.counts.replaces
+    const pushesBeforeRej = fake.counts.pushes
+    rejectPending(new Error('reject with allowRevert=false'))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    strictEqual(fake.counts.replaces, replacesBeforeRej, 'allowRevert=false must not revert unchanged state')
+    strictEqual(fake.counts.pushes, pushesBeforeRej)
+
+    // Probe B2 + M19: allowRevert=false + earlier commit null -> 'b' + onError recovers 'b' -> null (=== lastStateSlice).
+    fake.setRoute({ id: 'a', panel: 'chat' })
+    await nextTick()
+    strictEqual(stateRef.value.id, 'a')
+    mode = 'norm'
+    stateRef.value = { id: 'a', note: 'reset' }
+    fake.setNextDecision({ kind: 'abort' })
+    fake.setRoute({ id: 'missing-2', panel: 'chat' })
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    // After normalization `lastStateSlice` is `null`. Earlier commit moves state `null -> 'b'` while
+    // allowRevert=false send is pending; onError moves `'b' -> null` (back to `lastStateSlice`).
+    stateRef.value = { id: 'b', note: 'mid' }
+    await nextTick()
+    const pushesBeforeB2 = fake.counts.pushes
+    const replacesBeforeB2 = fake.counts.replaces
+    onErrorCb = () => {
+      onErrorCb = undefined
+      stateRef.value = { id: null, note: 'recovered' }
+    }
+    rejectPending(new Error('reject B2'))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(fake.readFakeSlice(fake.router.currentRoute.value).id, null)
+    strictEqual(fake.counts.pushes, pushesBeforeB2 + 1, 'onError recovery back to lastStateSlice must push')
+    strictEqual(fake.counts.replaces, replacesBeforeB2)
+    stop()
+
+    // M21: after handleSendFailure reconciles earlier commit 'a' -> 'b', moving state back 'b' -> 'a' updates route!
+    const fake21 = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const state21 = ref('a')
+    let rej21
+    const stop21 = useRouteSync(
+      fake21.router,
+      {
+        state: state21,
+        send: () =>
+          new Promise((_res, rej) => {
+            rej21 = rej
+          }),
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+      },
+    )
+    fake21.setRoute({ id: 'doomed', panel: 'chat' })
+    await nextTick()
+    state21.value = 'b'
+    await nextTick()
+    rej21(new Error('fail'))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(fake21.readFakeSlice(fake21.router.currentRoute.value).id, 'b')
+    state21.value = 'a'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(fake21.readFakeSlice(fake21.router.currentRoute.value).id, 'a', 'M21: move back to a must sync route')
+    stop21()
+  }
+
+  // 3. Probes 9A-1 & 9A-2: same-tick external route arriving right as finishRouteSend / handleSendFailure runs wins.
+  {
+    // 9A-1 (finishRouteSend)
+    const fake1 = makeFakeRouter({ id: 't-1', panel: 'chat' })
+    const state1 = ref({ id: 't-1', at: 'detail' })
+    let resolve1
+    let sendCalls1 = 0
+    const stop1 = useRouteSync(
+      fake1.router,
+      {
+        state: state1,
+        send: (id) => {
+          sendCalls1++
+          if (sendCalls1 === 1) {
+            state1.value = { id: null, at: 'notFound' }
+            return new Promise((res) => {
+              resolve1 = res
+            })
+          }
+          state1.value = { id, at: 'detail' }
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v.id,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+      },
+    )
+    fake1.setRoute({ id: 'missing', panel: 'chat' })
+    await nextTick()
+    resolve1()
+    fake1.setRoute({ id: 't-99', panel: 'chat' })
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(state1.value.id, 't-99', '9A-1: external t-99 must win over stale normalization')
+    strictEqual(fake1.readFakeSlice(fake1.router.currentRoute.value).id, 't-99')
+    strictEqual(sendCalls1, 2)
+    stop1()
+
+    // 9A-2 (handleSendFailure)
+    const fake2 = makeFakeRouter({ id: 't-1', panel: 'chat' })
+    const state2 = ref('t-1')
+    let reject2
+    let sendCalls2 = 0
+    const stop2 = useRouteSync(
+      fake2.router,
+      {
+        state: state2,
+        send: (id) => {
+          sendCalls2++
+          if (sendCalls2 === 1) {
+            return new Promise((_res, rej) => {
+              reject2 = rej
+            })
+          }
+          state2.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+      },
+    )
+    fake2.setRoute({ id: 't-doomed', panel: 'chat' })
+    await nextTick()
+    reject2(new Error('doomed commit'))
+    fake2.setRoute({ id: 't-99', panel: 'chat' })
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(state2.value, 't-99', '9A-2: external t-99 must win over stale commit-failure revert')
+    strictEqual(fake2.readFakeSlice(fake2.router.currentRoute.value).id, 't-99')
+    strictEqual(sendCalls2, 2)
+    stop2()
+  }
+
+  // 4. Probe D: synchronous throw in toEvent supersedes earlier pendingSend without leaving pendingSend stuck.
+  {
+    const fake = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const stateRef = ref('a')
+    let rejectFirst
+    const errors = []
+    const stop = useRouteSync(
+      fake.router,
+      {
+        state: stateRef,
+        send: (id) => {
+          if (id === 'b') {
+            return new Promise((_res, rej) => {
+              rejectFirst = rej
+            })
+          }
+          stateRef.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => {
+          if (id === 'c') throw new Error('bad toEvent')
+          return id
+        },
+        toLocation: (id) => ({ id, panel: 'chat' }),
+        onError: (e) => errors.push(e),
+      },
+    )
+    fake.setRoute({ id: 'b', panel: 'chat' })
+    await nextTick()
+    // Route 'c' throws inside toEvent inside Vue's watcher; swallow via warn/error handler or standalone trigger.
+    const origConsoleError = console.error
+    const origConsoleWarn = console.warn
+    console.error = () => {}
+    console.warn = () => {}
+    try {
+      fake.setRoute({ id: 'c', panel: 'chat' })
+      await nextTick()
+    } catch {
+      // ignore watcher rethrow if any
+    } finally {
+      console.error = origConsoleError
+      console.warn = origConsoleWarn
+    }
+    rejectFirst(new Error('stale first send'))
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(errors.length, 0, 'Probe D: superseded send must not reach onError after toEvent threw')
+    strictEqual(fake.counts.replaces, 0, 'Probe D: superseded send must not revert route')
+    // Verify pendingSend was not left stuck truthy: subsequent state change 'd' drives the router!
+    stateRef.value = 'd'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(fake.readFakeSlice(fake.router.currentRoute.value).id, 'd', 'Probe D: stopState remains active')
+    stop()
+  }
+
+  // 5. Mutant killers M01, M02, M03/M04, M07, and M12.
+  {
+    const r = shallowRef(Object.assign(Object.create(null), { a: 1 }))
+    let pushes = 0
+    const rtr = {
+      currentRoute: r,
+      push: async (v) => {
+        pushes++
+        r.value = v
+      },
+      replace: async (v) => {
+        r.value = v
+      },
+    }
+    const s = shallowRef(Object.assign(Object.create(null), { a: 1 }))
+    const stop = useRouteSync(
+      rtr,
+      { state: s, send: (v) => void (s.value = v) },
+      { readRoute: (x) => x, readState: (x) => x, toEvent: (x) => x, toLocation: (x) => x },
+    )
+    // M01: two distinct equal null-prototype objects emit 0 pushes.
+    s.value = Object.assign(Object.create(null), { a: 1 })
+    await nextTick()
+    strictEqual(pushes, 0, 'M01: equal null-proto slices must emit 0 pushes')
+
+    // M07: superset -> subset object emits 1 push (`keys.length !== Object.keys(b).length`).
+    s.value = { a: 1, b: 2 }
+    await nextTick()
+    strictEqual(pushes, 1)
+    s.value = { a: 1 }
+    await nextTick()
+    strictEqual(pushes, 2, 'M07: subset object slice must emit 1 push')
+
+    // M02: longer -> shorter array with shared prefix emits 1 push (`a.length !== b.length`).
+    s.value = ['a', 'b', 'c']
+    await nextTick()
+    strictEqual(pushes, 3)
+    s.value = ['a', 'b']
+    await nextTick()
+    strictEqual(pushes, 4, 'M02: shorter array with same prefix must emit 1 push')
+
+    // M03: [NaN] array emits 0 pushes (Object.is vs === in sameArray).
+    s.value = [Number.NaN]
+    await nextTick()
+    strictEqual(pushes, 5)
+    s.value = [Number.NaN]
+    await nextTick()
+    strictEqual(pushes, 5, 'M03: [NaN] equal under Object.is must emit 0 pushes')
+    stop()
+
+    // M04: top-level NaN slice forced through shallowEqual via rev bump emits 0 pushes (`Object.is(NaN, NaN)`).
+    const nanR = shallowRef(Number.NaN)
+    let nanPushes = 0
+    const nanS = shallowRef({ v: Number.NaN, rev: 0 })
+    const stopNan = useRouteSync(
+      {
+        currentRoute: nanR,
+        push: async (v) => {
+          nanPushes++
+          nanR.value = v
+        },
+        replace: async (v) => {
+          nanR.value = v
+        },
+      },
+      { state: nanS, send: (v) => void (nanS.value = { v, rev: nanS.value.rev + 1 }) },
+      {
+        readRoute: (x) => x,
+        readState: (x) => {
+          void x.rev
+          return x.v
+        },
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+      },
+    )
+    nanS.value = { v: Number.NaN, rev: 1 }
+    await nextTick()
+    strictEqual(nanPushes, 0, 'M04: top-level NaN equal under Object.is must emit 0 pushes')
+    stopNan()
+
+    // M12: completed state-driven push clears pendingNav, so a subsequent same-tick convergence skips replace.
+    const cur12 = shallowRef('a')
+    let pushes12 = 0
+    let replaces12 = 0
+    const state12 = ref('a')
+    const stopDirect12 = useRouteSync(
+      {
+        currentRoute: cur12,
+        push: async (next) => {
+          pushes12++
+          cur12.value = next
+        },
+        replace: async (next) => {
+          replaces12++
+          cur12.value = next
+        },
+      },
+      {
+        state: state12,
+        send: () => {},
+      },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+      },
+    )
+    // 1. State push 'a' -> 'b': push mutates cur12='b', syncToRouter resolves and clears pendingNav.
+    //    Notice stopRoute sees same('b', current='b') and returns BEFORE `pendingNav = undefined`!
+    //    So ONLY syncToRouter's `pendingNav = undefined` clears pendingNav here!
+    state12.value = 'b'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(pushes12, 1)
+    strictEqual(replaces12, 0)
+    // 2. Now move route to 'c' (send is no-op so state stays 'b'; wait: that calls stopRoute which clears pendingNav!).
+    //    Instead: mutate cur12 = 'c' AND state12 = 'c' in the SAME tick!
+    //    stopRoute sees same('c', current='c') -> returns WITHOUT touching pendingNav!
+    //    stopState sees sameAsRoute=true -> skips ONLY if pendingNav === undefined (i.e. cleared by syncToRouter)!
+    cur12.value = 'c'
+    state12.value = 'c'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(pushes12, 1, 'M12: same-tick convergence after completed push must emit 0 pushes')
+    strictEqual(replaces12, 0, 'M12: completed push must have cleared pendingNav so no spurious replace fires')
+    stopDirect12()
   }
 })
