@@ -4321,8 +4321,8 @@ test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next
         readState: (v) => v.id,
         toEvent: (id) => id,
         toLocation: (id) => ({ id, panel: 'chat' }),
-        mode: (next, prev) => {
-          seen13.push([next, prev])
+        mode: (next, prev, value) => {
+          seen13.push([next, prev, value?.tag])
           return 'replace'
         },
       },
@@ -4332,7 +4332,7 @@ test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next
     await nextTick()
     await new Promise((r) => setTimeout(r, 0))
     await nextTick()
-    deepStrictEqual(seen13, [[null, 'missing']], 'E13: normalization mode prev must be committed routeSlice missing')
+    deepStrictEqual(seen13, [[null, 'missing', 'notFound']], 'E13: normalization mode prev/value must match')
     s13.value = { id: 't-77', tag: 'user' }
     await nextTick()
     resolvePending14()
@@ -4341,14 +4341,14 @@ test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next
     deepStrictEqual(
       seen13,
       [
-        [null, 'missing'],
-        ['t-77', 'missing'],
+        [null, 'missing', 'notFound'],
+        ['t-77', 'missing', 'user'],
       ],
-      'E14: allowNormalize=false user-move mode prev must be committed routeSlice missing',
+      'E14/S09: allowNormalize=false user-move mode prev and value must match',
     )
     stop13()
 
-    // E12 (handleSendFailure rollback): route moves a -> b, send rejects => mode receives (next='a', prev='b').
+    // E12/S07 (handleSendFailure rollback): route moves a -> b, send rejects => mode receives (next='a', prev='b', value='a').
     const fake12 = makeFakeRouter({ id: 'a', panel: 'chat' })
     const s12 = ref('a')
     const seen12 = []
@@ -4360,8 +4360,8 @@ test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next
         readState: (v) => v,
         toEvent: (id) => id,
         toLocation: (id) => ({ id, panel: 'chat' }),
-        mode: (next, prev) => {
-          seen12.push([next, prev])
+        mode: (next, prev, value) => {
+          seen12.push([next, prev, value])
           return 'replace'
         },
       },
@@ -4369,11 +4369,11 @@ test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next
     fake12.setRoute({ id: 'b', panel: 'chat' })
     await nextTick()
     await new Promise((r) => setTimeout(r, 0))
-    deepStrictEqual(seen12, [['a', 'b']], 'E12: failed-commit rollback mode prev must be committed routeSlice b')
+    deepStrictEqual(seen12, [['a', 'b', 'a']], 'E12/S07: failed-commit rollback mode prev and value must match')
     stop12()
 
-    // E11 (handleSendFailure onError recovery back to lastStateSlice): route moves a -> b, earlier commit moves a -> mid,
-    //      send rejects and onError sets state back to 'a' => mode receives (next='a', prev='b').
+    // E11/S06 (handleSendFailure onError recovery back to lastStateSlice): route moves a -> b, earlier commit moves a -> mid,
+    //      send rejects and onError sets state back to 'a' => mode receives (next='a', prev='b', value='a').
     const fake11 = makeFakeRouter({ id: 'a', panel: 'chat' })
     const s11 = ref('a')
     const seen11 = []
@@ -4395,8 +4395,8 @@ test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next
         onError: () => {
           s11.value = 'a'
         },
-        mode: (next, prev) => {
-          seen11.push([next, prev])
+        mode: (next, prev, value) => {
+          seen11.push([next, prev, value])
           return 'push'
         },
       },
@@ -4408,7 +4408,7 @@ test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next
     rej11(new Error('fail b'))
     await nextTick()
     await new Promise((r) => setTimeout(r, 0))
-    deepStrictEqual(seen11, [['a', 'b']], 'E11: handleSendFailure recovery mode prev must be committed routeSlice b')
+    deepStrictEqual(seen11, [['a', 'b', 'a']], 'E11/S06: handleSendFailure recovery mode prev and value must match')
     stop11()
   }
 
@@ -4563,5 +4563,211 @@ test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next
     await nextTick()
     strictEqual(s23.value, 'c', 'M23: primitive redirectedFrom must not be passed to readRoute')
     stop23()
+  }
+
+  // 5. R8 mutant killers: S12 (sync bound.send allowNormalize=false termination), S05 (syncToRouter echo suppression
+  //    when actual === current), M94 (stopRoute preserves pendingNav when deferring on unflushed state), M32 (in-place
+  //    route slice mutation when Object.is(actualRoute, startRoute) is true), and S02 (rejecting with undefined).
+  {
+    // S12: synchronous void-returning bound.send normalizing /missing -> null under aborted replace terminates in 1 replace.
+    const fakeS12 = makeFakeRouter({ id: null, panel: 'chat' })
+    const stateS12 = ref({ id: null, rev: 0 })
+    let sendsS12 = 0
+    const stopS12 = useRouteSync(
+      fakeS12.router,
+      {
+        state: stateS12,
+        send: (id) => {
+          sendsS12++
+          if (sendsS12 > 5) throw new Error('S12 infinite normalization loop')
+          stateS12.value =
+            id === 'missing' ? { id: null, rev: stateS12.value.rev + 1 } : { id, rev: stateS12.value.rev + 1 }
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v.id,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+      },
+    )
+    fakeS12.setNextDecision({ kind: 'abort' })
+    fakeS12.setRoute({ id: 'missing', panel: 'chat' })
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(fakeS12.counts.replaces, 1, 'S12: sync bound.send aborted normalization must terminate in 1 replace')
+    strictEqual(sendsS12, 2, 'S12: sync bound.send aborted normalization must send at most twice')
+    stopS12()
+
+    // S05: A -> B (slow) -> A cancels B via replace('a') while currentRoute stays 'a' (so stopRoute never fires and
+    // syncToRouter reaches `if (!same(actual, current))` with actual === current === 'a'): must emit 0 echoes.
+    const curS05 = shallowRef('a')
+    const stateS05 = ref('a')
+    let releasePushS05
+    let toEventCallsS05 = 0
+    let sendCallsS05 = 0
+    const stopS05 = useRouteSync(
+      {
+        currentRoute: curS05,
+        push: () =>
+          new Promise((res) => {
+            releasePushS05 = res
+          }),
+        replace: async () => {},
+      },
+      {
+        state: stateS05,
+        send: (id) => {
+          sendCallsS05++
+          stateS05.value = id
+        },
+      },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        toEvent: (x) => {
+          toEventCallsS05++
+          return x
+        },
+        toLocation: (x) => x,
+      },
+    )
+    stateS05.value = 'b'
+    await nextTick()
+    ok(releasePushS05 !== undefined)
+    stateS05.value = 'a'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    releasePushS05()
+    await nextTick()
+    strictEqual(toEventCallsS05, 0, 'S05: syncToRouter with actual === current must not echo toEvent')
+    strictEqual(sendCallsS05, 0, 'S05: syncToRouter with actual === current must not echo bound.send')
+    stopS05()
+
+    // M94: when stopRoute defers via `!same(current, lastStateSlice)` with `!same(next, current)`, pendingNav stays intact.
+    const curM94 = shallowRef('a')
+    const stateM94 = ref('a')
+    let releasePushM94
+    const stopM94 = useRouteSync(
+      {
+        currentRoute: curM94,
+        push: () =>
+          new Promise((res) => {
+            releasePushM94 = res
+          }),
+        replace: async (to) => {
+          curM94.value = to
+        },
+      },
+      {
+        state: stateM94,
+        send: (id) => {
+          stateM94.value = id
+        },
+      },
+      { readRoute: (x) => x, readState: (x) => x, toEvent: (x) => x, toLocation: (x) => x },
+    )
+    // Start paused push a -> b (pendingNav = tokenB).
+    stateM94.value = 'b'
+    await nextTick()
+    ok(releasePushM94 !== undefined)
+    // Register a route watcher that reverts state 'd' -> 'b' right after stopRoute defers and before stopState runs.
+    const { watch } = await import('vue')
+    const stopRevertM94 = watch(
+      () => curM94.value,
+      () => {
+        if (stateM94.value === 'd') stateM94.value = 'b'
+      },
+    )
+    curM94.value = 'c'
+    stateM94.value = 'd'
+    await nextTick()
+    // Now state is 'b' (stopState skipped), route is 'c'; settle paused push('b') -> syncToRouter MUST still own pendingNav!
+    releasePushM94()
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(
+      stateM94.value,
+      'c',
+      'M94: deferred stopRoute must keep pendingNav intact so syncToRouter converges to c',
+    )
+    stopRevertM94()
+    stopM94()
+
+    // M32: in-place mutation of a reactive `currentRoute = ref({ id: 'a' })` (same object reference as startRoute,
+    // changed projected slice) when syncToRouter resumes before stopRoute still counts as routeChanged -> applies 'c'.
+    let resolveM32
+    const curM32 = ref({ id: 'a' })
+    const stateM32 = ref('a')
+    let callsM32 = 0
+    const stopM32 = useRouteSync(
+      {
+        currentRoute: curM32,
+        push: async (to) => {
+          curM32.value.id = to
+        },
+        replace: () =>
+          new Promise((res) => {
+            resolveM32 = res
+          }),
+      },
+      {
+        state: stateM32,
+        send: (id) => {
+          callsM32++
+          if (callsM32 === 1) return Promise.reject(new Error('fail b'))
+          stateM32.value = id
+          return Promise.resolve()
+        },
+      },
+      { readRoute: (r) => r.id, readState: (v) => v, toEvent: (v) => v, toLocation: (v) => v },
+    )
+    curM32.value.id = 'b'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(resolveM32 !== undefined)
+    resolveM32()
+    // Mutate in place (Object.is(actualRoute, startRoute) === true, but slice changed 'b' -> 'c'):
+    curM32.value.id = 'c'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(
+      stateM32.value,
+      'c',
+      'M32: in-place route slice change must be detected by !same(actual, lastRouteSlice)',
+    )
+    stopM32()
+
+    // S02: router.push rejecting with `undefined` still invokes `onError(undefined)` (boxed `caught`).
+    const curS02 = shallowRef('a')
+    const stateS02 = ref('a')
+    const errorsS02 = []
+    const stopS02 = useRouteSync(
+      {
+        currentRoute: curS02,
+        push: () => Promise.reject(undefined),
+        replace: async (to) => void (curS02.value = to),
+      },
+      {
+        state: stateS02,
+        send: (id) => void (stateS02.value = id),
+      },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+        onError: (err) => errorsS02.push(err),
+      },
+    )
+    stateS02.value = 'b'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    strictEqual(errorsS02.length, 1, 'S02: navigation rejecting with undefined must still invoke onError')
+    strictEqual(errorsS02[0], undefined)
+    stopS02()
   }
 })
