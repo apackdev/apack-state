@@ -4771,3 +4771,358 @@ test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next
     stopS02()
   }
 })
+
+test('R9 regressions: toEvent/onError throws after deferred pendingSend state flush never wedge sync, plus S02 mutant', async (t) => {
+  // 1a. Real watermark store + Row 9 vueBinding + real vue-router 4:
+  // A state update publishes while `pendingSend` is active (deferring `stopState`), then a route change causes
+  // `toEvent` to throw synchronously. `lastStateSlice` must sync so neither future routes nor return state moves wedge.
+  {
+    const ctrl = makeControllableStore({ watermark: true, syncsLater: true })
+    const sys = system({ store: ctrl.store, clock: manualClock(), onDefect: () => {} })
+    t.after(() => sys.close())
+    sys.start('threads', threadsSurface, { selectedId: 't-1', panel: 'chat' })
+    ctrl.flushSync()
+    await sys.settled()
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', name: 'list', component: { render: () => null } },
+        { path: '/threads/:id', name: 'detail', component: { render: () => null } },
+      ],
+    })
+    await router.push('/threads/t-1')
+    await router.isReady()
+
+    const binding = vueBinding()
+    const caughtErrors = []
+    let bound
+    const App = defineComponent({
+      setup() {
+        bound = binding.useState('threads')
+        useRouteSync(router, bound, {
+          readRoute: (r) => ({ id: r.name === 'detail' ? readSingle(r.params.id) : null, panel: 'chat' }),
+          readState: (v) => ({ id: v.data.selectedId, panel: v.data.panel }),
+          toEvent: ({ id, panel }) => {
+            if (id === 'bad') throw new Error('bad route slice')
+            return { type: 'ROUTE_SYNCED', id, panel }
+          },
+          toLocation: ({ id }) => (id === null ? { name: 'list' } : { name: 'detail', params: { id } }),
+        })
+        return () => null
+      },
+    })
+    const app = createApp(App)
+    app.config.errorHandler = (err) => {
+      caughtErrors.push(err)
+    }
+    binding.provide(app, sys)
+    app.use(router)
+    app.mount({ tag: 'host', children: [] })
+    t.after(() => app.unmount())
+    await nextTick()
+
+    // Queue OPEN('t-2') and LOCK without syncing yet.
+    const pOpen = bound.send({ type: 'OPEN', id: 't-2', panel: 'chat' })
+    const pLock = bound.send({ type: 'LOCK' })
+    const lockCommit = ctrl.store.committed()
+    // Navigate to /threads/t-3 -> sets pendingSend (ignored once LOCK commits).
+    await router.push('/threads/t-3')
+    await nextTick()
+    // Sync only through LOCK so bound.state publishes 't-2' while pendingSend is still in flight (`stopState` deferred).
+    ctrl.flushSync(lockCommit)
+    await Promise.all([pOpen, pLock])
+    await nextTick()
+    strictEqual(bound.state.value.data.selectedId, 't-2')
+
+    // Navigate to /threads/bad -> applyRoute clears pendingSend, then toEvent throws synchronously.
+    await router.push('/threads/bad')
+    await nextTick()
+    strictEqual(caughtErrors.length, 1, '1a: synchronous toEvent throw must still propagate')
+    strictEqual(caughtErrors[0]?.message, 'bad route slice')
+
+    // Flush remaining commits and UNLOCK; state is now open at 't-2'.
+    ctrl.flushSync()
+    const pUnlock = bound.send({ type: 'UNLOCK' })
+    ctrl.flushSync()
+    await pUnlock
+    await nextTick()
+
+    // Next route change MUST move state to 't-4' (not be dropped by stale lastStateSlice).
+    await router.push('/threads/t-4')
+    await nextTick()
+    ctrl.flushSync()
+    await sys.settled()
+    await nextTick()
+    strictEqual(bound.state.value.data.selectedId, 't-4', '1a: subsequent route change must not be wedged')
+    strictEqual(router.currentRoute.value.params.id, 't-4')
+
+    // Return state move back to old stale slice ('t-1') MUST update route too.
+    const pBack = bound.send({ type: 'OPEN', id: 't-1', panel: 'chat' })
+    ctrl.flushSync()
+    await pBack
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(bound.state.value.data.selectedId, 't-1')
+    strictEqual(router.currentRoute.value.params.id, 't-1', '1a: return state move to stale slice must update route')
+  }
+
+  // 1b(i). `onError` throwing in `handleSendFailure` after state moved during an earlier `pendingSend`
+  // must propagate the error and sync `lastStateSlice = beforeErrorSlice` so future route moves work.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    const sent = []
+    const caught = []
+    const App = defineComponent({
+      setup() {
+        useRouteSync(
+          {
+            currentRoute: cur,
+            push: async (to) => {
+              cur.value = to
+            },
+            replace: async (to) => {
+              cur.value = to
+            },
+          },
+          {
+            state,
+            send: (id) => {
+              sent.push(id)
+              if (id === 'b') return new Promise(() => {})
+              if (id === 'bad') throw new Error('commit failed')
+              state.value = id
+            },
+          },
+          {
+            readRoute: (x) => x,
+            readState: (x) => x,
+            toEvent: (x) => x,
+            toLocation: (x) => x,
+            onError: () => {
+              throw new Error('onError boom')
+            },
+          },
+        )
+        return () => null
+      },
+    })
+    const app = createApp(App)
+    app.config.errorHandler = (err) => {
+      caught.push(err)
+    }
+    app.mount({ tag: 'host', children: [] })
+    t.after(() => app.unmount())
+
+    // Route -> 'b' starts async pendingSend.
+    cur.value = 'b'
+    await nextTick()
+    // State publishes 'c' while pendingSend is active (`stopState` deferred; lastStateSlice remains 'a').
+    state.value = 'c'
+    await nextTick()
+    // Route -> 'bad' supersedes pendingSend and fails bound.send synchronously -> handleSendFailure calls throwing onError.
+    cur.value = 'bad'
+    await nextTick()
+    strictEqual(caught.length, 1, '1b(i): onError throw must propagate')
+    strictEqual(caught[0]?.message, 'onError boom')
+
+    // Subsequent route move to 'd' MUST NOT be dropped.
+    cur.value = 'd'
+    await nextTick()
+    strictEqual(state.value, 'd', '1b(i): route move after onError throw must not be wedged')
+    deepStrictEqual(sent, ['b', 'bad', 'd'])
+  }
+
+  // 1b(i-return). Same `onError` throw in `handleSendFailure`, followed immediately by state returning to stale 'a'.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    const pushes = []
+    const caught = []
+    const App = defineComponent({
+      setup() {
+        useRouteSync(
+          {
+            currentRoute: cur,
+            push: async (to) => {
+              pushes.push(to)
+              cur.value = to
+            },
+            replace: async (to) => {
+              cur.value = to
+            },
+          },
+          {
+            state,
+            send: (id) => {
+              if (id === 'b') return new Promise(() => {})
+              if (id === 'bad') throw new Error('commit failed')
+              state.value = id
+            },
+          },
+          {
+            readRoute: (x) => x,
+            readState: (x) => x,
+            toEvent: (x) => x,
+            toLocation: (x) => x,
+            onError: () => {
+              throw new Error('onError boom return')
+            },
+          },
+        )
+        return () => null
+      },
+    })
+    const app = createApp(App)
+    app.config.errorHandler = (err) => {
+      caught.push(err)
+    }
+    app.mount({ tag: 'host', children: [] })
+    t.after(() => app.unmount())
+
+    cur.value = 'b'
+    await nextTick()
+    state.value = 'c'
+    await nextTick()
+    cur.value = 'bad'
+    await nextTick()
+    strictEqual(caught.length, 1)
+
+    // State moves from 'c' back to stale 'a' -> MUST push 'a' to router.
+    state.value = 'a'
+    await nextTick()
+    strictEqual(
+      cur.value,
+      'a',
+      '1b(i-return): state return to old lastStateSlice after onError throw must update route',
+    )
+    deepStrictEqual(pushes, ['a'])
+  }
+
+  // 1b(ii). `onError` synchronously mutates state ('c' -> 'e') AND then throws:
+  // syncing `lastStateSlice = beforeErrorSlice` (NOT post-error `readState(bound.state.value)`) ensures
+  // the queued `stopState` for 'e' still fires and drives the router to 'e'.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    const pushes = []
+    const caught = []
+    const App = defineComponent({
+      setup() {
+        useRouteSync(
+          {
+            currentRoute: cur,
+            push: async (to) => {
+              pushes.push(to)
+              cur.value = to
+            },
+            replace: async (to) => {
+              cur.value = to
+            },
+          },
+          {
+            state,
+            send: (id) => {
+              if (id === 'b') return new Promise(() => {})
+              if (id === 'bad') throw new Error('commit failed')
+              state.value = id
+            },
+          },
+          {
+            readRoute: (x) => x,
+            readState: (x) => x,
+            toEvent: (x) => x,
+            toLocation: (x) => x,
+            onError: () => {
+              state.value = 'e'
+              throw new Error('onError mutated then threw')
+            },
+          },
+        )
+        return () => null
+      },
+    })
+    const app = createApp(App)
+    app.config.errorHandler = (err) => {
+      caught.push(err)
+    }
+    app.mount({ tag: 'host', children: [] })
+    t.after(() => app.unmount())
+
+    cur.value = 'b'
+    await nextTick()
+    state.value = 'c'
+    await nextTick()
+    cur.value = 'bad'
+    await nextTick()
+    strictEqual(caught.length, 1)
+    strictEqual(caught[0]?.message, 'onError mutated then threw')
+    strictEqual(cur.value, 'e', '1b(ii): state mutation before onError throw must still be synced by stopState')
+    deepStrictEqual(pushes, ['e'])
+  }
+
+  // 2 (S02 at vue-router.ts:291): same-tick external route change to 'c' + state move 'b' -> 'c' while a slow
+  // router.push('b') is pending. `stopRoute` runs first and must clear `pendingNav` via `same(next, current)`
+  // (NOT `same(next, lastStateSlice)`), so `stopState` emits zero spurious `router.replace('c')` and the
+  // superseded push('b') rejecting fires zero `onError`.
+  {
+    const cur = shallowRef('a')
+    const state = ref('a')
+    let pushes = 0
+    let replaces = 0
+    let rejectPushB
+    const errors = []
+    const stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: () => {
+          pushes++
+          return new Promise((_res, rej) => {
+            rejectPushB = rej
+          })
+        },
+        replace: async (to) => {
+          replaces++
+          cur.value = to
+        },
+      },
+      { state, send: (id) => void (state.value = id) },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+        onError: (err) => errors.push(err),
+      },
+    )
+
+    // Move state 'a' -> 'b' with paused router.push('b') (lastStateSlice = 'b', pendingNav = tokenB).
+    state.value = 'b'
+    await nextTick()
+    strictEqual(pushes, 1)
+    strictEqual(replaces, 0)
+    ok(rejectPushB !== undefined)
+
+    // Same tick: external route lands on 'c' AND state moves 'b' -> 'c' (route mutates first -> stopRoute flushes first).
+    cur.value = 'c'
+    state.value = 'c'
+    await nextTick()
+    strictEqual(pushes, 1, 'S02: no extra push')
+    strictEqual(
+      replaces,
+      0,
+      'S02: stopRoute must clear pendingNav via same(next, current) so stopState does not replace',
+    )
+
+    // Rejecting the superseded slow push('b') must not fire onError.
+    rejectPushB(new Error('stale push b failed'))
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(errors.length, 0, 'S02: superseded push rejection must not fire onError')
+    strictEqual(cur.value, 'c')
+    strictEqual(state.value, 'c')
+    stop()
+  }
+})

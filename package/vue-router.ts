@@ -163,7 +163,15 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   const handleSendFailure = (error: unknown, allowRevert: boolean): void => {
     const beforeErrorSlice = readState(bound.state.value)
     if (onError !== undefined) {
-      onError(error)
+      try {
+        onError(error)
+      } catch (err) {
+        // Sync `lastStateSlice` to the pre-error state slice before rethrowing so any state update whose `stopState`
+        // was deferred during `pendingSend` cannot leave `lastStateSlice` stale, while preserving any synchronous
+        // state mutation made by `onError` before throwing so `stopState` still drives the router to it.
+        lastStateSlice = beforeErrorSlice
+        throw err
+      }
       if (!active) return
     }
     const afterErrorValue = bound.state.value
@@ -221,9 +229,15 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   const applyRoute = (next: Slice, allowNormalize = true): void => {
     const beforeRaw = toRaw(bound.state.value)
     // Clear any earlier in-flight send before calling `toEvent(next)` so a synchronous throw from `toEvent`
-    // still supersedes the older send without leaving `pendingSend` stuck truthy.
+    // still supersedes the older send without leaving `pendingSend` stuck truthy or `lastStateSlice` stale.
     pendingSend = undefined
-    const event = toEvent(next)
+    let event: E
+    try {
+      event = toEvent(next)
+    } catch (error) {
+      lastStateSlice = readState(bound.state.value)
+      throw error
+    }
     const token = (pendingSend = {})
     let sent: void | Promise<unknown>
     try {
