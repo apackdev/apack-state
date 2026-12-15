@@ -3503,4 +3503,43 @@ test('checkStore has a firing lying store for every store-reachable contract ass
       /store check "tail loss closes the system.*failed: store\.step\(\) returned commit 99 but store\.committed\(\) is 2/,
     )
   }
+  // Row 16: checkStore Case 6 surfaces post-BASE store-contract violations (postObserved on MULTI step)
+  {
+    const nextCase = caseCounter()
+    await rejects(
+      () =>
+        checkStore({
+          create: () => {
+            const c = nextCase()
+            const { schedule } = manualSchedule()
+            const s = sim(schedule, { watermark: true })
+            let steps = 0
+            return {
+              store: {
+                ...s.store,
+                step: (run) => {
+                  steps += 1
+                  // steps===1 is start, steps===2 is BASE, steps===3 is MULTI (after crashBetweenHandlers)
+                  if (c === 6 && steps === 3) {
+                    // Roll back h1/h2 via crashBetweenHandlers, but return invalid non-finite commit instead of throwing
+                    try {
+                      s.store.step(run)
+                    } catch {
+                      // rolled back by sim
+                    }
+                    return { kind: 'committed', commit: Number.NaN }
+                  }
+                  return s.store.step(run)
+                },
+              },
+              put: s.store.put,
+              get: s.store.get,
+              sync: () => s.store.sync(),
+              crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
+            }
+          },
+        }),
+      /store check "crash between two handlers.*failed: store\.step\(\) returned non-finite commit \(NaN\)/,
+    )
+  }
 })

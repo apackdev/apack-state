@@ -601,6 +601,23 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     equal(reasons, ['the store lost uncommitted rows'])
   }
   {
+    // syncAnswer: { kind: 'throw' } and { kind: 'reject' } without explicit `error` use default Error instances
+    const { s: sThrow } = makeManualSim({ syncAnswer: { kind: 'throw' } })
+    let caught
+    try {
+      sThrow.store.sync(1)
+    } catch (err) {
+      caught = err
+    }
+    ok(caught instanceof Error && caught.message === 'simulated sync throw')
+
+    const { s: sReject } = makeManualSim({ syncAnswer: { kind: 'reject' } })
+    await rejects(
+      () => sReject.store.sync(1),
+      (err) => err instanceof Error && err.message === 'simulated sync rejection',
+    )
+  }
+  {
     // Crashing before a queued syncAnswer: { kind: 'lost' } callback runs suppresses watch.lost
     const { s, flushQueued } = makeManualSim({ syncAnswer: { kind: 'lost', why: 'lost after crash' } })
     let lostCalls = 0

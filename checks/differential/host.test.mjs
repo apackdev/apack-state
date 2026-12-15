@@ -4602,6 +4602,32 @@ for (const [name, kernel] of kernels) {
     equal(startTaken, false, 'start whose step ends lost calls taken(false)')
     ok(h2.closed())
 
+    // A start whose taken(false) callback throws on StepEnded 'lost' is isolated by safe('taken') so loss still closes host
+    {
+      const sTaken = sim({ later: () => {}, clock }, { watermark: true })
+      const stTaken = define({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (sTaken.store.put(`k${data.n + 1}`, data.n + 1), { data: { n: data.n + 1 } }) },
+      })
+      const defsTaken = []
+      const hTaken = host({
+        kernel,
+        store: sTaken.store,
+        clock,
+        calls: sTaken.calls,
+        outside: { defect: (d) => void defsTaken.push(d.message) },
+      })
+      hTaken.start('base', stTaken)
+      void hTaken.send('base', { type: 'PUT' }) // commit 1 unsynced
+      sTaken.store.loseTail('tail gone before throwing taken')
+      hTaken.start('second', stTaken, undefined, undefined, () => {
+        throw new Error('taken callback exploded')
+      })
+      ok(hTaken.closed(), 'throwing taken(false) does not prevent StepEnded lost from closing host')
+      equal(hTaken.faults.length, 1, 'throwing taken(false) recorded as 1 fault')
+      equal(defsTaken.length, 1, 'loss defect still emitted after throwing taken(false)')
+    }
+
     // Non-finite ended.durable on lost falls back safely to unknown without releasing held steps
     let commit = 0
     const s3 = {
@@ -4729,6 +4755,53 @@ for (const [name, kernel] of kernels) {
         ok(hh.closed(), 'hostile StepEnded lost reason closed host cleanly without throwing')
         equal(defs.length, 1)
       }
+      // Through watch.lost(durable, hostile)
+      {
+        let told
+        const defs = []
+        const hh = host({
+          kernel,
+          store: {
+            watermark: true,
+            step: (run) => (run((f) => f()), { kind: 'committed', commit: 0 }),
+            committed: () => 0,
+            durable: () => 0,
+            watch: (t) => {
+              told = t
+              return () => {}
+            },
+          },
+          clock,
+          outside: { defect: (d) => void defs.push(d.message) },
+        })
+        told.lost(0, hostile)
+        ok(hh.closed(), 'hostile watch.lost reason closed host cleanly without throwing')
+        equal(defs.length, 1)
+      }
+    }
+    // Ordinary Error passed to watch.lost formats via safeReason(error) -> error.message (not "Error: ...")
+    {
+      let told
+      const defs = []
+      const hh = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((f) => f()), { kind: 'committed', commit: 0 }),
+          committed: () => 0,
+          durable: () => 0,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+        },
+        clock,
+        outside: { defect: (d) => void defs.push(d.message) },
+      })
+      told.lost(0, new Error('plain watch loss'))
+      ok(hh.closed())
+      equal(defs.length, 1)
+      ok(defs[0].endsWith(': plain watch loss'), `watch.lost should use error.message, got: ${defs[0]}`)
     }
   })
 }

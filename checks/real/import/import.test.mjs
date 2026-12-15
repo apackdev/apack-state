@@ -511,6 +511,11 @@ test('sqliteStore.sync(upTo) caps durable at asked upTo (not commit at resolve t
   equal(store.durable(), 5, 'stale microtask checkpoint(4) must not regress durable below 5')
   equal(told, [1, 2, 3, 5], 'stale microtask checkpoint(4) must not re-notify watch.durable(4)')
 
+  // Syncing at already-durable commit 5 must NOT emit a duplicate watch.durable(5) notification
+  store.sync(5)
+  await Promise.resolve()
+  equal(told, [1, 2, 3, 5], 'sync(5) when already durable at 5 emits no duplicate notification')
+
   // Closing the store while a sync() microtask is still queued is a clean no-op (never throws on closed db)
   const store2 = sqliteStore()
   const e6 = store2.step((unit) => unit(() => store2.put('f', 6)))
