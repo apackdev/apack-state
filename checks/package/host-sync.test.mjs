@@ -371,6 +371,8 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     const a2 = sys.ask(h, 'SAVE', { key: 'k2', value: 'v2' })
     s.store.loseTail('recovery dropped k2')
     equal(s.store.epoch(), 1, 'loseTail advanced epoch')
+    equal(s.store.get('k1'), 'v1', 'loseTail kept durable row k1')
+    equal(s.store.get('k2'), undefined, 'loseTail discarded unsynced row k2')
 
     await rejects(
       () => sys.send(h, { type: 'PUT' }),
@@ -386,6 +388,48 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     equal(closed.length, 1)
     ok(closed[0].startsWith('lost: '), `onClose begins with "lost: " (got "${closed[0]}")`)
     equal(s.store.get('k3'), undefined, 'nothing written on top of lost tail')
+  }
+
+  // 1b. In-flight sync resolving after loseTail (with no step 3) notifies watch.lost once and closes the host as lost
+  {
+    const { s, clock, flushQueued } = makeManualSim()
+    const defects = []
+    const closed = []
+    const sys = system({ store: s.store, clock, onDefect: (d) => void defects.push(d.message) })
+    sys.onClose((why) => void closed.push(why))
+    t.after(() => sys.close())
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        answers: (answer) => ({
+          SAVE: answer((args, { data }) => {
+            s.store.put(args.key, args.value)
+            return answered(args.key, { data: { n: data.n + 1 } })
+          }),
+        }),
+      }),
+    )
+    const a1 = sys.ask(h, 'SAVE', { key: 'k1', value: 'v1' })
+    flushQueued()
+    equal(await a1.outcome, { ok: true, value: 'k1' })
+
+    const a2 = sys.ask(h, 'SAVE', { key: 'k2', value: 'v2' })
+    // Lose tail while store.sync(2) is in flight, then let the in-flight sync complete without issuing a step 3
+    s.store.loseTail('dropped commit 2')
+    equal(sys.closed(), false, 'loseTail alone has not yet notified watcher')
+    flushQueued()
+    ok(sys.closed(), 'in-flight sync resolving after loseTail notifies watch.lost and closes host')
+    const out2 = await a2.outcome
+    equal(out2.ok, false)
+    equal(out2.failure.kind, 'lost')
+    equal(defects.length, 1)
+    ok(defects[0].includes('dropped commit 2'))
+    equal(closed.length, 1)
+    ok(closed[0].startsWith('lost: '))
+    // A second sync call after tail loss has already been notified does not notify a second time
+    s.store.sync()
+    equal(defects.length, 1, 'notifyTailLost only notifies once')
   }
 
   // 2. Clean recovery with nothing unsynced (commit === durable): epoch advances and next step goes on cleanly
