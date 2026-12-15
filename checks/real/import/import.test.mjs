@@ -516,6 +516,12 @@ test('sqliteStore.sync(upTo) caps durable at asked upTo (not commit at resolve t
   await Promise.resolve()
   equal(told, [1, 2, 3, 5], 'sync(5) when already durable at 5 emits no duplicate notification')
 
+  // Syncing past committed (999 > 5) clamps durable to committed 5 (never exceeds committed)
+  store.sync(999)
+  await Promise.resolve()
+  equal(store.durable(), 5, 'sync(999) clamps durable to committed 5')
+  equal(told, [1, 2, 3, 5], 'sync(999) emits no notification above committed 5')
+
   // Closing the store while a sync() microtask is still queued is a clean no-op (never throws on closed db)
   const store2 = sqliteStore()
   const e6 = store2.step((unit) => unit(() => store2.put('f', 6)))

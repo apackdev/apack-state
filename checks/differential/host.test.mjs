@@ -3751,9 +3751,21 @@ for (const [name, kernel] of kernels) {
       h.close('done')
     }
 
-    // 2. Hard time bound closes gate as stop (unconfirmed, NEVER lost)
+    // 2. Hard time bound closes gate as stop (unconfirmed, NEVER lost), resolves pre-registered settled(), and does not cancel an already-expired hard timer
     {
-      const clock = manualClock()
+      const baseClock = manualClock()
+      let cancelCalls = 0
+      const clock = {
+        now: baseClock.now,
+        after: (ms, run) => {
+          const cancel = baseClock.after(ms, run)
+          return () => {
+            cancelCalls += 1
+            cancel()
+          }
+        },
+        advance: baseClock.advance,
+      }
       const s = sim(
         { later: () => {}, clock: { now: clock.now, after: clock.after } },
         { watermark: true, syncAnswer: { kind: 'never' } },
@@ -3774,10 +3786,17 @@ for (const [name, kernel] of kernels) {
       })
       h.start('s', st)
       const asking = h.ask('s', 'SAVE', {})
+      let settled = false
+      const settledP = h.settled().then(() => {
+        settled = true
+      })
       clock.advance(1000)
       equal(h.closed(), false, 'still open at 1000ms')
       clock.advance(29_000)
       ok(h.closed(), 'closed at hard time 30000ms')
+      await settledP
+      equal(settled, true, 'pre-registered settled() resolves when hardMs closes host')
+      equal(cancelCalls, 0, 'expired softMs/hardMs timers are cleared before stopBySync (never cancelled after firing)')
       const out = await asking.outcome
       equal(out.ok, false)
       equal(out.failure.kind, 'unconfirmed', 'hard time closes as unconfirmed, never lost')
@@ -3987,6 +4006,10 @@ for (const [name, kernel] of kernels) {
       })
       h.start('s', st)
       const asking = h.ask('s', 'SAVE', {})
+      let settled = false
+      const settledP = h.settled().then(() => {
+        settled = true
+      })
       // Synchronous throw closes immediately before any microtask; Promise rejection closes asynchronously on rejection turn
       equal(
         h.closed(),
@@ -3994,6 +4017,8 @@ for (const [name, kernel] of kernels) {
         `sync ${mode}: closed synchronously before microtask === ${String(mode === 'throw')}`,
       )
       const out = await asking.outcome
+      await settledP
+      equal(settled, true, `sync ${mode}: pre-registered settled() resolves when host closes`)
       ok(h.closed(), `sync ${mode} closed host`)
       equal(out.ok, false)
       equal(out.failure.kind, 'unconfirmed', `sync ${mode} ends ask unconfirmed, never lost`)
@@ -4096,13 +4121,14 @@ for (const [name, kernel] of kernels) {
     }
 
     // 4b3. Re-entrant stop() called while softTimeTripped === true when watch.durable(target) is already queued ahead of it
-    //      does NOT close the host because softTimeTripped clears before stop()'s second turn runs
+    //      does NOT close the host because softTimeTripped clears before stop()'s second turn runs (even while stopping stays true)
     {
       const clock = manualClock()
       let commit = 0
       let durable = 0
       let told
       let stopP
+      let finishRelease
       const h = host({
         kernel,
         store: {
@@ -4120,12 +4146,20 @@ for (const [name, kernel] of kernels) {
           sync: () => {},
         },
         clock,
+        calls: (what, _id, job, landed) => {
+          if (what === 'release') {
+            finishRelease = () => landed({ ok: true, value: job() })
+            return
+          }
+          landed({ ok: true, value: job() })
+        },
         sync: { softMs: 100, hardMs: 5000 },
         outside: {
           defect: () => {
             // Inside the softMs defect callback (busy === true, softTimeTripped === true):
             // 1. Queue watch.durable(1) ahead in `waiting` (will clear softTimeTripped)
-            // 2. Call h.stop() re-entrantly (queues stop + its softTimeTripped check AFTER watch.durable(1))
+            // 2. Call h.stop() re-entrantly (queues stop + its softTimeTripped check AFTER watch.durable(1);
+            //    async hold release keeps stopping === true when the second turn() runs)
             durable = 1
             told.durable(1)
             stopP = h.stop()
@@ -4136,6 +4170,7 @@ for (const [name, kernel] of kernels) {
         's',
         define({
           data: {},
+          holds: { h1: { acquire: () => 'r', release: () => {} } },
           on: {
             PUT: () => {
               commit += 1
@@ -4146,8 +4181,11 @@ for (const [name, kernel] of kernels) {
       void h.send('s', { type: 'PUT' }) // commit 1 -> sync(1)
       clock.advance(100) // triggers softMs defect -> queues durable(1) then h.stop()
       ok(stopP !== undefined)
-      await stopP
+      ok(finishRelease !== undefined, 'async hold release keeps stopping === true while softTimeTripped is false')
       equal(h.closed(), false, 're-entrant stop() after queued durable(1) cleared softTimeTripped stays open')
+      finishRelease()
+      await stopP
+      equal(h.closed(), false, 're-entrant stop() finishes cleanly without closing host')
       h.close('done')
     }
 
@@ -4408,9 +4446,22 @@ for (const [name, kernel] of kernels) {
       )
     }
 
-    // 5. Graceful stop() waits for last sync no longer than softMs (never waits for hardMs), closing as stop (never loss, 0 defects)
+    // 5. Graceful stop() waits for last sync no longer than softMs (never waits for hardMs), closing as stop (never loss, 0 defects),
+    //    resolving pre-registered settled(), and clearing cancelSyncTimer before stopOnSoftTimeout
     {
-      const clock = manualClock()
+      const baseClock = manualClock()
+      let cancelCalls = 0
+      const clock = {
+        now: baseClock.now,
+        after: (ms, run) => {
+          const cancel = baseClock.after(ms, run)
+          return () => {
+            cancelCalls += 1
+            cancel()
+          }
+        },
+        advance: baseClock.advance,
+      }
       const s = sim(
         { later: () => {}, clock: { now: clock.now, after: clock.after } },
         { watermark: true, syncAnswer: { kind: 'never' } },
@@ -4432,6 +4483,10 @@ for (const [name, kernel] of kernels) {
       })
       h.start('s', st)
       const heldAsk = h.ask('s', 'SAVE', {})
+      let settled = false
+      const settledP = h.settled().then(() => {
+        settled = true
+      })
       let stopped = false
       const stopP = h.stop().then(() => {
         stopped = true
@@ -4441,6 +4496,9 @@ for (const [name, kernel] of kernels) {
       equal(stopped, false, 'stop() waits up to softMs')
       clock.advance(1)
       await stopP
+      await settledP
+      equal(settled, true, 'pre-registered settled() resolves when stop() softMs timeout closes host')
+      equal(cancelCalls, 0, 'expired softMs timer is cleared before stopOnSoftTimeout (never cancelled after firing)')
       equal(stopped, true, 'stop() closes at softMs (500ms) instead of waiting for hardMs (30000ms)')
       ok(h.closed(), 'gate closed as stop after stop() softMs timeout')
       const out = await heldAsk.outcome
