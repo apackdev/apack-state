@@ -4226,3 +4226,342 @@ test('R6 regressions: external navigation to same slice (changed unmanaged query
     stop()
   }
 })
+
+// holds: package.vue-router-sync
+test('R7 mutant killers: stop() cancels stopRoute independently (E17), mode(next, prev, value) prev arg at all 5 sites (E11-E15), array index-0 and array-vs-string (M09/E02/E06/E07), and isPromiseLike/redirectedFromOf guards (M20/M21/M23)', async () => {
+  // 1. E17: stop() cancels stopRoute WITHOUT calling scope.stop() and WITHOUT mutating state.
+  {
+    const cur = shallowRef('a')
+    const stateRef = ref('a')
+    let readRouteCalls = 0
+    let sendCalls = 0
+    const stop = useRouteSync(
+      { currentRoute: cur, push: async () => {}, replace: async () => {} },
+      {
+        state: stateRef,
+        send: (id) => {
+          sendCalls++
+          stateRef.value = id
+        },
+      },
+      {
+        readRoute: (x) => {
+          readRouteCalls++
+          return x
+        },
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+      },
+    )
+    stop()
+    const readsAtStop = readRouteCalls
+    cur.value = 'b'
+    await nextTick()
+    strictEqual(
+      readRouteCalls,
+      readsAtStop,
+      'E17: stop() must cancel stopRoute so route mutation stops calling readRoute',
+    )
+    strictEqual(sendCalls, 0, 'E17: stop() must cancel stopRoute so route mutation never sends')
+  }
+
+  // 2. E11-E15: mode(next, prev, value) receives current committed routeSlice as `prev` at all 5 call sites:
+  //    (a) stopState (E15), (b) finishRouteSend normalize (E13), (c) finishRouteSend user-move under allowNormalize=false (E14),
+  //    (d) handleSendFailure rollback (E12), and (e) handleSendFailure onError recovery (E11).
+  {
+    // E15 (stopState): state moves a -> b while route is still a => prev must be 'a' (not 'b').
+    const fake15 = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const s15 = ref('a')
+    const seen15 = []
+    const stop15 = useRouteSync(
+      fake15.router,
+      { state: s15, send: (id) => void (s15.value = id) },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+        mode: (next, prev) => {
+          seen15.push([next, prev])
+          return 'push'
+        },
+      },
+    )
+    s15.value = 'b'
+    await nextTick()
+    deepStrictEqual(seen15, [['b', 'a']], 'E15: stopState mode prev must be committed routeSlice a')
+    stop15()
+
+    // E13 (finishRouteSend allowNormalize=true): route moves a -> missing, state normalizes to null => prev must be 'missing' (not 'a').
+    // E14 (finishRouteSend allowNormalize=false user-move): guard aborts replace(null), applyRoute('missing', false) pending,
+    //      user moves state to 't-77', pending send resolves => prev must be 'missing' (not null).
+    const fake13 = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const s13 = ref({ id: 'a', tag: 'init' })
+    const seen13 = []
+    let resolvePending14
+    let calls13 = 0
+    const stop13 = useRouteSync(
+      fake13.router,
+      {
+        state: s13,
+        send: () => {
+          calls13++
+          if (calls13 === 1) {
+            s13.value = { id: null, tag: 'notFound' }
+            return Promise.resolve()
+          }
+          return new Promise((res) => {
+            resolvePending14 = res
+          })
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v.id,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+        mode: (next, prev) => {
+          seen13.push([next, prev])
+          return 'replace'
+        },
+      },
+    )
+    fake13.setNextDecision({ kind: 'abort' })
+    fake13.setRoute({ id: 'missing', panel: 'chat' })
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    deepStrictEqual(seen13, [[null, 'missing']], 'E13: normalization mode prev must be committed routeSlice missing')
+    s13.value = { id: 't-77', tag: 'user' }
+    await nextTick()
+    resolvePending14()
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    deepStrictEqual(
+      seen13,
+      [
+        [null, 'missing'],
+        ['t-77', 'missing'],
+      ],
+      'E14: allowNormalize=false user-move mode prev must be committed routeSlice missing',
+    )
+    stop13()
+
+    // E12 (handleSendFailure rollback): route moves a -> b, send rejects => mode receives (next='a', prev='b').
+    const fake12 = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const s12 = ref('a')
+    const seen12 = []
+    const stop12 = useRouteSync(
+      fake12.router,
+      { state: s12, send: () => Promise.reject(new Error('fail')) },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+        mode: (next, prev) => {
+          seen12.push([next, prev])
+          return 'replace'
+        },
+      },
+    )
+    fake12.setRoute({ id: 'b', panel: 'chat' })
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    deepStrictEqual(seen12, [['a', 'b']], 'E12: failed-commit rollback mode prev must be committed routeSlice b')
+    stop12()
+
+    // E11 (handleSendFailure onError recovery back to lastStateSlice): route moves a -> b, earlier commit moves a -> mid,
+    //      send rejects and onError sets state back to 'a' => mode receives (next='a', prev='b').
+    const fake11 = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const s11 = ref('a')
+    const seen11 = []
+    let rej11
+    const stop11 = useRouteSync(
+      fake11.router,
+      {
+        state: s11,
+        send: () =>
+          new Promise((_res, r) => {
+            rej11 = r
+          }),
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+        onError: () => {
+          s11.value = 'a'
+        },
+        mode: (next, prev) => {
+          seen11.push([next, prev])
+          return 'push'
+        },
+      },
+    )
+    fake11.setRoute({ id: 'b', panel: 'chat' })
+    await nextTick()
+    s11.value = 'mid'
+    await nextTick()
+    rej11(new Error('fail b'))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    deepStrictEqual(seen11, [['a', 'b']], 'E11: handleSendFailure recovery mode prev must be committed routeSlice b')
+    stop11()
+  }
+
+  // 3. M09 (array index 0), E02 (top-level string vs 1-element array), E06 & E07 (nested array vs string in both directions).
+  {
+    const r = shallowRef(['a'])
+    let pushes = 0
+    const s = shallowRef(['a'])
+    const stop = useRouteSync(
+      {
+        currentRoute: r,
+        push: async (v) => {
+          pushes++
+          r.value = v
+        },
+        replace: async (v) => {
+          r.value = v
+        },
+      },
+      { state: s, send: (v) => void (s.value = v) },
+      { readRoute: (x) => x, readState: (x) => x, toEvent: (x) => x, toLocation: (x) => x },
+    )
+    // M09: index 0 differs (`['a']` -> `['b']`).
+    s.value = ['b']
+    await nextTick()
+    strictEqual(pushes, 1, 'M09: array differing at index 0 must emit 1 push')
+    // E02: top-level array `['b']` -> matching 1-char string `'b'` and `'b'` -> `['b']`.
+    s.value = 'b'
+    await nextTick()
+    strictEqual(pushes, 2, 'E02: [b] -> b must not compare equal')
+    s.value = ['b']
+    await nextTick()
+    strictEqual(pushes, 3, 'E02: b -> [b] must not compare equal')
+    // E06 & E07: nested `{ tag: ['a'] }` <-> `{ tag: 'a' }` (both directions).
+    s.value = { tag: ['a'] }
+    await nextTick()
+    strictEqual(pushes, 4)
+    s.value = { tag: 'a' }
+    await nextTick()
+    strictEqual(pushes, 5, 'E06: { tag: [a] } -> { tag: a } must not compare equal')
+    s.value = { tag: ['a'] }
+    await nextTick()
+    strictEqual(pushes, 6, 'E07: { tag: a } -> { tag: [a] } must not compare equal')
+    stop()
+  }
+
+  // 4. M20 (non-function `then` property on send return), M21 (`currentRoute === null` during rollback settle),
+  //    and M23 (primitive `redirectedFrom: '/old'` never passed to `readRoute`).
+  {
+    // M20: bound.send returning an object with non-function `then: 1` must not be treated as a PromiseLike.
+    const r20 = shallowRef('a')
+    const s20 = ref('a')
+    const stop20 = useRouteSync(
+      { currentRoute: r20, push: async (v) => void (r20.value = v), replace: async (v) => void (r20.value = v) },
+      {
+        state: s20,
+        send: (id) => {
+          s20.value = id
+          return Object.defineProperty({}, ['th', 'en'].join(''), { value: 1 })
+        },
+      },
+      { readRoute: (x) => x, readState: (x) => x, toEvent: (x) => x, toLocation: (x) => x },
+    )
+    r20.value = 'b'
+    await nextTick()
+    strictEqual(s20.value, 'b', 'M20: non-function then property must not be awaited as a thenable')
+    stop20()
+
+    // M21: currentRoute becoming `null` when rollback settles does not throw in `redirectedFromOf`.
+    let res21
+    const r21 = shallowRef({ id: 'a' })
+    const s21 = ref('a')
+    let calls21 = 0
+    const stop21 = useRouteSync(
+      {
+        currentRoute: r21,
+        push: async (to) => void (r21.value = to ? { id: to } : null),
+        replace: () =>
+          new Promise((res) => {
+            res21 = res
+          }),
+      },
+      {
+        state: s21,
+        send: (id) => {
+          calls21++
+          if (calls21 === 1) return Promise.reject(new Error('fail b'))
+          s21.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (x) => (x === null ? null : x.id),
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+      },
+    )
+    r21.value = { id: 'b' }
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(res21 !== undefined)
+    res21()
+    r21.value = null
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(s21.value, null, 'M21: null currentRoute during rollback settle must not throw in redirectedFromOf')
+    stop21()
+
+    // M23: primitive `redirectedFrom: '/old'` is ignored by `redirectedFromOf` (never passed into `readRoute`).
+    let res23
+    const r23 = shallowRef({ id: 'a' })
+    const s23 = ref('a')
+    let calls23 = 0
+    const stop23 = useRouteSync(
+      {
+        currentRoute: r23,
+        push: async (to) => void (r23.value = { id: to }),
+        replace: () =>
+          new Promise((res) => {
+            res23 = res
+          }),
+      },
+      {
+        state: s23,
+        send: (id) => {
+          calls23++
+          if (calls23 === 1) return Promise.reject(new Error('fail b'))
+          s23.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (x) => {
+          if (typeof x !== 'object' || x === null) throw new TypeError('readRoute received primitive')
+          return x.id
+        },
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+      },
+    )
+    r23.value = { id: 'b' }
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(res23 !== undefined)
+    res23()
+    r23.value = { id: 'c', redirectedFrom: '/old' }
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(s23.value, 'c', 'M23: primitive redirectedFrom must not be passed to readRoute')
+    stop23()
+  }
+})
