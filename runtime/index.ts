@@ -187,7 +187,7 @@ export interface Options {
    * and each handler in a nested call inside it so a throwing handler rolls back its own unit while leaving earlier
    * handlers of the same step intact. Must support nesting. Outputs leave without waiting for disk.
    */
-  readonly volatile?: Unit
+  readonly volatile?: <T>(this: void, run: () => T) => T
   /**
    * Sync pacing and two-tier stall bounds for a watermark store. Does not cover a synchronous `Store.step` call
    * blocking the JS thread (a blocked thread runs no timer).

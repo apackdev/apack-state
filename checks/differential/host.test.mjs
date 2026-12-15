@@ -2687,6 +2687,30 @@ for (const [name, kernel] of kernels) {
       ok(h.closed(), 'committed()=NaN closed host')
     }
 
+    // 3b. store.step() returning { kind: 'committed', commit: NaN } closes host and rejects send with CommitFailed('unknown')
+    {
+      const defects = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((fn) => fn()), { kind: 'committed', commit: Number.NaN }),
+          committed: () => 0,
+          durable: () => 0,
+          watch: () => () => {},
+        },
+        clock: manualClock(),
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      await rejects(
+        () => h.send('s', { type: 'PUT' }),
+        (err) => err instanceof CommitFailed && err.kind === 'unknown',
+      )
+      ok(h.closed(), 'step() returning commit=NaN closed host')
+      equal(h.read('s'), undefined, 'commit=NaN never released step')
+      equal(defects.length, 1)
+    }
+
     // 4. close() seeing store.durable()=Infinity closes cleanly with 1 defect and unknown: reason without releasing held steps
     {
       let commit = 0
@@ -3170,6 +3194,87 @@ for (const [name, kernel] of kernels) {
       ok(defects[0].includes('commit 3'))
       h.close('done')
     }
+
+    // 5e. Child `ended` output (with only log) is ignored by hasOutput, so write-only steps stay at 0 syncs while parent work runs
+    {
+      const { s, flushQueued } = makeManualSim()
+      let finishRelease
+      const h = host({
+        kernel,
+        store: s.store,
+        clock: s.clock,
+        calls: (what, _id, job, landed) => {
+          if (what === 'work') {
+            void job()
+            return
+          }
+          if (what === 'release') {
+            finishRelease = () => landed({ ok: true, value: job() })
+            return
+          }
+          landed({ ok: true, value: job() })
+        },
+      })
+      const childDef = define({
+        data: {},
+        holds: { h1: { acquire: () => 'r', release: () => {} } },
+      })
+      const parentDef = define({
+        initial: 'withKid',
+        data: {},
+        run: { work: () => new Promise(() => {}), done: () => {} },
+        states: {
+          withKid: {
+            starts: { kid: { state: childDef } },
+            on: { DROP: () => ({ at: 'withoutKid' }) },
+          },
+          withoutKid: {
+            on: {
+              SILENT: () => {
+                s.store.put('silent-under-parent', 1)
+              },
+            },
+          },
+        },
+      })
+      h.start('p', parentDef)
+      flushQueued()
+      await h.send('p', { type: 'DROP' })
+      ok(finishRelease !== undefined, 'child hold release is in flight')
+      equal(s.store.syncCount(), 0)
+      void h.send('p', { type: 'SILENT' })
+      equal(s.store.syncCount(), 0, 'silent write asks 0 syncs while parent work is running')
+      // Completing child hold release emits [{ kind: 'ended', ref: 'p/kid' }, { kind: 'log' }] -> NOT a visible output
+      finishRelease()
+      equal(s.store.syncCount(), 0, 'child ended output does not trigger sync for write-only step while parent is busy')
+      h.close('done')
+    }
+
+    // 5f. sim().store.answerSyncNext is one-shot and reverts to syncMode on the next sync
+    {
+      const { s, clock, flushQueued } = makeManualSim()
+      const h = host({ kernel, store: s.store, clock, calls: s.calls })
+      const st = define({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (s.store.put(`k${data.n + 1}`, data.n + 1), { data: { n: data.n + 1 } }) },
+      })
+      h.start('s', st)
+      flushQueued()
+      s.store.answerSyncNext({ kind: 'late', afterMs: 50 })
+      const p1 = h.send('s', { type: 'PUT' })
+      // First sync uses one-shot 'late' (not ready at t=0)
+      flushQueued()
+      equal(s.store.durableCount(), 0, 'first sync used one-shot late answer (50ms)')
+      clock.advance(50)
+      await p1
+      equal(s.store.durableCount(), 1)
+      // Second sync reverts to default syncMode ('durable' at t=0 via queued microtask, NOT 'late')
+      const p2 = h.send('s', { type: 'PUT' })
+      flushQueued()
+      await p2
+      equal(s.store.durableCount(), 2, 'second sync reverted to default syncMode after one-shot answerSyncNext')
+      h.close('done')
+    }
   })
 
   // holds: gate.sync-bounds
@@ -3267,9 +3372,11 @@ for (const [name, kernel] of kernels) {
       // Send is still taken during soft stall
       const p2 = h.send('s', { type: 'PUT' })
       equal(s.store.count(), 2, 'send still taken past soft time')
-      // Late sync answers at 1500ms -> ordinary success
+      // Late sync answers at 1500ms -> confirms ONLY upTo=1 (not commit 2), ordinary success
       clock.advance(500)
       await p1
+      equal(s.store.durableCount(), 1, 'late sync confirmed only asked upTo=1, not commit 2 that arrived during sync')
+      equal(h.read('s')?.data.n, 1, 'reader sees commit 1 before commit 2 is synced')
       s.store.sync()
       await p2
       equal(h.closed(), false, 'late sync answering after soft time is ordinary success')
@@ -3358,12 +3465,13 @@ for (const [name, kernel] of kernels) {
       ok(defects[1].includes('4 held steps'))
     }
 
-    // 4. Store.sync throw and Promise rejection both close as stop (unconfirmed, NEVER loss) with 1 defect
+    // 4. Store.sync throw and Promise rejection both close as stop (unconfirmed, NEVER loss) with 1 defect carrying error
     for (const mode of ['throw', 'reject']) {
       const clock = manualClock()
+      const syncErr = new Error(`sync ${mode} boom`)
       const s = sim(
         { later: () => {}, clock: { now: clock.now, after: clock.after } },
-        { watermark: true, syncAnswer: { kind: mode, error: new Error(`sync ${mode} boom`) } },
+        { watermark: true, syncAnswer: { kind: mode, error: syncErr } },
       )
       const defects = []
       const closed = []
@@ -3372,7 +3480,7 @@ for (const [name, kernel] of kernels) {
         store: s.store,
         clock,
         calls: s.calls,
-        outside: { defect: (d) => void defects.push(d.message) },
+        outside: { defect: (d) => void defects.push(d) },
       })
       h.onClose((why) => void closed.push(why))
       const st = define({
@@ -3385,7 +3493,8 @@ for (const [name, kernel] of kernels) {
       equal(out.ok, false)
       equal(out.failure.kind, 'unconfirmed', `sync ${mode} ends ask unconfirmed, never lost`)
       equal(defects.length, 1, `sync ${mode} raises exactly 1 defect`)
-      ok(defects[0].includes(`sync ${mode} boom`), `sync ${mode} defect carries reason`)
+      ok(defects[0].message.includes(`sync ${mode} boom`), `sync ${mode} defect carries reason`)
+      equal(defects[0].error, syncErr, `sync ${mode} defect attaches the thrown/rejected error`)
       ok(!closed[0].startsWith('lost: '), `sync ${mode} does not close as loss`)
     }
 
@@ -3508,6 +3617,189 @@ for (const [name, kernel] of kernels) {
       void h.send('s2', { type: 'PUT' })
       clock.advance(500)
       equal(h.closed(), false, 'reused host after clean stop() does not close at softMs (stopping was reset)')
+      h.close('done')
+    }
+
+    // 4e. Store.sync promise rejecting AFTER watch.durable(target) already confirmed that target is ignored (stale failSync)
+    {
+      let commit = 0
+      let durable = 0
+      let told
+      let rejectSync
+      const defects = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: () =>
+            new Promise((_resolve, reject) => {
+              rejectSync = reject
+            }),
+        },
+        clock: manualClock(),
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      const st = define({
+        data: {},
+        on: {
+          PUT: () => {
+            commit += 1
+          },
+        },
+        answers: { GET: () => 'alive' },
+      })
+      h.start('s', st)
+      const p1 = h.send('s', { type: 'PUT' })
+      // Confirm commit 1 BEFORE the sync promise rejects
+      durable = 1
+      told.durable(1)
+      await p1
+      rejectSync(new Error('stale sync rejection after durable'))
+      await Promise.resolve()
+      await Promise.resolve()
+      equal(h.closed(), false, 'stale sync rejection after watch.durable(target) leaves host open')
+      equal(defects, [], 'stale sync rejection raises no defect')
+      equal(await h.ask('s', 'GET', {}).outcome, { ok: true, value: 'alive' })
+      h.close('done')
+    }
+
+    // 4f. Cancelled hardMs timer firing late after a late-sync recovery (softMs < t < hardMs) is ignored
+    {
+      let now = 0
+      const allTimers = []
+      const clock = {
+        now: () => now,
+        after: (ms, run) => {
+          const entry = { ms, due: now + ms, run, cancelled: false }
+          allTimers.push(entry)
+          return () => {
+            entry.cancelled = true
+          }
+        },
+      }
+      let commit = 0
+      let durable = 0
+      let told
+      const defects = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((fn) => fn()), { kind: 'committed', commit: ++commit }),
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: () => {},
+        },
+        clock,
+        sync: { softMs: 100, hardMs: 500 },
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      const st = define({ data: { n: 0 }, on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) } })
+      h.start('s', st) // arms softMs (100ms)
+      equal(allTimers.length, 1)
+      // Fire softMs -> trips soft bound and arms hardMs (400ms remaining)
+      now = 100
+      allTimers[0].run()
+      equal(defects.length, 1)
+      equal(allTimers.length, 2, 'hardMs timer was armed after softMs')
+      const hardTimer = allTimers[1]
+      // Late sync confirms commit 1 before hardMs -> cancels hardMs timer
+      now = 200
+      durable = 1
+      told.durable(1)
+      equal(hardTimer.cancelled, true, 'late sync recovery cancelled hardMs timer')
+      // Fire the cancelled hardMs timer late anyway
+      now = 600
+      hardTimer.run()
+      equal(h.closed(), false, 'late cancelled hardMs timer does not close recovered host')
+      equal(defects.length, 1, 'late cancelled hardMs timer raises no second defect')
+      h.close('done')
+    }
+
+    // 4g. Stopping a single state h.stop('s1') does NOT latch `stopping`, so a later slow sync on 's2' stays open at softMs
+    {
+      const clock = manualClock()
+      const s = sim(
+        { later: () => {}, clock: { now: clock.now, after: clock.after } },
+        { watermark: true, syncAnswer: { kind: 'durable' } },
+      )
+      const h = host({
+        kernel,
+        store: s.store,
+        clock,
+        calls: s.calls,
+        sync: { softMs: 500, hardMs: 5000 },
+        outside: { defect: () => {} },
+      })
+      const st = define({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (s.store.put('k', data.n + 1), { data: { n: data.n + 1 } }) },
+      })
+      h.start('s1', st)
+      h.start('s2', st)
+      const stopOne = h.stop('s1')
+      clock.advance(0)
+      await stopOne
+      equal(h.closed(), false)
+      // Now stall sync on s2: crossing softMs must NOT close as if whole-host stop() were active
+      s.store.setSyncAnswer({ kind: 'never' })
+      void h.send('s2', { type: 'PUT' })
+      clock.advance(500)
+      equal(h.closed(), false, 'single-state stop(ref) does not turn softMs into a hard close')
+      h.close('done')
+    }
+
+    // 4h. Duplicate expiry of the same softMs timer emits only 1 soft defect and arms only 1 hardMs timer
+    {
+      let now = 0
+      const allTimers = []
+      const clock = {
+        now: () => now,
+        after: (ms, run) => {
+          const entry = { ms, due: now + ms, run, cancelled: false }
+          allTimers.push(entry)
+          return () => {
+            entry.cancelled = true
+          }
+        },
+      }
+      let commit = 0
+      const defects = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((fn) => fn()), { kind: 'committed', commit: ++commit }),
+          committed: () => commit,
+          durable: () => 0,
+          watch: () => () => {},
+          sync: () => {},
+        },
+        clock,
+        sync: { softMs: 100, hardMs: 500 },
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      h.start('s', define({ data: {} }))
+      equal(allTimers.length, 1)
+      now = 100
+      allTimers[0].run()
+      allTimers[0].run() // duplicate expiry of the exact same softMs timer
+      equal(defects.length, 1, 'duplicate softMs expiry raises only 1 soft defect')
+      equal(allTimers.length, 2, 'duplicate softMs expiry arms only 1 hardMs timer')
       h.close('done')
     }
 

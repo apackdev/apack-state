@@ -1,7 +1,7 @@
 // What a test of a state uses: a clock moved by hand, a wait for a state to be some way, a guard that fails on a
 // defect, two systems joined as a backend and its window are, and runs of events drawn from a seed.
 
-import type { AnyEvent, Def, Unit } from '../contract/index.ts'
+import type { AnyEvent, Def } from '../contract/index.ts'
 import { answered, state, type Asks, type Read, type Shape, type State } from '../door/index.ts'
 import {
   CommitFailed,
@@ -348,7 +348,7 @@ interface StoreHarnessBase {
  */
 export type StoreHarness =
   | (StoreHarnessBase & { readonly store: Store; readonly volatile?: undefined })
-  | (StoreHarnessBase & { readonly volatile: Unit; readonly store?: undefined })
+  | (StoreHarnessBase & { readonly volatile: <T>(this: void, run: () => T) => T; readonly store?: undefined })
 
 export interface CheckStoreOptions {
   /** Creates a fresh store harness for one conformance case. */

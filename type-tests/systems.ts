@@ -473,10 +473,21 @@ export const volatileOption = [
   system({ volatile: (run) => run() }),
   system({
     // @ts-expect-error `volatile` is called unbound
-    volatile(this: Bound, run: () => unknown) {
+    volatile<T>(this: Bound, run: () => T): T {
       void this.n
       return run()
     },
+  }),
+  checkStore({
+    create: () => ({
+      // @ts-expect-error `StoreHarness.volatile` is called unbound
+      volatile<T>(this: Bound, run: () => T): T {
+        void this.n
+        return run()
+      },
+      put: () => {},
+      get: () => undefined,
+    }),
   }),
   // @ts-expect-error `transact` was renamed to `volatile` so the caller writes the word
   system({ transact: (run: () => unknown) => run() }),
