@@ -376,8 +376,8 @@ const makeFakeRouter = (initial = { id: 't-42', panel: 'chat' }) => {
   const history = [initial]
   let index = 0
   const currentRoute = shallowRef(makeLoc(initial))
-  const setRoute = (slice) => {
-    currentRoute.value = makeLoc(slice)
+  const setRoute = (slice, redirectedFrom) => {
+    currentRoute.value = redirectedFrom === undefined ? makeLoc(slice) : { ...makeLoc(slice), redirectedFrom }
   }
   const counts = { pushes: 0, replaces: 0 }
   let pendingToken = 0
@@ -412,7 +412,7 @@ const makeFakeRouter = (initial = { id: 't-42', panel: 'chat' }) => {
     } else {
       history[index] = target
     }
-    setRoute(target)
+    setRoute(target, decision.kind === 'redirect' ? makeLoc(to) : undefined)
   }
   const router = {
     currentRoute,
@@ -2912,7 +2912,8 @@ test('R2 regressions: real vue-router 4 guard redirects on normalization/rollbac
     strictEqual(nanPushes, 0, 'M04: top-level NaN equal under Object.is must emit 0 pushes')
     stopNan()
 
-    // M12: completed state-driven push clears pendingNav, so a subsequent same-tick convergence skips replace.
+    // M12: completed state-driven push that does NOT change currentRoute (e.g. aborted in place, so stopRoute
+    // never runs) still clears pendingNav in syncToRouter so a subsequent same-tick convergence skips replace.
     const cur12 = shallowRef('a')
     let pushes12 = 0
     let replaces12 = 0
@@ -2920,9 +2921,9 @@ test('R2 regressions: real vue-router 4 guard redirects on normalization/rollbac
     const stopDirect12 = useRouteSync(
       {
         currentRoute: cur12,
-        push: async (next) => {
+        push: async () => {
           pushes12++
-          cur12.value = next
+          // Resolves without changing cur12 (aborted in place) -> stopRoute never fires.
         },
         replace: async (next) => {
           replaces12++
@@ -2931,7 +2932,9 @@ test('R2 regressions: real vue-router 4 guard redirects on normalization/rollbac
       },
       {
         state: state12,
-        send: () => {},
+        send: (id) => {
+          state12.value = id
+        },
       },
       {
         readRoute: (x) => x,
@@ -2940,21 +2943,18 @@ test('R2 regressions: real vue-router 4 guard redirects on normalization/rollbac
         toLocation: (x) => x,
       },
     )
-    // 1. State push 'a' -> 'b': push mutates cur12='b', syncToRouter resolves and clears pendingNav.
-    //    Notice stopRoute sees same('b', current='b') and returns BEFORE `pendingNav = undefined`!
-    //    So ONLY syncToRouter's `pendingNav = undefined` clears pendingNav here!
+    // 1. State push 'a' -> 'b' aborts in place (cur12 stays 'a', state rolls back to 'a'); ONLY syncToRouter clears pendingNav.
     state12.value = 'b'
     await nextTick()
     await new Promise((r) => setTimeout(r, 0))
     await nextTick()
     strictEqual(pushes12, 1)
     strictEqual(replaces12, 0)
-    // 2. Now move route to 'c' (send is no-op so state stays 'b'; wait: that calls stopRoute which clears pendingNav!).
-    //    Instead: mutate cur12 = 'c' AND state12 = 'c' in the SAME tick!
-    //    stopRoute sees same('c', current='c') -> returns WITHOUT touching pendingNav!
-    //    stopState sees sameAsRoute=true -> skips ONLY if pendingNav === undefined (i.e. cleared by syncToRouter)!
-    cur12.value = 'c'
+    strictEqual(state12.value, 'a')
+    // 2. Mutate state12 = 'c' BEFORE cur12 = 'c' so stopState runs first (before stopRoute) and skips replace
+    //    ONLY if syncToRouter cleared pendingNav on completion.
     state12.value = 'c'
+    cur12.value = 'c'
     await nextTick()
     await new Promise((r) => setTimeout(r, 0))
     await nextTick()
@@ -3483,5 +3483,476 @@ test('R3 regressions: external navigation during lazy/async normalization or rol
     strictEqual(state41.value, 'b', 'M41: aborted onError recovery push must roll state back to actual route b')
     strictEqual(fake41.readFakeSlice(fake41.router.currentRoute.value).id, 'b')
     stop41()
+  }
+})
+
+// holds: package.vue-router-sync
+test('R5 regressions: syncToRouter external route before stopRoute (1a/1b/M18), external same-slice supersedes slow push (2), and M27/M33/M56/M57/M62/M02/M03/M74/M13 mutants', async (t) => {
+  const Stub = defineComponent({ setup: () => () => h('div') })
+
+  // 1a & M18: syncToRouter resumes after an independent external route updated currentRoute (before stopRoute flushes)
+  // during `onAbort: 'stop'` rollback -> applies the external route ONCE (and updates lastRouteSlice so stopRoute
+  // does not double-send, killing M18).
+  {
+    let resolveReplace
+    const cur = shallowRef('a')
+    const stateRef = ref('a')
+    const sent = []
+    const stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => {
+          cur.value = to
+        },
+        replace: () =>
+          new Promise((resolve) => {
+            resolveReplace = resolve
+          }),
+      },
+      {
+        state: stateRef,
+        send: (id) => {
+          sent.push(id)
+          if (id === 'b') return Promise.reject(new Error('fail b'))
+          stateRef.value = id
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+      },
+    )
+    cur.value = 'b'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(resolveReplace !== undefined, 'rollback replace should be pending')
+    // Independent external navigation updates currentRoute in the same microtask turn as replace resolves:
+    resolveReplace()
+    cur.value = 'c'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(stateRef.value, 'c', '1a: external route c during rollback must apply when syncToRouter resumes first')
+    strictEqual(cur.value, 'c')
+    deepStrictEqual(sent, ['b', 'c'], 'M18: syncToRouter must update lastRouteSlice so stopRoute does not re-send c')
+    stop()
+  }
+
+  // 1b: syncToRouter resumes after an independent external `/missing-2` updated currentRoute (before stopRoute flushes)
+  // during `onAbort: 'apply-no-normalize'` normalization -> applies with allowNormalize=true and replaces URL to null.
+  {
+    let resolveReplace
+    const cur = shallowRef('t-1')
+    const stateRef = ref({ id: 't-1', at: 'detail', missing: null })
+    let replaces = 0
+    const stop = useRouteSync(
+      {
+        currentRoute: cur,
+        push: async (to) => {
+          cur.value = to
+        },
+        replace: (to) => {
+          replaces++
+          if (replaces === 1) {
+            return new Promise((resolve) => {
+              resolveReplace = resolve
+            })
+          }
+          cur.value = to
+          return Promise.resolve()
+        },
+      },
+      {
+        state: stateRef,
+        send: (id) => {
+          stateRef.value = id?.startsWith('missing')
+            ? { id: null, at: 'notFound', missing: id }
+            : { id, at: id ? 'detail' : 'list', missing: null }
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (x) => x,
+        readState: (v) => v.id,
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+      },
+    )
+    cur.value = 'missing-1'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    strictEqual(replaces, 1)
+    ok(resolveReplace !== undefined)
+    // Independent external missing-2 arrives as first replace resolves before stopRoute flushes:
+    resolveReplace()
+    cur.value = 'missing-2'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(stateRef.value.missing, 'missing-2')
+    strictEqual(cur.value, null, '1b: independent missing-2 must normalize and replace URL to null')
+    strictEqual(replaces, 2)
+    stop()
+  }
+
+  // 2: External navigation succeeding on the SAME slice as a paused state push clears pendingNav so the superseded
+  //    slow push throwing later never invokes onError (verified on real vue-router 4).
+  {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ name: 'detail', path: '/threads/:id', component: Stub }],
+    })
+    let pauseFirst = false
+    let rejectFirst
+    router.beforeEach((to) => {
+      if (pauseFirst && to.params.id === 'b') {
+        pauseFirst = false
+        return new Promise((_resolve, reject) => {
+          rejectFirst = () => reject(new Error('superseded slow push throw'))
+        })
+      }
+      return true
+    })
+    await router.push('/threads/a')
+    await router.isReady()
+    const stateRef = ref('a')
+    const errors = []
+    const stop = useRouteSync(
+      router,
+      {
+        state: stateRef,
+        send: (id) => {
+          stateRef.value = id
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ name: 'detail', params: { id } }),
+        onError: (err) => errors.push(err),
+      },
+    )
+    pauseFirst = true
+    stateRef.value = 'b'
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    ok(rejectFirst !== undefined, 'first push to b should be paused in guard')
+    // Independent external navigation to the SAME slice /threads/b succeeds:
+    await router.push('/threads/b')
+    await nextTick()
+    strictEqual(router.currentRoute.value.fullPath, '/threads/b')
+    // Now the superseded first guard throws: must NOT reach onError!
+    rejectFirst()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(
+      errors.length,
+      0,
+      'Finding 2: external navigation on same slice must supersede pendingNav and suppress onError',
+    )
+    stop()
+  }
+
+  // M27: handleSendFailure skips navigation when current already matches routeSlice (0 pushes, 0 replaces).
+  {
+    const fake = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const stateRef = ref('a')
+    let rej
+    const stop = useRouteSync(
+      fake.router,
+      {
+        state: stateRef,
+        send: () =>
+          new Promise((_res, r) => {
+            rej = r
+          }),
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+      },
+    )
+    fake.setRoute({ id: 'b', panel: 'chat' })
+    await nextTick()
+    // Earlier state commit already moved state to 'b' (matching routeSlice) before pendingSend rejects.
+    stateRef.value = 'b'
+    await nextTick()
+    rej(new Error('late reject'))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    strictEqual(fake.counts.replaces, 0, 'M27: must not replace when current already equals routeSlice')
+    strictEqual(fake.counts.pushes, 0)
+    stop()
+  }
+
+  // M33: onError recovery push (`mid -> a`, matching lastStateSlice) redirected by guard to `missing` normalizes and replaces URL.
+  {
+    const fake = makeFakeRouter({ id: 'a', panel: 'chat' })
+    const stateRef = ref({ id: 'a', at: 'detail' })
+    let rej
+    let first = true
+    const stop = useRouteSync(
+      fake.router,
+      {
+        state: stateRef,
+        send: (id) => {
+          if (first) {
+            first = false
+            return new Promise((_res, r) => {
+              rej = r
+            })
+          }
+          stateRef.value = id === 'missing' ? { id: null, at: 'notFound' } : { id, at: 'detail' }
+          return Promise.resolve()
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v.id,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+        onError: () => {
+          stateRef.value = { id: 'a', at: 'detail' }
+        },
+      },
+    )
+    fake.setRoute({ id: 'b', panel: 'chat' })
+    await nextTick()
+    stateRef.value = { id: 'mid', at: 'detail' }
+    await nextTick()
+    const pushesBefore33 = fake.counts.pushes
+    const replacesBefore33 = fake.counts.replaces
+    fake.setNextDecision({ kind: 'redirect', to: { id: 'missing', panel: 'chat' } })
+    rej(new Error('fail b'))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    strictEqual(stateRef.value.at, 'notFound', 'M33: recovery push redirected to missing must normalize')
+    strictEqual(
+      fake.readFakeSlice(fake.router.currentRoute.value).id,
+      null,
+      'M33: normalized redirect must replace URL to null',
+    )
+    strictEqual(fake.counts.pushes, pushesBefore33 + 1, 'M33: recovery redirect normalization must not push twice')
+    strictEqual(fake.counts.replaces, replacesBefore33 + 1, 'M33: recovery redirect normalization must use replace')
+    stop()
+  }
+
+  // M56 & M57: user-initiated OPEN landing during `allowNormalize = false` uses `onAbort: 'apply'`, so a guard
+  // redirecting that user move to `missing` normalizes to `notFound` and replaces URL to `null`.
+  {
+    const ctrl = makeControllableStore({ watermark: true, syncsLater: true })
+    const sys = system({ store: ctrl.store, clock: manualClock(), onDefect: () => {} })
+    t.after(() => sys.close())
+    sys.start('threads', threadsSurface, { selectedId: null, panel: 'chat' })
+    ctrl.flushSync()
+    await sys.settled()
+
+    const fake = makeFakeRouter({ id: null, panel: 'chat' })
+    const binding = vueBinding()
+    const app = createApp({ render: () => null })
+    binding.provide(app, sys)
+    const scope = effectScope()
+    const bound = scope.run(() => app.runWithContext(() => binding.useState('threads')))
+    const stop = scope.run(() =>
+      useRouteSync(fake.router, bound, {
+        readRoute: fake.readFakeSlice,
+        readState: (v) => ({ id: v.data.selectedId, panel: v.data.panel }),
+        toEvent: ({ id, panel }) => ({ type: 'ROUTE_SYNCED', id, panel }),
+        toLocation: (s) => s,
+      }),
+    )
+    await flushMicrotasks(sys)
+
+    fake.setNextDecision({ kind: 'abort' })
+    fake.setRoute({ id: 'missing', panel: 'chat' })
+    await nextTick()
+    ctrl.flushSync()
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+
+    // Now user sends OPEN('t-77', 'diff') while allowNormalize=false send is pending; guard redirects it to 'missing'.
+    const pushesBefore56 = fake.counts.pushes
+    const replacesBefore56 = fake.counts.replaces
+    fake.setNextDecision({ kind: 'redirect', to: { id: 'missing', panel: 'chat' } })
+    void bound.send({ type: 'OPEN', id: 't-77', panel: 'diff' })
+    for (let i = 0; i < 6; i++) {
+      ctrl.flushSync()
+      await nextTick()
+      await new Promise((r) => setTimeout(r, 0))
+    }
+    strictEqual(bound.state.value.at, 'notFound', 'M56/M57: user move redirected to missing must normalize')
+    deepStrictEqual(fake.readFakeSlice(fake.router.currentRoute.value), { id: null, panel: 'chat' })
+    strictEqual(fake.counts.pushes, pushesBefore56 + 1, 'M56: user move redirect normalization must not push twice')
+    strictEqual(fake.counts.replaces, replacesBefore56 + 1, 'M56: user move redirect normalization must use replace')
+    stop()
+    scope.stop()
+  }
+
+  // M62: synchronous throw from bound.send when `allowNormalize === false` passes `allowRevert = false` (no extra replace).
+  {
+    const fake = makeFakeRouter({ id: null, panel: 'chat' })
+    const stateRef = ref({ id: null, at: 'list' })
+    let calls = 0
+    const stop = useRouteSync(
+      fake.router,
+      {
+        state: stateRef,
+        send: () => {
+          calls++
+          if (calls === 1) {
+            stateRef.value = { id: null, at: 'notFound' }
+            return
+          }
+          throw new Error('sync throw under allowNormalize=false')
+        },
+      },
+      {
+        readRoute: (r) => readSingle(r.params.id),
+        readState: (v) => v.id,
+        toEvent: (id) => id,
+        toLocation: (id) => ({ id, panel: 'chat' }),
+      },
+    )
+    fake.setNextDecision({ kind: 'abort' })
+    fake.setRoute({ id: 'missing', panel: 'chat' })
+    await nextTick()
+    await new Promise((r) => setTimeout(r, 0))
+    await nextTick()
+    strictEqual(calls, 2)
+    strictEqual(fake.counts.replaces, 1, 'M62: sync throw under allowNormalize=false must not re-replace')
+    stop()
+  }
+
+  // M02 (`null` vs `{ a: 1 }`), M03 (`['a', undefined]` vs `['a']`), M13 (callable thenable), and M74 (stopRoute 1-tuple wrap).
+  {
+    const r = shallowRef(null)
+    let pushes = 0
+    const s = shallowRef(null)
+    const stop = useRouteSync(
+      {
+        currentRoute: r,
+        push: async (v) => {
+          pushes++
+          r.value = v
+        },
+        replace: async (v) => {
+          r.value = v
+        },
+      },
+      { state: s, send: (v) => void (s.value = v) },
+      { readRoute: (x) => x, readState: (x) => x, toEvent: (x) => x, toLocation: (x) => x },
+    )
+    // M02: null -> { a: 1 } must not throw TypeError in isPlain.
+    s.value = { a: 1 }
+    await nextTick()
+    strictEqual(pushes, 1, 'M02: null vs plain object compares cleanly')
+    s.value = null
+    await nextTick()
+    strictEqual(pushes, 2)
+
+    // M03: ['a', undefined] -> ['a'] must detect length mismatch even with trailing undefined.
+    s.value = ['a', undefined]
+    await nextTick()
+    strictEqual(pushes, 3)
+    s.value = ['a']
+    await nextTick()
+    strictEqual(pushes, 4, 'M03: [a, undefined] vs [a] must not compare equal')
+    stop()
+
+    // M13: callable thenable returned from bound.send is awaited cleanly.
+    const r13 = shallowRef('a')
+    const s13 = ref('a')
+    let finishCallable
+    const stop13 = useRouteSync(
+      {
+        currentRoute: r13,
+        push: async (v) => {
+          r13.value = v
+        },
+        replace: async (v) => {
+          r13.value = v
+        },
+      },
+      {
+        state: s13,
+        send: (id) => {
+          const callable = () => {}
+          Object.defineProperty(callable, ['th', 'en'].join(''), {
+            value: (onFulfilled) => {
+              finishCallable = () => {
+                s13.value = id
+                onFulfilled()
+              }
+            },
+          })
+          return callable
+        },
+      },
+      { readRoute: (x) => x, readState: (x) => x, toEvent: (x) => x, toLocation: (x) => x },
+    )
+    r13.value = 'b'
+    await nextTick()
+    ok(finishCallable !== undefined, 'M13: callable thenable must be recognized by isPromiseLike')
+    finishCallable()
+    await nextTick()
+    strictEqual(s13.value, 'b')
+    stop13()
+
+    // M74: stopRoute 1-tuple wrap ensures same-tick `A -> B -> A` (when `lastRouteSlice` moved to `B` via stopState
+    // and push stays pending) still triggers stopRoute for `A` instead of Vue swallowing `oldValue ('A') === newValue ('A')`.
+    let movedBack = false
+    const r74b = shallowRef('a')
+    const s74b = ref('a')
+    const sent74b = []
+    let release74
+    const stop74b = useRouteSync(
+      {
+        currentRoute: r74b,
+        push: () =>
+          new Promise((resolve) => {
+            release74 = resolve
+          }),
+        replace: async () => {},
+      },
+      {
+        state: s74b,
+        send: (id) => {
+          sent74b.push(id)
+          s74b.value = id
+        },
+      },
+      {
+        readRoute: (x) => x,
+        readState: (x) => x,
+        toEvent: (x) => x,
+        toLocation: (x) => x,
+        mode: () => {
+          // Runs synchronously inside stopState AFTER stopState sets lastRouteSlice='b' (still before stopRoute flushes).
+          if (!movedBack) {
+            movedBack = true
+            r74b.value = 'a'
+          }
+          return 'push'
+        },
+      },
+    )
+    // Trigger stopState first (with r74b='b' and s74b='c' so mode runs while lastRouteSlice='b'), then r74b flips back to 'a':
+    s74b.value = 'c'
+    r74b.value = 'b'
+    await nextTick()
+    ok(movedBack, 'M74 setup: mode ran inside stopState and flipped route back to a')
+    deepStrictEqual(sent74b, ['a'], 'M74: stopRoute 1-tuple wrap must still fire when route returns to Vue oldValue a')
+    strictEqual(s74b.value, 'a')
+    release74?.()
+    stop74b()
   }
 })

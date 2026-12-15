@@ -144,11 +144,19 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     if (!same(current, lastStateSlice)) return
     // No newer state intent: pull state back to the actual route whenever they disagree
     // (covers guard aborts, redirects, redirects back to the current route, cancelled navs, and rejections).
-    // When this navigation was itself a normalization, disallow re-normalizing on abort so hostile guards end in 1 step;
-    // when it was a failed-commit route rollback (`'stop'`), stop immediately rather than re-sending to a failed store.
-    const actual = readRoute(router.currentRoute.value)
+    // Preserve `onAbort` (`'apply-no-normalize'` / `'stop'`) only when the route stayed unchanged (aborted/rejected
+    // in place) or was redirected from `slice`; an independent external navigation that updated `currentRoute` before
+    // Vue's `stopRoute` flushed supersedes `onAbort` and applies normally.
+    const actualRoute = router.currentRoute.value
+    const actual = readRoute(actualRoute)
+    const routeChanged = !same(actual, lastRouteSlice)
     lastRouteSlice = actual
-    if (!same(actual, current) && onAbort !== 'stop') applyRoute(actual, onAbort === 'apply')
+    if (!same(actual, current)) {
+      const from = redirectedFromOf(actualRoute)
+      const ownOutcome = !routeChanged || (from !== undefined && same(readRoute(from), slice))
+      if (!ownOutcome) applyRoute(actual, true)
+      else if (onAbort !== 'stop') applyRoute(actual, onAbort === 'apply')
+    }
   }
 
   const handleSendFailure = (error: unknown, allowRevert: boolean): void => {
@@ -273,7 +281,12 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
       // `stopRoute` can run before `stopState` when a route mutates before a later same-tick state move).
       // While a route-driven send IS in flight (e.g. awaiting a watermark commit), a back/re-navigation to
       // `current` or `lastStateSlice` must supersede the in-flight send instead of being dropped.
-      if (pendingSend === undefined && (same(next, current) || !same(current, lastStateSlice))) return
+      if (pendingSend === undefined && (same(next, current) || !same(current, lastStateSlice))) {
+        // An external navigation that lands on the already-matching current slice supersedes any in-flight `pendingNav`
+        // (e.g. a slower state push to the same slice whose guard later throws must not fire `onError`).
+        if (same(next, current)) pendingNav = undefined
+        return
+      }
       const nav = pendingNav
       pendingNav = undefined
       // Real `vue-router` 4 guard redirects fire `stopRoute` before `syncToRouter` resumes and set `redirectedFrom`
