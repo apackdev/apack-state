@@ -466,6 +466,60 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     equal(s.store.step(() => {}).kind, 'lost')
   }
 
+  // 1d. sim() guards: commitBeside snapshot isolation across crash, post-loss sync/flush/duplicate-lost, and crash before lost callback
+  {
+    // commitBeside snapshots rows at commit time so sync(1) + crash() never leaks unsynced commit 2
+    const { s, flushQueued } = makeManualSim()
+    const c1 = s.store.commitBeside('ext', 1)
+    equal(c1, 1)
+    s.store.step((unit) => unit(() => s.store.put('later', 2)))
+    s.store.sync(1)
+    flushQueued()
+    s.store.crash()
+    equal(s.store.durableGet('ext'), 1, 'commitBeside row survives sync(1) + crash()')
+    equal(s.store.durableGet('later'), undefined, 'commit 2 does not leak into commitBeside snapshot')
+  }
+  {
+    // After syncAnswer: { kind: 'lost' } fires (lost = true without tailLost), subsequent sync(), flush(), and second sync(upTo) are no-ops
+    const { s, flushQueued } = makeManualSim({ syncAnswer: { kind: 'lost', why: 'lost once' } })
+    let lostCalls = 0
+    s.store.watch({
+      durable: () => {},
+      lost: () => {
+        lostCalls += 1
+      },
+    })
+    s.store.step((unit) => unit(() => s.store.put('a', 1))) // commit 1
+    s.store.sync(1)
+    flushQueued()
+    equal(lostCalls, 1)
+    equal(s.store.durableCount(), 0)
+    // Calling sync(), flush(), and a second sync(1) after loss must neither advance durable nor re-notify watch.lost
+    s.store.sync()
+    s.store.flush()
+    equal(s.store.durableCount(), 0, 'post-loss sync() and flush() do not advance durable')
+    equal(s.store.durableGet('a'), undefined, 'post-loss flush() does not promote lost rows')
+    s.store.sync(1)
+    flushQueued()
+    equal(lostCalls, 1, 'second lost sync callback does not re-notify watch.lost')
+  }
+  {
+    // Crashing before a queued syncAnswer: { kind: 'lost' } callback runs suppresses watch.lost
+    const { s, flushQueued } = makeManualSim({ syncAnswer: { kind: 'lost', why: 'lost after crash' } })
+    let lostCalls = 0
+    s.store.watch({
+      durable: () => {},
+      lost: () => {
+        lostCalls += 1
+      },
+    })
+    s.store.step((unit) => unit(() => s.store.put('a', 1)))
+    s.store.sync(1)
+    s.store.crash()
+    flushQueued()
+    equal(lostCalls, 0, 'queued lost sync callback does not fire watch.lost after crash()')
+  }
+
   // 1b. In-flight sync resolving after loseTail (with no step 3) notifies watch.lost once and closes the host as lost
   {
     const { s, clock, flushQueued } = makeManualSim()

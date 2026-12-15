@@ -2743,6 +2743,31 @@ for (const [name, kernel] of kernels) {
       ok(closed[0].startsWith('unknown: '), `expected unknown: close reason, got: ${closed[0]}`)
     }
 
+    // 4b. After host is closed, non-finite watch.durable(NaN) and watch.lost(NaN) are clean no-ops (0 defects)
+    {
+      let told
+      const defects = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((fn) => fn()), { kind: 'committed', commit: 0 }),
+          committed: () => 0,
+          durable: () => 0,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+        },
+        clock: manualClock(),
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      h.close('done')
+      told.durable(Number.NaN)
+      told.lost(Number.NaN, 'late')
+      equal(defects, [], 'post-close non-finite watch.durable(NaN) and watch.lost(NaN) raise no defect')
+    }
+
     // 5. Negative initial durable watermark (-1) with commit 0 still asks sync(0) and does not release commit 0 on abort
     {
       let commit = -1
@@ -3605,6 +3630,8 @@ for (const [name, kernel] of kernels) {
       { softMs: Number.NaN },
       { hardMs: Number.POSITIVE_INFINITY },
       { softMs: 2000, hardMs: 1000 },
+      { softHeld: 0 },
+      { softHeld: 1.5 },
       { softHeld: 10, hardHeld: 5 },
       { hardHeld: 1.5 },
     ]) {
@@ -3810,6 +3837,82 @@ for (const [name, kernel] of kernels) {
       h.close('done')
     }
 
+    // 3c. Equal boundary softHeld === hardHeld is valid (does not throw) and closes as stop at that count,
+    //     and softCountTripped clears BEFORE subscribers run so a subscriber ask succeeds as leaving drops below softHeld
+    {
+      let commit = 0
+      const hEq = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((fn) => fn()), { kind: 'committed', commit: ++commit }),
+          committed: () => commit,
+          durable: () => 0,
+          watch: () => () => {},
+          sync: () => {},
+        },
+        clock: manualClock(),
+        sync: { softHeld: 2, hardHeld: 2 },
+        outside: { defect: () => {} },
+      })
+      hEq.start('s', define({ data: {}, on: { PUT: () => {} } })) // held 1
+      equal(hEq.closed(), false)
+      void hEq.send('s', { type: 'PUT' }) // held 2 -> closes at softHeld === hardHeld
+      ok(hEq.closed(), 'softHeld === hardHeld is accepted and closes at 2 held steps')
+    }
+    {
+      let commit = 0
+      let durable = 0
+      let told
+      let subAsk
+      const hSub = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: () => {},
+        },
+        clock: manualClock(),
+        sync: { softHeld: 2, hardHeld: 5 },
+        outside: { defect: () => {} },
+      })
+      const st = define({
+        data: { n: 0 },
+        on: {
+          PUT: (_e, { data }) => {
+            commit += 1
+            return { data: { n: data.n + 1 } }
+          },
+        },
+        answers: { GET: (_a, { data }) => data.n },
+      })
+      hSub.start('s', st)
+      void hSub.send('s', { type: 'PUT' }) // commit 1 (held 1)
+      void hSub.send('s', { type: 'PUT' }) // commit 2 (held 2 -> softCountTripped = true)
+      hSub.subscribe(() => {
+        if (subAsk === undefined && hSub.read('s')?.data.n === 1) {
+          // leaving.length has already shifted from 2 -> 1 (< softHeld=2), so softCountTripped MUST be false here
+          subAsk = hSub.ask('s', 'GET', {})
+        }
+      })
+      durable = 1
+      told.durable(1)
+      ok(subAsk !== undefined, 'subscriber ran and issued ask when commit 1 left')
+      durable = 2
+      told.durable(2)
+      equal(await subAsk.outcome, { ok: true, value: 2 }, 'subscriber ask was not refused unavailable')
+      hSub.close('done')
+    }
+
     // 4. Store.sync throw and Promise rejection both close as stop (unconfirmed, NEVER loss) with 1 defect carrying error
     for (const mode of ['throw', 'reject']) {
       const clock = manualClock()
@@ -3850,9 +3953,9 @@ for (const [name, kernel] of kernels) {
       ok(!closed[0].startsWith('lost: '), `sync ${mode} does not close as loss`)
     }
 
-    // 4b. Store.sync returning a hostile/throwing thenable (throwing .then() or getter throwing on 1st/2nd access)
+    // 4b. Store.sync returning a hostile/throwing thenable (object or function thenable, throwing .then() or getter)
     //     closes cleanly as stop without throwing out of turn()
-    for (const kind of ['then-throws', 'getter-throws-first', 'getter-throws-second']) {
+    for (const kind of ['then-throws', 'getter-throws-first', 'getter-throws-second', 'fn-thenable']) {
       let commit = 0
       let accesses = 0
       const defects = []
@@ -3866,27 +3969,29 @@ for (const [name, kernel] of kernels) {
           durable: () => 0,
           watch: () => () => {},
           sync: () =>
-            new Proxy(
-              {},
-              {
-                get(_t, prop) {
-                  if (prop !== String('then')) return undefined
-                  if (kind === 'then-throws') {
-                    return () => {
-                      throw new Error('hostile thenable .then() threw')
-                    }
-                  }
-                  if (kind === 'getter-throws-first') {
-                    throw new Error('hostile .then getter threw')
-                  }
-                  accesses += 1
-                  if (accesses > 1) throw new Error('second .then access should never occur')
+            new Proxy(kind === 'fn-thenable' ? () => {} : {}, {
+              get(_t, prop) {
+                if (prop !== String('then')) return undefined
+                if (kind === 'fn-thenable') {
                   return (_ok, fail) => {
-                    fail(new Error('single-read thenable rejected'))
+                    fail(new Error('function thenable rejected'))
                   }
-                },
+                }
+                if (kind === 'then-throws') {
+                  return () => {
+                    throw new Error('hostile thenable .then() threw')
+                  }
+                }
+                if (kind === 'getter-throws-first') {
+                  throw new Error('hostile .then getter threw')
+                }
+                accesses += 1
+                if (accesses > 1) throw new Error('second .then access should never occur')
+                return (_ok, fail) => {
+                  fail(new Error('single-read thenable rejected'))
+                }
               },
-            ),
+            }),
         },
         clock: manualClock(),
         outside: { defect: (d) => void defects.push(d.message) },
@@ -3901,6 +4006,99 @@ for (const [name, kernel] of kernels) {
         equal(accesses, 1, 'host read .then getter exactly once')
         ok(defects[0].includes('single-read thenable rejected'))
       }
+      if (kind === 'fn-thenable') {
+        ok(defects[0].includes('function thenable rejected'))
+      }
+    }
+
+    // 4b2. Throwing sync-timer cancel() is isolated by safe('timer', cancel) so publication finishes cleanly
+    {
+      let commit = 0
+      let durable = 0
+      let told
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => (run((fn) => fn()), { kind: 'committed', commit: ++commit }),
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: () => {},
+        },
+        clock: {
+          now: () => 0,
+          after: () => () => {
+            throw new Error('sync timer cancel threw')
+          },
+        },
+      })
+      h.start('s', define({ data: { ok: true } }))
+      durable = 1
+      told.durable(1)
+      equal(h.closed(), false, 'throwing sync-timer cancel() does not close or abort turn')
+      equal(h.read('s')?.data.ok, true, 'step still published despite throwing timer cancel')
+      equal(h.faults.length, 1, 'throwing sync-timer cancel() recorded 1 fault')
+      h.close('done')
+    }
+
+    // 4b3. Re-entrant stop() called while softTimeTripped === true when watch.durable(target) is already queued ahead of it
+    //      does NOT close the host because softTimeTripped clears before stop()'s second turn runs
+    {
+      const clock = manualClock()
+      let commit = 0
+      let durable = 0
+      let told
+      let stopP
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: () => {},
+        },
+        clock,
+        sync: { softMs: 100, hardMs: 5000 },
+        outside: {
+          defect: () => {
+            // Inside the softMs defect callback (busy === true, softTimeTripped === true):
+            // 1. Queue watch.durable(1) ahead in `waiting` (will clear softTimeTripped)
+            // 2. Call h.stop() re-entrantly (queues stop + its softTimeTripped check AFTER watch.durable(1))
+            durable = 1
+            told.durable(1)
+            stopP = h.stop()
+          },
+        },
+      })
+      h.start(
+        's',
+        define({
+          data: {},
+          on: {
+            PUT: () => {
+              commit += 1
+            },
+          },
+        }),
+      )
+      void h.send('s', { type: 'PUT' }) // commit 1 -> sync(1)
+      clock.advance(100) // triggers softMs defect -> queues durable(1) then h.stop()
+      ok(stopP !== undefined)
+      await stopP
+      equal(h.closed(), false, 're-entrant stop() after queued durable(1) cleared softTimeTripped stays open')
+      h.close('done')
     }
 
     // 4c. Tripping BOTH soft time AND soft held-steps bounds simultaneously reports both bounds in ask refusal

@@ -466,6 +466,46 @@ export const gate: readonly Case[] = [
         )
       }
 
+      // 3b. Open-gate stop(-Infinity) and lost(-Infinity) fall back to cfg.durable (never fabricate a loss of already-left commits)
+      {
+        const bStop = gateBench(kernel)
+        bStop.tell({ kind: 'durable', upTo: 2 })
+        equal(went(bStop.committed(2, [publish])), [2], 'commit 2 leaves when durable is 2')
+        bStop.committed(3, [publish], 'a3')
+        const out = bStop.tell({ kind: 'stop', durable: Number.NEGATIVE_INFINITY, why: 'closing' })
+        equal(went(out), [], 'stop(-Infinity) releases no held step')
+        equal(
+          dropped(out).map((s) => s.commit),
+          [3],
+          'stop(-Infinity) drops held step 3 as unconfirmed',
+        )
+        equal(
+          out.some((o) => o.kind === 'halt' || o.kind === 'defect'),
+          false,
+          'stop(-Infinity) does not fabricate a loss of already-left commit 2',
+        )
+      }
+      {
+        const bLost = gateBench(kernel)
+        bLost.tell({ kind: 'durable', upTo: 2 })
+        equal(went(bLost.committed(2, [publish])), [2], 'commit 2 leaves when durable is 2')
+        bLost.committed(3, [publish], 'a3')
+        const out = bLost.tell({ kind: 'lost', durable: Number.NEGATIVE_INFINITY, why: 'corrupt' })
+        equal(went(out), [], 'lost(-Infinity) releases no held step')
+        equal(
+          dropped(out).map((s) => s.commit),
+          [3],
+          'lost(-Infinity) drops held step 3',
+        )
+        const def = out.find((o) => o.kind === 'defect')
+        ok(
+          def?.kind === 'defect' &&
+            def.message.includes('committed after 2') &&
+            !def.message.includes('durable up to 2'),
+          'lost(-Infinity) falls back to cfg.durable=2 without fabricating loss of already-left commit 2',
+        )
+      }
+
       // 4. Non-finite commit numbers (-Infinity, +Infinity, NaN) never leave immediately or on durable / stop / lost
       for (const bad of [Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, Number.NaN]) {
         const b4 = gateBench(kernel)

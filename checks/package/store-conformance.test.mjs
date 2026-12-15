@@ -60,6 +60,8 @@ test('checkStore passes on sim store set to durable on return (watermark: false)
         get: s.store.get,
         crash: () => s.store.crash().durable,
         crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
+        // Supplying loseTail on a watermark: false store still skips Case 7 with the watermark reason
+        loseTail: () => s.store.loseTail(),
       }
     },
   })
@@ -70,8 +72,13 @@ test('checkStore passes on sim store set to durable on return (watermark: false)
     'all 6 non-tail-loss cases passed on durable-on-return sim store',
   )
   equal(
-    results.filter((r) => r.status === 'skipped').map((r) => r.name),
-    ['tail loss closes the system, writes no step on top of the lost commit, and lets nothing of the lost step leave'],
+    results.filter((r) => r.status === 'skipped').map((r) => [r.name, r.reason]),
+    [
+      [
+        'tail loss closes the system, writes no step on top of the lost commit, and lets nothing of the lost step leave',
+        'tail loss applies to a watermark store',
+      ],
+    ],
   )
 })
 
