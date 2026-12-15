@@ -546,6 +546,61 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     )
   }
   {
+    // Durable-on-return commitBeside marks row durable immediately and survives crash()
+    const { s } = makeManualSim({ watermark: false, syncsLater: false })
+    equal(s.store.commitBeside('ext', 1), 1)
+    equal(s.store.durableCount(), 1)
+    equal(s.store.durableGet('ext'), 1)
+    s.store.crash()
+    equal(s.store.durableGet('ext'), 1, 'durable-on-return commitBeside survives crash()')
+  }
+  {
+    // Clean epoch rollover numbers both commitBeside and throw-after step commits in epoch 1 (>= 1_000_001)
+    const { s: sBeside } = makeManualSim()
+    sBeside.store.loseTail()
+    ok(sBeside.store.commitBeside('ext', 1) >= 1_000_001, 'commitBeside after clean epoch rollover uses new epoch')
+
+    const { s: sThrow } = makeManualSim()
+    sThrow.store.loseTail()
+    sThrow.store.failNext({ kind: 'throw', when: 'after', error: new Error('throw after commit') })
+    let threw = false
+    try {
+      sThrow.store.step((unit) => unit(() => sThrow.store.put('k', 1)))
+    } catch {
+      threw = true
+    }
+    ok(threw)
+    ok(sThrow.store.committed() >= 1_000_001, 'throw-after step after clean epoch rollover uses new epoch')
+  }
+  {
+    // notifyTailLost respects watermark: false (never notifies watch.lost on a non-watermark store with syncsLater: true)
+    const { s } = makeManualSim({ watermark: false, syncsLater: true })
+    let lostCalls = 0
+    s.store.watch({
+      durable: () => {},
+      lost: () => {
+        lostCalls += 1
+      },
+    })
+    s.store.step((unit) => unit(() => s.store.put('k', 1)))
+    s.store.loseTail('tail lost')
+    s.store.sync()
+    equal(lostCalls, 0, 'notifyTailLost does not fire watch.lost when watermark is false')
+  }
+  {
+    // syncAnswer: { kind: 'lost' } without explicit `why` uses the default non-empty reason
+    const { s, flushQueued } = makeManualSim({ syncAnswer: { kind: 'lost' } })
+    const reasons = []
+    s.store.watch({
+      durable: () => {},
+      lost: (_d, why) => void reasons.push(why),
+    })
+    s.store.step((unit) => unit(() => s.store.put('k', 1)))
+    s.store.sync(1)
+    flushQueued()
+    equal(reasons, ['the store lost uncommitted rows'])
+  }
+  {
     // Crashing before a queued syncAnswer: { kind: 'lost' } callback runs suppresses watch.lost
     const { s, flushQueued } = makeManualSim({ syncAnswer: { kind: 'lost', why: 'lost after crash' } })
     let lostCalls = 0

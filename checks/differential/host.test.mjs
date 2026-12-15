@@ -4351,6 +4351,11 @@ for (const [name, kernel] of kernels) {
       equal(defects.length, 1, 'duplicate softMs expiry raises only 1 soft defect')
       equal(allTimers.length, 2, 'duplicate softMs expiry arms only 1 hardMs timer')
       h.close('done')
+      equal(
+        allTimers[1].cancelled,
+        true,
+        'duplicate softMs expiry must not clobber hardMs cancel handle (hardMs timer is cancelled on close)',
+      )
     }
 
     // 5. Graceful stop() waits for last sync no longer than softMs (never waits for hardMs), closing as stop (never loss, 0 defects)

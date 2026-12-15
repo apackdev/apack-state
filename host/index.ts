@@ -783,9 +783,11 @@ export const host = (ports: Ports): Host => {
       const msg = `sync hard time bound (${syncBounds.hardMs} ms) exceeded while waiting for commit ${mine.target}`
       stopBySync(msg, msg)
     }
+    let softFired = false
     cancelSyncTimer = clock.after(syncBounds.softMs, () =>
       turn(() => {
-        if (closed !== undefined || syncAsk !== mine) return
+        if (softFired || closed !== undefined || syncAsk !== mine) return
+        softFired = true
         cancelSyncTimer = undefined
         if (stopping) {
           stopOnSoftTimeout(`stop timed out waiting for sync past ${syncBounds.softMs} ms`)
@@ -795,7 +797,6 @@ export const host = (ports: Ports): Host => {
           onHardTimeout()
           return
         }
-        if (softTimeTripped) return
         softTimeTripped = true
         safe('defect', () =>
           outside.defect?.({
