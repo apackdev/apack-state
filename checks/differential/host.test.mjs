@@ -3083,6 +3083,56 @@ for (const [name, kernel] of kernels) {
       h.close('done')
     }
 
+    // 2d. Mid-turn turnSteps uses maybeAskSync(false), so >= turnSteps write-only steps in one turn while work runs ask 0 syncs
+    {
+      let commit = 0
+      const syncTargets = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => 0,
+          watch: () => () => {},
+          sync: (upTo) => {
+            syncTargets.push(upTo)
+          },
+        },
+        clock: manualClock(),
+        sync: { turnSteps: 4 },
+      })
+      const st = define({
+        initial: 'busy',
+        data: {},
+        states: {
+          busy: {
+            run: { work: () => new Promise(() => {}), done: () => {} },
+            on: {
+              SILENT: () => {
+                commit += 1
+              },
+            },
+          },
+        },
+      })
+      h.start('s', st)
+      h.start('trigger', define({ data: { go: false }, on: { GO: () => ({ data: { go: true } }) } }))
+      let startedBatch = false
+      h.subscribe(() => {
+        if (startedBatch) return
+        startedBatch = true
+        for (let i = 0; i < 4; i++) void h.send('s', { type: 'SILENT' })
+      })
+      void h.send('trigger', { type: 'GO' })
+      equal(commit, 4, 'all 4 write-only steps committed in one turn')
+      equal(syncTargets, [], 'mid-turn turnSteps asks 0 syncs for pure write-only steps while work runs')
+      h.close('done')
+    }
+
     // 3. N steps arriving during one sync = at most 2 syncs
     {
       const { s, flushQueued } = makeManualSim()
@@ -4402,11 +4452,14 @@ for (const [name, kernel] of kernels) {
     }
 
     // 5b. Overlapping stop() calls keep `stopping = true` until ALL stop() calls finish, so the second still times out at softMs
+    //     and passes real `durable` (not 0) to stopOnSoftTimeout so already-left commits never become a false loss
     {
       const clock = manualClock()
       let commit = 0
       let durable = 0
       let told
+      const defects = []
+      const closed = []
       const h = host({
         kernel,
         store: {
@@ -4425,21 +4478,26 @@ for (const [name, kernel] of kernels) {
         },
         clock,
         sync: { softMs: 200, hardMs: 5000 },
+        outside: { defect: (d) => void defects.push(d.message) },
       })
+      h.onClose((why) => void closed.push(why))
       h.start('s', define({ data: {} })) // commit 1
       durable = 1
       told.durable(1)
       const stop1 = h.stop() // commit 2
       const stop2 = h.stop() // commit 3
-      // Confirm only commit 2 -> resolves stop1 while stop2 remains pending on commit 3
+      // Confirm only commit 2 -> resolves stop1 while stop2 remains pending on commit 3 (durable === 2 > 0)
       durable = 2
       told.durable(2)
       await stop1
       equal(h.closed(), false, 'host still open waiting for stop2')
-      // Advancing clock by softMs (200ms) must time out stop2 (not wait 5000ms for hardMs)
+      // Advancing clock by softMs (200ms) must time out stop2 as a clean stop (0 defects, never false loss)
       clock.advance(200)
       await stop2
       ok(h.closed(), 'overlapping second stop() still timed out at softMs')
+      equal(defects, [], 'stopOnSoftTimeout with durable=2 raises no false loss defect')
+      equal(closed.length, 1)
+      ok(!closed[0].startsWith('lost: '), `stopOnSoftTimeout with durable=2 closes as stop, got: ${closed[0]}`)
     }
 
     // 5c. Out-of-order watch.durable(lower) does NOT regress host's cached durable watermark, so a later sync rejection
@@ -4776,6 +4834,25 @@ for (const [name, kernel] of kernels) {
         })
         told.lost(0, hostile)
         ok(hh.closed(), 'hostile watch.lost reason closed host cleanly without throwing')
+        equal(defs.length, 1)
+      }
+      // Through failCommit (StepEnded 'aborted' with hostile why)
+      {
+        const defs = []
+        const hh = host({
+          kernel,
+          store: {
+            watermark: false,
+            step: () => ({ kind: 'aborted', why: hostile }),
+            committed: () => 0,
+            durable: () => 0,
+            watch: () => () => {},
+          },
+          clock,
+          outside: { defect: (d) => void defs.push(d.message) },
+        })
+        hh.start('s', st)
+        ok(hh.closed(), 'hostile failCommit reason closed host cleanly without throwing')
         equal(defs.length, 1)
       }
     }
