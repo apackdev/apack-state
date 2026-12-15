@@ -72,9 +72,11 @@ test('package system: host-asked sync counts, commitBeside read, method this-bin
   equal(await sys.ask(h, 'GET').outcome, { ok: true, value: 0 })
   equal(s.store.syncCount(), 0, 'read on durable commit asks 0 syncs')
 
-  // External write beside the system -> read asks 1 sync for that external commit
+  // External write beside the system -> read asks 1 sync for that external commit (and commitBeside stays unsynced until sync)
   const extSeq = s.store.commitBeside('pack-row', 'v1')
   equal(extSeq, 1)
+  equal(s.store.durableCount(), 0, 'commitBeside on watermark store is not durable before sync')
+  equal(s.store.durableGet('pack-row'), undefined, 'commitBeside row is not in durableGet before sync')
   const readExt = sys.ask(h, 'GET')
   equal(s.store.syncCount(), 1, 'read on unsynced commitBeside asks 1 sync')
   equal(seenThis, wrapped, 'Store.sync is invoked as a method with this === store')
@@ -158,6 +160,40 @@ test('package system: default bounds (1000ms / 30000ms / 1024 held), soft recove
     // Syncing clears held steps below softHeld -> asks resume
     s.store.sync()
     equal(await sys.ask(h, 'GET').outcome, { ok: true, value: 1_024 })
+  }
+
+  // 2b. Default hardHeld bound (16,384): stays open at 16,383 held steps and closes as stop (unconfirmed) at 16,384
+  {
+    const { s, clock } = makeManualSim({ syncAnswer: { kind: 'never' } })
+    const defects = []
+    const closed = []
+    const sys = system({ store: s.store, clock, onDefect: (d) => void defects.push(d.message) })
+    sys.onClose((why) => void closed.push(why))
+    t.after(() => sys.close())
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        on: { PUT: (_e, { data }) => (s.store.put('k', data.n + 1), { data: { n: data.n + 1 } }) },
+        answers: (answer) => ({
+          SAVE: answer(
+            (_a, { data }) => (s.store.put('k', data.n + 1), answered(data.n + 1, { data: { n: data.n + 1 } })),
+          ),
+        }),
+      }),
+    )
+    const heldAsk = sys.ask(h, 'SAVE')
+    for (let i = 1; i < 16_383; i++) void sys.send(h, { type: 'PUT' })
+    equal(sys.closed(), false, '16383 held steps stays below default hardHeld 16384')
+    equal(defects.length, 1, 'only default softHeld 1024 defect raised so far')
+    void sys.send(h, { type: 'PUT' })
+    ok(sys.closed(), '16384th held step trips default hardHeld 16384')
+    const out = await heldAsk.outcome
+    equal(out.ok, false)
+    equal(out.failure.kind, 'unconfirmed', 'default hardHeld closes as stop (unconfirmed), never loss')
+    equal(defects.length, 2)
+    ok(defects[1].includes('16384 held steps'))
+    ok(!closed[0].startsWith('lost: '))
   }
 
   // 3. softMs === hardMs closes immediately at softMs as stop; hardHeld closes as stop (never loss) with asks unconfirmed
@@ -371,6 +407,7 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     const a2 = sys.ask(h, 'SAVE', { key: 'k2', value: 'v2' })
     s.store.loseTail('recovery dropped k2')
     equal(s.store.epoch(), 1, 'loseTail advanced epoch')
+    equal(s.store.committed(), 1, 'loseTail resets committed() back to durable')
     equal(s.store.get('k1'), 'v1', 'loseTail kept durable row k1')
     equal(s.store.get('k2'), undefined, 'loseTail discarded unsynced row k2')
 
@@ -395,7 +432,19 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     const { s, clock, flushQueued } = makeManualSim()
     const defects = []
     const closed = []
-    const sys = system({ store: s.store, clock, onDefect: (d) => void defects.push(d.message) })
+    let lostCalls = 0
+    const wrapped = {
+      ...s.store,
+      watch: (told) =>
+        s.store.watch({
+          durable: (upTo) => told.durable(upTo),
+          lost: (durable, why) => {
+            lostCalls += 1
+            told.lost(durable, why)
+          },
+        }),
+    }
+    const sys = system({ store: wrapped, clock, onDefect: (d) => void defects.push(d.message) })
     sys.onClose((why) => void closed.push(why))
     t.after(() => sys.close())
     const h = sys.start(
@@ -418,8 +467,10 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     // Lose tail while store.sync(2) is in flight, then let the in-flight sync complete without issuing a step 3
     s.store.loseTail('dropped commit 2')
     equal(sys.closed(), false, 'loseTail alone has not yet notified watcher')
+    equal(lostCalls, 0)
     flushQueued()
     ok(sys.closed(), 'in-flight sync resolving after loseTail notifies watch.lost and closes host')
+    equal(lostCalls, 1, 'watch.lost delivered once')
     const out2 = await a2.outcome
     equal(out2.ok, false)
     equal(out2.failure.kind, 'lost')
@@ -427,9 +478,10 @@ test('package system: sim() tail loss in new epoch ends next step lost (CommitFa
     ok(defects[0].includes('dropped commit 2'))
     equal(closed.length, 1)
     ok(closed[0].startsWith('lost: '))
-    // A second sync call after tail loss has already been notified does not notify a second time
+    // A second sync call after tail loss has already been notified does not call watch.lost a second time
     s.store.sync()
-    equal(defects.length, 1, 'notifyTailLost only notifies once')
+    equal(lostCalls, 1, 'notifyTailLost calls watch.lost strictly once')
+    equal(defects.length, 1)
   }
 
   // 2. Clean recovery with nothing unsynced (commit === durable): epoch advances and next step goes on cleanly

@@ -2933,6 +2933,65 @@ for (const [name, kernel] of kernels) {
       h.close('done')
     }
 
+    // 2b. Mid-turn stepsInTurn counter resets after asking at turnSteps (does not ask on every subsequent step of the same turn)
+    {
+      let commit = 0
+      let durable = 0
+      let told
+      const syncTargets = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: (upTo) => {
+            syncTargets.push(upTo)
+            // Complete mid-turn sync synchronously inside the same turn so syncAsk clears before step 5 runs
+            durable = upTo
+            told.durable(upTo)
+          },
+        },
+        clock: manualClock(),
+        sync: { turnSteps: 4 },
+      })
+      const st = define({
+        data: { n: 0 },
+        on: {
+          PUT: (_e, { data }) => {
+            commit += 1
+            return { data: { n: data.n + 1 } }
+          },
+        },
+      })
+      h.start('s', st)
+      let batchStage = 0
+      h.subscribe(() => {
+        if (batchStage === 0) {
+          batchStage = 1
+          // Queue 4 steps in this turn so step 4 triggers sync(4); told.durable(4) runs next in the SAME turn
+          for (let i = 0; i < 4; i++) void h.send('s', { type: 'PUT' })
+        } else if (batchStage === 1 && h.read('s')?.data.n === 4) {
+          batchStage = 2
+          // Still inside the SAME turn after sync(4) completed and cleared syncAsk: queue 2 more steps (5 and 6)
+          for (let i = 0; i < 2; i++) void h.send('s', { type: 'PUT' })
+        }
+      })
+      h.start('trigger', define({ data: { go: false }, on: { GO: () => ({ data: { go: true } }) } }))
+      void h.send('trigger', { type: 'GO' })
+      // Step 4 reaches turnSteps=4 -> sync(4); stepsInTurn resets to 0 so step 5 does NOT fire mid-turn sync -> only [4, 6]
+      equal(syncTargets, [4, 6], 'mid-turn stepsInTurn resets after asking at turnSteps=4')
+      h.close('done')
+    }
+
     // 3. N steps arriving during one sync = at most 2 syncs
     {
       const { s, flushQueued } = makeManualSim()
@@ -3465,6 +3524,62 @@ for (const [name, kernel] of kernels) {
       ok(defects[1].includes('4 held steps'))
     }
 
+    // 3b. Partial drain leaving `leaving.length === softHeld` keeps softCountTripped active (still refuses asks, no duplicate defect)
+    {
+      let commit = 0
+      let durable = 0
+      let told
+      const defects = []
+      const h = host({
+        kernel,
+        store: {
+          watermark: true,
+          step: (run) => {
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+          committed: () => commit,
+          durable: () => durable,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: () => {},
+        },
+        clock: manualClock(),
+        sync: { softHeld: 2, hardHeld: 6 },
+        outside: { defect: (d) => void defects.push(d.message) },
+      })
+      const st = define({
+        data: { n: 0 },
+        on: {
+          PUT: (_e, { data }) => {
+            commit += 1
+            return { data: { n: data.n + 1 } }
+          },
+        },
+        answers: { GET: (_a, { data }) => data.n },
+      })
+      h.start('s', st)
+      void h.send('s', { type: 'PUT' }) // held 1 (commit 1)
+      void h.send('s', { type: 'PUT' }) // held 2 (commit 2) -> trips softHeld
+      void h.send('s', { type: 'PUT' }) // held 3 (commit 3)
+      equal(defects.length, 1)
+      // Partially advance durable past commit 1 ONLY -> leaving.length drops from 3 to 2 (=== softHeld)
+      durable = 1
+      told.durable(1)
+      const stillRefused = await h.ask('s', 'GET', {}).outcome
+      equal(stillRefused.ok, false)
+      equal(stillRefused.failure.kind, 'unavailable', 'leaving.length === softHeld keeps asks refused')
+      ok(stillRefused.failure.message.includes('2 held steps'))
+      equal(defects.length, 1, 'no duplicate softHeld defect while staying at softHeld')
+      // Advance durable past commit 2 -> leaving.length drops to 1 (< softHeld) -> asks resume (after commit 3 syncs)
+      durable = 3
+      told.durable(3)
+      equal(await h.ask('s', 'GET', {}).outcome, { ok: true, value: 3 })
+      h.close('done')
+    }
+
     // 4. Store.sync throw and Promise rejection both close as stop (unconfirmed, NEVER loss) with 1 defect carrying error
     for (const mode of ['throw', 'reject']) {
       const clock = manualClock()
@@ -3803,26 +3918,30 @@ for (const [name, kernel] of kernels) {
       h.close('done')
     }
 
-    // 5. Graceful stop() waits for last sync no longer than softMs (never waits for hardMs)
+    // 5. Graceful stop() waits for last sync no longer than softMs (never waits for hardMs), closing as stop (never loss, 0 defects)
     {
       const clock = manualClock()
       const s = sim(
         { later: () => {}, clock: { now: clock.now, after: clock.after } },
         { watermark: true, syncAnswer: { kind: 'never' } },
       )
+      const defects = []
+      const closed = []
       const h = host({
         kernel,
         store: s.store,
         clock,
         calls: s.calls,
         sync: { softMs: 500, hardMs: 30_000 },
+        outside: { defect: (d) => void defects.push(d.message) },
       })
+      h.onClose((why) => void closed.push(why))
       const st = define({
         data: { n: 0 },
-        on: { PUT: (_e, { data }) => (s.store.put('k', 1), { data: { n: data.n + 1 } }) },
+        answers: { SAVE: (_a, { data }) => (s.store.put('k', 1), data.n + 1) },
       })
       h.start('s', st)
-      void h.send('s', { type: 'PUT' })
+      const heldAsk = h.ask('s', 'SAVE', {})
       let stopped = false
       const stopP = h.stop().then(() => {
         stopped = true
@@ -3834,6 +3953,12 @@ for (const [name, kernel] of kernels) {
       await stopP
       equal(stopped, true, 'stop() closes at softMs (500ms) instead of waiting for hardMs (30000ms)')
       ok(h.closed(), 'gate closed as stop after stop() softMs timeout')
+      const out = await heldAsk.outcome
+      equal(out.ok, false)
+      equal(out.failure.kind, 'unconfirmed', 'stop() softMs timeout ends held ask unconfirmed, never lost')
+      equal(defects, [], 'stop() softMs timeout emits no defect')
+      equal(closed.length, 1)
+      ok(!closed[0].startsWith('lost: '), 'stop() softMs timeout closes as stop, not loss')
     }
   })
 
