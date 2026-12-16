@@ -108,6 +108,31 @@ for (const [name, kernel] of [
   ['reference', reference],
 ]) {
   // holds: gate.sync-bounds
+  test(`${name}: stop counts the remaining wait on a sync already in flight against its budget`, async (t) => {
+    const { store, targets, flush } = manualStore()
+    const timer = manualClock(1000)
+    const sys = runtime(kernel)({
+      store,
+      clock: { ...timer, elapsed: timer.now },
+      sync: { softMs: 100, hardMs: 300 },
+    })
+    t.after(() => sys.close())
+    sys.start('s', state()({ data: {} }))
+    timer.advance(20)
+    const stop = sys.stop()
+    assert.deepEqual(targets, [1])
+    timer.advance(60)
+    flush(1)
+    assert.deepEqual(targets, [1, 2])
+    timer.advance(39)
+    assert.equal(sys.closed(), false)
+    timer.advance(1)
+    assert.equal(sys.closed(), true, '60 ms during the first sync leave 40 ms for the second')
+    await stop
+    assert.equal(timer.pending(), 0)
+  })
+
+  // holds: gate.sync-bounds
   test(`${name}: a sync after a completed stop gets a fresh timer`, async (t) => {
     const { store, targets, flush } = manualStore()
     const timer = manualClock()

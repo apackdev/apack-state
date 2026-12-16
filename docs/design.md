@@ -142,7 +142,9 @@ It is `Kernel.gate` in the contract, with a configuration of its own:
   left, its asks were answered by it.
 - **A store that kept less than a step that left on its word needed is a loss whenever it says so.** A stop that
   finds it so is told as a loss is. After the gate has closed it is still a defect, and halts a gate that had only
-  stopped.
+  stopped. A later, deeper loss of a confirmed step raises another defect. Future asks fail as `lost`.
+  Cleanup and each `onClose` callback run only once. The host checks the retained prefix against commit
+  numbers it has seen, since the store itself may be unavailable after a loss.
 - **A loss is measured against the last step that left.** The gate keeps that beside what the store said. A stop
   below what the store said and not below any step that left is a stop. What the store says is durable after the
   gate closed lets nothing go, so losing it is no loss of what left.
