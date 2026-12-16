@@ -4,6 +4,7 @@ import { setImmediate as turn } from 'node:timers/promises'
 import { computed, createApp, createRenderer, effectScope, ref, shallowRef, nextTick, watch } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { CommitFailed, state, system } from '../../package/index.ts'
+import { seeded } from '../../package/random.ts'
 import { manualClock } from '../../package/testing.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
@@ -66,6 +67,317 @@ const page = state()({
   },
 })
 const pages = { ...byId, readState: (v) => v.data.id, toEvent: (id) => ({ type: 'ROUTE', id }) }
+
+const normalizingPage = state()({
+  data: { id: 'a', applied: [] },
+  on: {
+    OPEN: (e) => ({ data: { id: e.id } }),
+    ROUTE: (e, { data }) => ({
+      data: { id: e.id === 'a' && e.normalize ? 'fallback' : e.id, applied: data.applied.concat(e.id) },
+    }),
+  },
+})
+
+// holds: package.vue-router-sync
+test('an earlier push redirects to a duplicate and cancels the latest push without changing the URL', async (t) => {
+  for (const make of [system, runtime(reference)]) {
+    for (const early of [false, true]) {
+      const router = await real('/a')
+      const sys = make({ clock: manualClock() })
+      t.after(() => sys.close())
+      sys.start('page', normalizingPage)
+      const bound = mount(t, sys)
+      const errors = [],
+        outcomes = []
+      const install = () => router.beforeEach((to) => (to.path === '/x' ? '/a' : undefined))
+      if (early) install()
+      t.after(useRouteSync(router, bound, { ...pages, onError: (error) => errors.push(error) }))
+      if (!early) install()
+      router.afterEach((to, _, failure) => outcomes.push([to.path, failure?.type]))
+      const x = bound.send({ type: 'OPEN', id: 'x' })
+      await nextTick()
+      const b = bound.send({ type: 'OPEN', id: 'b' })
+      await Promise.all([x, b])
+      await turn()
+      await turn()
+      assert.deepEqual(outcomes, [
+        ['/a', 16],
+        ['/b', 8],
+      ])
+      assert.deepEqual([bound.state.value.data.id, bound.state.value.data.applied, errors], ['a', ['a'], []])
+    }
+  }
+})
+
+// holds: package.vue-router-sync
+test('an intervening failed navigation cannot authorize rollback while the next navigation is pending', async (t) => {
+  for (const make of [system, runtime(reference)]) {
+    for (const failed of ['blocked', 'thrown', 'duplicate']) {
+      const router = await real('/a')
+      const sys = make({ clock: manualClock() })
+      t.after(() => sys.close())
+      sys.start('page', normalizingPage)
+      const bound = mount(t, sys)
+      const errors = []
+      t.after(
+        useRouteSync(router, bound, {
+          ...pages,
+          toEvent: (id) => ({ type: 'ROUTE', id, normalize: true }),
+          onError: (error) => errors.push(error),
+        }),
+      )
+      const b = Promise.withResolvers(),
+        d = Promise.withResolvers()
+      const started = []
+      router.beforeEach((to) => {
+        started.push(to.path)
+        if (to.path === '/c') {
+          if (failed === 'thrown') throw new Error('refused')
+          return false
+        }
+        return to.path === '/b' ? b.promise : d.promise
+      })
+      await bound.send({ type: 'OPEN', id: 'b' })
+      await turn()
+      const c = router.push(failed === 'duplicate' ? '/a' : '/c')
+      if (failed === 'thrown') await assert.rejects(c, /refused/)
+      else assert.equal((await c).type, failed === 'duplicate' ? 16 : 4)
+      const external = router.push('/d')
+      await turn()
+      assert.equal(started.at(-1), '/d')
+      b.resolve()
+      await turn()
+      const midway = bound.state.value.data.applied
+      d.resolve()
+      const outcome = await external
+      await turn()
+      assert.deepEqual(midway, [])
+      assert.equal(outcome, undefined)
+      assert.deepEqual([bound.state.value.data.applied, router.currentRoute.value.path, errors], [['d'], '/d', []])
+    }
+  }
+})
+
+// holds: package.vue-router-sync
+test('a push blocked before sync cannot roll back a newer observed guard', async (t) => {
+  for (const reject of [false, true]) {
+    const router = await real('/a')
+    const current = ref('a'),
+      b = Promise.withResolvers(),
+      d = Promise.withResolvers()
+    const events = [],
+      errors = []
+    router.beforeEach((to) => (to.path === '/b' ? b.promise : undefined))
+    t.after(
+      useRouteSync(
+        router,
+        {
+          state: current,
+          send(id) {
+            events.push(id)
+            current.value = id === 'a' ? 'fallback' : id
+          },
+        },
+        { ...byId, onError: (e) => errors.push(e) },
+      ),
+    )
+    router.beforeEach((to) => (to.path === '/d' ? d.promise : undefined))
+    current.value = 'b'
+    await turn()
+    const pending = router.push('/d')
+    await turn()
+    if (reject) b.reject(new Error('obsolete'))
+    else b.resolve(false)
+    await turn()
+    const interim = [current.value, router.currentRoute.value.path]
+    d.resolve()
+    const outcome = await pending
+    await turn()
+    assert.deepEqual(interim, ['b', '/a'])
+    assert.equal(outcome, undefined)
+    assert.deepEqual([events, errors, current.value], [['d'], [], 'd'])
+  }
+})
+
+// holds: package.vue-router-sync
+test('a delayed route send defers normalization and rollback while a new guard is pending', async (t) => {
+  for (const failed of [false, true]) {
+    for (const action of ['accept', 'abort', 'throw', 'stop', 'redirect-abort', 'redirect-throw']) {
+      const router = await real('/a')
+      // A redirect may finish in an earlier guard, before sync sees the new target.
+      router.beforeEach((to) => {
+        if (to.path === '/via') return '/c'
+        if (to.path !== '/c') return
+        if (action === 'redirect-throw') throw new Error('guard failed')
+        return false
+      })
+      const current = shallowRef({ id: 'a' })
+      const sent = Promise.withResolvers(),
+        guard = Promise.withResolvers()
+      const moves = [],
+        errors = []
+      const hooks = new Set()
+      const track = (register) => (fn) => {
+        const off = register(fn)
+        hooks.add(off)
+        return () => {
+          hooks.delete(off)
+          off()
+        }
+      }
+      const stop = useRouteSync(
+        { ...router, afterEach: track(router.afterEach), onError: track(router.onError) },
+        {
+          state: current,
+          async send(id) {
+            if (id === 'bad') {
+              await sent.promise
+              if (failed) throw new Error('commit failed')
+              id = 'fallback'
+            }
+            current.value = { id }
+          },
+        },
+        { ...byId, readState: (v) => v.id, onError: (e) => errors.push(e.message) },
+      )
+      t.after(stop)
+      router.beforeEach((to) => {
+        moves.push(to.path)
+        if (to.path === '/d') return guard.promise
+      })
+      await router.push('/bad')
+      const next = router.push('/d')
+      await turn()
+      sent.resolve()
+      await turn()
+      assert.deepEqual(moves, ['/bad', '/d'])
+      if (action === 'stop') {
+        stop()
+        assert.equal(hooks.size, 0)
+      }
+      if (action === 'throw') guard.reject(new Error('guard failed'))
+      else if (action.startsWith('redirect')) guard.resolve(action === 'redirect-throw' ? '/via' : '/c')
+      else guard.resolve(action === 'accept')
+      if (action.endsWith('throw')) await assert.rejects(next, /guard failed/)
+      else await next
+      await turn()
+      const revert = action.endsWith('abort') || action.endsWith('throw')
+      const expected = action === 'accept' ? 'd' : failed ? 'a' : 'fallback'
+      assert.equal(current.value.id, expected)
+      assert.equal(router.currentRoute.value.path, action === 'stop' ? '/bad' : '/' + expected)
+      assert.deepEqual(errors, failed && revert ? ['commit failed'] : [])
+      assert.equal(hooks.size, 0)
+      if (action.startsWith('redirect')) {
+        current.value = { id: 'independent' }
+        await turn()
+        assert.equal(router.currentRoute.value.path, '/independent')
+      }
+    }
+  }
+})
+
+// holds: package.vue-router-sync
+test('real router interleavings respect pending replacements and reconcile when all guards settle', async () => {
+  const ids = ['a', 'b', 'c', 'slow', 'block', 'redirect', 'throw']
+  // Retain the throw-then-redirect and duplicate-during-correction schedules
+  // from a longer run in addition to the regular range.
+  for (const seed of [3209, 3697, ...Array.from({ length: 512 }, (_, i) => i + 1)]) {
+    const random = seeded(seed)
+    const router = await real('/start', '/a')
+    const current = shallowRef({ id: 'a' })
+    const trace = [],
+      held = [],
+      unexpected = []
+    let pending,
+      moves = 0
+    const refused = new Error('refused')
+    const onError = (e) => {
+      if (e !== refused) unexpected.push(e)
+    }
+    const stop = useRouteSync(
+      router,
+      {
+        state: current,
+        send(id) {
+          trace.push('send ' + id)
+          if (pending) unexpected.push('sent while ' + pending.path + ' pending')
+          // An early rollback would immediately supersede a still-viable navigation.
+          current.value = { id: id === 'a' ? 'fallback' : id }
+        },
+      },
+      {
+        ...byId,
+        readState: (v) => v.id,
+        toLocation(id) {
+          trace.push('navigate ' + id)
+          if (++moves > 24) throw new Error('unbounded navigation')
+          return '/' + id
+        },
+        onError,
+      },
+    )
+    // Install after sync so every pending guard we assert on is observable.
+    router.beforeEach((to) => {
+      pending = to
+      switch (to.params.id) {
+        case 'slow': {
+          const guard = Promise.withResolvers()
+          held.push(guard)
+          return guard.promise
+        }
+        case 'block':
+          return false
+        case 'redirect':
+          return '/a'
+        case 'throw':
+          throw refused
+      }
+    })
+    const ended = (to, failure) => {
+      if (to === pending || failure?.type === 16) pending = undefined
+    }
+    router.afterEach((to, _, failure) => ended(to, failure))
+    router.onError((_, to) => ended(to))
+    const release = () => {
+      const index = random.int(held.length)
+      const decision = random.pick([true, false])
+      trace.push('release ' + index + ' ' + decision)
+      held.splice(index, 1)[0].resolve(decision)
+    }
+    try {
+      for (let i = 0; i < 10; i++) {
+        const action = random.pick(['set', 'set', 'push', 'push', 'back', held.length ? 'release' : 'set'])
+        const id = random.pick(ids)
+        if (action === 'release') release()
+        else if (action === 'back') {
+          trace.push('back')
+          router.back()
+        } else if (action === 'set') {
+          trace.push('set ' + id)
+          current.value = { id }
+        } else {
+          trace.push('push ' + id)
+          void router.push('/' + id).catch(onError)
+        }
+        if (random.int(2)) await nextTick()
+        else await turn()
+      }
+      await turn()
+      while (held.length) {
+        release()
+        await turn()
+      }
+      await turn()
+      assert.deepEqual(
+        [unexpected, current.value.id],
+        [[], router.currentRoute.value.params.id],
+        'seed ' + seed + ' ' + trace.join(', '),
+      )
+    } finally {
+      stop()
+    }
+  }
+})
 
 // holds: package.vue-router-sync
 test('a failed commit rolls the route back unless onError explicitly takes over navigation', async (t) => {

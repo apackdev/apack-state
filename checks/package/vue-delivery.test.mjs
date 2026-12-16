@@ -3,6 +3,8 @@ import { test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { given, state, system } from '../../package/index.ts'
 import { manualClock } from '../../package/testing.ts'
+import { runtime } from '../../runtime/index.ts'
+import { reference } from '../../reference/index.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
 import { createRouter, createMemoryHistory } from 'vue-router'
@@ -116,6 +118,122 @@ test('a flat data projection follows field changes', async (t) => {
   await nextTurn()
   assert.equal(bound.state.value.data.id, 'foo')
   assert.equal(router.currentRoute.value.path, '/foo')
+})
+
+for (const [name, make] of [
+  ['core', system],
+  ['reference', runtime(reference)],
+]) {
+  for (const [shape, withEqual] of [
+    ['flat', false],
+    ['flat', true],
+    ['nested', true],
+    ['wrapped', true],
+  ]) {
+    for (const copy of [true, false]) {
+      // holds: package.vue-router-sync
+      test(`${name}: ${shape} ${copy ? 'copied' : 'live'} data follows commits with ${withEqual ? 'custom' : 'default'} equality`, async (t) => {
+        const sys = make({ clock: manualClock() })
+        t.after(() => sys.close())
+        const router = createRouter({
+          history: createMemoryHistory(),
+          routes: [{ path: '/:id', component: { render: () => null } }],
+        })
+        await router.push('/a')
+        const data = (id) => (shape === 'nested' ? { route: { id } } : { id })
+        const slice = (value) => (shape === 'wrapped' ? { selection: value } : value)
+        const id = (value) =>
+          shape === 'nested' ? value.route.id : shape === 'wrapped' ? value.selection.id : value.id
+        const h = sys.start('page', state()({ data: data('a'), on: { OPEN: (e) => ({ data: data(e.id) }) } }))
+        const bound = mount(t, sys, h)
+        const events = []
+        const stop = useRouteSync(router, bound, {
+          readState: (v) => slice(copy ? { ...v.data } : v.data),
+          readRoute: (r) => slice(data(r.params.id)),
+          toEvent: (v) => {
+            events.push(id(v))
+            return { type: 'OPEN', id: id(v) }
+          },
+          toLocation: (v) => '/' + id(v),
+          ...(withEqual ? { equal: (a, b) => id(a) === id(b) } : {}),
+        })
+        t.after(stop)
+        await bound.send({ type: 'OPEN', id: 'b' })
+        await nextTurn()
+        assert.equal(router.currentRoute.value.path, '/b')
+        await router.push('/c')
+        await nextTurn()
+        assert.equal(id(slice(sys.read(h).data)), 'c')
+        assert.deepEqual(events, ['c'])
+      })
+    }
+  }
+}
+
+// holds: package.vue-router-sync
+test('snapshotting a mirror preserves unrelated references in a custom projection', async (t) => {
+  const pages = { a: Object.freeze({ id: 'a' }), b: Object.freeze({ id: 'b' }) }
+  const sys = system()
+  t.after(() => sys.close())
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/:id', component: { render: () => null } }],
+  })
+  await router.push('/a')
+  const h = sys.start('page', state()({ data: { id: 'a' }, on: { OPEN: (e) => ({ data: { id: e.id } }) } }))
+  const bound = mount(t, sys, h)
+  const events = []
+  const stop = useRouteSync(router, bound, {
+    readState: (v) => ({ selection: v.data, page: pages[v.data.id] }),
+    readRoute: (r) => ({ selection: { id: r.params.id }, page: pages[r.params.id] }),
+    toEvent: (v) => {
+      events.push(v.page.id)
+      return { type: 'OPEN', id: v.page.id }
+    },
+    toLocation: (v) => '/' + v.page.id,
+    equal: (a, b) => a.page === b.page && a.selection.id === b.selection.id,
+  })
+  t.after(stop)
+  await bound.send({ type: 'OPEN', id: 'b' })
+  await nextTurn()
+  assert.equal(router.currentRoute.value.path, '/b')
+  assert.deepEqual(events, [])
+})
+
+// holds: package.vue-router-sync
+test('a reactive projection keeps Vue ref unwrapping and reactive page identity', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/:lang/:id', component: { render: () => null } }],
+  })
+  await router.push('/en/a')
+  const h = sys.start('page', state()({ data: { id: 'a' }, on: { OPEN: (e) => ({ data: { id: e.id } }) } }))
+  const bound = mount(t, sys, h)
+  const lang = ref('en')
+  const pages = { a: { id: 'a' }, b: { id: 'b' } }
+  const events = []
+  const stop = useRouteSync(router, bound, {
+    readState: (v) => reactive({ selection: v.data, page: pages[v.data.id], lang }),
+    readRoute: ({ params }) => reactive({ selection: { id: params.id }, page: pages[params.id], lang: params.lang }),
+    toEvent: (v) => {
+      events.push(v.selection.id)
+      return { type: 'OPEN', id: v.selection.id }
+    },
+    toLocation: (v) => '/' + v.lang + '/' + v.selection.id,
+    equal: (a, b) => a.lang === b.lang && a.page === b.page && a.selection.id === b.selection.id,
+  })
+  t.after(stop)
+  await nextTurn()
+  assert.deepEqual(events, [])
+  await bound.send({ type: 'OPEN', id: 'b' })
+  await nextTurn()
+  assert.equal(router.currentRoute.value.path, '/en/b')
+  lang.value = 'fr'
+  await nextTurn()
+  assert.equal(router.currentRoute.value.path, '/fr/b')
+  assert.deepEqual(events, [])
 })
 
 function manualStore() {

@@ -16,7 +16,6 @@ const npmCli = process.env.npm_execpath?.endsWith('.js')
   : path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
 const root = path.resolve(import.meta.dirname, '..')
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
-const tsc = path.join(root, 'node_modules', 'typescript', 'bin', 'tsc')
 const node = (args, cwd) =>
   execFileSync(process.execPath, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
 const npm = (args, cwd) => node([npmCli, ...args], cwd)
@@ -139,7 +138,8 @@ const counter = state<{ data: { n: number } }, { type: 'ADD' } | { type: 'SET'; 
     SET: (event) => ({ data: { n: event.n } }),
   },
 })
-const { useState } = vueBinding<{ counter: typeof counter }>()
+export const binding = vueBinding<{ counter: typeof counter }>()
+export const { provide, useState } = binding
 export const read = (): number => useState('counter').state.value.data.n
 // @ts-expect-error a name the window does not run
 export const none = () => useState('nobody')
@@ -278,15 +278,13 @@ try {
     for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), text)
     for (const file of Object.keys(files)) if (file.endsWith('.mjs')) node([file], dir)
     // Check literal inference and declaration emit on each supported compiler.
-    if (name === 'bare') {
-      for (const compiler of ['typescript-5.7', 'typescript-6']) {
-        node([path.join(root, 'node_modules', compiler, 'bin', 'tsc'), '-p', '.'], dir)
+    for (const compiler of ['typescript-5.7', 'typescript-6', 'typescript']) {
+      node([path.join(root, 'node_modules', compiler, 'bin', 'tsc'), '-p', '.'], dir)
+      for (const decl of checkDeclared) {
+        const emitted = fs.readFileSync(path.join(dir, 'declared', decl), 'utf8')
+        if (emitted.includes('/dist/'))
+          throw new Error(`non-portable internal path in ${compiler} ${decl}:\n${emitted}`)
       }
-    }
-    node([tsc, '-p', '.'], dir)
-    for (const decl of checkDeclared) {
-      const emitted = fs.readFileSync(path.join(dir, 'declared', decl), 'utf8')
-      if (emitted.includes('/dist/')) throw new Error(`non-portable internal path in emitted ${decl}:\n${emitted}`)
     }
     return dir
   }

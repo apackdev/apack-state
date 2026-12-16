@@ -43,6 +43,7 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
+import { mirrorRaw, mirrorKey, unwrapMirrors } from './vue-mirrors.ts'
 import { takeDelivery } from '../host/delivery.ts'
 import {
   address,
@@ -58,6 +59,8 @@ import {
   type Binding,
   type BindingSource,
 } from '../runtime/index.ts'
+
+export type { BindingSource }
 
 const SYSTEM: InjectionKey<Binding> = Symbol.for('@apackdev/state/vue/system')
 
@@ -84,10 +87,6 @@ export type BoundTo<X> = X extends State<infer S, infer E, Asks> ? Bound<Shown<S
 const EMPTY_RECORD: Readonly<Record<string, never>> = Object.freeze(Object.create(null))
 const MISSING = Symbol('missing')
 const deny = (): false => false
-
-/** Maps any reactive mirror proxy back to its current frozen kernel object so `Bound.send` can forward it as-is. */
-const mirrorRaw = new WeakMap<object, () => object>()
-const mirrorKey = Symbol('mirror')
 
 /** Removes collected `WeakRef` slot entries from per-record slot maps so dynamic keys never accumulate. */
 const slotCleanup = new FinalizationRegistry<{
@@ -145,83 +144,6 @@ const keysDiffer = (a: object, b: object): boolean => {
   if (ak.length !== bk.length) return true
   for (let i = 0; i < ak.length; i++) if (ak[i] !== bk[i]) return true
   return false
-}
-
-const isPlainObject = (value: object): boolean => {
-  const proto: unknown = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
-}
-
-// Vue wrappers forward property descriptors, even with a user field called __v_raw. A private
-// descriptor lets us find our own mirrors without asking an arbitrary event proxy for Vue metadata.
-const rawOf = (value: object): object | undefined => {
-  const direct = mirrorRaw.get(value)
-  if (direct) return direct()
-  if (!isPlainObject(value)) return undefined
-  let key: unknown
-  try {
-    key = Object.getOwnPropertyDescriptor(value, mirrorKey)?.value
-  } catch {
-    // Proxies may refuse unknown symbols. Their own event fields are still checked below.
-    return undefined
-  }
-  return key !== null && typeof key === 'object' ? mirrorRaw.get(key)?.() : undefined
-}
-
-/**
- * Replace mirrors by their frozen snapshots, copying only containers on a path to a mirror. A field sent next to
- * its containing snapshot must still be the very same field. Follow reverse edges so all paths through a shared
- * container are copied together, even in a cyclic payload (which the kernel will refuse).
- */
-const unwrap = (root: unknown): unknown => {
-  if (root === null || typeof root !== 'object') return root
-  const parents = new Map<object, object[]>([[root, []]])
-  const copies = new Map<object, object>()
-  for (const value of parents.keys()) {
-    const raw = rawOf(value)
-    if (raw !== undefined) {
-      copies.set(value, raw)
-      continue
-    }
-    if (!Array.isArray(value) && !isPlainObject(value)) continue
-    for (const key of Reflect.ownKeys(value)) {
-      const desc = Object.getOwnPropertyDescriptor(value, key)
-      if (desc === undefined || !('value' in desc)) continue
-      const child: unknown = desc.value
-      if (child === null || typeof child !== 'object') continue
-      const incoming = parents.get(child)
-      if (incoming === undefined) parents.set(child, [value])
-      else incoming.push(value)
-    }
-  }
-
-  const changed: object[] = []
-  for (const child of copies.keys()) {
-    for (const parent of parents.get(child)!) {
-      if (copies.has(parent)) continue
-      const proto = Object.getPrototypeOf(parent) as object | null
-      if (Array.isArray(parent)) {
-        const copy: unknown[] = []
-        copy.length = parent.length
-        copies.set(parent, Object.setPrototypeOf(copy, proto))
-      } else {
-        copies.set(parent, Object.create(proto) as object)
-      }
-      changed.push(parent)
-    }
-  }
-  for (const src of changed) {
-    const dst = copies.get(src)!
-    const isArr = Array.isArray(src)
-    for (const key of Reflect.ownKeys(src)) {
-      if (isArr && key === 'length') continue
-      const desc = Object.getOwnPropertyDescriptor(src, key)
-      if (desc === undefined) continue
-      if ('value' in desc) desc.value = copies.get(desc.value) ?? desc.value
-      Object.defineProperty(dst, key, desc)
-    }
-  }
-  return copies.get(root) ?? root
 }
 
 interface EachTracker {
@@ -333,7 +255,10 @@ const makeTracked = (
     setPrototypeOf: deny,
     preventExtensions: deny,
   })
-  mirrorRaw.set(view, getObj)
+  mirrorRaw.set(view, (track) => {
+    if (track && !mirror.stopped) void mirror.version.value
+    return getObj()
+  })
   return view
 }
 
@@ -467,7 +392,10 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     setPrototypeOf: deny,
     preventExtensions: deny,
   })
-  mirrorRaw.set(stateView, () => mirror.current)
+  mirrorRaw.set(stateView, (track) => {
+    if (track && !mirror.stopped) void mirror.version.value
+    return mirror.current
+  })
   ;(mirror as { view: Value }).view = stateView
   return mirror
 }
@@ -723,7 +651,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     send: (event) => {
       const delivery = takeDelivery(state)
       const { ref, run } = target()
-      const unwrapped = unwrap(event) as never
+      const unwrapped = unwrapMirrors(event, false) as never
       if (!system.ops) return system.send<AnyEvent>({ ref }, unwrapped)
       const { views } = system
       if (!views || !delivery) return sendRun(system, { ref }, unwrapped, run, delivery)
@@ -768,7 +696,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         live = undefined
         const { value: snap, run } = published(system, ref)
         if (snap !== undefined) reader.run = run
-        const last = reader.shown === undefined ? undefined : (mirrorRaw.get(reader.shown)?.() as Value)
+        const last = reader.shown === undefined ? undefined : (mirrorRaw.get(reader.shown)?.(false) as Value)
         delete reader.shown
         frozen.value = { value: snap ?? last }
       }

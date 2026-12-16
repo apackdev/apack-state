@@ -6,6 +6,7 @@
 // any router offering `currentRoute`, `push`, and `replace` (such as `vue-router` 4/5 or typed `unplugin-vue-router`),
 // with `vue` as its only external runtime dependency.
 import { getCurrentScope, onScopeDispose, toRaw, watch, type Ref } from 'vue'
+import { unwrapMirrors } from './vue-mirrors.ts'
 import { observeDelivery, type Delivery } from '../host/delivery.ts'
 
 /** Structural subset of a router (such as `vue-router`'s `Router`) needed for bidirectional sync. */
@@ -36,7 +37,10 @@ export interface RouteSyncBound<V, E> {
 export interface RouteSyncSpec<V, E, Slice, Route, To> {
   /** Parse the URL-owned slice atomically from the current route. */
   readonly readRoute: (this: void, route: NoInfer<Route>) => Slice
-  /** Project the same slice from the state snapshot. */
+  /**
+   * Project the same slice from the state snapshot. With `equal`, the watcher captures binding views
+   * such as `v.data` by snapshot, including views held in plain records or arrays.
+   */
   readonly readState: (this: void, value: NoInfer<V>) => Slice
   /** Optional structural equality between two slices (defaults to shallow equality over primitives, arrays, and records). */
   readonly equal?: (this: void, a: NoInfer<Slice>, b: NoInfer<Slice>) => boolean
@@ -137,9 +141,12 @@ const report = (error: unknown): void => {
 }
 
 // Vue Router's NavigationFailureType.cancelled (8) means a newer navigation is underway.
+// A duplicate (16) has already displaced it without running beforeEach.
 // Keep the adapter structural, without a runtime dependency on vue-router.
-const cancelled = (result: unknown): boolean =>
-  typeof result === 'object' && result !== null && 'type' in result && result.type === 8
+const CANCELLED = 8
+const DUPLICATE = 16
+const failureType = (result: unknown): unknown =>
+  typeof result === 'object' && result !== null && 'type' in result ? result.type : undefined
 
 const isPromiseLike = (value: unknown): value is PromiseLike<unknown> =>
   (typeof value === 'object' || typeof value === 'function') &&
@@ -183,11 +190,13 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   interface Failures {
     current: number
     obsolete: number
+    observed: unknown
   }
   interface Navigation {
     readonly target: Slice
     readonly onAbort: AbortPolicy
     readonly startRoute: Route
+    navigating: boolean
     failures?: Map<unknown, Failures>
     detach?: () => void
   }
@@ -197,9 +206,21 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     pendingNav = undefined
     nav?.detach?.()
   }
-  let pendingSend: object | undefined
+  interface RouteSend {
+    guard?: Promise<void>
+    detach?: () => void
+  }
+  let pendingSend: RouteSend | undefined
+  const endSend = (): void => {
+    pendingSend?.detach?.()
+    pendingSend = undefined
+  }
   let stopTracking: (() => void) | undefined
   let latest: unknown
+  // Vue Router keeps the original navigation object through a chain of redirects.
+  // The last target can fail in a guard before ours, without its own beforeEach.
+  const belongsToLatest = (to: unknown): boolean =>
+    (redirectedFromOf(to) ?? to) === (redirectedFromOf(latest) ?? latest)
   const started = new WeakSet<object>()
   let pushing = 0
   // The push promise settles after the hook. Match its failure by identity, once
@@ -212,14 +233,15 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       return true
     }
     seen.current--
-    return false
+    // Our own push can fail before reaching beforeEach while a later guard is live.
+    return token === pendingNav && token.navigating
   }
   let stopState: (() => void) | undefined
   let stopRoute: (() => void) | undefined
   const stop = (): void => {
     active = false
     endNavigation()
-    pendingSend = undefined
+    endSend()
     stopTracking?.()
     stopTracking = undefined
     stopState?.()
@@ -234,8 +256,10 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       })
     return handled
   }
-  const project = (slice: Slice, source: string): Slice => {
-    if (equal !== undefined) return slice
+  const project = (slice: Slice, source: 'readState' | 'readRoute'): Slice => {
+    // A live mirror would compare the new value with itself. Keep the exact references
+    // chosen by the caller everywhere else, including fields compared by identity.
+    if (equal !== undefined) return source === 'readState' ? (unwrapMirrors(slice, true) as Slice) : slice
     const value = shallowSnapshot(slice)
     if (value !== nested) return value
     const error = new TypeError(
@@ -270,10 +294,12 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     if (!active) return
     const startRoute = router.currentRoute.value
     endNavigation()
-    const token: Navigation = { target: slice, onAbort, startRoute }
+    const token: Navigation = { target: slice, onAbort, startRoute, navigating: false }
     pendingNav = token
     let caught: { readonly error: unknown } | undefined
-    let replacement: Promise<void> | undefined
+    let displaced = false
+    let settled = false
+    let wake: (() => void) | undefined
     pushing++
     try {
       const loc = toLocation(slice, startRoute)
@@ -281,14 +307,23 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       // A replacement can abort, duplicate the current URL or fail without ever changing
       // currentRoute. Subscribe before push since it can finish before our cancellation arrives.
       if (router.afterEach) {
-        let finish!: () => void
-        replacement = new Promise<void>((resolve) => {
-          finish = resolve
-        })
+        const finish = (observed: unknown): void => {
+          settled = true
+          if (latest === observed) token.navigating = false
+          wake?.()
+        }
         const failed = (to: unknown, failure: unknown): void => {
-          const obsolete = typeof to === 'object' && to !== null && started.has(to) && to !== latest
-          if (!obsolete && pushing <= 1) return finish()
-          // An early guard or a duplicate can bypass beforeEach. Give outstanding
+          const latestAttempt = belongsToLatest(to)
+          const known = latestAttempt || (typeof to === 'object' && to !== null && started.has(to))
+          const obsolete = known && !latestAttempt
+          if (!obsolete) {
+            // Once displaced our own push no longer counts. An observed guard
+            // can end immediately even if its failure still needs attributing.
+            const others = pushing > (displaced ? 0 : 1)
+            if (known || (!others && !token.navigating)) finish(latest)
+            if (!others && !token.navigating) return
+          }
+          // An early guard can bypass beforeEach. Give outstanding
           // pushes one turn to claim their failures, then reconcile any remaining
           // replacement. A projected value alone cannot identify a navigation.
           if (!token.failures) {
@@ -296,33 +331,59 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
             afterSettlements(() => {
               delete token.failures
               if (pendingNav !== token) return
-              for (const seen of failures.values()) if (seen.current > 0) return finish()
+              for (const seen of failures.values()) if (seen.current > 0) finish(seen.observed)
             })
           }
-          const seen = token.failures.get(failure) ?? { current: 0, obsolete: 0 }
+          const seen = token.failures.get(failure) ?? { current: 0, obsolete: 0, observed: latest }
           if (obsolete) seen.obsolete++
-          else seen.current++
+          else {
+            seen.current++
+            seen.observed = latest
+          }
           token.failures.set(failure, seen)
         }
         const off = router.afterEach((to, _from, failure) => {
-          if (!failure) finish()
-          else if (!cancelled(failure)) failed(to, failure)
+          const type = failureType(failure)
+          // A duplicate can be the redirect of an older push. That push owns its
+          // result but the duplicate still ended the replacement of our push.
+          if (!failure || type === DUPLICATE) finish(latest)
+          else if (type !== CANCELLED) failed(to, failure)
+          else if (latest === to) {
+            // A guard earlier than ours can postpone beforeEach until after the
+            // navigation that cancelled it has already finished.
+            token.navigating = false
+            wake?.()
+          }
         })
         let offError: (() => void) | undefined
         token.detach = () => {
           off()
           offError?.()
-          finish()
+          wake?.()
         }
         offError = router.onError?.((error, to) => failed(to, error))
       }
       const outcome = await (replace ? router.replace(loc) : router.push(loc))
-      if (cancelled(outcome) || superseded(token, outcome)) await replacement
+      displaced = failureType(outcome) === CANCELLED || superseded(token, outcome)
     } catch (error) {
-      if (superseded(token, error)) await replacement
-      else caught = { error }
+      displaced = superseded(token, error)
+      if (!displaced) caught = { error }
     } finally {
       pushing--
+    }
+    // A completed replacement and a live navigation are independent: another
+    // navigation may have started while the cancelled push was still in a guard.
+    // A newer guard may even have started between our error hook and rejection.
+    if (settled && token.navigating) {
+      displaced = true
+      caught = undefined
+    }
+    if (displaced && router.afterEach) {
+      while (token === pendingNav && (!settled || token.navigating)) {
+        await new Promise<void>((resolve) => {
+          wake = resolve
+        })
+      }
     }
     if (token !== pendingNav) return
     endNavigation()
@@ -345,6 +406,9 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       const ownOutcome = !routeChanged || redirected(actualRoute, slice)
       if (!active) return
       if (!ownOutcome) applyRoute(actual)
+      // A separate failed navigation can cancel a normalization without changing
+      // the URL. Allow one final correction, even when it normalizes the same way.
+      else if (displaced && onAbort === 'apply-no-normalize') applyRoute(actual, 'apply-once')
       else if (onAbort !== 'stop') applyRoute(actual, onAbort)
     }
   }
@@ -389,15 +453,12 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   }
 
   const finishRouteSend = (
-    token: object,
     next: Slice,
     beforeRaw: unknown,
     policy: ApplyPolicy,
     sentRaw: unknown,
     delivery: Delivery['published'],
   ): void => {
-    if (pendingSend !== token) return
-    pendingSend = undefined
     const afterValue = bound.state.value
     const afterRaw = toRaw(afterValue)
     const after = readState(afterValue)
@@ -445,7 +506,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     const beforeRaw = toRaw(bound.state.value)
     // Clear any earlier in-flight send before calling `toEvent(next)` so a synchronous throw from `toEvent`
     // still supersedes the older send without leaving `pendingSend` stuck truthy or `lastStateSlice` stale.
-    pendingSend = undefined
+    endSend()
     let event: E
     try {
       event = toEvent(next)
@@ -454,34 +515,64 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       throw error
     }
     if (!active) return
-    const token = (pendingSend = {})
+    const token: RouteSend = (pendingSend = {})
+    const settle = (apply: () => void): void => {
+      if (pendingSend !== token) return
+      // A successful external move supersedes this send in the route watcher.
+      // If the guard aborted instead, resume the original correction.
+      if (token.guard) {
+        void token.guard.then(() => settle(apply))
+        return
+      }
+      pendingSend = undefined
+      apply()
+    }
+    const fail = (error: unknown) => settle(() => handleSendFailure(error, policy !== 'apply-no-normalize'))
     let sent: void | Promise<unknown>
     const delivery: Delivery = {}
     try {
       sent = observeDelivery(bound.state, delivery, () => bound.send(event))
     } catch (error) {
-      if (pendingSend !== token) return
-      pendingSend = undefined
-      handleSendFailure(error, policy !== 'apply-no-normalize')
-      return
+      return fail(error)
     }
     const sentRaw = pendingSend === token && policy === 'apply-no-normalize' ? toRaw(bound.state.value) : undefined
-    const finish = () => finishRouteSend(token, next, beforeRaw, policy, sentRaw, delivery.published)
+    const finish = () => settle(() => finishRouteSend(next, beforeRaw, policy, sentRaw, delivery.published))
     if (isPromiseLike(sent)) {
-      void sent.then(finish, (error: unknown) => {
-        if (pendingSend !== token) return
-        pendingSend = undefined
-        handleSendFailure(error, policy !== 'apply-no-normalize')
-      })
+      void sent.then(finish, fail)
       return
     }
     finish()
+  }
+
+  // When a navigation starts during an asynchronous route send, its outcome
+  // decides whether the send may still correct the URL. Listen only during overlap.
+  const holdSend = (send: RouteSend): void => {
+    if (send.guard || !router.afterEach) return
+    let resume!: () => void
+    send.guard = new Promise<void>((resolve) => {
+      resume = resolve
+    })
+    const off = router.afterEach((to, _from, failure) => {
+      if (belongsToLatest(to) || failureType(failure) === DUPLICATE) send.detach?.()
+    })
+    const offError = router.onError?.((_error, to) => {
+      if (belongsToLatest(to)) send.detach?.()
+    })
+    send.detach = () => {
+      delete send.guard
+      delete send.detach
+      off()
+      offError?.()
+      resume()
+    }
   }
 
   try {
     if (router.afterEach) {
       stopTracking = router.beforeEach?.((to) => {
         latest = to
+        if (pendingNav) pendingNav.navigating = true
+        if (pendingSend) holdSend(pendingSend)
         if (typeof to === 'object' && to !== null) started.add(to)
       })
     }

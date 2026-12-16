@@ -493,7 +493,7 @@ const kept = (transact: Unit): Store => {
   }
 }
 
-/** Package-internal run-targeted operations for bindings (never exported from `package/index.ts`). */
+/** The system surface accepted by a Vue binding. Only child lookups require `at`. */
 export type BindingSource = Pick<System, 'send' | 'subscribe'> & {
   readonly read: (of: { readonly ref: string }) => Partial<Value> | undefined
   readonly at?: (ref: string) => { readonly ref: string }
