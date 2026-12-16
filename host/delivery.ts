@@ -3,6 +3,8 @@ import type { Value } from '../contract/index.ts'
 /** Only a route-driven send asks the host to retain its own result across a flush. */
 export interface Delivery {
   published?: { readonly value: Value | undefined; readonly changed: boolean; readonly run: number | undefined }
+  /** The same address changed again in this gate publication, before subscriber inputs ran. */
+  followed?: boolean
 }
 
 // Match the next synchronous dispatch on this reader, even when a decorator wraps its promise.

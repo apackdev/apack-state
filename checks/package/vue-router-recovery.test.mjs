@@ -503,11 +503,312 @@ for (const outcome of ['abort', 'reject', 'duplicate']) {
 }
 
 // holds: package.vue-router-sync
+test('an older push redirected to a blocked page can be the last navigation to settle', async (t) => {
+  const router = await real('/a')
+  const current = ref('a')
+  const sends = [],
+    errors = []
+  router.beforeEach((to) => {
+    if (to.path === '/admin') return '/home'
+    if (to.path === '/home') return false
+  })
+  t.after(
+    useRouteSync(
+      router,
+      {
+        state: current,
+        send(id) {
+          sends.push(id)
+          current.value = id
+        },
+      },
+      { ...byId, onError: (error) => errors.push(error) },
+    ),
+  )
+  current.value = 'admin'
+  await nextTick()
+  current.value = 'edit'
+  await turn()
+  await turn()
+  assert.deepEqual([sends, errors, current.value, router.currentRoute.value.path], [['a'], [], 'a', '/a'])
+})
+
+for (const old of ['allow', 'abort', 'throw', 'same error']) {
+  for (const outcome of ['block', 'throw', 'takeOver', 'replacement', 'blocked replacement']) {
+    // holds: package.vue-router-sync
+    test(
+      'a late guard for an older move cannot supersede the active move on ' + outcome + ' (old guard: ' + old + ')',
+      async (t) => {
+        for (const order of ['together', 'active first', 'older first']) {
+          const router = await real('/a')
+          const sys = system()
+          t.after(() => sys.close())
+          sys.start('page', normalizingPage)
+          const bound = mount(t, sys)
+          const errors = [],
+            visits = []
+          const before = Promise.withResolvers(),
+            after = Promise.withResolvers(),
+            active = Promise.withResolvers(),
+            newest = Promise.withResolvers()
+          const failure = new Error('b failed')
+          router.beforeEach((to) => (to.path === '/old' ? before.promise : undefined))
+          t.after(
+            useRouteSync(router, bound, {
+              ...pages,
+              onError(error, takeOver) {
+                errors.push(error)
+                if (outcome === 'takeOver') takeOver()
+              },
+            }),
+          )
+          router.beforeEach((to) => {
+            visits.push(to.path)
+            if (to.path === '/b') return active.promise
+            if (to.path === '/old') return after.promise
+            if (to.path === '/new') return newest.promise
+          })
+          await bound.send({ type: 'OPEN', id: 'old' })
+          await turn()
+          await bound.send({ type: 'OPEN', id: 'b' })
+          await turn()
+          const replacement = outcome.endsWith('replacement') ? router.push('/new') : undefined
+          if (replacement) await turn()
+          before.resolve()
+          await turn()
+          assert.deepEqual(visits, replacement ? ['/b', '/new', '/old'] : ['/b', '/old'])
+          const blocked = outcome === 'blocked replacement'
+          if (blocked) {
+            newest.resolve(false)
+            assert.equal((await replacement).type, 4)
+            await turn()
+          }
+          const endOlder = () => {
+            if (old === 'throw') after.reject(new Error('old failed'))
+            else if (old === 'same error') after.reject(failure)
+            else after.resolve(old === 'abort' ? false : undefined)
+          }
+          if (order === 'older first') {
+            endOlder()
+            await turn()
+          }
+          if (blocked) active.resolve()
+          else if (outcome === 'block') active.resolve(false)
+          else active.reject(failure)
+          if (order === 'active first') await turn()
+          if (order !== 'older first') endOlder()
+          await turn()
+          await turn()
+          if (replacement && !blocked) {
+            assert.deepEqual([errors, bound.state.value.data], [[], { id: 'b', applied: [] }], order)
+            newest.resolve()
+            await replacement
+            await turn()
+            assert.deepEqual([errors, bound.state.value.data], [[], { id: 'new', applied: ['new'] }], order)
+            continue
+          }
+          assert.equal(errors.length, blocked || outcome === 'block' ? 0 : 1, order)
+          if (errors.length) assert.equal(errors[0], failure, order)
+          const { id, applied } = bound.state.value.data
+          assert.deepEqual(
+            [id, applied, router.currentRoute.value.path],
+            outcome === 'takeOver' ? ['b', [], '/a'] : ['a', ['a'], '/a'],
+            order,
+          )
+        }
+      },
+    )
+  }
+}
+
+const listPage = state()({
+  data: { id: 'a' },
+  on: {
+    OPEN: (e) => ({ data: { id: e.id } }),
+    ROUTE: (e) => ({ data: { id: e.id === 'norm' ? 'list' : e.id } }),
+  },
+})
+
+// holds: package.vue-router-sync
+test('a later move in the same watermark flush gets its own recovery, including a redirected correction', async (t) => {
+  for (const make of [system, runtime(reference)]) {
+    for (const outcome of ['block', 'throw', 'takeOver', 'redirect']) {
+      const router = await real('/a')
+      const { store, flush } = delayed()
+      const sys = make({ store, clock: manualClock() })
+      t.after(() => sys.close())
+      sys.start('page', listPage)
+      flush()
+      const bound = mount(t, sys)
+      const failure = new Error('guard failed')
+      const errors = []
+      router.beforeEach((to) => {
+        if (to.path === '/throw') {
+          if (outcome === 'block' || outcome === 'redirect') return false
+          throw failure
+        }
+        if (to.path === '/list' && outcome === 'redirect') return '/home'
+      })
+      t.after(
+        useRouteSync(router, bound, {
+          ...pages,
+          onError(error, takeOver) {
+            errors.push(error)
+            if (outcome === 'takeOver') takeOver()
+          },
+        }),
+      )
+      const first = bound.send({ type: 'OPEN', id: 'other' })
+      await router.push('/norm')
+      await turn()
+      const last = bound.send({ type: 'OPEN', id: 'throw' })
+      assert.equal(store.committed() - store.durable(), 3)
+      for (let step = 0; step < 5 && store.durable() < store.committed(); step++) {
+        flush()
+        await turn()
+      }
+      assert.equal(store.durable(), store.committed(), outcome)
+      await Promise.all([first, last])
+      const id = outcome === 'redirect' ? 'home' : 'list'
+      assert.deepEqual(
+        [bound.state.value.data.id, router.currentRoute.value.path],
+        outcome === 'takeOver' ? ['throw', '/norm'] : [id, '/' + id],
+        outcome,
+      )
+      assert.deepEqual(errors, outcome === 'throw' || outcome === 'takeOver' ? [failure] : [])
+    }
+  }
+})
+
+for (const timing of ['direct', 'alternating']) {
+  for (const limit of [1, 16]) {
+    // holds: package.vue-router-sync
+    test(timing + ' subscriber recovery stays bounded for ' + limit + ' blocked moves', async (t) => {
+      const router = await real('/a')
+      const { store, flush } = delayed()
+      const sys = timing === 'direct' ? system() : system({ store })
+      t.after(() => sys.close())
+      const h = sys.start('page', listPage)
+      if (timing === 'alternating') {
+        flush()
+        let requests = 0
+        // Delay the route event, then publish the subscriber's competing
+        // move in a different flush before the first promise settles.
+        store.sync = () => {
+          if (++requests % 2) queueMicrotask(flush)
+          else flush()
+        }
+      }
+      const bound = mount(t, sys)
+      let attempts = 0
+      router.beforeEach((to) => to.path !== '/private')
+      t.after(useRouteSync(router, bound, pages))
+      sys.subscribe(() => {
+        if (sys.read(h).data.id === 'list' && attempts < limit) {
+          attempts++
+          void bound.send({ type: 'OPEN', id: 'private' })
+        }
+      })
+      await router.push('/norm')
+      await turn()
+      await turn()
+      assert.ok(attempts > 0 && attempts <= 4, 'corrections: ' + attempts)
+      if (limit === 1) assert.deepEqual([bound.state.value.data.id, router.currentRoute.value.path], ['list', '/list'])
+    })
+  }
+}
+
+// holds: package.vue-router-sync
+test('seeded guards on both sides of sync reconcile across delayed store confirmations', async (t) => {
+  // Keep later moves during a retry, a cancelled normalization and multiple
+  // overlapping confirmations from longer runs.
+  const seeds = [829, 1566, 3510, ...Array.from({ length: 128 }, (_, i) => i + 1)]
+  for (const seed of seeds) {
+    const random = seeded(seed)
+    const router = await real('/start', '/a')
+    const clock = manualClock()
+    const { store, flush } = delayed()
+    const sys = system({ store, clock })
+    sys.start('page', listPage)
+    flush()
+    store.sync = () => {
+      clock.after(2 + random.int(7), flush)
+    }
+    const bound = mount(t, sys)
+    const errors = [],
+      failures = [],
+      trace = []
+    router.beforeEach(async (to) => {
+      if (to.path === '/admin') return '/home'
+      if (to.path === '/home') return false
+      if (to.path === '/slow') await turn()
+    })
+    const stop = useRouteSync(router, bound, {
+      ...pages,
+      onError(error) {
+        errors.push(error)
+      },
+    })
+    router.beforeEach((to) => {
+      if (to.path === '/throw') {
+        const failure = new Error('blocked')
+        failures.push(failure)
+        throw failure
+      }
+      if (to.path === '/block') return false
+    })
+    // Track errors from external pushes separately. Only the binding's own
+    // active rejection is eligible for its onError.
+    const external = []
+    router.onError(() => {})
+    try {
+      for (let move = 0; move < 10; move++) {
+        const id = random.pick(['a', 'b', 'slow', 'admin', 'norm', 'throw', 'block'])
+        const action = random.pick(['open', 'open', 'push', 'back'])
+        const gap = random.int(8)
+        trace.push(action + ' ' + id + ' +' + gap)
+        if (action === 'open') void bound.send({ type: 'OPEN', id })
+        else if (action === 'push') void router.push('/' + id).catch((error) => external.push(error))
+        else router.back()
+        clock.advance(gap)
+        if (gap % 2) await turn()
+        else await nextTick()
+      }
+      // A guard can release a queued navigation, which can in turn write a step.
+      const drain = async () => {
+        for (let i = 0; i < 8; i++) {
+          await turn()
+          clock.advance(8)
+        }
+        assert.equal(store.durable(), store.committed())
+      }
+      await drain()
+      const label = 'seed ' + seed + ' ' + trace.join(', ')
+      assert.equal(bound.state.value.data.id, router.currentRoute.value.params.id, label)
+      assert.equal(new Set(errors).size, errors.length, label)
+      assert.ok(
+        errors.every((error) => failures.includes(error) && !external.includes(error)),
+        label,
+      )
+      const count = errors.length
+      void bound.send({ type: 'OPEN', id: 'throw' })
+      await drain()
+      assert.equal(errors.length, count + 1, label)
+      assert.equal(errors.at(-1), failures.at(-1), label)
+      assert.equal(bound.state.value.data.id, router.currentRoute.value.params.id, label)
+    } finally {
+      stop()
+      sys.close()
+    }
+  }
+})
+
+// holds: package.vue-router-sync
 test('real router interleavings respect pending replacements and reconcile when all guards settle', async () => {
   const ids = ['a', 'b', 'c', 'slow', 'block', 'redirect', 'throw']
-  // Keep the throw-then-redirect, duplicate-during-correction and overlapping
-  // redirect schedules from longer runs in addition to the regular range.
-  const seeds = [3209, 3697, 1854, ...Array.from({ length: 512 }, (_, i) => i + 1)]
+  // Keep throw-then-redirect, duplicate-during-correction, overlapping redirects
+  // and an obsolete guard from before the pending push (2746).
+  const seeds = [3209, 3697, 1854, 2746, ...Array.from({ length: 512 }, (_, i) => i + 1)]
   const run = async (early, seed) => {
     const random = seeded(seed)
     const router = await real('/start', '/a')

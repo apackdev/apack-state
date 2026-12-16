@@ -40,6 +40,8 @@ export interface RouteSyncSpec<V, E, Slice, Route, To> {
   /**
    * With `equal`, the selector receives the current binding snapshot. Return any separately captured
    * live views directly or as direct fields or items. The watcher does not walk their descendants.
+   * Read refs here, for example `(v) => ({ selection: v.data, lang: lang.value })`. Return plain values
+   * so both flat and nested projections track changes to the refs they use.
    */
   readonly readState: (this: void, value: NoInfer<V>) => Slice
   /** Optional structural equality between two slices (defaults to shallow equality over primitives, arrays, and records). */
@@ -65,7 +67,7 @@ export interface RouteSyncSpec<V, E, Slice, Route, To> {
   readonly onError?: (this: void, error: unknown, takeOver: () => void) => void
 }
 
-type ApplyPolicy = 'apply' | 'apply-no-normalize' | 'apply-once'
+type ApplyPolicy = 'apply' | 'apply-moved' | 'apply-no-normalize' | 'apply-once'
 type AbortPolicy = ApplyPolicy | 'stop'
 
 const isPlain = (value: unknown): value is Record<string, unknown> => {
@@ -190,6 +192,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   interface Failures {
     current: number
     obsolete: number
+    tracked: boolean
     observed: unknown
   }
   interface Navigation {
@@ -202,7 +205,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   }
   // A guard registered before sync can release an older push after a newer
   // push has reached us. Keep unresolved guards only during a push or send.
-  const guards = new Map<unknown, unknown>()
+  const guards = new Set<unknown>()
   let pendingNav: Navigation | undefined
   const endNavigation = (): void => {
     const nav = pendingNav
@@ -216,7 +219,6 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   }
   let pendingSend: RouteSend | undefined
   const endSend = (): void => {
-    guards.clear()
     pendingSend?.detach?.()
     pendingSend = undefined
   }
@@ -225,15 +227,15 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   // Vue Router keeps the original navigation object through a chain of redirects.
   // The last target can fail in a guard before ours, without its own beforeEach.
   const origin = (to: unknown): unknown => redirectedFromOf(to) ?? to
-  const endsWait = (to: unknown, type?: unknown): boolean => {
+  const endsWait = (to: unknown, type?: unknown, mayBeOlder = false): boolean => {
     const key = origin(to)
     guards.delete(key)
-    if (type !== DUPLICATE && key !== origin(latest)) return false
-    if (type === CANCELLED && guards.size > 0) {
-      // The last guard to reach sync was cancelled. Resume waiting for
-      // the most recently observed guard that has yet to finish.
-      for (const previous of guards.values()) latest = previous
-      return false
+    if (type !== DUPLICATE && key !== latest) return false
+    if ((type === CANCELLED || mayBeOlder) && guards.size > 0) {
+      // The last guard to reach sync can belong to an older push. Keep
+      // listening to the most recently observed guard still in flight.
+      for (const previous of guards) latest = previous
+      return mayBeOlder
     }
     guards.clear()
     return true
@@ -245,12 +247,14 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   // A live guard alone is insufficient proof of supersession. Its cancellation
   // may still leave the current push responsible for reporting an error.
   type Displacement = 'none' | 'pending' | 'confirmed'
-  const displacementOf = (token: Navigation, failure: unknown): Displacement => {
+  const displacementOf = (token: Navigation, failure: unknown, settled: boolean): Displacement => {
     const seen = pendingNav?.failures?.get(failure)
     if (!seen) return 'none'
     if (seen.obsolete > 0 && (token !== pendingNav || !seen.current)) {
       seen.obsolete--
-      return 'confirmed'
+      // An older push can arrive at beforeEach last. Until a replacement
+      // finishes, keep the active rejection in case that guard is cancelled.
+      return token === pendingNav && !settled ? 'pending' : 'confirmed'
     }
     seen.current--
     // Our own push can fail before reaching beforeEach while a later guard is live.
@@ -337,17 +341,22 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
           wake?.()
         }
         const failed = (to: unknown, failure: unknown): void => {
-          const latestAttempt = endsWait(to)
+          // Our own push stops counting once displaced. A redirect starts a
+          // new navigation even when an older push owns its promise.
+          const others = pushing > (displacement === 'none' ? 1 : 0)
+          const mayBeOlder = others && redirectedFromOf(to) === undefined
+          const tracked = guards.has(origin(to))
+          const latestAttempt = endsWait(to, undefined, mayBeOlder)
           const known = latestAttempt || (typeof to === 'object' && to !== null && started.has(to))
           // A guard before ours can reject after a newer guard has already
           // finished. Only a guard observed during this push can displace it.
           const replaced = settled && latest !== priorGuard && !token.navigating
           const obsolete = !latestAttempt && (known || replaced)
           if (!obsolete) {
-            // Once displaced our own push no longer counts. An observed guard
-            // can end immediately even if its failure still needs attributing.
-            const others = pushing > (displacement === 'none' ? 1 : 0)
-            if (known || (!others && !token.navigating)) finish(latest)
+            // A delayed older push can be the last one to reach our guard. Let its
+            // promise claim the failure before treating it as a replacement.
+            if (known && mayBeOlder) token.navigating = guards.size > 0
+            else if (known || (!mayBeOlder && !token.navigating)) finish(latest)
             if (!others && !token.navigating) return
           }
           // An early guard can bypass beforeEach. Give outstanding
@@ -358,10 +367,24 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
             afterSettlements(() => {
               delete token.failures
               if (pendingNav !== token) return
-              for (const seen of failures.values()) if (seen.current > 0) finish(seen.observed)
+              for (const seen of failures.values()) {
+                if (seen.current > 0) finish(seen.observed)
+                else if (seen.obsolete > 0 && seen.tracked) {
+                  // No push claimed this observed guard. An external replacement
+                  // finished out of order. Other live guards must still settle.
+                  settled = true
+                  wake?.()
+                }
+              }
+              // All failures may have been claimed by our pushes. With no
+              // outstanding work, reconcile without discarding a pending error.
+              if (pushing === 0 && !token.navigating) {
+                settled = true
+                wake?.()
+              }
             })
           }
-          const seen = token.failures.get(failure) ?? { current: 0, obsolete: 0, observed: latest }
+          const seen = token.failures.get(failure) ?? { current: 0, obsolete: 0, tracked, observed: latest }
           if (obsolete) seen.obsolete++
           else {
             seen.current++
@@ -393,9 +416,9 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
         offError = router.onError?.((error, to) => failed(to, error))
       }
       const outcome = await (replace ? router.replace(loc) : router.push(loc))
-      displacement = failureType(outcome) === CANCELLED ? 'confirmed' : displacementOf(token, outcome)
+      displacement = failureType(outcome) === CANCELLED ? 'confirmed' : displacementOf(token, outcome, settled)
     } catch (error) {
-      displacement = displacementOf(token, error)
+      displacement = displacementOf(token, error, settled)
       if (displacement !== 'confirmed') caught = { error }
     } finally {
       pushing--
@@ -489,6 +512,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     policy: ApplyPolicy,
     sentRaw: unknown,
     delivery: Delivery['published'],
+    followed: boolean,
   ): void => {
     const afterValue = bound.state.value
     const afterRaw = toRaw(afterValue)
@@ -516,16 +540,21 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
           moved = !same(after, applied)
         }
         if (delivery && !moved && (!delivery.changed || Object.is(committed, beforeRaw))) return
-        if (policy !== 'apply-no-normalize') {
+        if (moved && followed) {
+          // Another move already held behind this event starts a fresh recovery.
+          void syncToRouter(after, mode?.(after, routeSlice, afterValue) === 'replace')
+        } else if (policy !== 'apply-no-normalize') {
+          // A synchronous subscriber can move again on every publication.
+          // Give its first move one fresh correction, then only spend retries.
+          const retry = moved && policy === 'apply' ? 'apply-moved' : 'apply-no-normalize'
           void syncToRouter(
             after,
             (mode?.(after, routeSlice, afterValue) ?? (moved ? 'push' : 'replace')) === 'replace',
-            policy === 'apply-once' ? 'stop' : 'apply-no-normalize',
+            policy === 'apply-once' ? 'stop' : retry,
           )
         } else if (delivery ? moved : !Object.is(committed, afterRaw) && !same(after, prevStateSlice)) {
-          // A guard redirected our correction. A new value already produced by that send is another
-          // normalization, never a user move. A later commit could be a user move behind a watermark.
-          // Allow one such navigation and a final correction, without opening another retry cycle.
+          // A later commit overtook our correction. Allow one navigation
+          // and a final correction without opening another retry cycle.
           void syncToRouter(after, mode?.(after, routeSlice, afterValue) === 'replace', 'apply-once')
         }
       }
@@ -567,7 +596,8 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       return fail(error)
     }
     const sentRaw = pendingSend === token && policy === 'apply-no-normalize' ? toRaw(bound.state.value) : undefined
-    const finish = () => settle(() => finishRouteSend(next, beforeRaw, policy, sentRaw, delivery.published))
+    const finish = () =>
+      settle(() => finishRouteSend(next, beforeRaw, policy, sentRaw, delivery.published, !!delivery.followed))
     if (isPromiseLike(sent)) {
       void sent.then(finish, fail)
       return
@@ -601,12 +631,8 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   try {
     if (router.afterEach) {
       stopTracking = router.beforeEach?.((to) => {
-        latest = to
-        if (pendingNav || pendingSend) {
-          const key = origin(to)
-          guards.delete(key)
-          guards.set(key, to)
-        }
+        latest = origin(to)
+        if (pendingNav || pendingSend) guards.add(latest)
         if (pendingNav) pendingNav.navigating = true
         if (pendingSend) holdSend(pendingSend)
         if (typeof to === 'object' && to !== null) started.add(to)

@@ -653,6 +653,7 @@ export const host = (ports: Ports): Host => {
   const working = new Map<number, Delivered>()
   /** What waits for the step an input begins to leave, by the input, until it is taken. */
   type SendWaiter = {
+    readonly receipt?: { readonly ref: string; readonly delivery: Delivery }
     readonly resolve: (outputs?: readonly Output[]) => void
     readonly reject: (error: unknown) => void
   }
@@ -1381,6 +1382,9 @@ export const host = (ports: Ports): Host => {
         softTimeTripped = false
       }
     }
+    // Track requested receipts only for the duration of one gate flush. Subscriber
+    // inputs run in later turns, even if their promises settle together.
+    let receipts: Map<string, Delivery> | undefined
     for (const output of stepped.outputs) {
       switch (output.kind) {
         case 'go': {
@@ -1396,8 +1400,19 @@ export const host = (ports: Ports): Host => {
             safe('log', () => outside.log?.(step, tie))
           }
           for (const one of output.outputs) {
+            if (receipts && one.kind === 'publish') {
+              for (const ref of one.changed) {
+                const prior = receipts.get(ref)
+                if (prior) prior.followed = true
+              }
+            }
             watch.leaves?.(one, output.commit)
             act(one, step?.number ?? 0)
+          }
+          const receipt = leftStep?.waiter?.receipt
+          if (receipt && stepped.outputs.length > 1) {
+            receipts ??= new Map()
+            receipts.set(receipt.ref, receipt.delivery)
           }
           // The gate lets steps go and drops them in the order they were given to it
           released(leftStep?.waiter, output.outputs)
@@ -1790,6 +1805,7 @@ export const host = (ports: Ports): Host => {
         }
         if (from !== undefined) ties.set(input, from)
         awaited.set(input, {
+          ...(delivery && { receipt: { ref: to, delivery } }),
           resolve: (outputs) => {
             if (delivery) {
               delivery.published = {
