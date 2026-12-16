@@ -466,6 +466,58 @@ for (const [name, kernel] of [
     }
   }
 
+  // holds: gate.watermark-order
+  for (const when of ['after close', 'during shutdown']) {
+    test(`${name}: a higher unverified prefix ${when} cannot reopen the store for verification`, async () => {
+      const { store, clock } = fixture()
+      const reads = []
+      const closed = []
+      let told
+      let losing = false
+      let interrupt = false
+      const h = host({
+        kernel,
+        clock,
+        store: {
+          ...store,
+          watch(w) {
+            told = w
+            return store.watch(w)
+          },
+          get committed() {
+            if (!losing) return store.committed
+            reads.push('lookup')
+            return () => {
+              reads.push('read')
+              throw new Error('offline')
+            }
+          },
+          step(run) {
+            if (!interrupt) return store.step(run)
+            losing = true
+            told.lost(9, 'first loss')
+            // This prefix is deeper but still beyond anything the host has seen.
+            return { kind: 'lost', durable: 8, why: 'second loss' }
+          },
+        },
+      })
+      h.onClose((why) => closed.push(why))
+      h.start('s', counter(store))
+      if (when === 'after close') {
+        h.close('done')
+        losing = true
+        told.lost(9, 'late loss')
+        equal(reads, [])
+      } else {
+        interrupt = true
+        equal(await h.send('s', { type: 'NEXT' }).catch((error) => error.kind), 'lost')
+        match(closed[0], /^lost:/)
+        equal(reads, ['lookup', 'read'])
+      }
+      equal(closed.length, 1)
+    })
+  }
+
   test(`${name}: a step returning a commit after an unverified loss cannot supply the missing proof`, async () => {
     const { store, clock } = fixture()
     let told

@@ -200,7 +200,11 @@ export interface Options {
     readonly turnSteps?: number
     /** Soft time bound (ms) since a sync was asked for. Default `1_000`. */
     readonly softMs?: number
-    /** Hard time bound (ms) since a sync was asked for. Default `30_000`. */
+    /**
+     * Hard time bound in ms. Default `30_000`. When the soft timer fires, the host arms the remaining
+     * `hardMs - softMs` before reporting the warning. A late soft timer delays the hard bound by the same amount.
+     * Equal bounds use a single timer.
+     */
     readonly hardMs?: number
     /** Soft held-step count bound. Default `1_024`. */
     readonly softHeld?: number

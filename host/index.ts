@@ -81,7 +81,8 @@ export interface Store {
   /**
    * Asks the store to make commits up to `upTo` durable. The store answers through the watcher (`durable` or `lost`).
    * Without sync, a watermark store must still notify the watcher on its own. A stalled wait closes the host
-   * after 30 seconds or at 16,384 held steps by default. Configure sync.hardMs and sync.hardHeld on the system.
+   * after about 30 seconds or at 16,384 held steps by default. A delayed soft timer postpones the hard timer.
+   * Configure sync.hardMs and sync.hardHeld on the system.
    * A synchronous throw or a rejected promise says the ask could not be made or confirmed and closes the gate as a
    * stop (never as a loss).
    */
@@ -205,7 +206,11 @@ export interface Ports {
     readonly turnSteps?: number
     /** Soft time bound (ms) since a sync was asked for. Default `1_000`. */
     readonly softMs?: number
-    /** Hard time bound (ms) since a sync was asked for. Default `30_000`. */
+    /**
+     * Hard time bound in ms. Default `30_000`. When the soft timer fires, the host arms the remaining
+     * `hardMs - softMs` before reporting the warning. A late soft timer delays the hard bound by the same amount.
+     * Equal bounds use a single timer.
+     */
     readonly hardMs?: number
     /** Soft held-step count bound. Default `1_024`. */
     readonly softHeld?: number
@@ -779,7 +784,6 @@ export const host = (ports: Ports): Host => {
 
   const armSyncTimer = (mine: { readonly target: number }): void => {
     if (syncTimer !== undefined) return
-    const requested = stopping || syncBounds.softMs === syncBounds.hardMs ? undefined : safe('clock.elapsed', elapsed)
     const onHardTimeout = (): void => {
       if (closed !== undefined || syncAsk !== mine) return
       syncTimer = undefined
@@ -802,23 +806,16 @@ export const host = (ports: Ports): Host => {
               return
             }
             softTimeTripped = true
+            // A paused store may still need time to finish after the warning becomes runnable.
+            // Start the second interval before calling user code so reporting cannot extend it.
+            syncTimer = {
+              cancel: clock.after(syncBounds.hardMs - syncBounds.softMs, () => turn(onHardTimeout), 'sync'),
+            }
             safe('defect', () =>
               outside.defect?.({
                 message: `sync soft time bound (${syncBounds.softMs} ms) exceeded while waiting for commit ${mine.target}`,
               }),
             )
-            if (closed === undefined && syncAsk === mine) {
-              // Include time spent reporting the warning. Even when overdue, give a durability
-              // notification already queued during a pause a chance to run before the timeout.
-              // If the clock throws, retain the normal second interval. A backwards
-              // measurement cannot safely grant more time.
-              const now = requested === undefined ? undefined : safe('clock.elapsed', elapsed)
-              const waited = requested === undefined || now === undefined ? syncBounds.softMs : now - requested
-              const remaining = waited >= 0 ? Math.max(0, syncBounds.hardMs - Math.max(syncBounds.softMs, waited)) : 0
-              syncTimer = {
-                cancel: clock.after(remaining, () => turn(onHardTimeout), 'sync'),
-              }
-            }
           }),
         'sync',
         mine.target,
