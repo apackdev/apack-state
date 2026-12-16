@@ -571,9 +571,29 @@ export const forwarding: readonly Case[] = [
       b.stop('s')
       checkConfig('after stop', b.config)
 
+      const THEN = ['th', 'en'].join('')
+      for (const args of [async () => ({}), () => Object.create({ [THEN]() {} }) as unknown]) {
+        const out = bench(kernel).start(
+          'async',
+          define({
+            run: { args, work: () => 1, done: () => {} },
+            starts: { child: { args, state: define({}) } },
+          }),
+        )
+        const defects = of(out, 'defect')
+        equal(defects.length, 2, 'neither run nor child accepts asynchronous args')
+        for (const d of defects) equal(d.message.includes('args') && d.message.includes('synchronous'), true, d.message)
+      }
+      const ordinary = bench(kernel).start(
+        'ordinary',
+        define({
+          run: { args: () => ({ [THEN]: 'later' }), work: () => 1, done: () => {} },
+        }),
+      )
+      equal(of(ordinary, 'launch').length, 1, 'an ordinary then field is data')
+
       // run.args, write.args, and hold.args refuse closures, non-plain values, cycles, getters, and thenables
       let argsGetterRan = 0
-      const THEN = ['th', 'en'].join('')
       const badArgs: ReadonlyArray<readonly [string, (d: Record<string, unknown>) => unknown]> = [
         ['closure', (d) => ({ fn: () => d['v'] })],
         ['map', () => ({ m: new Map([['a', 1]]) })],

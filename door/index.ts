@@ -1071,6 +1071,9 @@ export type WorkGiven<P, N extends Net = never> = {
 /**
  * Work: a value in and a value out. It is given a signal, a way to report progress and a way to ask, and nothing of
  * its state. Work that is given no type of progress can report none.
+ *
+ * An answer passes its declared arguments or prepared input to work. The value is frozen at runtime
+ * even when its declared type allows mutation. Copy any fields an outside function will change.
  */
 export type Work<In, Out, P = never, N extends Net = never> = (
   this: void,
@@ -1103,6 +1106,9 @@ export interface BuiltFor<Kind extends string, Against> extends Built<Kind> {
  */
 type Handed<In> = In extends Forwarded | Answered | Refusal ? never : In
 
+// Returning the original frozen arguments passes their declared type to work as for a direct answer.
+type WorkInput<Q, In> = SeenIn<[Handed<In>], [Read<ArgsOf<Q>>]> extends true ? ArgsOf<Q> : Handed<In>
+
 interface Phases<
   R,
   H extends string,
@@ -1125,8 +1131,8 @@ interface Phases<
     | Refusal
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
-  /** What it reports is for whoever asked, and is what the ask says its progress is. */
-  readonly work: Work<Read<Handed<In>>, Out, ProgressOf<Q>, NetOf<R>>
+  /** The input is frozen. Work reports progress to whoever asked. */
+  readonly work: Work<WorkInput<Q, In>, Out, ProgressOf<Q>, NetOf<R>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
@@ -1149,8 +1155,8 @@ interface DirectPhases<
   Res extends Ends<R, H, Q> = Ends<R, H, Q>,
 > {
   readonly prepare?: undefined
-  /** What it reports is for whoever asked, and is what the ask says its progress is. */
-  readonly work: Work<Read<ArgsOf<Q>>, Out, ProgressOf<Q>, NetOf<R>>
+  /** The input is frozen. Work reports progress to whoever asked. */
+  readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
@@ -1180,15 +1186,15 @@ interface PhasesNoDone<
     | Refusal
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
-  /** Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
-  readonly work: Work<Read<Handed<In>>, Out, ProgressOf<Q>, NetOf<R>>
+  /** The input is frozen. Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
+  readonly work: Work<WorkInput<Q, In>, Out, ProgressOf<Q>, NetOf<R>>
   readonly done?: undefined
 }
 
 interface DirectPhasesNoDone<R, Q extends AskShape, Out> {
   readonly prepare?: undefined
-  /** Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
-  readonly work: Work<Read<ArgsOf<Q>>, Out, ProgressOf<Q>, NetOf<R>>
+  /** The input is frozen. Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
+  readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>>
   readonly done?: undefined
 }
 

@@ -213,12 +213,85 @@ test('event unwrapping preserves shared plain values', async (t) => {
 })
 
 // holds: step.named-run
-test('a wrapper that conceals runtime identity cannot fall back to sending by address', (t) => {
+test('the original subscription identifies a wrapper of both read and send', async (t) => {
   const sys = system()
   t.after(() => sys.close())
-  const h = sys.start('a', state()({ data: { n: 0 } }))
-  const wrapped = { ...sys, read: (h) => sys.read(h), send: (h, e) => sys.send(h, e) }
-  assert.throws(() => mount(t, wrapped, h), /system/i)
+  const page = state()({ data: { n: 0 }, on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) } })
+  const h = sys.start('a', page)
+  let queued
+  const wrapped = {
+    ...sys,
+    read: (...args) => sys.read(...args),
+    send: (...args) => {
+      queued = () => sys.send(...args)
+      return Promise.resolve()
+    },
+  }
+  const bound = mount(t, wrapped, h)
+  await bound.send({ type: 'INC' })
+  await queued()
+  assert.equal(bound.state.value.data.n, 1)
+  await bound.send({ type: 'INC' })
+  await sys.stop(h)
+  sys.start('a', page)
+  await queued()
+  assert.equal(sys.read(h).data.n, 0)
+})
+
+// holds: package.binding-per-field
+test('a component stand-in reads, sends by address and unsubscribes on disposal', async () => {
+  const listeners = new Set()
+  const standIn = {
+    snapshot: { data: { n: 0 } },
+    at: (ref) => ({ ref }),
+    read({ ref }) {
+      assert.equal(ref, 'a')
+      return this.snapshot
+    },
+    async send(to, event) {
+      assert.deepEqual(Reflect.ownKeys(to), ['ref'])
+      assert.deepEqual([to.ref, event.type], ['a', 'INC'])
+      this.snapshot = { ...this.snapshot, data: { n: this.snapshot.data.n + 1 } }
+      for (const notify of listeners) notify(['a'])
+    },
+    subscribe(notify) {
+      listeners.add(notify)
+      return () => listeners.delete(notify)
+    },
+  }
+  const app = createApp({ render: () => null })
+  const { provide, useState } = vueBinding()
+  provide(app, standIn)
+  const scope = effectScope()
+  try {
+    const bound = scope.run(() => app.runWithContext(() => useState('a')))
+    assert.equal(listeners.size, 1)
+    assert.equal(bound.state.value.data.n, 0)
+    await bound.send({ type: 'INC' })
+    assert.equal(bound.state.value.data.n, 1)
+  } finally {
+    scope.stop()
+  }
+  assert.equal(listeners.size, 0)
+})
+
+// holds: step.named-run
+test('a forwarded send refuses a substituted system or address before either can handle it', (t) => {
+  const a = system(),
+    b = system()
+  t.after(() => {
+    a.close()
+    b.close()
+  })
+  const page = state()({ data: { n: 0 }, on: { INC: () => ({ data: { n: 1 } }) } })
+  const h = a.start('p', page)
+  const other = a.start('q', page)
+  b.start('p', page)
+  for (const send of [(to, e) => a.send({ ...to, ref: other.ref }, e), (to, e) => b.send({ ...to }, e)]) {
+    const bound = mount(t, { ...a, send }, h)
+    assert.throws(() => bound.send({ type: 'INC' }), /original system and address/)
+    assert.deepEqual([a.read(h).data.n, a.read(other).data.n, b.read(h).data.n], [0, 0, 0])
+  }
 })
 
 // holds: step.named-run

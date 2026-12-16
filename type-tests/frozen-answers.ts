@@ -1,5 +1,8 @@
 import { defineNet, prepared, state } from '../package/index.ts'
 
+// An external API can require the declared type even when it only reads the input.
+declare function count(value: { ids: number[] }): number
+
 type Questions = {
   IMMEDIATE: { args: { ids: number[] }; answer: number }
   DIRECT: { args: { ids: number[] }; answer: number }
@@ -16,11 +19,7 @@ export const frozenAnswers = state<{}, never, Questions>()({
       return ids.length
     },
     DIRECT: answer({
-      work: ({ ids }) => {
-        // @ts-expect-error Direct work receives the frozen arguments.
-        ids.sort()
-        return [...ids].sort().length
-      },
+      work: (input) => count(input),
       done: (_, { args, input }) => {
         // @ts-expect-error The same frozen arguments are also in scope as args.
         args.ids.sort()
@@ -35,11 +34,7 @@ export const frozenAnswers = state<{}, never, Questions>()({
         args.id++
         return { ids: [args.id] }
       },
-      work: ({ ids }) => {
-        // @ts-expect-error Work receives a frozen prepared input.
-        ids.sort()
-        return ids.length
-      },
+      work: (input) => count(input),
       done: (_, { args, input }) => {
         // @ts-expect-error The original arguments remain frozen after prepare.
         args.id++
@@ -49,19 +44,11 @@ export const frozenAnswers = state<{}, never, Questions>()({
       },
     }),
     WORK: answer({
-      work: ({ ids }) => {
-        // @ts-expect-error Direct arguments are frozen even without done.
-        ids.sort()
-        return ids.length
-      },
+      work: (input) => count(input),
     }),
     PREPARED_WORK: answer({
       prepare: ({ id }) => ({ ids: [id] }),
-      work: ({ ids }) => {
-        // @ts-expect-error A prepared input is frozen even without done.
-        ids.sort()
-        return ids.length
-      },
+      work: (input) => count(input),
     }),
   }),
 })
@@ -93,18 +80,19 @@ export const frozenResults = state<{}, never, { DIRECT: { answer: number[] }; PR
 
 // Specifying just the key leaves the prepared input and the work result to their defaults.
 type Count = { args: { ids: number[] }; answer: number }
-export const keyedAnswers = state<{}, never, { HELP: Count; WRAPPED: Count; DIRECT: Count }>()({
+export const keyedAnswers = state<{}, never, { HELP: Count; WRAPPED: Count; DIRECT: Count; PASS: Count }>()({
   answers: (answer) => ({
     HELP: answer<'HELP'>({
       prepare: (args) => args,
-      work: ({ ids }) => ids.length,
+      work: (input) => count(input),
       done: (_, { input }) => input.ids.length,
     }),
     WRAPPED: answer<'WRAPPED'>({
       prepare: (args) => prepared(args),
-      work: async ({ ids }) => ids.length,
+      work: async (input) => count(input),
     }),
-    DIRECT: answer<'DIRECT'>({ work: ({ ids }) => ids.length }),
+    DIRECT: answer<'DIRECT'>({ work: (input) => count(input) }),
+    PASS: answer({ prepare: (args) => args, work: (input) => count(input), done: () => 1 }),
   }),
 })
 
@@ -115,3 +103,29 @@ state<{ data: { n: number } }>()(removed)
 const net = defineNet<{ here: { app: { events: never } }; views: {} }>()
 // @ts-expect-error A nested state in a net also refuses effect.
 net.define('app')<{ states: { child: { data: { n: number } } } }>()({ initial: 'child', states: { child: removed } })
+
+type Row = { id: string; tags: string[] }
+declare function saveRow(row: Row): number
+export const saving = state<{}, never, { SAVE: { args: Row; answer: number } }>()({
+  answers: (answer) => ({ SAVE: answer({ work: (row) => saveRow(row) }) }),
+})
+
+export const savingCopy = state<{}, never, { SAVE: { args: Row; answer: number } }>()({
+  answers: (answer) => ({
+    SAVE: answer<'SAVE'>({
+      prepare: (args) => ({ ...args, tags: [...args.tags] }),
+      work: (row) => saveRow(row),
+      done: (_, { input }) => {
+        // @ts-expect-error Returning a copy does not make the step input mutable.
+        input.tags.push('changed')
+        return input.tags.length
+      },
+    }),
+  }),
+})
+
+export function genericSaving<T>(save: (value: T) => number) {
+  return state<{}, never, { SAVE: { args: T; answer: number } }>()({
+    answers: (answer) => ({ SAVE: answer({ work: (value) => save(value) }) }),
+  })
+}

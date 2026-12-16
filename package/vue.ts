@@ -48,14 +48,13 @@ import {
   forBinding,
   bindingKey,
   subscribeBinding,
-  published,
   sendRun,
   shownRun,
   type ChildOf,
   type Handle,
   type Shown,
   type Binding,
-  type System,
+  type BindingSource,
 } from '../runtime/index.ts'
 
 const SYSTEM: InjectionKey<Binding> = Symbol.for('@apackdev/state/vue/system')
@@ -96,14 +95,30 @@ const slotCleanup = new FinalizationRegistry<{
   if (map.get(key) === ref) map.delete(key)
 })
 
-// Only initial attachment calls a forwarding read. A projected or stale value cannot safely
-// be paired with a run number from the host.
+// Check a forwarding read on attachment. Keep user callbacks out of the runtime's publication path.
 const readValue = (system: Binding, ref: string): Value | undefined => {
-  const value = system.read({ ref })
-  const snapshot = system.ops.read(ref)
-  if (!Object.is(value, snapshot)) throw new Error('A Vue binding must forward the original system snapshot')
-  return snapshot
+  const raw = system.read({ ref }) as Partial<Value> | undefined
+  if (system.ops) {
+    const snapshot = system.ops.read(ref)
+    if (!Object.is(raw, snapshot)) throw new Error('A Vue binding must forward the original system snapshot')
+    return snapshot
+  }
+  if (raw === undefined) return undefined
+  if (raw.at !== undefined && raw.data !== undefined && raw.pending !== undefined && raw.armed !== undefined) {
+    return raw as Value
+  }
+  return {
+    at: raw.at ?? '',
+    data: raw.data ?? EMPTY_RECORD,
+    pending: raw.pending ?? EMPTY_RECORD,
+    armed: raw.armed ?? EMPTY_RECORD,
+  }
 }
+
+const published = (system: Binding, ref: string) => ({
+  value: system.ops ? system.ops.read(ref) : readValue(system, ref),
+  run: system.ops?.run(ref),
+})
 
 const keysDiffer = (a: object, b: object): boolean => {
   const ak = Reflect.ownKeys(a)
@@ -641,6 +656,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       const delivery = takeDelivery(state)
       const { ref, run } = target()
       const unwrapped = unwrap(event) as never
+      if (!system.ops) return system.send<AnyEvent>({ ref }, unwrapped)
       return sendRun(system, { ref }, unwrapped, run, delivery)
     },
     child: ((name: string, key?: string) => system.at(address(childRef(), name, key))) as ChildOf<Shape>,
@@ -826,7 +842,8 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
 
   return {
     /** Gives an app the system its components read. */
-    provide: (app: App, system: System): void => void app.provide(SYSTEM, forBinding(toRaw(system))),
+    /** Opaque wrappers and stand-ins subscribe normally and send by address, without runtime run tracking. */
+    provide: (app: App, system: BindingSource): void => void app.provide(SYSTEM, forBinding(toRaw(system))),
     useState,
   }
 }
