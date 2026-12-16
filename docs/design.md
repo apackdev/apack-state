@@ -371,11 +371,17 @@ field or array item. Sync does not walk through objects owned by the application
 An invalid initial projection throws before either watcher starts. A later one stops both watchers and
 reports the problem once.
 
-An active navigation error is reported and sync stays active. A failed route-driven send normally rolls the
-URL back. To navigate elsewhere, call `takeOver()` synchronously inside `onError(error, takeOver)` before
-starting the recovery navigation. Without a handler, errors go to `console.error`. An older push reaching
-a guard late cannot hide the active navigation’s error. A superseded attempt, duplicate navigation or
-ordinary guard cancellation stays quiet.
+Sync reports an active navigation error once and keeps running. Suppose a push to `/b` is waiting in a
+guard when state requests `/c`. If the router reports that `/c` failed before sync observes a redirect from
+`/b`, sync reports the error even if the redirect later succeeds, fails or returns to the current URL.
+If the redirect has already displaced `/c` when it fails, the error stays quiet. An older push can reach
+the guard last. Sync uses the router’s error hook to make this decision, since the push promise can
+reject later. Duplicate navigations and ordinary guard cancellations stay quiet.
+
+Sync lets competing guards settle before offering recovery so a late redirect cannot overwrite it.
+Call `takeOver()` synchronously inside `onError(error, takeOver)` before starting a recovery navigation.
+Otherwise sync reconciles against the visible route. A failed route-driven send normally rolls the URL
+back. Without a handler, errors go to `console.error`.
 
 The built-in Vue binding captures the route event's own publication even if a watcher sends another event
 before the first send returns. Keep the original `state` ref and forward immediately to `bound.send(event)`.
@@ -394,13 +400,16 @@ still stops that correction.
 
 A later state change published alongside a delayed route event gets its own navigation and recovery.
 For example, if a new page is blocked, sync reapplies the visible route and lets the state normalize it.
-Sync limits repeated corrections made by a synchronous subscriber. A change published after recovery
-looks like fresh user input. Avoid subscribers that send a competing navigation on every route update.
+If a synchronous subscriber keeps moving state away from the route and each move is blocked, sync stops
+after four route sends. State and URL can then differ. If the subscriber stops after up to three moves,
+the stable state can still normalize the URL. A redirect from that normalization can require a fifth
+send to apply the destination. A change published after recovery looks like fresh user input.
 
-An earlier guard can hide a pending navigation from `beforeEach`. If the router provides no evidence of a
-replacement, sync reconciles against the visible route. A normalization can then supersede the hidden
-navigation. Install sync before asynchronous guards when possible. A router without hooks can only
-reconcile against the route visible when the push settles and any subsequent changes to that route.
+An earlier guard can hide a navigation or redirect from `beforeEach`. A duplicate can first become
+visible in `afterEach`. If the router provides no evidence of a replacement, sync reconciles against the
+visible route. A normalization can then supersede the hidden navigation. Install sync before
+asynchronous guards when possible. A router without hooks can only reconcile against the route visible
+when the push settles and any subsequent changes to that route.
 
 ## What a step takes from outside
 
