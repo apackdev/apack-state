@@ -18,8 +18,13 @@ const parent = state<P>()({
 const { useState } = vueBinding<{ counter: typeof counter; parent: typeof parent }>()
 
 declare const app: import('vue').App
-declare const standIn: Pick<System, 'at' | 'read' | 'send' | 'subscribe'>
-vueBinding().provide(app, standIn)
+// Component tests can supply a structural stand-in without a runtime's branded child handles.
+vueBinding().provide(app, {
+  read: () => ({ data: { n: 0 } }),
+  send: async () => {},
+  subscribe: () => () => {},
+  at: (ref: string) => ({ ref }),
+})
 
 const top = useState('counter')
 // holds: handle.component-reads-and-sends
@@ -66,6 +71,12 @@ export const started = [
 ]
 
 declare const sys: System
+vueBinding().provide(app, {
+  ...sys,
+  start: sys.start,
+  read: (...args) => sys.read(...args),
+  send: (...args) => sys.send(...args),
+})
 const handle = sys.start('c', counter)
 // holds: handle.typed
 export const waiting = [

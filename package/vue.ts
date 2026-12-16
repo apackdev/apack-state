@@ -99,7 +99,7 @@ const slotCleanup = new FinalizationRegistry<{
 
 // Check a forwarding read on attachment. Keep user callbacks out of the runtime's publication path.
 const readValue = (system: Binding, ref: string): Value | undefined => {
-  const raw = system.read({ ref }) as Partial<Value> | undefined
+  const raw = system.read({ ref })
   if (system.ops) {
     const snapshot = system.ops.read(ref)
     if (!Object.is(raw, snapshot)) throw new Error('A Vue binding must forward the original system snapshot')
@@ -863,9 +863,9 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
   }
 
   return {
-    /** Gives an app the system its components read. */
-    /** Opaque wrappers and stand-ins subscribe normally and send by address, without runtime run tracking. */
-    provide: (app: App, system: BindingSource): void => void app.provide(SYSTEM, forBinding(toRaw(system))),
+    /** Gives an app the system its components read. Opaque wrappers and stand-ins send by address. */
+    provide: <Source extends BindingSource>(app: App, system: Source): void =>
+      void app.provide(SYSTEM, forBinding(toRaw(system))),
     useState,
   }
 }

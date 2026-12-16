@@ -494,7 +494,10 @@ const kept = (transact: Unit): Store => {
 }
 
 /** Package-internal run-targeted operations for bindings (never exported from `package/index.ts`). */
-export type BindingSource = Pick<System, 'send' | 'read' | 'subscribe' | 'at'>
+export type BindingSource = Pick<System, 'send' | 'subscribe'> & {
+  readonly read: (of: { readonly ref: string }) => Partial<Value> | undefined
+  readonly at: (ref: string) => { readonly ref: string }
+}
 export type Binding = BindingSource & { readonly ops: RunOps | undefined }
 interface RunOps {
   readonly key: symbol
