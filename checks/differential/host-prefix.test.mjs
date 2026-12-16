@@ -1,6 +1,7 @@
 // Observe the reply, published state and disk image independently, on both kernels.
 import { deepStrictEqual as equal, match } from 'node:assert'
 import { test } from 'node:test'
+import { sample } from '@apackdev/orderings'
 import { answered, define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { host } from '../../host/index.ts'
@@ -337,6 +338,164 @@ for (const [name, kernel] of [
     })
   }
 
+  // holds: gate.watermark-order
+  // Interleave another writer with this one. Only the disk image at recovery tells
+  // which SAVE replies should have escaped. Its commit number need not be ours.
+  test(`${name}: interleaved writers keep exactly the replies in the recovered prefix`, async () => {
+    const seen = new Set()
+    const result = await sample(
+      (schedule) => {
+        const { store, clock } = fixture({ loses: 5, syncAnswer: { kind: 'never' } })
+        const replies = []
+        const defects = []
+        const h = host({
+          kernel,
+          clock,
+          store,
+          watch: { ended: (_, r) => replies.push(r.ok ? r.value : r.failure.kind) },
+          outside: { defect: (d) => defects.push(d.message) },
+        })
+        h.start('s', counter(store))
+        const save = () => void h.ask('s', 'SAVE')
+        save()
+        schedule.does('client', ['save 2', save], ['save 3', save])
+        const other = () => void store.commitBeside('external', true)
+        schedule.does('writer', ['one', other], ['two', other], ['three', other])
+        return () => {
+          equal(store.count(), 6)
+          store.sync()
+          const disk = store.crash()
+          equal(disk.durable, 4)
+          const n = disk.rows.get('n')
+          seen.add(n)
+          equal(h.read('s').data.n, n)
+          equal(
+            replies,
+            [1, 2, 3].map((i) => (i <= n ? i : 'lost')),
+          )
+          equal([h.closed(), defects.length], [true, 1])
+        }
+      },
+      { seed: 284, runs: 80 },
+    )
+    equal(result.failure, undefined)
+    equal(seen, new Set([1, 2, 3]))
+  })
+
+  // holds: gate.watermark-order
+  for (const source of ['watcher', 'return', 'both']) {
+    for (const proof of ['confirmed', 'lower', 'throw', 'nonfinite', 'loss during lookup', 'loss during call']) {
+      test(`${name}: loss beyond the last seen commit via ${source}, ${proof}`, async () => {
+        const { store, clock } = fixture()
+        const defects = [],
+          closed = [],
+          after = []
+        let told,
+          losing = false,
+          interrupt = false
+        const lose = () => {
+          // SAVE is at 2. The other writer got 3 and 4 to disk before losing 5 and 6.
+          for (const n of [3, 4]) store.commitBeside('other', n)
+          store.flush()
+          for (const n of [5, 6]) store.commitBeside('other', n)
+          store.loseTail()
+          losing = true
+          if (source !== 'return') told.lost(4, 'watcher')
+          return { kind: 'lost', durable: 4, why: 'step' }
+        }
+        const port = {
+          ...store,
+          watch(w) {
+            told = w
+            return store.watch(w)
+          },
+          step(run) {
+            if (losing) after.push('step')
+            if (interrupt) return lose()
+            return store.step(run)
+          },
+          sync() {
+            if (losing) after.push('sync')
+          },
+          durable() {
+            if (losing) after.push('durable')
+            return store.durable()
+          },
+          get committed() {
+            if (!losing) return store.committed
+            after.push('lookup')
+            if (proof === 'loss during lookup') told.lost(1, 'deeper')
+            return function () {
+              after.push(this === port ? 'read' : 'wrong receiver')
+              if (proof === 'throw') throw new Error('store gone')
+              if (proof === 'nonfinite') return Infinity
+              if (proof === 'lower') return 2
+              if (proof === 'loss during call') told.lost(1, 'deeper')
+              return store.committed()
+            }
+          },
+        }
+        const h = host({ kernel, clock, store: port, outside: { defect: (d) => defects.push(d.message) } })
+        h.onClose((why) => closed.push(why))
+        h.start('s', counter(store))
+        const first = h.ask('s', 'SAVE').outcome
+        store.sync()
+        equal(await first, { ok: true, value: 1 })
+        const second = h.ask('s', 'SAVE').outcome
+        if (source === 'watcher') lose()
+        else {
+          interrupt = true
+          equal(await h.send('s', { type: 'NEXT' }).catch((e) => e.kind), 'lost')
+        }
+        told.lost(4, 'duplicate')
+        const reply = await second
+        const confirmed = proof === 'confirmed'
+        const deeper = proof.startsWith('loss')
+        equal(reply.ok ? reply.value : reply.failure.kind, confirmed ? 2 : deeper ? 'lost' : 'unconfirmed')
+        equal(h.read('s').data.n, confirmed ? 2 : 1)
+        equal((await h.ask('s', 'SAVE').outcome).failure.kind, 'lost')
+        equal(closed.length, 1)
+        match(closed[0], /^lost:/)
+        equal(defects.length, 1)
+        if (deeper) match(defects[0], /deeper/)
+        told.lost(0, 'further loss')
+        equal([defects.length, closed.length], [2, 1])
+        match(defects[1], /further loss/)
+        equal(after, proof === 'loss during lookup' ? ['lookup'] : ['lookup', 'read'])
+      })
+    }
+  }
+
+  test(`${name}: a step returning a commit after an unverified loss cannot supply the missing proof`, async () => {
+    const { store, clock } = fixture()
+    let told
+    const h = host({
+      kernel,
+      clock,
+      store: {
+        ...store,
+        watch(w) {
+          told = w
+          return store.watch(w)
+        },
+        step(run) {
+          const result = store.step(run)
+          if (result.commit === 1) {
+            told.lost(2, 'loss during step')
+            return { kind: 'committed', commit: 2 }
+          }
+          return result
+        },
+      },
+    })
+    h.start('s', counter(store))
+    const save = h.ask('s', 'SAVE').outcome
+    equal(h.closed(), true)
+    equal((await save).failure.kind, 'unconfirmed')
+    equal(h.read('s').data.n, 0)
+    equal((await h.ask('s', 'SAVE').outcome).failure.kind, 'lost')
+  })
+
   for (const when of ['after close', 'during close', 'after stop', 'in order', 'same turn']) {
     test(`${name}: losses ${when} report each deeper breach of a confirmed prefix without repeating shutdown`, async () => {
       const { store, clock } = fixture()
@@ -569,8 +728,8 @@ for (const [name, kernel] of [
         told[report](1, 'impossible')
       })
       h.start('s', counter(store))
-      equal(store.committed(), 1, 'the report remains in queue order behind the write')
-      equal((await save).failure.kind, 'unconfirmed')
+      equal(store.committed(), report === 'lost' ? 0 : 1, 'only a loss forbids taking even the earlier write')
+      equal((await save).failure.kind, report === 'lost' ? 'lost' : 'unconfirmed')
       match(defects[0], /watermark 1 exceeds the committed number 0/)
       equal([h.closed(), store.durable(), h.read('s').data.n, store.crash().rows.get('n')], [true, 0, 0, undefined])
     })

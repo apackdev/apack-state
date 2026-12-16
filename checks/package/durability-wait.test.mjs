@@ -108,6 +108,130 @@ for (const [name, kernel] of [
   ['reference', reference],
 ]) {
   // holds: gate.sync-bounds
+  test(`${name}: a failed elapsed reading cannot leave a sync without a timeout`, (t) => {
+    for (const throwAt of [1, 2]) {
+      const { store } = manualStore()
+      const timer = manualClock()
+      let reads = 0
+      const faults = []
+      const sys = runtime(kernel)({
+        store,
+        clock: {
+          ...timer,
+          elapsed() {
+            if (++reads === throwAt) throw new Error('elapsed unavailable')
+            return timer.now()
+          },
+        },
+        sync: { softMs: 100, hardMs: 300 },
+        onFault: (error) => faults.push(error.message),
+      })
+      t.after(() => sys.close())
+      sys.start('s', state()({ data: {} }))
+      timer.advance(299)
+      assert.equal(sys.closed(), false)
+      timer.advance(1)
+      assert.equal(sys.closed(), true)
+      assert.deepEqual(faults, ['elapsed unavailable'])
+      assert.equal(timer.pending(), 0)
+    }
+  })
+
+  // holds: gate.sync-bounds
+  test(`${name}: a delayed warning still counts time from the sync request`, (t) => {
+    for (const delay of ['timer', 'defect', 'backward']) {
+      const { store } = manualStore()
+      const timer = manualClock()
+      let offset = 0
+      const defects = []
+      const sys = runtime(kernel)({
+        store,
+        clock: { now: () => timer.now() + offset, after: timer.after },
+        sync: { softMs: 100, hardMs: 300 },
+        onDefect: ({ message }) => {
+          defects.push(message)
+          if (delay === 'defect' && message.includes('soft')) timer.advance(150)
+        },
+      })
+      t.after(() => sys.close())
+      sys.start('s', state()({ data: {} }))
+      // Deliver the first timer 150 ms late, spend that time reporting, or lose the clock.
+      if (delay === 'timer') offset = 150
+      if (delay === 'backward') offset = -200
+      timer.advance(100)
+      if (delay !== 'backward') {
+        timer.advance(49)
+        assert.equal(sys.closed(), false, delay)
+        timer.advance(1)
+      }
+      assert.equal(sys.closed(), true, delay)
+      assert.equal(defects.length, 2)
+      assert.match(defects[1], /hard time bound.*sync\.hardMs/)
+      assert.equal(timer.pending(), 0)
+    }
+  })
+
+  // holds: gate.sync-bounds
+  test(`${name}: after a pause a queued report can beat an overdue timeout, a silent store closes`, async (t) => {
+    for (const healthy of [false, true]) {
+      const { store, flush } = manualStore(false)
+      const timer = manualClock()
+      const ready = []
+      const defects = []
+      const clock = {
+        now: timer.now,
+        elapsed: timer.now,
+        after: (ms, run) => timer.after(ms, () => ready.push(run)),
+      }
+      const sys = runtime(kernel)({
+        store,
+        clock,
+        sync: { softMs: 100, hardMs: 300 },
+        onDefect: ({ message }) => defects.push(message),
+      })
+      t.after(() => sys.close())
+      const page = sys.start('s', state()({ answers: { SAVE: () => 1 } }))
+      flush()
+      let result
+      void sys.ask(page, 'SAVE').then((answer) => {
+        result = answer
+      })
+      if (healthy) clock.after(150, () => flush())
+      timer.advance(1000)
+      // The warning is delivered first. Do not close synchronously in its callback.
+      ready.shift()()
+      assert.equal(sys.closed(), false)
+      timer.advance(0)
+      for (const notify of ready) notify()
+      assert.equal(sys.closed(), !healthy)
+      await nextTurn()
+      assert.ok(result, 'a completed sync or hard timeout settles the ask')
+      assert.equal(result.ok, healthy)
+      if (!healthy) {
+        assert.equal(result.failure.kind, 'unconfirmed')
+        assert.match(defects[1], /Store\.sync.*sync\.hardMs/)
+      }
+      assert.equal(timer.pending(), 0)
+    }
+  })
+
+  // holds: gate.sync-bounds
+  test(`${name}: a held-step timeout names the watcher and its own setting`, (t) => {
+    const { store } = manualStore(false)
+    const defects = []
+    const sys = runtime(kernel)({
+      store,
+      clock: manualClock(),
+      sync: { softHeld: 1, hardHeld: 1 },
+      onDefect: ({ message }) => defects.push(message),
+    })
+    t.after(() => sys.close())
+    sys.start('s', state()({ data: {} }))
+    assert.equal(sys.closed(), true)
+    assert.match(defects[0], /watch.*Store\.sync.*sync\.hardHeld/)
+  })
+
+  // holds: gate.sync-bounds
   test(`${name}: stop counts the remaining wait on a sync already in flight against its budget`, async (t) => {
     const { store, targets, flush } = manualStore()
     const timer = manualClock(1000)

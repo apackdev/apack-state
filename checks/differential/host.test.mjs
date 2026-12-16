@@ -5098,7 +5098,7 @@ for (const [name, kernel] of kernels) {
         }
         if (source === 'lost') told.lost(2, 'loss')
         else if (source === 'step')
-          await rejects(h.send('s', { type: 'INC' }), (e) => e instanceof CommitFailed && e.kind === 'unknown')
+          await rejects(h.send('s', { type: 'INC' }), (e) => e instanceof CommitFailed && e.kind === 'lost')
         else h.close('done')
         await first
         equal(h.read('s').data.n, 0, source)

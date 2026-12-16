@@ -80,6 +80,8 @@ export interface Store {
   readonly watch: (told: StoreTold) => () => void
   /**
    * Asks the store to make commits up to `upTo` durable. The store answers through the watcher (`durable` or `lost`).
+   * Without sync, a watermark store must still notify the watcher on its own. A stalled wait closes the host
+   * after 30 seconds or at 16,384 held steps by default. Configure sync.hardMs and sync.hardHeld on the system.
    * A synchronous throw or a rejected promise says the ask could not be made or confirmed and closes the gate as a
    * stop (never as a loss).
    */
@@ -620,7 +622,7 @@ export const host = (ports: Ports): Host => {
   let durable = Number.NEGATIVE_INFINITY
   /** Includes valid reports already received but still queued behind the current step. */
   let received = durable
-  /** A loss can make the store unreadable. Only commit numbers already seen can vouch for its retained prefix. */
+  /** The highest commit seen here. Another writer can extend the prefix without us seeing it. */
   let lastCommit = Number.NEGATIVE_INFINITY
   /** An impossible report waits its turn. A known loss takes precedence and forbids further transactions. */
   let storeEnding: 'beforeNextStep' | 'inOrder' | 'loss' | undefined
@@ -777,10 +779,11 @@ export const host = (ports: Ports): Host => {
 
   const armSyncTimer = (mine: { readonly target: number }): void => {
     if (syncTimer !== undefined) return
+    const requested = stopping || syncBounds.softMs === syncBounds.hardMs ? undefined : safe('clock.elapsed', elapsed)
     const onHardTimeout = (): void => {
       if (closed !== undefined || syncAsk !== mine) return
       syncTimer = undefined
-      const msg = `sync hard time bound (${syncBounds.hardMs} ms) exceeded while waiting for commit ${mine.target}`
+      const msg = `sync hard time bound (${syncBounds.hardMs} ms) exceeded while waiting for commit ${mine.target}. Check watcher delivery, implement Store.sync or raise sync.hardMs.`
       stopBySync(msg, msg)
     }
     const timer = {
@@ -805,8 +808,15 @@ export const host = (ports: Ports): Host => {
               }),
             )
             if (closed === undefined && syncAsk === mine) {
+              // Include time spent reporting the warning. Even when overdue, give a durability
+              // notification already queued during a pause a chance to run before the timeout.
+              // If the clock throws, retain the normal second interval. A backwards
+              // measurement cannot safely grant more time.
+              const now = requested === undefined ? undefined : safe('clock.elapsed', elapsed)
+              const waited = requested === undefined || now === undefined ? syncBounds.softMs : now - requested
+              const remaining = waited >= 0 ? Math.max(0, syncBounds.hardMs - Math.max(syncBounds.softMs, waited)) : 0
               syncTimer = {
-                cancel: clock.after(syncBounds.hardMs - syncBounds.softMs, () => turn(onHardTimeout), 'sync'),
+                cancel: clock.after(remaining, () => turn(onHardTimeout), 'sync'),
               }
             }
           }),
@@ -1455,22 +1465,71 @@ export const host = (ports: Ports): Host => {
     return commit
   }
 
-  // A sync can flush more than its target, including writes made beside this host. Check a
-  // live store at the time of the report, but never go back to a store that reported loss.
+  const exceeds = (value: number, commit: number): string =>
+    `durable watermark ${value} exceeds the committed number ${commit}`
+
   const checkWatermark = (value: number, lost = false): void => {
     if (!Number.isFinite(value)) {
       throw new Error(`the store reported a non-finite durable watermark${lost ? ' on loss' : ''}`)
     }
-    if (watermark) {
-      const latest = lost || storeEnding === 'loss' ? lastCommit : readCommit()
-      if (value > latest) throw new Error(`durable watermark ${value} exceeds the committed number ${latest}`)
+    if (!lost && watermark) {
+      const latest = readCommit()
+      if (value > latest) throw new Error(exceeds(value, latest))
     }
   }
 
+  // A loss is final even if the store is now unreadable. Only a prefix beyond the
+  // commits we saw needs proof. Fence off steps before looking up committed(), and
+  // fold any deeper report made during that single read into its verdict.
+  let deepestLoss = Infinity
+  let checkingLoss: { durable: number; why: unknown } | undefined
   const queueLoss = (durable: number, why: unknown): void => {
+    if (durable >= deepestLoss) return
+    const first = deepestLoss === Infinity
+    deepestLoss = durable
     storeEnding = 'loss'
+    if (checkingLoss) {
+      checkingLoss.durable = durable
+      checkingLoss.why = why
+      return
+    }
+
+    const report = { durable, why }
+    if (watermark && durable > lastCommit) {
+      if (!first || closed !== undefined) return
+      checkingLoss = report
+      let failure: string | undefined
+      try {
+        const committed = store.committed
+        if (report.durable > lastCommit) {
+          const latest = committed.call(store)
+          if (!Number.isFinite(latest)) throw new Error('the store gave back a non-finite commit number')
+          lastCommit = Math.max(lastCommit, latest)
+        }
+      } catch (error) {
+        failure = safeReason(error)
+      } finally {
+        checkingLoss = undefined
+      }
+      if (report.durable > lastCommit) {
+        // The loss itself is known. Only previously confirmed steps may leave.
+        // Drop the rest as unconfirmed while closing the system as lost.
+        const checkedAt = lastCommit
+        const detail = failure ?? exceeds(report.durable, checkedAt)
+        turn(() => {
+          const reason = `${safeReason(report.why)} (retained prefix unconfirmed: ${detail})`
+          safe('defect', () => outside.defect?.({ message: `store loss: ${reason}` }))
+          // A deeper, verifiable loss queued in the meantime takes precedence.
+          // The interrupted step's return cannot retroactively validate this report.
+          if (closed !== undefined || deepestLoss <= checkedAt) return
+          into({ kind: 'stop', durable: received, why: reason })
+          shut('lost', loss, `lost: ${loss} (${reason})`)
+        })
+        return
+      }
+    }
     // Even a closed gate must hear about a loss that reaches previously published steps.
-    turn(() => into({ kind: 'lost', durable, why: safeReason(why) }))
+    turn(() => into({ kind: 'lost', durable: report.durable, why: safeReason(report.why) }))
   }
 
   // Validate at receipt. Publication and failures wait their turn, so a notification from
@@ -1631,7 +1690,7 @@ export const host = (ports: Ports): Host => {
       if (atHeldBound(syncBounds.softHeld)) maybeAskSync(true)
       if (closed !== undefined || storeEnding) return
       if (atHeldBound(syncBounds.hardHeld)) {
-        const msg = `sync hard held-steps bound (${syncBounds.hardHeld} held steps) reached`
+        const msg = `sync hard held-steps bound (${syncBounds.hardHeld} held steps) reached. Check watcher delivery, implement Store.sync or raise sync.hardHeld.`
         stopBySync(msg, msg)
         return
       }
