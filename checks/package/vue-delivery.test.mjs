@@ -8,7 +8,7 @@ import { reference } from '../../reference/index.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
 import { createRouter, createMemoryHistory } from 'vue-router'
-import { createApp, effectScope, reactive, readonly, shallowReactive, ref, watch } from 'vue'
+import { createApp, effectScope, reactive, readonly, shallowReactive, ref, watch, watchSyncEffect } from 'vue'
 
 function mount(t, sys, source) {
   const app = createApp({ render: () => null })
@@ -234,6 +234,239 @@ test('a reactive projection keeps Vue ref unwrapping and reactive page identity'
   await nextTurn()
   assert.equal(router.currentRoute.value.path, '/fr/b')
   assert.deepEqual(events, [])
+})
+
+async function pageSync(t, spec) {
+  const sys = system()
+  t.after(() => sys.close())
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/:id', component: { render: () => null } }],
+  })
+  await router.push('/a')
+  const h = sys.start('page', state()({ data: { id: 'a' }, on: { OPEN: (e) => ({ data: { id: e.id } }) } }))
+  const bound = mount(t, sys, h)
+  const events = []
+  const { id, ...projection } = spec(bound)
+  t.after(
+    useRouteSync(router, bound, {
+      ...projection,
+      toLocation: (v) => '/' + id(v),
+      toEvent: (v) => {
+        events.push(id(v))
+        return { type: 'OPEN', id: id(v) }
+      },
+    }),
+  )
+  await nextTurn()
+  assert.deepEqual(events, [])
+  await bound.send({ type: 'OPEN', id: 'b' })
+  await nextTurn()
+  assert.equal(router.currentRoute.value.path, '/b')
+  assert.deepEqual(events, [])
+}
+
+for (const kind of ['linked', 'reactive', 'revoked']) {
+  // holds: package.vue-router-sync
+  test(`an identity comparator never traverses a ${kind} page`, async (t) => {
+    let reads = 0,
+      projections = 0
+    const guarded = new Proxy(
+      { n: 0 },
+      {
+        ownKeys() {
+          reads++
+          return ['n']
+        },
+        get() {
+          reads++
+          return 0
+        },
+      },
+    )
+    const opaque = Proxy.revocable({}, {})
+    opaque.revoke()
+    const pages =
+      kind === 'reactive'
+        ? reactive({ a: { id: 'a', other: { n: 0 } }, b: { id: 'b', other: { n: 0 } } })
+        : { a: { next: guarded }, b: { next: guarded } }
+    if (kind === 'revoked') pages.a = opaque.proxy
+    await pageSync(t, () => ({
+      readState: (v) => {
+        projections++
+        return { page: pages[v.data.id] }
+      },
+      readRoute: (r) => ({ page: pages[r.params.id] }),
+      equal: (a, b) => a.page === b.page,
+      id: (v) => (v.page === pages.a ? 'a' : 'b'),
+    }))
+    if (kind === 'reactive') {
+      const before = projections
+      pages.b.other.n++
+      await nextTurn()
+      assert.equal(projections, before)
+    }
+    assert.equal(reads, 0)
+  })
+}
+
+// holds: package.vue-router-sync
+test('a reactive page used as the entire slice retains its identity', async (t) => {
+  const pages = reactive({ a: { id: 'a', other: {} }, b: { id: 'b', other: {} } })
+  await pageSync(t, () => ({
+    readState: (v) => pages[v.data.id],
+    readRoute: (r) => pages[r.params.id],
+    equal: Object.is,
+    id: (v) => v.id,
+  }))
+})
+
+for (const kind of ['a ref', 'a revoked child', 'a refused read']) {
+  // holds: package.vue-router-sync
+  test(`a page with ${kind} retains its identity through mount and navigation`, async (t) => {
+    const revoked = Proxy.revocable({}, {})
+    revoked.revoke()
+    let reads = 0
+    const page = (id) => {
+      if (kind === 'a ref') return reactive({ label: ref(id) })
+      if (kind === 'a revoked child') return reactive({ child: revoked.proxy })
+      return new Proxy(
+        { id },
+        {
+          get() {
+            reads++
+            throw new Error('opaque')
+          },
+        },
+      )
+    }
+    const pages = { a: page('a'), b: page('b') }
+    const routes = new Map([
+      [pages.a, 'a'],
+      [pages.b, 'b'],
+    ])
+    await pageSync(t, () => ({
+      readState: (v) => pages[v.data.id],
+      readRoute: (r) => pages[r.params.id],
+      equal: Object.is,
+      id: (v) => routes.get(v),
+    }))
+    assert.equal(reads, 0)
+  })
+}
+
+// holds: package.vue-router-sync
+test('a selector can place bound data below a nested record without copying it', async (t) => {
+  await pageSync(t, () => ({
+    readState: (v) => ({ fields: [v.data] }),
+    readRoute: (r) => ({ fields: [{ id: r.params.id }] }),
+    equal: (a, b) => a.fields[0].id === b.fields[0].id,
+    id: (v) => v.fields[0].id,
+  }))
+})
+
+for (const key of [0, 'data']) {
+  // holds: package.vue-router-sync
+  test(`a live mirror captured outside a projection works as a direct ${key === 0 ? 'item' : 'field'}`, async (t) => {
+    await pageSync(t, (bound) => {
+      const live = readonly(bound.state.value.data)
+      const pick = (data) => (key === 0 ? [data] : { data })
+      return {
+        readState: () => pick(live),
+        readRoute: (r) => pick({ id: r.params.id }),
+        equal: (a, b) => a[key].id === b[key].id,
+        id: (v) => v[key].id,
+      }
+    })
+  })
+}
+
+// holds: package.binding-per-field
+test('sending nested mirrors tracks no revision and evaluates no getter', async (t) => {
+  const defects = []
+  const sys = system({ onDefect: (d) => defects.push(d.message) })
+  t.after(() => sys.close())
+  const received = []
+  const h = sys.start(
+    's',
+    state()({
+      data: { n: 1 },
+      on: {
+        COPY: (e) => {
+          received.push(e.box.items[0])
+        },
+        INC: (_, { data }) => ({ data: { n: data.n + 1 } }),
+      },
+    }),
+  )
+  const bound = mount(t, sys, h)
+  const mirror = bound.state.value.data,
+    before = sys.read(h).data
+  const sends = []
+  t.after(
+    watchSyncEffect(() => {
+      sends.push(bound.send({ type: 'COPY', box: { items: [mirror] } }))
+    }),
+  )
+  await sends[0]
+  await bound.send({ type: 'INC' })
+  assert.equal(sends.length, 1)
+  assert.equal(received[0], before)
+  let reads = 0
+  await bound.send({
+    type: 'COPY',
+    box: {
+      items: [mirror],
+      get bad() {
+        reads++
+        return 1
+      },
+    },
+  })
+  assert.equal(reads, 0)
+  assert.equal(received.length, 1)
+  assert.equal(defects.length, 1)
+})
+
+// holds: package.binding-per-field
+test('sending a reactive array of mirrors never tracks the array or loses caller dependencies', async (t) => {
+  const received = []
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start(
+    's',
+    state()({
+      data: { n: 1 },
+      on: {
+        COPY: (e) => {
+          received.push(e.items.length)
+        },
+      },
+    }),
+  )
+  const bound = mount(t, sys, h)
+  const items = reactive([bound.state.value.data])
+  const signal = ref(0)
+  const sends = []
+  t.after(
+    watchSyncEffect(() => {
+      sends.push(bound.send({ type: 'COPY', items }))
+      void signal.value
+    }),
+  )
+  await sends[0]
+  items.push(bound.state.value.data)
+  assert.equal(sends.length, 1)
+  signal.value++
+  await sends[1]
+  assert.deepEqual(received, [1, 2])
+  const opaque = new Proxy([bound.state.value.data], {
+    get() {
+      throw new Error('a sent array should only be read through descriptors')
+    },
+  })
+  await bound.send({ type: 'COPY', items: opaque })
+  assert.deepEqual(received, [1, 2, 1])
 })
 
 function manualStore() {

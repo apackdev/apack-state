@@ -651,7 +651,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     send: (event) => {
       const delivery = takeDelivery(state)
       const { ref, run } = target()
-      const unwrapped = unwrapMirrors(event, false) as never
+      const unwrapped = unwrapMirrors(event) as never
       if (!system.ops) return system.send<AnyEvent>({ ref }, unwrapped)
       const { views } = system
       if (!views || !delivery) return sendRun(system, { ref }, unwrapped, run, delivery)

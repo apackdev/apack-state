@@ -319,11 +319,196 @@ test('a delayed route send defers normalization and rollback while a new guard i
 })
 
 // holds: package.vue-router-sync
+test('an older push reaching sync late cannot hide the active guard error or its recovery', async (t) => {
+  for (const before of [1, 2, 3]) {
+    const router = await real('/a')
+    const current = ref('a')
+    const failure = new Error('blocked b')
+    const errors = [],
+      sends = []
+    router.beforeEach((to) => {
+      if (to.path === '/b') throw failure
+    })
+    // The older push can reach sync before or after the error hook but still
+    // be waiting for cancellation when the current push rejects.
+    for (let i = 0; i < before; i++) {
+      router.beforeEach(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+    }
+    t.after(
+      useRouteSync(
+        router,
+        { state: current, send: (id) => sends.push(id) },
+        {
+          ...byId,
+          onError(error, takeOver) {
+            errors.push(error)
+            takeOver()
+          },
+        },
+      ),
+    )
+    const external = router.push('/e')
+    current.value = 'b'
+    assert.equal((await external).type, 8)
+    await turn()
+    assert.deepEqual([errors, sends], [[failure], []], 'earlier async guards: ' + before)
+  }
+})
+
+for (const overlap of ['send', 'push']) {
+  // holds: package.vue-router-sync
+  test(`a late guard cancellation cannot release a ${overlap} while a newer guard is live`, async (t) => {
+    const router = await real('/a')
+    const current = shallowRef({ id: 'a' })
+    const held = Promise.withResolvers()
+    const b = Promise.withResolvers()
+    const c = Promise.withResolvers()
+    const d = Promise.withResolvers()
+    const moves = []
+    // The older /c reaches sync after /d because their guards run on opposite sides of sync.
+    router.beforeEach((to) => (to.path === '/c' ? c.promise : undefined))
+    t.after(
+      useRouteSync(
+        router,
+        {
+          state: current,
+          async send(id) {
+            if (id === 'bad') await held.promise
+            current.value = { id: id === 'bad' || id === 'a' ? 'fallback' : id }
+          },
+        },
+        { ...byId, readState: (v) => v.id },
+      ),
+    )
+    router.beforeEach((to) => {
+      moves.push(to.path)
+      if (to.path === '/b') return b.promise
+      if (to.path === '/d') return d.promise
+    })
+    if (overlap === 'send') await router.push('/bad')
+    else current.value = { id: 'b' }
+    await turn()
+    const older = router.push('/c')
+    await turn()
+    const newer = router.push('/d')
+    await turn()
+    b.resolve()
+    await turn()
+    c.resolve()
+    assert.equal((await older).type, 8)
+    held.resolve()
+    await turn()
+    await turn()
+    const beforeRelease = [...moves]
+    d.resolve()
+    const outcome = await newer
+    await turn()
+    assert.ok(!beforeRelease.includes('/fallback'))
+    assert.equal(outcome, undefined)
+    assert.deepEqual([current.value.id, router.currentRoute.value.path], ['d', '/d'])
+  })
+}
+
+// holds: package.vue-router-sync
+test('a blocked state move in the same tick as an external push settles even if sync observes the push late', async (t) => {
+  const router = await real('/a')
+  router.beforeEach((to) => to.path !== '/b')
+  router.beforeEach(() => {})
+  const current = ref('a')
+  const sends = [],
+    errors = []
+  t.after(
+    useRouteSync(
+      router,
+      {
+        state: current,
+        send(id) {
+          sends.push(id)
+          current.value = id
+        },
+      },
+      { ...byId, onError: (e) => errors.push(e) },
+    ),
+  )
+  const external = router.push('/e')
+  current.value = 'b'
+  assert.equal((await external).type, 8)
+  await turn()
+  await turn()
+  assert.deepEqual([sends, errors, current.value, router.currentRoute.value.path], [['a'], [], 'a', '/a'])
+})
+
+for (const outcome of ['abort', 'reject', 'duplicate']) {
+  // holds: package.vue-router-sync
+  test('an overlapping ' + outcome + ' releases a delayed route send only if it ends the latest guard', async (t) => {
+    const router = await real('/a')
+    const current = shallowRef({ id: 'a' })
+    const sent = Promise.withResolvers(),
+      c = Promise.withResolvers(),
+      d = Promise.withResolvers()
+    const moves = []
+    t.after(
+      useRouteSync(
+        router,
+        {
+          state: current,
+          async send(id) {
+            if (id === 'bad') {
+              await sent.promise
+              id = 'fallback'
+            }
+            current.value = { id }
+          },
+        },
+        { ...byId, readState: (v) => v.id },
+      ),
+    )
+    router.beforeEach((to) => {
+      moves.push(to.path)
+      if (to.path === '/c') return c.promise
+      if (to.path === '/d') return d.promise
+    })
+    router.onError(() => {})
+    await router.push('/bad')
+    const duplicate = outcome === 'duplicate'
+    const older = duplicate ? undefined : router.push('/c')
+    await turn()
+    const newer = router.push('/d')
+    await turn()
+    if (duplicate) {
+      // A duplicate supersedes /d without running beforeEach.
+      assert.equal((await router.push('/bad')).type, 16)
+    } else if (outcome === 'reject') {
+      c.reject(new Error('obsolete'))
+      await assert.rejects(older, /obsolete/)
+    } else {
+      c.resolve(false)
+      assert.equal((await older).type, 4)
+    }
+    sent.resolve()
+    await turn()
+    const beforeRelease = [...moves]
+    d.resolve()
+    const result = await newer
+    await turn()
+    assert.deepEqual(beforeRelease, duplicate ? ['/bad', '/d', '/fallback'] : ['/bad', '/c', '/d'])
+    assert.equal(result?.type, duplicate ? 8 : undefined)
+    const expected = duplicate ? 'fallback' : 'd'
+    assert.deepEqual([current.value.id, router.currentRoute.value.path], [expected, '/' + expected])
+  })
+}
+
+// holds: package.vue-router-sync
 test('real router interleavings respect pending replacements and reconcile when all guards settle', async () => {
   const ids = ['a', 'b', 'c', 'slow', 'block', 'redirect', 'throw']
-  // Retain the throw-then-redirect and duplicate-during-correction schedules
-  // from a longer run in addition to the regular range.
-  for (const seed of [3209, 3697, ...Array.from({ length: 512 }, (_, i) => i + 1)]) {
+  // Keep the throw-then-redirect, duplicate-during-correction and overlapping
+  // redirect schedules from longer runs in addition to the regular range.
+  const seeds = [3209, 3697, 1854, ...Array.from({ length: 512 }, (_, i) => i + 1)]
+  const run = async (early, seed) => {
     const random = seeded(seed)
     const router = await real('/start', '/a')
     const current = shallowRef({ id: 'a' })
@@ -336,8 +521,33 @@ test('real router interleavings respect pending replacements and reconcile when 
     const onError = (e) => {
       if (e !== refused) unexpected.push(e)
     }
+    const guard = (to) => {
+      switch (to.params.id) {
+        case 'slow': {
+          const gate = Promise.withResolvers()
+          held.push(gate)
+          return gate.promise
+        }
+        case 'block':
+          return false
+        case 'redirect':
+          return '/a'
+        case 'throw':
+          throw refused
+      }
+    }
+    if (early) router.beforeEach(guard)
+    if (early === 2) router.beforeEach(() => {})
     const stop = useRouteSync(
-      router,
+      {
+        ...router,
+        // Record exactly what sync can see, without inserting another guard.
+        beforeEach: (observe) =>
+          router.beforeEach((to) => {
+            pending = to
+            return observe(to)
+          }),
+      },
       {
         state: current,
         send(id) {
@@ -358,23 +568,7 @@ test('real router interleavings respect pending replacements and reconcile when 
         onError,
       },
     )
-    // Install after sync so every pending guard we assert on is observable.
-    router.beforeEach((to) => {
-      pending = to
-      switch (to.params.id) {
-        case 'slow': {
-          const guard = Promise.withResolvers()
-          held.push(guard)
-          return guard.promise
-        }
-        case 'block':
-          return false
-        case 'redirect':
-          return '/a'
-        case 'throw':
-          throw refused
-      }
-    })
+    if (!early) router.beforeEach(guard)
     const ended = (to, failure) => {
       if (to === pending || failure?.type === 16) pending = undefined
     }
@@ -387,7 +581,7 @@ test('real router interleavings respect pending replacements and reconcile when 
       held.splice(index, 1)[0].resolve(decision)
     }
     try {
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < (early ? 14 : 10); i++) {
         const action = random.pick(['set', 'set', 'push', 'push', 'back', held.length ? 'release' : 'set'])
         const id = random.pick(ids)
         if (action === 'release') release()
@@ -401,8 +595,12 @@ test('real router interleavings respect pending replacements and reconcile when 
           trace.push('push ' + id)
           void router.push('/' + id).catch(onError)
         }
-        if (random.int(2)) await nextTick()
-        else await turn()
+        // Preserve the original schedules with the guard after sync. Earlier
+        // guards also exercise same-tick moves and gaps within the guard queue.
+        const gap = early ? random.int(6) : random.int(2) ? 1 : 2
+        if (gap === 1) await nextTick()
+        else if (gap === 2) await turn()
+        else for (let j = 0; j < gap; j++) await Promise.resolve()
       }
       await turn()
       while (held.length) {
@@ -413,12 +611,13 @@ test('real router interleavings respect pending replacements and reconcile when 
       assert.deepEqual(
         [unexpected, current.value.id],
         [[], router.currentRoute.value.params.id],
-        'seed ' + seed + ' ' + trace.join(', '),
+        early + ' earlier guards, seed ' + seed + ' ' + trace.join(', '),
       )
     } finally {
       stop()
     }
   }
+  for (const early of [0, 1, 2]) for (const seed of seeds) await run(early, seed)
 })
 
 // holds: package.vue-router-sync
