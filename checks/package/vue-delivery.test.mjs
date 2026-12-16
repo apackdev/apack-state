@@ -6,7 +6,7 @@ import { manualClock } from '../../package/testing.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
 import { createRouter, createMemoryHistory } from 'vue-router'
-import { createApp, effectScope, reactive, shallowReactive, ref, watch } from 'vue'
+import { createApp, effectScope, reactive, readonly, shallowReactive, ref, watch } from 'vue'
 
 function mount(t, sys, source) {
   const app = createApp({ render: () => null })
@@ -467,4 +467,259 @@ test('after a redirect a second move may return to the previous slice, but an un
     await nextTurn()
     assert.equal(router.currentRoute.value.path, edit ? '/home' : '/other')
   }
+})
+
+for (const beforeStart of [false, true]) {
+  for (const projectedFirst of [false, true]) {
+    // holds: package.binding-per-field
+    test(`two projections at one address keep their own views (before start ${beforeStart}, projected first ${projectedFirst})`, async (t) => {
+      const sys = system()
+      t.after(() => sys.close())
+      const model = state()({ data: { n: 1 }, on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) } })
+      const project = (by) => ({
+        ...sys,
+        read(to) {
+          const value = sys.read(to)
+          return value && { ...value, data: { n: value.data.n + by } }
+        },
+      })
+      const h = sys.at('p')
+      if (!beforeStart) sys.start('p', model)
+      const sources = [sys, project(100), project(200)]
+      if (projectedFirst) sources.reverse()
+      const bindings = sources.map((source) => mount(t, source, h))
+      if (projectedFirst) bindings.reverse()
+      const values = () => bindings.map((b) => b.state.value?.data.n)
+      if (beforeStart) {
+        assert.deepEqual(values(), [undefined, undefined, undefined])
+        sys.start('p', model)
+      }
+      assert.deepEqual(values(), [1, 101, 201])
+      await bindings[1].send({ type: 'INC' })
+      assert.deepEqual(values(), [2, 102, 202])
+      await sys.stop(h)
+      assert.deepEqual(values(), [undefined, undefined, undefined])
+      sys.start('p', model)
+      assert.deepEqual(values(), [1, 101, 201])
+    })
+  }
+}
+
+// holds: step.named-run
+test('a projected read cannot switch runtime or address even when both are empty', (t) => {
+  const a = system(),
+    b = system()
+  t.after(() => {
+    a.close()
+    b.close()
+  })
+  const h = a.at('p')
+  mount(t, a, h)
+  for (const read of [(to) => b.read(to), () => a.read(a.at('other'))]) {
+    assert.throws(() => mount(t, { ...a, read }, h), /original system snapshot/)
+  }
+})
+
+// holds: package.binding-per-field
+test('a stand-in needs at only when child is used', async (t) => {
+  let count = 0
+  const bound = mount(
+    t,
+    {
+      read: () => ({ data: { n: 1 } }),
+      subscribe: () => () => {},
+      send: async () => {
+        count++
+      },
+    },
+    'p',
+  )
+  assert.equal(bound.state.value.data.n, 1)
+  await bound.send({ type: 'INC' })
+  assert.equal(count, 1)
+  assert.throws(() => bound.child('doc'), /child.*at/)
+})
+
+// holds: package.vue-router-sync
+test('a projected route normalization replaces the location using the displayed value', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start(
+    'p',
+    state()({
+      data: { id: 'home' },
+      on: { OPEN: (e) => ({ data: { id: e.id } }) },
+    }),
+  )
+  const bound = mount(
+    t,
+    {
+      ...sys,
+      read(to) {
+        const raw = sys.read(to)
+        return raw && { ...raw, data: { id: raw.data.id.replace('bad', 'safe') } }
+      },
+    },
+    h,
+  )
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/:id', component: { render: () => null } }],
+  })
+  await router.push('/home')
+  t.after(
+    useRouteSync(router, bound, {
+      readState: (v) => v.data.id,
+      readRoute: (r) => r.params.id,
+      toEvent: (id) => ({ type: 'OPEN', id }),
+      toLocation: (id) => '/' + id,
+    }),
+  )
+  await router.push('/bad')
+  await nextTurn()
+  assert.equal(router.currentRoute.value.path, '/safe')
+  router.back()
+  await nextTurn()
+  assert.equal(router.currentRoute.value.path, '/home')
+})
+
+// holds: step.named-run
+test('a failed projection never sends from a stale view to a new run', async (t) => {
+  const faults = []
+  const sys = system({ onFault: (e) => faults.push(e) })
+  t.after(() => sys.close())
+  const page = state()({ data: { n: 1 }, on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) } })
+  const h = sys.start('p', page)
+  let fail = false
+  const failure = new Error('projection failed')
+  const view = mount(
+    t,
+    {
+      ...sys,
+      read(to) {
+        const raw = sys.read(to)
+        if (fail && raw) throw failure
+        return raw && { ...raw, data: { n: raw.data.n + 100 } }
+      },
+    },
+    'p',
+  )
+  const live = mount(t, sys, h)
+  assert.equal(view.state.value.data.n, 101)
+  await sys.stop(h)
+  fail = true
+  sys.start('p', page)
+  await view.send({ type: 'INC' })
+  assert.equal(live.state.value.data.n, 1)
+  assert.equal(view.state.value.data.n, 101)
+  assert.deepEqual(faults, [failure])
+  fail = false
+  await live.send({ type: 'INC' })
+  assert.equal(view.state.value.data.n, 102)
+})
+
+// holds: step.named-run
+test('a projection that switches systems after forwarding a value reports the mismatch', async (t) => {
+  const faults = []
+  const sys = system({ onFault: (e) => faults.push(e) })
+  const other = system()
+  t.after(() => {
+    sys.close()
+    other.close()
+  })
+  const page = state()({ data: { n: 1 }, on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) } })
+  const h = sys.start('p', page)
+  other.start('p', page)
+  let source = sys
+  const view = mount(t, { ...sys, read: (to) => source.read(to) }, h)
+  source = other
+  await sys.send(h, { type: 'INC' })
+  assert.equal(view.state.value.data.n, 1)
+  assert.match(faults[0].message, /original system snapshot/)
+  source = sys
+  await sys.send(h, { type: 'INC' })
+  assert.equal(view.state.value.data.n, 3)
+})
+const refuseSymbols = {
+  get(target, key) {
+    if (typeof key === 'symbol') throw new Error('unreadable symbol')
+    return Reflect.get(target, key)
+  },
+}
+const refuseDescriptors = {
+  getOwnPropertyDescriptor() {
+    throw new Error('unreadable descriptor')
+  },
+}
+const forwarders = {
+  plain: (to, ref) => Object.assign(to, { ref }),
+  spread: (to, ref) => ({ ...to, ref }),
+  inherited: (to, ref) => Object.create(to, { ref: { value: ref } }),
+  reactive: (to, ref) => reactive({ ...to, ref }),
+  readonly: (to, ref) => readonly({ ...to, ref }),
+  'no symbol reads': (to, ref) => new Proxy({ ...to, ref }, refuseSymbols),
+  'no descriptors': (to, ref) => new Proxy({ ...to, ref }, refuseDescriptors),
+  'forwarding get': (to, ref) => new Proxy({ ref }, { get: (_, k) => (k === 'ref' ? ref : to[k]) }),
+}
+for (const [name, forward] of Object.entries(forwarders)) {
+  // holds: step.named-run
+  test('forwarding preserves both the system and address through ' + name, async (t) => {
+    const sys = system()
+    const other = system()
+    t.after(() => {
+      sys.close()
+      other.close()
+    })
+    const page = state()({ data: { n: 0 }, on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) } })
+    const h = sys.start('a', page)
+    const b = sys.start('b', page)
+    other.start('a', page)
+    for (const [receiver, ref] of [
+      [sys, 'a'],
+      [sys, 'b'],
+      [other, 'a'],
+    ]) {
+      const bound = mount(t, { ...sys, send: (to, e) => receiver.send(forward(to, ref), e) }, h)
+      const send = () => bound.send({ type: 'INC' })
+      if (receiver === sys && ref === 'a') await send()
+      else assert.throws(send, /original system and address/)
+    }
+    assert.deepEqual([sys.read(h).data.n, sys.read(b).data.n, other.read(h).data.n], [1, 0, 0])
+  })
+}
+
+// holds: step.named-run
+test('send checks and uses one address and refuses a completely unreadable mark', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start('a', state()({ data: { n: 0 }, on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) } }))
+  const event = { type: 'INC' }
+  await sys.send(new Proxy(h, refuseSymbols), event)
+  let reads = 0
+  const moving = mount(
+    t,
+    {
+      ...sys,
+      send: (to, e) =>
+        sys.send(
+          {
+            ...to,
+            get ref() {
+              return ++reads === 1 ? 'a' : 'b'
+            },
+          },
+          e,
+        ),
+    },
+    h,
+  )
+  await moving.send(event)
+  assert.equal(reads, 1)
+  const opaque = mount(
+    t,
+    { ...sys, send: (to, e) => sys.send(new Proxy(to, { ...refuseSymbols, ...refuseDescriptors }), e) },
+    h,
+  )
+  assert.throws(() => opaque.send(event), /verify/)
+  assert.equal(sys.read(h).data.n, 2)
 })

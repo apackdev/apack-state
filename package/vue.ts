@@ -47,6 +47,7 @@ import { takeDelivery } from '../host/delivery.ts'
 import {
   address,
   forBinding,
+  projectedRead,
   sendRun,
   shownRun,
   type ChildOf,
@@ -90,14 +91,7 @@ const slotCleanup = new FinalizationRegistry<{
   if (map.get(key) === ref) map.delete(key)
 })
 
-// Check a forwarding read on attachment. Keep user callbacks out of the runtime's publication path.
-const readValue = (system: Binding, ref: string): Value | undefined => {
-  const raw = system.read({ ref })
-  if (system.ops) {
-    const snapshot = system.ops.read(ref)
-    if (!Object.is(raw, snapshot)) throw new Error('A Vue binding must forward the original system snapshot')
-    return snapshot
-  }
+const asValue = (raw: Partial<Value> | undefined): Value | undefined => {
   if (raw === undefined) return undefined
   if (raw.at !== undefined && raw.data !== undefined && raw.pending !== undefined && raw.armed !== undefined) {
     return raw as Value
@@ -110,10 +104,27 @@ const readValue = (system: Binding, ref: string): Value | undefined => {
   }
 }
 
-const published = (system: Binding, ref: string) => ({
-  value: system.ops ? system.ops.read(ref) : readValue(system, ref),
-  run: system.ops?.run(ref),
-})
+// A provider owns its projection. The same raw snapshot can have different views in
+// different apps, and a pending route send needs the view of its own committed step.
+const readValue = (system: Binding, ref: string, previous?: Value): Value | undefined => {
+  if (!system.ops) return asValue(system.read({ ref }))
+  const snapshot = system.ops.read(ref)
+  const { views } = system
+  if (!views) return snapshot
+  const cached = snapshot && views.get(snapshot)
+  if (cached) return cached
+  const view = asValue(projectedRead(system, ref, previous))
+  if (snapshot && view) views.set(snapshot, view)
+  else if (snapshot !== view) throw new Error('A Vue binding must preserve whether its state is running')
+  return view
+}
+
+// Disposal and run selection must not call a decorator again or pair a failed read with a newer run.
+const published = (system: Binding, ref: string) => {
+  const raw = system.ops ? system.ops.read(ref) : readValue(system, ref)
+  const value = raw && system.views ? system.views.get(raw) : raw
+  return { value, run: value && system.ops?.run(ref) }
+}
 
 const keysDiffer = (a: object, b: object): boolean => {
   const ak = Reflect.ownKeys(a)
@@ -520,7 +531,8 @@ const applyEntry = (found: Entry, now: Value | undefined): void => {
 }
 
 const syncEntry = (system: Binding, found: Entry, ref: string): void => {
-  const { value: now, run: nowRun } = published(system, ref)
+  const now = readValue(system, ref, found.mirror?.current)
+  const nowRun = system.ops?.run(ref)
   if (now !== undefined) {
     if (nowRun !== undefined) {
       for (const r of found.readers) r.run = nowRun
@@ -625,9 +637,20 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       const { ref, run } = target()
       const unwrapped = unwrap(event) as never
       if (!system.ops) return system.send<AnyEvent>({ ref }, unwrapped)
-      return sendRun(system, { ref }, unwrapped, run, delivery)
+      const { views } = system
+      if (!views || !delivery) return sendRun(system, { ref }, unwrapped, run, delivery)
+      return sendRun(system, { ref }, unwrapped, run, delivery).then(() => {
+        const receipt = delivery.published
+        if (!receipt?.value) return
+        const value = views.get(receipt.value)
+        if (value) delivery.published = { ...receipt, value }
+        else delete delivery.published
+      })
     },
-    child: ((name: string, key?: string) => system.at(address(childRef(), name, key))) as ChildOf<Shape>,
+    child: ((name: string, key?: string) => {
+      if (!system.at) throw new Error('Bound.child requires the provided system to implement at(ref)')
+      return system.at(address(childRef(), name, key))
+    }) as ChildOf<Shape>,
   })
 
   /** Reads a state the window runs, by name. It keeps the last it read through a stop, until the state runs again. */
@@ -700,7 +723,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         state,
         () => {
           if (!disposed) {
-            const live = shownRun(system, { ref })
+            const live = system.views ? published(system, ref).run : shownRun(system, { ref })
             if (live !== undefined) reader.run = live
           }
           return { ref, run: reader.run }
@@ -823,7 +846,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         if (disposed) return { ref: currentRef, run: currentReader.run }
         switchTo(peekRef())
         if (disposed) return { ref: currentRef, run: currentReader.run }
-        const live = shownRun(system, { ref: currentRef })
+        const live = system.views ? published(system, currentRef).run : shownRun(system, { ref: currentRef })
         if (live !== undefined) currentReader.run = live
         return { ref: currentRef, run: currentReader.run }
       },
@@ -832,7 +855,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
   }
 
   return {
-    /** Gives an app the system its components read. Opaque wrappers and stand-ins send by address. */
+    /** Each app sees its own read projection. Stand-ins send by address and need at only for child. */
     provide: <Source extends BindingSource>(app: App, system: Source): void =>
       void app.provide(SYSTEM, forBinding(toRaw(system))),
     useState,

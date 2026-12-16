@@ -176,17 +176,21 @@ mirror proxies automatically and names the run last shown at that address so a c
 after the snapshot it was drawn from — keeping that run while shown nothing until the last reader unmounts, and sending
 by place when no run has been shown — `toRaw(bound.state.value)` always gives the frozen kernel snapshot and its
 `.data`, `.pending`, and `.armed` objects for raw `System.send` or `structuredClone` — whereas `toRaw` on a child
-container yields to an own `__v_raw` key — every component reading one address shares one box, and the system is
+container yields to an own `__v_raw` key — components reading one address through the same provider share one box, and the system is
 listened to once), `windowFrame`, and what a test uses (a clock moved by hand, a wait for a state to be some way, a
 keeps defects, two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 
 Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and
 `subscribe` identifies the system. Forward the original handle when decorating `send` so a click stays with
-the run the reader saw. Initial attachment checks the forwarded snapshot. Publication and disposal read
-the runtime directly. Mixing methods from different known systems is an error.
+the run the reader saw. A decorated `read` can project a snapshot, for example to format its data.
+Return a stable view for each snapshot, preserve whether the state is running, and read the same
+address on the same system. Apps can display different views of one address. Each view is cached
+by the original snapshot, including for a route send that settles after another change. Mixing methods
+from different known systems is an error.
 
-A component test can provide just `read`, `send`, `subscribe` and `at`. When all three identifying methods
+A component test can provide just `read`, `send` and `subscribe`. Add `at` if the component calls
+`child`. When all three identifying methods
 are wrapped or supplied by a stand-in, Vue reads through the wrapper and updates on its notifications.
 Sends go by address. A replacement run can receive a delayed click, and route synchronization has no
 host receipt for the exact step that handled a send.

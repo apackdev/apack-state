@@ -496,9 +496,13 @@ const kept = (transact: Unit): Store => {
 /** Package-internal run-targeted operations for bindings (never exported from `package/index.ts`). */
 export type BindingSource = Pick<System, 'send' | 'subscribe'> & {
   readonly read: (of: { readonly ref: string }) => Partial<Value> | undefined
-  readonly at: (ref: string) => { readonly ref: string }
+  readonly at?: (ref: string) => { readonly ref: string }
 }
-export type Binding = BindingSource & { readonly ops: RunOps | undefined }
+export type Binding = BindingSource & {
+  readonly ops: RunOps | undefined
+  /** Decorated readers retain a view only while the host snapshot is reachable. */
+  readonly views?: WeakMap<Value, Value>
+}
 interface RunOps {
   readonly key: symbol
   readonly subscribe: System['subscribe']
@@ -507,6 +511,29 @@ interface RunOps {
 }
 
 const runOps = new WeakMap<object, RunOps>()
+
+// A decorator may return an entirely new object. Check which runtime it read, even when
+// both addresses are empty. Nested attachments restore the enclosing check on return.
+let reading: ((owner: RunOps, ref: string) => void) | undefined
+export const projectedRead = (system: Binding, ref: string, previous?: Value): Partial<Value> | undefined => {
+  const outer = reading
+  let crossed = false
+  reading = (owner, address) => {
+    if (owner !== system.ops || address !== ref) crossed = true
+  }
+  try {
+    const value = system.read({ ref })
+    if (crossed) throw new Error('A Vue binding must read the original system snapshot at its address')
+    return value
+  } catch (error) {
+    // A failed forwarding hook cannot interrupt a publication. Never substitute a
+    // raw snapshot for a projected view or accept a different system's read.
+    if (!crossed && previous && system.views?.get(previous) === previous) return system.ops?.read(ref)
+    throw error
+  } finally {
+    reading = outer
+  }
+}
 
 /** Resolve the current methods once per app. Never associate mutable wrapper objects with a runtime. */
 export const forBinding = (system: BindingSource): Binding => {
@@ -519,9 +546,10 @@ export const forBinding = (system: BindingSource): Binding => {
   const binding: Binding = {
     ops,
     read: read.bind(system),
+    ...(ops && !runOps.has(read) && { views: new WeakMap<Value, Value>() }),
     send: send.bind(system),
     subscribe: runOps.has(subscribe) ? subscribe : subscribe.bind(system),
-    at: at.bind(system),
+    ...(at && { at: at.bind(system) }),
   }
   if (ops) runOps.set(binding, ops)
   return binding
@@ -539,6 +567,25 @@ interface Target {
   readonly owner: symbol
   readonly run: number | undefined
   readonly delivery: Delivery | undefined
+}
+
+// The mark may be an own key behind a proxy that refuses symbol reads, or inherited
+// or forwarded by a proxy with a different target. Either lookup may be unavailable.
+const targetKey = (to: { readonly ref: string; readonly [targeted]?: object }): object | undefined => {
+  let inspected = false
+  try {
+    const own = Object.getOwnPropertyDescriptor(to, targeted)
+    if (own?.value !== undefined) return own.value
+    inspected = true
+  } catch {
+    // Try the ordinary read independently.
+  }
+  try {
+    return to[targeted]
+  } catch {
+    if (!inspected) throw new Error('Cannot verify the system and address of a forwarded handle')
+    return undefined
+  }
 }
 
 export const sendRun = (
@@ -861,13 +908,14 @@ export const runtime =
       stop: (of) => (of !== undefined && unnamed(of.ref, () => 'stopped') ? Promise.resolve([]) : h.stop(of?.ref)),
       drain: h.drain,
       send: (to, event) => {
-        const key = (to as { readonly [targeted]?: object })[targeted]
+        const ref = to.ref
+        const key = targetKey(to)
         const target = key && targets.get(key)
-        if (key && (target?.owner !== ops.key || target.ref !== to.ref))
+        if (key && (target?.owner !== ops.key || target.ref !== ref))
           throw new Error('A Vue binding must forward a send to its original system and address')
-        return unnamed(to.ref, () => `sent ${typeOf(event)}`)
+        return unnamed(ref, () => `sent ${typeOf(event)}`)
           ? Promise.resolve()
-          : h.send(to.ref, event, undefined, target?.run, target?.delivery)
+          : h.send(ref, event, undefined, target?.run, target?.delivery)
       },
       ask: (of, name, ...given) =>
         asking(
@@ -877,7 +925,10 @@ export const runtime =
           given[1] as ((updates: readonly unknown[]) => void) | undefined,
           given[2],
         ),
-      read: (of) => h.read(of.ref) as never,
+      read: ({ ref }) => {
+        reading?.(ops, ref)
+        return h.read(ref) as never
+      },
       snapshot: h.snapshot,
       subscribe: h.subscribe,
       port,

@@ -147,3 +147,10 @@ export const runtimeCalls = [
   // @ts-expect-error the package's `system` options do not expose `calls`
   system({ calls }),
 ]
+
+// A stand-in for a leaf component need not implement child lookup.
+vueBinding().provide(app, {
+  read: () => ({ data: { n: 0 } }),
+  send: async () => {},
+  subscribe: () => () => {},
+})
