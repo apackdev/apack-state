@@ -612,6 +612,23 @@ export const optionalDone = [
       },
     },
   }),
+  state<{}, never, CounterAsks>()({
+    answers: (answer) => ({
+      CLOSE: answer({ work: async () => 'closed' }),
+      ADD_LATER: answer({
+        prepare: ({ after }) => after.length,
+        work: async (length) => {
+          const count: number = length
+          void count
+          return 'added'
+        },
+      }),
+    }),
+  }),
+  state<{}, never, CounterAsks>()({
+    // @ts-expect-error a literal that answers ADD_LATER cannot answer CLOSE
+    answers: (answer) => ({ CLOSE: answer({ work: async () => 'added' }) }),
+  }),
   // Answer built outside the table literal compiles in a multi-ask state and rejects mismatched asks
   counter({
     data: { count: 0 },

@@ -64,6 +64,15 @@ const counter = state<{ data: { n: number } }, { type: 'ADD' }>()({
   data: { n: 0 },
   on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }) },
 })
+export const literalAnswers = state<{}, never, {
+  CLOSE: { answer: 'closed' }
+  LOAD: { args: { id: number }; answer: { kind: 'ok' | 'empty'; items: number[] } }
+}>()({
+  answers: (answer) => ({
+    CLOSE: answer({ work: () => 'closed' }),
+    LOAD: answer({ prepare: ({ id }) => id, work: async (id) => ({ kind: 'ok', items: [id] }) }),
+  }),
+})
 export const inferredData = { id: givenOf<string>(), count: 0 }
 type Inferred = InferShape<{ data: typeof inferredData }>
 export const inferred = state<Inferred>()({ data: inferredData })
@@ -267,6 +276,12 @@ try {
     npm(['install', '--no-audit', '--no-fund', '--no-package-lock', ...installs], dir)
     for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), text)
     for (const file of Object.keys(files)) if (file.endsWith('.mjs')) node([file], dir)
+    // Check literal inference and declaration emit on each supported compiler.
+    if (name === 'bare') {
+      for (const compiler of ['typescript-5.7', 'typescript-6']) {
+        node([path.join(root, 'node_modules', compiler, 'bin', 'tsc'), '-p', '.'], dir)
+      }
+    }
     node([tsc, '-p', '.'], dir)
     for (const decl of checkDeclared) {
       const emitted = fs.readFileSync(path.join(dir, 'declared', decl), 'utf8')

@@ -66,6 +66,31 @@ export const frozenAnswers = state<{}, never, Questions>()({
   }),
 })
 
+// A work result is frozen before done sees it, even when work inferred a tuple from a literal.
+export const frozenResults = state<{}, never, { DIRECT: { answer: number[] }; PREPARED: { answer: number[] } }>()({
+  answers: (answer) => ({
+    DIRECT: answer({
+      work: async () => [1, 2],
+      done: (outcome) => {
+        if (!outcome.ok) return []
+        // @ts-expect-error A literal tuple cannot be mutated in done.
+        outcome.value.push(2)
+        return outcome.value
+      },
+    }),
+    PREPARED: answer({
+      prepare: () => 1,
+      work: (id) => [id],
+      done: (outcome) => {
+        if (!outcome.ok) return []
+        // @ts-expect-error The result of prepared work is frozen too.
+        outcome.value.push(2)
+        return outcome.value
+      },
+    }),
+  }),
+})
+
 // Specifying just the key leaves the prepared input and the work result to their defaults.
 type Count = { args: { ids: number[] }; answer: number }
 export const keyedAnswers = state<{}, never, { HELP: Count; WRAPPED: Count; DIRECT: Count }>()({
