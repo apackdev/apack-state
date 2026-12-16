@@ -951,8 +951,8 @@ test('seeded guards on both sides of sync reconcile across delayed store confirm
 test('real router interleavings respect pending replacements and reconcile when all guards settle', async () => {
   const ids = ['a', 'b', 'c', 'slow', 'block', 'redirect', 'throw']
   // Keep throw-then-redirect, duplicate-during-correction, overlapping redirects
-  // and an obsolete guard from before the pending push (2746).
-  const seeds = [3209, 3697, 1854, 2746, 16135, ...Array.from({ length: 512 }, (_, i) => i + 1)]
+  // an obsolete guard (2746) and late cancellations after a rejection or abort.
+  const seeds = [3209, 3697, 1854, 2746, 16135, 2169, 4113, 11601, ...Array.from({ length: 512 }, (_, i) => i + 1)]
   const run = async (early, seed) => {
     const random = seeded(seed)
     const router = await real('/start', '/a')
