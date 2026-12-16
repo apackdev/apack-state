@@ -17,6 +17,10 @@ const parent = state<P>()({
 })
 const { useState } = vueBinding<{ counter: typeof counter; parent: typeof parent }>()
 
+declare const app: import('vue').App
+declare const standIn: Pick<System, 'at' | 'read' | 'send' | 'subscribe'>
+vueBinding().provide(app, standIn)
+
 const top = useState('counter')
 // holds: handle.component-reads-and-sends
 // holds: package.binding-per-field

@@ -494,7 +494,8 @@ const kept = (transact: Unit): Store => {
 }
 
 /** Package-internal run-targeted operations for bindings (never exported from `package/index.ts`). */
-export type Binding = Pick<System, 'send' | 'read' | 'subscribe' | 'at'> & { readonly ops: RunOps }
+export type BindingSource = Pick<System, 'send' | 'read' | 'subscribe' | 'at'>
+export type Binding = BindingSource & { readonly ops: RunOps | undefined }
 interface RunOps {
   readonly key: symbol
   readonly subscribe: System['subscribe']
@@ -505,10 +506,9 @@ interface RunOps {
 const runOps = new WeakMap<object, RunOps>()
 
 /** Resolve the current methods once per app. Never associate mutable wrapper objects with a runtime. */
-export const forBinding = (system: System): Binding => {
+export const forBinding = (system: BindingSource): Binding => {
   const { read, send, subscribe, at } = system
-  const ops = runOps.get(read) ?? runOps.get(send)
-  if (!ops) throw new Error('Vue bindings require a runtime system or a wrapper retaining its read or send function')
+  const ops = runOps.get(read) ?? runOps.get(send) ?? runOps.get(subscribe)
   for (const method of [read, send, subscribe]) {
     const owner = runOps.get(method)
     if (owner && owner !== ops) throw new Error('Vue binding methods must come from the same system')
@@ -520,13 +520,8 @@ export const forBinding = (system: System): Binding => {
     subscribe: runOps.has(subscribe) ? subscribe : subscribe.bind(system),
     at: at.bind(system),
   }
-  runOps.set(binding, ops)
+  if (ops) runOps.set(binding, ops)
   return binding
-}
-
-/** Read the host directly during publication. User callbacks cannot interrupt mirror updates. */
-export const published = ({ ops }: Binding, ref: string) => {
-  return { value: ops.read(ref), run: ops.run(ref) }
 }
 
 export const shownRun = (system: Binding | System, of: { readonly ref: string }): number | undefined =>

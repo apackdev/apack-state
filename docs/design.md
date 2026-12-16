@@ -181,10 +181,15 @@ listened to once), `windowFrame`, and what a test uses (a clock moved by hand, a
 keeps defects, two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 
-Vue captures the runtime methods at each `provide`. A wrapper must preserve the runtime's original `read` or
-`send` method. Forward the original handle when decorating `send` so a click stays with the run the reader saw.
-Initial attachment checks the forwarded snapshot. Publication and disposal read the runtime directly so an
-unrelated wrapper cannot interrupt other readers.
+Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and
+`subscribe` identifies the system. Forward the original handle when decorating `send` so a click stays with
+the run the reader saw. Initial attachment checks the forwarded snapshot. Publication and disposal read
+the runtime directly. Mixing methods from different known systems is an error.
+
+A component test can provide just `read`, `send`, `subscribe` and `at`. When all three identifying methods
+are wrapped or supplied by a stand-in, Vue reads through the wrapper and updates on its notifications.
+Sends go by address. A replacement run can receive a delayed click, and route synchronization has no
+host receipt for the exact step that handled a send.
 
 A reader that switches addresses remembers the last run shown at each address until its scope ends. This costs
 one map entry per distinct address seen. Forgetting a previously displayed run could send a stale click to its
