@@ -41,6 +41,25 @@ class Opaque {
   }
 }
 
+test('from reports a declaration error when an array trap throws', () => {
+  const build = (from) =>
+    state()({
+      data: { n: 0 },
+      loads: (load) => ({ page: load({ from, args: ({ n }) => n, work() {}, done() {} }) }),
+    })
+  for (const trap of ['getPrototypeOf', 'getOwnPropertyDescriptor']) {
+    const bad = new Proxy(['n'], {
+      [trap]() {
+        throw 'unreadable'
+      },
+    })
+    throws(() => build(bad), { name: 'TypeError', message: /from/ })
+  }
+  const { proxy, revoke } = Proxy.revocable(['n'], {})
+  revoke()
+  throws(() => build(proxy), { name: 'TypeError', message: /from/ })
+})
+
 test('a draft is copied and settled as deep as its data is, without the stack', () => {
   let deep = { leaf: 0 }
   for (let i = 0; i < 100_000; i++) deep = { next: deep }
@@ -691,6 +710,35 @@ test('differential fuzz: per-path draft matches tree-copied plain model across 1
 })
 
 for (const [name, kernel] of kernels) {
+  test(`${name}: answers can read the frozen arguments and work inputs and sort a copy`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    const first = ({ ids }) => {
+      ok(Object.isFrozen(ids))
+      return [...ids].sort()[0]
+    }
+    const s = sys.start(
+      's',
+      state()({
+        answers: (answer) => ({
+          DIRECT: answer({
+            work: first,
+            done: (outcome, { args, input }) => {
+              ok(args === input && Object.isFrozen(args.ids))
+              return outcome.value
+            },
+          }),
+          PREPARED: answer({
+            prepare: ({ id }) => ({ ids: [id, 1] }),
+            work: first,
+          }),
+        }),
+      }),
+    )
+    equal(await sys.ask(s, 'DIRECT', { ids: [3, 2] }).outcome, { ok: true, value: 2 })
+    equal(await sys.ask(s, 'PREPARED', { id: 3 }).outcome, { ok: true, value: 1 })
+    equal(defects, [])
+  })
+
   // ---- A load that asks ----
 
   test(`${name}: a load that asks hands done how the ask ended, and asks again when what it asks with changes`, async (t) => {

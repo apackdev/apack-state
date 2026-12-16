@@ -1,26 +1,27 @@
-// A route-driven send can publish alongside a later UI event in one durability flush. By the time
-// its Promise callback runs, read() already returns the later value. Only snapshot observed sends.
 import type { Value } from '../contract/index.ts'
 
-type Delivery = { value?: Value | undefined; changed?: boolean }
-const deliveries = new WeakMap<PromiseLike<unknown>, Delivery>()
-const readers = new WeakSet<object>()
-
-/** Identify readers of the host's frozen Value. Custom projections may have a completely different shape. */
-export const snapshotReader = <T extends object>(reader: T): T => {
-  readers.add(reader)
-  return reader
+/** Only a route-driven send asks the host to retain its own result across a flush. */
+export interface Delivery {
+  published?: { readonly value: Value | undefined; readonly changed: boolean; readonly run: number | undefined }
 }
 
-export const observeDelivery = (reader: object, sent: PromiseLike<unknown>): Delivery | undefined => {
-  if (!readers.has(reader)) return undefined
-  const delivery: Delivery = {}
-  deliveries.set(sent, delivery)
-  return delivery
+// Match the next synchronous dispatch on this reader, even when a decorator wraps its promise.
+// Consume before calling out so a reentrant user send never inherits the route's receipt.
+const observing = new WeakMap<object, Delivery>()
+
+export const observeDelivery = <T>(reader: object, receipt: Delivery, send: () => T): T => {
+  const outer = observing.get(reader)
+  observing.set(reader, receipt)
+  try {
+    return send()
+  } finally {
+    if (outer) observing.set(reader, outer)
+    else observing.delete(reader)
+  }
 }
 
-export const takeDelivery = (sent: Promise<void>): Delivery | undefined => {
-  const delivery = deliveries.get(sent)
-  if (delivery) deliveries.delete(sent)
-  return delivery
+export const takeDelivery = (reader: object): Delivery | undefined => {
+  const receipt = observing.get(reader)
+  if (receipt) observing.delete(reader)
+  return receipt
 }

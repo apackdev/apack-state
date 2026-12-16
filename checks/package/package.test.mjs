@@ -4957,7 +4957,15 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       }
       const reApp = createApp({ render: () => null })
       const { provide: reProvide, useState: reUseState } = vueBinding()
-      reProvide(reApp, rawSys)
+      // provide captures the forwarding methods for the lifetime of this app.
+      let beforeRead
+      reProvide(reApp, {
+        ...rawSys,
+        read(handle) {
+          beforeRead?.(handle)
+          return rawSys.read(handle)
+        },
+      })
       const reMount = (read) => {
         const scope = effectScope()
         const got = scope.run(() => reApp.runWithContext(read))
@@ -5050,18 +5058,16 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
 
       // (i) Exercise disposal inside reading() via the initial read of a fresh target. An existing
       // child's watcher can no longer interrupt this operation as it is published with its parent.
-      const origRead = rawSys.read
-      rawSys.read = (handle) => {
+      beforeRead = (handle) => {
         if (handle.ref === reCH.ref) {
           h1Disposed = true
           h1Dep.value += 1
           h1.scope.stop()
           freshA = reMount(() => reUseState('reA'))
         }
-        return origRead(handle)
       }
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 2 })
-      rawSys.read = origRead
+      beforeRead = undefined
       equal(
         h1CallsAfterDispose,
         0,

@@ -23,7 +23,8 @@ const counting = (clock) => {
     timers,
     clock: {
       now: clock.now,
-      after: (ms, run, purpose) => {
+      elapsed: clock.elapsed,
+      after: (ms, run, purpose, target) => {
         timers.set += 1
         let over = false
         const cancel = clock.after(
@@ -35,6 +36,7 @@ const counting = (clock) => {
             run()
           },
           purpose,
+          target,
         )
         return () => {
           if (over) return

@@ -305,6 +305,75 @@ export const g = state<S, { type: 'GO' }, KidAsks>()({
       deepStrictEqual(messages(g), [])
     },
   ],
+  [
+    'builder provenance follows merge order and stops at a reassigned parameter',
+    async () => {
+      const source = `
+import type { DefinedNet, NetStateBuilder } from '${door}'
+type N = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
+const net = defineNet<N>({ peers: { target: true } })
+const reassigned = (n: DefinedNet<N>) => {
+  n = Object.assign({}, n, { state })
+  return n.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => tell('target', { type: 'X' }) } })
+}
+export { first as reassigned }
+const first = reassigned(net)
+const rebound = (make: NetStateBuilder<N>) => {
+  make = Object.assign({}, net, { state }).state
+  return make<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => tell('target', { type: 'X' }) } })
+}
+export { second as rebound }
+const second = rebound(net.state)
+const mutated = (n: DefinedNet<N>) => {
+  Object.assign(n, { state })
+  return n.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => tell('target', { type: 'X' }) } })
+}
+export { third as mutated }
+const third = mutated({ ...net })
+const nested = (n: { box: DefinedNet<N> }) => {
+  Object.assign(n.box, { state })
+  const mixed = Object.assign({}, { state }, { state: n.box.state })
+  return mixed.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => tell('target', { type: 'X' }) } })
+}
+export { fourth as nested }
+const fourth = nested({ box: { ...net } })
+const escaped = (n: { holder: { box: DefinedNet<N> } }) => {
+  const alias = n.holder.box
+  Object.assign(alias, { state })
+  return n.holder.box.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => tell('target', { type: 'X' }) } })
+}
+export { copy as escaped }
+const copy = escaped({ holder: { box: { ...net } } })
+const untouched = (n: { box: DefinedNet<N> }) => {
+  const mixed = Object.assign({}, { state }, { state: n.box.state })
+  return mixed.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => tell('target', { type: 'X' }) } })
+}
+export { fifth as untouched }
+const fifth = untouched({ box: { ...net } })
+const merged = Object.assign({}, { state }, net)
+export const reversed = merged.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => tell('target', { type: 'X' }) } })
+const other = Object.assign({}, net, { state })
+export const local = other.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => tell('target', { type: 'X' }) } })`
+      const senders = compiled(source)
+      strictEqual(senders.length, 8)
+      for (const sender of senders) {
+        if (sender.title === 'local') deepStrictEqual(edges(sender), ['tell system target X'])
+        else if (sender.title === 'untouched' || sender.title === 'reversed')
+          deepStrictEqual(edges(sender), ['tell peer target X'])
+        else unresolved(sender)
+      }
+      deepStrictEqual(await deliveries(source, senders), {
+        reassigned: [],
+        rebound: [],
+        mutated: [],
+        nested: [],
+        escaped: [],
+        untouched: ['target'],
+        reversed: ['target'],
+        local: [],
+      })
+    },
+  ],
   // holds: graph.peers-resolve
   [
     'a name a net says is a peer is told and asked as a peer, bare as by `{ peer }`, and composed it reaches the state of its name on the other side',

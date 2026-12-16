@@ -7,6 +7,7 @@ import { given } from '../../contract/index.ts'
 import { defineNet, state } from '../../door/index.ts'
 import { editor as savingEditor } from '../../exemplars/saving.ts'
 import { everyOrder, explore, formatExplored, replay, sample } from '../../explore/index.ts'
+import { ReadyLanes } from '../../explore/lanes.ts'
 import { CommitFailed } from '../../runtime/index.ts'
 
 // holds: package.explore-one-system
@@ -1109,23 +1110,32 @@ test('callbacks are invoked unbound (this === undefined), async post-conditions/
 
 // holds: package.explore-one-system
 test('unexpected defects during a postcondition fail exploration', async () => {
-  const result = await explore(({ system }) => {
-    const h = system.start(
-      's',
-      state()({
-        answers: {
-          READ: () => {
-            throw new Error('reader failed')
+  const scenario =
+    (post) =>
+    ({ system }) => {
+      const h = system.start(
+        's',
+        state()({
+          answers: {
+            READ: () => {
+              throw new Error('reader failed')
+            },
           },
-        },
-      }),
-    )
-    return async () => {
-      await system.ask(h, 'READ')
+        }),
+      )
+      return () => post(() => system.ask(h, 'READ'))
     }
-  })
-  strictEqual(result.complete, false, 'the failing reader was reported as a pass')
-  ok(result.failure.error.message.includes('reader failed'))
+  for (const post of [
+    (read) => void read(),
+    (read) => queueMicrotask(read),
+    async (read) => {
+      await read()
+    },
+  ]) {
+    const result = await explore(scenario(post))
+    strictEqual(result.complete, false, 'the failing reader was reported as a pass')
+    ok(result.failure.error.message.includes('reader failed'))
+  }
 })
 
 // holds: package.explore-one-system
@@ -1223,6 +1233,85 @@ test('repeating a choice prefix must reproduce its ready lanes and labels', asyn
   })
   strictEqual(extra.complete, false)
   ok(extra.failure.error.message.includes('diverged at step 1'))
+})
+
+test('ready scans visit only live queues, even when every step creates a new lane', async (t) => {
+  const active = ReadyLanes.prototype.active
+  let visits = 0
+  t.mock.method(ReadyLanes.prototype, 'active', function () {
+    const lanes = active.call(this)
+    visits += lanes.length
+    return lanes
+  })
+  for (const spare of [false, true]) {
+    const n = 1000
+    let ticks = 0
+    visits = 0
+    const result = await replay(
+      ({ schedule }) => {
+        if (spare) schedule.later({ label: 'spare' }, () => {})
+        const tick = () => {
+          if (++ticks < n) schedule.does('runner', ['next', tick])
+        }
+        schedule.does('runner', ['next', tick])
+      },
+      spare ? Array(n).fill(1) : [],
+    )
+    strictEqual(result.error, undefined)
+    strictEqual(ticks, n)
+    // The spare stays ready throughout the chain, then takes its own step.
+    strictEqual(visits, spare ? 2 * n + 1 : n)
+  }
+})
+
+test('a reactivated shared lane keeps its first position in both choices and diagnostics', async () => {
+  const scenario =
+    (label) =>
+    ({ schedule }) => {
+      const first = { label: 'first' }
+      schedule.later(first, () => {
+        schedule.later({ label }, () => {})
+        schedule.later(first, () => {})
+      })
+    }
+  deepStrictEqual((await replay(scenario('second'), [0])).taken, ['first', 'first', 'second'])
+  deepStrictEqual((await replay(scenario('second'), [1])).taken, ['first', 'second', 'first'])
+  strictEqual((await everyOrder(scenario('second'))).orderings, 2)
+
+  let runs = 0
+  const changed = await explore((run) => scenario(++runs === 1 ? 'second' : 'changed')(run))
+  strictEqual(changed.complete, false)
+  ok(
+    changed.failure.error.message.includes(
+      'expected ready lanes ["#1 first","#2 second"], got ["#1 first","#2 changed"]',
+    ),
+  )
+})
+
+test('only a scheduled timer reserves a position for the clock lane', async () => {
+  for (const setup of ['aborted', 'invalid', 'cancelled']) {
+    const scenario =
+      (label) =>
+      ({ schedule }) => {
+        const { clock } = schedule
+        if (setup === 'aborted') void clock.sleep(5, { signal: AbortSignal.abort() }).catch(() => {})
+        if (setup === 'invalid') void clock.sleep(Infinity).catch(() => {})
+        if (setup === 'cancelled') {
+          const cancel = clock.after(5, () => {})
+          cancel()
+        }
+        schedule.later({ label }, () => {})
+        clock.after(10, () => {})
+      }
+    // A cancelled timer entered the clock lane. A rejected sleep never entered it.
+    const timer = 'the clock: 10 ms'
+    const expected = setup === 'cancelled' ? [timer, 'peer'] : ['peer', timer]
+    deepStrictEqual((await replay(scenario('peer'), [0])).taken, expected)
+    let runs = 0
+    const changed = await explore((run) => scenario(++runs === 1 ? 'peer' : 'changed')(run))
+    const labels = expected.map((name, i) => `#${i + 1} ${name}`)
+    ok(changed.failure.error.message.includes(`expected ready lanes ${JSON.stringify(labels)}`), setup)
+  }
 })
 
 // holds: package.explore-one-system

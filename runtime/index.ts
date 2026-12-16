@@ -24,6 +24,7 @@ import {
   type State,
   type Written,
 } from '../door/index.ts'
+import type { Delivery } from '../host/delivery.ts'
 import { CommitFailed, host, type Calls, type Clock, type StepEnded, type Store, type Tie } from '../host/index.ts'
 
 export { CommitFailed, type Calls, type Clock, type Shown, type StepEnded, type Store, type Tie }
@@ -493,10 +494,12 @@ const kept = (transact: Unit): Store => {
 }
 
 /** Package-internal run-targeted operations for bindings (never exported from `package/index.ts`). */
+export type Binding = Pick<System, 'send' | 'read' | 'subscribe' | 'at'> & { readonly ops: RunOps }
 interface RunOps {
-  readonly bind: (system: System, listener: Subscriber) => BindingSubscription
+  readonly key: symbol
+  readonly bind: (system: Binding, listener: Subscriber) => BindingSubscription
   readonly run: (ref: string) => number | undefined
-  readonly send: (to: string, event: AnyEvent, run: number) => Promise<void>
+  readonly read: (ref: string) => Value | undefined
 }
 
 const runOps = new WeakMap<object, RunOps>()
@@ -508,30 +511,66 @@ interface BindingSubscription {
 }
 
 /** One binding per runtime system, even if two apps use different forwarding wrappers. */
-export const bindingKey = (system: System): object => runOps.get(system)!
+export const bindingKey = (system: Binding): object => system.ops
 
 /** Use the regular subscription lifetime, but refresh the mirror before any ordinary subscriber reads it. */
-export const subscribeBinding = (system: System, listener: Subscriber): BindingSubscription =>
-  runOps.get(system)!.bind(system, listener)
+export const subscribeBinding = (system: Binding, listener: Subscriber): BindingSubscription =>
+  system.ops.bind(system, listener)
 
-/** A forwarded system may wrap its subscription or either operation. Register it once at the binding boundary. */
-export const forBinding = (system: System): System => {
-  const ops = runOps.get(system) ?? runOps.get(system.read) ?? runOps.get(system.send)
-  if (ops === undefined)
-    throw new Error('Vue bindings require a runtime system or a wrapper retaining its read or send function')
-  runOps.set(system, ops)
-  return system
+/** Resolve the current methods once per app. Never associate mutable wrapper objects with a runtime. */
+export const forBinding = (system: System): Binding => {
+  const { read, send, subscribe, at } = system
+  const ops = runOps.get(read) ?? runOps.get(send)
+  if (!ops) throw new Error('Vue bindings require a runtime system or a wrapper retaining its read or send function')
+  for (const method of [read, send, subscribe]) {
+    const owner = runOps.get(method)
+    if (owner && owner !== ops) throw new Error('Vue binding methods must come from the same system')
+  }
+  const binding: Binding = {
+    ops,
+    read: read.bind(system),
+    send: send.bind(system),
+    subscribe: runOps.has(subscribe) ? subscribe : subscribe.bind(system),
+    at: at.bind(system),
+  }
+  runOps.set(binding, ops)
+  return binding
 }
 
-/** Internal to package bindings: the run last published at `of.ref`, or `undefined` while nothing is shown. */
-export const shownRun = (system: object, of: { readonly ref: string }): number | undefined =>
+/** Read the host directly during publication. User callbacks cannot interrupt mirror updates. */
+export const published = ({ ops }: Binding, ref: string) => {
+  return { value: ops.read(ref), run: ops.run(ref) }
+}
+
+export const shownRun = (system: Binding | System, of: { readonly ref: string }): number | undefined =>
   runOps.get(system)?.run(of.ref)
 
-/** Internal to package bindings: sends an event to one specific run at `to.ref`. */
-export const sendRun = (system: object, to: { readonly ref: string }, event: AnyEvent, run: number): Promise<void> => {
+// A forwarding decorator sees the ordinary send call. Its handle carries the selected run
+// through forwarding (including a spread) without adding fields to the user's event.
+const targeted = Symbol('binding target')
+const targets = new WeakMap<object, Target>()
+interface Target {
+  readonly ref: string
+  readonly owner: symbol
+  readonly run: number | undefined
+  readonly delivery: Delivery | undefined
+}
+
+export const sendRun = (
+  system: Binding | System,
+  { ref }: { readonly ref: string },
+  event: AnyEvent,
+  run: number | undefined,
+  delivery?: Delivery,
+): Promise<void> => {
   const ops = runOps.get(system)
-  if (ops === undefined) throw new Error('sendRun requires a system made by runtime()')
-  return ops.send(to.ref, event, run)
+  if (!ops) throw new Error('sendRun requires a system made by runtime()')
+  // Keep the handle plain and safe to proxy or include in an event. A frozen key survives
+  // both a shallow copy and Vue reactive queues without exposing host functions.
+  const key = Object.freeze({})
+  targets.set(key, { ref, owner: ops.key, run, delivery })
+  const to = { ref, [targeted]: key }
+  return system.send<AnyEvent>(to, event)
 }
 
 // Check before copying options, including non-enumerable or inherited legacy hooks.
@@ -845,7 +884,15 @@ export const runtime =
       child: ((of: Handle<Shape, never>, name: string, key?: string) => ({ ref: address(of.ref, name, key) })) as never,
       stop: (of) => (of !== undefined && unnamed(of.ref, () => 'stopped') ? Promise.resolve([]) : h.stop(of?.ref)),
       drain: h.drain,
-      send: (to, event) => (unnamed(to.ref, () => `sent ${typeOf(event)}`) ? Promise.resolve() : h.send(to.ref, event)),
+      send: (to, event) => {
+        const key = (to as { readonly [targeted]?: object })[targeted]
+        const target = key && targets.get(key)
+        if (key && (target?.owner !== ops.key || target.ref !== to.ref))
+          throw new Error('A Vue binding must forward a send to its original system and address')
+        return unnamed(to.ref, () => `sent ${typeOf(event)}`)
+          ? Promise.resolve()
+          : h.send(to.ref, event, undefined, target?.run, target?.delivery)
+      },
       ask: (of, name, ...given) =>
         asking(
           of.ref,
@@ -885,6 +932,7 @@ export const runtime =
       onClose: h.onClose,
     }
     const ops: RunOps = {
+      key: Symbol('runtime'),
       bind: (system, listener) => {
         // Only the mirror runs early. A wrapper can forward through a different callback and register
         // ordinary subscribers of its own. Keep their usual order and publish once per host notification.
@@ -907,10 +955,10 @@ export const runtime =
         }
       },
       run: h.run,
-      send: (to, event, run) =>
-        unnamed(to, () => `sent ${typeOf(event)}`) ? Promise.resolve() : h.send(to, event, undefined, run),
+      read: h.read,
     }
     runOps.set(made, ops)
+    runOps.set(made.subscribe, ops)
     runOps.set(made.read, ops)
     runOps.set(made.send, ops)
     return made

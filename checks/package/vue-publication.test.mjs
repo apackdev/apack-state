@@ -351,3 +351,45 @@ test('a nested reader survives a wrapper throwing while the outer reader mounts'
   assert.equal(nested.state.value.data.clicks, 1)
   inner.stop()
 })
+
+// holds: package.binding-per-field
+// holds: step.named-run
+test('a wrapper read cannot interrupt a parent and child publication or retarget an unseen click', async (t) => {
+  for (const bad of ['p', 'p/doc']) {
+    const sys = system()
+    t.after(() => sys.close())
+    const h = sys.start('p', parent),
+      child = sys.at('p/doc')
+    const app = createApp({ render: () => null }),
+      { provide, useState } = vueBinding(),
+      scope = effectScope()
+    let mounted = false
+    provide(app, {
+      ...sys,
+      read(handle) {
+        if (mounted && handle.ref === bad) throw new Error('wrapper read during publication or disposal')
+        return sys.read(handle)
+      },
+    })
+    const [p, c] = scope.run(() => app.runWithContext(() => [useState(h), useState(child)]))
+    const pair = computed(() => [p.state.value.data.id, c.state.value.data.id])
+    const seen = []
+    scope.run(() =>
+      watchEffect(
+        () => {
+          seen.push(pair.value)
+        },
+        { flush: 'sync' },
+      ),
+    )
+    mounted = true
+    await sys.send(h, { type: 'SHOW', id: 'two' })
+    assert.deepEqual(seen, [
+      ['one', 'one'],
+      ['two', 'two'],
+    ])
+    await c.send({ type: 'CLICK' })
+    assert.equal(sys.read(child).data.clicks, 1)
+    scope.stop()
+  }
+})

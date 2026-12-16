@@ -1151,6 +1151,14 @@ const leave = (w: Working, ref: string, leaving: readonly number[], stopping: bo
   return gaveUp
 }
 
+/** Preserve the synchronous-args diagnostic without reading a getter ahead of the plain data check. */
+const freezeArgs = (input: unknown, subject: string, starts = false): void => {
+  if (input != null && typeof Object.getOwnPropertyDescriptor(input, 'then')?.value === 'function')
+    throw new Refused(`${subject} is synchronous, and gives what could be awaited`)
+  if (starts && !table(input)) throw new Error('its args gives what is not the fields of a state')
+  freeze(input, 'args')
+}
+
 /** What `args` makes of a state's data, or that it threw: a defect, and the declaration asks for nothing. */
 const argsOf = (
   w: Working,
@@ -1162,10 +1170,7 @@ const argsOf = (
   if (args === undefined) return { input: undefined }
   try {
     const input = args(visible(r, depth))
-    // Preserve the synchronous-args diagnostic without running a getter before the plain data check.
-    if (input != null && typeof Object.getOwnPropertyDescriptor(input, 'then')?.value === 'function')
-      throw new Refused(`the args of ${what} is synchronous, and gives what could be awaited`)
-    freeze(input, 'args')
+    freezeArgs(input, `the args of ${what}`)
     return { input }
   } catch (error) {
     defect(
@@ -1619,8 +1624,7 @@ const dispatch = (w: Working, from: number): void => {
       }
       const { args } = declared
       const given = args === undefined ? calling.input : args(calling.input, visible(r, depth), key)
-      if (thenable(given)) throw new Error(`the args of ${name} is synchronous, and gives what could be awaited`)
-      freeze(given, 'args')
+      freezeArgs(given, `the args of ${name}`)
       if (held) {
         takeBack(w, flying)
         w.cfg = { ...w.cfg, waiting: w.cfg.waiting.filter((one) => !waiting.includes(one)) }
@@ -2807,9 +2811,7 @@ const askFor = (d: Decl, declared: Declared, data: Data, key: string | undefined
   const none = noArgs(given)
   const args = none ? (d.kind === 'loads' ? undefined : DECLARED_NO_ARGS) : given(data, key)
   if (!none && (args === undefined || args === null || args === false)) return undefined
-  if (thenable(args)) throw new Error('its args is synchronous, and gives what could be awaited')
-  if (d.kind === 'starts' && !table(args)) throw new Error('its args gives what is not the fields of a state')
-  freeze(args, 'args')
+  freezeArgs(args, 'its args', d.kind === 'starts')
   return { key, args }
 }
 
@@ -3608,9 +3610,13 @@ const sizeOf = (config: Config): number => {
       if (!plain(value)) continue
       for (const key of Reflect.ownKeys(value)) {
         if (key === 'length' && Array.isArray(value)) continue
-        const field = Reflect.getOwnPropertyDescriptor(value, key)
-        size++
-        if (field !== undefined && 'value' in field) pending.push(field.value)
+        try {
+          const field = Reflect.getOwnPropertyDescriptor(value, key)
+          size++
+          if (field !== undefined && 'value' in field) pending.push(field.value)
+        } catch {
+          // A proxy may refuse only this key. Its other fields can still be counted.
+        }
       }
     } catch {
       // A stored proxy may have been revoked. Count the other values we can still inspect.

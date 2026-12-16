@@ -1,5 +1,6 @@
 import { deepStrictEqual as equal, ok, rejects } from 'node:assert'
 import { test } from 'node:test'
+import { everyOrder } from '../../explore/index.ts'
 import { answered, state, system } from '../../package/index.ts'
 import { manualClock, checkStore } from '../../package/testing.ts'
 import { sim } from '../../sim/index.ts'
@@ -179,5 +180,73 @@ test('already confirmed writes need no sync request and leave no crash or tail-l
   for (const index of [4, 6]) {
     equal(results[index].status, 'skipped')
     ok(results[index].reason.includes('durable on return'))
+  }
+})
+
+test('a grouped flush from a previous request cannot satisfy a later Store.sync or flush a crash fixture', async () => {
+  const grouped = (firstOnly) => ({
+    create() {
+      const store = makeStore()
+      const jobs = []
+      const drain = () => {
+        for (const job of jobs.splice(0)) job()
+      }
+      return {
+        store: {
+          ...store,
+          sync(target) {
+            if (!firstOnly || target === 1) jobs.push(() => store.sync())
+          },
+        },
+        get: store.get,
+        put: store.put,
+        sync: () => store.sync(),
+        drain,
+        crash: () => store.crash().durable,
+        loseTail: () => {
+          drain()
+          store.loseTail()
+        },
+      }
+    },
+  })
+  await rejects(checkStore(grouped(true)), /Store.sync\(3\)/)
+  const results = await checkStore(grouped(false))
+  for (const index of [3, 4, 6]) equal(results[index].status, 'passed')
+})
+
+test('a partial flush leaves the original deadline and the pending send settles at the hard timeout', async () => {
+  for (const at of [0, 1500]) {
+    const result = await everyOrder(
+      ({ system, store, schedule }) => {
+        const h = system.start(
+          's',
+          state()({
+            data: { n: 0 },
+            on: {
+              PUT: () => {
+                store.put('n', 1)
+                return { data: { n: 1 } }
+              },
+            },
+          }),
+        )
+        store.commitBeside('other', 0)
+        store.answerSyncNext({ kind: 'never' })
+        let done = false
+        void system.send(h, { type: 'PUT' }).then(() => {
+          done = true
+        })
+        if (at === 0) store.sync(1)
+        else schedule.clock.after(at, () => store.sync(1))
+        return () => {
+          equal(store.syncTargets(), [2, 1])
+          equal([done, system.closed(), schedule.clock.now()], [true, true, 30000])
+          equal([store.durable(), system.read(h).data.n], [1, 0])
+        }
+      },
+      { watermark: true, expects: (defect) => defect.message.includes('time bound') },
+    )
+    ok(result.complete)
   }
 })

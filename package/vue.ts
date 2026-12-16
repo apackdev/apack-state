@@ -42,21 +42,23 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { snapshotReader } from '../host/delivery.ts'
+import { takeDelivery } from '../host/delivery.ts'
 import {
   address,
   forBinding,
   bindingKey,
   subscribeBinding,
+  published,
   sendRun,
   shownRun,
   type ChildOf,
   type Handle,
   type Shown,
+  type Binding,
   type System,
 } from '../runtime/index.ts'
 
-const SYSTEM: InjectionKey<System> = Symbol.for('@apackdev/state/vue/system')
+const SYSTEM: InjectionKey<Binding> = Symbol.for('@apackdev/state/vue/system')
 
 /** A running state of the shape `S`, as a component has it. */
 export interface Bound<V, E extends AnyEvent, S = Shape> {
@@ -94,18 +96,13 @@ const slotCleanup = new FinalizationRegistry<{
   if (map.get(key) === ref) map.delete(key)
 })
 
-const readValue = (system: System, ref: string): Value | undefined => {
-  const raw = system.read({ ref }) as Partial<Value> | undefined
-  if (raw === undefined) return undefined
-  if (raw.at !== undefined && raw.data !== undefined && raw.pending !== undefined && raw.armed !== undefined) {
-    return raw as Value
-  }
-  return {
-    at: raw.at ?? '',
-    data: raw.data ?? EMPTY_RECORD,
-    pending: raw.pending ?? EMPTY_RECORD,
-    armed: raw.armed ?? EMPTY_RECORD,
-  }
+// Only initial attachment calls a forwarding read. A projected or stale value cannot safely
+// be paired with a run number from the host.
+const readValue = (system: Binding, ref: string): Value | undefined => {
+  const value = system.read({ ref })
+  const snapshot = system.ops.read(ref)
+  if (!Object.is(value, snapshot)) throw new Error('A Vue binding must forward the original system snapshot')
+  return snapshot
 }
 
 const keysDiffer = (a: object, b: object): boolean => {
@@ -527,15 +524,14 @@ const entryFor = (now: Value | undefined, slots: number[], slot: number): Entry 
 }
 
 /** Stage all data, running status, remembered named views and run numbers without writing any Vue ref. */
-const syncEntry = (system: System, found: Entry, ref: string): void => {
-  const now = readValue(system, ref)
+const syncEntry = (system: Binding, found: Entry, ref: string): void => {
+  const { value: now, run } = published(system, ref)
   if (now === undefined) {
     found.mirror?.stop()
     found.mirror = undefined
   } else {
     if (found.mirror === undefined) found.mirror = makeMirror(now, found.version)
     else syncMirror(found.mirror, now)
-    const run = shownRun(system, { ref })
     for (const reader of found.readers) {
       reader.run = run
       if ('shown' in reader) reader.shown = found.mirror.view
@@ -545,7 +541,7 @@ const syncEntry = (system: System, found: Entry, ref: string): void => {
 }
 
 const reading = (
-  system: System,
+  system: Binding,
   ref: string,
   reader: Reader,
 ): {
@@ -635,16 +631,17 @@ const reading = (
  */
 export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resolve?: (name: string) => string) => {
   const bound = (
-    system: System,
+    system: Binding,
     state: ComputedRef<unknown>,
     target: () => { readonly ref: string; readonly run: number | undefined },
     childRef: () => string = () => target().ref,
   ): Bound<unknown, AnyEvent> => ({
-    state: snapshotReader(state),
+    state,
     send: (event) => {
+      const delivery = takeDelivery(state)
       const { ref, run } = target()
       const unwrapped = unwrap(event) as never
-      return run === undefined ? system.send({ ref }, unwrapped) : sendRun(system, { ref }, unwrapped, run)
+      return sendRun(system, { ref }, unwrapped, run, delivery)
     },
     child: ((name: string, key?: string) => system.at(address(childRef(), name, key))) as ChildOf<Shape>,
   })
@@ -674,8 +671,8 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         disposed = true
         live?.done()
         live = undefined
-        const snap = readValue(system, ref)
-        if (snap !== undefined) reader.run = shownRun(system, { ref })
+        const { value: snap, run } = published(system, ref)
+        if (snap !== undefined) reader.run = run
         const last = reader.shown === undefined ? undefined : (mirrorRaw.get(reader.shown)?.() as Value)
         delete reader.shown
         frozen.value = { value: snap ?? last }
@@ -722,8 +719,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     let hasTarget = false
     let disposed = scope !== undefined && !scope.active
     const captureDisposed = (target: string, nextReader: Reader): void => {
-      const liveNow = readValue(system, target)
-      const live = liveNow === undefined ? undefined : shownRun(system, { ref: target })
+      const { value: liveNow, run: live } = published(system, target)
       if (live !== undefined) nextReader.run = live
       hasTarget = true
       currentRef = target
@@ -795,8 +791,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         currentDone = undefined
         finish?.()
         if (hadTarget) {
-          const liveNow = readValue(system, currentRef)
-          const live = liveNow === undefined ? undefined : shownRun(system, { ref: currentRef })
+          const { value: liveNow, run: live } = published(system, currentRef)
           if (live !== undefined) currentReader.run = live
           // Snap `boxRef` to a private ref holding the frozen kernel snapshot from `shown` at dispose time so a
           // co-mounted reader mutating the shared mirror (including same-step restarts) cannot advance `state.value`,

@@ -2170,7 +2170,8 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               sync: () => s.store.sync(),
               drain: () => {
                 schedule.drain()
-                if (c === 5) told?.lost(s.store.durable(), new Error('spurious C5 step 2 lost'))
+                if (c === 5 && s.store.get('k2') !== undefined)
+                  told?.lost(s.store.durable(), new Error('spurious C5 step 2 lost'))
               },
               crash: () => {
                 if (c === 5) {
@@ -2513,7 +2514,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               sync: () => s.store.sync(),
               drain: () => {
                 schedule.drain()
-                if (c === 5) told?.durable(Number.NaN)
+                if (c === 5 && s.store.get('k2') !== undefined) told?.durable(Number.NaN)
               },
               crash: () => s.store.crash().durable,
             }
@@ -2942,7 +2943,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               sync: () => s.store.sync(),
               drain: () => {
                 schedule.drain()
-                if (c === 5) {
+                if (c === 5 && s.store.get('k2') !== undefined) {
                   told?.durable(Number.NEGATIVE_INFINITY)
                   told?.durable(1)
                 }

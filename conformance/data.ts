@@ -1030,6 +1030,23 @@ export const data: readonly Case[] = [
         )
         equal(Object.isFrozen(def), false, 'refusal precedes freezing')
       }
+      let reads = 0
+      const names: string[] = []
+      names.length = 1
+      const sparse = new Proxy(names, {
+        get(target, key, receiver) {
+          if (key === '0') return ++reads === 1 ? 'X' : 'Y'
+          return Reflect.get(target, key, receiver)
+        },
+      })
+      for (const declaration of [{ postpones: sparse }, { loads: { l: { from: sparse, work, done } } }]) {
+        ok(
+          throws(() => define(declaration)),
+          'a missing name could change even after freezing',
+        )
+        equal(Object.isFrozen(sparse), false, 'a hole is refused before freezing')
+      }
+      equal(reads, 0, 'a proxy cannot supply a missing name')
       const def = define({ postpones: ['X'], loads: { l: { from: ['n'], every: { ms: 10 }, work, done } } })
       for (const option of [def.postpones, def.loads.l.from, def.loads.l.every])
         ok(Object.isFrozen(option), 'a plain declaration option is frozen')

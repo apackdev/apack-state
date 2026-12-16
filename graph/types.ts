@@ -949,9 +949,13 @@ export const peersOf = (
     const s = symbolOfExpr(env, n)
     return s === sym || resolveAlias(env, s) === sym
   }
-  const isUnassignedLocalLet = (decl: TS.VariableDeclaration): boolean => {
-    if (!ts.isIdentifier(decl.name) || !(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Let)) return false
-    if (isExportedOrInNamespace(decl)) return false
+  const isUnassignedBinding = (decl: TS.VariableDeclaration | TS.ParameterDeclaration): boolean => {
+    if (!ts.isIdentifier(decl.name)) return false
+    if (
+      ts.isVariableDeclaration(decl) &&
+      (!(ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Let) || isExportedOrInNamespace(decl))
+    )
+      return false
     const declName = decl.name
     const sym = checker.getSymbolAtLocation(declName)
     if (!sym || sym.declarations?.length !== 1) return false
@@ -966,7 +970,7 @@ export const peersOf = (
       }
       ts.forEachChild(n, visit)
     }
-    visit(decl.getSourceFile())
+    visit(ts.isParameter(decl) ? decl.parent : decl.getSourceFile())
     return !reassigned
   }
   const isUnassignedFunctionDecl = (decl: TS.FunctionDeclaration): boolean => {
@@ -1044,10 +1048,24 @@ export const peersOf = (
         (ts.isTaggedTemplateExpression(cp) && cp.tag === cur)),
     )
   }
+  const outerUse = (expr: TS.Node): TS.Node => {
+    let top = expr
+    while (
+      top.parent &&
+      (ts.isParenthesizedExpression(top.parent) ||
+        ts.isNonNullExpression(top.parent) ||
+        ts.isSatisfiesExpression(top.parent))
+    )
+      top = top.parent
+    return top
+  }
+  const accessKey = (access: TS.PropertyAccessExpression | TS.ElementAccessExpression): string | undefined =>
+    ts.isPropertyAccessExpression(access) ? access.name.text : writtenKey(env, access.argumentExpression)
   const isImmutableLocalContainer = (
     decl: TS.VariableDeclaration | TS.BindingElement | TS.ClassDeclaration | TS.ParameterDeclaration,
     isArray: boolean,
     seen: Set<TS.Node>,
+    netPath: readonly string[] = [],
   ): boolean => {
     if (!decl.name || !ts.isIdentifier(decl.name) || seen.has(decl)) return false
     const declName = decl.name
@@ -1082,14 +1100,25 @@ export const peersOf = (
         if (ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) {
           // A shorthand export leaves the binding intact.
           if (ts.isExportSpecifier(n.parent)) return
-          let top: TS.Node = n
-          while (
-            top.parent &&
-            (ts.isParenthesizedExpression(top.parent) ||
-              ts.isNonNullExpression(top.parent) ||
-              ts.isSatisfiesExpression(top.parent))
-          ) {
-            top = top.parent
+          // Follow a nested net to the actual value being used. A read of n.box may be a write
+          // to the net, as in Object.assign(n.box, ...), or let an alias escape.
+          let top = outerUse(n)
+          for (const expected of netPath) {
+            const access = top.parent
+            if (
+              !(ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) ||
+              access.expression !== top
+            ) {
+              ok = false
+              return
+            }
+            const key = accessKey(access)
+            if (key === undefined) {
+              ok = false
+              return
+            }
+            if (key !== expected) return
+            top = outerUse(access)
           }
           const p = top.parent as TS.Node | undefined
           if (!p) {
@@ -1114,8 +1143,11 @@ export const peersOf = (
             )
               return false
             if (!isInvokedExpr(p)) return true
-            const key = ts.isPropertyAccessExpression(p) ? p.name.text : writtenKey(env, p.argumentExpression)
+            const key = accessKey(p)
             if (key === undefined) return false
+            if (ts.isParameter(decl) || netPath.length > 0) {
+              return (key === 'state' || key === 'define') && !!definedNetType(checker.getTypeAtLocation(top))
+            }
             if (ts.isVariableDeclaration(decl)) {
               return Boolean(decl.initializer && provenProp(decl.initializer, key, seen))
             }
@@ -1155,7 +1187,7 @@ export const peersOf = (
         }
         ts.forEachChild(n, visit)
       }
-      visit(decl.getSourceFile())
+      visit(ts.isParameter(decl) ? decl.parent : decl.getSourceFile())
       return ok
     } finally {
       seen.delete(decl)
@@ -1250,7 +1282,7 @@ export const peersOf = (
         if (!decl) return false
         if (ts.isExportAssignment(decl)) return isAlwaysObjectWithProp(decl.expression, prop, seen)
         if (ts.isVariableDeclaration(decl)) {
-          if (decl.initializer && (isLocalConst(env, decl) || isUnassignedLocalLet(decl))) {
+          if (decl.initializer && (isLocalConst(env, decl) || isUnassignedBinding(decl))) {
             return (
               ((prop === 'state' || prop === 'define') && isDirectDefineNet(env, decl.initializer, library)) ||
               (isImmutableLocalContainer(decl, false, seen) && isAlwaysObjectWithProp(decl.initializer, prop, seen))
@@ -1335,7 +1367,7 @@ export const peersOf = (
         if (
           ts.isVariableDeclaration(decl) &&
           decl.initializer &&
-          (isLocalConst(env, decl) || isUnassignedLocalLet(decl))
+          (isLocalConst(env, decl) || isUnassignedBinding(decl))
         )
           return resolveZeroArgFn(decl.initializer, seen)
         return undefined
@@ -1446,10 +1478,12 @@ export const peersOf = (
         const decl = resolveDeclOfSymbol(symbolOfExpr(env, cur))
         if (!decl) return undefined
         if (ts.isExportAssignment(decl)) return provenNetObj(decl.expression, seen)
-        if (ts.isParameter(decl) && !decl.initializer) return definedNetType(checker.getTypeAtLocation(cur))
+        // A typed parameter can be rebound or a mutable copy whose builder is overwritten in place.
+        if (ts.isParameter(decl) && !decl.initializer && isImmutableLocalContainer(decl, false, seen))
+          return definedNetType(checker.getTypeAtLocation(cur))
         if (ts.isVariableDeclaration(decl)) {
           if (isAmbientConst(decl)) return definedNetType(checker.getTypeAtLocation(decl))
-          if (decl.initializer && (isLocalConst(env, decl) || isUnassignedLocalLet(decl)))
+          if (decl.initializer && (isLocalConst(env, decl) || isUnassignedBinding(decl)))
             return provenNetObj(decl.initializer, seen)
         }
         return undefined
@@ -1459,16 +1493,23 @@ export const peersOf = (
         !isImmutableModuleNamespace(env, cur.expression)
       ) {
         // Member access can carry a concrete net through a container, a class field or a typed parameter.
-        const container = resolveDeclOfSymbol(symbolOfExpr(env, cur.expression))
+        const path: string[] = []
+        let root: TS.Node = cur
+        while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
+          const key = accessKey(root)
+          if (key === undefined) return undefined
+          path.push(key)
+          root = unwrap(root.expression)!
+        }
+        path.reverse()
+        const container = resolveDeclOfSymbol(symbolOfExpr(env, root))
         if (
-          container &&
-          (ts.isClassDeclaration(container) || ts.isVariableDeclaration(container) || ts.isParameter(container)) &&
-          !isImmutableLocalContainer(container, false, seen)
+          !container ||
+          !(ts.isClassDeclaration(container) || ts.isVariableDeclaration(container) || ts.isParameter(container)) ||
+          !isImmutableLocalContainer(container, false, seen, path)
         )
           return undefined
-        const key = ts.isPropertyAccessExpression(cur) ? cur.name.text : writtenKey(env, cur.argumentExpression)
-        const member =
-          key === undefined ? undefined : checker.getTypeAtLocation(cur.expression).getProperty(key)?.valueDeclaration
+        const member = checker.getTypeAtLocation(cur.expression).getProperty(path.at(-1)!)?.valueDeclaration
         if (member && (ts.isPropertyAssignment(member) || ts.isPropertyDeclaration(member)) && member.initializer)
           return provenNetObj(member.initializer, seen)
         if (member && ts.isShorthandPropertyAssignment(member)) return provenNetObj(member.name, seen)
@@ -1489,13 +1530,13 @@ export const peersOf = (
     }
   }
   const provenFromDecl = (decl: TS.Declaration, seen: Set<TS.Node>): Builder | undefined => {
-    if (ts.isParameter(decl) && !decl.initializer)
+    if (ts.isParameter(decl) && !decl.initializer && isUnassignedBinding(decl))
       return netBrandStep(env, checker.getTypeAtLocation(decl), library).net
     if (ts.isExportAssignment(decl)) return provenBuilderNet(decl.expression, seen)
     if (ts.isVariableDeclaration(decl)) {
       if (decl.getSourceFile() === library && ts.isIdentifier(decl.name) && decl.name.text === 'state') return 'state'
       if (isAmbientConst(decl)) return netBrandStep(env, checker.getTypeAtLocation(decl), library).net
-      if (decl.initializer && (isLocalConst(env, decl) || isUnassignedLocalLet(decl)))
+      if (decl.initializer && (isLocalConst(env, decl) || isUnassignedBinding(decl)))
         return provenBuilderNet(decl.initializer, seen)
       return undefined
     }
@@ -1625,6 +1666,9 @@ export const peersOf = (
       seen.delete(cur)
     }
   }
+  // An intersection can select the ordinary state overload even when a later source supplied a net builder.
+  // Track the factory as well as its result, including through saved definers.
+  let sawNetBuilder = netBrandStep(env, checker.getTypeAtLocation(node.expression), library).tagged
   const provenBuilderNet = (expr: TS.Node | undefined, seen: Set<TS.Node>): Builder | undefined => {
     const cur = unwrap(expr)
     if (!cur || seen.has(cur) || !library) return undefined
@@ -1644,18 +1688,9 @@ export const peersOf = (
           return provenBuilderNet(cur.arguments[0], seen)
         }
         const calleeStep = netBrandStep(env, checker.getTypeAtLocation(cur.expression), library)
-        if (calleeStep.tagged) return provenBuilderNet(cur.expression, seen)
-        if (ts.isIdentifier(cur.expression)) {
-          const decl = resolveDeclOfSymbol(symbolOfExpr(env, cur.expression))
-          if (
-            decl &&
-            decl.getSourceFile() === library &&
-            ts.isVariableDeclaration(decl) &&
-            ts.isIdentifier(decl.name) &&
-            decl.name.text === 'state'
-          )
-            return 'state'
-        }
+        if (calleeStep.tagged) sawNetBuilder = true
+        if (calleeStep.tagged || checker.getResolvedSignature(cur)?.declaration?.getSourceFile() === library)
+          return provenBuilderNet(cur.expression, seen)
         if (cur.arguments.length === 0) {
           const fn = resolveZeroArgFn(cur.expression, new Set())
           if (fn) {
@@ -1701,10 +1736,9 @@ export const peersOf = (
   }
   const definer = unwrap(node.expression)
   if (!definer || !library) return new Set()
-  const step = netBrandStep(env, checker.getTypeAtLocation(node.expression), library)
-  if (!step.tagged) return new Set()
   const proven = provenBuilderNet(definer, new Set())
-  return proven && peersFromNetType(env, proven)
+  if (proven) return peersFromNetType(env, proven)
+  return sawNetBuilder ? undefined : new Set()
 }
 
 /** Whether a call expression is the package's `state()(...)` or `defineNet().state/define` definition call. */

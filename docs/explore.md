@@ -147,12 +147,18 @@ Build the same scenario anew on every run. Exploration checks the labels and rea
 choice prefix. Divergence makes coverage unreliable and fails the check. Give distinct labels to different actions.
 A divergence compares two runs. Fix the unstable setup before trying to replay a failure.
 
+The ready list follows the order in which lanes first received work. An empty shared lane leaves the list and
+returns to its original position when it receives more work. The same rule applies to the clock. Each check
+visits one head per ready lane, so a chain with only one ready step at a time takes one visit per step.
+
 ### Postconditions
 
 A postcondition can inspect the system and await promises that settle through microtasks. If it waits for another
 scheduled action, exploration reports the unsupported wait. For example, stopping a state that holds a resource
 may need a release step. Schedule the stop while the scheduler is active, then check its result at rest.
-The runner also checks unexpected defects and callback faults raised during the postcondition.
+The runner also checks unexpected defects and callback faults raised during the postcondition. For a void
+postcondition it checks after the microtasks queued directly by that callback have run. Return or await the
+promise for longer chains so the runner knows when to check.
 
 ```ts
 let stopped: Promise<readonly string[]> | undefined

@@ -29,6 +29,7 @@ import {
   type StoreStepFault,
   type WatchFault,
 } from '../sim/index.ts'
+import { ReadyLanes, type Task } from './lanes.ts'
 
 export type {
   CallsFault,
@@ -262,23 +263,17 @@ const observe = (base: Schedule, coverage: Coverage) => {
   const steps: Choice[] = []
   coverage.previous = steps
   coverage.times.add(base.clock.now())
-  interface Task {
-    readonly label: string
-    readonly due: number
-  }
   const timers = { label: 'the clock' }
-  const lanes = new Map<Lane, { id: number; tasks: Task[] }>()
+  const lanes = new ReadyLanes()
   let divergence: Error | undefined
-  const readyTasks = (): Task[] => {
-    const ready: Task[] = []
-    for (const { tasks } of lanes.values()) if (tasks.length > 0) ready.push(tasks[0]!)
-    return ready
-  }
   const check = (task?: Task): void => {
     coverage.times.add(base.clock.now())
-    const tasks = readyTasks()
-    const ready = tasks.map((each) => each.label)
-    const selected = task ? tasks.indexOf(task) : -1
+    let selected = -1
+    const ready = lanes.active().map(({ tasks }, i) => {
+      const head = tasks[0]!
+      if (head === task) selected = i
+      return head.label
+    })
     const last = prefix?.[steps.length]
     if (prefix && (!last || last.ready.length !== ready.length || last.ready.some((name, i) => name !== ready[i]))) {
       divergence = new Divergence(
@@ -290,20 +285,7 @@ const observe = (base: Schedule, coverage: Coverage) => {
     steps.push({ ready, selected })
   }
   const add = (lane: Lane, label: string, run: () => void, due = 0) => {
-    let entry = lanes.get(lane)
-    if (!entry) {
-      entry = { id: lanes.size + 1, tasks: [] }
-      lanes.set(lane, entry)
-    }
-    const queue = entry.tasks
-    const task = { label: `#${entry.id} ${label}`, due }
-    let at = queue.length
-    while (at && queue[at - 1]!.due > due) at--
-    queue.splice(at, 0, task)
-    const remove = (): void => {
-      const index = queue.indexOf(task)
-      if (index >= 0) queue.splice(index, 1)
-    }
+    const { task, remove } = lanes.add(lane, label, due)
     return {
       remove,
       run: () => {
@@ -329,6 +311,8 @@ const observe = (base: Schedule, coverage: Coverage) => {
     },
     sleep(ms, options) {
       const pending = base.clock.sleep(ms, options)
+      // The scheduler rejects these before creating a timer. Do not give the clock a lane yet.
+      if (!Number.isFinite(base.clock.now() + ms) || options?.signal?.aborted) return pending
       const task = timer(ms, () => {})
       void pending.then(task.run, task.remove)
       return pending
@@ -358,7 +342,7 @@ const observe = (base: Schedule, coverage: Coverage) => {
       check()
       if (divergence) throw divergence
     },
-    pending: () => readyTasks().length > 0,
+    pending: () => lanes.active().length > 0,
   }
 }
 
@@ -519,7 +503,9 @@ const buildScenario =
         const beforeDefects = defects.length
         try {
           const waiting = after()
-          if (waiting !== undefined) await atRest(waiting)
+          // Give a void postcondition's queued microtasks a chance to report defects and faults too.
+          if (waiting === undefined) await Promise.resolve()
+          else await atRest(waiting)
         } finally {
           checkReports(beforeFaults, beforeDefects)
         }

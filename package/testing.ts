@@ -451,6 +451,20 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
     await Promise.resolve()
   }
 
+  // A harness flush can satisfy the wait while the store still has a grouped flush queued.
+  // Run that callback before committing a row whose durability must be controlled independently.
+  const drainBaseline = async ({ store, drain }: StoreHarness, what: string): Promise<void> => {
+    if (!store?.watermark || store.sync === undefined) return
+    if (drain !== undefined) await drain()
+    await settleTurn()
+    const committed = store.committed()
+    const durable = store.durable()
+    assertThat(
+      Number.isFinite(committed) && durable === committed,
+      `${what} did not establish a durable prefix (durable=${durable}, committed=${committed})`,
+    )
+  }
+
   /** Safety bound against pathological non-converging progress (e.g. fractional increments or 2^32-step loops). */
   const MAX_SYNC_ROUNDS = 1024
 
@@ -886,6 +900,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
         )
         assertThat(defects.length === 0, `unexpected defects: ${defects.map((d) => d.message).join('; ')}`)
         if (rawStore?.watermark && rawStore.sync !== undefined) {
+          await drainBaseline(harness, 'PUT steps')
           // Only the host asks for this write to be flushed. A harness flush could mask a no-op Store.sync.
           syncTarget = undefined
           const third = sys.send(h, { type: 'PUT' })
@@ -1011,6 +1026,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
       assertThat(defects.length === 0, `unexpected step 1 defects: ${defects.map((d) => d.message).join('; ')}`)
       assertThat(traces.length === 0, `unexpected step 1 traces: ${traces.map((t) => t.line).join('; ')}`)
 
+      await drainBaseline(harness, 'SAVE(k1)')
       // Step 2 commits WITHOUT calling sync: crash between commit and sync.
       // Flush any store-owned deferred callbacks via drain() when provided; one microtask turn observes an
       // already-settled a2.outcome without waiting out unowned asynchronous queues.
@@ -1258,6 +1274,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
         assertThat(observedViolation === undefined, observedViolation ?? '')
         assertThat(r1.ok && r1.value === 'k1', 'step 1 SAVE(k1) did not succeed')
 
+        await drainBaseline(harness, 'SAVE(k1)')
         // Step 2 commits unsynced, then the store loses its tail
         const prefix = harness.store.committed()
         holdSync = true

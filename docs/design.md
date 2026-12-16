@@ -194,6 +194,15 @@ listened to once), `windowFrame`, and what a test uses (a clock moved by hand, a
 keeps defects, two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 
+Vue captures the runtime methods at each `provide`. A wrapper must preserve the runtime's original `read` or
+`send` method. Forward the original handle when decorating `send` so a click stays with the run the reader saw.
+Initial attachment checks the forwarded snapshot. Publication and disposal read the runtime directly so an
+unrelated wrapper cannot interrupt other readers.
+
+A reader that switches addresses remembers the last run shown at each address until its scope ends. This costs
+one map entry per distinct address seen. Forgetting a previously displayed run could send a stale click to its
+replacement while the store still holds the new snapshot. An address never shown can receive a send by place.
+
 What a system adds for a program, each held by a claim:
 
 - **An ask is delivered as something, and its answer is done inside it.** `ask` and a port's `ask` take a
@@ -253,6 +262,11 @@ What a system adds for a program, each held by a claim:
   `afterTransact`; the queue in its window shell is the code this makes unnecessary.
 - **The package's `system` runs on the real clock unless given one.** The runtime layer is compiled against no
   platform, so `runtime(kernel)` keeps requiring a clock; the package, which runs on one, gives it.
+  A whole-system `stop()` shares one soft time budget across durability waits, pausing it during cleanup.
+  A custom clock can omit `elapsed()` if `now()` advances in step with its timers. If wall time can jump, supply
+  `elapsed()` in monotonic milliseconds so the host can measure a wait before cancelling its timer for cleanup.
+  If the measured interval is negative, the next sync gets no extra wait. A smaller clock correction can go
+  undetected because it looks like a shorter wait.
 - **A test waits for a state, bounded.** `waitFor` is given up at once when the state is not running, as legacy's
   was, and later when it stops, the system closes, a signal aborts or a number of that state's own steps pass, so
   a test is not left waiting for its own deadline and how busy other states are does not decide it. A wait begun
@@ -284,9 +298,14 @@ URL back. To navigate elsewhere, call `takeOver()` synchronously inside `onError
 starting the recovery navigation. Without a handler, errors go to `console.error`. A superseded attempt,
 duplicate navigation or ordinary guard cancellation stays quiet.
 
-The built-in Vue binding lets the router see the route send's own snapshot when several commits become durable
-together. Pass through the original `state` ref and `send` promise in a wrapper to preserve that information.
-Custom surfaces that return a different promise or use a different projection rely on the visible snapshots.
+The built-in Vue binding captures the route event's own publication even if a watcher sends another event
+before the first send returns. Keep the original `state` ref and forward immediately to `bound.send(event)`.
+An async wrapper may return a different promise. A projection or a wrapper that defers dispatch until after
+an await relies on the visible snapshots.
+
+When a later navigation cancels a push, Vue Router's `afterEach` and `onError` hooks tell sync when the later
+navigation ends, including failure without a route change. A router without those hooks can only reconcile
+against the route visible when the push settles and any subsequent changes to that route.
 
 ## What a step takes from outside
 

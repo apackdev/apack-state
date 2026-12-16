@@ -131,6 +131,7 @@ export const within = <V extends { readonly at: string }, P extends Through<V['a
  * The timers and console of every place a program runs, named as far as they are used, since this layer is compiled
  * against no one of them.
  */
+declare const performance: { readonly now: () => number } | undefined
 declare const setTimeout: (run: () => void, ms: number) => unknown
 declare const clearTimeout: (timer: unknown) => void
 declare const console:
@@ -167,6 +168,7 @@ const LONGEST = 2 ** 31 - 1
 /** The clock of the place the program runs. */
 const realClock: Clock = {
   now: () => Date.now(),
+  ...(typeof performance === 'undefined' ? {} : { elapsed: performance.now.bind(performance) }),
   after: (ms, run) => {
     let timer: unknown
     const wait = (left: number): void => {
