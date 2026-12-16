@@ -9,7 +9,7 @@
 // A component reads and sends. It does not ask: an ask is work with an owner, and a component is not one.
 //
 // Each running state is mirrored a field at a time over the kernel's own frozen snapshot: on each publication the
-// binding stages every mirror and run before publishing all changed versions in one write. The counters are plain
+// binding stages every mirror and run before notifying Vue once. The revision counters are plain
 // so sending inside an effect never tracks them. Lazy per-field `computed` slots (held via `WeakRef` + `FinalizationRegistry` so
 // unsubscribed slots and dynamic keys are collected once readers unmount) compare values by identity (`Object.is`).
 // That guarantees:
@@ -31,7 +31,7 @@ import {
   inject,
   onScopeDispose,
   shallowRef,
-  shallowReactive,
+  triggerRef,
   toRaw,
   toValue,
   watchEffect,
@@ -39,6 +39,7 @@ import {
   type ComputedRef,
   type InjectionKey,
   type MaybeRefOrGetter,
+  type ShallowRef,
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
@@ -85,6 +86,7 @@ const deny = (): false => false
 
 /** Maps any reactive mirror proxy back to its current frozen kernel object so `Bound.send` can forward it as-is. */
 const mirrorRaw = new WeakMap<object, () => object>()
+const mirrorKey = Symbol('mirror')
 
 /** Removes collected `WeakRef` slot entries from per-record slot maps so dynamic keys never accumulate. */
 const slotCleanup = new FinalizationRegistry<{
@@ -133,21 +135,20 @@ const isPlainObject = (value: object): boolean => {
   return proto === Object.prototype || proto === null
 }
 
-/** Resolves a mirror proxy (or Vue wrapper over one) to its frozen kernel object without touching opaque objects or invoking getters. */
+// Vue wrappers forward property descriptors, even with a user field called __v_raw. A private
+// descriptor lets us find our own mirrors without asking an arbitrary event proxy for Vue metadata.
 const rawOf = (value: object): object | undefined => {
-  let cur: object = value
-  for (let depth = 0; depth < 8; depth++) {
-    const direct = mirrorRaw.get(cur)
-    if (direct !== undefined) return direct()
-    if (!isPlainObject(cur)) return undefined
-    const desc = Object.getOwnPropertyDescriptor(cur, '__v_raw')
-    if (desc !== undefined && !('value' in desc)) return undefined
-    const next: unknown = (cur as { readonly __v_raw?: unknown }).__v_raw
-    if (desc !== undefined && Object.is(next, desc.value)) return undefined
-    if (next === null || typeof next !== 'object' || next === cur) return undefined
-    cur = next
+  const direct = mirrorRaw.get(value)
+  if (direct) return direct()
+  if (!isPlainObject(value)) return undefined
+  let key: unknown
+  try {
+    key = Object.getOwnPropertyDescriptor(value, mirrorKey)?.value
+  } catch {
+    // Proxies may refuse unknown symbols. Their own event fields are still checked below.
+    return undefined
   }
-  return undefined
+  return key !== null && typeof key === 'object' ? mirrorRaw.get(key)?.() : undefined
 }
 
 /**
@@ -289,7 +290,7 @@ const makeTracked = (
     },
   }
 
-  const view = new Proxy(Object.create(proto) as Record<string, unknown>, {
+  const view: Record<string, unknown> = new Proxy(Object.create(proto) as Record<string, unknown>, {
     get: (_, prop, receiver) => {
       if (prop === '__v_isReadonly' && !Object.hasOwn(getObj(), prop)) return true
       if (prop === '__v_isShallow' && !Object.hasOwn(getObj(), prop)) return shallow
@@ -304,6 +305,7 @@ const makeTracked = (
       return Reflect.ownKeys(getObj())
     },
     getOwnPropertyDescriptor: (_, prop) => {
+      if (prop === mirrorKey) return { configurable: true, value: view }
       if (!hasOf(prop)) return undefined
       const v = readProp(prop)
       return v !== MISSING ? { configurable: true, enumerable: true, writable: false, value: v } : undefined
@@ -422,7 +424,7 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     },
   }
 
-  const stateView = new Proxy({} as Value, {
+  const stateView: Value = new Proxy({} as Value, {
     get: (_, prop, receiver) => {
       if (prop === '__v_isReadonly') return true
       if (prop === '__v_isShallow') return false
@@ -435,6 +437,7 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
       prop === 'at' || prop === 'data' || prop === 'pending' || prop === 'armed' || prop in Object.prototype,
     ownKeys: () => ['at', 'data', 'pending', 'armed'],
     getOwnPropertyDescriptor: (_, prop) => {
+      if (prop === mirrorKey) return { configurable: true, value: stateView }
       if (prop === 'at') return { configurable: true, enumerable: true, writable: false, value: mirror.current.at }
       if (prop === 'data') return { configurable: true, enumerable: true, writable: false, value: dataView }
       if (prop === 'pending') return { configurable: true, enumerable: true, writable: false, value: pendingView }
@@ -487,55 +490,82 @@ interface Reader {
   shown?: Value | undefined
 }
 
+type Signal = ShallowRef<undefined>
+
 interface Entry {
   readonly version: ComputedRef<number>
   readonly box: ComputedRef<Value | undefined>
   readonly readers: Set<Reader>
-  readonly advance: () => void
-  readonly slot: number
+  readonly own: Signal
+  readonly family: Family
+  together?: { readonly signal: Signal; readonly size: number }
+  revision: number
   mirror: Mirror | undefined
+}
+
+interface Family {
+  readonly root: string
+  readonly signal: Signal
+  size: number
 }
 
 interface Boxes {
   readonly at: Map<string, Entry>
-  readonly slots: number[]
-  next: number
+  readonly families: Map<string, Family>
+  readonly all: Signal
   readers: number
   stop?: () => void
 }
 const boxes = new WeakMap<object, Boxes>()
 
-// A Vue splice notifies every affected index together. Bound the argument count and storage even for
-// very large or constantly changing reader sets. Entries sharing a slot compare their own revisions.
-const slotCount = 512
-
-const publication = (slots: number[], slot: number) => {
-  let revision = 0
-  const version = computed(() => {
-    void slots[slot]
-    return revision
-  })
-  return {
-    version,
-    slot,
-    advance: () => {
-      revision += 1
-    },
+const entryFor = (now: Value | undefined, mine: Boxes, ref: string): Entry => {
+  const slash = ref.indexOf('/')
+  const root = slash < 0 ? ref : ref.slice(0, slash)
+  let family = mine.families.get(root)
+  if (!family) {
+    family = { root, signal: shallowRef(undefined), size: 0 }
+    mine.families.set(root, family)
   }
-}
-
-const entryFor = (now: Value | undefined, slots: number[], slot: number): Entry => {
-  const signal = publication(slots, slot)
+  family.size++
+  const { all } = mine
   const entry: Entry = {
-    ...signal,
+    family,
+    own: shallowRef(undefined),
+    revision: 0,
+    version: computed(() => {
+      void all.value
+      void entry.family.signal.value
+      void entry.together?.signal.value
+      void entry.own.value
+      return entry.revision
+    }),
     box: computed(() => {
-      void signal.version.value
+      void entry.version.value
       return entry.mirror?.view
     }),
-    mirror: now === undefined ? undefined : makeMirror(now, signal.version),
+    mirror: undefined,
     readers: new Set(),
   }
+  if (now !== undefined) entry.mirror = makeMirror(now, entry.version)
   return entry
+}
+
+// A publication sends exactly one notification, after all revisions have advanced. A single
+// address has its own signal. On the first joint change, notify just the common address root
+// (or the system across roots). The changed entries also start listening to one shared signal
+// for their next joint change, so a recurring pair never scans its siblings or unrelated roots.
+const publish = (mine: Boxes, changed: readonly Entry[]): void => {
+  const first = changed[0]
+  if (!first) return
+  if (changed.length === 1) return triggerRef(first.own)
+  if (first.together?.size === changed.length && changed.every((entry) => entry.together === first.together))
+    return triggerRef(first.together.signal)
+  const sameFamily = changed.every((entry) => entry.family === first.family)
+  if (!sameFamily || first.family.size !== changed.length) {
+    const together = { signal: shallowRef(undefined), size: changed.length }
+    for (const entry of changed) entry.together = together
+  }
+  triggerRef(sameFamily ? first.family.signal : mine.all)
 }
 
 /** Stage all data, running status, remembered named views and run numbers without writing any Vue ref. */
@@ -552,7 +582,7 @@ const syncEntry = (system: Binding, found: Entry, ref: string): void => {
       if ('shown' in reader) reader.shown = found.mirror.view
     }
   }
-  found.advance()
+  found.revision++
 }
 
 const reading = (
@@ -567,8 +597,8 @@ const reading = (
   const existing = boxes.get(key)
   const mine: Boxes = existing ?? {
     at: new Map(),
-    slots: shallowReactive(Array.from({ length: slotCount }, () => 0)),
-    next: 0,
+    families: new Map(),
+    all: shallowRef(undefined),
     readers: 0,
   }
   // A wrapper may synchronously mount or dispose a second reader while registering, reading or
@@ -583,23 +613,15 @@ const reading = (
   try {
     if (existing === undefined) {
       boxes.set(key, mine)
-      const { at, slots } = mine
-      const revisions = Array.from({ length: slotCount }, () => 0)
       const subscription = subscribeBinding(system, (refs) => {
-        let first = slotCount
-        let last = -1
-        for (const changed of refs) {
-          const found = at.get(changed)
+        const changed: Entry[] = []
+        for (const ref of refs) {
+          const found = mine.at.get(ref)
           if (found === undefined) continue
-          syncEntry(system, found, changed)
-          const slot = found.slot
-          revisions[slot] = revisions[slot]! + 1
-          first = Math.min(first, slot)
-          last = Math.max(last, slot)
+          syncEntry(system, found, ref)
+          changed.push(found)
         }
-        if (last < 0) return
-        if (first === last) slots[first] = revisions[first]!
-        else slots.splice(first, last - first + 1, ...revisions.slice(first, last + 1))
+        publish(mine, changed)
       })
       // Install cleanup first. If a wrapper throws, a nested mount can still own this subscription.
       mine.stop = subscription.stop
@@ -610,8 +632,7 @@ const reading = (
     else {
       const now = readValue(system, ref)
       // A nested first read can have installed the same address in the meantime.
-      // Allocate downward so Vue schedules earlier mounts first when adjacent slots change.
-      found = mine.at.get(ref) ?? entryFor(now, mine.slots, slotCount - 1 - (mine.next++ % slotCount))
+      found = mine.at.get(ref) ?? entryFor(now, mine, ref)
       mine.at.set(ref, found)
     }
   } catch (error) {
@@ -633,6 +654,7 @@ const reading = (
       if (found.readers.size === 0) {
         found.mirror?.stop()
         if (mine.at.get(ref) === found) mine.at.delete(ref)
+        if (--found.family.size === 0) mine.families.delete(found.family.root)
       }
       release()
     },

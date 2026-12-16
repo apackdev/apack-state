@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { computed, createApp, effectScope, ref, watch, watchEffect } from 'vue'
+import { computed, createApp, effect, effectScope, ref, watch, watchEffect } from 'vue'
 import { state, system, given } from '../../package/index.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { manualClock } from '../../package/testing.ts'
@@ -133,7 +133,7 @@ for (const named of [true, false]) {
 }
 
 // holds: package.binding-per-field
-test('Vue publication slots can be reused without running unrelated readers', async (t) => {
+test('publishing a parent and child skips unrelated readers regardless of mount order', async (t) => {
   const sys = system()
   t.after(() => sys.close())
   const h = sys.start('p', parent)
@@ -144,6 +144,7 @@ test('Vue publication slots can be reused without running unrelated readers', as
   t.after(() => scope.stop())
   const pairs = []
   let unrelated = 0
+  let invalidations = 0
   scope.run(() =>
     app.runWithContext(() => {
       const top = useState('p')
@@ -154,7 +155,7 @@ test('Vue publication slots can be reused without running unrelated readers', as
             void missing.state.value
             unrelated++
           },
-          { flush: 'sync' },
+          { flush: 'sync', onTrigger: () => invalidations++ },
         )
       }
       const child = useState('p/doc')
@@ -172,6 +173,7 @@ test('Vue publication slots can be reused without running unrelated readers', as
     ['two', 'two'],
   ])
   assert.equal(unrelated, 1023)
+  assert.equal(invalidations, 0)
 })
 
 for (const named of [true, false]) {
@@ -392,4 +394,137 @@ test('a wrapper read cannot interrupt a parent and child publication or retarget
     assert.equal(sys.read(child).data.clicks, 1)
     scope.stop()
   }
+})
+
+// holds: package.binding-per-field
+test('a throwing sync effect during a restart preserves dependency tracking in the sender', async (t) => {
+  const faults = []
+  const sys = system({ onFault: (e) => faults.push(e) })
+  t.after(() => sys.close())
+  sys.start('p', parent)
+  const { provide, useState } = vueBinding()
+  const app = createApp({ render: () => null })
+  provide(app, sys)
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const seen = []
+  const later = ref(0)
+  const error = new Error('subscriber failed')
+  let sent
+  scope.run(() =>
+    app.runWithContext(() => {
+      const top = useState('p')
+      const child = useState('p/doc')
+      effect(() => {
+        if (child.state.value.data.id === 'two') throw error
+      })
+      effect(() => {
+        sent ??= top.send({ type: 'SHOW', id: 'two' })
+        seen.push(later.value)
+      })
+    }),
+  )
+  await sent
+  assert.deepEqual(faults, [error])
+  later.value++
+  assert.deepEqual(seen, [0, 1])
+})
+
+// holds: package.binding-per-field
+test('sending plain proxies needs no access to Vue metadata', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  let received
+  const h = sys.start(
+    'p',
+    state()({
+      data: { id: 'one' },
+      on: {
+        SAVE: (e) => {
+          received = e
+        },
+      },
+    }),
+  )
+  const { provide, useState } = vueBinding()
+  const app = createApp({ render: () => null })
+  provide(app, sys)
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const top = scope.run(() => app.runWithContext(() => useState(h)))
+  let probes = 0
+  const opaque = (value) =>
+    new Proxy(value, {
+      get(obj, key, self) {
+        if (key === '__v_raw') {
+          probes++
+          throw new Error('unknown metadata')
+        }
+        return Reflect.get(obj, key, self)
+      },
+      getOwnPropertyDescriptor(obj, key) {
+        if (typeof key === 'symbol') throw new Error('unsupported symbol')
+        return Reflect.getOwnPropertyDescriptor(obj, key)
+      },
+    })
+  const item = opaque({ id: 'item' })
+  const original = sys.read(h)
+  await top.send(opaque({ type: 'SAVE', item, nested: opaque({ snapshot: top.state.value }) }))
+  assert.equal(received.item, item)
+  assert.equal(received.nested.snapshot, original)
+  assert.equal(probes, 0)
+})
+
+// holds: package.binding-per-field
+test('changing sets of roots publish together and repeated changes skip unrelated readers', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const counter = state()({
+    data: { n: 0 },
+    on: {
+      INC: (e, { data, tell }) => {
+        for (const to of e.also ?? []) tell(to, { type: 'INC' })
+        return { data: { n: data.n + 1 } }
+      },
+    },
+  })
+  const targets = ['a', 'b', 'c'].map((name) => sys.start(name, counter))
+  const { provide, useState } = vueBinding()
+  const app = createApp({ render: () => null })
+  provide(app, sys)
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const seen = []
+  let invalidations = 0
+  scope.run(() =>
+    app.runWithContext(() => {
+      const fields = targets.map((h) => {
+        const bound = useState(h)
+        return computed(() => bound.state.value.data.n)
+      })
+      const other = useState(sys.at('other'))
+      watchEffect(
+        () => {
+          void other.state.value
+        },
+        { flush: 'sync', onTrigger: () => invalidations++ },
+      )
+      watchEffect(
+        () => {
+          seen.push(fields.map((field) => field.value))
+        },
+        { flush: 'sync' },
+      )
+    }),
+  )
+  const expected = [[0, 0, 0]]
+  for (const also of [['b'], ['b', 'c'], [], ['c'], ['b']]) {
+    for (let pass = 0; pass < 2; pass++) {
+      invalidations = 0
+      await sys.send(targets[0], { type: 'INC', also })
+      expected.push(targets.map((h) => sys.read(h).data.n))
+      if (pass === 1 || !also.length) assert.equal(invalidations, 0)
+    }
+  }
+  assert.deepEqual(seen, expected)
 })
