@@ -63,9 +63,15 @@ const dropped = (step: Held, kind: string, because: string): GateOutput => {
  * Lets go the steps at the front that the store is durable past. It costs by how many leave: the first that must
  * wait ends it, and nothing behind that one is looked at.
  */
-const release = (cfg: Cfg, durable: number, out: GateOutput[]): Pick<Cfg, 'held' | 'first' | 'left'> => {
+const release = (
+  cfg: Cfg,
+  durable: number,
+  out: GateOutput[],
+  limit = Infinity,
+): Pick<Cfg, 'held' | 'first' | 'left'> => {
   let { held, first, left } = cfg
-  for (; first < cfg.next; first++) {
+  const end = Math.min(cfg.next, first + limit)
+  for (; first < end; first++) {
     const step = must(get(held, first))
     if (!(Number.isFinite(step.commit) && step.commit <= durable)) break
     out.push(go(step))
@@ -77,7 +83,8 @@ const release = (cfg: Cfg, durable: number, out: GateOutput[]): Pick<Cfg, 'held'
 
 /** The gate closes: what the store kept leaves, and every step behind is dropped for `kind`. */
 const ending = (cfg: Cfg, durable: number, kind: string, because: string, out: GateOutput[]): Cfg => {
-  const front = release(cfg, durable, out)
+  // A read may name an older snapshot but still depends on the step ahead of it.
+  const front = release(cfg, durable, out, cfg.left > durable ? 0 : undefined)
   for (let place = front.first; place < cfg.next; place++)
     out.push(dropped(must(get(front.held, place)), kind, because))
   return { ...cfg, durable, left: front.left, held: empty(), first: cfg.next, closed: { kind, because } }
@@ -142,7 +149,10 @@ const step = (gate: GateConfig, input: GateInput): Stepped => {
     case 'durable': {
       if (!Number.isFinite(input.upTo) || !(input.upTo > cfg.durable)) return { gate, outputs: [] }
       const outputs: GateOutput[] = []
-      return { gate: close({ ...cfg, durable: input.upTo, ...release(cfg, input.upTo, outputs) }), outputs }
+      return {
+        gate: close({ ...cfg, durable: input.upTo, ...release(cfg, input.upTo, outputs, input.interruptedAfter) }),
+        outputs,
+      }
     }
     case 'lost':
       return lose(cfg, Number.isFinite(input.durable) ? input.durable : cfg.durable, input.why)

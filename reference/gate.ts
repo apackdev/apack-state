@@ -42,8 +42,10 @@ const drop = (step: Held, kind: string, because: string): GateOutput => {
 }
 
 /** The steps at the front that are durable up to `durable`, and the rest. */
-const split = (held: readonly Held[], durable: number): [readonly Held[], readonly Held[]] => {
-  const first = held.findIndex((step) => !(Number.isFinite(step.commit) && step.commit <= durable))
+const split = (held: readonly Held[], durable: number, limit = Infinity): [readonly Held[], readonly Held[]] => {
+  const first = held.findIndex(
+    (step, index) => index >= limit || !(Number.isFinite(step.commit) && step.commit <= durable),
+  )
   return first === -1 ? [held, []] : [held.slice(0, first), held.slice(first)]
 }
 
@@ -58,7 +60,8 @@ const go = (step: Held): GateOutput => ({
 const after = (cfg: Cfg, leaving: readonly Held[]): number => Math.max(cfg.left, ...leaving.map((step) => step.commit))
 
 const ending = (cfg: Cfg, durable: number, kind: string, because: string): [Cfg, GateOutput[]] => {
-  const [leaving, rest] = split(cfg.held, durable)
+  // An interrupted release can leave an older read behind a write that is now lost.
+  const [leaving, rest] = cfg.left > durable ? [[], cfg.held] : split(cfg.held, durable)
   return [
     { ...cfg, durable, left: after(cfg, leaving), held: [], closed: { kind, because } },
     [...leaving.map(go), ...rest.map((step) => drop(step, kind, because))],
@@ -117,7 +120,7 @@ const step = (gate: GateConfig, input: GateInput): { gate: GateConfig; outputs: 
     }
     case 'durable': {
       if (!Number.isFinite(input.upTo) || !(input.upTo > cfg.durable)) return { gate, outputs: [] }
-      const [leaving, held] = split(cfg.held, input.upTo)
+      const [leaving, held] = split(cfg.held, input.upTo, input.interruptedAfter)
       return {
         gate: close({ ...cfg, durable: input.upTo, left: after(cfg, leaving), held }),
         outputs: leaving.map(go),

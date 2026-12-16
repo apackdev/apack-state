@@ -760,90 +760,179 @@ for (const [name, kernel] of [
   }
 
   // holds: gate.watermark-order
+  for (const mode of ['close', 'durable']) {
+    test(name + ' ' + mode + ' interrupted by loss in the first peer', async () => {
+      const { store, clock } = fixture()
+      const defects = [],
+        closed = [],
+        sent = [],
+        dropped = []
+      let told
+      const h = host({
+        kernel,
+        clock,
+        store: {
+          ...store,
+          watch(w) {
+            told = w
+            return store.watch(w)
+          },
+          sync() {},
+        },
+        outside: {
+          peer(_, e) {
+            sent.push(e.n)
+            if (e.n === 1) told.lost(mode === 'close' ? 1 : 0, 'disk gone')
+          },
+          defect(d) {
+            defects.push(d.message)
+          },
+        },
+        watch: {
+          dropped(c) {
+            dropped.push(c)
+          },
+        },
+      })
+      h.onClose((why) => closed.push(why))
+      h.start(
+        's',
+        define({
+          data: { n: 0 },
+          answers: {
+            SAVE: (_, { data, tell }) => {
+              const n = data.n + 1
+              store.put('n', n)
+              tell({ peer: 'out' }, { type: 'SAVE', n })
+              return answered(n, { data: { n } })
+            },
+          },
+        }),
+      )
+      const a = h.ask('s', 'SAVE').outcome
+      store.flush() // silently make row 1 durable
+      const b = h.ask('s', 'SAVE').outcome
+      equal(sent, [])
+      if (mode === 'close') h.close('done')
+      else store.sync() // notify durable 2
+      equal(h.closed(), true)
+      const first = await a,
+        second = await b,
+        future = await h.ask('s', 'SAVE').outcome
+      const expected =
+        mode === 'close'
+          ? 'the store lost what was committed after 1: disk gone'
+          : 'the store lost what was committed after 0, though it had said it was durable up to 2, so what the steps up to 1 asked for has left: disk gone'
+      equal(
+        { sent, dropped, shown: h.read('s').data.n, first, second, future: future.failure?.kind, defects, closed },
+        {
+          sent: [1],
+          dropped: [2],
+          shown: 1,
+          first: { ok: true, value: 1 },
+          second: { ok: false, failure: { kind: 'lost', message: expected } },
+          future: 'lost',
+          defects: [expected],
+          closed: ['lost: the system halted: its store lost what it was built on (disk gone)'],
+        },
+      )
+    })
+  }
+
+  // holds: gate.watermark-order
   for (const when of ['timer cancellation', 'first peer', 'first peer while stopping']) {
-    for (const kept of [0, 1]) {
-      test(`${name}: loss during ${when} keeps ${kept} without splitting a step`, async () => {
-        const { store, clock } = fixture()
-        const sent = [],
-          dropped = [],
-          defects = [],
-          closed = []
-        let told
-        const lose = () => told.lost(kept, 'disk gone')
-        const h = host({
-          kernel,
-          clock: {
-            ...clock,
-            after(ms, run, purpose) {
-              const cancel = clock.after(ms, run, purpose)
-              return () => {
-                cancel()
-                if (purpose === 'sync' && when === 'timer cancellation') lose()
-              }
-            },
-          },
-          store: {
-            ...store,
-            watch(w) {
-              told = w
-              return store.watch(w)
-            },
-            sync() {
-              if (when === 'first peer while stopping') {
-                store.sync()
-                throw new Error('failure after confirmation')
-              }
-            },
-          },
-          outside: {
-            peer: (_, event) => {
-              sent.push(event.n)
-              if (sent.length === 1 && when !== 'timer cancellation') lose()
-            },
-            defect: (d) => defects.push(d.message),
-          },
-          watch: { dropped: (c) => dropped.push(c) },
-        })
-        h.onClose((why) => closed.push(why))
-        let saves
-        h.subscribe(() => {
-          if (saves) return
-          saves = [h.ask('s', 'SAVE').outcome, h.ask('s', 'READ').outcome, h.ask('s', 'SAVE').outcome]
-        })
-        h.start(
-          's',
-          define({
-            data: { n: 0 },
-            answers: {
-              READ: (_, { data }) => data.n,
-              SAVE: (_, { data, tell }) => {
-                const n = data.n + 1
-                store.put('n', n)
-                tell({ peer: 'window' }, { type: 'FIRST', n })
-                tell({ peer: 'window' }, { type: 'SECOND', n })
-                return answered(n, { data: { n } })
+    for (const snapshot of [0, 1]) {
+      for (const kept of [0, 1]) {
+        test(`${name}: loss during ${when} keeps ${kept} with a read at ${snapshot} without splitting a step`, async () => {
+          const { store, clock } = fixture()
+          const sent = [],
+            dropped = [],
+            defects = [],
+            closed = []
+          let told
+          const lose = () => told.lost(kept, 'disk gone')
+          const h = host({
+            kernel,
+            clock: {
+              ...clock,
+              after(ms, run, purpose) {
+                const cancel = clock.after(ms, run, purpose)
+                return () => {
+                  cancel()
+                  if (purpose === 'sync' && when === 'timer cancellation') lose()
+                }
               },
             },
-          }),
-        )
-        if (when !== 'first peer while stopping') {
-          equal(sent, [])
-          store.sync()
-        }
-        const replies = await Promise.all(saves)
-        const shown = when === 'timer cancellation' ? kept : 1
-        equal([sent, h.read('s').data.n, dropped], [shown ? [1, 1] : [], shown, [1, 1, 2].slice(shown + kept)])
-        equal(
-          replies.map((r) => (r.ok ? r.value : r.failure.kind)),
-          [shown || 'lost', kept || 'lost', 'lost'],
-        )
-        for (const reply of replies.slice(shown + kept)) match(reply.failure.message, /disk gone/)
-        if (when === 'first peer while stopping') match(defects.shift(), /failure after confirmation/)
-        equal([closed.length, defects.length], [1, 1])
-        match(closed[0], /disk gone/)
-        equal(defects[0].includes('steps up to'), shown > kept)
-        if (shown > kept) match(defects[0], /steps up to 1 /)
-      })
+            store: {
+              ...store,
+              step(run) {
+                const prior = store.committed()
+                const step = store.step(run)
+                // The read between the writes can share the first commit or read an older snapshot.
+                return prior === 1 && step.commit === 1 ? { ...step, commit: snapshot } : step
+              },
+              watch(w) {
+                told = w
+                return store.watch(w)
+              },
+              sync() {
+                if (when === 'first peer while stopping') {
+                  store.sync()
+                  throw new Error('failure after confirmation')
+                }
+              },
+            },
+            outside: {
+              peer: (_, event) => {
+                sent.push(event.n)
+                if (sent.length === 1 && when !== 'timer cancellation') lose()
+              },
+              defect: (d) => defects.push(d.message),
+            },
+            watch: { dropped: (c) => dropped.push(c) },
+          })
+          h.onClose((why) => closed.push(why))
+          let saves
+          h.subscribe(() => {
+            if (saves) return
+            saves = [h.ask('s', 'SAVE').outcome, h.ask('s', 'READ').outcome, h.ask('s', 'SAVE').outcome]
+          })
+          h.start(
+            's',
+            define({
+              data: { n: 0 },
+              answers: {
+                READ: (_, { data }) => data.n,
+                SAVE: (_, { data, tell }) => {
+                  const n = data.n + 1
+                  store.put('n', n)
+                  tell({ peer: 'window' }, { type: 'FIRST', n })
+                  tell({ peer: 'window' }, { type: 'SECOND', n })
+                  return answered(n, { data: { n } })
+                },
+              },
+            }),
+          )
+          if (when !== 'first peer while stopping') {
+            equal(sent, [])
+            store.sync()
+          }
+          equal(h.closed(), true)
+          const replies = await Promise.all(saves)
+          const shown = when === 'timer cancellation' ? kept : 1
+          equal([sent, h.read('s').data.n, dropped], [shown ? [1, 1] : [], shown, [1, snapshot, 2].slice(shown + kept)])
+          equal(
+            replies.map((r) => (r.ok ? r.value : r.failure.kind)),
+            [shown || 'lost', kept || 'lost', 'lost'],
+          )
+          for (const reply of replies.slice(shown + kept)) match(reply.failure.message, /disk gone/)
+          if (when === 'first peer while stopping') match(defects.shift(), /failure after confirmation/)
+          equal([closed.length, defects.length], [1, 1])
+          match(closed[0], /disk gone/)
+          equal(defects[0].includes('steps up to'), shown > kept)
+          if (shown > kept) match(defects[0], /steps up to 1 /)
+        })
+      }
     }
   }
 

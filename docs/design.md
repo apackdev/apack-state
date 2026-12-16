@@ -155,8 +155,13 @@ It is `Kernel.gate` in the contract, with a configuration of its own:
   same step returns a loss retaining only commit 1, the host releases only the retained prefix. The same
   rule applies to successive loss reports and to a read of a commit that was previously confirmed.
   If a peer reports a loss while a step is being published, the host finishes that step and checks
-  the retained prefix again before starting the next one. A dropped step publishes no snapshot,
-  successful reply or peer event.
+  the retained prefix again before starting the next one. This also applies while closing. A dropped
+  step publishes no snapshot, successful reply or peer event.
+- **Confirmation and publication can differ.** Suppose the store confirmed commit 2, but a peer
+  reports a loss to 0 while the first step is leaving. The diagnostic records confirmation through 2
+  and publication through 1. The host replays the confirmation on the original gate with the number
+  of steps that actually left. This keeps a later read waiting even if it shares a commit with that
+  first step. Replay runs no callbacks.
 - **A loss is measured against the last step that left.** The gate keeps that beside what the store said. A stop
   below what the store said and not below any step that left is a stop. What the store says is durable after the
   gate closed lets nothing go, so losing it is no loss of what left.

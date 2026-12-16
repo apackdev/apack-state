@@ -1368,22 +1368,13 @@ export const host = (ports: Ports): Host => {
   const loss = 'the system halted: its store lost what it was built on'
   const lossReason = (input: GateInput): string => (input.kind === 'lost' ? `${loss} (${input.why})` : loss)
   const halt = (why: string): void => shut('lost', why, `lost: ${why}`)
-  let interruptedReads: { before: GateConfig; first: number; end: number } | undefined
 
   // False if a queued loss must decide the rest of this flush, including shutdown.
   const into = (input: GateInput): boolean => {
     const before = gate
-    const stepped = kernel.gate.step(gate, input)
-    gate = stepped.gate
-    let outputs = stepped.outputs
-    if (input.kind === 'lost' && interruptedReads) {
-      // A read sharing the last published watermark left the replayed gate too,
-      // but never left the host. Recover its drop and askers from the original.
-      const { before, first, end } = interruptedReads
-      interruptedReads = undefined
-      const reads = kernel.gate.step(before, input).outputs.slice(first, end)
-      outputs = [...reads, ...outputs]
-    }
+    const lossAtStart = deepestLoss
+    const { gate: next, outputs } = kernel.gate.step(before, input)
+    gate = next
     if (input.kind === 'durable') {
       durable = Math.max(durable, input.upTo)
       if (syncAsk !== undefined && durable >= syncAsk.target) syncAsk = undefined
@@ -1399,23 +1390,12 @@ export const host = (ports: Ports): Host => {
     // Track requested receipts only for the duration of one gate flush. Subscriber
     // inputs run in later turns, even if their promises settle together.
     let receipts: BatchReceipt[] | undefined
-    let publishedThrough: number | undefined
     let published = 0
     let complete = true
     for (const output of outputs) {
       // The gate computed the whole batch before we called the clock or any peer.
-      // Finish each step we start, but recheck before showing the next. On loss
-      // advance the original, immutable gate only through the published prefix.
-      // No callbacks run in this replay. The queued loss drops what remains.
+      // Finish each step we start, but recheck before showing the next.
       if (output.kind === 'go' && leaving[0]!.through > deepestLoss) {
-        gate = before
-        if (publishedThrough !== undefined) {
-          const prefix = kernel.gate.step(before, { kind: 'durable', upTo: publishedThrough })
-          gate = prefix.gate
-          if (prefix.outputs.length > published) {
-            interruptedReads = { before, first: published, end: prefix.outputs.length }
-          }
-        }
         complete = false
         break
       }
@@ -1424,7 +1404,6 @@ export const host = (ports: Ports): Host => {
           shown = output.config
           // Shift the step off `leaving` before notifying subscribers so `leaving.length` reflects still-held steps
           const leftStep = leaving.shift()
-          publishedThrough = leftStep?.through
           published++
           if (!atHeldBound(syncBounds.softHeld)) softCountTripped = false
           const log = output.outputs.find((one) => one.kind === 'log')
@@ -1464,6 +1443,21 @@ export const host = (ports: Ports): Host => {
           if (closed === undefined) halt(lossReason(input))
           break
       }
+      // A loss reported by a peer supersedes an ordinary close, even if
+      // the next output is a drop or this was the very last step.
+      if (output.kind === 'go' && input.kind === 'stop' && deepestLoss < lossAtStart) {
+        complete = false
+        break
+      }
+    }
+    if (!complete) {
+      // Replay only the prefix that left, preserving the original confirmation.
+      // No callbacks run in this replay. The queued loss decides the rest.
+      const upTo = input.kind === 'durable' ? input.upTo : input.kind === 'committed' ? undefined : input.durable
+      gate =
+        upTo === undefined
+          ? before
+          : kernel.gate.step(before, { kind: 'durable', upTo, interruptedAfter: published }).gate
     }
     if (receipts) {
       for (const { ref, delivery } of receipts) delivery.batchEnd = same(ref, kernel.read(shown, ref))

@@ -1155,8 +1155,12 @@ export type GateInput =
       readonly outputs: readonly Output[]
       readonly asked?: string
     }
-  /** The store is durable up to this commit. */
-  | { readonly kind: 'durable'; readonly upTo: number }
+  /**
+   * The store confirmed this commit. When a loss interrupted publication, replay the confirmation
+   * with the exact number of steps that left, then give the gate the loss. Several steps can share
+   * one commit, so the last commit published cannot identify the prefix by itself.
+   */
+  | { readonly kind: 'durable'; readonly upTo: number; readonly interruptedAfter?: number }
   /** The store kept the commits up to `durable` and lost every one after. */
   | { readonly kind: 'lost'; readonly durable: number; readonly why: string }
   /** The system is stopping, with the store durable up to `durable`. */
