@@ -31,6 +31,7 @@ import {
   inject,
   onScopeDispose,
   shallowRef,
+  toRaw,
   toValue,
   watch,
   watchEffect,
@@ -42,7 +43,16 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { address, sendRun, shownRun, type ChildOf, type Handle, type Shown, type System } from '../runtime/index.ts'
+import {
+  address,
+  forBinding,
+  sendRun,
+  shownRun,
+  type ChildOf,
+  type Handle,
+  type Shown,
+  type System,
+} from '../runtime/index.ts'
 
 const SYSTEM: InjectionKey<System> = Symbol.for('@apackdev/state/vue/system')
 
@@ -122,77 +132,60 @@ const rawOf = (value: object): object | undefined => {
   return undefined
 }
 
-/** Iterative cycle-safe check for whether an event payload contains any mirror proxy (never invokes getters). */
-const hasMirror = (root: unknown): boolean => {
-  if (root === null || typeof root !== 'object') return false
-  if (rawOf(root) !== undefined) return true
-  const seen = new Set<object>()
-  const stack: object[] = [root]
-  while (stack.length > 0) {
-    const cur = stack.pop()!
-    if (seen.has(cur)) continue
-    seen.add(cur)
-    if (rawOf(cur) !== undefined) return true
-    if (!Array.isArray(cur) && !isPlainObject(cur)) continue
-    for (const key of Reflect.ownKeys(cur)) {
-      const desc = Object.getOwnPropertyDescriptor(cur, key)
-      if (desc === undefined || !('value' in desc)) continue
-      const child: unknown = desc.value
-      if (child !== null && typeof child === 'object' && !seen.has(child)) stack.push(child)
-    }
-  }
-  return false
-}
-
 /**
- * Replaces any mirror proxy anywhere inside a plain event payload with its current frozen kernel object.
- * Iterative and cycle-safe; preserves accessor descriptors verbatim without invoking getters so the kernel's own
- * getter refusal still fires.
+ * Replace mirrors by their frozen snapshots, copying only containers on a path to a mirror. A field sent next to
+ * its containing snapshot must still be the very same field. Follow reverse edges so all paths through a shared
+ * container are copied together, even in a cyclic payload (which the kernel will refuse).
  */
 const unwrap = (root: unknown): unknown => {
-  if (!hasMirror(root)) return root
+  if (root === null || typeof root !== 'object') return root
+  const parents = new Map<object, object[]>([[root, []]])
   const copies = new Map<object, object>()
-  const queue: object[] = []
-
-  const mapped = (value: unknown): unknown => {
-    if (value === null || typeof value !== 'object') return value
+  for (const value of parents.keys()) {
     const raw = rawOf(value)
-    if (raw !== undefined) return raw
-    const existing = copies.get(value)
-    if (existing !== undefined) return existing
-    if (!Array.isArray(value) && !isPlainObject(value)) return value
-    let dst: object
-    if (Array.isArray(value)) {
-      const arr: unknown[] = []
-      arr.length = value.length
-      const proto: unknown = Object.getPrototypeOf(value)
-      if (proto !== Array.prototype) Object.setPrototypeOf(arr, proto as object | null)
-      dst = arr
-    } else {
-      dst = Object.create(Object.getPrototypeOf(value) as object | null) as object
+    if (raw !== undefined) {
+      copies.set(value, raw)
+      continue
     }
-    copies.set(value, dst)
-    queue.push(value)
-    return dst
+    if (!Array.isArray(value) && !isPlainObject(value)) continue
+    for (const key of Reflect.ownKeys(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, key)
+      if (desc === undefined || !('value' in desc)) continue
+      const child: unknown = desc.value
+      if (child === null || typeof child !== 'object') continue
+      const incoming = parents.get(child)
+      if (incoming === undefined) parents.set(child, [value])
+      else incoming.push(value)
+    }
   }
 
-  const result = mapped(root)
-  for (let i = 0; i < queue.length; i++) {
-    const src = queue[i]!
+  const changed: object[] = []
+  for (const child of copies.keys()) {
+    for (const parent of parents.get(child)!) {
+      if (copies.has(parent)) continue
+      const proto = Object.getPrototypeOf(parent) as object | null
+      if (Array.isArray(parent)) {
+        const copy: unknown[] = []
+        copy.length = parent.length
+        copies.set(parent, Object.setPrototypeOf(copy, proto))
+      } else {
+        copies.set(parent, Object.create(proto) as object)
+      }
+      changed.push(parent)
+    }
+  }
+  for (const src of changed) {
     const dst = copies.get(src)!
     const isArr = Array.isArray(src)
     for (const key of Reflect.ownKeys(src)) {
       if (isArr && key === 'length') continue
       const desc = Object.getOwnPropertyDescriptor(src, key)
       if (desc === undefined) continue
-      if ('value' in desc) {
-        Object.defineProperty(dst, key, { ...desc, value: mapped(desc.value) })
-      } else {
-        Object.defineProperty(dst, key, desc)
-      }
+      if ('value' in desc) desc.value = copies.get(desc.value) ?? desc.value
+      Object.defineProperty(dst, key, desc)
     }
   }
-  return result
+  return copies.get(root) ?? root
 }
 
 interface EachTracker {
@@ -569,7 +562,7 @@ const reading = (
     found = { ref, box: shallowRef<Value | undefined>(mirror?.view), mirror, readers: new Set() }
     all.at.set(ref, found)
   }
-  reader.run = liveRun
+  if (liveRun !== undefined) reader.run = liveRun
   found.readers.add(reader)
   const mine = all
   let finished = false
@@ -701,6 +694,9 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     // (or last shown run while stopped / after dispose) while tracking zero Vue refs and leaking nothing into any
     // active caller `EffectScope`.
     const resolved = computed(() => toValue(source).ref)
+    // A source can return to an address while its replacement is still behind the durability gate.
+    // Remember run numbers for this reader only, without keeping inactive boxes or snapshots alive.
+    const previousRuns = new Map<string, number>()
     let currentReader: Reader = { run: undefined }
     let currentRef = ''
     const boxRef = shallowRef<{ readonly box: ShallowRef<Value | undefined> } | undefined>(undefined)
@@ -724,7 +720,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
           return
         }
         if (currentDone !== undefined && currentRef === target) return
-        const nextReader: Reader = { run: undefined }
+        const nextReader: Reader = { run: previousRuns.get(target) }
         const next = reading(system, target, nextReader)
         // Re-check `source` after `reading()` (skipping `peekRef()` if `reading()` already disposed us) so a
         // redirect or a throwing/self-disposing getter never leaks `nextReader` or `system.subscribe`.
@@ -752,6 +748,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
           return
         }
         const prevDone = currentDone
+        if (currentReader.run !== undefined) previousRuns.set(currentRef, currentReader.run)
         hasTarget = true
         currentRef = target
         currentReader = nextReader
@@ -774,6 +771,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     } else {
       onScopeDispose(() => {
         disposed = true
+        previousRuns.clear()
         const hadTarget = currentDone !== undefined
         const finish = currentDone
         currentDone = undefined
@@ -815,7 +813,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
 
   return {
     /** Gives an app the system its components read. */
-    provide: (app: App, system: System): void => void app.provide(SYSTEM, system),
+    provide: (app: App, system: System): void => void app.provide(SYSTEM, forBinding(toRaw(system))),
     useState,
   }
 }

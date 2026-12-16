@@ -469,7 +469,10 @@ export const noPublicRunSurface = [
 ]
 
 // holds: package.transact-wraps-step
+const legacyOptions = { name: 'editor', transact: <T>(run: () => T): T => run() }
 export const volatileOption = [
+  // @ts-expect-error a shared options object must not silently lose rollback
+  system(legacyOptions),
   system({ volatile: (run) => run() }),
   system({
     // @ts-expect-error `volatile` is called unbound

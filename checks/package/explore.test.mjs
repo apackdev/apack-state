@@ -1101,3 +1101,24 @@ test('callbacks are invoked unbound (this === undefined), async post-conditions/
   })
   strictEqual(observed.complete, true)
 })
+
+// holds: package.explore-one-system
+test('unexpected defects during a postcondition fail exploration', async () => {
+  const result = await explore(({ system }) => {
+    const h = system.start(
+      's',
+      state()({
+        answers: {
+          READ: () => {
+            throw new Error('reader failed')
+          },
+        },
+      }),
+    )
+    return async () => {
+      await system.ask(h, 'READ')
+    }
+  })
+  strictEqual(result.complete, false, 'the failing reader was reported as a pass')
+  ok(result.failure.error.message.includes('reader failed'))
+})

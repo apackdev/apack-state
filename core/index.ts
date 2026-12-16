@@ -834,7 +834,9 @@ const argsOf = (
   if (args === undefined) return { input: undefined }
   try {
     const input = args(visible(r, level.node.depth))
-    if (thenable(input)) throw new Refused(`the args of ${what} is synchronous, and gives what could be awaited`)
+    // Preserve the synchronous-args diagnostic without running a getter before the plain data check.
+    if (input != null && typeof Object.getOwnPropertyDescriptor(input, 'then')?.value === 'function')
+      throw new Refused(`the args of ${what} is synchronous, and gives what could be awaited`)
     freeze(input, 'args')
     return { input }
   } catch (error) {

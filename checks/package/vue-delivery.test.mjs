@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { setImmediate as nextTurn } from 'node:timers/promises'
+import { state, system } from '../../package/index.ts'
+import { manualClock } from '../../package/testing.ts'
+import { vueBinding } from '../../package/vue.ts'
+import { useRouteSync } from '../../package/vue-router.ts'
+import { createRouter, createMemoryHistory } from 'vue-router'
+import { createApp, effectScope, reactive, shallowReactive, ref } from 'vue'
+
+function mount(t, sys, source) {
+  const app = createApp({ render: () => null })
+  const { provide, useState } = vueBinding()
+  provide(app, sys)
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  return scope.run(() => app.runWithContext(() => useState(source)))
+}
+
+async function routed(t, readState) {
+  const sys = system()
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/:id', component: { render: () => null } }],
+  })
+  const h = sys.start(
+    's',
+    state()({
+      data: { id: 'home' },
+      on: { SYNC: (e) => ({ data: { id: e.id.replace('expired', 'safe') } }) },
+    }),
+  )
+  const bound = mount(t, sys, h)
+  await router.push('/home')
+  const stop = useRouteSync(router, bound, {
+    readState,
+    readRoute: (r) => ({ id: r.params.id }),
+    toEvent: (x) => ({ type: 'SYNC', id: x.id }),
+    toLocation: (x) => '/' + x.id,
+  })
+  t.after(() => {
+    stop()
+    sys.close()
+  })
+  return { router, bound, stop }
+}
+
+// holds: package.vue-router-sync
+test('router terminates a cycle between guard redirects and normalizations', async (t) => {
+  const { router, bound, stop } = await routed(t, (v) => ({ id: v.data.id }))
+  const seen = []
+  router.beforeEach((to) => {
+    seen.push(to.path)
+    // Terminate the runaway case ourselves so the test runner can return.
+    if (seen.length > 18) {
+      stop()
+      return false
+    }
+    if (to.path === '/safe1') return '/expired2'
+    if (to.path === '/safe2') return '/expired1'
+  })
+  await router.push('/expired1')
+  await nextTurn()
+  assert.deepEqual(seen, ['/expired1', '/safe1', '/expired2'])
+  await router.push('/independent')
+  await nextTurn()
+  assert.equal(router.currentRoute.value.path, '/independent')
+  assert.equal(bound.state.value.data.id, 'independent')
+})
+
+// holds: package.vue-router-sync
+test('a delayed normalization after a guard redirect cannot keep launching new navigations', async (t) => {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/:id', component: { render: () => null } }],
+  })
+  await router.push('/home')
+  const id = ref('home')
+  let drafts = 0
+  const stop = useRouteSync(
+    router,
+    {
+      state: id,
+      send: async (next) => {
+        await Promise.resolve()
+        id.value = next === 'other' ? 'draft' + ++drafts : next
+      },
+    },
+    {
+      readState: (x) => x,
+      readRoute: (r) => r.params.id,
+      toEvent: (x) => x,
+      toLocation: (x) => '/' + x,
+    },
+  )
+  t.after(stop)
+  router.beforeEach((to) => {
+    if (drafts > 8) {
+      stop()
+      return false
+    }
+    if (to.path.startsWith('/draft')) return '/other'
+  })
+  await router.push('/other')
+  await nextTurn()
+  assert.ok(drafts >= 1 && drafts <= 3, 'a delayed change gets at most one recovery and correction')
+  await router.push('/independent')
+  await nextTurn()
+  assert.equal(id.value, 'independent')
+})
+
+// holds: package.vue-router-sync
+test('a flat data projection follows field changes', async (t) => {
+  const { router, bound } = await routed(t, (v) => v.data)
+  await bound.send({ type: 'SYNC', id: 'foo' })
+  await nextTurn()
+  assert.equal(bound.state.value.data.id, 'foo')
+  assert.equal(router.currentRoute.value.path, '/foo')
+})
+
+function manualStore() {
+  let commit = 0,
+    durable = 0,
+    watcher
+  const store = {
+    watermark: true,
+    committed: () => commit,
+    durable: () => durable,
+    step: (run) => {
+      run((handler) => handler())
+      return { kind: 'committed', commit: ++commit }
+    },
+    watch: (told) => {
+      watcher = told
+      return () => {}
+    },
+    sync: () => {},
+  }
+  return {
+    store,
+    flush: (to = commit) => {
+      durable = to
+      watcher.durable(to)
+    },
+  }
+}
+
+for (const [mode, wrap] of [
+  ['Vue proxy', reactive],
+  ['shallow Vue proxy', shallowReactive],
+  ['a forwarded system', (sys) => ({ ...sys })],
+  ['A → B → A', (sys) => sys],
+]) {
+  // holds: step.named-run
+  test('an unseen restart ignores a stale click with ' + mode, async (t) => {
+    const { store, flush } = manualStore()
+    const sys = system({ store, clock: manualClock() })
+    t.after(() => sys.close())
+    const def = state()({ data: { n: 0 }, on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) } })
+    const a = sys.start('a', def)
+    const b = sys.start('b', def)
+    flush()
+    const target = ref(a)
+    const bound = mount(t, wrap(sys), target)
+    assert.equal(bound.state.value.data.n, 0)
+    const stopped = sys.stop(a)
+    flush()
+    await stopped
+    sys.start('a', def)
+    if (mode === 'A → B → A') {
+      target.value = b
+      assert.equal(bound.state.value.data.n, 0)
+      target.value = a
+    }
+    assert.equal(bound.state.value, undefined)
+    const sent = bound.send({ type: 'INC' })
+    flush()
+    await sent
+    assert.equal(sys.read(a).data.n, 0, 'the click reached a run the component never saw')
+  })
+}
+
+// holds: package.binding-per-field
+test('event unwrapping preserves shared plain values', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  let received
+  const h = sys.start(
+    's',
+    state()({
+      data: { obj: { n: 1 } },
+      on: {
+        SAVE: (e) => {
+          received = e
+        },
+      },
+    }),
+  )
+  const bound = mount(t, sys, h)
+  const snapshot = bound.state.value
+  const obj = snapshot.data.obj
+  const shared = { snapshot, obj }
+  const untouched = { obj }
+  await bound.send({ type: 'SAVE', snapshot, obj, branches: [shared, shared], untouched })
+  assert.equal(received.obj, received.snapshot.data.obj)
+  assert.equal(received.obj, obj)
+  assert.equal(received.branches[0], received.branches[1])
+  assert.equal(received.branches[0].snapshot, received.snapshot)
+  assert.equal(received.branches[0].obj, obj)
+  assert.equal(received.untouched, untouched)
+  assert.equal(shared.snapshot, snapshot)
+})
+
+// holds: step.named-run
+test('a wrapper that conceals runtime identity cannot fall back to sending by address', (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start('a', state()({ data: { n: 0 } }))
+  const wrapped = { ...sys, read: (h) => sys.read(h), send: (h, e) => sys.send(h, e) }
+  assert.throws(() => mount(t, wrapped, h), /system/i)
+})

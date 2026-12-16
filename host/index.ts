@@ -691,6 +691,9 @@ export const host = (ports: Ports): Host => {
   let softTimeTripped = false
   let softCountTripped = false
   let stopping = false
+  // One soft budget for all durability waits during a system stop. Time spent solely on cleanup is free.
+  let stopRemaining = syncBounds.softMs
+  let stopWaitingSince: number | undefined
   /** What each piece of work reported since the last frame, in the order the first of each was reported. */
   const batches = new Map<number, unknown[]>()
   /** Whether a frame has been asked for and has not yet come. */
@@ -774,7 +777,7 @@ export const host = (ports: Ports): Host => {
     if (!store.watermark || closed !== undefined || syncAsk !== undefined || leaving.length === 0) return
     const target = wantedSyncTarget(forceAll)
     if (target === undefined || target <= durable) return
-    if (store.sync === undefined) return
+    if (stopping) stopWaitingSince = clock.now()
     const mine = { target }
     syncAsk = mine
     const onHardTimeout = (): void => {
@@ -784,7 +787,7 @@ export const host = (ports: Ports): Host => {
       stopBySync(msg, msg)
     }
     let softFired = false
-    cancelSyncTimer = clock.after(syncBounds.softMs, () =>
+    cancelSyncTimer = clock.after(stopping ? stopRemaining : syncBounds.softMs, () =>
       turn(() => {
         if (softFired || closed !== undefined || syncAsk !== mine) return
         softFired = true
@@ -808,6 +811,8 @@ export const host = (ports: Ports): Host => {
         }
       }),
     )
+    // A watcher-only store still owes the same notification within the same bounds.
+    if (store.sync === undefined) return
     let gave: unknown
     try {
       gave = store.sync(target)
@@ -1327,6 +1332,10 @@ export const host = (ports: Ports): Host => {
     if (input.kind === 'durable') {
       durable = Math.max(durable, input.upTo)
       if (syncAsk !== undefined && durable >= syncAsk.target) {
+        if (stopWaitingSince !== undefined) {
+          stopRemaining = Math.max(0, stopRemaining - Math.max(0, clock.now() - stopWaitingSince))
+          stopWaitingSince = undefined
+        }
         syncAsk = undefined
         clearSyncTimers()
         softTimeTripped = false
@@ -1622,7 +1631,11 @@ export const host = (ports: Ports): Host => {
       send(input)
     },
     stop: (ref) => {
-      if (ref === undefined && closed === undefined) stopping = true
+      if (ref === undefined && closed === undefined && !stopping) {
+        stopping = true
+        stopRemaining = syncBounds.softMs
+        stopWaitingSince = syncAsk === undefined ? undefined : clock.now()
+      }
       const waited = waitFor(stops, ref ?? '', ref === undefined ? { kind: 'stop' } : { kind: 'stop', ref })
       if (ref === undefined && closed === undefined && softTimeTripped) {
         turn(() => {

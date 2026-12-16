@@ -1131,7 +1131,7 @@ interface Phases<
   readonly done: (
     this: void,
     outcome: Outcome<NoInfer<Out>>,
-    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: NoInfer<Handed<In>> },
+    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: NoInfer<Read<Handed<In>>> },
   ) => Res
 }
 
@@ -1152,7 +1152,7 @@ interface DirectPhases<
   readonly done: (
     this: void,
     outcome: Outcome<NoInfer<Out>>,
-    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: ArgsOf<Q> },
+    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: Read<ArgsOf<Q>> },
   ) => Res
 }
 
@@ -2274,6 +2274,8 @@ export type Typed<R, H extends string, S, E extends AnyEvent, A extends Asks, I 
     ) => NamedTable<Readonly<Record<string, Built<'follow'>>>, Names>
     /** A state has no `setup`: what it does as it is entered is its `entered`, and what it holds outside its `holds`. */
     readonly setup?: Refused<NoSetup>
+    /** A short hold runs when the state is entered and supplies its own cleanup. */
+    readonly effect?: Refused<'a state has no effect: what it holds outside is given by its holds'>
     /** A state has no `invariants`: invariants were removed from the door. */
     readonly invariants?: Refused<NoInvariants>
     /**

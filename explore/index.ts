@@ -331,28 +331,35 @@ const buildScenario =
         }
       }
 
-      const unexpectedFaults = faults.filter((f) => expectsFault?.(f.error, f.what) !== true)
-      if (unexpectedFaults.length > 0) {
-        const first = unexpectedFaults[0]!
-        throw new Error(
-          `unexpected fault in ${first.what}: ${errorText(first.error)}`,
-          first.error !== undefined ? { cause: first.error } : undefined,
-        )
-      }
+      const checkReports = (fromFault: number, fromDefect: number): void => {
+        const unexpectedFaults = faults.slice(fromFault).filter((f) => expectsFault?.(f.error, f.what) !== true)
+        if (unexpectedFaults.length > 0) {
+          const first = unexpectedFaults[0]!
+          throw new Error(
+            `unexpected fault in ${first.what}: ${errorText(first.error)}`,
+            first.error !== undefined ? { cause: first.error } : undefined,
+          )
+        }
 
-      const unexpectedDefects = defects.filter((d) => expects?.(d) !== true)
-      if (unexpectedDefects.length > 0) {
-        const first = unexpectedDefects[0]!
-        const lines = unexpectedDefects.map((d) => (d.ref === undefined ? d.message : `[${d.ref}] ${d.message}`))
-        throw new Error(
-          unexpectedDefects.length === 1
-            ? `unexpected defect: ${lines[0]}`
-            : `unexpected defects (${unexpectedDefects.length}): ${lines.join('; ')}`,
-          first.error !== undefined ? { cause: first.error } : undefined,
-        )
+        const unexpectedDefects = defects.slice(fromDefect).filter((d) => expects?.(d) !== true)
+        if (unexpectedDefects.length > 0) {
+          const first = unexpectedDefects[0]!
+          const lines = unexpectedDefects.map((d) => (d.ref === undefined ? d.message : `[${d.ref}] ${d.message}`))
+          throw new Error(
+            unexpectedDefects.length === 1
+              ? `unexpected defect: ${lines[0]}`
+              : `unexpected defects (${unexpectedDefects.length}): ${lines.join('; ')}`,
+            first.error !== undefined ? { cause: first.error } : undefined,
+          )
+        }
       }
-
-      if (after !== undefined) await after()
+      checkReports(0, 0)
+      if (after !== undefined) {
+        const beforeFaults = faults.length
+        const beforeDefects = defects.length
+        await after()
+        checkReports(beforeFaults, beforeDefects)
+      }
     }
   }
 

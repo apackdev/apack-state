@@ -50,35 +50,36 @@ const adopt = (
   onRejected: (error: unknown) => void,
   seen: Set<unknown> = new Set([target]),
 ): void => {
-  let done = false
-  const resolve = (value: unknown): void => {
-    if (done) return
-    done = true
-    if (seen.has(value)) {
-      onRejected(new TypeError('Chaining cycle detected'))
-      return
-    }
-    const next = inspectThenable(value)
-    if (next.kind === 'threw') {
-      onRejected(next.error)
-      return
-    }
-    if (next.kind === 'then') {
+  // Follow synchronous resolutions in this loop. A later resolution resumes on its own stack.
+  let current: Extract<Inspected, { kind: 'then' }> = { kind: 'then', target, fn: thenFn }
+  for (;;) {
+    let calling = true
+    let done = false
+    let pending: typeof current | undefined
+    const resolve = (value: unknown): void => {
+      if (done) return
+      done = true
+      if (seen.has(value)) return onRejected(new TypeError('Chaining cycle detected'))
+      const next = inspectThenable(value)
+      if (next.kind === 'threw') return onRejected(next.error)
+      if (next.kind === 'value') return onFulfilled(next.value)
       seen.add(next.target)
-      adopt(next.target, next.fn, onFulfilled, onRejected, seen)
-      return
+      if (calling) pending = next
+      else adopt(next.target, next.fn, onFulfilled, onRejected, seen)
     }
-    onFulfilled(next.value)
-  }
-  const reject = (error: unknown): void => {
-    if (done) return
-    done = true
-    onRejected(error)
-  }
-  try {
-    thenFn.call(target, resolve, reject)
-  } catch (error) {
-    reject(error)
+    const reject = (error: unknown): void => {
+      if (done) return
+      done = true
+      onRejected(error)
+    }
+    try {
+      current.fn.call(current.target, resolve, reject)
+    } catch (error) {
+      reject(error)
+    }
+    calling = false
+    if (pending === undefined) return
+    current = pending
   }
 }
 

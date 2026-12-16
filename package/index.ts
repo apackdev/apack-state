@@ -1,7 +1,14 @@
 // What a program imports: the door it writes states through, and the system that runs them.
 import { core } from '../core/index.ts'
 import type { Net, NetArgsDeclared } from '../door/index.ts'
-import { runtime, type Clock, type Defect, type Options as RuntimeOptions, type System } from '../runtime/index.ts'
+import {
+  checkTransactionOption,
+  runtime,
+  type Clock,
+  type Defect,
+  type Options as RuntimeOptions,
+  type System,
+} from '../runtime/index.ts'
 
 export {
   defined,
@@ -185,6 +192,7 @@ export const system: <N extends Net = never>(this: NetArgsDeclared<N>, options?:
 >(
   options: Options = {},
 ): System<N> => {
+  checkTransactionOption(options)
   const {
     calls: _calls,
     onDefect: givenDefect,

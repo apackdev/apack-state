@@ -178,6 +178,8 @@ export interface Defect {
 }
 
 export interface Options {
+  /** Removed. Use `volatile` for the nested transaction wrapper or supply a `store`. */
+  readonly transact?: never
   /** What this system is called where its steps tie to another's. */
   readonly name?: string
   /** The store its steps commit to. One that says how far it is durable holds each step back until it is. */
@@ -498,6 +500,15 @@ interface RunOps {
 
 const runOps = new WeakMap<object, RunOps>()
 
+/** A forwarded system may wrap its subscription or either operation. Register it once at the binding boundary. */
+export const forBinding = (system: System): System => {
+  const ops = runOps.get(system) ?? runOps.get(system.read) ?? runOps.get(system.send)
+  if (ops === undefined)
+    throw new Error('Vue bindings require a runtime system or a wrapper retaining its read or send function')
+  runOps.set(system, ops)
+  return system
+}
+
 /** Internal to package bindings: the run last published at `of.ref`, or `undefined` while nothing is shown. */
 export const shownRun = (system: object, of: { readonly ref: string }): number | undefined =>
   runOps.get(system)?.run(of.ref)
@@ -509,10 +520,16 @@ export const sendRun = (system: object, to: { readonly ref: string }, event: Any
   return ops.send(to.ref, event, run)
 }
 
+// Check before copying options, including non-enumerable or inherited legacy hooks.
+export const checkTransactionOption = (options: object): void => {
+  if ('transact' in options) throw new TypeError('Options.transact was removed. Use volatile or provide a store.')
+}
+
 /** Makes `system` for a kernel. */
 export const runtime =
   (kernel: Kernel) =>
   <N extends Net = never>(options: Options): System<N> => {
+    checkTransactionOption(options)
     const peers = new Map<string, Peer>()
     /** Each port that is attached, with how many times: it is told once, and parted when each has been taken back. */
     const attached = new Map<Port, number>()
@@ -844,10 +861,13 @@ export const runtime =
       closed: h.closed,
       onClose: h.onClose,
     }
-    runOps.set(made, {
+    const ops: RunOps = {
       run: h.run,
       send: (to, event, run) =>
         unnamed(to, () => `sent ${typeOf(event)}`) ? Promise.resolve() : h.send(to, event, undefined, run),
-    })
+    }
+    runOps.set(made, ops)
+    runOps.set(made.read, ops)
+    runOps.set(made.send, ops)
     return made
   }

@@ -51,7 +51,8 @@ export interface RouteSyncSpec<V, E, Slice, Route, To> {
   readonly onError?: (this: void, error: unknown) => void
 }
 
-type AbortPolicy = 'apply' | 'apply-no-normalize' | 'stop'
+type ApplyPolicy = 'apply' | 'apply-no-normalize' | 'apply-once'
+type AbortPolicy = ApplyPolicy | 'stop'
 
 const isPlain = (value: unknown): value is Record<string, unknown> => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
@@ -63,6 +64,19 @@ const sameArray = (a: readonly unknown[], b: readonly unknown[]): boolean => {
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false
   return true
+}
+
+/** Read projected fields in the watcher and retain their values independently of a live mirror's identity. */
+const shallowSnapshot = <T>(value: T): T => {
+  if (Array.isArray(value)) return value.slice() as T
+  if (!isPlain(value)) return value
+  const copy = { ...value } as Record<string, unknown>
+  if (Object.getPrototypeOf(value) === null) Object.setPrototypeOf(copy, null)
+  for (const key of Object.keys(copy)) {
+    const field = copy[key]
+    if (Array.isArray(field)) copy[key] = field.slice()
+  }
+  return copy as T
 }
 
 /** Shallow equivalence relation over primitives, flat arrays, and flat plain objects (with 1-level array fields). */
@@ -117,7 +131,9 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
 ): () => void {
   const scope = getCurrentScope()
   if (scope !== undefined && !scope.active) return () => {}
-  const { readRoute, readState, equal, toEvent, toLocation, mode, onError } = spec
+  const { readRoute: projectRoute, readState: projectState, equal, toEvent, toLocation, mode, onError } = spec
+  const readRoute = equal === undefined ? (route: Route) => shallowSnapshot(projectRoute(route)) : projectRoute
+  const readState = equal === undefined ? (value: V) => shallowSnapshot(projectState(value)) : projectState
   const same = equal ?? shallowEqual
   let active = true
   let pendingNav: { readonly target: Slice; readonly onAbort: AbortPolicy; readonly startRoute: Route } | undefined
@@ -160,8 +176,8 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     if (!same(actual, current)) {
       const from = redirectedFromOf(actualRoute)
       const ownOutcome = !routeChanged || (from !== undefined && same(readRoute(from), slice))
-      if (!ownOutcome) applyRoute(actual, true)
-      else if (onAbort !== 'stop') applyRoute(actual, onAbort === 'apply')
+      if (!ownOutcome) applyRoute(actual)
+      else if (onAbort !== 'stop') applyRoute(actual, onAbort)
     }
   }
 
@@ -201,7 +217,13 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     }
   }
 
-  const finishRouteSend = (token: object, next: Slice, beforeRaw: unknown, allowNormalize: boolean): void => {
+  const finishRouteSend = (
+    token: object,
+    next: Slice,
+    beforeRaw: unknown,
+    policy: ApplyPolicy,
+    sentRaw: unknown,
+  ): void => {
     if (pendingSend !== token) return
     pendingSend = undefined
     const afterValue = bound.state.value
@@ -213,25 +235,29 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     lastStateSlice = after
     // - Accepted `next` (`same(after, next)`): nothing to reconcile.
     // - Ignored/refused/stopped (`Object.is(afterRaw, beforeRaw)`): do not fight the router.
-    // - Normalized or superseded by a concurrent state commit (`!same(after, next)` with `!Object.is(afterRaw, beforeRaw)`):
-    //   reconcile the URL directly (defaulting to `'replace'` when `allowNormalize` is true; if `allowNormalize` is
-    //   false after an aborted normalization, still drive the router when state moved to a new slice away from
-    //   `prevStateSlice` so a user-initiated move behind a watermark is never swallowed).
+    // - Normalized or superseded by a concurrent state commit: reconcile the URL directly.
     if (!same(after, next) && !Object.is(afterRaw, beforeRaw)) {
       const routeSlice = readRoute(router.currentRoute.value)
       // Do not overwrite `lastRouteSlice` or clobber a newer same-tick external route change waiting for `stopRoute`.
       if (!same(routeSlice, lastRouteSlice)) return
       if (!same(after, routeSlice)) {
-        if (allowNormalize) {
-          void syncToRouter(after, mode?.(after, routeSlice, afterValue) !== 'push', 'apply-no-normalize')
-        } else if (!same(after, prevStateSlice)) {
-          void syncToRouter(after, mode?.(after, routeSlice, afterValue) === 'replace', 'apply')
+        if (policy !== 'apply-no-normalize') {
+          void syncToRouter(
+            after,
+            mode?.(after, routeSlice, afterValue) !== 'push',
+            policy === 'apply-once' ? 'stop' : 'apply-no-normalize',
+          )
+        } else if (!Object.is(sentRaw, afterRaw) && !same(after, prevStateSlice)) {
+          // A guard redirected our correction. A new value already produced by that send is another
+          // normalization, never a user move. A later commit could be a user move behind a watermark.
+          // Allow one such navigation and a final correction, without opening another retry cycle.
+          void syncToRouter(after, mode?.(after, routeSlice, afterValue) === 'replace', 'apply-once')
         }
       }
     }
   }
 
-  const applyRoute = (next: Slice, allowNormalize = true): void => {
+  const applyRoute = (next: Slice, policy: ApplyPolicy = 'apply'): void => {
     if (!active) return
     const beforeRaw = toRaw(bound.state.value)
     // Clear any earlier in-flight send before calling `toEvent(next)` so a synchronous throw from `toEvent`
@@ -252,21 +278,22 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     } catch (error) {
       if (pendingSend !== token) return
       pendingSend = undefined
-      handleSendFailure(error, allowNormalize)
+      handleSendFailure(error, policy !== 'apply-no-normalize')
       return
     }
+    const sentRaw = pendingSend === token && policy === 'apply-no-normalize' ? toRaw(bound.state.value) : undefined
     if (isPromiseLike(sent)) {
       void sent.then(
-        () => finishRouteSend(token, next, beforeRaw, allowNormalize),
+        () => finishRouteSend(token, next, beforeRaw, policy, sentRaw),
         (error: unknown) => {
           if (pendingSend !== token) return
           pendingSend = undefined
-          handleSendFailure(error, allowNormalize)
+          handleSendFailure(error, policy !== 'apply-no-normalize')
         },
       )
       return
     }
-    finishRouteSend(token, next, beforeRaw, allowNormalize)
+    finishRouteSend(token, next, beforeRaw, policy, sentRaw)
   }
 
   // 1. State -> route.
@@ -321,7 +348,7 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
         const from = redirectedFromOf(route)
         if (from !== undefined && same(readRoute(from), nav.target)) {
           if (nav.onAbort === 'stop') return
-          applyRoute(next, false)
+          applyRoute(next, nav.onAbort)
           return
         }
       }
