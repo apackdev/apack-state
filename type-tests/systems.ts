@@ -309,121 +309,50 @@ export const loudDefects = [
 ]
 
 declare const someStore: Store
+const harness = {
+  store: someStore,
+  put: () => {},
+  get: () => undefined,
+  sync: () => {},
+  drain: () => {},
+  crash: () => 0,
+  crashBetweenHandlers: () => {},
+  loseTail: () => {},
+  close: () => {},
+}
+function needsReceiver(this: Bound) {
+  void this.n
+}
+function readsReceiver(this: Bound) {
+  return this.n
+}
+
 // holds: package.called-unbound
 export const storeChecksUnbound = [
-  checkStore({
-    create: () => ({
-      store: someStore,
-      put: () => {},
-      get: () => undefined,
-      sync: () => {},
-      drain: () => {},
-      crash: () => 0,
-      crashBetweenHandlers: () => {},
-      loseTail: () => {},
-      close: () => {},
-    }),
-  }),
+  checkStore({ create: () => harness }),
   checkStore({
     // @ts-expect-error `create` is called unbound
     create(this: Bound) {
       void this.n
-      return { store: someStore, put: () => {}, get: () => undefined, sync: () => {} }
+      return harness
     },
   }),
-  checkStore({
-    // @ts-expect-error `put` is called unbound
-    create: () => ({
-      store: someStore,
-      put(this: Bound) {
-        void this.n
-      },
-      get: () => undefined,
-      sync: () => {},
-    }),
-  }),
-  checkStore({
-    // @ts-expect-error `get` is called unbound
-    create: () => ({
-      store: someStore,
-      put: () => {},
-      get(this: Bound) {
-        return this.n
-      },
-      sync: () => {},
-    }),
-  }),
-  checkStore({
-    // @ts-expect-error `sync` is called unbound
-    create: () => ({
-      store: someStore,
-      put: () => {},
-      get: () => undefined,
-      sync(this: Bound) {
-        void this.n
-      },
-    }),
-  }),
-  checkStore({
-    // @ts-expect-error `drain` is called unbound
-    create: () => ({
-      store: someStore,
-      put: () => {},
-      get: () => undefined,
-      sync: () => {},
-      drain(this: Bound) {
-        void this.n
-      },
-    }),
-  }),
-  checkStore({
-    // @ts-expect-error `crash` is called unbound
-    create: () => ({
-      store: someStore,
-      put: () => {},
-      get: () => undefined,
-      sync: () => {},
-      crash(this: Bound) {
-        return this.n
-      },
-    }),
-  }),
-  checkStore({
-    // @ts-expect-error `crashBetweenHandlers` is called unbound
-    create: () => ({
-      store: someStore,
-      put: () => {},
-      get: () => undefined,
-      sync: () => {},
-      crashBetweenHandlers(this: Bound) {
-        void this.n
-      },
-    }),
-  }),
-  checkStore({
-    // @ts-expect-error `loseTail` is called unbound
-    create: () => ({
-      store: someStore,
-      put: () => {},
-      get: () => undefined,
-      sync: () => {},
-      loseTail(this: Bound) {
-        void this.n
-      },
-    }),
-  }),
-  checkStore({
-    // @ts-expect-error `close` is called unbound
-    create: () => ({
-      store: someStore,
-      put: () => {},
-      get: () => undefined,
-      sync: () => {},
-      close(this: Bound) {
-        void this.n
-      },
-    }),
-  }),
+  // @ts-expect-error `put` is called unbound
+  checkStore({ create: () => ({ ...harness, put: needsReceiver }) }),
+  // @ts-expect-error `get` is called unbound
+  checkStore({ create: () => ({ ...harness, get: readsReceiver }) }),
+  // @ts-expect-error `sync` is called unbound
+  checkStore({ create: () => ({ ...harness, sync: needsReceiver }) }),
+  // @ts-expect-error `drain` is called unbound
+  checkStore({ create: () => ({ ...harness, drain: needsReceiver }) }),
+  // @ts-expect-error `crash` is called unbound
+  checkStore({ create: () => ({ ...harness, crash: readsReceiver }) }),
+  // @ts-expect-error `crashBetweenHandlers` is called unbound
+  checkStore({ create: () => ({ ...harness, crashBetweenHandlers: needsReceiver }) }),
+  // @ts-expect-error `loseTail` is called unbound
+  checkStore({ create: () => ({ ...harness, loseTail: needsReceiver }) }),
+  // @ts-expect-error `close` is called unbound
+  checkStore({ create: () => ({ ...harness, close: needsReceiver }) }),
 ]
 
 type Exact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never
@@ -469,7 +398,10 @@ export const noPublicRunSurface = [
 ]
 
 // holds: package.transact-wraps-step
+const legacyOptions = { name: 'editor', transact: <T>(run: () => T): T => run() }
 export const volatileOption = [
+  // @ts-expect-error a shared options object must not silently lose rollback
+  system(legacyOptions),
   system({ volatile: (run) => run() }),
   system({
     // @ts-expect-error `volatile` is called unbound

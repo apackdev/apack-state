@@ -60,7 +60,7 @@ export interface Options {
   readonly syncAnswer?: SyncAnswer
   /** Sync pacing and stall bounds passed to the host. */
   readonly sync?: Ports['sync']
-  /** Whether cancelled timers still fire late (defaults to `true` when `watermark` is false). */
+  /** Whether cancelled timers still fire late (defaults to `true`). */
   readonly lateTimers?: boolean
   /** Whether to collect rejected `event()` promises into `sendRejections` instead of letting them fail unhandled. */
   readonly catchSendRejections?: boolean
@@ -132,7 +132,7 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
   const s = sim(schedule, {
     watermark: options.watermark === true,
     ...(options.syncsLater === undefined ? {} : { syncsLater: options.syncsLater }),
-    lateTimers: options.lateTimers ?? options.watermark !== true,
+    lateTimers: options.lateTimers ?? true,
     ...(options.loses === undefined ? {} : { loses: options.loses }),
     ...(options.syncAnswer === undefined ? {} : { syncAnswer: options.syncAnswer }),
     ...(options.faults === undefined ? {} : { faults: options.faults }),

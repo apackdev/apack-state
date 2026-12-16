@@ -36,7 +36,7 @@ import {
   type Unwritten,
 } from './from.ts'
 import type { PlainDeclared } from './plain.ts'
-import type { Givable, Read } from './read.ts'
+import type { Givable, PrepareArgs, Read, WorkInput } from './read.ts'
 import type { Refused, Unshadowed } from './shadow.ts'
 
 export type { Read } from './read.ts'
@@ -1071,6 +1071,9 @@ export type WorkGiven<P, N extends Net = never> = {
 /**
  * Work: a value in and a value out. It is given a signal, a way to report progress and a way to ask, and nothing of
  * its state. Work that is given no type of progress can report none.
+ *
+ * An answer passes its declared arguments or prepared input to work. The value is frozen at runtime
+ * even when its declared type allows mutation. Copy any fields an outside function will change.
  */
 export type Work<In, Out, P = never, N extends Net = never> = (
   this: void,
@@ -1117,7 +1120,7 @@ interface Phases<
   /** A step: it may refuse, answer at once, forward instead, or say what the work is given and change its state. */
   readonly prepare: (
     this: void,
-    args: ArgsOf<Q>,
+    args: PrepareArgs<ArgsOf<Q>>,
     scope: AnswerScope<R, H, E, I, Q, K>,
   ) =>
     | Settled<Handed<In>>
@@ -1125,13 +1128,16 @@ interface Phases<
     | Refusal
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
-  /** What it reports is for whoever asked, and is what the ask says its progress is. */
-  readonly work: Work<Handed<In>, Out, ProgressOf<Q>, NetOf<R>>
+  /** The input is frozen. Work reports progress to whoever asked. */
+  readonly work: Work<WorkInput<Handed<In>>, Out, ProgressOf<Q>, NetOf<R>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Outcome<NoInfer<Out>>,
-    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: NoInfer<Handed<In>> },
+    outcome: Outcome<NoInfer<Read<Out>>>,
+    scope: AnswerScope<R, H, E, I, Q, K> & {
+      readonly args: Read<ArgsOf<Q>>
+      readonly input: NoInfer<Read<Handed<In>>>
+    },
   ) => Res
 }
 
@@ -1146,13 +1152,13 @@ interface DirectPhases<
   Res extends Ends<R, H, Q> = Ends<R, H, Q>,
 > {
   readonly prepare?: undefined
-  /** What it reports is for whoever asked, and is what the ask says its progress is. */
+  /** The input is frozen. Work reports progress to whoever asked. */
   readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Outcome<NoInfer<Out>>,
-    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: ArgsOf<Q> },
+    outcome: Outcome<NoInfer<Read<Out>>>,
+    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: Read<ArgsOf<Q>>; readonly input: Read<ArgsOf<Q>> },
   ) => Res
 }
 
@@ -1169,7 +1175,7 @@ interface PhasesNoDone<
   /** A step: it may refuse, answer at once, forward instead, or say what the work is given and change its state. */
   readonly prepare: (
     this: void,
-    args: ArgsOf<Q>,
+    args: PrepareArgs<ArgsOf<Q>>,
     scope: AnswerScope<R, H, E, I, Q, K>,
   ) =>
     | Settled<Handed<In>>
@@ -1177,14 +1183,14 @@ interface PhasesNoDone<
     | Refusal
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
-  /** Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
-  readonly work: Work<Handed<In>, Out, ProgressOf<Q>, NetOf<R>>
+  /** The input is frozen. Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
+  readonly work: Work<WorkInput<Handed<In>>, Out, ProgressOf<Q>, NetOf<R>>
   readonly done?: undefined
 }
 
 interface DirectPhasesNoDone<R, Q extends AskShape, Out> {
   readonly prepare?: undefined
-  /** Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
+  /** The input is frozen. Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
   readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>>
   readonly done?: undefined
 }
@@ -1211,23 +1217,41 @@ type TwoPhase<
   readonly [ANSWERS]: (key: K) => Ans
 }
 
+/**
+ * TypeScript 5.7 uses the first matching callback shape to infer a return type before it chooses an overload.
+ * Keep the promise overloads first. The intersection leaves every promise valid (it is an object) and keeps
+ * T visible to synchronous work, so both kinds of callback retain literal answers.
+ */
+type AnswerPromise<T> = PromiseLike<T> & (T | object)
+
 type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I extends AnyEvent> = {
+  /** Promised answers without `done`, with or without `prepare`. */
+  <K extends keyof A & string, const Out extends Answer<A[NoInfer<K>]> = Answer<A[NoInfer<K>]>>(
+    phases: DirectPhasesNoDone<R, A[NoInfer<K>], AnswerPromise<Out>>,
+  ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
+  <
+    K extends keyof A & string,
+    In = PrepareArgs<ArgsOf<A[NoInfer<K>]>>,
+    const Out extends Answer<A[NoInfer<K>]> = Answer<A[NoInfer<K>]>,
+  >(
+    phases: PhasesNoDone<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, AnswerPromise<Out>>,
+  ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   /** Key-less two-phase answer without `prepare`, with `done`. */
   <K extends keyof A & string, const Out = unknown, Res extends Ends<R, H, A[NoInfer<K>]> = Ends<R, H, A[NoInfer<K>]>>(
     phases: DirectPhases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, Out, Res>,
   ): TwoPhase<R, H, E, A, I, K, IsUnion<K> extends true ? AnswerResult<Res> : Answer<A[K]>>
   /** Key-less two-phase answer without `prepare` or `done`: `work`'s value is the answer. */
-  <K extends keyof A & string, const Out = unknown>(
+  <K extends keyof A & string, const Out = Answer<A[NoInfer<K>]>>(
     phases: DirectPhasesNoDone<R, A[NoInfer<K>], Out>,
   ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   /** Key-less two-phase answer with `prepare` and without `done`: `work`'s value is the answer. */
-  <K extends keyof A & string, In = ArgsOf<A[NoInfer<K>]>, const Out = unknown>(
+  <K extends keyof A & string, In = PrepareArgs<ArgsOf<A[NoInfer<K>]>>, const Out = Answer<A[NoInfer<K>]>>(
     phases: PhasesNoDone<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, Out>,
   ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   /** Key-less two-phase answer with `prepare` and `done`. */
   <
     K extends keyof A & string,
-    In = ArgsOf<A[NoInfer<K>]>,
+    In = PrepareArgs<ArgsOf<A[NoInfer<K>]>>,
     Out = unknown,
     Res extends Ends<R, H, A[NoInfer<K>]> = Ends<R, H, A[NoInfer<K>]>,
   >(
@@ -1237,7 +1261,7 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
 
 type Answerer<R, H extends string, E extends AnyEvent, I extends AnyEvent, Q extends AskShape, K extends string> = (
   this: void,
-  args: ArgsOf<Q>,
+  args: Read<ArgsOf<Q>>,
   scope: AnswerScope<R, H, E, I, Q, K>,
 ) => Ends<R, H, Q>
 
@@ -2274,6 +2298,8 @@ export type Typed<R, H extends string, S, E extends AnyEvent, A extends Asks, I 
     ) => NamedTable<Readonly<Record<string, Built<'follow'>>>, Names>
     /** A state has no `setup`: what it does as it is entered is its `entered`, and what it holds outside its `holds`. */
     readonly setup?: Refused<NoSetup>
+    /** A short hold runs when the state is entered and supplies its own cleanup. */
+    readonly effect?: Refused<'a state has no effect: what it holds outside is given by its holds'>
     /** A state has no `invariants`: invariants were removed from the door. */
     readonly invariants?: Refused<NoInvariants>
     /**
@@ -2813,6 +2839,13 @@ type HereAsks<N extends Net, K extends keyof N['here']> = 'asks' extends keyof N
   : None
 
 declare const NET_BRAND: unique symbol
+type NetKeys<N extends Net> = 0 extends 1 & N
+  ? N
+  : (
+      peers: keyof PeersOf<N>,
+      here: keyof N['here'],
+      views: keyof N['views'],
+    ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']]
 
 interface NetDefinerShape<N extends Net, K, S extends Shape, E extends AnyEvent, A extends Asks, I extends AnyEvent> {
   readonly [NET_BRAND]: (net: N, keys: K) => N
@@ -2834,18 +2867,7 @@ export type NetDefiner<
   E extends AnyEvent,
   A extends Asks,
   I extends AnyEvent,
-> = NetDefinerShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']],
-  S,
-  E,
-  A,
-  I
->
+> = NetDefinerShape<N, NetKeys<N>, S, E, A, I>
 
 interface NetStateBuilderShape<N extends Net, K> {
   readonly [NET_BRAND]: (net: N, keys: K) => N
@@ -2859,14 +2881,7 @@ interface NetStateBuilderShape<N extends Net, K> {
 }
 
 /** Builder for any state inside a `DefinedNet<N>` (`net.state<S, E, A, I>()(def)`). */
-export type NetStateBuilder<N extends Net> = NetStateBuilderShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']]
->
+export type NetStateBuilder<N extends Net> = NetStateBuilderShape<N, NetKeys<N>>
 
 interface NetNamedBuilderShape<N extends Net, K, Name extends keyof N['here'] & string> {
   readonly [NET_BRAND]: (net: N, keys: K) => N
@@ -2880,15 +2895,7 @@ interface NetNamedBuilderShape<N extends Net, K, Name extends keyof N['here'] & 
 }
 
 /** Builder for a named state `K` of a `DefinedNet<N>` (`net.define(name)<S, I>()(def)`). */
-export type NetNamedBuilder<N extends Net, K extends keyof N['here'] & string> = NetNamedBuilderShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']],
-  K
->
+export type NetNamedBuilder<N extends Net, K extends keyof N['here'] & string> = NetNamedBuilderShape<N, NetKeys<N>, K>
 
 interface NetDefineBuilderShape<N extends Net, K> {
   readonly [NET_BRAND]: (net: N, keys: K) => N
@@ -2896,42 +2903,31 @@ interface NetDefineBuilderShape<N extends Net, K> {
 }
 
 /** Named-state factory on a `DefinedNet<N>` (`net.define(name)`). */
-export type NetDefineBuilder<N extends Net> = NetDefineBuilderShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']]
->
+export type NetDefineBuilder<N extends Net> = NetDefineBuilderShape<N, NetKeys<N>>
 
-interface DefinedNetShape<N extends Net, K> {
-  readonly [NET_BRAND]: (net: N, keys: K) => N
+/** Shared read-only metadata of any net, without permission to build for an unknown net. */
+export interface AnyNet {
   /** The peer names of this net, after `resolve`. */
   readonly peers: readonly string[]
   /** Resolves a bare name written in this net to the name its system knows. */
   readonly resolve: (name: string) => string
+}
+
+interface DefinedNetShape<StateBuilder, DefineBuilder> extends AnyNet {
   /** Defines any state inside this net (same shape as `state<S, E, A, I>()(def)`). */
-  readonly state: NetStateBuilder<N>
+  readonly state: StateBuilder
   /**
    * Defines a state named `K` in `N['here']`, inheriting its `events` and `asks` from the net so they are not
    * repeated at the definition site.
    */
-  readonly define: NetDefineBuilder<N>
+  readonly define: DefineBuilder
 }
 
 /**
  * A net declared once and reused across its states: holds its runtime peer list and name resolver so states in the net
  * do not repeat `<N>` or `{ peers }` at every call site.
  */
-export type DefinedNet<N extends Net> = DefinedNetShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']]
->
+export type DefinedNet<N extends Net> = DefinedNetShape<NetStateBuilder<N>, NetDefineBuilder<N>>
 
 type DefineNetArgs<N extends Net> = [NoneOf<UndeclaredInNet<N>>] extends [never]
   ? [options: NetOptions<N> & NetArgsDeclared<N>]

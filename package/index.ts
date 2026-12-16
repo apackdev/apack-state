@@ -1,7 +1,14 @@
 // What a program imports: the door it writes states through, and the system that runs them.
 import { core } from '../core/index.ts'
 import type { Net, NetArgsDeclared } from '../door/index.ts'
-import { runtime, type Clock, type Defect, type Options as RuntimeOptions, type System } from '../runtime/index.ts'
+import {
+  checkTransactionOption,
+  runtime,
+  type Clock,
+  type Defect,
+  type Options as RuntimeOptions,
+  type System,
+} from '../runtime/index.ts'
 
 export {
   defined,
@@ -25,6 +32,7 @@ export {
   prepared,
   state,
   type AllStarts,
+  type AnyNet,
   type AnyState,
   type AnswerScope,
   type AnsweredWith,
@@ -123,6 +131,7 @@ export const within = <V extends { readonly at: string }, P extends Through<V['a
  * The timers and console of every place a program runs, named as far as they are used, since this layer is compiled
  * against no one of them.
  */
+declare const performance: { readonly now: () => number } | undefined
 declare const setTimeout: (run: () => void, ms: number) => unknown
 declare const clearTimeout: (timer: unknown) => void
 declare const console:
@@ -159,6 +168,7 @@ const LONGEST = 2 ** 31 - 1
 /** The clock of the place the program runs. */
 const realClock: Clock = {
   now: () => Date.now(),
+  ...(typeof performance === 'undefined' ? {} : { elapsed: performance.now.bind(performance) }),
   after: (ms, run) => {
     let timer: unknown
     const wait = (left: number): void => {
@@ -185,6 +195,7 @@ export const system: <N extends Net = never>(this: NetArgsDeclared<N>, options?:
 >(
   options: Options = {},
 ): System<N> => {
+  checkTransactionOption(options)
   const {
     calls: _calls,
     onDefect: givenDefect,

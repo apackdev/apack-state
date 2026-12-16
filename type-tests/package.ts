@@ -17,6 +17,15 @@ const parent = state<P>()({
 })
 const { useState } = vueBinding<{ counter: typeof counter; parent: typeof parent }>()
 
+declare const app: import('vue').App
+// Component tests can supply a structural stand-in without a runtime's branded child handles.
+vueBinding().provide(app, {
+  read: () => ({ data: { n: 0 } }),
+  send: async () => {},
+  subscribe: () => () => {},
+  at: (ref: string) => ({ ref }),
+})
+
 const top = useState('counter')
 // holds: handle.component-reads-and-sends
 // holds: package.binding-per-field
@@ -62,6 +71,12 @@ export const started = [
 ]
 
 declare const sys: System
+vueBinding().provide(app, {
+  ...sys,
+  start: sys.start,
+  read: (...args) => sys.read(...args),
+  send: (...args) => sys.send(...args),
+})
 const handle = sys.start('c', counter)
 // holds: handle.typed
 export const waiting = [
@@ -132,3 +147,10 @@ export const runtimeCalls = [
   // @ts-expect-error the package's `system` options do not expose `calls`
   system({ calls }),
 ]
+
+// A stand-in for a leaf component need not implement child lookup.
+vueBinding().provide(app, {
+  read: () => ({ data: { n: 0 } }),
+  send: async () => {},
+  subscribe: () => () => {},
+})

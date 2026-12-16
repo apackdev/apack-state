@@ -142,7 +142,9 @@ It is `Kernel.gate` in the contract, with a configuration of its own:
   left, its asks were answered by it.
 - **A store that kept less than a step that left on its word needed is a loss whenever it says so.** A stop that
   finds it so is told as a loss is. After the gate has closed it is still a defect, and halts a gate that had only
-  stopped.
+  stopped. A later, deeper loss of a confirmed step raises another defect. Future asks fail as `lost`.
+  Cleanup and each `onClose` callback run only once. The host checks the retained prefix against commit
+  numbers it has seen, since the store itself may be unavailable after a loss.
 - **A loss is measured against the last step that left.** The gate keeps that beside what the store said. A stop
   below what the store said and not below any step that left is a stop. What the store says is durable after the
   gate closed lets nothing go, so losing it is no loss of what left.
@@ -153,6 +155,20 @@ It is `Kernel.gate` in the contract, with a configuration of its own:
 
 With a store that only commits the gate is made with `watermark: false`, holds nothing, and a step's outputs leave
 when its commit returns.
+
+### Checking a store
+
+`checkStore` from `@apackdev/state/testing` runs seven cases with a fresh harness for each. For a watermark store,
+supply a harness `sync()` that advances durability and delivers the corresponding watcher notifications before it
+returns or resolves. When the store exposes `Store.sync(upTo)`, Case 4 checks it independently. The host requests
+durability for an extra write and the harness leaves that write to the store.
+
+Supply `drain()` if the store needs a manual scheduler, a timer, or more than a microtask to deliver queued
+callbacks. It should run pending callbacks without requesting another flush. Cases 5 and 7 withhold the host's sync
+request for the second write to test a crash or loss of the unsynced tail. A watermark store already durable on
+return has no such window, so the result reports that check as skipped. A drain that flushes the tail before the
+crash fails the check. Case 7 queues two more writes in the same turn as the first attempt after loss. A
+watcher reporting loss inside that step must prevent both writes, even when the step also returns `lost`.
 
 ## The runtime
 
@@ -174,12 +190,38 @@ name or by a handle and mirrors it a field at a time over identity-stable read-o
 it; a watcher tracking a field or using `{ deep: true }` runs when a step that changed it leaves, `Bound.send` unwraps
 mirror proxies automatically and names the run last shown at that address so a click never reaches a state started
 after the snapshot it was drawn from — keeping that run while shown nothing until the last reader unmounts, and sending
-by place when no run has been shown — `toRaw(bound.state.value)` always gives the frozen kernel snapshot and its
+by place before the first run — for direct bindings, `toRaw(bound.state.value)` gives the frozen snapshot and its
 `.data`, `.pending`, and `.armed` objects for raw `System.send` or `structuredClone` — whereas `toRaw` on a child
-container yields to an own `__v_raw` key — every component reading one address shares one box, and the system is
-listened to once), `windowFrame`, and what a test uses (a clock moved by hand, a wait for a state to be some way, a
-keeps defects, two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
+container yields to an own `__v_raw` key — readers of one address through the same provider share one box),
+`windowFrame`, and what a test uses (a clock moved by hand, a wait for a state to be some way, a record of defects,
+two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
+
+Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and
+`subscribe` identifies the system. Forward the original handle when decorating `send` so a click stays with
+the run the reader saw. A decorated `read` can project a snapshot, for example to format its data.
+Return a stable view for each snapshot, preserve whether the state is running, and read the same
+address on the same system. Apps can display different views of one address. Each view is cached
+by the original snapshot, including for a route send that settles after another change. Mixing methods
+from different known systems is an error. If a projection fails after reading a replacement snapshot,
+the binding reports the error and keeps the last displayed run. A forwarded handle can pass through a
+proxy that refuses either symbol reads or descriptor lookup. If both throw, delivery fails because the
+runtime cannot verify the original target.
+
+A component test can provide just `read`, `send` and `subscribe`. Add `at` if the component calls
+`child`. When all three identifying methods
+are wrapped or supplied by a stand-in, Vue reads through the wrapper and updates on its notifications.
+Sends go by address. A replacement run can receive a delayed click, and route synchronization has no
+host receipt for the exact step that handled a send.
+
+Before notifying Vue, the binding stages every changed snapshot and run. A single address has its own
+signal. Joint changes use one notification for the common address root, or for the system across roots.
+Each address remembers up to four joint signals so recurring groups can notify just their own readers.
+Computed fields whose values stay the same keep their readers from running again.
+
+A reader that switches addresses remembers the last run shown at each address until its scope ends. This costs
+one map entry per distinct address seen. Forgetting a previously displayed run could send a stale click to its
+replacement while the store still holds the new snapshot. An address never shown can receive a send by place.
 
 What a system adds for a program, each held by a claim:
 
@@ -193,8 +235,13 @@ What a system adds for a program, each held by a claim:
   work reports until the frame comes into one `progress` input, so a state takes it in one step. The kernel is not
   told of frames: a frame decides only how updates are grouped, which is the host's to do. Without `frame`, each
   update is an input. `windowFrame` is the frame of a window: a paint while it shows, a turn while it is hidden.
-- **What is sent and asked can be awaited.** `send` settles once the step it began has left, so what is read then
-  is that step's; an ask is a promise of its outcome. `onClose` says when the system stops, and why.
+- **What is sent and asked can be awaited.** `send` resolves when the step leaves, no step starts or the system
+  closes. If the send's own commit fails, it rejects with `CommitFailed`. Closure can drop a committed step before
+  the store confirms durability. Its rows may survive recovery. For confirmation, use `ask` and check stored rows
+  before retrying an `unconfirmed` operation. `onClose` says when the system stops and why.
+- **Writes sync when the input queue drains.** A silent write can finish while unrelated work is running.
+  A long turn also requests sync at the held-step bound. Only one wait runs at a time. A partial watermark
+  preserves the wait and its deadline. `settled()` still waits for outstanding work.
 - **A system may be held to a net**, `system<N>()`: its peers are then the names `N` declares, none where it declares
   none or says nothing of peers, each told that peer's events as `Read` types them. One held to no net takes any name.
   A peer is a function or a port, so the port of a transport is a peer as it is. A system held to a net is a `System`
@@ -235,6 +282,11 @@ What a system adds for a program, each held by a claim:
   `afterTransact`; the queue in its window shell is the code this makes unnecessary.
 - **The package's `system` runs on the real clock unless given one.** The runtime layer is compiled against no
   platform, so `runtime(kernel)` keeps requiring a clock; the package, which runs on one, gives it.
+  A whole-system `stop()` shares one soft time budget across durability waits, pausing it during cleanup.
+  A custom clock can omit `elapsed()` if `now()` advances in step with its timers. If wall time can jump, supply
+  `elapsed()` in monotonic milliseconds so the host can measure a wait before cancelling its timer for cleanup.
+  If the measured interval is negative, the next sync gets no extra wait. A smaller clock correction can go
+  undetected because it looks like a shorter wait.
 - **A test waits for a state, bounded.** `waitFor` is given up at once when the state is not running, as legacy's
   was, and later when it stops, the system closes, a signal aborts or a number of that state's own steps pass, so
   a test is not left waiting for its own deadline and how busy other states are does not decide it. A wait begun
@@ -253,6 +305,49 @@ A loop, and the only code that awaits:
 2. Inside the store's transaction, run the step.
 3. Give the step's outputs and the commit's number to the gate.
 4. Do what the gate lets go. What that brings back, work settling, a timer expiring, is an input.
+
+### Route synchronization
+
+Use one `useRouteSync` per router in component setup or after the router is ready. Independent pushes in one
+tick can cancel each other and roll back an earlier edit. Combine all URL-owned fields in one projection.
+For example, when two bound states share a URL, the first can handle a `ROUTE` event and tell the second
+its new value in the same step. The router then sees both edits in one navigation.
+
+```ts
+const pair = {
+  state: computed(() => ({ x: x.state.value.data.id, y: y.state.value.data.id })),
+  send: x.send,
+}
+useRouteSync(router, pair, {
+  readState: (value) => value,
+  readRoute: ({ query }) => ({ x: String(query.x ?? ''), y: String(query.y ?? '') }),
+  toEvent: (slice) => ({ type: 'ROUTE' as const, ...slice }),
+  toLocation: (slice, route) => ({ path: route.path, query: { ...route.query, ...slice }, hash: route.hash }),
+})
+```
+
+The default comparison accepts primitives, flat arrays and flat records, including query fields such as
+`{ tag: ['a', 'b'] }`. Supply `equal`
+for nested slices. An invalid initial projection throws before either watcher starts. A later one stops both
+watchers and reports the problem once.
+
+An active navigation error is reported and sync stays active. A failed route-driven send normally rolls the
+URL back. To navigate elsewhere, call `takeOver()` synchronously inside `onError(error, takeOver)` before
+starting the recovery navigation. Without a handler, errors go to `console.error`. A superseded attempt,
+duplicate navigation or ordinary guard cancellation stays quiet.
+
+The built-in Vue binding captures the route event's own publication even if a watcher sends another event
+before the first send returns. Keep the original `state` ref and forward immediately to `bound.send(event)`.
+An async wrapper may return a different promise. A projection or a wrapper that defers dispatch until after
+an await relies on the visible snapshots.
+
+When a later navigation cancels a push, Vue Router's `afterEach` and `onError` hooks tell sync when the later
+navigation ends, including failure without a route change. Two URLs can share a projection, so sync matches
+a failed navigation with the result of its push. An earlier guard can hide a pending navigation from
+`beforeEach`. If the router provides no evidence of a replacement, sync reconciles against the visible
+route. A normalization can then supersede the hidden navigation. Install sync before asynchronous guards
+when possible. A router without hooks can only reconcile against the route visible when the push settles
+and any subsequent changes to that route.
 
 ## What a step takes from outside
 
@@ -695,6 +790,8 @@ contract's definition back, having checked it. The shape says the fields of each
   handler tells, what its work asks and what it follows are then held to it: a name the net does not have, an event
   that state does not take and rows of another type do not compile. Neither does a name that may be one of several, nor
   work written for no net, which could ask any name.
+  Use `AnyNet` to read `peers` and `resolve` across different nets. A concrete `DefinedNet<N>` keeps the builders
+  tied to that net. The explicit `DefinedNet<any>` annotation opts out of that check.
 - **Typed `given` fields**: `givenOf<T>()` returns the contract's own `given` symbol typed as `GivenField<T>`, so a
   data literal carries its `given` types directly and `InferShape<{ data: typeof data, ... }>` derives the shape's
   `data` and `given` fields without repeating them.
@@ -1111,8 +1208,8 @@ and at rest, and a failure names the order that broke it.
 - **What only a host can hold is checked on it** in `checks/differential/host.test.mjs`, under every order: that a
   gate that closes gives back what is outside and ends every ask, that a callback that throws ends nothing early,
   and that what ties two systems' logs names a system and a step and nothing they said.
-- **The store confirms a commit by itself or a group at once**, on a lane each, so a model sees a store that is
-  durable past one held step and not the next.
+- **The store can confirm a single commit or a group.** Prompt responses use their own lane and can land before
+  or after an application timer. Only delayed or absent answers can trip a simulated sync deadline.
 - **A timer that was taken back still expires in a model.** Its expiry was on its way, and the kernel is to take none
   of it.
 - **A step commits to the store when a handler wrote a row.** A step that wrote none carries the commit it read at.
@@ -1303,8 +1400,9 @@ walks definitions itself needs are the analyser's, so it asks for them rather th
 Where a field no longer means what it did:
 
 - **`GraphEdge.kind` has no `broadcast`**: a broadcast is a tell of a peer.
-- **`GraphEdge.targetKind` is `'system'` or `'peer'`**, where it was `'system'` or `'surface'`. A peer is resolved
-  through the wiring, and `closed` does not say a peer no state is wired as is missing.
+- **`GraphEdge.targetKind`** distinguishes `'system'`, `'peer'` and `'child'`. When the net's type and origin leave
+  a name ambiguous, the analyser reports `'unknown'` and marks the graph incomplete. Closed composition skips
+  the missing-system diagnostic for that edge. A peer is resolved through the wiring.
 - **`StateGraph.calls` lists only the calls that can be called**, as `arms` lists only the timers that can be armed:
   a call nothing calls is a finding, said by its cause, and the ask it makes is an edge that cannot be made.
 
@@ -1437,8 +1535,10 @@ Each was the owner's to decide, was needed to go on, and can be reversed:
   whether or not another state holds the same data object. A snapshot lists its states by name, in the one order
   an object can keep them in: array indices first, as numbers, then the rest in code-unit order. A kernel is then
   free in how it keeps a value, and what a component compares by identity changes only when the state does.
-- **A component reads a whole state**, and is told when any of it changes: what reads one field of it compares
-  that field, which is the same value where a step did not change it.
+- **Vue publishes a whole step before ordinary subscribers run.** The binding stages the running status, run
+  number and data of every changed address before updating reactive versions together. A synchronous watcher
+  reading a parent and child sees the same step even through cached computed fields. A reader of an unchanged
+  field keeps its previous value without running again.
 - **A system is made for a kernel**, `runtime(kernel)`, which is given a clock; the package's `system` is
   `runtime(core)` on the real clock unless it is given one.
 - **What is told to a name no peer has goes to every system attached**, and with none attached it is a defect.

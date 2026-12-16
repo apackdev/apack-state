@@ -167,6 +167,9 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
   let told: StoreTold | undefined
   let syncMode: SyncAnswer = options.syncAnswer ?? { kind: 'durable' }
   let nextSyncAnswer: SyncAnswer | undefined
+  // The host arms a deadline before requesting a sync. Prompt answers race application timers on
+  // their own lane but precede their own deadline. Late, missing and watcher-only answers keep the timer.
+  let deadline: { readonly target: number; readonly cancel: () => void } | undefined
   let syncCalls = 0
   const syncHistory: number[] = []
   let nextFault: NextStepFault | undefined
@@ -425,6 +428,10 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
       }
       syncCalls += 1
       syncHistory.push(upTo)
+      // Only the request that armed a deadline can suppress it. A missing or late answer consumes
+      // this association too, so a later independent flush cannot take the timer back.
+      const mine = deadline?.target === upTo ? deadline : undefined
+      if (mine !== undefined) deadline = undefined
       const answer = nextSyncAnswer ?? syncMode
       nextSyncAnswer = undefined
       if (answer.kind === 'throw') {
@@ -436,9 +443,10 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
       if (answer.kind === 'never') {
         return
       }
+      if (answer.kind === 'durable' || answer.kind === 'lost') mine?.cancel()
       if (answer.kind === 'lost') {
         const why = answer.why ?? 'the store lost uncommitted rows'
-        schedule.clock.after(0, () => {
+        schedule.later(lane('store sync'), () => {
           if (crashed) return
           if (tailLost !== undefined) {
             notifyTailLost()
@@ -458,7 +466,7 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
         schedule.clock.after(answer.afterMs, () => advanceDurable(upTo, true))
         return
       }
-      schedule.clock.after(0, () => advanceDurable(upTo, true))
+      schedule.later(lane('store sync'), () => advanceDurable(upTo, true))
     },
     syncCount: () => syncCalls,
     syncTargets: () => syncHistory.slice(),
@@ -511,7 +519,8 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
   let timerSeq = 0
   const clock: Clock = {
     now: () => schedule.clock.now(),
-    after: (ms, run) => {
+    elapsed: () => schedule.clock.now(),
+    after: (ms, run, purpose, target) => {
       const id = ++timerSeq
       const fire = (): void => {
         run()
@@ -520,7 +529,9 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
         }
       }
       const cancel = schedule.clock.after(ms, fire)
+      if (purpose === 'sync' && target !== undefined) deadline = { target, cancel }
       return () => {
+        if (deadline?.cancel === cancel) deadline = undefined
         if (options.lateTimers !== true) cancel()
         if (cancelFault !== undefined) {
           const error = cancelFault

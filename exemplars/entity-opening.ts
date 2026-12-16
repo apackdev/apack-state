@@ -6,7 +6,7 @@
 // check failure (255), READY destination problem (277), DELIVER completion or refusal (301), or stop — reports
 // `ENTITY_OPEN_FINISHED` for its token once through `exit`, replacing all 15 leave-reports with a single 3-line exit.
 import type { Kernel } from '../contract/index.ts'
-import { givenOf, state, type InferShape } from '../door/index.ts'
+import { givenOf, state, type Dropped, type InferShape } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
 import { host } from './host.ts'
 
@@ -37,7 +37,7 @@ export type DestinationSelection =
   | { readonly status: 'unclaimed' }
 
 export interface EntityOpeningOptions {
-  readonly entityExists: (id: string) => Promise<boolean>
+  readonly entityExists: (id: string, signal: Dropped) => Promise<boolean>
   readonly catalogStatus: () => 'loading' | 'ready'
   readonly selectDestination: (entityType: string) => DestinationSelection
   readonly bindingFor: (featureRef: string) => SurfaceBindingIdentity | undefined
@@ -216,7 +216,7 @@ export const entityOpening = (options: EntityOpeningOptions) => {
             run: (run) =>
               run({
                 args: (data) => data.request.id,
-                work: (id) => options.entityExists(id),
+                work: (id, { signal }) => options.entityExists(id, signal),
                 done: (ended, { data, report }) => {
                   if (!ended.ok) {
                     refuse(report, data.request, ended.failure.message)

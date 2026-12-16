@@ -298,6 +298,46 @@ export const held: readonly Case[] = [
   },
 
   // holds: held.declared
+  // holds: data.plain-values
+  {
+    name: 'all argument declarations refuse a then getter without invoking it',
+    run: (kernel) => {
+      let reads = 0
+      const args = (): object => {
+        const input = { n: 1 }
+        // oxlint-disable-next-line unicorn/no-thenable -- simulate a getter that deletes itself when read
+        return Object.defineProperty(input, 'then', {
+          configurable: true,
+          get() {
+            reads++
+            Reflect.deleteProperty(input, 'then')
+            return undefined
+          },
+        })
+      }
+      const state = define({
+        holds: { listener: { args, acquire: () => {}, release: () => {} } },
+        write: { args, work: () => {}, done: () => {} },
+        run: { args, work: () => {} },
+        starts: { child: { args, state: define({ data: { n: 0 } }) } },
+        follows: { rows: { args, feature: 'notes', view: 'all', updated: () => {} } },
+        loads: { page: { args, work: () => {}, done: () => {} } },
+        calls: { save: { kind: 'single', args, work: () => {} } },
+        on: { GO: (_, { call }) => call('save') },
+      })
+      const b = bench(kernel)
+      const outputs = [...b.start('s', state), ...b.event('s', 'GO')]
+      equal(reads, 0, 'a getter cannot remove itself before the plain data check')
+      equal(of(outputs, 'acquire'), [], 'the hold was not acquired')
+      equal(of(outputs, 'launch'), [], 'no work was launched')
+      equal(of(outputs, 'follow'), [], 'no view was followed')
+      equal(b.read('s/child'), undefined, 'no child was started')
+      equal(of(outputs, 'defect').length, 7, 'each declaration reports its own invalid argument')
+      ok(kernel.idle(b.config), 'nothing remains in flight')
+    },
+  },
+
+  // holds: held.declared
   {
     name: 'a hold whose args throws or gives a non-plain value, cycle, or thenable is a defect and is not acquired',
     run: (kernel) => {

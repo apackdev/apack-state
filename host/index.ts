@@ -22,6 +22,7 @@ import type {
   WorkFailure,
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
+import type { Delivery } from './delivery.ts'
 
 /** An input without its time, which the host reads from its clock. */
 export type Body = Input extends infer I ? (I extends unknown ? Omit<I, 'at'> : never) : never
@@ -87,8 +88,10 @@ export interface Store {
 
 export interface Clock {
   readonly now: () => Time
-  /** Runs `run` once, `ms` from now, and gives a way to take that back. */
-  readonly after: (ms: number, run: () => void) => () => void
+  /** Monotonic milliseconds advancing at the rate of `after`. Omit only if `now` already does this. */
+  readonly elapsed?: () => number
+  /** Runs `run` once, `ms` from now, and gives a way to take that back. Simulators can identify sync deadlines. */
+  readonly after: (ms: number, run: () => void, purpose?: 'sync', target?: number) => () => void
 }
 
 /** How something outside ended: what it gave, or what it threw. */
@@ -234,7 +237,7 @@ export interface Host {
    * delivers the event only if that exact run is still running at `to`. It settles once the step the event began
    * has left, or was dropped, or once it is taken where it began none.
    */
-  readonly send: (to: string, event: AnyEvent, from?: Tie, run?: number) => Promise<void>
+  readonly send: (to: string, event: AnyEvent, from?: Tie, run?: number, delivery?: Delivery) => Promise<void>
   readonly ask: (
     to: string,
     name: string,
@@ -455,41 +458,6 @@ const syncBoundsOf = (given: Ports['sync']): ResolvedSyncBounds => {
 
 const MAX_CAUSE_DEPTH = 16
 
-const NATIVE_STACK_GET = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get
-const NATIVE_STACK_STR = NATIVE_STACK_GET === undefined ? '' : Function.prototype.toString.call(NATIVE_STACK_GET)
-
-const isDataField = (obj: object, key: string): boolean => {
-  try {
-    let cur: object | null = obj
-    for (let d = 0; cur !== null && d < 64; d++) {
-      const desc = Object.getOwnPropertyDescriptor(cur, key)
-      if (desc !== undefined) return 'value' in desc
-      cur = Object.getPrototypeOf(cur)
-    }
-    return cur === null
-  } catch {
-    return false
-  }
-}
-
-const isNativeStackGetter = (obj: object): boolean => {
-  try {
-    let cur: object | null = obj
-    for (let d = 0; cur !== null && d < 64; d++) {
-      const desc = Object.getOwnPropertyDescriptor(cur, 'stack')
-      if (desc !== undefined) {
-        if (desc.get === undefined) return false
-        if (desc.get === NATIVE_STACK_GET) return true
-        return NATIVE_STACK_STR !== '' && Function.prototype.toString.call(desc.get) === NATIVE_STACK_STR
-      }
-      cur = Object.getPrototypeOf(cur)
-    }
-    return cur !== null
-  } catch {
-    return true
-  }
-}
-
 /**
  * Makes whatever work threw plain data before the kernel keeps it: an `Error` becomes `{ name, message, stack? }`
  * with `code` where text or number and `cause` made plain the same way; a plain value with no cycle is kept as-is;
@@ -516,7 +484,6 @@ const normaliseThrown = (
       let hasStringMessage = false
       let hasRawMessage = false
       let rawMessage: unknown
-      let stack: string | undefined
       let code: string | number | undefined
       let hasCause = false
       let rawCause: unknown
@@ -537,14 +504,6 @@ const normaliseThrown = (
       } catch {
         // Ignore throwing getter on error message
       }
-      if ((isDataField(thrown, 'name') && isDataField(thrown, 'message')) || !isNativeStackGetter(thrown)) {
-        try {
-          const rawStack: unknown = thrown.stack
-          if (typeof rawStack === 'string') stack = rawStack
-        } catch {
-          // Ignore throwing getter on error stack
-        }
-      }
       try {
         const rawCode: unknown = (thrown as { readonly code?: unknown }).code
         if (typeof rawCode === 'string' || typeof rawCode === 'number') code = rawCode
@@ -557,13 +516,6 @@ const normaliseThrown = (
       } catch {
         // Ignore throwing getter on error cause
       }
-      const plain = {
-        name,
-        message,
-        ...(stack === undefined ? {} : { stack }),
-        ...(code === undefined ? {} : { code }),
-        ...(hasCause ? { cause: normaliseThrown(rawCause, seen, depth + 1).plain } : {}),
-      }
       let summary: string
       if (hasStringMessage) {
         summary = message
@@ -575,6 +527,19 @@ const normaliseThrown = (
         summary = name === '' ? text : text === '' ? name : `${name}: ${text}`
       } else {
         summary = name
+      }
+      const plain = {
+        name,
+        message,
+        ...(code === undefined ? {} : { code }),
+        ...(hasCause ? { cause: normaliseThrown(rawCause, seen, depth + 1).plain } : {}),
+      }
+      try {
+        // Native stack formatting can run other getters again. Keep the failure as captured above.
+        const stack: unknown = thrown.stack
+        if (typeof stack === 'string') return { plain: { ...plain, stack }, message: summary }
+      } catch {
+        // The rest of the failure is still usable.
       }
       return { plain, message: summary }
     } finally {
@@ -635,14 +600,15 @@ interface Holding {
 
 export const host = (ports: Ports): Host => {
   const { kernel, store, clock } = ports
-  const calls = ports.calls ?? direct
+  const { watermark } = store
+  const dispatch = ports.calls ?? direct
   const outside = ports.outside ?? {}
   const watch = ports.watch ?? {}
   const name = ports.name ?? 'system'
   const syncBounds = syncBoundsOf(ports.sync)
   let config: Config = kernel.create(ports.limits === undefined ? {} : { limits: ports.limits })
   let shown: Config = config
-  let gate: GateConfig = kernel.gate.create({ watermark: store.watermark })
+  let gate: GateConfig = kernel.gate.create({ watermark })
   let closed: string | undefined
   let busy = false
   let landing = 0
@@ -652,6 +618,13 @@ export const host = (ports: Ports): Host => {
   const open = new Map<string, Open>()
   /** How far the store has said it is durable, which is how far the gate has let go. */
   let durable = Number.NEGATIVE_INFINITY
+  /** Includes valid reports already received but still queued behind the current step. */
+  let received = durable
+  /** A loss can make the store unreadable. Only commit numbers already seen can vouch for its retained prefix. */
+  let lastCommit = Number.NEGATIVE_INFINITY
+  /** An impossible report waits its turn. A known loss takes precedence and forbids further transactions. */
+  let storeEnding: 'beforeNextStep' | 'inOrder' | 'loss' | undefined
+  let inStep = false
   const signals = new Map<number, Aborts>()
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
@@ -672,7 +645,10 @@ export const host = (ports: Ports): Host => {
   /** The same for each piece of work an answer launched, by the work, until it has settled. */
   const working = new Map<number, Delivered>()
   /** What waits for the step an input begins to leave, by the input, until it is taken. */
-  type SendWaiter = { readonly resolve: () => void; readonly reject: (error: unknown) => void }
+  type SendWaiter = {
+    readonly resolve: (outputs?: readonly Output[]) => void
+    readonly reject: (error: unknown) => void
+  }
   interface LeavingStep {
     readonly commit: number
     readonly hasOutput: boolean
@@ -687,10 +663,14 @@ export const host = (ports: Ports): Host => {
   let stepsInTurn = 0
   /** The single in-flight host-asked sync, if any. */
   let syncAsk: { readonly target: number } | undefined
-  let cancelSyncTimer: (() => void) | undefined
+  let syncTimer: { cancel: () => void } | undefined
   let softTimeTripped = false
   let softCountTripped = false
   let stopping = false
+  // One soft budget for all durability waits during a system stop. Time spent solely on cleanup is free.
+  let stopRemaining = syncBounds.softMs
+  let stopWaitingSince: number | undefined
+  const elapsed = (): number => clock.elapsed?.() ?? clock.now()
   /** What each piece of work reported since the last frame, in the order the first of each was reported. */
   const batches = new Map<number, unknown[]>()
   /** Whether a frame has been asked for and has not yet come. */
@@ -713,23 +693,51 @@ export const host = (ports: Ports): Host => {
     }
   }
 
+  // A broken port can report a result and then throw, or land twice. Balance each launch exactly once.
+  const calls: Calls = (what, id, job, landed) => {
+    let finished = false
+    const once = (result: Landed): void => {
+      if (finished) return
+      finished = true
+      landed(result)
+    }
+    safe('calls', () => {
+      try {
+        dispatch(what, id, job, once)
+      } catch (error) {
+        once({ ok: false, error })
+        throw error
+      }
+    })
+  }
+
   const clearSyncTimers = (): void => {
-    const cancel = cancelSyncTimer
-    cancelSyncTimer = undefined
-    if (cancel !== undefined) safe('timer', cancel)
+    const timer = syncTimer
+    syncTimer = undefined
+    if (timer !== undefined) safe('timer', timer.cancel)
+  }
+
+  // Commit numbers never decrease. Check just the step at the boundary, even for a grouped flush.
+  const atHeldBound = (bound: number): boolean =>
+    leaving.length >= bound && leaving[leaving.length - bound]!.commit > received
+
+  // On failure there may be no further safe read from the store. Keep all confirmed replies,
+  // including a confirmation queued behind the failing step, and let a queued loss speak for itself.
+  const stopAt = (why: string, upTo = received): void => {
+    if (closed !== undefined || storeEnding) return
+    into({ kind: 'stop', durable: upTo, why })
+    if (closed === undefined) shut('unconfirmed', 'the system stopped before this was answered', why)
   }
 
   const stopBySync = (why: string, defectMessage: string, error?: unknown): void => {
+    if (storeEnding) return
     syncAsk = undefined
     clearSyncTimers()
     softTimeTripped = false
     softCountTripped = false
     stopping = false
     safe('defect', () => outside.defect?.({ message: defectMessage, ...(error === undefined ? {} : { error }) }))
-    if (closed === undefined) {
-      into({ kind: 'stop', durable, why })
-      if (closed === undefined) shut('unconfirmed', 'the system stopped before this was answered', why)
-    }
+    stopAt(why)
   }
 
   const stopOnSoftTimeout = (why: string): void => {
@@ -738,10 +746,7 @@ export const host = (ports: Ports): Host => {
     softTimeTripped = false
     softCountTripped = false
     stopping = false
-    if (closed === undefined) {
-      into({ kind: 'stop', durable, why })
-      if (closed === undefined) shut('unconfirmed', 'the system stopped before this was answered', why)
-    }
+    stopAt(why)
   }
 
   const failSync = (mine: { readonly target: number }, error: unknown): void => {
@@ -770,47 +775,63 @@ export const host = (ports: Ports): Host => {
     return Number.isFinite(target) ? target : undefined
   }
 
-  const maybeAskSync = (forceAll: boolean): void => {
-    if (!store.watermark || closed !== undefined || syncAsk !== undefined || leaving.length === 0) return
-    const target = wantedSyncTarget(forceAll)
-    if (target === undefined || target <= durable) return
-    if (store.sync === undefined) return
-    const mine = { target }
-    syncAsk = mine
+  const armSyncTimer = (mine: { readonly target: number }): void => {
+    if (syncTimer !== undefined) return
     const onHardTimeout = (): void => {
       if (closed !== undefined || syncAsk !== mine) return
-      cancelSyncTimer = undefined
+      syncTimer = undefined
       const msg = `sync hard time bound (${syncBounds.hardMs} ms) exceeded while waiting for commit ${mine.target}`
       stopBySync(msg, msg)
     }
-    let softFired = false
-    cancelSyncTimer = clock.after(syncBounds.softMs, () =>
-      turn(() => {
-        if (softFired || closed !== undefined || syncAsk !== mine) return
-        softFired = true
-        cancelSyncTimer = undefined
-        if (stopping) {
-          stopOnSoftTimeout(`stop timed out waiting for sync past ${syncBounds.softMs} ms`)
-          return
-        }
-        if (syncBounds.hardMs <= syncBounds.softMs) {
-          onHardTimeout()
-          return
-        }
-        softTimeTripped = true
-        safe('defect', () =>
-          outside.defect?.({
-            message: `sync soft time bound (${syncBounds.softMs} ms) exceeded while waiting for commit ${mine.target}`,
+    const timer = {
+      cancel: clock.after(
+        stopping ? stopRemaining : syncBounds.softMs,
+        () =>
+          turn(() => {
+            if (syncTimer !== timer || closed !== undefined) return
+            syncTimer = undefined
+            if (stopping) {
+              stopOnSoftTimeout(`stop timed out waiting for sync past ${syncBounds.softMs} ms`)
+              return
+            }
+            if (syncBounds.hardMs <= syncBounds.softMs) {
+              onHardTimeout()
+              return
+            }
+            softTimeTripped = true
+            safe('defect', () =>
+              outside.defect?.({
+                message: `sync soft time bound (${syncBounds.softMs} ms) exceeded while waiting for commit ${mine.target}`,
+              }),
+            )
+            if (closed === undefined && syncAsk === mine) {
+              syncTimer = {
+                cancel: clock.after(syncBounds.hardMs - syncBounds.softMs, () => turn(onHardTimeout), 'sync'),
+              }
+            }
           }),
-        )
-        if (closed === undefined && syncAsk === mine) {
-          cancelSyncTimer = clock.after(syncBounds.hardMs - syncBounds.softMs, () => turn(onHardTimeout))
-        }
-      }),
-    )
-    let gave: unknown
+        'sync',
+        mine.target,
+      ),
+    }
+    syncTimer = timer
+  }
+
+  const maybeAskSync = (forceAll: boolean): void => {
+    if (!watermark || closed !== undefined || storeEnding || syncAsk !== undefined || leaving.length === 0) return
+    const target = wantedSyncTarget(forceAll)
+    if (target === undefined || target <= received) return
+    if (stopping) stopWaitingSince ??= elapsed()
+    const mine = { target }
+    syncAsk = mine
+    armSyncTimer(mine)
+    // Arming a timer calls out to the clock, which can deliver a loss. A watcher-only
+    // store still owes the same notification within the same bounds.
+    if (storeEnding) return
     try {
-      gave = store.sync(target)
+      const sync = store.sync
+      if (storeEnding || sync === undefined) return
+      const gave = sync.call(store, target)
       const thenFn =
         gave !== null && (typeof gave === 'object' || typeof gave === 'function')
           ? (gave as { readonly then?: unknown }).then
@@ -860,8 +881,8 @@ export const host = (ports: Ports): Host => {
       while (true) {
         for (let next = waiting.shift(); next !== undefined; next = waiting.shift()) next()
         if (closed !== undefined) break
-        const quiescent = landing === 0 && kernel.idle(config)
-        maybeAskSync(quiescent || stopping)
+        // The input queue is empty. External work may wait on this write or never finish.
+        maybeAskSync(true)
         if (waiting.length === 0) break
       }
     } finally {
@@ -960,7 +981,7 @@ export const host = (ports: Ports): Host => {
   }
 
   /** What waits for a step is let go: the step has left, was dropped, or will never be. */
-  const released = (waiter: SendWaiter | undefined): void => waiter?.resolve()
+  const released = (waiter: SendWaiter | undefined, outputs?: readonly Output[]): void => waiter?.resolve(outputs)
 
   /** Hands over what work reported since the last frame, each piece of work's as one input. */
   const flush = (): void => {
@@ -1140,7 +1161,7 @@ export const host = (ports: Ports): Host => {
               defect: (error) =>
                 safe('defect', () =>
                   outside.defect?.({
-                    message: `the work of ${output.ref} failed outside its outcome: ${error instanceof Error ? error.message : String(error)}`,
+                    message: `the work of ${output.ref} failed outside its outcome: ${safeReason(error)}`,
                     ref: output.ref,
                     error,
                   }),
@@ -1309,7 +1330,10 @@ export const host = (ports: Ports): Host => {
         break
       case 'stopped':
         waiters(stops, output.ref ?? '', output.gaveUp)
-        if (output.ref === undefined && !stops.has('')) stopping = false
+        if (output.ref === undefined && !stops.has('')) {
+          stopping = false
+          if (syncAsk === undefined) clearSyncTimers()
+        }
         break
       case 'drained':
         waiters(drains, output.owner, output.gaveUp)
@@ -1321,14 +1345,28 @@ export const host = (ports: Ports): Host => {
     }
   }
 
+  const loss = 'the system halted: its store lost what it was built on'
+  const lossReason = (input: GateInput): string =>
+    input.kind === 'lost' ? `lost: ${loss} (${input.why})` : `lost: ${loss}`
+
   const into = (input: GateInput): void => {
     const stepped = kernel.gate.step(gate, input)
     gate = stepped.gate
     if (input.kind === 'durable') {
       durable = Math.max(durable, input.upTo)
-      if (syncAsk !== undefined && durable >= syncAsk.target) {
-        syncAsk = undefined
-        clearSyncTimers()
+      if (syncAsk !== undefined && durable >= syncAsk.target) syncAsk = undefined
+      if (syncAsk === undefined) {
+        // Keep the original timer across contiguous waits on clocks that can jump. When the gate
+        // drains, pause the budget so a slow release alone never times out a stop.
+        if (!stopping || softTimeTripped || clock.elapsed !== undefined || kernel.gate.idle(gate)) {
+          if (stopWaitingSince !== undefined) {
+            const waited = elapsed() - stopWaitingSince
+            // A custom clock that ran backwards gives no safe remaining time to carry across cleanup.
+            stopRemaining = waited >= 0 ? Math.max(0, stopRemaining - waited) : 0
+            stopWaitingSince = undefined
+          }
+          clearSyncTimers()
+        }
         softTimeTripped = false
       }
     }
@@ -1338,7 +1376,7 @@ export const host = (ports: Ports): Host => {
           shown = output.config
           // Shift the step off `leaving` before notifying subscribers so `leaving.length` reflects still-held steps
           const leftStep = leaving.shift()
-          if (leaving.length < syncBounds.softHeld) softCountTripped = false
+          if (!atHeldBound(syncBounds.softHeld)) softCountTripped = false
           const log = output.outputs.find((one) => one.kind === 'log')
           const step = log?.kind === 'log' ? log.step : undefined
           if (step !== undefined) {
@@ -1351,7 +1389,7 @@ export const host = (ports: Ports): Host => {
             act(one, step?.number ?? 0)
           }
           // The gate lets steps go and drops them in the order they were given to it
-          released(leftStep?.waiter)
+          released(leftStep?.waiter, output.outputs)
           break
         }
         case 'dropped':
@@ -1360,16 +1398,16 @@ export const host = (ports: Ports): Host => {
           for (const answer of output.answers) end(answer.to, answer.outcome)
           break
         case 'defect':
+          // The gate reports a deeper loss even after shutdown, without a second halt.
+          if (closed !== undefined && input.kind === 'lost') {
+            closed = 'lost'
+            closedWhy = lossReason(input)
+          }
           safe('defect', () => outside.defect?.({ message: output.message }))
           break
-        case 'halt': {
-          const lossWhy =
-            input.kind === 'lost'
-              ? `lost: the system halted: its store lost what it was built on (${input.why})`
-              : 'lost: the system halted: its store lost what it was built on'
-          shut('lost', 'the system halted: its store lost what it was built on', lossWhy)
+        case 'halt':
+          if (closed === undefined) shut('lost', loss, lossReason(input))
           break
-        }
       }
     }
     // What was held up to here has left, and with it any answer to an ask given up by then
@@ -1400,16 +1438,117 @@ export const host = (ports: Ports): Host => {
       }),
     )
     if (waiter !== undefined) waiter.reject(new CommitFailed(kind, why))
-    if (closed === undefined) {
-      // Pass the host's last known durable number rather than calling store.durable() on a failed store
-      into({ kind: 'stop', durable, why: told })
-      if (closed === undefined) shut('unconfirmed', 'the system stopped before this was answered', told)
+    stopAt(told)
+  }
+
+  const storeStopped = (): boolean => storeEnding === 'beforeNextStep' || storeEnding === 'loss'
+
+  // A method lookup can itself report a loss. Check after the lookup and preserve the
+  // receiver on every call to the store.
+  const readCommit = (): number => {
+    const committed = store.committed
+    if (storeStopped()) return lastCommit
+    const commit = committed.call(store)
+    if (storeStopped()) return lastCommit
+    if (!Number.isFinite(commit)) throw new Error('the store gave back a non-finite commit number')
+    lastCommit = Math.max(lastCommit, commit)
+    return commit
+  }
+
+  // A sync can flush more than its target, including writes made beside this host. Check a
+  // live store at the time of the report, but never go back to a store that reported loss.
+  const checkWatermark = (value: number, lost = false): void => {
+    if (!Number.isFinite(value)) {
+      throw new Error(`the store reported a non-finite durable watermark${lost ? ' on loss' : ''}`)
     }
+    if (watermark) {
+      const latest = lost || storeEnding === 'loss' ? lastCommit : readCommit()
+      if (value > latest) throw new Error(`durable watermark ${value} exceeds the committed number ${latest}`)
+    }
+  }
+
+  const queueLoss = (durable: number, why: unknown): void => {
+    storeEnding = 'loss'
+    // Even a closed gate must hear about a loss that reaches previously published steps.
+    turn(() => into({ kind: 'lost', durable, why: safeReason(why) }))
+  }
+
+  // Validate at receipt. Publication and failures wait their turn, so a notification from
+  // inside step() or sync() cannot re-enter the gate.
+  const reportWatermark = (input: Extract<GateInput, { kind: 'durable' | 'lost' }>): void => {
+    if (input.kind === 'durable' && (closed !== undefined || storeEnding)) return
+    try {
+      if (input.kind === 'lost') checkWatermark(input.durable, true)
+      else checkWatermark(input.upTo)
+    } catch (error) {
+      if (closed !== undefined || storeEnding) return
+      // A bad report from outside a step waits behind inputs already queued. Inside a step
+      // the store itself failed, and no later input can safely enter another transaction.
+      storeEnding = inStep ? 'beforeNextStep' : 'inOrder'
+      turn(() => {
+        if (storeEnding !== 'loss') storeEnding = undefined
+        if (closed === undefined) failCommit('unknown', error, undefined, undefined, undefined)
+      })
+      return
+    }
+    if (input.kind === 'lost') return queueLoss(input.durable, input.why)
+    received = Math.max(received, input.upTo)
+    turn(() => {
+      if (closed === undefined) into(input)
+    })
+  }
+
+  // A handler may queue another one before reporting a loss. Refuse both a new unit and a
+  // handler about to enter a unit that just failed. No output of this interrupted step escapes.
+  const checkUnit = (): void => {
+    if (storeStopped()) throw new Error('the store stopped during a step')
   }
 
   const take = (input: Body): void => {
     const from = ties.get(input)
     ties.delete(input)
+    let before: number | undefined
+    let stepped: ReturnType<Kernel['step']> | undefined
+    let ended: StepEnded | undefined
+    if (closed === undefined) {
+      // Leave receipts in place for shut() until the queued verdict publishes the confirmed prefix.
+      if (storeStopped()) return
+      const begun =
+        input.kind === 'ask'
+          ? deliveries.get(input.from)
+          : input.kind === 'settled'
+            ? working.get(input.work)
+            : undefined
+      try {
+        inStep = true
+        before = readCommit()
+        if (storeStopped()) return
+        const step = store.step
+        if (storeStopped()) return
+        ended = step.call(store, (unit) => {
+          // Opening the transaction, wrapping delivery or reading the clock can all call out.
+          if (storeStopped()) return
+          stepped = within(begun, () => {
+            if (storeStopped()) return undefined
+            const next = { ...input, at: clock.now() } as Input
+            if (storeStopped()) return undefined
+            const result = kernel.step(config, next, (run) => {
+              checkUnit()
+              return unit(() => {
+                checkUnit()
+                return run()
+              })
+            })
+            return storeStopped() ? undefined : result
+          })
+        })
+      } catch (error) {
+        ended = { kind: 'unknown', why: error }
+      } finally {
+        inStep = false
+      }
+      if (stepped === undefined && ended?.kind === 'committed' && storeStopped()) return
+    }
     const waiter = awaited.get(input)
     awaited.delete(input)
     const taken = starting.get(input)
@@ -1418,45 +1557,19 @@ export const host = (ports: Ports): Host => {
       if (taken !== undefined) safe('taken', () => taken(false))
       return released(waiter)
     }
-    const begun =
-      input.kind === 'ask' ? deliveries.get(input.from) : input.kind === 'settled' ? working.get(input.work) : undefined
-    let before: number
-    try {
-      before = store.committed()
-    } catch (error) {
-      return failCommit('unknown', error, input, waiter, taken)
-    }
-    if (typeof before !== 'number' || !Number.isFinite(before)) {
-      return failCommit('unknown', new Error('the store gave back a non-finite commit number'), input, waiter, taken)
-    }
-    let stepped: ReturnType<Kernel['step']> | undefined
-    let ended: StepEnded
-    try {
-      ended = store.step((unit) => {
-        stepped = within(begun, () => kernel.step(config, { ...input, at: clock.now() } as Input, unit))
-      })
-    } catch (error) {
-      return failCommit('unknown', error, input, waiter, taken)
-    }
     if (ended === null || typeof ended !== 'object') {
       return failCommit('unknown', new Error('the store gave back no step outcome'), input, waiter, taken)
     }
     if (ended.kind === 'lost') {
-      if (typeof ended.durable !== 'number' || !Number.isFinite(ended.durable)) {
-        return failCommit(
-          'unknown',
-          new Error('the store reported a non-finite durable watermark on loss'),
-          input,
-          waiter,
-          taken,
-        )
+      const { durable, why } = ended
+      try {
+        checkWatermark(durable, true)
+      } catch (error) {
+        return failCommit('unknown', error, input, waiter, taken)
       }
-      const reason = safeReason(ended.why)
+      queueLoss(durable, why)
       if (taken !== undefined) safe('taken', () => taken(false))
-      if (waiter !== undefined) waiter.reject(new CommitFailed('lost', ended.why))
-      if (closed === undefined) {
-        into({ kind: 'lost', durable: ended.durable, why: reason })
-      }
+      if (waiter !== undefined) waiter.reject(new CommitFailed('lost', why))
       return
     }
     if (ended.kind === 'aborted' || ended.kind === 'unknown') {
@@ -1471,6 +1584,7 @@ export const host = (ports: Ports): Host => {
       return failCommit('unknown', new Error('the store did not commit the step cleanly'), input, waiter, taken)
     }
     const commit = ended.commit
+    lastCommit = Math.max(lastCommit, commit)
     // The work an answer launched is delivered as the ask it answers, whichever input began the step
     for (const output of stepped.outputs) {
       if (output.kind !== 'launch' || output.asked === undefined) continue
@@ -1481,7 +1595,7 @@ export const host = (ports: Ports): Host => {
     if (input.kind === 'asker-gone') deliveries.delete(input.from)
     // The answer to an ask that was given up may be held still, and the name is that ask's until it has left
     if (input.kind === 'asker-gone' && open.get(input.from)?.going) {
-      if (store.watermark && commit > durable) open.set(input.from, { goneBy: commit })
+      if (watermark && commit > durable) open.set(input.from, { goneBy: commit })
       else open.delete(input.from)
     }
     watch.stepped?.({ input, outputs: stepped.outputs, commit, wrote: commit !== before })
@@ -1513,13 +1627,15 @@ export const host = (ports: Ports): Host => {
       outputs: stepped.outputs,
       ...(input.kind === 'ask' ? { asked: input.from } : {}),
     })
-    if (store.watermark && closed === undefined && leaving.length > 0) {
-      if (leaving.length >= syncBounds.hardHeld) {
+    if (watermark && closed === undefined && leaving.length > 0) {
+      if (atHeldBound(syncBounds.softHeld)) maybeAskSync(true)
+      if (closed !== undefined || storeEnding) return
+      if (atHeldBound(syncBounds.hardHeld)) {
         const msg = `sync hard held-steps bound (${syncBounds.hardHeld} held steps) reached`
         stopBySync(msg, msg)
         return
       }
-      if (leaving.length >= syncBounds.softHeld && !softCountTripped) {
+      if (atHeldBound(syncBounds.softHeld) && !softCountTripped) {
         softCountTripped = true
         safe('defect', () =>
           outside.defect?.({
@@ -1536,20 +1652,12 @@ export const host = (ports: Ports): Host => {
   }
 
   // A store is durable up to what it holds when it is opened, and says so as that moves
-  if (store.watermark) {
+  if (watermark) {
     try {
       const initial = store.durable()
-      if (typeof initial !== 'number' || !Number.isFinite(initial)) {
-        failCommit(
-          'unknown',
-          new Error('the store gave back a non-finite durable watermark'),
-          undefined,
-          undefined,
-          undefined,
-        )
-      } else {
-        into({ kind: 'durable', upTo: initial })
-      }
+      checkWatermark(initial)
+      received = initial
+      into({ kind: 'durable', upTo: initial })
     } catch (error) {
       failCommit('unknown', error, undefined, undefined, undefined)
     }
@@ -1557,38 +1665,8 @@ export const host = (ports: Ports): Host => {
   if (closed === undefined) {
     try {
       store.watch({
-        durable: (upTo) =>
-          turn(() => {
-            if (typeof upTo !== 'number' || !Number.isFinite(upTo)) {
-              if (closed === undefined) {
-                failCommit(
-                  'unknown',
-                  new Error('the store reported a non-finite durable watermark'),
-                  undefined,
-                  undefined,
-                  undefined,
-                )
-              }
-              return
-            }
-            into({ kind: 'durable', upTo })
-          }),
-        lost: (lostAt, why) =>
-          turn(() => {
-            if (typeof lostAt !== 'number' || !Number.isFinite(lostAt)) {
-              if (closed === undefined) {
-                failCommit(
-                  'unknown',
-                  new Error('the store reported a non-finite durable watermark on loss'),
-                  undefined,
-                  undefined,
-                  undefined,
-                )
-              }
-              return
-            }
-            into({ kind: 'lost', durable: lostAt, why: safeReason(why) })
-          }),
+        durable: (upTo) => reportWatermark({ kind: 'durable', upTo }),
+        lost: (lostAt, why) => reportWatermark({ kind: 'lost', durable: lostAt, why }),
       })
     } catch (error) {
       failCommit('unknown', error, undefined, undefined, undefined)
@@ -1622,7 +1700,11 @@ export const host = (ports: Ports): Host => {
       send(input)
     },
     stop: (ref) => {
-      if (ref === undefined && closed === undefined) stopping = true
+      if (ref === undefined && closed === undefined && !stopping) {
+        stopping = true
+        stopRemaining = syncBounds.softMs
+        stopWaitingSince = syncAsk === undefined ? undefined : elapsed()
+      }
       const waited = waitFor(stops, ref ?? '', ref === undefined ? { kind: 'stop' } : { kind: 'stop', ref })
       if (ref === undefined && closed === undefined && softTimeTripped) {
         turn(() => {
@@ -1634,8 +1716,8 @@ export const host = (ports: Ports): Host => {
       return waited
     },
     drain: (owner) => waitFor(drains, owner, { kind: 'drain', owner }),
-    send: (to, event, from, run) =>
-      new Promise((resolve, reject) => {
+    send: (to, event, from, run, delivery) =>
+      new Promise<void>((resolve, reject) => {
         // What another system's step caused carries that step as its origin, into the log of the step that takes it
         const input: Body = {
           kind: 'event',
@@ -1645,7 +1727,19 @@ export const host = (ports: Ports): Host => {
           ...(run === undefined ? {} : { run }),
         }
         if (from !== undefined) ties.set(input, from)
-        awaited.set(input, { resolve, reject })
+        awaited.set(input, {
+          resolve: (outputs) => {
+            if (delivery) {
+              delivery.published = {
+                value: same(to, kernel.read(shown, to)),
+                changed: outputs?.some((one) => one.kind === 'publish' && one.changed.includes(to)) ?? false,
+                run: kernel.run(shown, to),
+              }
+            }
+            resolve()
+          },
+          reject,
+        })
         send(input)
       }),
     ask: (to, ask, args, asker) => {
@@ -1715,24 +1809,18 @@ export const host = (ports: Ports): Host => {
     },
     close: (why) =>
       turn(() => {
-        if (closed !== undefined) return
+        if (closed !== undefined || storeEnding) return
         let upTo: number
         try {
-          upTo = store.durable()
+          const read = store.durable
+          if (storeEnding) return
+          upTo = read.call(store)
+          if (storeEnding) return
+          checkWatermark(upTo)
         } catch (error) {
           return failCommit('unknown', error, undefined, undefined, undefined)
         }
-        if (typeof upTo !== 'number' || !Number.isFinite(upTo)) {
-          return failCommit(
-            'unknown',
-            new Error('the store gave back a non-finite durable watermark'),
-            undefined,
-            undefined,
-            undefined,
-          )
-        }
-        into({ kind: 'stop', durable: upTo, why })
-        if (closed === undefined) shut('unconfirmed', 'the system stopped before this was answered', why)
+        stopAt(why, upTo)
       }),
     closed: () => closed !== undefined,
     onClose: (told) => {

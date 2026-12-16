@@ -9,8 +9,8 @@
 // A component reads and sends. It does not ask: an ask is work with an owner, and a component is not one.
 //
 // Each running state is mirrored a field at a time over the kernel's own frozen snapshot: on each publication the
-// mirror swaps `current` atomically and bumps one step version (via a write-only counter so sending inside an effect
-// never tracks the version), while lazy per-field `computed` slots (held via `WeakRef` + `FinalizationRegistry` so
+// binding stages every mirror and run before notifying Vue once. The revision counters are plain
+// so sending inside an effect never tracks them. Lazy per-field `computed` slots (held via `WeakRef` + `FinalizationRegistry` so
 // unsubscribed slots and dynamic keys are collected once readers unmount) compare values by identity (`Object.is`).
 // That guarantees:
 // - zero torn snapshots and zero duplicate runs even for `{ flush: 'sync' }` watchers reading multiple fields or `within`,
@@ -31,8 +31,9 @@ import {
   inject,
   onScopeDispose,
   shallowRef,
+  triggerRef,
+  toRaw,
   toValue,
-  watch,
   watchEffect,
   type App,
   type ComputedRef,
@@ -42,15 +43,33 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { address, sendRun, shownRun, type ChildOf, type Handle, type Shown, type System } from '../runtime/index.ts'
+import { takeDelivery } from '../host/delivery.ts'
+import {
+  address,
+  forBinding,
+  projectedRead,
+  bindingKey,
+  subscribeBinding,
+  sendRun,
+  shownRun,
+  type ChildOf,
+  type Handle,
+  type Shown,
+  type Binding,
+  type BindingSource,
+} from '../runtime/index.ts'
 
-const SYSTEM: InjectionKey<System> = Symbol.for('@apackdev/state/vue/system')
+const SYSTEM: InjectionKey<Binding> = Symbol.for('@apackdev/state/vue/system')
 
 /** A running state of the shape `S`, as a component has it. */
 export interface Bound<V, E extends AnyEvent, S = Shape> {
   /** Where it is and the fields there, as of the last step that left. Each field is tracked apart. */
   readonly state: ComputedRef<V>
-  /** What is sent may be what was read from a state, as it is. Resolves once the step leaves, or rejects if its commit fails. */
+  /**
+   * What is sent may be what was read from a state, as it is. Resolves when the step leaves, no step starts or the
+   * system closes, even if durability is unconfirmed. Rejects with `CommitFailed` on failure of its own commit.
+   * For confirmation use `ask` and check stored rows before retrying an `unconfirmed` operation.
+   */
   readonly send: (event: Read<E>) => Promise<void>
   /**
    * A state it started, by the name it is declared under and the key where it is one of many, as the shape says it
@@ -68,6 +87,7 @@ const deny = (): false => false
 
 /** Maps any reactive mirror proxy back to its current frozen kernel object so `Bound.send` can forward it as-is. */
 const mirrorRaw = new WeakMap<object, () => object>()
+const mirrorKey = Symbol('mirror')
 
 /** Removes collected `WeakRef` slot entries from per-record slot maps so dynamic keys never accumulate. */
 const slotCleanup = new FinalizationRegistry<{
@@ -78,8 +98,7 @@ const slotCleanup = new FinalizationRegistry<{
   if (map.get(key) === ref) map.delete(key)
 })
 
-const readValue = (system: System, ref: string): Value | undefined => {
-  const raw = system.read({ ref }) as Partial<Value> | undefined
+const asValue = (raw: Partial<Value> | undefined): Value | undefined => {
   if (raw === undefined) return undefined
   if (raw.at !== undefined && raw.data !== undefined && raw.pending !== undefined && raw.armed !== undefined) {
     return raw as Value
@@ -90,6 +109,34 @@ const readValue = (system: System, ref: string): Value | undefined => {
     pending: raw.pending ?? EMPTY_RECORD,
     armed: raw.armed ?? EMPTY_RECORD,
   }
+}
+
+// A provider owns its projection. The same raw snapshot can have different views in
+// different apps, and a pending route send needs the view of its own committed step.
+const readValue = (system: Binding, ref: string, previous?: Value): Value | undefined => {
+  if (!system.ops) return asValue(system.read({ ref }))
+  const snapshot = system.ops.read(ref)
+  const { views } = system
+  if (!views) return snapshot
+  const cached = snapshot && views.get(snapshot)
+  if (cached) return cached
+  const view = asValue(projectedRead(system, ref, previous))
+  if (snapshot && view) views.set(snapshot, view)
+  else if (snapshot !== view) throw new Error('A Vue binding must preserve whether its state is running')
+  return view
+}
+
+// An already disposed scope has no live reader to prepare the projection for it.
+const capture = (system: Binding, ref: string) => ({
+  value: readValue(system, ref),
+  run: system.ops?.run(ref),
+})
+
+// Disposal and run selection must not call a decorator again or pair a failed read with a newer run.
+const published = (system: Binding, ref: string) => {
+  const raw = system.ops ? system.ops.read(ref) : readValue(system, ref)
+  const value = raw && system.views ? system.views.get(raw) : raw
+  return { value, run: value && system.ops?.run(ref) }
 }
 
 const keysDiffer = (a: object, b: object): boolean => {
@@ -105,94 +152,76 @@ const isPlainObject = (value: object): boolean => {
   return proto === Object.prototype || proto === null
 }
 
-/** Resolves a mirror proxy (or Vue wrapper over one) to its frozen kernel object without touching opaque objects or invoking getters. */
+// Vue wrappers forward property descriptors, even with a user field called __v_raw. A private
+// descriptor lets us find our own mirrors without asking an arbitrary event proxy for Vue metadata.
 const rawOf = (value: object): object | undefined => {
-  let cur: object = value
-  for (let depth = 0; depth < 8; depth++) {
-    const direct = mirrorRaw.get(cur)
-    if (direct !== undefined) return direct()
-    if (!isPlainObject(cur)) return undefined
-    const desc = Object.getOwnPropertyDescriptor(cur, '__v_raw')
-    if (desc !== undefined && !('value' in desc)) return undefined
-    const next: unknown = (cur as { readonly __v_raw?: unknown }).__v_raw
-    if (desc !== undefined && Object.is(next, desc.value)) return undefined
-    if (next === null || typeof next !== 'object' || next === cur) return undefined
-    cur = next
+  const direct = mirrorRaw.get(value)
+  if (direct) return direct()
+  if (!isPlainObject(value)) return undefined
+  let key: unknown
+  try {
+    key = Object.getOwnPropertyDescriptor(value, mirrorKey)?.value
+  } catch {
+    // Proxies may refuse unknown symbols. Their own event fields are still checked below.
+    return undefined
   }
-  return undefined
-}
-
-/** Iterative cycle-safe check for whether an event payload contains any mirror proxy (never invokes getters). */
-const hasMirror = (root: unknown): boolean => {
-  if (root === null || typeof root !== 'object') return false
-  if (rawOf(root) !== undefined) return true
-  const seen = new Set<object>()
-  const stack: object[] = [root]
-  while (stack.length > 0) {
-    const cur = stack.pop()!
-    if (seen.has(cur)) continue
-    seen.add(cur)
-    if (rawOf(cur) !== undefined) return true
-    if (!Array.isArray(cur) && !isPlainObject(cur)) continue
-    for (const key of Reflect.ownKeys(cur)) {
-      const desc = Object.getOwnPropertyDescriptor(cur, key)
-      if (desc === undefined || !('value' in desc)) continue
-      const child: unknown = desc.value
-      if (child !== null && typeof child === 'object' && !seen.has(child)) stack.push(child)
-    }
-  }
-  return false
+  return key !== null && typeof key === 'object' ? mirrorRaw.get(key)?.() : undefined
 }
 
 /**
- * Replaces any mirror proxy anywhere inside a plain event payload with its current frozen kernel object.
- * Iterative and cycle-safe; preserves accessor descriptors verbatim without invoking getters so the kernel's own
- * getter refusal still fires.
+ * Replace mirrors by their frozen snapshots, copying only containers on a path to a mirror. A field sent next to
+ * its containing snapshot must still be the very same field. Follow reverse edges so all paths through a shared
+ * container are copied together, even in a cyclic payload (which the kernel will refuse).
  */
 const unwrap = (root: unknown): unknown => {
-  if (!hasMirror(root)) return root
+  if (root === null || typeof root !== 'object') return root
+  const parents = new Map<object, object[]>([[root, []]])
   const copies = new Map<object, object>()
-  const queue: object[] = []
-
-  const mapped = (value: unknown): unknown => {
-    if (value === null || typeof value !== 'object') return value
+  for (const value of parents.keys()) {
     const raw = rawOf(value)
-    if (raw !== undefined) return raw
-    const existing = copies.get(value)
-    if (existing !== undefined) return existing
-    if (!Array.isArray(value) && !isPlainObject(value)) return value
-    let dst: object
-    if (Array.isArray(value)) {
-      const arr: unknown[] = []
-      arr.length = value.length
-      const proto: unknown = Object.getPrototypeOf(value)
-      if (proto !== Array.prototype) Object.setPrototypeOf(arr, proto as object | null)
-      dst = arr
-    } else {
-      dst = Object.create(Object.getPrototypeOf(value) as object | null) as object
+    if (raw !== undefined) {
+      copies.set(value, raw)
+      continue
     }
-    copies.set(value, dst)
-    queue.push(value)
-    return dst
+    if (!Array.isArray(value) && !isPlainObject(value)) continue
+    for (const key of Reflect.ownKeys(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, key)
+      if (desc === undefined || !('value' in desc)) continue
+      const child: unknown = desc.value
+      if (child === null || typeof child !== 'object') continue
+      const incoming = parents.get(child)
+      if (incoming === undefined) parents.set(child, [value])
+      else incoming.push(value)
+    }
   }
 
-  const result = mapped(root)
-  for (let i = 0; i < queue.length; i++) {
-    const src = queue[i]!
+  const changed: object[] = []
+  for (const child of copies.keys()) {
+    for (const parent of parents.get(child)!) {
+      if (copies.has(parent)) continue
+      const proto = Object.getPrototypeOf(parent) as object | null
+      if (Array.isArray(parent)) {
+        const copy: unknown[] = []
+        copy.length = parent.length
+        copies.set(parent, Object.setPrototypeOf(copy, proto))
+      } else {
+        copies.set(parent, Object.create(proto) as object)
+      }
+      changed.push(parent)
+    }
+  }
+  for (const src of changed) {
     const dst = copies.get(src)!
     const isArr = Array.isArray(src)
     for (const key of Reflect.ownKeys(src)) {
       if (isArr && key === 'length') continue
       const desc = Object.getOwnPropertyDescriptor(src, key)
       if (desc === undefined) continue
-      if ('value' in desc) {
-        Object.defineProperty(dst, key, { ...desc, value: mapped(desc.value) })
-      } else {
-        Object.defineProperty(dst, key, desc)
-      }
+      if ('value' in desc) desc.value = copies.get(desc.value) ?? desc.value
+      Object.defineProperty(dst, key, desc)
     }
   }
-  return result
+  return copies.get(root) ?? root
 }
 
 interface EachTracker {
@@ -202,8 +231,7 @@ interface EachTracker {
 
 interface Mirror {
   current: Value
-  readonly version: ShallowRef<number>
-  versionNum: number
+  readonly version: ComputedRef<number>
   readonly view: Value
   dataKeysVer: number
   pendingKeysVer: number
@@ -279,7 +307,7 @@ const makeTracked = (
     },
   }
 
-  const view = new Proxy(Object.create(proto) as Record<string, unknown>, {
+  const view: Record<string, unknown> = new Proxy(Object.create(proto) as Record<string, unknown>, {
     get: (_, prop, receiver) => {
       if (prop === '__v_isReadonly' && !Object.hasOwn(getObj(), prop)) return true
       if (prop === '__v_isShallow' && !Object.hasOwn(getObj(), prop)) return shallow
@@ -294,6 +322,7 @@ const makeTracked = (
       return Reflect.ownKeys(getObj())
     },
     getOwnPropertyDescriptor: (_, prop) => {
+      if (prop === mirrorKey) return { configurable: true, value: view }
       if (!hasOf(prop)) return undefined
       const v = readProp(prop)
       return v !== MISSING ? { configurable: true, enumerable: true, writable: false, value: v } : undefined
@@ -355,12 +384,10 @@ const makeGroupView = (
   ) as Readonly<Record<string, Pending | Armed>>
 }
 
-const makeMirror = (now: Value): Mirror => {
-  const version = shallowRef(0)
+const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
   const mirror: Mirror = {
     current: now,
     version,
-    versionNum: 0,
     view: undefined as unknown as Value,
     dataKeysVer: 0,
     pendingKeysVer: 0,
@@ -414,7 +441,7 @@ const makeMirror = (now: Value): Mirror => {
     },
   }
 
-  const stateView = new Proxy({} as Value, {
+  const stateView: Value = new Proxy({} as Value, {
     get: (_, prop, receiver) => {
       if (prop === '__v_isReadonly') return true
       if (prop === '__v_isShallow') return false
@@ -427,6 +454,7 @@ const makeMirror = (now: Value): Mirror => {
       prop === 'at' || prop === 'data' || prop === 'pending' || prop === 'armed' || prop in Object.prototype,
     ownKeys: () => ['at', 'data', 'pending', 'armed'],
     getOwnPropertyDescriptor: (_, prop) => {
+      if (prop === mirrorKey) return { configurable: true, value: stateView }
       if (prop === 'at') return { configurable: true, enumerable: true, writable: false, value: mirror.current.at }
       if (prop === 'data') return { configurable: true, enumerable: true, writable: false, value: dataView }
       if (prop === 'pending') return { configurable: true, enumerable: true, writable: false, value: pendingView }
@@ -470,124 +498,211 @@ const syncMirror = (mirror: Mirror, now: Value): void => {
     if (keysDiffer(prev.armed, now.armed)) mirror.armedKeysVer += 1
     syncEachKeys(prev.armed, now.armed, mirror.armedEach)
   }
-  // Swap the backing snapshot atomically BEFORE triggering so no synchronous watcher ever sees a torn step.
-  // Write a plain counter into `version.value` (never `+= 1`) so an effect that calls `bound.send` never tracks it.
   mirror.current = now
-  mirror.versionNum += 1
-  mirror.version.value = mirror.versionNum
 }
 
-/** Per-component reader state: tracks the run last shown to THIS binding at its current address. */
+/** A named reader remembers the last view even when its address has stopped. */
 interface Reader {
   run: number | undefined
+  shown?: Value | undefined
 }
+
+type Signal = ShallowRef<undefined>
 
 interface Entry {
-  readonly ref: string
-  readonly box: ShallowRef<Value | undefined>
-  mirror: Mirror | undefined
+  readonly system: Binding
+  run: number | undefined
+  readonly version: ComputedRef<number>
+  readonly box: ComputedRef<Value | undefined>
   readonly readers: Set<Reader>
+  readonly own: Signal
+  readonly family: Family
+  groups?: { readonly signal: Signal; readonly size: number }[]
+  revision: number
+  mirror: Mirror | undefined
 }
 
-/** What every component reading one address shares: one mirror, told by one subscription for the whole system. */
+interface Family {
+  readonly root: string
+  readonly signal: Signal
+  size: number
+}
+
 interface Boxes {
-  readonly at: Map<string, Entry>
-  readonly stop: () => void
+  // The runtime supplies one publication. Ordinary readers share a mirror, while each
+  // provider with a decorated read owns a separate projection at the same address.
+  readonly at: Map<string, Map<object, Entry>>
+  readonly families: Map<string, Family>
+  readonly all: Signal
+  readers: number
+  stop?: () => void
 }
-const boxes = new WeakMap<System, Boxes>()
+const boxes = new WeakMap<object, Boxes>()
 
-const applyEntry = (found: Entry, now: Value | undefined): void => {
-  if (now === undefined) {
-    if (found.mirror === undefined) return
-    // Stop tracking on the previous mirror while keeping its last snapshot readable for named readers.
-    // Each reader keeps its own `r.run` so a click while shown nothing still names the ended run it last saw.
-    found.mirror.stop()
-    found.mirror = undefined
-    found.box.value = undefined
-  } else if (found.mirror === undefined) {
-    const mirror = makeMirror(now)
-    found.mirror = mirror
-    found.box.value = mirror.view
-  } else {
-    syncMirror(found.mirror, now)
+const entryFor = (system: Binding, now: Value | undefined, mine: Boxes, ref: string): Entry => {
+  const slash = ref.indexOf('/')
+  const root = slash < 0 ? ref : ref.slice(0, slash)
+  let family = mine.families.get(root)
+  if (!family) {
+    family = { root, signal: shallowRef(undefined), size: 0 }
+    mine.families.set(root, family)
   }
+  family.size++
+  const { all } = mine
+  const entry: Entry = {
+    system,
+    run: system.ops?.run(ref),
+    family,
+    own: shallowRef(undefined),
+    revision: 0,
+    version: computed(() => {
+      void all.value
+      void entry.family.signal.value
+      if (entry.groups) for (const group of entry.groups) void group.signal.value
+      void entry.own.value
+      return entry.revision
+    }),
+    box: computed(() => {
+      void entry.version.value
+      return entry.mirror?.view
+    }),
+    mirror: undefined,
+    readers: new Set(),
+  }
+  if (now !== undefined) entry.mirror = makeMirror(now, entry.version)
+  return entry
 }
 
-const syncEntry = (system: System, found: Entry, ref: string): void => {
-  const now = readValue(system, ref)
-  if (now !== undefined) {
-    const nowRun = shownRun(system, { ref })
-    if (nowRun !== undefined) {
-      for (const r of found.readers) r.run = nowRun
+// A publication sends exactly one notification, after all revisions have advanced. A single
+// address has its own signal. On the first joint change, notify just the common address root
+// (or the system across roots). Keep a bounded set of shared signals per address so alternating
+// groups can publish independently. Membership checks and storage stay linear in the changed
+// and mounted addresses respectively, even as groups come and go.
+const recentGroups = 4
+const publish = (mine: Boxes, changed: readonly Entry[]): void => {
+  const first = changed[0]
+  if (!first) return
+  if (changed.length === 1) return triggerRef(first.own)
+  const shared = first.groups?.find(
+    (group) => group.size === changed.length && changed.every((entry) => entry.groups?.includes(group)),
+  )
+  if (shared) return triggerRef(shared.signal)
+  const sameFamily = changed.every((entry) => entry.family === first.family)
+  if (!sameFamily || first.family.size !== changed.length) {
+    const together = { signal: shallowRef(undefined), size: changed.length }
+    for (const entry of changed) {
+      const groups = (entry.groups ??= [])
+      if (groups.length === recentGroups) groups.shift()
+      groups.push(together)
     }
   }
-  applyEntry(found, now)
+  triggerRef(sameFamily ? first.family.signal : mine.all)
+}
+
+/** Stage all data, running status, remembered named views and run numbers without writing any Vue ref. */
+const syncEntry = (found: Entry, ref: string): void => {
+  const now = readValue(found.system, ref, found.mirror?.current)
+  found.run = found.system.ops?.run(ref)
+  if (now === undefined) {
+    found.mirror?.stop()
+    found.mirror = undefined
+  } else {
+    if (found.mirror === undefined) found.mirror = makeMirror(now, found.version)
+    else syncMirror(found.mirror, now)
+    for (const reader of found.readers) {
+      reader.run = found.run
+      if ('shown' in reader) reader.shown = found.mirror.view
+    }
+  }
+  found.revision++
 }
 
 const reading = (
-  system: System,
+  system: Binding,
   ref: string,
   reader: Reader,
 ): {
-  readonly box: ShallowRef<Value | undefined>
-  readonly view: Value | undefined
+  readonly box: ComputedRef<Value | undefined>
   readonly done: () => void
 } => {
-  // If an entry already exists for `ref` while an in-flight step has not yet updated it (inside a sync watcher on a
-  // sibling address or an early `system.subscribe`), sync its readers' runs and mirror to `shown` BEFORE mutating
-  // any box tables or adding `reader` so a throwing or unmounting watcher can never leak `reader` or orphan it.
-  const existing = boxes.get(system)?.at.get(ref)
-  if (existing !== undefined) syncEntry(system, existing, ref)
-  let all = boxes.get(system)
-  if (all === undefined) {
-    const at: Boxes['at'] = new Map()
-    const stop = system.subscribe((refs) => {
-      let firstError: unknown
-      let hasError = false
-      for (const changed of refs) {
-        const found = at.get(changed)
-        if (found === undefined) continue
-        try {
-          syncEntry(system, found, changed)
-        } catch (error) {
-          if (!hasError) {
-            firstError = error
-            hasError = true
+  const key = bindingKey(system)
+  const provider = system.views ?? key
+  const existing = boxes.get(key)
+  const mine: Boxes = existing ?? {
+    at: new Map(),
+    families: new Map(),
+    all: shallowRef(undefined),
+    readers: 0,
+  }
+  // A wrapper may synchronously mount or dispose a second reader while registering, reading or
+  // unsubscribing. Count this attachment first and retire the entry before calling out on last release.
+  mine.readers++
+  const release = (): void => {
+    if (--mine.readers > 0 || boxes.get(key) !== mine) return
+    boxes.delete(key)
+    mine.stop?.()
+  }
+  let found: Entry
+  try {
+    if (existing === undefined) {
+      boxes.set(key, mine)
+      const subscription = subscribeBinding(system, (refs) => {
+        const changed: Entry[] = []
+        let failure: { error: unknown } | undefined
+        for (const ref of refs) {
+          const views = mine.at.get(ref)
+          if (!views) continue
+          for (const entry of views.values()) {
+            try {
+              syncEntry(entry, ref)
+              changed.push(entry)
+            } catch (error) {
+              // One failed projection or stand-in must not prevent publication of the others.
+              failure ??= { error }
+            }
           }
         }
-      }
-      if (hasError) throw firstError
-    })
-    all = { at, stop }
-    boxes.set(system, all)
+        publish(mine, changed)
+        if (failure) throw failure.error
+      })
+      // Install cleanup first. If a wrapper throws, a nested mount can still own this subscription.
+      mine.stop = subscription.stop
+      subscription.start()
+    }
+    const current = mine.at.get(ref)?.get(provider)
+    if (current) found = current
+    else {
+      const now = readValue(system, ref)
+      // A nested first read can have installed the same address in the meantime.
+      const views = mine.at.get(ref) ?? new Map<object, Entry>()
+      found = views.get(provider) ?? entryFor(system, now, mine, ref)
+      views.set(provider, found)
+      mine.at.set(ref, views)
+    }
+  } catch (error) {
+    release()
+    throw error
   }
-  const liveNow = readValue(system, ref)
-  const liveRun = liveNow === undefined ? undefined : shownRun(system, { ref })
-  let found = all.at.get(ref)
-  if (found === undefined) {
-    const mirror = liveNow === undefined ? undefined : makeMirror(liveNow)
-    found = { ref, box: shallowRef<Value | undefined>(mirror?.view), mirror, readers: new Set() }
-    all.at.set(ref, found)
+  if (found.mirror !== undefined) {
+    reader.run = found.run
+    if ('shown' in reader) reader.shown = found.mirror.view
   }
-  reader.run = liveRun
   found.readers.add(reader)
-  const mine = all
   let finished = false
   return {
     box: found.box,
-    view: found.mirror?.view,
     done: () => {
       if (finished) return
       finished = true
       found.readers.delete(reader)
-      if (found.readers.size > 0) return
-      found.mirror?.stop()
-      if (mine.at.get(ref) === found) mine.at.delete(ref)
-      if (mine.at.size > 0) return
-      if (boxes.get(system) === mine) {
-        mine.stop()
-        boxes.delete(system)
+      if (found.readers.size === 0) {
+        found.mirror?.stop()
+        const views = mine.at.get(ref)!
+        views.delete(provider)
+        if (!views.size) mine.at.delete(ref)
+        if (--found.family.size === 0) mine.families.delete(found.family.root)
       }
+      release()
     },
   }
 }
@@ -599,18 +714,31 @@ const reading = (
  */
 export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resolve?: (name: string) => string) => {
   const bound = (
-    system: System,
+    system: Binding,
     state: ComputedRef<unknown>,
     target: () => { readonly ref: string; readonly run: number | undefined },
     childRef: () => string = () => target().ref,
   ): Bound<unknown, AnyEvent> => ({
     state,
     send: (event) => {
+      const delivery = takeDelivery(state)
       const { ref, run } = target()
       const unwrapped = unwrap(event) as never
-      return run === undefined ? system.send({ ref }, unwrapped) : sendRun(system, { ref }, unwrapped, run)
+      if (!system.ops) return system.send<AnyEvent>({ ref }, unwrapped)
+      const { views } = system
+      if (!views || !delivery) return sendRun(system, { ref }, unwrapped, run, delivery)
+      return sendRun(system, { ref }, unwrapped, run, delivery).then(() => {
+        const receipt = delivery.published
+        if (!receipt?.value) return
+        const value = views.get(receipt.value)
+        if (value) delivery.published = { ...receipt, value }
+        else delete delivery.published
+      })
     },
-    child: ((name: string, key?: string) => system.at(address(childRef(), name, key))) as ChildOf<Shape>,
+    child: ((name: string, key?: string) => {
+      if (!system.at) throw new Error('Bound.child requires the provided system to implement at(ref)')
+      return system.at(address(childRef(), name, key))
+    }) as ChildOf<Shape>,
   })
 
   /** Reads a state the window runs, by name. It keeps the last it read through a stop, until the state runs again. */
@@ -630,61 +758,39 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     const scope = getCurrentScope()
     if (typeof source === 'string') {
       const ref = resolve === undefined ? source : resolve(source)
-      const reader: Reader = { run: undefined }
+      const reader: Reader = { run: undefined, shown: undefined }
       let disposed = scope !== undefined && !scope.active
-      let done: (() => void) | undefined
-      let last: ShallowRef<Value | undefined> | undefined
-      let lastShown: Value | undefined
-      if (!disposed) {
-        onScopeDispose(() => {
-          disposed = true
-          const finish = done
-          done = undefined
-          finish?.()
-          const liveNow = readValue(system, ref)
-          const live = liveNow === undefined ? undefined : shownRun(system, { ref })
-          if (live !== undefined) reader.run = live
-          const snap =
-            liveNow ?? (lastShown === undefined ? undefined : (mirrorRaw.get(lastShown)?.() as Value | undefined))
-          if (last !== undefined) last.value = snap
-        })
+      let live: ReturnType<typeof reading> | undefined
+      const frozen = shallowRef<{ value: Value | undefined }>()
+      const freeze = (): void => {
+        disposed = true
+        live?.done()
+        live = undefined
+        const { value: snap, run } = published(system, ref)
+        if (snap !== undefined) reader.run = run
+        const last = reader.shown === undefined ? undefined : (mirrorRaw.get(reader.shown)?.() as Value)
+        delete reader.shown
+        frozen.value = { value: snap ?? last }
       }
       if (disposed) {
-        const liveNow = readValue(system, ref)
-        const live = liveNow === undefined ? undefined : shownRun(system, { ref })
-        if (live !== undefined) reader.run = live
-        last = shallowRef<Value | undefined>(liveNow)
+        const { value, run } = capture(system, ref)
+        reader.run = run
+        frozen.value = { value }
       } else {
-        const attached = reading(system, ref, reader)
-        if (disposed) {
-          attached.done()
-          last = shallowRef<Value | undefined>(readValue(system, ref))
-        } else {
-          // A component that is being taken down still reads what it last drew. Use `view` (plain field, not
-          // `box.value`) so calling `useState(name)` inside an active effect never tracks `box`.
-          lastShown = attached.view
-          last = shallowRef<Value | undefined>(attached.view)
-          done = attached.done
-          watch(
-            attached.box,
-            (now) => {
-              if (now === undefined) return
-              lastShown = now
-              last!.value = now
-            },
-            { flush: 'sync' },
-          )
-        }
+        onScopeDispose(freeze)
+        live = reading(system, ref, reader)
+        if (disposed) freeze()
       }
       const state = computed(() => {
-        if (last!.value === undefined) throw new Error(`${ref} is read by a component, and no state has run there`)
-        return last!.value
+        const value = frozen.value?.value ?? live?.box.value ?? reader.shown
+        if (value === undefined) throw new Error(`${ref} is read by a component, and no state has run there`)
+        return value
       })
       return bound(
         system,
         state,
         () => {
-          if (!disposed) {
+          if (!disposed && !system.views) {
             const live = shownRun(system, { ref })
             if (live !== undefined) reader.run = live
           }
@@ -701,15 +807,17 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     // (or last shown run while stopped / after dispose) while tracking zero Vue refs and leaking nothing into any
     // active caller `EffectScope`.
     const resolved = computed(() => toValue(source).ref)
+    // A source can return to an address while its replacement is still behind the durability gate.
+    // Remember run numbers for this reader only, without keeping inactive boxes or snapshots alive.
+    const previousRuns = new Map<string, number>()
     let currentReader: Reader = { run: undefined }
     let currentRef = ''
-    const boxRef = shallowRef<{ readonly box: ShallowRef<Value | undefined> } | undefined>(undefined)
+    const boxRef = shallowRef<{ readonly box: { readonly value: Value | undefined } } | undefined>(undefined)
     let currentDone: (() => void) | undefined
     let hasTarget = false
     let disposed = scope !== undefined && !scope.active
     const captureDisposed = (target: string, nextReader: Reader): void => {
-      const liveNow = readValue(system, target)
-      const live = liveNow === undefined ? undefined : shownRun(system, { ref: target })
+      const { value: liveNow, run: live } = capture(system, target)
       if (live !== undefined) nextReader.run = live
       hasTarget = true
       currentRef = target
@@ -724,7 +832,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
           return
         }
         if (currentDone !== undefined && currentRef === target) return
-        const nextReader: Reader = { run: undefined }
+        const nextReader: Reader = { run: previousRuns.get(target) }
         const next = reading(system, target, nextReader)
         // Re-check `source` after `reading()` (skipping `peekRef()` if `reading()` already disposed us) so a
         // redirect or a throwing/self-disposing getter never leaks `nextReader` or `system.subscribe`.
@@ -752,6 +860,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
           return
         }
         const prevDone = currentDone
+        if (currentReader.run !== undefined) previousRuns.set(currentRef, currentReader.run)
         hasTarget = true
         currentRef = target
         currentReader = nextReader
@@ -774,13 +883,13 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     } else {
       onScopeDispose(() => {
         disposed = true
+        previousRuns.clear()
         const hadTarget = currentDone !== undefined
         const finish = currentDone
         currentDone = undefined
         finish?.()
         if (hadTarget) {
-          const liveNow = readValue(system, currentRef)
-          const live = liveNow === undefined ? undefined : shownRun(system, { ref: currentRef })
+          const { value: liveNow, run: live } = published(system, currentRef)
           if (live !== undefined) currentReader.run = live
           // Snap `boxRef` to a private ref holding the frozen kernel snapshot from `shown` at dispose time so a
           // co-mounted reader mutating the shared mirror (including same-step restarts) cannot advance `state.value`,
@@ -805,8 +914,10 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         if (disposed) return { ref: currentRef, run: currentReader.run }
         switchTo(peekRef())
         if (disposed) return { ref: currentRef, run: currentReader.run }
-        const live = shownRun(system, { ref: currentRef })
-        if (live !== undefined) currentReader.run = live
+        if (!system.views) {
+          const live = shownRun(system, { ref: currentRef })
+          if (live !== undefined) currentReader.run = live
+        }
         return { ref: currentRef, run: currentReader.run }
       },
       () => (disposed ? currentRef : resolved.value),
@@ -814,8 +925,9 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
   }
 
   return {
-    /** Gives an app the system its components read. */
-    provide: (app: App, system: System): void => void app.provide(SYSTEM, system),
+    /** Each app sees its own read projection. Stand-ins send by address and need at only for child. */
+    provide: <Source extends BindingSource>(app: App, system: Source): void =>
+      void app.provide(SYSTEM, forBinding(toRaw(system))),
     useState,
   }
 }

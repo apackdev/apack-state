@@ -482,7 +482,7 @@ export const prefixEquivalence: Model['run'] = async (kernel) => {
  * - read-only step on durable commit: 0 syncs
  * - read-only step on commit made beside the system: 1 sync
  * - N writing steps arriving during one sync: at most 2 syncs
- * - write-only step with no output while work is in flight: 0 syncs until output or quiescence
+ * - write-only step with no output while work is in flight: 1 sync when the input queue drains
  */
 export const watermarkOrder: Model['run'] = async (kernel) => {
   let total = 0
@@ -523,8 +523,8 @@ export const watermarkOrder: Model['run'] = async (kernel) => {
     }
   })
 
-  // 2. Write with no output asks for 0 syncs while work is in flight, and 1 at quiescence
-  let sawZeroWhileBusy = 0
+  // 2. A silent write does not wait for unrelated work to settle.
+  let syncedWhileBusy = 0
   total += await every(kernel, { watermark: true }, (w, schedule) => {
     const writeOnly = define({
       data: { started: false },
@@ -555,18 +555,72 @@ export const watermarkOrder: Model['run'] = async (kernel) => {
     schedule.does('writer', [
       'writes silently',
       () => {
-        const syncsBefore = w.syncCount()
+        const busy = !w.idle()
         w.event('s', 'WRITE_SILENT')
-        if (!w.idle() && w.syncCount() === syncsBefore) sawZeroWhileBusy += 1
+        equal(w.syncTargets(), [1], 'draining the input queue asks for the silent write')
+        if (busy) syncedWhileBusy += 1
       },
     ])
     return () => {
       ok(w.idle(), 'quiescence synced the silent write and reached idle')
       equal(w.durableGet('silent'), 1, 'silent write is durable at rest')
-      ok(w.syncCount() <= 2, `at most 2 syncs across GO + silent write + quiescence (got ${w.syncCount()})`)
+      equal(w.syncCount(), 1, 'nothing asked twice')
     }
   })
-  ok(sawZeroWhileBusy > 0, 'silent write asked for 0 syncs while work was in flight')
+  ok(syncedWhileBusy > 0, 'a silent write asked for sync while work was in flight')
+
+  // An independent application timer can fire on either side of durability. The second tell covers two commits.
+  let pending = false
+  let durable = false
+  total += await every(kernel, { watermark: true }, (w) => {
+    let fired = 0
+    w.start(
+      'timer',
+      define({
+        arms: {
+          live: {
+            after: 5,
+            expired: () => {
+              fired++
+              if (w.commit() > w.durable()) pending = true
+              else durable = true
+            },
+          },
+          stale: {
+            after: 10,
+            expired: () => {
+              fired++
+            },
+          },
+        },
+        on: {
+          ARM: (_e, { arm }) => {
+            arm('live')
+            arm('stale')
+          },
+          DISARM: (_e, { disarm }) => disarm('stale'),
+        },
+      }),
+    )
+    w.event('timer', 'ARM')
+    w.event('timer', 'DISARM')
+    w.start('s', counter(w))
+    for (let i = 0; i < 3; i++) w.event('s', 'PUT')
+    return () => {
+      equal(w.took.filter(({ input }) => input.kind === 'expired').length, 2, 'the cancelled timer still arrived late')
+      equal(fired, 1, 'only the live timer ran')
+      equal(w.syncTargets(), [1, 3], 'one wait in flight')
+      equal(
+        w.watchEvents,
+        [
+          ['durable', 1],
+          ['durable', 3],
+        ],
+        'one notification covers commits two and three',
+      )
+    }
+  })
+  ok(pending && durable, 'the timer fired both before and after durability')
 
   return total
 }

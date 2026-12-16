@@ -67,9 +67,9 @@ export interface GraphEdge {
   /**
    * Whether `target` names a state of this system (`'system'`), a peer of it (`'peer'`, written `{ peer }`), which
    * is a state of another system, or a state this one starts (`'child'`), by the name it starts it under, which a
-   * call that works out whom it asks may ask; omitted for `follow`.
+   * call that works out whom it asks may ask. An unresolved net gives `'unknown'`. Omitted for `follow`.
    */
-  readonly targetKind?: 'system' | 'peer' | 'child'
+  readonly targetKind?: 'system' | 'peer' | 'child' | 'unknown'
   /** Event type (`tell`), ask name (`ask`/`load`/`call`), or view name (`follow`), when statically known. */
   readonly name?: string
   /** State path (`''` for root) where this call or declaration appears. */
