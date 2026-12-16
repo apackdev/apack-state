@@ -207,8 +207,8 @@ host receipt for the exact step that handled a send.
 
 Before notifying Vue, the binding stages every changed snapshot and run. A single address has its own
 signal. Joint changes use one notification for the common address root, or for the system across roots.
-Repeated changes to the same set share a narrower signal. Computed fields whose values stay the same
-keep their readers from running again.
+Each address remembers up to four joint signals so recurring groups can notify just their own readers.
+Computed fields whose values stay the same keep their readers from running again.
 
 A reader that switches addresses remembers the last run shown at each address until its scope ends. This costs
 one map entry per distinct address seen. Forgetting a previously displayed run could send a stale click to its

@@ -518,13 +518,63 @@ test('changing sets of roots publish together and repeated changes skip unrelate
     }),
   )
   const expected = [[0, 0, 0]]
-  for (const also of [['b'], ['b', 'c'], [], ['c'], ['b']]) {
+  const warm = new Set()
+  for (const also of [['b'], ['b', 'c'], [], ['c'], ['b'], ['c'], ['b', 'c']]) {
     for (let pass = 0; pass < 2; pass++) {
       invalidations = 0
       await sys.send(targets[0], { type: 'INC', also })
       expected.push(targets.map((h) => sys.read(h).data.n))
-      if (pass === 1 || !also.length) assert.equal(invalidations, 0)
+      if (warm.has(also.join()) || !also.length) assert.equal(invalidations, 0)
+      warm.add(also.join())
     }
   }
   assert.deepEqual(seen, expected)
+})
+
+// holds: package.binding-per-field
+test('a failed stand-in read still publishes the other notified addresses once', async (t) => {
+  const app = createApp({ render: () => null })
+  const { provide, useState } = vueBinding()
+  let notify,
+    n = 0
+  let fail
+  provide(app, {
+    read({ ref }) {
+      if (ref === fail) throw new Error('read failed')
+      return { data: { n } }
+    },
+    async send() {
+      n++
+      notify(['a', 'b'])
+    },
+    subscribe(f) {
+      notify = f
+      return () => {}
+    },
+    at: (ref) => ({ ref }),
+  })
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const [a, b] = scope.run(() => app.runWithContext(() => [useState('a'), useState('b')]))
+  const seen = []
+  scope.run(() =>
+    watchEffect(
+      () => {
+        seen.push([a.state.value.data.n, b.state.value.data.n])
+      },
+      { flush: 'sync' },
+    ),
+  )
+  fail = 'b'
+  await assert.rejects(a.send({ type: 'GO' }), /read failed/)
+  fail = 'a'
+  await assert.rejects(b.send({ type: 'GO' }), /read failed/)
+  fail = undefined
+  await b.send({ type: 'GO' })
+  assert.deepEqual(seen, [
+    [0, 0],
+    [1, 0],
+    [1, 2],
+    [3, 3],
+  ])
 })

@@ -498,7 +498,7 @@ interface Entry {
   readonly readers: Set<Reader>
   readonly own: Signal
   readonly family: Family
-  together?: { readonly signal: Signal; readonly size: number }
+  groups?: { readonly signal: Signal; readonly size: number }[]
   revision: number
   mirror: Mirror | undefined
 }
@@ -535,7 +535,7 @@ const entryFor = (now: Value | undefined, mine: Boxes, ref: string): Entry => {
     version: computed(() => {
       void all.value
       void entry.family.signal.value
-      void entry.together?.signal.value
+      if (entry.groups) for (const group of entry.groups) void group.signal.value
       void entry.own.value
       return entry.revision
     }),
@@ -552,18 +552,26 @@ const entryFor = (now: Value | undefined, mine: Boxes, ref: string): Entry => {
 
 // A publication sends exactly one notification, after all revisions have advanced. A single
 // address has its own signal. On the first joint change, notify just the common address root
-// (or the system across roots). The changed entries also start listening to one shared signal
-// for their next joint change, so a recurring pair never scans its siblings or unrelated roots.
+// (or the system across roots). Keep a bounded set of shared signals per address so alternating
+// groups can publish independently. Membership checks and storage stay linear in the changed
+// and mounted addresses respectively, even as groups come and go.
+const recentGroups = 4
 const publish = (mine: Boxes, changed: readonly Entry[]): void => {
   const first = changed[0]
   if (!first) return
   if (changed.length === 1) return triggerRef(first.own)
-  if (first.together?.size === changed.length && changed.every((entry) => entry.together === first.together))
-    return triggerRef(first.together.signal)
+  const shared = first.groups?.find(
+    (group) => group.size === changed.length && changed.every((entry) => entry.groups?.includes(group)),
+  )
+  if (shared) return triggerRef(shared.signal)
   const sameFamily = changed.every((entry) => entry.family === first.family)
   if (!sameFamily || first.family.size !== changed.length) {
     const together = { signal: shallowRef(undefined), size: changed.length }
-    for (const entry of changed) entry.together = together
+    for (const entry of changed) {
+      const groups = (entry.groups ??= [])
+      if (groups.length === recentGroups) groups.shift()
+      groups.push(together)
+    }
   }
   triggerRef(sameFamily ? first.family.signal : mine.all)
 }
@@ -615,13 +623,21 @@ const reading = (
       boxes.set(key, mine)
       const subscription = subscribeBinding(system, (refs) => {
         const changed: Entry[] = []
+        let failure: { error: unknown } | undefined
         for (const ref of refs) {
           const found = mine.at.get(ref)
           if (found === undefined) continue
-          syncEntry(system, found, ref)
-          changed.push(found)
+          try {
+            syncEntry(system, found, ref)
+            changed.push(found)
+          } catch (error) {
+            // A stand-in can throw while reading one address. Publish successful reads before
+            // propagating the failure so the raw and reactive views stay in sync.
+            failure ??= { error }
+          }
         }
         publish(mine, changed)
+        if (failure) throw failure.error
       })
       // Install cleanup first. If a wrapper throws, a nested mount can still own this subscription.
       mine.stop = subscription.stop
