@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
-import { state, system } from '../../package/index.ts'
+import { given, state, system } from '../../package/index.ts'
 import { manualClock } from '../../package/testing.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
@@ -749,4 +749,46 @@ test('send checks and uses one address and refuses a completely unreadable mark'
   )
   assert.throws(() => opaque.send(event), /verify/)
   assert.equal(sys.read(h).data.n, 2)
+})
+
+// holds: step.named-run
+test('a projection that once returned the original snapshot may fail after reading a replacement run', async (t) => {
+  const faults = []
+  const sys = system({ onFault: (e) => faults.push(e) })
+  t.after(() => sys.close())
+  const page = state()({
+    data: { id: given, clicks: 0 },
+    on: { CLICK: (_, { data }) => ({ data: { clicks: data.clicks + 1 } }) },
+  })
+  const root = sys.start(
+    'root',
+    state()({
+      data: { id: 'one' },
+      starts: (start) => ({ page: start({ state: page, from: ['id'], args: (d) => ({ id: d.id }) }) }),
+      on: { SHOW: (e) => ({ data: { id: e.id } }) },
+    }),
+  )
+  const h = sys.at('root/page')
+  const failure = new Error('formatting failed')
+  const view = mount(
+    t,
+    {
+      ...sys,
+      read(to) {
+        const raw = sys.read(to)
+        if (!raw || raw.data.id === 'one') return raw
+        if (raw.data.id === 'two') throw failure
+        return { ...raw, data: { ...raw.data, id: 'view:' + raw.data.id } }
+      },
+    },
+    h,
+  )
+  assert.equal(view.state.value.data.id, 'one')
+  await sys.send(root, { type: 'SHOW', id: 'two' })
+  assert.deepEqual(faults, [failure])
+  assert.equal(view.state.value.data.id, 'one')
+  await view.send({ type: 'CLICK' })
+  assert.equal(sys.read(h).data.clicks, 0)
+  await sys.send(root, { type: 'SHOW', id: 'three' })
+  assert.equal(view.state.value.data.id, 'view:three')
 })
