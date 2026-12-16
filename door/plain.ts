@@ -78,6 +78,17 @@ type ArrayExtra<T, Seen, Depth extends readonly unknown[]> = {
   ]-?: Definite<NonPlain<T[K], Seen, Depth>>
 }
 
+// A string index absorbs template keys in keyof T, and an index of either kind can absorb a named
+// field. Read the mapped refusals separately at each width. Only a literal key requires a property
+// in Record<K, unknown>, even when the original field was optional.
+type NarrowKeys<T> = keyof { [K in keyof T as string extends K ? never : number extends K ? never : K]: never }
+type NamedKeys<T> = keyof { [K in keyof T as {} extends Record<K, unknown> ? never : K]: never }
+type Kinds<T> = T[keyof T] | T[NarrowKeys<T>] | T[NamedKeys<T>]
+
+type BadFields<T, Seen, Depth extends readonly unknown[]> = {
+  [K in keyof T]-?: K extends string | number ? Definite<NonPlain<T[K], Seen, Depth>> : never
+}
+
 /**
  * What is not plain data in `T` on string/number-keyed properties up to depth 16 (depth 0 = declared root, depth 16 =
  * 16 nested property/array hops; deeper positions and symbol-keyed properties are left to run time so internal phantom
@@ -95,11 +106,8 @@ export type NonPlain<T, Seen = never, Depth extends readonly unknown[] = []> = u
           : SeenIn<T, Seen> extends true
             ? never
             : T extends readonly (infer U)[]
-              ? | Definite<NonPlain<U, Seen | T, [...Depth, 0]>>
-                | ArrayExtra<T, Seen | T, [...Depth, 0]>[keyof ArrayExtra<T, Seen | T, [...Depth, 0]>]
-              : {
-                  [K in keyof T & (string | number)]-?: Definite<NonPlain<T[K], Seen | T, [...Depth, 0]>>
-                }[keyof T & (string | number)]
+              ? Definite<NonPlain<U, Seen | T, [...Depth, 0]>> | Kinds<ArrayExtra<T, Seen | T, [...Depth, 0]>>
+              : Kinds<BadFields<T, Seen | T, [...Depth, 0]>>
         : LeafBad<T>
     : never
 
@@ -115,7 +123,7 @@ type BadCall<C> = C extends { readonly single: infer In }
       ? Definite<NonPlain<In>>
       : never
 
-type BadCalls<C> = { [K in keyof C]-?: Definite<BadCall<C[K]>> }[keyof C]
+type BadCalls<C> = Kinds<{ [K in keyof C]-?: Definite<BadCall<C[K]>> }>
 
 type BadShapeOther<S> =
   | (S extends { readonly reports: infer R } ? Definite<NonPlain<R>> : never)
@@ -146,7 +154,7 @@ type BadAsk<Q> = Q extends unknown
     | ('refuses' extends keyof Q ? Definite<BadRefuses<Required<Q>['refuses' & keyof Q]>> : never)
   : never
 
-type BadAsks<A> = { [K in keyof A]-?: Definite<BadAsk<A[K]>> }[keyof A]
+type BadAsks<A> = Kinds<{ [K in keyof A]-?: Definite<BadAsk<A[K]>> }>
 
 /** Refuses any non-plain kind declared in a state's shape (`data`, `given`, `reports`, `progress`, `calls`, nested `states`), events, internal events, or asks. */
 export type PlainDeclared<S, E, A, I> = PlainStates<S> &
