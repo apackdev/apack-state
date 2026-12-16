@@ -1367,7 +1367,7 @@ const place = (
   // What is left is taken down while the state is still on the path it leaves, so that its exits see it there
   leave(w, r.ref, leaving, false)
   setRunning(w, { ...r, path, entered, data: Object.freeze(data), moves: starting ? 0 : r.moves + 1 }, r.ref)
-  dirtyDecls(w, r.ref, Object.keys(give))
+  if (!starting) dirtyDecls(w, r.ref, Object.keys(give))
   const moved: SetupMove[] = []
   for (let depth = keep + 1; depth < defs.length; depth++) {
     const move = enter(w, r.ref, depth)
@@ -1451,7 +1451,15 @@ interface Taken {
 /** Reads the change a handler returned and makes it the kernel's, or throws `Refused`: nothing is made of it yet. */
 const changeOf = (next: Next | void): Taken | undefined => {
   if (next === undefined) return undefined
-  if (typeof next !== 'object' || next === null || Array.isArray(next) || thenable(next)) {
+  // A class or inherited change may supply at or data. Only a plain record can be an empty
+  // change, so an opaque value such as a Map cannot keep effects from an invalid handler.
+  if (
+    typeof next !== 'object' ||
+    next === null ||
+    Array.isArray(next) ||
+    thenable(next) ||
+    (!table(next) && !('at' in next) && !('data' in next))
+  ) {
     throw new Refused('a handler returns a change or nothing, and is synchronous')
   }
   for (const key of Object.keys(next)) {
@@ -2847,6 +2855,25 @@ const unasked = (w: Working, d: Decl, where: string, error: unknown): void =>
  * throws, or gives what cannot be asked for, is a defect: what it has live goes on, and it is not asked again
  * for the same values.
  */
+/** Validate the entire list before running args. An array supplied by each can override methods or
+ * change between reads, so consume only the indexed values captured here. */
+const keysOfEach = (input: readonly string[]): string[] => {
+  if (thenable(input)) throw new Error('its each is synchronous, and gives what could be awaited')
+  if (!Array.isArray(input)) throw new Error('its each gives what is not a list of keys')
+  const length = input.length
+  if (!Number.isSafeInteger(length) || length < 0) throw new Error('its each gives what is not a list of keys')
+  const seen = new Set<string>()
+  const keys: string[] = []
+  for (let i = 0; i < length; i++) {
+    const key: unknown = Object.hasOwn(input, i) ? input[i] : undefined
+    if (typeof key !== 'string') throw new Error('its each gives what is not a list of keys')
+    if (seen.has(key)) throw new Error('its each gives a key twice')
+    seen.add(key)
+    keys.push(key)
+  }
+  return keys
+}
+
 /** Marks declarations on `ref` whose `from` lists any of `fields` as needing re-check. */
 const dirtyDecls = (w: Working, ref: string, fields: readonly string[]): void => {
   for (const d of w.cfg.decls) {
@@ -2862,11 +2889,7 @@ const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl 
   if (!again && d.values !== undefined && values.every((value, at) => Object.is(value, d.values?.[at]))) return d
   try {
     const { each } = declared
-    const keys: readonly (string | undefined)[] = each === undefined ? [undefined] : each(data)
-    if (thenable(keys)) throw new Error('its each is synchronous, and gives what could be awaited')
-    if (!Array.isArray(keys) || (declared.each !== undefined && keys.some((key) => typeof key !== 'string')))
-      throw new Error('its each gives what is not a list of keys')
-    if (new Set(keys).size !== keys.length) throw new Error('its each gives a key twice')
+    const keys = each === undefined ? [undefined] : keysOfEach(each(data))
     const wanted = keys.flatMap((key) => askFor(d, declared, data, key) ?? [])
     return setDecl(w, d, { values, wanted, dirty: true })
   } catch (error) {
@@ -3616,22 +3639,30 @@ const snapshot = (config: Config): Readonly<Record<string, Value>> => {
 }
 
 /** How much a value keeps: each field of each plain object and each place of each list it reaches, once. */
-const sizeOf = (value: unknown, seen: Set<object>): number => {
-  if (
-    value === null ||
-    typeof value !== 'object' ||
-    seen.has(value) ||
-    defined(value) ||
-    copiedDefs.has(value) ||
-    !plain(value)
-  )
-    return 0
-  seen.add(value)
+const sizeOf = (config: Config): number => {
+  const pending: unknown[] = [config]
+  const seen = new Set<object>()
   let size = 0
-  for (const key of Reflect.ownKeys(value)) {
-    if (key === 'length' && Array.isArray(value)) continue
-    const field = Reflect.getOwnPropertyDescriptor(value, key)
-    size += 1 + (field !== undefined && 'value' in field ? sizeOf(field.value, seen) : 0)
+  while (pending.length > 0) {
+    const value = pending.pop()
+    if (value === null || typeof value !== 'object' || seen.has(value) || defined(value) || copiedDefs.has(value))
+      continue
+    seen.add(value)
+    try {
+      if (!plain(value)) continue
+      for (const key of Reflect.ownKeys(value)) {
+        if (key === 'length' && Array.isArray(value)) continue
+        try {
+          const field = Reflect.getOwnPropertyDescriptor(value, key)
+          size++
+          if (field !== undefined && 'value' in field) pending.push(field.value)
+        } catch {
+          // A proxy may refuse only this key. Its other fields can still be counted.
+        }
+      }
+    } catch {
+      // A stored proxy may have been revoked. Count the other values we can still inspect.
+    }
   }
   return size
 }
@@ -3653,5 +3684,5 @@ export const reference: Kernel = {
     // A stop that is not finished is owed work or a release, so it needs no clause of its own
     return cfg.work.length === 0 && cfg.holds.every((hold) => hold.status === 'held')
   },
-  size: (config) => sizeOf(config, new Set()),
+  size: sizeOf,
 }

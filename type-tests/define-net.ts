@@ -4,6 +4,7 @@ import {
   defineNet,
   givenOf,
   system,
+  type AnyNet,
   type DefinedNet,
   type Handle,
   type NetDefineBuilder,
@@ -48,6 +49,18 @@ type PeerlessNet = {
   views: {}
 }
 export const peerlessNet = defineNet<PeerlessNet>()
+
+// Heterogeneous metadata is read-only. Only an explicit erasure exposes builders for an unspecified net.
+export const metadata: Record<string, AnyNet> = { appNet, peerlessNet }
+const names = (net: AnyNet) => net.peers.map(net.resolve)
+names(appNet)
+// @ts-expect-error metadata does not allow a state to be built against the wrong net
+metadata['appNet']!.state()
+// @ts-expect-error the peer list is read-only
+metadata['appNet']!.peers.push('extra')
+// oxlint-disable-next-line typescript/no-explicit-any -- deliberate erasure
+export const erased: DefinedNet<any>[] = [appNet, peerlessNet]
+export const extended = { ...appNet, name: 'app' }
 
 // Overlapping here/peer name is refused at `defineNet`
 type OverlapNet = {

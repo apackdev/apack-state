@@ -70,8 +70,9 @@ export const typedNetExplore = (): void => {
     const _reduced: false = r.reduced
     const _complete: boolean = r.complete
     const _orderings: number = r.orderings
+    const _times: readonly number[] = r.times
     const _text: string = formatExplored(r)
-    void [_scope, _reduced, _complete, _orderings, _text]
+    void [_scope, _reduced, _complete, _orderings, _times, _text]
   })
   void complete.then((r) => {
     const _mustBeTrue: true = r.complete

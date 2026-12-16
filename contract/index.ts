@@ -668,16 +668,38 @@ const safePlainFlag = (value: object, where: string): boolean => {
   }
 }
 
+/** A hole can still supply a different name on every read after freezing. Require an own value at each index. */
+const readNames = (array: object, what: string, copy?: string[]): void => {
+  const length: unknown = descriptorOf(array, 'length', what)?.value
+  if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0)
+    throw new TypeError(`${what} must be a plain array`)
+  for (let i = 0; i < length; i++) {
+    const field = descriptorOf(array, i, what)
+    if (!field) throw new TypeError(`${what} has no field at ${i}`)
+    if (!('value' in field)) throw new TypeError(`${what} reads ${i} through a getter`)
+    copy?.push(field.value)
+  }
+}
+
+/** Copy a declaration's names before the door adds an each field. Leave non-lists for the kernel to refuse. */
+export const copyNames = (value: unknown, what: string): readonly string[] | undefined => {
+  if (typeof value !== 'object' || value === null || !safeCheckPlain(value, what)) return undefined
+  const names: string[] = []
+  readNames(value, what, names)
+  return Object.freeze(names)
+}
+
 /**
  * Checks iteratively that a definition's `data` table holds only plain data with no getters and no cycles. Shared
  * acyclic references are allowed, and `given` (a symbol) is allowed as a required-field mark. When `frozen` is true
  * (after `freezeThrough`), also requires every visited object/array to be non-extensible with non-configurable,
  * non-writable properties so a Proxy that lied during `freezeThrough` cannot remain unfrozen.
  */
-const checkPlainData = (value: unknown, what: string, frozen: boolean): void => {
+const checkPlainData = (value: unknown, what: string, frozen: boolean, names = false): void => {
   if (typeof value === 'function') throw new TypeError(`${what} is not plain data (function)`)
   if (typeof value !== 'object' || value === null) return
   const rootArray = safeCheckPlain(value, what)
+  if (rootArray && names) readNames(value, what)
   if (frozen && isExtensible(value))
     throw new TypeError(`${what} could not be frozen, so it could change after it was defined`)
   const seen = new Set<object>([value])
@@ -789,23 +811,25 @@ const settleDef = (def: unknown, what: string, seen: Set<object>, frozen: boolea
   if (typeof def !== 'object' || def === null || seen.has(def)) return
   seen.add(def)
   settle(def, what, frozen)
-  const ownOf = (key: string): unknown => {
-    const held = descriptorOf(def, key, what)
+  const ownOf = (key: string, table: object = def, where = what): unknown => {
+    const held = descriptorOf(table, key, where)
     return held !== undefined && held.enumerable ? held.value : undefined
   }
   for (const key of TABLES) settle(ownOf(key), `${what}'s ${key}`, frozen)
-  const data = ownOf('data')
-  if (data !== undefined) checkPlainData(data, `${what}'s data`, frozen)
+  checkPlainData(ownOf('data'), `${what}'s data`, frozen)
+  checkPlainData(ownOf('postpones'), `${what}'s postpones`, frozen, true)
   for (const key of NESTED) {
     const entries = ownOf(key)
     if (typeof entries !== 'object' || entries === null) continue
     for (const [name, entry] of ownEntries(entries, `${what}'s ${key}`)) {
-      settle(entry, `${what}'s ${key} ${name}`, frozen)
+      const where = `${what}'s ${key} ${name}`
+      settle(entry, where, frozen)
+      if (typeof entry !== 'object' || entry === null) continue
+      if (key === 'starts' || key === 'follows' || key === 'loads')
+        checkPlainData(ownOf('from', entry, where), `${where} from`, frozen, true)
+      if (key === 'loads') checkPlainData(ownOf('every', entry, where), `${where} every`, frozen)
       // A state it starts is a definition of its own, settled as this one is
-      if (key === 'starts' && typeof entry === 'object' && entry !== null) {
-        const child = descriptorOf(entry, 'state', `${what}'s ${key} ${name}`)
-        if (child !== undefined && child.enumerable) settleDef(child.value, `${what}'s ${key} ${name}`, seen, frozen)
-      }
+      if (key === 'starts') settleDef(ownOf('state', entry, where), where, seen, frozen)
     }
   }
   const states = ownOf('states')

@@ -56,6 +56,7 @@ import {
 import { checkStore, manualClock, waitFor, type StoreCaseResult } from '@apackdev/state/testing'
 export type Net = { here: { log: { events: { type: 'LINE'; line: string } } }; peers: {}; views: {} }
 export const net = defineNet<Net>()
+export const ext = { ...net, name: 'app' }
 export const { state: netState, define: netDefine } = net
 export const logNamed = net.define('log')
 export const logDefiner = net.define('log')<{ data: { n: number } }>()

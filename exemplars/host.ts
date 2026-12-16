@@ -171,41 +171,6 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
     }
   }
 
-  const nativeStackGet = Object.getOwnPropertyDescriptor(new Error(), 'stack')?.get
-  const nativeStackStr = nativeStackGet === undefined ? '' : Function.prototype.toString.call(nativeStackGet)
-
-  const isDataField = (obj: object, key: string): boolean => {
-    try {
-      let cur: object | null = obj
-      for (let d = 0; cur !== null && d < 64; d++) {
-        const desc = Object.getOwnPropertyDescriptor(cur, key)
-        if (desc !== undefined) return 'value' in desc
-        cur = Object.getPrototypeOf(cur)
-      }
-      return cur === null
-    } catch {
-      return false
-    }
-  }
-
-  const isNativeStackGetter = (obj: object): boolean => {
-    try {
-      let cur: object | null = obj
-      for (let d = 0; cur !== null && d < 64; d++) {
-        const desc = Object.getOwnPropertyDescriptor(cur, 'stack')
-        if (desc !== undefined) {
-          if (desc.get === undefined) return false
-          if (desc.get === nativeStackGet) return true
-          return nativeStackStr !== '' && Function.prototype.toString.call(desc.get) === nativeStackStr
-        }
-        cur = Object.getPrototypeOf(cur)
-      }
-      return cur !== null
-    } catch {
-      return true
-    }
-  }
-
   const normaliseError = (
     thrown: unknown,
     seen = new Set<object>(),
@@ -224,7 +189,6 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         let hasStringMessage = false
         let hasRawMessage = false
         let rawMessage: unknown
-        let stack: string | undefined
         let code: string | number | undefined
         let hasCause = false
         let rawCause: unknown
@@ -245,14 +209,6 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         } catch {
           // ignore throwing message getter
         }
-        if ((isDataField(thrown, 'name') && isDataField(thrown, 'message')) || !isNativeStackGetter(thrown)) {
-          try {
-            const s: unknown = thrown.stack
-            if (typeof s === 'string') stack = s
-          } catch {
-            // ignore throwing stack getter
-          }
-        }
         try {
           const c: unknown = (thrown as { readonly code?: unknown }).code
           if (typeof c === 'string' || typeof c === 'number') code = c
@@ -265,13 +221,6 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         } catch {
           // ignore throwing cause getter
         }
-        const plain = {
-          name,
-          message,
-          ...(stack === undefined ? {} : { stack }),
-          ...(code === undefined ? {} : { code }),
-          ...(hasCause ? { cause: normaliseError(rawCause, seen, depth + 1).plain } : {}),
-        }
         let summary: string
         if (hasStringMessage) {
           summary = message
@@ -283,6 +232,19 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
           summary = name === '' ? text : text === '' ? name : `${name}: ${text}`
         } else {
           summary = name
+        }
+        const plain = {
+          name,
+          message,
+          ...(code === undefined ? {} : { code }),
+          ...(hasCause ? { cause: normaliseError(rawCause, seen, depth + 1).plain } : {}),
+        }
+        try {
+          // Native stack formatting can run other getters again. Keep the failure as captured above.
+          const stack: unknown = thrown.stack
+          if (typeof stack === 'string') return { plain: { ...plain, stack }, message: summary }
+        } catch {
+          // The rest of the failure is still usable.
         }
         return { plain, message: summary }
       } finally {

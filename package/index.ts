@@ -32,6 +32,7 @@ export {
   prepared,
   state,
   type AllStarts,
+  type AnyNet,
   type AnyState,
   type AnswerScope,
   type AnsweredWith,

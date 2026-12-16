@@ -347,7 +347,7 @@ const computeDeadCauses = (
 /** A target a call that works out whom it asks may give: a name, a peer, or a state its state starts. */
 interface WorkedOut {
   readonly target: string
-  readonly kind: 'system' | 'peer' | 'child'
+  readonly kind: NonNullable<GraphEdge['targetKind']>
 }
 
 const analyseState = (
@@ -1222,13 +1222,20 @@ const analyseState = (
     }
     return singleStringLiteral(checker.getTypeAtLocation(node))
   }
+  const namedTarget = (target: string, node: TS.Node): 'system' | 'peer' | 'unknown' => {
+    if (peers) return peers.has(target) ? 'peer' : 'system'
+    noteUncertain(`could not determine whether '${target}' is a peer of this net`, node)
+    return 'unknown'
+  }
   /**
    * Reads a static target ref from a `tell`/`ask` target argument: a name (`'ref'`), or a peer's (`{ peer: 'ref' }`).
    * Respects `overwrittenByUnread` on object literals.
    */
-  const staticTargetOf = (node: TS.Node): { readonly target: string; readonly kind: 'system' | 'peer' } | undefined => {
+  const staticTargetOf = (
+    node: TS.Node,
+  ): { readonly target: string; readonly kind: 'system' | 'peer' | 'unknown' } | undefined => {
     const str = staticString(node)
-    if (str !== undefined) return { target: str, kind: peers.has(str) ? 'peer' : 'system' }
+    if (str !== undefined) return { target: str, kind: namedTarget(str, node) }
     const unwrapped = unwrapTransparentOrFreeze(env, node)
     if (unwrapped && ts.isObjectLiteralExpression(unwrapped)) {
       const flat = flattenObjectLiteral(env, unwrapped, spreadCache)
@@ -1281,7 +1288,7 @@ const analyseState = (
       if (names === undefined) return 'unread'
       const kind = given.isStringLiteral() ? undefined : name ? ('child' as const) : ('peer' as const)
       for (const target of names) {
-        const at = { target, kind: kind ?? (peers.has(target) ? ('peer' as const) : ('system' as const)) }
+        const at = { target, kind: kind ?? namedTarget(target, to) }
         if (!found.some((each) => each.target === at.target && each.kind === at.kind)) found.push(at)
       }
     }

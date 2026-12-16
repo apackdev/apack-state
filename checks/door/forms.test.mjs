@@ -41,6 +41,25 @@ class Opaque {
   }
 }
 
+test('from reports a declaration error when an array trap throws', () => {
+  const build = (from) =>
+    state()({
+      data: { n: 0 },
+      loads: (load) => ({ page: load({ from, args: ({ n }) => n, work() {}, done() {} }) }),
+    })
+  for (const trap of ['getPrototypeOf', 'getOwnPropertyDescriptor']) {
+    const bad = new Proxy(['n'], {
+      [trap]() {
+        throw 'unreadable'
+      },
+    })
+    throws(() => build(bad), { name: 'TypeError', message: /from/ })
+  }
+  const { proxy, revoke } = Proxy.revocable(['n'], {})
+  revoke()
+  throws(() => build(proxy), { name: 'TypeError', message: /from/ })
+})
+
 test('a draft is copied and settled as deep as its data is, without the stack', () => {
   let deep = { leaf: 0 }
   for (let i = 0; i < 100_000; i++) deep = { next: deep }
@@ -2028,6 +2047,38 @@ for (const [name, kernel] of kernels) {
     await sys.settled()
     equal([...did].sort(), ['answer', 'load', 'write'])
     equal(defects, [])
+  })
+
+  test(`${name}: work reports the original defect even when its message cannot be read`, async (t) => {
+    const reported = [],
+      faults = []
+    const { sys } = make(t, kernel, { onDefect: (d) => reported.push(d), onFault: (err) => faults.push(err) })
+    const errors = [
+      Object.create(null),
+      Object.defineProperty(new Error(), 'message', {
+        get() {
+          throw new Error('getter')
+        },
+      }),
+    ]
+    sys.start(
+      's',
+      state()({
+        run: {
+          work: (_, { defect }) => {
+            for (const error of errors) defect(error)
+          },
+          done: () => {},
+        },
+      }),
+    )
+    await sys.settled()
+    equal(reported.length, errors.length)
+    reported.forEach((d, i) => {
+      ok(d.error === errors[i])
+      ok(d.message.includes('the work of s failed outside its outcome'))
+    })
+    equal(faults, [])
   })
 
   test(`${name}: a cleanup that throws as its work is dropped is a defect, once every other has run`, async (t) => {

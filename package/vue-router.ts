@@ -13,6 +13,10 @@ export interface RouteSyncRouter<Route = unknown, To = unknown> {
   readonly currentRoute: Readonly<Ref<Route>>
   push(to: To): Promise<unknown>
   replace(to: To): Promise<unknown>
+  /** Optional Vue Router hooks let sync distinguish a pending replacement from one that failed in place. */
+  beforeEach?(listener: (to: unknown) => void): () => void
+  afterEach?(listener: (to: unknown, from: unknown, failure?: unknown) => void): () => void
+  onError?(listener: (error: unknown, to: unknown) => void): () => void
 }
 
 /** Structural subset of `@apackdev/state/vue`'s `Bound<V, E, S>` (or any reactive `{ state, send }` surface). */
@@ -26,7 +30,8 @@ export interface RouteSyncBound<V, E> {
  *
  * When provided, `equal` must be an equivalence relation over `Slice` (reflexive, symmetric, transitive). When
  * omitted, a built-in shallow equality check compares primitives, flat arrays, and flat plain objects (including
- * array-valued fields such as multi-value query params).
+ * array-valued fields such as multi-value query params). Nested projections require `equal`. Without it they
+ * throw at setup, or stop synchronization and report the first later violation via `onError` or `console.error`.
  */
 export interface RouteSyncSpec<V, E, Slice, Route, To> {
   /** Parse the URL-owned slice atomically from the current route. */
@@ -48,8 +53,12 @@ export interface RouteSyncSpec<V, E, Slice, Route, To> {
    * committed route slice.
    */
   readonly mode?: (this: void, next: NoInfer<Slice>, prev: NoInfer<Slice>, value: NoInfer<V>) => 'push' | 'replace'
-  /** Optional error sink when the active navigation or route-driven send rejects (suppressed after disposal or superseding). */
-  readonly onError?: (this: void, error: unknown) => void
+  /**
+   * Called for an active navigation or send failure, or for an invalid projection that stopped sync.
+   * Call `takeOver()` synchronously to handle recovery (e.g. navigate to an error page) without automatic rollback.
+   * Without a handler, errors go to `console.error`. Disposed and superseded operations stay quiet.
+   */
+  readonly onError?: (this: void, error: unknown, takeOver: () => void) => void
 }
 
 type ApplyPolicy = 'apply' | 'apply-no-normalize' | 'apply-once'
@@ -68,14 +77,19 @@ const sameArray = (a: readonly unknown[], b: readonly unknown[]): boolean => {
 }
 
 /** Read projected fields in the watcher and retain their values independently of a live mirror's identity. */
-const shallowSnapshot = <T>(value: T): T => {
-  if (Array.isArray(value)) return value.slice() as T
+const nested = Symbol('nested')
+const isObject = (item: unknown): boolean => item !== null && typeof item === 'object'
+const shallowSnapshot = <T>(value: T): T | typeof nested => {
+  if (Array.isArray(value)) return value.some(isObject) ? nested : (value.slice() as T)
   if (!isPlain(value)) return value
   const copy = { ...value } as Record<string, unknown>
   if (Object.getPrototypeOf(value) === null) Object.setPrototypeOf(copy, null)
   for (const key of Object.keys(copy)) {
     const field = copy[key]
-    if (Array.isArray(field)) copy[key] = field.slice()
+    if (Array.isArray(field)) {
+      if (field.some(isObject)) return nested
+      copy[key] = field.slice()
+    } else if (isObject(field)) return nested
   }
   return copy as T
 }
@@ -98,6 +112,35 @@ const shallowEqual = (a: unknown, b: unknown): boolean => {
   return true
 }
 
+// Cross a task boundary without guessing how many promise continuations a router needs.
+declare const MessageChannel: new () => {
+  readonly port1: { onmessage: () => void; close(): void }
+  readonly port2: { postMessage(message: number): void; close(): void }
+}
+const afterSettlements = (check: () => void): void => {
+  const { port1, port2 } = new MessageChannel()
+  port1.onmessage = () => {
+    port1.close()
+    port2.close()
+    check()
+  }
+  port2.postMessage(0)
+}
+
+declare const console: { error?: (error: unknown) => void } | undefined
+const report = (error: unknown): void => {
+  try {
+    console?.error?.(error)
+  } catch {
+    // Reporting is best-effort even when the host overrides console.error.
+  }
+}
+
+// Vue Router's NavigationFailureType.cancelled (8) means a newer navigation is underway.
+// Keep the adapter structural, without a runtime dependency on vue-router.
+const cancelled = (result: unknown): boolean =>
+  typeof result === 'object' && result !== null && 'type' in result && result.type === 8
+
 const isPromiseLike = (value: unknown): value is PromiseLike<unknown> =>
   (typeof value === 'object' || typeof value === 'function') &&
   value !== null &&
@@ -113,7 +156,8 @@ const redirectedFromOf = <Route>(route: Route): Route | undefined => {
 
 /**
  * Reconciles a reactive router bidirectionally with a running `@apackdev/state/vue` surface using superseding
- * latest-wins semantics.
+ * latest-wins semantics. Install one sync per router. Combine fields from multiple states in one
+ * projection so edits in the same tick produce a single navigation.
  *
  * - Waits on the promise `bound.send` returns, so hosts that commit asynchronously (such as a store with a durability
  *   watermark) converge once the commit becomes durable; a rejected commit puts the route back to what the state says.
@@ -125,7 +169,7 @@ const redirectedFromOf = <Route>(route: Route): Route | undefined => {
  * Returns a `stop()` handle that cancels both watchers and suppresses any subsequent in-flight settlement; when called
  * inside an active Vue effect scope (such as component `setup()`), `stop` is also registered with `onScopeDispose`.
  */
-export function useRouteSync<V, const E, const Slice, Route, const To>(
+export function useRouteSync<V, const E, const Slice, Route, To>(
   router: RouteSyncRouter<Route, To>,
   bound: RouteSyncBound<V, E>,
   spec: RouteSyncSpec<V, E, Slice, Route, To>,
@@ -133,50 +177,173 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
   const scope = getCurrentScope()
   if (scope !== undefined && !scope.active) return () => {}
   const { readRoute: projectRoute, readState: projectState, equal, toEvent, toLocation, mode, onError } = spec
-  const readRoute = equal === undefined ? (route: Route) => shallowSnapshot(projectRoute(route)) : projectRoute
-  const readState = equal === undefined ? (value: V) => shallowSnapshot(projectState(value)) : projectState
   const same = equal ?? shallowEqual
   let active = true
-  let pendingNav: { readonly target: Slice; readonly onAbort: AbortPolicy; readonly startRoute: Route } | undefined
+  let installed = false
+  interface Failures {
+    current: number
+    obsolete: number
+  }
+  interface Navigation {
+    readonly target: Slice
+    readonly onAbort: AbortPolicy
+    readonly startRoute: Route
+    failures?: Map<unknown, Failures>
+    detach?: () => void
+  }
+  let pendingNav: Navigation | undefined
+  const endNavigation = (): void => {
+    const nav = pendingNav
+    pendingNav = undefined
+    nav?.detach?.()
+  }
   let pendingSend: object | undefined
+  let stopTracking: (() => void) | undefined
+  let latest: unknown
+  const started = new WeakSet<object>()
+  let pushing = 0
+  // The push promise settles after the hook. Match its failure by identity, once
+  // per occurrence because several guards may reject with the very same Error.
+  const superseded = (token: Navigation, failure: unknown): boolean => {
+    const seen = pendingNav?.failures?.get(failure)
+    if (!seen) return false
+    if (seen.obsolete > 0 && (token !== pendingNav || !seen.current)) {
+      seen.obsolete--
+      return true
+    }
+    seen.current--
+    return false
+  }
+  let stopState: (() => void) | undefined
+  let stopRoute: (() => void) | undefined
+  const stop = (): void => {
+    active = false
+    endNavigation()
+    pendingSend = undefined
+    stopTracking?.()
+    stopTracking = undefined
+    stopState?.()
+    stopRoute?.()
+  }
+  const notify = (error: unknown): boolean => {
+    let handled = false
+    if (onError === undefined) report(error)
+    else
+      onError(error, () => {
+        handled = true
+      })
+    return handled
+  }
+  const project = (slice: Slice, source: string): Slice => {
+    if (equal !== undefined) return slice
+    const value = shallowSnapshot(slice)
+    if (value !== nested) return value
+    const error = new TypeError(
+      `useRouteSync: ${source} returned a nested slice. Supply equal to compare nested values.`,
+    )
+    if (!installed) throw error
+    if (active) {
+      stop()
+      try {
+        notify(error)
+      } catch (failure) {
+        report(failure)
+      }
+    }
+    // Each projection site checks active before using a result. Never throw across Vue's watcher queue.
+    return slice
+  }
+  const readRoute = (route: Route) => project(projectRoute(route), 'readRoute')
+  const readState = (value: V) => project(projectState(value), 'readState')
   let lastStateSlice = readState(bound.state.value)
   let lastRouteSlice = readRoute(router.currentRoute.value)
   if (scope !== undefined && !scope.active) return () => {}
 
+  const redirected = (route: Route, target: Slice): boolean => {
+    const from = redirectedFromOf(route)
+    if (from === undefined) return false
+    const prior = readRoute(from)
+    return active && same(prior, target)
+  }
+
   const syncToRouter = async (slice: Slice, replace: boolean, onAbort: AbortPolicy = 'apply'): Promise<void> => {
     if (!active) return
     const startRoute = router.currentRoute.value
-    const token = (pendingNav = { target: slice, onAbort, startRoute })
+    endNavigation()
+    const token: Navigation = { target: slice, onAbort, startRoute }
+    pendingNav = token
     let caught: { readonly error: unknown } | undefined
+    let replacement: Promise<void> | undefined
+    pushing++
     try {
       const loc = toLocation(slice, startRoute)
       if (token !== pendingNav) return
-      await (replace ? router.replace(loc) : router.push(loc))
+      // A replacement can abort, duplicate the current URL or fail without ever changing
+      // currentRoute. Subscribe before push since it can finish before our cancellation arrives.
+      if (router.afterEach) {
+        let finish!: () => void
+        replacement = new Promise<void>((resolve) => {
+          finish = resolve
+        })
+        const failed = (to: unknown, failure: unknown): void => {
+          const obsolete = typeof to === 'object' && to !== null && started.has(to) && to !== latest
+          if (!obsolete && pushing <= 1) return finish()
+          // An early guard or a duplicate can bypass beforeEach. Give outstanding
+          // pushes one turn to claim their failures, then reconcile any remaining
+          // replacement. A projected value alone cannot identify a navigation.
+          if (!token.failures) {
+            const failures = (token.failures = new Map<unknown, Failures>())
+            afterSettlements(() => {
+              delete token.failures
+              if (pendingNav !== token) return
+              for (const seen of failures.values()) if (seen.current > 0) return finish()
+            })
+          }
+          const seen = token.failures.get(failure) ?? { current: 0, obsolete: 0 }
+          if (obsolete) seen.obsolete++
+          else seen.current++
+          token.failures.set(failure, seen)
+        }
+        const off = router.afterEach((to, _from, failure) => {
+          if (!failure) finish()
+          else if (!cancelled(failure)) failed(to, failure)
+        })
+        let offError: (() => void) | undefined
+        token.detach = () => {
+          off()
+          offError?.()
+          finish()
+        }
+        offError = router.onError?.((error, to) => failed(to, error))
+      }
+      const outcome = await (replace ? router.replace(loc) : router.push(loc))
+      if (cancelled(outcome) || superseded(token, outcome)) await replacement
     } catch (error) {
-      caught = { error }
+      if (superseded(token, error)) await replacement
+      else caught = { error }
+    } finally {
+      pushing--
     }
     if (token !== pendingNav) return
-    pendingNav = undefined
-    if (caught) {
-      onError?.(caught.error)
-      if (!active) return
-    }
+    endNavigation()
+    if (caught && (notify(caught.error) || !active)) return
     // If state already moved ahead of lastStateSlice synchronously (e.g. `onError` sent a recovery event
     // or a concurrent microtask called `send` before Vue's pre-flush state watcher), let the state watcher dispatch it.
     const current = readState(bound.state.value)
-    if (!same(current, lastStateSlice)) return
+    if (!active || !same(current, lastStateSlice)) return
     // No newer state intent: pull state back to the actual route whenever they disagree
-    // (covers guard aborts, redirects, redirects back to the current route, cancelled navs, and rejections).
+    // (covers guard aborts, redirects, redirects back to the current route and rejections).
     // Preserve `onAbort` (`'apply-no-normalize'` / `'stop'`) only when the route stayed unchanged (aborted/rejected
     // in place) or was redirected from `slice`; an independent external navigation that updated `currentRoute` (even
     // to the same projected slice with different unmanaged query/hash) supersedes `onAbort` and applies normally.
     const actualRoute = router.currentRoute.value
     const actual = readRoute(actualRoute)
+    if (!active) return
     const routeChanged = !same(actual, lastRouteSlice) || !Object.is(actualRoute, startRoute)
     lastRouteSlice = actual
     if (!same(actual, current)) {
-      const from = redirectedFromOf(actualRoute)
-      const ownOutcome = !routeChanged || (from !== undefined && same(readRoute(from), slice))
+      const ownOutcome = !routeChanged || redirected(actualRoute, slice)
+      if (!active) return
       if (!ownOutcome) applyRoute(actual)
       else if (onAbort !== 'stop') applyRoute(actual, onAbort)
     }
@@ -184,20 +351,23 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
 
   const handleSendFailure = (error: unknown, allowRevert: boolean): void => {
     const beforeErrorSlice = readState(bound.state.value)
-    if (onError !== undefined) {
-      try {
-        onError(error)
-      } catch (err) {
-        // Sync `lastStateSlice` to the pre-error state slice before rethrowing so any state update whose `stopState`
-        // was deferred during `pendingSend` cannot leave `lastStateSlice` stale, while preserving any synchronous
-        // state mutation made by `onError` before throwing so `stopState` still drives the router to it.
+    if (!active) return
+    try {
+      if (notify(error)) {
         lastStateSlice = beforeErrorSlice
-        throw err
+        return
       }
-      if (!active) return
+    } catch (err) {
+      // Sync `lastStateSlice` to the pre-error state slice before rethrowing so any state update whose `stopState`
+      // was deferred during `pendingSend` cannot leave `lastStateSlice` stale, while preserving any synchronous
+      // state mutation made by `onError` before throwing so `stopState` still drives the router to it.
+      lastStateSlice = beforeErrorSlice
+      throw err
     }
+    if (!active) return
     const afterErrorValue = bound.state.value
     const current = readState(afterErrorValue)
+    if (!active) return
     const onErrorChangedSlice = !same(current, beforeErrorSlice)
     // If `onError` synchronously changed the projected slice away from both its pre-error value and `lastStateSlice`,
     // `stopState` is guaranteed to fire (even under per-field tracking) and drive the router. An unrelated field
@@ -208,7 +378,7 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     const routeSlice = readRoute(router.currentRoute.value)
     // If a newer external route change already arrived in this tick before `stopRoute` flushed, leave `lastRouteSlice`
     // intact so `stopRoute` processes it rather than clobbering it back to the stale failed slice.
-    if (!same(routeSlice, lastRouteSlice)) return
+    if (!active || !same(routeSlice, lastRouteSlice)) return
     if (!same(current, routeSlice)) {
       if (onErrorChangedSlice || (!allowRevert && !same(current, prevStateSlice))) {
         void syncToRouter(current, mode?.(current, routeSlice, afterErrorValue) === 'replace', 'apply')
@@ -231,6 +401,7 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     const afterValue = bound.state.value
     const afterRaw = toRaw(afterValue)
     const after = readState(afterValue)
+    if (!active) return
     const prevStateSlice = lastStateSlice
     // Always sync `lastStateSlice` to the actual committed state slice `after` (never the rejected route slice `next`),
     // so an earlier commit whose `stopState` was deferred during `pendingSend` never leaves `lastStateSlice` stale.
@@ -241,7 +412,7 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     if (!same(after, next) && !Object.is(afterRaw, beforeRaw)) {
       const routeSlice = readRoute(router.currentRoute.value)
       // Do not overwrite `lastRouteSlice` or clobber a newer same-tick external route change waiting for `stopRoute`.
-      if (!same(routeSlice, lastRouteSlice)) return
+      if (!active || !same(routeSlice, lastRouteSlice)) return
       if (!same(after, routeSlice)) {
         // More steps can leave before send returns or in the same watermark flush.
         // Compare with this event's publication. Custom surfaces only have visible snapshots.
@@ -307,81 +478,83 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     finish()
   }
 
-  // 1. State -> route.
-  // Wrap in a fresh 1-tuple so Vue never swallows a same-tick `A -> B -> A` round-trip on primitive or cached slices
-  // behind `lastStateSlice`'s back; `same(next, lastStateSlice)` below performs the exact deduplication.
-  const stopState = watch(
-    () => [readState(bound.state.value)] as const,
-    ([next]) => {
-      if (pendingSend !== undefined) return
-      if (same(next, lastStateSlice)) return
-      lastStateSlice = next
-      const routeSlice = readRoute(router.currentRoute.value)
-      lastRouteSlice = routeSlice
-      const sameAsRoute = same(next, routeSlice)
-      // When nothing is pending and the route already matches, skip navigation.
-      // When a navigation IS pending (e.g. A -> B (slow) -> A), call `router.replace(A)` so vue-router
-      // cancels B immediately via `pendingLocation` with zero ghost B entry and zero duplicate push.
-      if (sameAsRoute && pendingNav === undefined) return
-      void syncToRouter(next, sameAsRoute || mode?.(next, routeSlice, bound.state.value) === 'replace')
-    },
-  )
+  try {
+    if (router.afterEach) {
+      stopTracking = router.beforeEach?.((to) => {
+        latest = to
+        if (typeof to === 'object' && to !== null) started.add(to)
+      })
+    }
+    // 1. State -> route.
+    // Wrap in a fresh 1-tuple so Vue never swallows a same-tick `A -> B -> A` round-trip on primitive or cached slices
+    // behind `lastStateSlice`'s back; `same(next, lastStateSlice)` below performs the exact deduplication.
+    stopState = watch(
+      () => [readState(bound.state.value)] as const,
+      ([next]) => {
+        if (!active || pendingSend !== undefined) return
+        if (same(next, lastStateSlice)) return
+        lastStateSlice = next
+        const routeSlice = readRoute(router.currentRoute.value)
+        if (!active) return
+        lastRouteSlice = routeSlice
+        const sameAsRoute = same(next, routeSlice)
+        // When nothing is pending and the route already matches, skip navigation.
+        // When a navigation IS pending (e.g. A -> B (slow) -> A), call `router.replace(A)` so vue-router
+        // cancels B immediately via `pendingLocation` with zero ghost B entry and zero duplicate push.
+        if (sameAsRoute && pendingNav === undefined) return
+        void syncToRouter(next, sameAsRoute || mode?.(next, routeSlice, bound.state.value) === 'replace')
+      },
+    )
 
-  // 2. Route -> state (back/forward, deep links, external <RouterLink> / redirects).
-  const stopRoute = watch(
-    () => [readRoute(router.currentRoute.value)] as const,
-    ([next]) => {
-      const route = router.currentRoute.value
-      const prevRoute = lastRouteSlice
-      lastRouteSlice = next
-      // Skip no-op unmanaged query/hash updates when idle (or still on the route `pendingNav` started from);
-      // when a new `currentRoute` committed during an in-flight `pendingNav`, it supersedes `pendingNav`.
-      if (same(next, prevRoute) && (pendingNav === undefined || Object.is(route, pendingNav.startRoute))) return
-      const current = readState(bound.state.value)
-      // When no route-driven send is in flight, skip already-matching routes, echoes of our own committed
-      // `lastStateSlice`, and routes when state already has an unflushed change (`!same(current, lastStateSlice)`)
-      // queued for `stopState` (Vue 3.5 flushes same-component / standalone watchers in queue-insertion order, so
-      // `stopRoute` can run before `stopState` when a route mutates before a later same-tick state move).
-      // While a route-driven send IS in flight (e.g. awaiting a watermark commit), a back/re-navigation to
-      // `current` or `lastStateSlice` must supersede the in-flight send instead of being dropped.
-      if (pendingSend === undefined && (same(next, current) || !same(current, lastStateSlice))) {
-        // An external navigation that lands on the already-matching current slice supersedes any in-flight `pendingNav`
-        // (e.g. a slower state push to the same slice whose guard later throws must not fire `onError`).
-        if (same(next, current)) pendingNav = undefined
-        return
-      }
-      const nav = pendingNav
-      pendingNav = undefined
-      // Real `vue-router` 4 guard redirects fire `stopRoute` before `syncToRouter` resumes and set `redirectedFrom`
-      // to the redirected target. Preserve `nav.onAbort` only when the route was actually redirected from `nav.target`,
-      // so independent external navigations during an in-flight lazy/async navigation still supersede cleanly.
-      if (nav !== undefined && nav.onAbort !== 'apply') {
-        const from = redirectedFromOf(route)
-        if (from !== undefined && same(readRoute(from), nav.target)) {
-          if (nav.onAbort === 'stop') return
-          applyRoute(next, nav.onAbort)
+    // 2. Route -> state (back/forward, deep links, external <RouterLink> / redirects).
+    stopRoute = watch(
+      () => [readRoute(router.currentRoute.value)] as const,
+      ([next]) => {
+        if (!active) return
+        const route = router.currentRoute.value
+        const prevRoute = lastRouteSlice
+        lastRouteSlice = next
+        // Skip no-op unmanaged query/hash updates when idle (or still on the route `pendingNav` started from);
+        // when a new `currentRoute` committed during an in-flight `pendingNav`, it supersedes `pendingNav`.
+        if (same(next, prevRoute) && (pendingNav === undefined || Object.is(route, pendingNav.startRoute))) return
+        const current = readState(bound.state.value)
+        if (!active) return
+        // When no route-driven send is in flight, skip already-matching routes, echoes of our own committed
+        // `lastStateSlice`, and routes when state already has an unflushed change (`!same(current, lastStateSlice)`)
+        // queued for `stopState` (Vue 3.5 flushes same-component / standalone watchers in queue-insertion order, so
+        // `stopRoute` can run before `stopState` when a route mutates before a later same-tick state move).
+        // While a route-driven send IS in flight (e.g. awaiting a watermark commit), a back/re-navigation to
+        // `current` or `lastStateSlice` must supersede the in-flight send instead of being dropped.
+        if (pendingSend === undefined && (same(next, current) || !same(current, lastStateSlice))) {
+          // An external navigation that lands on the already-matching current slice supersedes any in-flight `pendingNav`
+          // (e.g. a slower state push to the same slice whose guard later throws must not fire `onError`).
+          if (same(next, current)) endNavigation()
           return
         }
-      }
-      applyRoute(next)
-    },
-  )
+        const nav = pendingNav
+        endNavigation()
+        // Real `vue-router` 4 guard redirects fire `stopRoute` before `syncToRouter` resumes and set `redirectedFrom`
+        // to the redirected target. Preserve `nav.onAbort` only when the route was actually redirected from `nav.target`,
+        // so independent external navigations during an in-flight lazy/async navigation still supersede cleanly.
+        if (nav !== undefined && nav.onAbort !== 'apply') {
+          if (redirected(route, nav.target)) {
+            if (nav.onAbort === 'stop') return
+            applyRoute(next, nav.onAbort)
+            return
+          }
+        }
+        applyRoute(next)
+      },
+    )
 
-  const stop = (): void => {
-    active = false
-    pendingNav = undefined
-    pendingSend = undefined
-    stopState()
-    stopRoute()
-  }
+    installed = true
 
-  // Register scope disposal BEFORE mount-time reconciliation so disposing the scope inside mount-time
-  // `bound.send`, `onError`, or a sync watcher immediately stops watchers and suppresses further navigations.
-  if (scope !== undefined) onScopeDispose(stop)
+    // Register scope disposal BEFORE mount-time reconciliation so disposing the scope inside mount-time
+    // `bound.send`, `onError`, or a sync watcher immediately stops watchers and suppresses further navigations.
+    if (scope !== undefined) onScopeDispose(stop)
 
-  // 3. Mount-time self-healing if mounted before `router.isReady()` settled.
-  // Clean up both watchers if mount-time reconciliation throws synchronously (avoids leaks in standalone calls).
-  try {
+    // 3. Mount-time self-healing if mounted before `router.isReady()` settled.
+    // Also stop any partially installed watchers if a projection throws during setup.
     if (!same(lastRouteSlice, lastStateSlice)) applyRoute(lastRouteSlice)
   } catch (error) {
     stop()

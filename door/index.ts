@@ -2839,6 +2839,13 @@ type HereAsks<N extends Net, K extends keyof N['here']> = 'asks' extends keyof N
   : None
 
 declare const NET_BRAND: unique symbol
+type NetKeys<N extends Net> = 0 extends 1 & N
+  ? N
+  : (
+      peers: keyof PeersOf<N>,
+      here: keyof N['here'],
+      views: keyof N['views'],
+    ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']]
 
 interface NetDefinerShape<N extends Net, K, S extends Shape, E extends AnyEvent, A extends Asks, I extends AnyEvent> {
   readonly [NET_BRAND]: (net: N, keys: K) => N
@@ -2860,18 +2867,7 @@ export type NetDefiner<
   E extends AnyEvent,
   A extends Asks,
   I extends AnyEvent,
-> = NetDefinerShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']],
-  S,
-  E,
-  A,
-  I
->
+> = NetDefinerShape<N, NetKeys<N>, S, E, A, I>
 
 interface NetStateBuilderShape<N extends Net, K> {
   readonly [NET_BRAND]: (net: N, keys: K) => N
@@ -2885,14 +2881,7 @@ interface NetStateBuilderShape<N extends Net, K> {
 }
 
 /** Builder for any state inside a `DefinedNet<N>` (`net.state<S, E, A, I>()(def)`). */
-export type NetStateBuilder<N extends Net> = NetStateBuilderShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']]
->
+export type NetStateBuilder<N extends Net> = NetStateBuilderShape<N, NetKeys<N>>
 
 interface NetNamedBuilderShape<N extends Net, K, Name extends keyof N['here'] & string> {
   readonly [NET_BRAND]: (net: N, keys: K) => N
@@ -2906,15 +2895,7 @@ interface NetNamedBuilderShape<N extends Net, K, Name extends keyof N['here'] & 
 }
 
 /** Builder for a named state `K` of a `DefinedNet<N>` (`net.define(name)<S, I>()(def)`). */
-export type NetNamedBuilder<N extends Net, K extends keyof N['here'] & string> = NetNamedBuilderShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']],
-  K
->
+export type NetNamedBuilder<N extends Net, K extends keyof N['here'] & string> = NetNamedBuilderShape<N, NetKeys<N>, K>
 
 interface NetDefineBuilderShape<N extends Net, K> {
   readonly [NET_BRAND]: (net: N, keys: K) => N
@@ -2922,42 +2903,31 @@ interface NetDefineBuilderShape<N extends Net, K> {
 }
 
 /** Named-state factory on a `DefinedNet<N>` (`net.define(name)`). */
-export type NetDefineBuilder<N extends Net> = NetDefineBuilderShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']]
->
+export type NetDefineBuilder<N extends Net> = NetDefineBuilderShape<N, NetKeys<N>>
 
-interface DefinedNetShape<N extends Net, K> {
-  readonly [NET_BRAND]: (net: N, keys: K) => N
+/** Shared read-only metadata of any net, without permission to build for an unknown net. */
+export interface AnyNet {
   /** The peer names of this net, after `resolve`. */
   readonly peers: readonly string[]
   /** Resolves a bare name written in this net to the name its system knows. */
   readonly resolve: (name: string) => string
+}
+
+interface DefinedNetShape<StateBuilder, DefineBuilder> extends AnyNet {
   /** Defines any state inside this net (same shape as `state<S, E, A, I>()(def)`). */
-  readonly state: NetStateBuilder<N>
+  readonly state: StateBuilder
   /**
    * Defines a state named `K` in `N['here']`, inheriting its `events` and `asks` from the net so they are not
    * repeated at the definition site.
    */
-  readonly define: NetDefineBuilder<N>
+  readonly define: DefineBuilder
 }
 
 /**
  * A net declared once and reused across its states: holds its runtime peer list and name resolver so states in the net
  * do not repeat `<N>` or `{ peers }` at every call site.
  */
-export type DefinedNet<N extends Net> = DefinedNetShape<
-  N,
-  (
-    peers: keyof PeersOf<N>,
-    here: keyof N['here'],
-    views: keyof N['views'],
-  ) => [keyof PeersOf<N>, keyof N['here'], keyof N['views']]
->
+export type DefinedNet<N extends Net> = DefinedNetShape<NetStateBuilder<N>, NetDefineBuilder<N>>
 
 type DefineNetArgs<N extends Net> = [NoneOf<UndeclaredInNet<N>>] extends [never]
   ? [options: NetOptions<N> & NetArgsDeclared<N>]

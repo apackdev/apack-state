@@ -242,6 +242,7 @@ class Conn {
     return this.#socket
   }
 }
+type IndexedCalls = { [key: string]: { single: unknown }; save: { single: Date } }
 type Tree = { readonly n: number; readonly children: readonly Tree[] }
 type PlainData = {
   counts: Record<string, number>
@@ -435,6 +436,23 @@ export const plainOnly = [
     // @ts-expect-error Function at depth 16 (just inside cap) is refused directly by LeafBad
     data: null as unknown as Depth16Fn,
   }),
+  // Explicit fields must be checked even when an index signature accepts anything.
+  state<{ data: { [key: string]: unknown; when: Date } }>()({
+    // @ts-expect-error the string index cannot hide when
+    data: { when: new Date() },
+  }),
+  state<{ data: { [key: number]: unknown; 0: Date } }>()({
+    // @ts-expect-error the numeric index cannot hide 0
+    data: { 0: new Date() },
+  }),
+  state<{ data: { [key: `meta${string}`]: unknown; metaWhen?: Date } }>()({
+    // @ts-expect-error the template index cannot hide an optional field
+    data: {},
+  }),
+  // @ts-expect-error the named call has a non-plain input even though the index is wider
+  {} satisfies PlainDeclared<{ calls: IndexedCalls }, never, {}, never>,
+  // @ts-expect-error the named ask has a non-plain answer even though the index is wider
+  state<{}, never, { [key: string]: { answer: unknown }; GET: { answer: Date } }>()({}),
   // Number-keyed properties and extra non-plain properties on Array subclasses / intersected arrays are refused
   state<{ data: { byNum: Record<number, Date> } }>()({
     // @ts-expect-error Date in Record<number, Date> is refused
@@ -507,6 +525,13 @@ export const pinnedNonPlainKinds: readonly [
   ExactKind<NonPlain<Secret>, 'a class instance'>,
 ] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
 
+export const indexedKinds: readonly [
+  ExactKind<NonPlain<{ [key: string]: unknown; [n: number]: Date }>, 'a Date'>,
+  ExactKind<NonPlain<{ [key: string]: unknown; [tag: `meta${string}`]: Date }>, 'a Date'>,
+  ExactKind<NonPlain<{ [key: symbol]: Date; id: string }>, never>,
+  ExactKind<NonPlain<{ [key: string]: unknown; when: number }>, never>,
+] = [true, true, true, true]
+
 // Plain records that structurally resemble Error (name, message, stack?) and Error variants outside strict identity
 // are NOT refused by the types (runtime prototype checks still refuse real Error instances)
 interface Contact {
@@ -576,6 +601,12 @@ export const plainErrorLikeAndRecursive = [
 export const genericStateFactories = [
   <T extends { id: string }>() => state<{ data: { items: T[] } }>()({ data: { items: [] } }),
   <T>() => state<{ data: { current: T | null } }>()({ data: { current: null } }),
+  <T>() => state<{ data: { [key: string]: unknown; current: T | null } }>()({ data: { current: null } }),
+  <T>() =>
+    // @ts-expect-error neither a generic sibling nor an index signature may hide a concrete Date
+    state<{ data: { [key: string]: unknown; current: T | null; when: Date | null } }>()({
+      data: { current: null, when: null },
+    }),
   <T extends string>() => state<{ data: { tags: T[] } }>()({ data: { tags: [] } }),
   <E extends { type: string }>() => state<{ data: { n: number } }, E>()({ data: { n: 0 } }),
   <E extends { type: 'PING' } | { type: 'PONG' }>() => state<{ data: { n: number } }, E>()({ data: { n: 0 } }),

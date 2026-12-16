@@ -505,12 +505,33 @@ export type Binding = BindingSource & {
 }
 interface RunOps {
   readonly key: symbol
-  readonly subscribe: System['subscribe']
+  readonly bind: (system: Binding, listener: Subscriber) => BindingSubscription
   readonly run: (ref: string) => number | undefined
   readonly read: (ref: string) => Value | undefined
 }
 
 const runOps = new WeakMap<object, RunOps>()
+
+type Subscriber = (refs: readonly string[]) => void
+interface BindingSubscription {
+  readonly start: () => void
+  readonly stop: () => void
+}
+
+/** One binding per runtime system, even if two apps use different forwarding wrappers. */
+export const bindingKey = (system: Binding): object => system.ops ?? system
+
+/** Use the regular subscription lifetime, but refresh the mirror before any ordinary subscriber reads it. */
+export const subscribeBinding = (system: Binding, listener: Subscriber): BindingSubscription => {
+  if (system.ops) return system.ops.bind(system, listener)
+  let off: (() => void) | undefined
+  return {
+    start: () => {
+      off = system.subscribe(listener)
+    },
+    stop: () => off?.(),
+  }
+}
 
 // A decorator may return an entirely new object. Check which runtime it read, even when
 // both addresses are empty. Nested attachments restore the enclosing check on return.
@@ -765,6 +786,15 @@ export const runtime =
       }
     })
 
+    // The Vue binding shares one subscription per system. Publish after bookkeeping and before
+    // earlier ordinary subscribers, including callers that only read an already-cached computed.
+    const bindings = new Set<Subscriber>()
+    let publication = 0
+    h.subscribe((refs) => {
+      publication++
+      for (const publish of bindings) publish(refs)
+    })
+
     /**
      * A name is a state of this system or a peer of it, never both: a state does not run under a name a peer has,
      * or one a running state's definition says is a peer, and its definition names no running state as a peer.
@@ -962,7 +992,27 @@ export const runtime =
     }
     const ops: RunOps = {
       key: Symbol('runtime'),
-      subscribe: h.subscribe,
+      bind: (system, listener) => {
+        // Only the mirror runs early. A wrapper can forward through a different callback and register
+        // ordinary subscribers of its own. Keep their usual order and publish once per host notification.
+        let seen = publication
+        const publish: Subscriber = (refs) => {
+          if (seen === publication || !bindings.has(publish)) return
+          seen = publication
+          listener(refs)
+        }
+        let off: (() => void) | undefined
+        return {
+          start: () => {
+            bindings.add(publish)
+            if (system.subscribe !== h.subscribe) off = system.subscribe(publish)
+          },
+          stop: () => {
+            bindings.delete(publish)
+            off?.()
+          },
+        }
+      },
       run: h.run,
       read: h.read,
     }

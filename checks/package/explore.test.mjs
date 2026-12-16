@@ -7,6 +7,7 @@ import { given } from '../../contract/index.ts'
 import { defineNet, state } from '../../door/index.ts'
 import { editor as savingEditor } from '../../exemplars/saving.ts'
 import { everyOrder, explore, formatExplored, replay, sample } from '../../explore/index.ts'
+import { ReadyLanes } from '../../explore/lanes.ts'
 import { CommitFailed } from '../../runtime/index.ts'
 
 // holds: package.explore-one-system
@@ -64,7 +65,11 @@ test('real saving exemplar runs cleanly under explore with a scheduled fake remo
   strictEqual(result.stoppedBy, undefined)
   strictEqual(result.failure, undefined)
   ok(result.orderings > 1, `expected multiple orderings, got ${result.orderings}`)
-  ok(formatExplored(result).includes(`${result.orderings} orderings passed (complete, unreduced, one system)`))
+  ok(
+    formatExplored(result).includes(
+      `${result.orderings} orderings passed (complete for the scheduled model, unreduced, one system)`,
+    ),
+  )
 })
 
 // holds: package.explore-one-system
@@ -839,8 +844,8 @@ test('runtime options (name, log, deliver, views, limits, traces) and replay val
 
   // formatExplored singular wording and empty-taken failure formatting.
   strictEqual(
-    formatExplored({ scope: 'one-system', orderings: 1, complete: true, reduced: false }),
-    '1 ordering passed (complete, unreduced, one system)',
+    formatExplored({ scope: 'one-system', orderings: 1, complete: true, reduced: false, times: [0] }),
+    '1 ordering passed (complete for the scheduled model, unreduced, one system)\nClock times visited across all steps (ms): 0',
   )
   strictEqual(
     formatExplored({
@@ -849,9 +854,10 @@ test('runtime options (name, log, deliver, views, limits, traces) and replay val
       complete: false,
       reduced: false,
       stoppedBy: 'failure',
+      times: [0],
       failure: { choices: [], taken: [], error: 'plain string error' },
     }),
-    'Failed on ordering 1 (INCOMPLETE: failed, unreduced, one system; replay with []):\nplain string error',
+    'Failed on ordering 1 (INCOMPLETE: failed, unreduced, one system; replay with []):\nplain string error\nClock times visited across all steps (ms): 0',
   )
 
   // Stale/out-of-range choices throw RangeError in replay.
@@ -1104,21 +1110,309 @@ test('callbacks are invoked unbound (this === undefined), async post-conditions/
 
 // holds: package.explore-one-system
 test('unexpected defects during a postcondition fail exploration', async () => {
-  const result = await explore(({ system }) => {
-    const h = system.start(
-      's',
-      state()({
-        answers: {
-          READ: () => {
-            throw new Error('reader failed')
+  const scenario =
+    (post) =>
+    ({ system }) => {
+      const h = system.start(
+        's',
+        state()({
+          answers: {
+            READ: () => {
+              throw new Error('reader failed')
+            },
           },
+        }),
+      )
+      return () => post(() => system.ask(h, 'READ'))
+    }
+  for (const post of [
+    (read) => void read(),
+    (read) => queueMicrotask(read),
+    async (read) => {
+      await read()
+    },
+  ]) {
+    const result = await explore(scenario(post))
+    strictEqual(result.complete, false, 'the failing reader was reported as a pass')
+    ok(result.failure.error.message.includes('reader failed'))
+  }
+})
+
+// holds: package.explore-one-system
+test('clock times across orderings differ from the times an untimed click can run', async () => {
+  const scenario =
+    (checkpoint, armOnClick, clicks) =>
+    ({ system, schedule }) => {
+      const h = system.start(
+        'counter',
+        state()({
+          entered: ({ arm }) => {
+            arm('countdown')
+          },
+          arms: { countdown: { after: 100, expired: () => {} }, later: { after: 50, expired: () => {} } },
+          on: {
+            CLICK: (_event, { arm }) => {
+              if (armOnClick) arm('later')
+            },
+          },
+        }),
+      )
+      if (checkpoint) schedule.clock.after(50, () => {})
+      schedule.does('user', [
+        'click',
+        () => {
+          const now = schedule.clock.now()
+          clicks.push(now)
+          if (0 < now && now < 100) throw new Error(`clicked during countdown at ${now} ms`)
+          void system.send(h, { type: 'CLICK' })
         },
-      }),
+      ])
+    }
+  const clicks = []
+  const without = await everyOrder(scenario(false, false, clicks))
+  strictEqual(without.orderings, 2)
+  deepStrictEqual(without.times, [0, 100])
+  deepStrictEqual(
+    clicks.sort((a, b) => a - b),
+    [0, 100],
+  )
+
+  const whenArmed = []
+  const together = await everyOrder(scenario(false, true, whenArmed))
+  strictEqual(together.orderings, 2)
+  deepStrictEqual(together.times, [0, 50, 100, 150])
+  deepStrictEqual(
+    whenArmed.sort((a, b) => a - b),
+    [0, 100],
+  )
+  ok(formatExplored(together).includes('\nClock times visited across all steps (ms): 0, 50, 100, 150'))
+
+  const timed = scenario(true, false, [])
+  const result = await explore(timed)
+  strictEqual(result.complete, false)
+  deepStrictEqual(result.failure.choices, [0, 1])
+  deepStrictEqual(result.times, [0, 50, 100])
+  const again = await replay(timed, result.failure.choices)
+  deepStrictEqual(again.times, [0, 50])
+  strictEqual(again.error.message, 'clicked during countdown at 50 ms')
+  deepStrictEqual(again.taken, result.failure.taken)
+  deepStrictEqual((await sample(scenario(false, false, []), { seed: 1, runs: 2 })).times, [0, 100])
+})
+
+// holds: package.explore-one-system
+test('repeating a choice prefix must reproduce its ready lanes and labels', async () => {
+  let round = 0
+  const swapped = await explore(({ schedule }) => {
+    const lanes = ++round % 2 === 1 ? ['a', 'b'] : ['b', 'a']
+    const seen = []
+    for (const name of lanes) schedule.does(name, ['step', () => seen.push(name)])
+    return () => deepStrictEqual(seen, ['a', 'b'])
+  })
+  strictEqual(swapped.complete, false)
+  strictEqual(swapped.orderings, 2)
+  ok(swapped.failure.error.message.includes('diverged at step 1'))
+  ok(swapped.failure.error.message.includes('ready lanes'))
+  ok(!formatExplored(swapped).includes('replay with'))
+  let iter = 0
+  const changed = await explore(({ schedule }) => {
+    schedule.does('start', [
+      'open',
+      () => {
+        schedule.later({ label: 'same' }, () => {})
+        schedule.later({ label: ++iter % 2 === 1 ? 'left' : 'right' }, () => {})
+      },
+    ])
+  })
+  strictEqual(changed.complete, false)
+  ok(changed.failure.error.message.includes('diverged at step 2'))
+  let visits = 0
+  const extra = await explore(({ schedule }) => {
+    schedule.does('a', ['one', () => {}])
+    schedule.does('b', ['two', () => {}])
+    if (++visits > 1) schedule.does('c', ['three', () => {}])
+  })
+  strictEqual(extra.complete, false)
+  ok(extra.failure.error.message.includes('diverged at step 1'))
+})
+
+test('ready scans visit only live queues, even when every step creates a new lane', async (t) => {
+  const active = ReadyLanes.prototype.active
+  let visits = 0
+  t.mock.method(ReadyLanes.prototype, 'active', function () {
+    const lanes = active.call(this)
+    visits += lanes.length
+    return lanes
+  })
+  for (const spare of [false, true]) {
+    const n = 1000
+    let ticks = 0
+    visits = 0
+    const result = await replay(
+      ({ schedule }) => {
+        if (spare) schedule.later({ label: 'spare' }, () => {})
+        const tick = () => {
+          if (++ticks < n) schedule.does('runner', ['next', tick])
+        }
+        schedule.does('runner', ['next', tick])
+      },
+      spare ? Array(n).fill(1) : [],
     )
+    strictEqual(result.error, undefined)
+    strictEqual(ticks, n)
+    // The spare stays ready throughout the chain, then takes its own step.
+    strictEqual(visits, spare ? 2 * n + 1 : n)
+  }
+})
+
+test('a reactivated shared lane keeps its first position in both choices and diagnostics', async () => {
+  const scenario =
+    (label) =>
+    ({ schedule }) => {
+      const first = { label: 'first' }
+      schedule.later(first, () => {
+        schedule.later({ label }, () => {})
+        schedule.later(first, () => {})
+      })
+    }
+  deepStrictEqual((await replay(scenario('second'), [0])).taken, ['first', 'first', 'second'])
+  deepStrictEqual((await replay(scenario('second'), [1])).taken, ['first', 'second', 'first'])
+  strictEqual((await everyOrder(scenario('second'))).orderings, 2)
+
+  let runs = 0
+  const changed = await explore((run) => scenario(++runs === 1 ? 'second' : 'changed')(run))
+  strictEqual(changed.complete, false)
+  ok(
+    changed.failure.error.message.includes(
+      'expected ready lanes ["#1 first","#2 second"], got ["#1 first","#2 changed"]',
+    ),
+  )
+})
+
+test('only a scheduled timer reserves a position for the clock lane', async () => {
+  for (const setup of ['aborted', 'invalid', 'cancelled']) {
+    const scenario =
+      (label) =>
+      ({ schedule }) => {
+        const { clock } = schedule
+        if (setup === 'aborted') void clock.sleep(5, { signal: AbortSignal.abort() }).catch(() => {})
+        if (setup === 'invalid') void clock.sleep(Infinity).catch(() => {})
+        if (setup === 'cancelled') {
+          const cancel = clock.after(5, () => {})
+          cancel()
+        }
+        schedule.later({ label }, () => {})
+        clock.after(10, () => {})
+      }
+    // A cancelled timer entered the clock lane. A rejected sleep never entered it.
+    const timer = 'the clock: 10 ms'
+    const expected = setup === 'cancelled' ? [timer, 'peer'] : ['peer', timer]
+    deepStrictEqual((await replay(scenario('peer'), [0])).taken, expected)
+    let runs = 0
+    const changed = await explore((run) => scenario(++runs === 1 ? 'peer' : 'changed')(run))
+    const labels = expected.map((name, i) => `#${i + 1} ${name}`)
+    ok(changed.failure.error.message.includes(`expected ready lanes ${JSON.stringify(labels)}`), setup)
+  }
+})
+
+// holds: package.explore-one-system
+test('a postcondition waiting on a held stop is diagnosed and the scheduled stop runs cleanly', async () => {
+  const held = state()({ holds: { connection: { acquire: () => true, release: () => {} } } })
+  const stopAfter = ({ system }) => {
+    const h = system.start('held', held)
     return async () => {
-      await system.ask(h, 'READ')
+      await system.stop(h)
+    }
+  }
+  const result = await explore(stopAfter)
+  strictEqual(result.complete, false)
+  ok(result.failure.error.message.includes('Postcondition'))
+  ok(result.failure.error.message.includes('schedule came to rest'))
+  const again = await replay(stopAfter, result.failure.choices)
+  strictEqual(again.error.message, result.failure.error.message)
+  const never = await explore(() => () => new Promise(() => {}))
+  strictEqual(never.complete, false)
+  ok(never.failure.error.message.includes('Postcondition'))
+  const clean = await everyOrder(({ system, schedule }) => {
+    const h = system.start('held', held)
+    let stopped
+    schedule.does('user', [
+      'stop',
+      () => {
+        stopped = system.stop(h)
+      },
+    ])
+    return async () => {
+      await stopped
+      strictEqual(system.read(h), undefined)
     }
   })
-  strictEqual(result.complete, false, 'the failing reader was reported as a pass')
-  ok(result.failure.error.message.includes('reader failed'))
+  strictEqual(clean.complete, true)
+})
+
+// holds: package.explore-one-system
+test('postcondition callback faults are checked after async reads', async () => {
+  const result = await explore(({ system }) => {
+    const h = system.start('box', state()({ data: { n: 0 }, on: { INC: () => ({ data: { n: 1 } }) } }))
+    system.subscribe(() => {
+      throw new Error('observer failed')
+    })
+    return async () => {
+      await Promise.resolve()
+      await system.send(h, { type: 'INC' })
+    }
+  })
+  strictEqual(result.complete, false)
+  ok(result.failure.error.message.includes('unexpected fault in subscriber: observer failed'))
+})
+
+// holds: package.explore-one-system
+test('an unexpectedly empty replay exposes the missing ready lanes at rest', async () => {
+  let runs = 0
+  await rejects(
+    explore(({ schedule }) => {
+      if (runs++ !== 0) return
+      schedule.does('a', ['step', () => {}])
+      schedule.does('b', ['step', () => {}])
+    }),
+    (error) => {
+      ok(error.cause?.message.includes('diverged at step 1'))
+      ok(error.cause.message.includes('expected ready lanes ["#1 a: step","#2 b: step"], got []'))
+      return true
+    },
+  )
+})
+
+// holds: package.explore-one-system
+test('a completed postcondition cannot leave new work pending', async () => {
+  const scenario =
+    ({ schedule }) =>
+    () => {
+      schedule.later({ label: 'too late' }, () => {})
+    }
+  const result = await explore(scenario)
+  strictEqual(result.complete, false)
+  ok(result.failure.error.message.includes('schedule came to rest'))
+  const again = await replay(scenario, result.failure.choices)
+  strictEqual(again.error.message, result.failure.error.message)
+})
+
+// holds: package.explore-one-system
+test('the ready clock reports the earliest deadline, preserving registration order for ties', async () => {
+  let runs = 0
+  const result = await explore(({ schedule }) => {
+    schedule.clock.after(50, () => {})
+    schedule.clock.after(10, () => {})
+    schedule.later({ label: ++runs === 1 ? 'before' : 'after' }, () => {})
+  })
+  strictEqual(result.complete, false)
+  ok(result.failure.error.message.includes('expected ready lanes ["#1 the clock: 10 ms","#2 before"]'))
+  const lanes = new ReadyLanes()
+  const clock = { label: 'clock' }
+  lanes.add(clock, 'later', 50)
+  lanes.add(clock, 'first', 10)
+  lanes.add(clock, 'second', 10)
+  deepStrictEqual(
+    lanes.active()[0].tasks.map((task) => task.label),
+    ['#1 first', '#1 second', '#1 later'],
+  )
 })

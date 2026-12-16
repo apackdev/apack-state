@@ -1164,7 +1164,15 @@ interface Taken {
 /** Reads the change a handler returned and makes it the kernel's, or throws `Refused`: nothing is made of it yet. */
 const changeOf = (next: Next | void): Taken | undefined => {
   if (next === undefined) return undefined
-  if (typeof next !== 'object' || next === null || Array.isArray(next) || thenable(next)) {
+  // A class or inherited change may supply at or data. Only a plain record can be an empty
+  // change, so an opaque value such as a Map cannot keep effects from an invalid handler.
+  if (
+    typeof next !== 'object' ||
+    next === null ||
+    Array.isArray(next) ||
+    thenable(next) ||
+    (!table(next) && !('at' in next) && !('data' in next))
+  ) {
     throw new Refused('a handler returns a change or nothing, and is synchronous')
   }
   for (const key of Object.keys(next)) {
@@ -2850,6 +2858,25 @@ const unasked = (w: Working, d: Decl, { kind, name }: Declaration, where: string
     },
   )
 
+/** Validate the entire list before running args. An array supplied by each can override methods or
+ * change between reads, so consume only the indexed values captured here. */
+const keysOfEach = (input: readonly string[]): string[] => {
+  if (thenable(input)) throw new Error('its each is synchronous, and gives what could be awaited')
+  if (!Array.isArray(input)) throw new Error('its each gives what is not a list of keys')
+  const length = input.length
+  if (!Number.isSafeInteger(length) || length < 0) throw new Error('its each gives what is not a list of keys')
+  const seen = new Set<string>()
+  const keys: string[] = []
+  for (let i = 0; i < length; i++) {
+    const key: unknown = Object.hasOwn(input, i) ? input[i] : undefined
+    if (typeof key !== 'string') throw new Error('its each gives what is not a list of keys')
+    if (seen.has(key)) throw new Error('its each gives a key twice')
+    seen.add(key)
+    keys.push(key)
+  }
+  return keys
+}
+
 /**
  * Asks a declaration what it wants, where it has not been asked for the values its fields now hold. One that
  * throws, or gives what cannot be asked for, is a defect: what it has live goes on, and it is not asked again
@@ -2864,11 +2891,7 @@ const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl 
   const { each } = declaration.declared
   try {
     const data = visible(r, d.depth)
-    const keys: readonly (string | undefined)[] = each === undefined ? [undefined] : each(data)
-    if (thenable(keys)) throw new Error('its each is synchronous, and gives what could be awaited')
-    if (!Array.isArray(keys) || (each !== undefined && keys.some((key) => typeof key !== 'string')))
-      throw new Error('its each gives what is not a list of keys')
-    if (new Set(keys).size !== keys.length) throw new Error('its each gives a key twice')
+    const keys = each === undefined ? [undefined] : keysOfEach(each(data))
     const asked: (string | undefined)[] = []
     let wanted = empty<Wanted>()
     keys.forEach((key: string | undefined) => {
@@ -3793,21 +3816,37 @@ const snapshot = (config: Config): Readonly<Record<string, Value>> => {
  * How much a value keeps: each entry of each map, and each field of each plain object and each place of each list
  * it reaches, once. A map counts its entries and not the nodes it keeps them in, which depend on how keys hash.
  */
-const sizeOf = (value: unknown, seen: Set<object>): number => {
-  if (value === null || typeof value !== 'object' || seen.has(value) || defined(value) || isCompiledDef(value)) return 0
-  seen.add(value)
+const sizeOf = (config: Config): number => {
+  const pending: unknown[] = [config]
+  const seen = new Set<object>()
   let size = 0
-  if (isMap(value)) {
-    each(value, (entry) => {
-      size += 1 + sizeOf(entry, seen)
-    })
-    return size
-  }
-  if (!plain(value)) return 0
-  for (const key of Reflect.ownKeys(value)) {
-    if (key === 'length' && Array.isArray(value)) continue
-    const field = Reflect.getOwnPropertyDescriptor(value, key)
-    size += 1 + (field !== undefined && 'value' in field ? sizeOf(field.value, seen) : 0)
+  while (pending.length > 0) {
+    const value = pending.pop()
+    if (value === null || typeof value !== 'object' || seen.has(value) || defined(value) || isCompiledDef(value))
+      continue
+    seen.add(value)
+    try {
+      if (isMap(value)) {
+        each(value, (entry) => {
+          size++
+          pending.push(entry)
+        })
+        continue
+      }
+      if (!plain(value)) continue
+      for (const key of Reflect.ownKeys(value)) {
+        if (key === 'length' && Array.isArray(value)) continue
+        try {
+          const field = Reflect.getOwnPropertyDescriptor(value, key)
+          size++
+          if (field !== undefined && 'value' in field) pending.push(field.value)
+        } catch {
+          // A proxy may refuse only this key. Its other fields can still be counted.
+        }
+      }
+    } catch {
+      // A stored proxy may have been revoked. Count the other values we can still inspect.
+    }
   }
   return size
 }
@@ -3821,5 +3860,5 @@ export const core: Kernel = {
   run: (config, ref) => get(open(config).running, ref)?.run,
   snapshot,
   idle: (config) => open(config).busy === 0,
-  size: (config) => sizeOf(config, new Set()),
+  size: sizeOf,
 }
