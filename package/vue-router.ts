@@ -292,6 +292,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
 
   const syncToRouter = async (slice: Slice, replace: boolean, onAbort: AbortPolicy = 'apply'): Promise<void> => {
     if (!active) return
+    const priorGuard = latest
     const startRoute = router.currentRoute.value
     endNavigation()
     const token: Navigation = { target: slice, onAbort, startRoute, navigating: false }
@@ -315,7 +316,10 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
         const failed = (to: unknown, failure: unknown): void => {
           const latestAttempt = belongsToLatest(to)
           const known = latestAttempt || (typeof to === 'object' && to !== null && started.has(to))
-          const obsolete = known && !latestAttempt
+          // A guard before ours can reject after a newer guard has already
+          // finished. Only a guard observed during this push can displace it.
+          const replaced = settled && latest !== priorGuard && !token.navigating
+          const obsolete = !latestAttempt && (known || replaced)
           if (!obsolete) {
             // Once displaced our own push no longer counts. An observed guard
             // can end immediately even if its failure still needs attributing.

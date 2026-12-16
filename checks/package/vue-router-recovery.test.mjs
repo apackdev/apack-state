@@ -200,6 +200,48 @@ test('a push blocked before sync cannot roll back a newer observed guard', async
 })
 
 // holds: package.vue-router-sync
+test('a settled replacement still supersedes an earlier guard failure before sync saw the push', async (t) => {
+  const router = await real('/a')
+  const current = ref('a')
+  const b = Promise.withResolvers()
+  const errors = []
+  router.beforeEach((to) => {
+    if (to.path === '/b') return b.promise
+    if (to.path === '/active') throw new Error('active')
+  })
+  t.after(
+    useRouteSync(
+      router,
+      {
+        state: current,
+        send(id) {
+          current.value = id
+        },
+      },
+      {
+        ...byId,
+        onError(error, takeOver) {
+          errors.push(error.message)
+          takeOver()
+        },
+      },
+    ),
+  )
+  router.beforeEach((to) => to.path !== '/d')
+  current.value = 'b'
+  await turn()
+  assert.equal((await router.push('/d')).type, 4)
+  await turn()
+  b.reject(new Error('obsolete'))
+  await turn()
+  assert.deepEqual([errors, current.value, router.currentRoute.value.path], [[], 'a', '/a'])
+  // The next push can fail before our guard too. This time it owns the failure.
+  current.value = 'active'
+  await turn()
+  assert.deepEqual([errors, current.value], [['active'], 'active'])
+})
+
+// holds: package.vue-router-sync
 test('a delayed route send defers normalization and rollback while a new guard is pending', async (t) => {
   for (const failed of [false, true]) {
     for (const action of ['accept', 'abort', 'throw', 'stop', 'redirect-abort', 'redirect-throw']) {
