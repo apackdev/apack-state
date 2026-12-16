@@ -735,8 +735,9 @@ export const host = (ports: Ports): Host => {
   // including a confirmation queued behind the failing step, and let a queued loss speak for itself.
   const stopAt = (why: string, upTo = received): void => {
     if (closed !== undefined || storeEnding) return
-    into({ kind: 'stop', durable: upTo, why })
-    if (closed === undefined) shut('unconfirmed', 'the system stopped before this was answered', why)
+    if (into({ kind: 'stop', durable: upTo, why }) && closed === undefined) {
+      shut('unconfirmed', 'the system stopped before this was answered', why)
+    }
   }
 
   const stopBySync = (why: string, defectMessage: string, error?: unknown): void => {
@@ -1365,12 +1366,24 @@ export const host = (ports: Ports): Host => {
   }
 
   const loss = 'the system halted: its store lost what it was built on'
-  const lossReason = (input: GateInput): string =>
-    input.kind === 'lost' ? `lost: ${loss} (${input.why})` : `lost: ${loss}`
+  const lossReason = (input: GateInput): string => (input.kind === 'lost' ? `${loss} (${input.why})` : loss)
+  const halt = (why: string): void => shut('lost', why, `lost: ${why}`)
+  let interruptedReads: { before: GateConfig; first: number; end: number } | undefined
 
-  const into = (input: GateInput): void => {
+  // False if a queued loss must decide the rest of this flush, including shutdown.
+  const into = (input: GateInput): boolean => {
+    const before = gate
     const stepped = kernel.gate.step(gate, input)
     gate = stepped.gate
+    let outputs = stepped.outputs
+    if (input.kind === 'lost' && interruptedReads) {
+      // A read sharing the last published watermark left the replayed gate too,
+      // but never left the host. Recover its drop and askers from the original.
+      const { before, first, end } = interruptedReads
+      interruptedReads = undefined
+      const reads = kernel.gate.step(before, input).outputs.slice(first, end)
+      outputs = [...reads, ...outputs]
+    }
     if (input.kind === 'durable') {
       durable = Math.max(durable, input.upTo)
       if (syncAsk !== undefined && durable >= syncAsk.target) syncAsk = undefined
@@ -1386,12 +1399,33 @@ export const host = (ports: Ports): Host => {
     // Track requested receipts only for the duration of one gate flush. Subscriber
     // inputs run in later turns, even if their promises settle together.
     let receipts: BatchReceipt[] | undefined
-    for (const output of stepped.outputs) {
+    let publishedThrough: number | undefined
+    let published = 0
+    let complete = true
+    for (const output of outputs) {
+      // The gate computed the whole batch before we called the clock or any peer.
+      // Finish each step we start, but recheck before showing the next. On loss
+      // advance the original, immutable gate only through the published prefix.
+      // No callbacks run in this replay. The queued loss drops what remains.
+      if (output.kind === 'go' && leaving[0]!.through > deepestLoss) {
+        gate = before
+        if (publishedThrough !== undefined) {
+          const prefix = kernel.gate.step(before, { kind: 'durable', upTo: publishedThrough })
+          gate = prefix.gate
+          if (prefix.outputs.length > published) {
+            interruptedReads = { before, first: published, end: prefix.outputs.length }
+          }
+        }
+        complete = false
+        break
+      }
       switch (output.kind) {
         case 'go': {
           shown = output.config
           // Shift the step off `leaving` before notifying subscribers so `leaving.length` reflects still-held steps
           const leftStep = leaving.shift()
+          publishedThrough = leftStep?.through
+          published++
           if (!atHeldBound(syncBounds.softHeld)) softCountTripped = false
           const log = output.outputs.find((one) => one.kind === 'log')
           const step = log?.kind === 'log' ? log.step : undefined
@@ -1405,7 +1439,7 @@ export const host = (ports: Ports): Host => {
             act(one, step?.number ?? 0)
           }
           const receipt = leftStep?.waiter?.receipt
-          if (receipt && stepped.outputs.length > 1) {
+          if (receipt && outputs.length > 1) {
             receipts ??= []
             receipts.push(receipt)
           }
@@ -1422,12 +1456,12 @@ export const host = (ports: Ports): Host => {
           // The gate reports a deeper loss even after shutdown, without a second halt.
           if (closed !== undefined && input.kind === 'lost') {
             closed = 'lost'
-            closedWhy = lossReason(input)
+            closedWhy = `lost: ${lossReason(input)}`
           }
           safe('defect', () => outside.defect?.({ message: output.message }))
           break
         case 'halt':
-          if (closed === undefined) shut('lost', loss, lossReason(input))
+          if (closed === undefined) halt(lossReason(input))
           break
       }
     }
@@ -1439,6 +1473,7 @@ export const host = (ports: Ports): Host => {
       for (const [to, asker] of open) if (asker.goneBy !== undefined && asker.goneBy <= durable) open.delete(to)
     }
     watch.after?.()
+    return complete
   }
 
   const failCommit = (
@@ -1536,14 +1571,21 @@ export const host = (ports: Ports): Host => {
           // A deeper, verifiable loss queued in the meantime takes precedence.
           // The interrupted step's return cannot retroactively validate this report.
           if (closed !== undefined || deepestLoss <= checkedAt) return
-          into({ kind: 'stop', durable: received, why: reason })
-          shut('lost', loss, `lost: ${loss} (${reason})`)
+          if (into({ kind: 'stop', durable: received, why: reason })) {
+            halt(`${loss} (${reason})`)
+          }
         })
         return
       }
     }
-    // Even a closed gate must hear about a loss that reaches previously published steps.
-    turn(() => into({ kind: 'lost', durable: report.durable, why: safeReason(report.why) }))
+    turn(() => {
+      const reason = safeReason(report.why)
+      // If this verdict would publish held steps, let the deepest queued loss
+      // decide what can leave. Keep every breach of an already released prefix.
+      const firstHeld = leaving[0]
+      if (report.durable > deepestLoss && firstHeld && firstHeld.through <= report.durable) return
+      into({ kind: 'lost', durable: report.durable, why: reason })
+    })
   }
 
   // Validate at receipt. Publication and failures wait their turn, so a notification from
@@ -1567,7 +1609,8 @@ export const host = (ports: Ports): Host => {
     if (input.kind === 'lost') return queueLoss(input.durable, input.why)
     received = Math.max(received, input.upTo)
     turn(() => {
-      if (closed === undefined) into(input)
+      // A loss received before publication supersedes a now-invalid confirmation.
+      if (closed === undefined && input.upTo <= deepestLoss) into(input)
     })
   }
 

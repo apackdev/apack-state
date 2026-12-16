@@ -373,6 +373,7 @@ const assertThat = (condition: unknown, message: string): void => {
  * the harness flush. Cases 5 and 7 withhold the host's request while injecting the fault.
  * Without `drain()`, Case 5 is only guaranteed to catch synchronous
  * early tells and `store.durable()` lies; asynchronous tells (microtask, macrotask, or timer) require `drain()`.
+ * A read-only step may return an older snapshot. A writing step must return the current commit.
  * Crash and tail-loss cases use `crash`, `crashBetweenHandlers`, or `loseTail`. A missing hook or a watermark
  * store already durable on return with no unsynced tail yields `'skipped'` with the reason. Throws on the first
  * failing case, naming the case and what broke.
@@ -380,6 +381,15 @@ const assertThat = (condition: unknown, message: string): void => {
 export const checkStore = async (options: CheckStoreOptions): Promise<readonly StoreCaseResult[]> => {
   const { create } = options
   const results: StoreCaseResult[] = []
+  // Count the writes we request directly. A broken store can leave committed()
+  // unchanged even on a write, so the commit numbers alone cannot tell us.
+  let writes = 0
+  const trackWrites =
+    (put: StoreHarness['put']): StoreHarness['put'] =>
+    (key, value) => {
+      writes++
+      put(key, value)
+    }
 
   const runCase = async (
     name: string,
@@ -468,20 +478,24 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
   /** Safety bound against pathological non-converging progress (e.g. fractional increments or 2^32-step loops). */
   const MAX_SYNC_ROUNDS = 1024
 
-  const checkEndedCommit = (
-    ended: ReturnType<Store['step']>,
+  const checkedStep = (
     rawStore: Store,
-    record: (message: string) => void,
-  ): void => {
-    if (ended.kind !== 'committed') return
+    run: Parameters<Store['step']>[0],
+    violations: string[],
+  ): ReturnType<Store['step']> => {
+    const before = writes
+    const ended = rawStore.step(run)
+    if (ended.kind !== 'committed') return ended
     if (!Number.isFinite(ended.commit)) {
-      record(`store.step() returned non-finite commit (${String(ended.commit)})`)
-      return
+      violations.push(`store.step() returned non-finite commit (${String(ended.commit)})`)
+      return ended
     }
     const com = rawStore.committed()
-    if (ended.commit !== com) {
-      record(`store.step() returned commit ${ended.commit} but store.committed() is ${String(com)}`)
+    const olderRead = writes === before && Number.isFinite(com) && ended.commit < com
+    if (ended.commit !== com && !olderRead) {
+      violations.push(`store.step() returned commit ${ended.commit} but store.committed() is ${String(com)}`)
     }
+    return ended
   }
 
   const observeBasicStore = (
@@ -496,9 +510,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
         watermark: rawStore.watermark,
         step: (run) => {
           beforeStep?.()
-          const ended = rawStore.step(run)
-          checkEndedCommit(ended, rawStore, (m) => void violations.push(m))
-          return ended
+          return checkedStep(rawStore, run, violations)
         },
         committed: () => rawStore.committed(),
         durable: () => rawStore.durable(),
@@ -605,7 +617,8 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
 
   // 1. commit advances monotonically and committed() only reads
   await runCase('commit advances monotonically and committed() only reads', async (harness) => {
-    const { put, get } = harness
+    const put = trackWrites(harness.put)
+    const { get } = harness
     const defects: Defect[] = []
     const observed = observeBasicStore(harness.store)
     const sys = openSystem(harness, {
@@ -664,7 +677,8 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
   await runCase(
     'nested handler failure rolls back only that handler, keeping earlier handlers in the same step',
     async (harness) => {
-      const { put, get } = harness
+      const put = trackWrites(harness.put)
+      const { get } = harness
       const defects: Defect[] = []
       const observed = observeBasicStore(harness.store)
       const sys = openSystem(harness, {
@@ -713,9 +727,10 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
 
   // 3. what a store calls durable never goes back
   await runCase('what a store calls durable never goes back', async (harness) => {
+    const put = trackWrites(harness.put)
     if (harness.store === undefined) return { skipped: 'volatile harness has no Store.durable/watch port' }
     const rawStore = harness.store
-    const { put, sync } = harness
+    const { sync } = harness
     const defects: Defect[] = []
     let maxDurable = rawStore.durable()
     let regression: string | undefined = Number.isFinite(maxDurable)
@@ -737,11 +752,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
 
     const observedStore: Store = {
       watermark: rawStore.watermark,
-      step: (run) => {
-        const ended = rawStore.step(run)
-        checkEndedCommit(ended, rawStore, (m) => void stepViolations.push(m))
-        return ended
-      },
+      step: (run) => checkedStep(rawStore, run, stepViolations),
       committed: () => rawStore.committed(),
       durable: () => {
         const cur = rawStore.durable()
@@ -816,7 +827,8 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
   await runCase(
     'with a watermark, nothing leaves ahead of durability and outputs match committed rows',
     async (harness) => {
-      const { put, get, drain } = harness
+      const put = trackWrites(harness.put)
+      const { get, drain } = harness
       const defects: Defect[] = []
       const violations: string[] = []
       const seen: number[] = []
@@ -831,8 +843,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
               watermark: rawStore.watermark,
               step: (run) => {
                 activeN = undefined
-                const ended = rawStore.step(run)
-                checkEndedCommit(ended, rawStore, (m) => void violations.push(m))
+                const ended = checkedStep(rawStore, run, violations)
                 if (ended.kind === 'committed' && activeN !== undefined) commitByN.set(activeN, ended.commit)
                 return ended
               },
@@ -933,7 +944,8 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
 
   // 5. crash between commit and sync lets no unsynced output leave (prefix equivalence)
   await runCase('crash between commit and sync lets no unsynced output leave (prefix equivalence)', async (harness) => {
-    const { put, get, drain, crash } = harness
+    const put = trackWrites(harness.put)
+    const { get, drain, crash } = harness
     if (crash === undefined) return { skipped: 'harness provides no crash() hook' }
     const defects: Defect[] = []
     const traces: { readonly about: string; readonly line: string }[] = []
@@ -952,8 +964,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
             watermark: rawStore.watermark,
             step: (run) => {
               activeKey = undefined
-              const ended = rawStore.step(run)
-              checkEndedCommit(ended, rawStore, (m) => void stepViolations.push(m))
+              const ended = checkedStep(rawStore, run, stepViolations)
               if (ended.kind === 'committed' && activeKey !== undefined) commitByKey.set(activeKey, ended.commit)
               return ended
             },
@@ -1144,7 +1155,8 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
 
   // 6. crash between two handlers of one step leaves neither handler's rows nor outputs
   await runCase('crash between two handlers of one step leaves neither handler’s rows nor outputs', async (harness) => {
-    const { put, get, crashBetweenHandlers } = harness
+    const put = trackWrites(harness.put)
+    const { get, crashBetweenHandlers } = harness
     if (crashBetweenHandlers === undefined) return { skipped: 'harness provides no crashBetweenHandlers() hook' }
     const defects: Defect[] = []
     const peerTypes: string[] = []
@@ -1232,7 +1244,8 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
   await runCase(
     'tail loss closes the system, writes no step on top of the lost commit, and lets nothing of the lost step leave',
     async (harness) => {
-      const { put, get, loseTail } = harness
+      const put = trackWrites(harness.put)
+      const { get, loseTail } = harness
       if (loseTail === undefined) return { skipped: 'harness provides no loseTail() hook' }
       if (harness.store === undefined || !harness.store.watermark) {
         return { skipped: 'tail loss applies to a watermark store' }

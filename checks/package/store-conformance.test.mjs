@@ -52,6 +52,58 @@ test('checkStore passes all 7 cases on sim store with watermark: true (0 skipped
   )
 })
 
+test('checkStore allows older read-only snapshots but rejects a read ahead of the store', async () => {
+  const check = (snapshot) =>
+    checkStore({
+      create() {
+        const { schedule } = manualSchedule()
+        const { store } = sim(schedule, { watermark: true })
+        return {
+          store: {
+            ...store,
+            step(run) {
+              const before = store.committed()
+              const result = store.step(run)
+              return before === 1 && result.commit === before ? { ...result, commit: snapshot } : result
+            },
+          },
+          put: store.put,
+          get: store.get,
+          drain: schedule.drain,
+          sync: () => store.sync(),
+        }
+      },
+    })
+  await rejects(check(2), /store\.step\(\) returned commit 2 but store\.committed\(\) is 1/)
+  equal((await check(0))[0].status, 'passed')
+})
+
+test('checkStore rejects a stale commit for a write even when committed() stands still', async () => {
+  let index = 0
+  await rejects(
+    checkStore({
+      create() {
+        const { schedule } = manualSchedule()
+        const { store } = sim(schedule, { watermark: false })
+        if (++index !== 2) return { store, put: store.put, get: store.get }
+        return {
+          store: {
+            ...store,
+            committed: () => 1,
+            step(run) {
+              const result = store.step(run)
+              return { ...result, commit: result.commit === 0 ? 1 : 0 }
+            },
+          },
+          put: store.put,
+          get: store.get,
+        }
+      },
+    }),
+    /nested handler failure.*store\.step\(\) returned commit 0 but store\.committed\(\) is 1/,
+  )
+})
+
 test('checkStore Case 7 queues successors before the store both reports and returns loss', async () => {
   let losses = 0
   const results = await checkStore({
@@ -2633,7 +2685,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
     )
   }
 
-  // Case 1, Case 4, Case 5: ended.commit from store.step() must be finite and match store.committed() (R2-1)
+  // Cases 1, 4 and 5: a write must return a finite commit matching store.committed() (R2-1)
   await rejects(
     () =>
       checkStore({
@@ -2997,7 +3049,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
     )
   }
 
-  // Case 5: store.committed() returning NaN on step 2 (where finish() is not called) is caught by checkEndedCommit (R3-1)
+  // Case 5: store.committed() returning NaN on step 2 (where finish() is not called) is caught by checkedStep (R3-1)
   {
     const nextCase = caseCounter()
     await rejects(
