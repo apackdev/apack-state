@@ -68,6 +68,52 @@ for (const [name, kernel] of [
     })
   }
 
+  for (const turnSteps of [2, 64]) {
+    test(`${name}: an older snapshot behind a silent write still flushes the write at turnSteps=${turnSteps}`, async () => {
+      const { store, clock } = fixture()
+      const targets = []
+      const h = host({
+        kernel,
+        clock,
+        sync: { turnSteps },
+        store: {
+          ...store,
+          step(run) {
+            const before = store.committed()
+            const result = store.step(run)
+            // The read-only snapshot predates the queued write.
+            return result.commit === before ? { ...result, commit: 0 } : result
+          },
+          sync(target) {
+            targets.push(target)
+            store.sync()
+          },
+        },
+      })
+      let answer
+      h.subscribe(() => {
+        if (answer) return
+        void h.send('s', { type: 'SAVE' })
+        answer = h.ask('s', 'GET').outcome
+      })
+      h.start(
+        's',
+        define({
+          data: { n: 0 },
+          on: {
+            SAVE: () => {
+              store.put('saved', 1)
+            },
+          },
+          answers: { GET: (_, { data }) => data.n },
+        }),
+      )
+      equal(targets, [1])
+      equal(await answer, { ok: true, value: 0 })
+      equal(store.crash().rows.get('saved'), 1)
+    })
+  }
+
   test(`${name}: a sync that confirms then throws stops after releasing the confirmed step`, async () => {
     const { store, clock } = fixture()
     const defects = []

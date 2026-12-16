@@ -657,7 +657,7 @@ export const host = (ports: Ports): Host => {
     readonly reject: (error: unknown) => void
   }
   interface LeavingStep {
-    readonly commit: number
+    readonly through: number
     readonly waiter: SendWaiter | undefined
   }
   const awaited = new Map<Body, SendWaiter>()
@@ -665,7 +665,7 @@ export const host = (ports: Ports): Host => {
   const starting = new Map<Body, (started: boolean) => void>()
   /** For each step given to the gate and not yet let go or dropped, in the order given. */
   const leaving: LeavingStep[] = []
-  // Commit numbers only rise. Once this output leaves, received already covers it.
+  // Once the latest output leaves, received already covers its whole prefix.
   let lastOutputCommit = Number.NEGATIVE_INFINITY
   /** Steps held in the current turn since the last mid-turn sync ask. */
   let stepsInTurn = 0
@@ -725,9 +725,9 @@ export const host = (ports: Ports): Host => {
     if (timer !== undefined) safe('timer', timer.cancel)
   }
 
-  // Commit numbers never decrease. Check just the step at the boundary, even for a grouped flush.
+  // Prefix maxima never decrease, even when a read observes an older snapshot.
   const atHeldBound = (bound: number): boolean =>
-    leaving.length >= bound && leaving[leaving.length - bound]!.commit > received
+    leaving.length >= bound && leaving[leaving.length - bound]!.through > received
 
   // On failure there may be no further safe read from the store. Keep all confirmed replies,
   // including a confirmation queued behind the failing step, and let a queued loss speak for itself.
@@ -805,6 +805,16 @@ export const host = (ports: Ports): Host => {
     syncTimer = timer
   }
 
+  const pauseSyncTimer = (): void => {
+    if (stopWaitingSince !== undefined) {
+      const waited = elapsed() - stopWaitingSince
+      // A custom clock that ran backwards gives no safe remaining time to carry across cleanup.
+      stopRemaining = waited >= 0 ? Math.max(0, stopRemaining - waited) : 0
+      stopWaitingSince = undefined
+    }
+    clearSyncTimers()
+  }
+
   const maybeAskSync = (forceAll: boolean): void => {
     if (!watermark || closed !== undefined || storeEnding || leaving.length === 0) return
     // Publication waits behind queued inputs. A confirmed target need not block their next
@@ -812,14 +822,14 @@ export const host = (ports: Ports): Host => {
     if (syncAsk !== undefined) {
       if (received < syncAsk.target) return
       syncAsk = undefined
-      // A system stop shares its timer across consecutive targets.
-      if (!stopping) {
+      // A stop shares one soft budget. A hard timer left by an earlier warning cannot serve it.
+      if (!stopping || softTimeTripped) {
         softTimeTripped = false
-        clearSyncTimers()
+        pauseSyncTimer()
         if (storeEnding || closed !== undefined) return
       }
     }
-    const target = forceAll ? leaving[leaving.length - 1]!.commit : lastOutputCommit
+    const target = forceAll ? leaving[leaving.length - 1]!.through : lastOutputCommit
     if (target <= received) return
     if (stopping) stopWaitingSince ??= elapsed()
     const mine = { target }
@@ -1332,7 +1342,14 @@ export const host = (ports: Ports): Host => {
         waiters(stops, output.ref ?? '', output.gaveUp)
         if (output.ref === undefined && !stops.has('')) {
           stopping = false
-          if (syncAsk === undefined) clearSyncTimers()
+          // A restart can already be waiting behind the stop's queued confirmation.
+          // The shared stop timer can belong to an earlier, now confirmed target.
+          stopWaitingSince = undefined
+          softTimeTripped = false
+          clearSyncTimers()
+          if (syncAsk !== undefined && syncAsk.target > received && !storeEnding && closed === undefined) {
+            armSyncTimer(syncAsk)
+          }
         }
         break
       case 'drained':
@@ -1359,13 +1376,7 @@ export const host = (ports: Ports): Host => {
         // Keep the original timer across contiguous waits on clocks that can jump. When the gate
         // drains, pause the budget so a slow release alone never times out a stop.
         if (!stopping || softTimeTripped || clock.elapsed !== undefined || kernel.gate.idle(gate)) {
-          if (stopWaitingSince !== undefined) {
-            const waited = elapsed() - stopWaitingSince
-            // A custom clock that ran backwards gives no safe remaining time to carry across cleanup.
-            stopRemaining = waited >= 0 ? Math.max(0, stopRemaining - waited) : 0
-            stopWaitingSince = undefined
-          }
-          clearSyncTimers()
+          pauseSyncTimer()
         }
         softTimeTripped = false
       }
@@ -1667,8 +1678,10 @@ export const host = (ports: Ports): Host => {
     }
     const logged = stepped.outputs.find((one) => one.kind === 'log')
     if (from !== undefined && logged?.kind === 'log') caused.set(logged.step.number, from)
-    if (watermark && hasOutput(stepped.outputs)) lastOutputCommit = commit
-    leaving.push({ commit, waiter })
+    // A lower read-only snapshot still waits behind all earlier writes in publication order.
+    const through = Math.max(commit, leaving.at(-1)?.through ?? commit)
+    if (watermark && hasOutput(stepped.outputs)) lastOutputCommit = through
+    leaving.push({ through, waiter })
     into({
       kind: 'committed',
       commit,

@@ -108,6 +108,79 @@ for (const [name, kernel] of [
   ['reference', reference],
 ]) {
   // holds: gate.sync-bounds
+  test(`${name}: a restart queued behind a confirmed stop has its own sync deadlines`, async (t) => {
+    const { store, targets, flush } = manualStore()
+    const clock = manualClock()
+    const defects = []
+    store.sync = (target) => {
+      targets.push(target)
+      if (target < 3) flush(target)
+    }
+    const sys = runtime(kernel)({
+      store,
+      clock,
+      sync: { turnSteps: 1, softMs: 10, hardMs: 100 },
+      onDefect: ({ message }) => defects.push(message),
+    })
+    t.after(() => sys.close())
+    const page = state()({ data: {} })
+    let stopping
+    sys.subscribe(() => {
+      if (stopping) return
+      stopping = sys.stop()
+      sys.start('b', page)
+    })
+    sys.start('a', page)
+    await stopping
+    assert.deepEqual(targets, [1, 2, 3])
+    clock.advance(10)
+    assert.equal(sys.closed(), false)
+    assert.match(defects[0], /soft time bound .*commit 3/)
+    clock.advance(90)
+    assert.equal(sys.closed(), true)
+    assert.match(defects[1], /hard time bound .*commit 3/)
+    assert.equal(clock.pending(), 0)
+  })
+
+  // holds: gate.sync-bounds
+  test(`${name}: confirming a warned target before stop gives the next write the stop budget`, async (t) => {
+    const { store, targets, flush } = manualStore()
+    const clock = manualClock()
+    const defects = []
+    let second, stopped
+    const sys = runtime(kernel)({
+      store,
+      clock,
+      sync: { turnSteps: 1, softMs: 10, hardMs: 100 },
+      onDefect: ({ message }) => {
+        defects.push(message)
+        if (second) return
+        second = sys.send(h, { type: 'INC' })
+        flush()
+        stopped = sys.stop()
+      },
+    })
+    t.after(() => sys.close())
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) },
+      }),
+    )
+    flush()
+    const first = sys.send(h, { type: 'INC' })
+    clock.advance(15)
+    assert.equal(sys.closed(), false)
+    assert.deepEqual(targets, [1, 2, 3])
+    flush()
+    await Promise.all([first, second, stopped])
+    assert.equal(sys.closed(), false)
+    assert.equal(defects.length, 1)
+    assert.equal(clock.pending(), 0)
+  })
+
+  // holds: gate.sync-bounds
   test(`${name}: a new sync cannot inherit the previous target's soft warning`, async (t) => {
     const { store, targets, flush } = manualStore()
     const clock = manualClock()
