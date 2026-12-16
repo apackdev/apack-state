@@ -151,6 +151,12 @@ It is `Kernel.gate` in the contract, with a configuration of its own:
   nonfinite or lower number, only previously confirmed steps leave. The remaining held steps are dropped as
   `unconfirmed`. The interrupted send and future asks still fail as `lost`. Repeated reports never repeat
   the read or shutdown. A nonfinite watermark is invalid and never establishes a retained prefix.
+- **A known loss limits what can still leave.** If a watcher confirms commit 2 inside a step and the
+  same step returns a loss retaining only commit 1, the host releases only the retained prefix. The same
+  rule applies to successive loss reports and to a read of a commit that was previously confirmed.
+  If a peer reports a loss while a step is being published, the host finishes that step and checks
+  the retained prefix again before starting the next one. A dropped step publishes no snapshot,
+  successful reply or peer event.
 - **A loss is measured against the last step that left.** The gate keeps that beside what the store said. A stop
   below what the store said and not below any step that left is a stop. What the store says is durable after the
   gate closed lets nothing go, so losing it is no loss of what left.
@@ -168,6 +174,10 @@ when its commit returns.
 supply a harness `sync()` that advances durability and delivers the corresponding watcher notifications before it
 returns or resolves. When the store exposes `Store.sync(upTo)`, Case 4 checks it independently. The host requests
 durability for an extra write and the harness leaves that write to the store.
+
+The kit tracks calls to the harness's `put`. A writing step must return the current commit of the
+isolated store. A read-only step may identify an earlier snapshot. Neither may return a nonfinite
+commit or one ahead of the store.
 
 Supply `drain()` if the store needs a manual scheduler, a timer, or more than a microtask to deliver queued
 callbacks. It should run pending callbacks without requesting another flush. Cases 5 and 7 withhold the host's sync
@@ -229,10 +239,22 @@ are wrapped or supplied by a stand-in, Vue reads through the wrapper and updates
 Sends go by address. A replacement run can receive a delayed click, and route synchronization has no
 host receipt for the exact step that handled a send.
 
-Before notifying Vue, the binding stages every changed snapshot and run. A single address has its own
-signal. Joint changes use one notification for the common address root, or for the system across roots.
+With a known runtime, a click names the run staged with the displayed snapshot. A step's `log` callback can
+run after the host has advanced to a replacement and before the binding has shown it. A click from
+that callback still names the earlier run, so the replacement ignores it.
+
+The binding finishes reading all provider projections before advancing any existing reader. A projection
+can inspect another binding or send a click without seeing a mixture of the old and new runs. The binding
+then stages every changed snapshot and run before notifying Vue. If a stand-in publishes again during
+a read, the newer value for each affected address takes precedence. A single address has its own signal.
+Joint changes use one notification for the common address root, or for the system across roots.
 Each address remembers up to four joint signals so recurring groups can notify just their own readers.
 Computed fields whose values stay the same keep their readers from running again.
+
+Application keys such as `__v_skip` and `__v_isRef` keep their values. Vue reads these names to
+decide whether to traverse a container. When a value would stop traversal, the binding tracks the
+container for that read so deep watchers still see sibling changes. An explicit read of the same
+flag can also subscribe to those changes. Other keys retain their individual dependencies.
 
 A reader that switches addresses remembers the last run shown at each address until its scope ends. This costs
 one map entry per distinct address seen. Forgetting a previously displayed run could send a stale click to its
@@ -378,16 +400,25 @@ A redirect that already displaced `/c` when it failed keeps the error quiet. Syn
 hook because the push promise can reject later. Duplicate navigations and ordinary cancellations stay quiet.
 
 A click and a state change can start in the same tick. For direct navigations, sync uses the order in which
-the guards become visible. An earlier click that fails cannot hide the later state push's error. A redirect
-starts a new navigation, even if its original push is older. Sync matches each push with its own failure.
+the guards become visible. An earlier click that fails cannot hide the later state push's error. Each
+redirect destination can supersede another navigation. For example, if `/c` redirects to `/k` after a
+click to `/d`, a failure at `/k` still belongs to the push of `/c`. A duplicate has no guard of its own.
+Vue Router exposes its completion but not its start. If the duplicate finishes before the failing
+guard reaches sync, sync reports the error. If it finishes afterwards but before the failure, the
+duplicate displaced that push and the error stays quiet.
 
-Before offering recovery, sync waits for all observed guards that could still redirect over it. These include
-clicks already in a guard when the first state move began. Call `takeOver()` synchronously inside
-`onError(error, takeOver)` before starting a recovery navigation. Otherwise sync reconciles against the
-visible route. If state moves again while an active error waits, sync reports that error before dispatching
-the new move. The newer move wins and there is no rollback for the old one. Stopping sync discards pending
-notifications and removes its hooks. A failed route-driven send normally rolls the URL back. Without a
-handler, errors go to `console.error`.
+Sync waits for observed guards that could redirect over recovery. A guard that never finishes can delay
+both rollback and the error report until the next state move or successful user navigation. That move
+releases the pending notification exactly once and supersedes the earlier rollback. A click can itself
+redirect or change only the query while the projected page stays the same. Sync still applies the final
+URL if state differs. A redirect from a guard already waiting when the error occurred cannot take the
+place of a new click.
+
+Call `takeOver()` synchronously inside `onError(error, takeOver)` before starting a recovery navigation.
+Otherwise sync reconciles against the visible route. A state change made inside a router error hook
+survives a concurrent commit of an older page. Stopping sync discards pending notifications and
+removes its hooks. A failed route-driven send normally rolls the URL back. Without a handler, errors
+go to `console.error`.
 
 The built-in Vue binding captures the route event's own publication even if a watcher sends another event
 before the first send returns. Keep the original `state` ref and forward immediately to `bound.send(event)`.
@@ -420,8 +451,9 @@ A router without hooks can only reconcile against the route visible when the pus
 
 Use valid redirect destinations. For example, redirecting to an unknown route name can reject a push
 without firing either `afterEach` or `onError`. Sync can use its own rejected push promise to release a
-uniquely identifiable guard. For an external push with neither hook, an observed guard can remain pending
-and delay error recovery until sync is stopped and reinstalled.
+uniquely identifiable guard. For an external push with neither hook, sync cannot observe the failure.
+The guard can continue to delay automatic recovery. A later state move or successful click still gets
+through, and stopping sync releases the tracking hooks.
 
 ## What a step takes from outside
 
