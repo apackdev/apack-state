@@ -1092,25 +1092,58 @@ export const peersOf = (
     }
     const sym = checker.getSymbolAtLocation(declName)
     if (!sym) return false
-    // A static block, initializer or method can replace a field through this, even on a class
-    // reached via a container. Match the field declaration, not just its name or receiver text.
-    const fields: { field: TS.PropertyDeclaration; path: readonly string[] }[] = []
+    // A write to super.net sets the field on the derived constructor. Follow the actual
+    // constructors from this use back to the declaration, stopping at any override.
+    const receiversOf = (type: TS.Type, field: TS.PropertyDeclaration): Set<TS.ClassLikeDeclaration> => {
+      const receivers = new Set<TS.ClassLikeDeclaration>()
+      let owner = checker.getNonNullableType(type).getSymbol()?.valueDeclaration
+      while (owner && ts.isClassLike(owner) && !receivers.has(owner)) {
+        receivers.add(owner)
+        if (owner === field.parent) break
+        const base = owner.heritageClauses?.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]
+        owner = base && checker.getTypeAtLocation(base.expression).getSymbol()?.valueDeclaration
+      }
+      receivers.add(field.parent)
+      return receivers
+    }
+    const fields: {
+      field: TS.PropertyDeclaration
+      path: readonly string[]
+      receivers: Set<TS.ClassLikeDeclaration>
+    }[] = []
     if (netPath.length) {
       let type = checker.getTypeOfSymbolAtLocation(sym, declName)
       for (const [i, key] of netPath.entries()) {
         const prop = checker.getNonNullableType(type).getProperty(key)
         if (!prop) break
         const field = prop.valueDeclaration
-        if (field && ts.isPropertyDeclaration(field)) fields.push({ field, path: netPath.slice(i) })
+        if (field && ts.isPropertyDeclaration(field))
+          fields.push({ field, path: netPath.slice(i), receivers: receiversOf(type, field) })
         if (i + 1 < netPath.length) type = checker.getTypeOfSymbolAtLocation(prop, declName)
       }
     }
     const pathAt = (n: TS.Node): readonly string[] | undefined => {
       if (ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) return netPath
-      if (n.kind !== ts.SyntaxKind.ThisKeyword || !fields.length) return undefined
+      if (!fields.length || (n.kind !== ts.SyntaxKind.ThisKeyword && n.kind !== ts.SyntaxKind.SuperKeyword))
+        return undefined
       const access = outerUse(n).parent
-      const key =
-        ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access) ? accessKey(access) : undefined
+      const memberAccess = ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)
+      if (!memberAccess && n.kind === ts.SyntaxKind.SuperKeyword) return undefined
+      const key = memberAccess ? accessKey(access) : undefined
+      if (memberAccess && isWrittenTarget(access, false)) {
+        const member = ts.findAncestor(n, ts.isClassElement)
+        if (
+          member &&
+          ts.isClassLike(member.parent) &&
+          (ts.isClassStaticBlockDeclaration(member) || ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static)
+        ) {
+          const owner = member.parent
+          return fields.find(({ receivers, path }) => (key === undefined || key === path[0]) && receivers.has(owner))
+            ?.path
+        }
+      }
+      // A read of super.net looks up the shared value on the base, so an in-place
+      // mutation or escape of that value affects every class using the field.
       const receiver = checker.getTypeAtLocation(n)
       return fields.find(
         ({ field, path }) =>
@@ -1216,7 +1249,8 @@ export const peersOf = (
       const scope = ts.isParameter(decl) ? decl.parent : decl.getSourceFile()
       visit(scope)
       // An alias or subclass may import the field from another module.
-      for (const { field } of fields) if (field.getSourceFile() !== scope) visit(field.parent)
+      for (const { receivers } of fields)
+        for (const owner of receivers) if (owner.getSourceFile() !== scope) visit(owner)
       return ok
     } finally {
       seen.delete(decl)

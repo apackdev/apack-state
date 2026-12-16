@@ -1395,3 +1395,24 @@ test('a completed postcondition cannot leave new work pending', async () => {
   const again = await replay(scenario, result.failure.choices)
   strictEqual(again.error.message, result.failure.error.message)
 })
+
+// holds: package.explore-one-system
+test('the ready clock reports the earliest deadline, preserving registration order for ties', async () => {
+  let runs = 0
+  const result = await explore(({ schedule }) => {
+    schedule.clock.after(50, () => {})
+    schedule.clock.after(10, () => {})
+    schedule.later({ label: ++runs === 1 ? 'before' : 'after' }, () => {})
+  })
+  strictEqual(result.complete, false)
+  ok(result.failure.error.message.includes('expected ready lanes ["#1 the clock: 10 ms","#2 before"]'))
+  const lanes = new ReadyLanes()
+  const clock = { label: 'clock' }
+  lanes.add(clock, 'later', 50)
+  lanes.add(clock, 'first', 10)
+  lanes.add(clock, 'second', 10)
+  deepStrictEqual(
+    lanes.active()[0].tasks.map((task) => task.label),
+    ['#1 first', '#1 second', '#1 later'],
+  )
+})
