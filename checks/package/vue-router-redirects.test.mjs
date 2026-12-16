@@ -12,7 +12,8 @@ const page = state()({ data: { id: 'a' }, on: { OPEN: ({ id }) => ({ data: { id 
 
 // holds: package.vue-router-sync
 function scenario(order, destination, timing, recover = false) {
-  const late = order === '/c before /b'
+  const priorExternal = order === 'external before /c'
+  const late = priorExternal || order === '/c before /b'
   test(`older push, guards see ${order}, ${destination}, ${timing}${recover ? ', takeOver' : ''}`, async (t) => {
     const router = createRouter({
       history: createMemoryHistory(),
@@ -32,6 +33,7 @@ function scenario(order, destination, timing, recover = false) {
     provide(app, sys)
     const bound = scope.run(() => app.runWithContext(() => useState('page')))
 
+    const other = Promise.withResolvers()
     const held = Promise.withResolvers()
     const redirect = Promise.withResolvers()
     const releaseC = Promise.withResolvers()
@@ -70,6 +72,7 @@ function scenario(order, destination, timing, recover = false) {
     )
     router.beforeEach(async (to) => {
       visits.push(to.path)
+      if (to.path === '/other') return other.promise
       if (to.path === '/b') {
         await redirect.promise
         if (destination === 'older error') throw new Error('b failed')
@@ -96,6 +99,13 @@ function scenario(order, destination, timing, recover = false) {
 
     await bound.send({ type: 'OPEN', id: 'b' })
     await nextTick()
+    let external
+    if (priorExternal) {
+      await turn()
+      external = router.push('/other')
+      await turn()
+      assert.deepEqual(visits, ['/other'])
+    }
     if (order === '/b already waiting' || order === 'early rejection') {
       await turn()
       assert.deepEqual(visits, ['/b'])
@@ -107,7 +117,14 @@ function scenario(order, destination, timing, recover = false) {
     }
     await bound.send({ type: 'OPEN', id: 'c' })
     await turn()
-    assert.deepEqual(visits.filter((path) => path !== '/d').slice(0, 2), late ? ['/c', '/b'] : ['/b', '/c'])
+    assert.deepEqual(
+      visits.filter((path) => path !== '/d' && path !== '/other').slice(0, 2),
+      late ? ['/c', '/b'] : ['/b', '/c'],
+    )
+    if (priorExternal) {
+      other.resolve()
+      assert.equal((await external).type, 8)
+    }
     clock.advance(5)
     await turn()
     redirect.resolve()
@@ -151,3 +168,4 @@ for (const order of ['/b before /c', '/c before /b', '/b already waiting']) {
 }
 scenario('early rejection', 'loads', 'immediately', true)
 scenario('redirect already waiting', 'blocked', 'immediately', true)
+scenario('external before /c', 'loads', 'immediately', true)

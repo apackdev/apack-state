@@ -334,19 +334,24 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     return active && same(prior, target)
   }
 
+  // Only use projection to break a tie between observed origins. A route
+  // with the same projected value is never evidence of displacement by itself.
+  const uniqueMatch = <T>(items: T[], target: Slice, key: (item: T) => unknown): T | undefined => {
+    try {
+      const matches = items.filter((item) => same(projectRoute(key(item) as Route), target))
+      if (matches.length === 1) return matches[0]
+    } catch {
+      // A structural router may expose only partial targets in its error hook.
+    }
+    return undefined
+  }
+
   const rejectedPush = (token: Navigation, error: unknown): Rejection | undefined => {
     const occurrences = token.failures?.get(error)?.rejections
     if (!occurrences || occurrences.length < 2) return occurrences?.[0]
     // Separate guards can throw the same object. Redirects add promise
     // continuations, so hook and push settlements can arrive in opposite orders.
-    // Only break an identity tie when exactly one origin matches this push.
-    try {
-      const matches = occurrences.filter(({ origin }) => same(projectRoute(origin as Route), token.target))
-      if (matches.length === 1) return matches[0]
-    } catch {
-      // A structural router may expose only partial targets in its error hook.
-    }
-    return occurrences[0]
+    return uniqueMatch(occurrences, token.target, (entry) => entry.origin) ?? occurrences[0]
   }
 
   const syncToRouter = async (slice: Slice, replace: boolean, onAbort: AbortPolicy = 'apply'): Promise<void> => {
@@ -355,6 +360,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     const startRoute = router.currentRoute.value
     // A previous push already in a guard can still redirect after this push
     // rejects. Let it finish before offering the caller a recovery navigation.
+    const prior = pendingNav && { target: pendingNav.target }
     endNavigation(pushing > 0)
     const token: Navigation = {
       target: slice,
@@ -473,13 +479,27 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
           // remaining promises means an outside navigation is also pending.
           const others = guards.size - Number(guards.has(source))
           const external = others >= pushing
+          // The outside guard can predate this push. Distinguish it from
+          // the still-pending prior push before attributing a late redirect.
+          const previous =
+            external && pushing > 1 && prior
+              ? uniqueMatch(
+                  [...guards].filter((key) => key !== source),
+                  prior.target,
+                  (key) => key,
+                )
+              : undefined
           const competing = (target: unknown) => {
             const key = origin(target)
             const attempt = token.attempts.get(key)
             if (key === source || !attempt || attempt.started > at) return false
             // A prior push can redirect after the error. Once a redirect has
             // started, further hops keep the same origin and the same precedence.
-            return external || key === target || (attempt.redirected !== undefined && attempt.redirected <= at)
+            return (
+              (external && key !== previous) ||
+              key === target ||
+              (attempt.redirected !== undefined && attempt.redirected <= at)
+            )
           }
           failed(to, error, { competing, origin: source, settled })
         })
