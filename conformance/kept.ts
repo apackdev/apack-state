@@ -6,6 +6,20 @@ import { equal, ok } from './expect.ts'
 export const kept: readonly Case[] = [
   // holds: step.keeps-what-is-live
   {
+    name: 'size skips a revoked proxy and keeps counting the rest of the configuration',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const { proxy, revoke } = Proxy.revocable({ n: 1 }, {})
+      b.start('s', define({ data: { proxy, sibling: { x: 1 } } }))
+      ok(b.read('s') !== undefined, 'the state started with the proxy')
+      const before = kernel.size(b.config)
+      revoke()
+      equal(kernel.size(b.config), before - 1, 'only the unreadable field is lost')
+    },
+  },
+
+  // holds: step.keeps-what-is-live
+  {
     name: 'a state entered and left again and again keeps no more, once left, than after it was left once',
     run: (kernel) => {
       const kid = define({ data: { n: 0 } })

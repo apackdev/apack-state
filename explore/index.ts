@@ -159,9 +159,9 @@ export interface SampleOptions extends RunOptions {
 /** Options for `replay()`. */
 export type ReplayOptions = RunOptions
 
-/** A failing ordering with plain `choices` that reproduce it via `replay()`. */
+/** A failing ordering and the choices that led to it. Divergence between runs needs both runs to diagnose. */
 export interface Failure {
-  /** Plain choice indices that replay this exact failing ordering. */
+  /** Plain choice indices that replay this ordering for a deterministic scenario. */
   readonly choices: readonly number[]
   /** Step labels taken in order up to the failure. */
   readonly taken: readonly string[]
@@ -169,13 +169,15 @@ export interface Failure {
   readonly error: unknown
 }
 
-/** Outcome of a complete exploration: every ordering ran and passed, with no reduction, on one system. */
+/** Complete for the scheduled model. Every ordering the model allows ran and passed on one system. */
 export interface CompleteExplored {
   /** One system only: cross-system transports are not scheduled here. */
   readonly scope: 'one-system'
+  /** Distinct simulated clock times visited across all runs, in milliseconds. Individual actions may see fewer. */
+  readonly times: readonly number[]
   /** How many orderings were run. */
   readonly orderings: number
-  /** Every ordering allowed by the schedule ran and passed. */
+  /** Every ordering allowed by the model ran and passed. Time advances only when a timer fires. */
   readonly complete: true
   /** Whether equivalent orderings were folded. Always `false` in this version. */
   readonly reduced: false
@@ -188,6 +190,8 @@ export interface CompleteExplored {
 export interface IncompleteExplored {
   /** One system only: cross-system transports are not scheduled here. */
   readonly scope: 'one-system'
+  /** Distinct simulated clock times visited across all runs, in milliseconds. Individual actions may see fewer. */
+  readonly times: readonly number[]
   /** How many orderings were run. */
   readonly orderings: number
   /** Not every ordering ran: see `stoppedBy`. */
@@ -212,6 +216,8 @@ export type Explored = CompleteExplored | IncompleteExplored
 export interface Replayed {
   /** One system only: cross-system transports are not scheduled here. */
   readonly scope: 'one-system'
+  /** Distinct simulated clock times visited across all runs, in milliseconds. Individual actions may see fewer. */
+  readonly times: readonly number[]
   /** The choices that were replayed. */
   readonly choices: readonly number[]
   /** Step labels taken in order during the replay. */
@@ -231,9 +237,162 @@ const errorText = (error: unknown): string => {
   }
 }
 
+/** Divergence compares two runs. A single replay cannot demonstrate it. */
+class Divergence extends Error {}
+
+interface Choice {
+  readonly ready: readonly string[]
+  readonly selected: number
+}
+
+interface Coverage {
+  readonly times: Set<number>
+  previous?: Choice[]
+}
+
+const visited = ({ times }: Coverage): number[] => [...times].sort((a, b) => a - b)
+
+/**
+ * The scheduler exposes a trace only for failures. Observe each lane's head at the point a step starts,
+ * including steps that had no alternative. The scheduler still chooses and runs every step. Unreduced
+ * exploration visits prefixes in depth-first order, so the previous trace covers the entire shared prefix.
+ */
+const observe = (base: Schedule, coverage: Coverage) => {
+  let prefix = coverage.previous
+  const steps: Choice[] = []
+  coverage.previous = steps
+  coverage.times.add(base.clock.now())
+  interface Task {
+    readonly label: string
+    readonly due: number
+  }
+  const timers = { label: 'the clock' }
+  const lanes = new Map<Lane, { id: number; tasks: Task[] }>()
+  let divergence: Error | undefined
+  const readyTasks = (): Task[] => {
+    const ready: Task[] = []
+    for (const { tasks } of lanes.values()) if (tasks.length > 0) ready.push(tasks[0]!)
+    return ready
+  }
+  const check = (task?: Task): void => {
+    coverage.times.add(base.clock.now())
+    const tasks = readyTasks()
+    const ready = tasks.map((each) => each.label)
+    const selected = task ? tasks.indexOf(task) : -1
+    const last = prefix?.[steps.length]
+    if (prefix && (!last || last.ready.length !== ready.length || last.ready.some((name, i) => name !== ready[i]))) {
+      divergence = new Divergence(
+        `Nondeterministic scenario diverged at step ${steps.length + 1}: expected ready lanes ${JSON.stringify(last?.ready ?? [])}, got ${JSON.stringify(ready)}`,
+      )
+      prefix = undefined
+    }
+    if (last?.selected !== selected) prefix = undefined
+    steps.push({ ready, selected })
+  }
+  const add = (lane: Lane, label: string, run: () => void, due = 0) => {
+    let entry = lanes.get(lane)
+    if (!entry) {
+      entry = { id: lanes.size + 1, tasks: [] }
+      lanes.set(lane, entry)
+    }
+    const queue = entry.tasks
+    const task = { label: `#${entry.id} ${label}`, due }
+    let at = queue.length
+    while (at && queue[at - 1]!.due > due) at--
+    queue.splice(at, 0, task)
+    const remove = (): void => {
+      const index = queue.indexOf(task)
+      if (index >= 0) queue.splice(index, 1)
+    }
+    return {
+      remove,
+      run: () => {
+        check(task)
+        remove()
+        run()
+      },
+    }
+  }
+  const timer = (ms: number, run: () => void) => {
+    const due = base.clock.now() + Math.max(ms, 0)
+    return add(timers, `the clock: ${due} ms`, run, due)
+  }
+  const clock: ScheduleClock = {
+    ...base.clock,
+    after(ms, run) {
+      const cancel = base.clock.after(ms, () => task.run())
+      const task = timer(ms, run)
+      return () => {
+        task.remove()
+        cancel()
+      }
+    },
+    sleep(ms, options) {
+      const pending = base.clock.sleep(ms, options)
+      const task = timer(ms, () => {})
+      void pending.then(task.run, task.remove)
+      return pending
+    },
+  }
+  const schedule: Schedule = {
+    ...base,
+    clock: Object.freeze(clock),
+    later(lane, run, options) {
+      base.later(lane, add(lane, lane.label, run).run, options)
+    },
+    does(head, ...steps) {
+      const lane = { label: typeof head === 'string' ? head : head.label }
+      base.does(head, ...steps.map(([label, run]) => [label, add(lane, `${lane.label}: ${label}`, run).run] as const))
+    },
+    // A work result has its own lane. Observe its start before promise resolution can adopt a thenable.
+    work(label, value, options) {
+      return new Promise((resolve) => schedule.later({ label }, () => resolve(value), options))
+    },
+    breaks(label, error, options) {
+      return new Promise((_, reject) => schedule.later({ label }, () => reject(error), options))
+    },
+  }
+  return {
+    schedule: Object.freeze(schedule),
+    rest: () => {
+      check()
+      if (divergence) throw divergence
+    },
+    pending: () => readyTasks().length > 0,
+  }
+}
+
+// A postcondition runs after orderings has drained the schedule. One turn, as in the scheduler itself,
+// lets all settled promises run to completion without advancing simulated time or imposing a wall-clock timeout.
+declare const MessageChannel: new () => {
+  readonly port1: { onmessage: () => void; close(): void }
+  readonly port2: { postMessage(message: number): void; close(): void }
+}
+const unsupportedWait = () =>
+  new Error(
+    'Postcondition needs work after the schedule came to rest. Schedule it in the scenario and check its result in the postcondition.',
+  )
+const atRest = async (waiting: Promise<void>): Promise<void> => {
+  const { port1, port2 } = new MessageChannel()
+  try {
+    await Promise.race([
+      waiting,
+      new Promise<never>((_, reject) => {
+        port1.onmessage = () => reject(unsupportedWait())
+        port2.postMessage(0)
+      }),
+    ])
+  } finally {
+    port1.close()
+    port2.close()
+  }
+}
+
 const buildScenario =
-  <N extends Net>(scenario: ExploreScenario<N>, options: RunOptions): OrderingsScenario =>
-  (schedule) => {
+  <N extends Net>(scenario: ExploreScenario<N>, options: RunOptions, coverage: Coverage): OrderingsScenario =>
+  (base) => {
+    const observed = observe(base, coverage)
+    const { schedule } = observed
     const { deliver, expects, expectsFault, frame, log } = options
     const storeFaults = options.faults?.store ?? []
     const hasStartupFault = storeFaults.includes('throw-watch') || storeFaults.includes('throw-durable')
@@ -315,6 +474,7 @@ const buildScenario =
     }
 
     return async () => {
+      observed.rest()
       // Catch fakes that left work or a hold pending outside the schedule (e.g. a real timer or real I/O).
       for (const [id, flown] of s.works) {
         if (flown.ran && !flown.ended) {
@@ -357,8 +517,13 @@ const buildScenario =
       if (after !== undefined) {
         const beforeFaults = faults.length
         const beforeDefects = defects.length
-        await after()
-        checkReports(beforeFaults, beforeDefects)
+        try {
+          const waiting = after()
+          if (waiting !== undefined) await atRest(waiting)
+        } finally {
+          checkReports(beforeFaults, beforeDefects)
+        }
+        if (observed.pending()) throw unsupportedWait()
       }
     }
   }
@@ -368,22 +533,27 @@ const buildScenario =
  * incomplete (with why), that equivalence reduction is off, and that it ran one system.
  */
 export const formatExplored = (result: Explored): string => {
+  const clock = `Clock times visited across all steps (ms): ${result.times.join(', ')}`
   const unit = result.orderings === 1 ? 'ordering' : 'orderings'
   if (result.complete) {
-    return `${result.orderings} ${unit} passed (complete, unreduced, one system)`
+    return `${result.orderings} ${unit} passed (complete for the scheduled model, unreduced, one system)\n${clock}`
   }
   if (result.failure !== undefined) {
     const seedNote = result.seed === undefined ? '' : `, seed ${result.seed}`
     const steps = result.failure.taken.map((step) => `  ${step}`).join('\n')
-    const header = `Failed on ordering ${result.orderings} (INCOMPLETE: failed${seedNote}, unreduced, one system; replay with [${result.failure.choices.join(', ')}]):`
+    const replayNote =
+      result.failure.error instanceof Divergence
+        ? 'schedule diverged between runs'
+        : `replay with [${result.failure.choices.join(', ')}]`
+    const header = `Failed on ordering ${result.orderings} (INCOMPLETE: failed${seedNote}, unreduced, one system; ${replayNote}):`
     const body = steps === '' ? errorText(result.failure.error) : `${steps}\n${errorText(result.failure.error)}`
-    return `${header}\n${body}`
+    return `${header}\n${body}\n${clock}`
   }
   if (result.stoppedBy === 'sampled') {
     const seedNote = result.seed === undefined ? '' : ` from seed ${result.seed}`
-    return `${result.orderings} ${unit} ran without failure (INCOMPLETE: sampled${seedNote}, unreduced, one system)`
+    return `${result.orderings} ${unit} ran without failure (INCOMPLETE: sampled${seedNote}, unreduced, one system)\n${clock}`
   }
-  return `${result.orderings} ${unit} ran without failure (INCOMPLETE: stopped at limit, unreduced, one system)`
+  return `${result.orderings} ${unit} ran without failure (INCOMPLETE: stopped at limit, unreduced, one system)\n${clock}`
 }
 
 /**
@@ -395,13 +565,15 @@ export const explore = async <N extends Net = never>(
   scenario: ExploreScenario<N>,
   options: ExploreOptions = {},
 ): Promise<Explored> => {
-  const res = await runExplore(buildScenario(scenario, options), {
+  const coverage: Coverage = { times: new Set() }
+  const res = await runExplore(buildScenario(scenario, options, coverage), {
     ...(options.limit === undefined ? {} : { limit: options.limit }),
     reduce: false,
   })
   if (res.failure !== undefined) {
     return {
       scope: 'one-system',
+      times: visited(coverage),
       orderings: res.orderings,
       complete: false,
       reduced: false,
@@ -416,6 +588,7 @@ export const explore = async <N extends Net = never>(
   if (res.complete) {
     return {
       scope: 'one-system',
+      times: visited(coverage),
       orderings: res.orderings,
       complete: true,
       reduced: false,
@@ -423,6 +596,7 @@ export const explore = async <N extends Net = never>(
   }
   return {
     scope: 'one-system',
+    times: visited(coverage),
     orderings: res.orderings,
     complete: false,
     reduced: false,
@@ -451,13 +625,15 @@ export const sample = async <N extends Net = never>(
   scenario: ExploreScenario<N>,
   options: SampleOptions,
 ): Promise<IncompleteExplored> => {
-  const res = await runSample(buildScenario(scenario, options), {
+  const coverage: Coverage = { times: new Set() }
+  const res = await runSample(buildScenario(scenario, options, coverage), {
     seed: options.seed,
     runs: options.runs,
   })
   if (res.failure !== undefined) {
     return {
       scope: 'one-system',
+      times: visited(coverage),
       orderings: res.orderings,
       complete: false,
       reduced: false,
@@ -472,6 +648,7 @@ export const sample = async <N extends Net = never>(
   }
   return {
     scope: 'one-system',
+    times: visited(coverage),
     orderings: res.orderings,
     complete: false,
     reduced: false,
@@ -489,9 +666,11 @@ export const replay = async <N extends Net = never>(
   choices: readonly number[],
   options: ReplayOptions = {},
 ): Promise<Replayed> => {
-  const res = await runReplay(buildScenario(scenario, options), choices)
+  const coverage: Coverage = { times: new Set() }
+  const res = await runReplay(buildScenario(scenario, options, coverage), choices)
   return {
     scope: 'one-system',
+    times: visited(coverage),
     choices: [...choices],
     taken: [...res.taken],
     ...('error' in res ? { error: res.error } : {}),

@@ -56,6 +56,7 @@ import {
 import { checkStore, manualClock, waitFor, type StoreCaseResult } from '@apackdev/state/testing'
 export type Net = { here: { log: { events: { type: 'LINE'; line: string } } }; peers: {}; views: {} }
 export const net = defineNet<Net>()
+export const ext = { ...net, name: 'app' }
 export const { state: netState, define: netDefine } = net
 export const logNamed = net.define('log')
 export const logDefiner = net.define('log')<{ data: { n: number } }>()
@@ -267,6 +268,12 @@ try {
     npm(['install', '--no-audit', '--no-fund', '--no-package-lock', ...installs], dir)
     for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), text)
     for (const file of Object.keys(files)) if (file.endsWith('.mjs')) node([file], dir)
+    // A spread of a net must emit a portable declaration on every supported compiler.
+    if (name === 'bare') {
+      for (const compiler of ['typescript-5.7', 'typescript-6']) {
+        node([path.join(root, 'node_modules', compiler, 'bin', 'tsc'), '-p', '.'], dir)
+      }
+    }
     node([tsc, '-p', '.'], dir)
     for (const decl of checkDeclared) {
       const emitted = fs.readFileSync(path.join(dir, 'declared', decl), 'utf8')

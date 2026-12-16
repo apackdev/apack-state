@@ -1,0 +1,353 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { computed, createApp, effectScope, ref, watch, watchEffect } from 'vue'
+import { state, system, given } from '../../package/index.ts'
+import { vueBinding } from '../../package/vue.ts'
+import { manualClock } from '../../package/testing.ts'
+import { reference } from '../../reference/index.ts'
+import { runtime } from '../../runtime/index.ts'
+
+const doc = state()({
+  data: { id: given, clicks: 0 },
+  on: { CLICK: (_, { data }) => ({ data: { clicks: data.clicks + 1 } }) },
+})
+const parent = state()({
+  data: { id: 'one', fixed: true },
+  starts: (start) => ({ doc: start({ state: doc, from: ['id'], args: (d) => (d.id ? { id: d.id } : undefined) }) }),
+  on: { SHOW: (e) => ({ data: { id: e.id } }) },
+})
+
+for (const named of [true, false]) {
+  for (const early of [true, false]) {
+    // holds: step.named-run
+    // holds: package.binding-per-field
+    test(`one published step reaches Vue watchers and ${early ? 'earlier' : 'later'} subscribers together (${named ? 'named' : 'handle'})`, async (t) => {
+      for (const make of [system, runtime(reference)]) {
+        const faults = []
+        const sys = make({ clock: manualClock(), onFault: (e) => void faults.push(e) })
+        t.after(() => sys.close())
+        const h = sys.start('p', parent)
+        const a = sys.at('p/doc')
+        const other = sys.start('other', doc, { id: 'other' })
+        const app = createApp({ render: () => null })
+        const { provide, useState } = vueBinding()
+        let subscriptions = 0
+        provide(app, {
+          ...sys,
+          subscribe(cb) {
+            subscriptions++
+            const off = sys.subscribe((refs) => cb(refs))
+            return () => {
+              subscriptions--
+              off()
+            }
+          },
+        })
+        const scope = effectScope()
+        t.after(() => scope.stop())
+        const mount = (source) => scope.run(() => app.runWithContext(() => useState(source)))
+        const pairs = [],
+          subscribed = [],
+          sync = [],
+          moves = []
+        const clicks = []
+        const read = () => [child.state.value?.data.id, lens.value]
+        const listen = () =>
+          sys.subscribe((refs) => {
+            if (!refs.includes('p')) return
+            subscribed.push([sys.read(h).data.id, ...read()])
+            clicks.push(child.send({ type: 'CLICK' }))
+          })
+        let off
+        if (early) off = listen()
+        const top = mount('p')
+        const child = mount(named ? 'p/doc' : a)
+        const lens = computed(() => child.state.value?.data.id)
+        if (!early) off = listen()
+        t.after(off)
+        const target = ref(other)
+        const moving = mount(target)
+        let fixedRuns = 0
+        scope.run(() => {
+          watchEffect(
+            () => {
+              void top.state.value.data.fixed
+              fixedRuns++
+            },
+            { flush: 'sync' },
+          )
+          watchEffect(
+            () => {
+              pairs.push([top.state.value.data.id, lens.value])
+            },
+            { flush: 'sync' },
+          )
+          watch(
+            () => top.state.value.data.id,
+            (id) => {
+              sync.push([id, ...read()])
+              clicks.push(child.send({ type: 'CLICK' }))
+              if (id === 'two') {
+                target.value = a
+                const fresh = effectScope()
+                const mounted = fresh.run(() => app.runWithContext(() => useState(named ? 'p/doc' : a)))
+                moves.push([moving.state.value?.data.id, mounted.state.value?.data.id])
+                fresh.stop()
+                clicks.push(moving.send({ type: 'CLICK' }), mounted.send({ type: 'CLICK' }))
+              }
+            },
+            { flush: 'sync' },
+          )
+        })
+        for (const [id, count] of [
+          ['two', 4],
+          [null, undefined],
+          ['three', 2],
+        ]) {
+          await sys.send(h, { type: 'SHOW', id })
+          await Promise.all(clicks.splice(0))
+          assert.equal(sys.read(a)?.data.clicks, count)
+        }
+        const absent = named ? 'two' : undefined
+        assert.deepEqual(pairs, [
+          ['one', 'one'],
+          ['two', 'two'],
+          [null, absent],
+          ['three', 'three'],
+        ])
+        assert.deepEqual(subscribed, [
+          ['two', 'two', 'two'],
+          [null, absent, absent],
+          ['three', 'three', 'three'],
+        ])
+        assert.deepEqual(sync, subscribed)
+        assert.deepEqual(moves, [['two', 'two']])
+        assert.equal(fixedRuns, 1)
+        assert.deepEqual(faults, [])
+        assert.equal(subscriptions, 1)
+        scope.stop()
+        assert.equal(subscriptions, 0)
+      }
+    })
+  }
+}
+
+// holds: package.binding-per-field
+test('Vue publication slots can be reused without running unrelated readers', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start('p', parent)
+  const { provide, useState } = vueBinding()
+  const app = createApp({ render: () => null })
+  provide(app, sys)
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const pairs = []
+  let unrelated = 0
+  scope.run(() =>
+    app.runWithContext(() => {
+      const top = useState('p')
+      for (let i = 0; i < 1023; i++) {
+        const missing = useState(sys.at('missing' + i))
+        watchEffect(
+          () => {
+            void missing.state.value
+            unrelated++
+          },
+          { flush: 'sync' },
+        )
+      }
+      const child = useState('p/doc')
+      watchEffect(
+        () => {
+          pairs.push([top.state.value.data.id, child.state.value.data.id])
+        },
+        { flush: 'sync' },
+      )
+    }),
+  )
+  await sys.send(h, { type: 'SHOW', id: 'two' })
+  assert.deepEqual(pairs, [
+    ['one', 'one'],
+    ['two', 'two'],
+  ])
+  assert.equal(unrelated, 1023)
+})
+
+for (const named of [true, false]) {
+  // holds: package.binding-per-field
+  test(`binding through a forwarding subscription keeps sibling listeners current (${named ? 'named' : 'handle'})`, async (t) => {
+    const sys = system()
+    t.after(() => sys.close())
+    const h = sys.start('doc', doc, { id: 'doc' })
+    const app = createApp({ render: () => null })
+    const { provide, useState } = vueBinding()
+    const calls = []
+    const scope = effectScope()
+    t.after(() => scope.stop())
+    const read = (label) => () => calls.push([label, lens.value])
+    const off = sys.subscribe(read('earlier'))
+    t.after(off)
+    provide(app, {
+      ...sys,
+      subscribe(callback) {
+        const before = sys.subscribe(read('before'))
+        const forward = sys.subscribe((refs) => {
+          read('forward')()
+          callback(refs)
+        })
+        const after = sys.subscribe(read('after'))
+        return () => {
+          before()
+          forward()
+          after()
+        }
+      },
+    })
+    const bound = scope.run(() => app.runWithContext(() => useState(named ? 'doc' : h)))
+    const lens = computed(() => bound.state.value.data.clicks)
+    assert.equal(lens.value, 0)
+    const seen = []
+    scope.run(() =>
+      watchEffect(
+        () => {
+          seen.push(lens.value)
+        },
+        { flush: 'sync' },
+      ),
+    )
+    await sys.send(h, { type: 'CLICK' })
+    assert.deepEqual(calls, [
+      ['earlier', 1],
+      ['before', 1],
+      ['forward', 1],
+      ['after', 1],
+    ])
+    assert.deepEqual(seen, [0, 1])
+    scope.stop()
+    off()
+    await sys.send(h, { type: 'CLICK' })
+    assert.equal(calls.length, 4)
+  })
+
+  for (const when of ['subscribe', 'read', 'unsubscribe']) {
+    // holds: package.binding-per-field
+    test(`reentrant mount during ${when} keeps one live subscription (${named ? 'named' : 'handle'})`, async (t) => {
+      const sys = system()
+      t.after(() => sys.close())
+      const h = sys.start('doc', doc, { id: 'doc' })
+      const app = createApp({ render: () => null })
+      const { provide, useState } = vueBinding()
+      let live = 0,
+        first = true,
+        nested
+      const mount = () => {
+        const scope = effectScope(true)
+        t.after(() => scope.stop())
+        const bound = scope.run(() => app.runWithContext(() => useState(named ? 'doc' : h)))
+        return { scope, bound }
+      }
+      const again = (stage) => {
+        if (when === stage && first) {
+          first = false
+          nested = mount()
+        }
+      }
+      provide(app, {
+        ...sys,
+        read(handle) {
+          again('read')
+          return sys.read(handle)
+        },
+        subscribe(callback) {
+          live++
+          const off = sys.subscribe((refs) => callback(refs))
+          again('subscribe')
+          return () => {
+            live--
+            off()
+            again('unsubscribe')
+          }
+        },
+      })
+      const outer = mount()
+      if (when === 'unsubscribe') outer.scope.stop()
+      assert.equal(live, 1)
+      assert.equal(nested.bound.state.value.data.clicks, 0)
+      await sys.send(h, { type: 'CLICK' })
+      assert.equal(nested.bound.state.value.data.clicks, 1)
+      assert.equal(outer.bound.state.value.data.clicks, when === 'unsubscribe' ? 0 : 1)
+      outer.scope.stop()
+      assert.equal(live, 1)
+      await sys.send(h, { type: 'CLICK' })
+      assert.equal(nested.bound.state.value.data.clicks, 2)
+      nested.scope.stop()
+      assert.equal(live, 0)
+    })
+  }
+}
+
+// holds: package.binding-per-field
+test('a failed first read cleans up the wrapper subscription', (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  sys.start('doc', doc, { id: 'doc' })
+  const app = createApp({ render: () => null })
+  const { provide, useState } = vueBinding()
+  let fail = true,
+    live = 0
+  provide(app, {
+    ...sys,
+    read(handle) {
+      if (fail) {
+        fail = false
+        throw new Error('read failed')
+      }
+      return sys.read(handle)
+    },
+    subscribe(listener) {
+      live++
+      const off = sys.subscribe(listener)
+      return () => {
+        live--
+        off()
+      }
+    },
+  })
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  assert.throws(() => scope.run(() => app.runWithContext(() => useState('doc'))), /read failed/)
+  assert.equal(live, 0)
+  scope.stop()
+})
+
+// holds: package.binding-per-field
+test('a nested reader survives a wrapper throwing while the outer reader mounts', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start('doc', doc, { id: 'doc' })
+  const app = createApp({ render: () => null })
+  const { provide, useState } = vueBinding()
+  const inner = effectScope(true)
+  const outer = effectScope(true)
+  t.after(() => inner.stop())
+  t.after(() => outer.stop())
+  let nested,
+    first = true
+  provide(app, {
+    ...sys,
+    subscribe(callback) {
+      if (first) {
+        first = false
+        nested = inner.run(() => app.runWithContext(() => useState('doc')))
+        throw new Error('subscription failed')
+      }
+      return sys.subscribe(callback)
+    },
+  })
+  assert.throws(() => outer.run(() => app.runWithContext(() => useState('doc'))), /subscription failed/)
+  outer.stop()
+  await sys.send(h, { type: 'CLICK' })
+  assert.equal(nested.state.value.data.clicks, 1)
+  inner.stop()
+})

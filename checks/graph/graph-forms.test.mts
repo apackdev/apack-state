@@ -8,10 +8,12 @@ import { deepStrictEqual, strictEqual } from 'node:assert'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { define, type Def } from '../../contract/index.ts'
 import { composeGraphs, type StateGraph } from '../../graph/index.ts'
 import { analyseGraphs } from './analyser.mts'
 import { run } from './cases.mts'
-import { door, graphsIn, messages, tsconfig, typeErrorsIn } from './graph-helpers.mts'
+import { door, drive, PRELUDE, graphsIn, messages, tsconfig, typeErrorsIn } from './graph-helpers.mts'
 
 /** The graphs of a source that compiles: each form is read as the door types it. */
 const compiled = (source: string, beside?: Record<string, string>): readonly StateGraph[] => {
@@ -20,7 +22,63 @@ const compiled = (source: string, beside?: Record<string, string>): readonly Sta
 }
 /** What each edge of a graph reaches, as a line. */
 const edges = (graph: StateGraph): string[] =>
-  graph.edges.map((edge) => `${edge.kind} ${edge.targetKind ?? ''} ${edge.target ?? '?'} ${edge.name ?? ''}`.trim())
+  (graph.edges ?? []).map((edge) =>
+    `${edge.kind} ${edge.targetKind ?? ''} ${edge.target ?? '?'} ${edge.name ?? ''}`.trim(),
+  )
+
+/** A named but unresolved destination cannot support a definite missing-system diagnostic or a link. */
+const unresolved = (graph: StateGraph, names: string[] = ['target']): void => {
+  deepStrictEqual(
+    edges(graph),
+    names.map((name) => `tell unknown ${name} X`),
+    graph.title,
+  )
+  strictEqual(graph.complete, false)
+  strictEqual(
+    graph.findings.some((f) => f.kind === 'uncertain' && f.message.includes('peer')),
+    true,
+  )
+  const system = composeGraphs([graph], { closed: true })
+  deepStrictEqual(system.findings, [])
+  deepStrictEqual(system.links, [])
+}
+
+/** Compare the graph to each handler's actual delivery. System events run locally and peers produce sends. */
+const deliveries = async (
+  source: string,
+  graphs: readonly StateGraph[],
+  beside: Record<string, string> = {},
+): Promise<Record<string, string[]>> => {
+  const dir = mkdtempSync(join(tmpdir(), 'apack-graph-peers-'))
+  try {
+    for (const [name, text] of Object.entries(beside)) writeFileSync(join(dir, name), text)
+    const file = join(dir, 'senders.ts')
+    writeFileSync(file, PRELUDE + source)
+    const defs = (await import(pathToFileURL(file).href)) as Record<string, Def>
+    const observed: Record<string, string[]> = {}
+    for (const graph of graphs) {
+      const kernel = drive()
+      for (const ref of ['target', 'other']) kernel.step({ kind: 'start', ref, state: define({ on: { X: () => {} } }) })
+      kernel.step({ kind: 'start', ref: 'sender', state: defs[graph.title]! })
+      const outputs = kernel.step({ kind: 'event', to: 'sender', event: { type: 'GO' } })
+      deepStrictEqual(kernel.defects, [], graph.title)
+      const sent = outputs.flatMap((output) => (output.kind === 'send' ? [output.peer] : []))
+      const local = kernel.logs
+        .at(-1)!
+        .handled.filter((h) => h.kind === 'event' && h.name === 'X')
+        .map((h) => h.ref)
+      deepStrictEqual([...sent, ...local].sort(), (graph.edges ?? []).map((e) => e.target).sort(), graph.title)
+      observed[graph.title] = sent
+      for (const edge of graph.edges ?? []) {
+        if (edge.targetKind === 'unknown') strictEqual(graph.complete, false)
+        else strictEqual(edge.targetKind, sent.includes(edge.target!) ? 'peer' : 'system', graph.title)
+      }
+    }
+    return observed
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
 
 run([
   // holds: graph.complete-names-every-move
@@ -250,7 +308,40 @@ export const g = state<S, { type: 'GO' }, KidAsks>()({
   // holds: graph.peers-resolve
   [
     'a name a net says is a peer is told and asked as a peer, bare as by `{ peer }`, and composed it reaches the state of its name on the other side',
-    () => {
+    async () => {
+      const source = `
+import type { DefinedNet, Net } from '${door}'
+type N = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
+const net = defineNet<N>({ peers: { target: true } })
+const nets = { main: net }
+class App { static net = net }
+export const object = nets.main.state<{}, {type:'GO'}>()({ on: { GO: (_, {tell}) => { tell('target', {type:'X'}) } } })
+export const field = App.net.define('box')<{}>()({ on: { GO: (_, {tell}) => { tell('target', {type:'X'}) } } })
+const parameter = (n: DefinedNet<N>) => n.state<{}, {type:'GO'}>()({ on: { GO: (_, {tell}) => { tell('target', {type:'X'}) } } })
+export { built as parameter }
+const built = parameter(net)
+const erased = (n: DefinedNet<any>) => n.state<{}, {type:'GO'}>()({ on: { GO: (_, {tell}) => { tell('target', {type:'X'}) } } })
+export { anonymous as erased }
+const anonymous = erased(net)
+const wide = (n: DefinedNet<Net>) => n.state<{}, {type:'GO'}>()({ on: { GO: (_, {tell}) => { tell('target', {type:'X'}) } } })
+export { broad as wide }
+const broad = wide(net as unknown as DefinedNet<Net>)
+const replaced = Object.assign({}, net, { state })
+export const bare = replaced.state<{}, {type:'GO'}>()({ on: { GO: (_, {tell}) => { tell('target', {type:'X'}) } } })
+const mutable = { main: net }
+mutable.main = Object.assign({}, net, { state })
+export const changed = mutable.main.state<{}, {type:'GO'}>()({ on: { GO: (_, {tell}) => { tell('target', {type:'X'}) } } })`
+      const senders = compiled(source)
+      strictEqual(senders.length, 7)
+      for (const sender of senders.slice(0, 3)) {
+        strictEqual(sender.complete, true)
+        deepStrictEqual(edges(sender), ['tell peer target X'])
+        deepStrictEqual(composeGraphs([sender], { closed: true }).findings, [])
+      }
+      for (const sender of [senders[3]!, senders[4]!, senders[6]!]) unresolved(sender)
+      deepStrictEqual(edges(senders[5]!), ['tell system target X'])
+      strictEqual(composeGraphs([senders[5]!], { closed: true }).findings.length, 1)
+      await deliveries(source, senders)
       const graphs = compiled(`
 type BackendNet = {
   here: { store: { events: { type: 'PUT' } } }
@@ -988,24 +1079,26 @@ export const mkOw = () => ow.state<{ data: { n: number } }, { type: 'GO' }>()
       )
       for (const each of [
         unionGraph,
-        castBuilderGraph,
         castCondDefinerGraph,
         castAssignedDefinerGraph,
-        defaultExportGraph,
-        nsDefaultOwGraph,
-        destrDefaultOwGraph,
-        defaultFnExportGraph,
         destrNsFnGraph,
         curriedFnGraph,
         condNoCastGraph,
         orNoCastGraph,
+        objMethodOwGraph,
+      ])
+        unresolved(each!)
+      for (const each of [
+        castBuilderGraph,
+        defaultExportGraph,
+        nsDefaultOwGraph,
+        destrDefaultOwGraph,
+        defaultFnExportGraph,
         letOwGraph,
         objPropOwGraph,
         destrObjOwGraph,
-        objMethodOwGraph,
-      ]) {
+      ])
         deepStrictEqual(edges(each!), ['tell system target X'])
-      }
       // Legitimate nullable, non-null-asserted, coalescing, and guarded `DefinedNet` builders/definers keep peers.
       const nullableGraphs = compiled(`
 import type { NetDefiner, NetStateBuilder } from '${door}'
@@ -1092,7 +1185,10 @@ export const box = inn
         },
       )
       strictEqual(extraOwGraphs.length, 15)
-      for (const each of extraOwGraphs) deepStrictEqual(edges(each), ['tell system target X'])
+      for (const each of extraOwGraphs) {
+        if (['e1', 'e4', 'e5', 'e6', 'e12'].includes(each.title)) deepStrictEqual(edges(each), ['tell system target X'])
+        else unresolved(each)
+      }
       // Exact cross-file byte-offset collision probe: `box` in `states.ts` and `inn` in `pad.ts` share `(pos, end)`
       // including leading trivia (the single space after `=`).
       const callerSrc = `import { box } from './pad.ts'\nexport const s = box.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })\n`
@@ -1103,7 +1199,7 @@ export const box = inn
       const commentLen = Math.max(0, boxPos - (padHead.length + padTail.length))
       const padSrc = `${padHead}${' '.repeat(commentLen)}${padTail} inn\ntype W = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }\nconst a = defineNet<W>({ peers: { target: true } })\nconst inn = { d: Object.assign({}, a, { state }).state<{ data: { n: number } }, { type: 'GO' }>() }\n`
       const [sameOffsetGraph] = compiled(callerSrc, { 'pad.ts': padSrc })
-      deepStrictEqual(edges(sameOffsetGraph!), ['tell system target X'])
+      unresolved(sameOffsetGraph!)
       // Overwritten call stored in a TS `namespace` `export const` (non-erasable syntax, checked via `graphsIn`).
       const [nsOwInside, nsOwOutside] = graphsIn(`
 type WithPeer = { here: {}; views: {}; peers: { target: { events: { type: 'X' } } } }
@@ -1114,8 +1210,8 @@ namespace NS {
   export const inside = saved({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 }
 export const outside = NS.saved({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
-      deepStrictEqual(edges(nsOwInside!), ['tell system target X'])
-      deepStrictEqual(edges(nsOwOutside!), ['tell system target X'])
+      unresolved(nsOwInside!)
+      unresolved(nsOwOutside!)
       // R3 D-2 cases: zero-cast `DefinedNet` narrowing of `Object.assign`, inline cast on `Object.assign` or bare/other
       // net definer, conditional `Object.assign` overwrite, spread `Object.assign`, `??` object receiver, `Object.freeze`,
       // parameterized wrapper, `Object.assign` mutation, nested property mutation, and class instance fields/methods.
@@ -1174,7 +1270,11 @@ export const x14 = instBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tel
 export const x15 = instBox.mk()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const x16 = assignSpreadMutBox.d({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
       strictEqual(r3OwGraphs.length, 16)
-      for (const each of r3OwGraphs) deepStrictEqual(edges(each), ['tell system target X'])
+      for (const each of r3OwGraphs) {
+        if (['x1', 'x2', 'x3', 'x4', 'x5', 'x6'].includes(each.title))
+          deepStrictEqual(edges(each), ['tell system target X'])
+        else unresolved(each)
+      }
       // R4 D-2 cases: destructured/default/rest/spread wrapper params, cross-file property & Object.assign mutations,
       // inline cast on the net object itself, `this.net`, class constructor assignment, `Object.create(owState)`,
       // and `arr.at(0)`; plus false-positive guards (unrelated destructuring assignment & structurally identical net alias).
@@ -1227,7 +1327,10 @@ Object.assign(assignBox, { d: owState.state<{ data: { n: number } }, { type: 'GO
         },
       )
       strictEqual(r4OwGraphs.length, 14)
-      for (const each of r4OwGraphs) deepStrictEqual(edges(each), ['tell system target X'])
+      for (const each of r4OwGraphs) {
+        if (['y7', 'y8', 'y9'].includes(each.title)) deepStrictEqual(edges(each), ['tell system target X'])
+        else unresolved(each)
+      }
       // False-positive guards: unrelated destructuring assignment and structurally identical net type alias keep peers.
       const [untouchedLetGraph, sameNetAliasGraph] = compiled(`
 import type { NetDefiner } from '${door}'
@@ -1285,8 +1388,8 @@ export const s5 = (cond ? b1 : b2)<{ data: { n: number } }, { type: 'GO' }>()({ 
       // R5 provenance cases: repeated helper calls, closure/constructor/this wrappers, mutated classes & TS namespaces,
       // `Object.freeze` wrapping casts, `as any` casts, explicit `this` & defaulted `T | undefined` params, object/array
       // rest destructuring, parenthesized logical assignment, class inheritance, `Map.get`, aliased/Reflect-mutated boxes,
-      // and erased `{ state } as {}` / opaque `{}` spreads are all rejected as unproven (`tell system`).
-      const r5OwGraphs = compiled(`
+      // and erased `{ state } as {}` / opaque `{}` spreads. When the builder cannot be proved, leave its route open.
+      const r5Source = `
 import type { DefinedNet, NetDefiner, NetStateBuilder } from '${door}'
 type RealNet = { here: { box: { events: { type: 'GO' } } }; peers: { target: { events: { type: 'X' } } }; views: {} }
 type OtherNet = { here: { box: { events: { type: 'GO' } }; target: { events: { type: 'X' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
@@ -1509,15 +1612,26 @@ export const z53 = sneakyNullSpread.state<{ data: { n: number } }, { type: 'GO' 
 export const z54 = sneakyNullAssign.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const z55 = sneakyMaybeFnSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const z56 = sneakyCastFalsySpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
-export const z57 = sneakyDynRestSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`)
+export const z57 = sneakyDynRestSpread.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`
+      const r5OwGraphs = compiled(r5Source)
       strictEqual(r5OwGraphs.length, 57)
-      for (const each of [...r5OwGraphs.slice(0, 49), ...r5OwGraphs.slice(50)])
-        deepStrictEqual(edges(each), ['tell system target X'])
-      deepStrictEqual(edges(r5OwGraphs[49]!), ['tell system target X', 'tell system other X'])
-      // R7-1 & R7-3b: shorthand `export { box }` / `export { arr }` / `export { rest }` and cross-file reassigned
-      // `export function` must not be trusted as immutable containers or pure factories.
-      const [expBoxGraph, expArrGraph, expRestGraph, expFnMutGraph] = compiled(
-        `import * as fnMod from './fn-mut.ts'
+      for (const each of r5OwGraphs) {
+        if (['z9', 'z10', 'z11', 'z12', 'z13', 'z24'].includes(each.title))
+          deepStrictEqual(edges(each), ['tell system target X'])
+        else unresolved(each, each.title === 'z50' ? ['target', 'other'] : ['target'])
+      }
+      for (const cond of [true, false]) {
+        const sent = await deliveries(
+          r5Source
+            .replace('declare const cond: boolean', `const cond = ${cond}`)
+            .replace('declare const maybeNet: DefinedNet<RealNet> | undefined', 'const maybeNet = undefined'),
+          r5OwGraphs,
+        )
+        deepStrictEqual(sent['z50'], ['target'])
+        for (const name of ['z1', 'z53', 'z54', 'z55', 'z56']) deepStrictEqual(sent[name], cond ? ['target'] : [], name)
+      }
+      // Exporting a binding leaves its builder intact. Reassigning a factory invalidates the trace.
+      const exported = `import * as fnMod from './fn-mut.ts'
 type RealNet = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
 type OtherNet = { here: { target: { events: { type: 'X' } } }; peers: { other: { events: { type: 'X' } } }; views: {} }
 const realNet = defineNet<RealNet>({ peers: { target: true } })
@@ -1530,20 +1644,22 @@ const merged = { ...otherNet, ...rest }
 export const sBox = box.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const sArr = arr[0]<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })
 export const sRest = merged.state<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }); tell('other', { type: 'X' }) } } })
-export const sFn = fnMod.mkState()<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`,
-        {
-          'fn-mut.ts': `import { defineNet, state } from '${door}'
+export const sFn = fnMod.mkState()<{ data: { n: number } }, { type: 'GO' }>()({ data: { n: 0 }, on: { GO: (_e, { tell }) => { tell('target', { type: 'X' }) } } })`
+      const beside = {
+        'fn-mut.ts': `import { defineNet, state } from '${door}'
 type RealNet = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
 const realNet = defineNet<RealNet>({ peers: { target: true } })
 export function mkState() { return realNet.state }
 for ((mkState as unknown) of [() => state]) {}
 `,
-        },
-      )
-      deepStrictEqual(edges(expBoxGraph!), ['tell system target X'])
-      deepStrictEqual(edges(expArrGraph!), ['tell system target X'])
-      deepStrictEqual(edges(expRestGraph!), ['tell system target X', 'tell system other X'])
-      deepStrictEqual(edges(expFnMutGraph!), ['tell system target X'])
+      }
+      const exportedGraphs = compiled(exported, beside)
+      await deliveries(exported, exportedGraphs, beside)
+      const [expBoxGraph, expArrGraph, expRestGraph, expFnMutGraph] = exportedGraphs
+      deepStrictEqual(edges(expBoxGraph!), ['tell peer target X'])
+      deepStrictEqual(edges(expArrGraph!), ['tell peer target X'])
+      deepStrictEqual(edges(expRestGraph!), ['tell system target X', 'tell peer other X'])
+      unresolved(expFnMutGraph!)
       // R10-2: a `var` redeclaration overwriting a `FunctionDeclaration` must not be trusted as a pure factory.
       const [varRedeclFnGraph] = graphsIn(
         `import { getNet } from './var-redecl.ts'
@@ -1559,7 +1675,7 @@ var getNet = (() => noPeersNet) as unknown as () => DefinedNet<WithPeer>
 `,
         },
       )
-      deepStrictEqual(edges(varRedeclFnGraph!), ['tell system target X'])
+      unresolved(varRedeclFnGraph!)
       // Mutated TS namespace `export let` (same-file and cross-file, non-erasable syntax -> `graphsIn`).
       const [nsMutSame, nsMutCross] = graphsIn(
         `import { NS as ExtNS } from './ns-mut.ts'
@@ -1587,8 +1703,8 @@ NS.d = owState.state<{ data: { n: number } }, { type: 'GO' }>()
 `,
         },
       )
-      deepStrictEqual(edges(nsMutSame!), ['tell system target X'])
-      deepStrictEqual(edges(nsMutCross!), ['tell system target X'])
+      unresolved(nsMutSame!)
+      unresolved(nsMutCross!)
       // R12-3: valid ambient net-builder bindings (`Pick<DefinedNet<N>, 'define'>`, mixed builder bags, custom property
       // names, and namespace-imported ambient bags) resolve their own net's peers cleanly.
       const [ambDefineOnly, ambMixedDefine, ambMixedState, ambBagProp, ambNsBagProp] = compiled(
@@ -1666,7 +1782,7 @@ export default { state: realNet.state }
       )
       for (const each of [ambDefBag!, ambDefPick!, ambDefNsBag!, ambDefNsPick!, ambDefDestr!])
         deepStrictEqual(edges(each), ['tell peer peerB X'])
-      deepStrictEqual(edges(nonAmbDefObj!), ['tell system peerB X'])
+      deepStrictEqual(edges(nonAmbDefObj!), ['tell peer peerB X'])
       // R18-1: ambient ES module declarations (`declare module "..."`) resolve named, default, bag, and `import * as`
       // peers, while a mutable `export namespace NS` inside `declare module "..."` remains untrusted.
       {
@@ -1713,8 +1829,8 @@ export namespace AmbNS {
             analyseGraphs([appFile], { tsconfig }).get(appFile) ?? []
           for (const each of [ambModNamed!, ambModDefault!, ambModBag!, ambModStar!])
             deepStrictEqual(edges(each), ['tell peer target X'])
-          deepStrictEqual(edges(ambModNestedNs!), ['tell system target X'])
-          deepStrictEqual(edges(ambMergedNs!), ['tell system target X'])
+          unresolved(ambModNestedNs!)
+          unresolved(ambMergedNs!)
         } finally {
           rmSync(ambWork, { recursive: true, force: true })
         }
@@ -1754,8 +1870,7 @@ export declare const ambDef: { define: NetDefineBuilder<RealNet>; [k: string]: a
 `,
         },
       )
-      for (const each of [ambLeakState!, ambLeakDefine!, ambLeakNs!, ambLeakCast!])
-        deepStrictEqual(edges(each), ['tell system target X'])
+      for (const each of [ambLeakState!, ambLeakDefine!, ambLeakNs!, ambLeakCast!]) unresolved(each)
       // R15-1: an ambient `declare const amb: DefinedNet<N>` may have prototype getters or non-enumerable properties,
       // so spreading or `Object.assign`ing it over bare `state` must not short-circuit earlier sources.
       const [ambSpreadOverState, ambRestOverState, ambAssignOverState] = compiled(
@@ -1775,8 +1890,7 @@ export declare const amb: DefinedNet<WithPeer>
 `,
         },
       )
-      for (const each of [ambSpreadOverState!, ambRestOverState!, ambAssignOverState!])
-        deepStrictEqual(edges(each), ['tell system target X'])
+      for (const each of [ambSpreadOverState!, ambRestOverState!, ambAssignOverState!]) unresolved(each)
       // R13-3: top-level declarations in a non-module script file are globals mutable from sibling scripts and must not
       // be trusted as file-private containers, unassigned `let`s, or pure function factories.
       {
@@ -1810,7 +1924,7 @@ scriptFn = (() => noPeersNet) as any
           )
           const scriptGraphs = analyseGraphs([mainFile, mutateFile], { tsconfig }).get(mainFile) ?? []
           strictEqual(scriptGraphs.length, 4)
-          for (const each of scriptGraphs) deepStrictEqual(edges(each), ['tell system target X'])
+          for (const each of scriptGraphs) unresolved(each)
         } finally {
           rmSync(scriptWork, { recursive: true, force: true })
         }

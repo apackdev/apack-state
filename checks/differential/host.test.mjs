@@ -23,15 +23,19 @@ const counting = (clock) => {
     timers,
     clock: {
       now: clock.now,
-      after: (ms, run) => {
+      after: (ms, run, purpose) => {
         timers.set += 1
         let over = false
-        const cancel = clock.after(ms, () => {
-          if (over) return
-          over = true
-          timers.ran += 1
-          run()
-        })
+        const cancel = clock.after(
+          ms,
+          () => {
+            if (over) return
+            over = true
+            timers.ran += 1
+            run()
+          },
+          purpose,
+        )
         return () => {
           if (over) return
           over = true
@@ -2837,7 +2841,7 @@ for (const [name, kernel] of kernels) {
   })
 
   // holds: gate.host-asks-sync
-  test(`${name}: host-asked sync counts hold (read durable=0, read beside=1, k<=64 in turn=1, N during sync<=2, write-only=0 until output/quiescence/stop)`, async () => {
+  test(`${name}: host-asked sync counts hold (read durable=0, read beside=1, k<=64 in turn=1, N during sync<=2, write-only=1 at queue drain)`, async () => {
     const manualClock = () => {
       let now = 0
       const timers = []
@@ -3067,7 +3071,7 @@ for (const [name, kernel] of kernels) {
       void h.send('s', { type: 'SILENT' })
       void h.send('s', { type: 'SILENT' })
       void h.send('s', { type: 'SILENT' })
-      equal(syncTargets, [], '3 silent turns while work runs ask 0 syncs')
+      equal(syncTargets, [1], 'the first silent turn started one wait')
       durable = 3
       told.durable(3)
       // Now queue 4 LOUD steps in one turn (k=4 <= turnSteps): must NOT carry over stepsInTurn=3 from earlier turns
@@ -3079,12 +3083,12 @@ for (const [name, kernel] of kernels) {
       })
       h.start('trigger', define({ data: { go: false }, on: { GO: () => ({ data: { go: true } }) } }))
       void h.send('trigger', { type: 'GO' })
-      equal(syncTargets, [7], '4 steps in one turn after 3 prior silent turns ask only sync(7), never mid-turn sync(4)')
+      equal(syncTargets, [1, 7], 'the next batch asks for 7 without counting the prior silent turns')
       h.close('done')
     }
 
-    // 2d. Mid-turn turnSteps uses maybeAskSync(false), so >= turnSteps write-only steps in one turn while work runs ask 0 syncs
-    {
+    // 2d. A batch of silent writes syncs at the end of the turn while unrelated work runs
+    for (const softHeld of [3, 5]) {
       let commit = 0
       const syncTargets = []
       const h = host({
@@ -3103,7 +3107,7 @@ for (const [name, kernel] of kernels) {
           },
         },
         clock: manualClock(),
-        sync: { turnSteps: 4 },
+        sync: { turnSteps: 4, softHeld },
       })
       const st = define({
         initial: 'busy',
@@ -3129,7 +3133,11 @@ for (const [name, kernel] of kernels) {
       })
       void h.send('trigger', { type: 'GO' })
       equal(commit, 4, 'all 4 write-only steps committed in one turn')
-      equal(syncTargets, [], 'mid-turn turnSteps asks 0 syncs for pure write-only steps while work runs')
+      equal(
+        syncTargets,
+        [Math.min(4, softHeld)],
+        'ask at the held-step bound or when the queue drains, whichever comes first',
+      )
       h.close('done')
     }
 
@@ -3154,7 +3162,7 @@ for (const [name, kernel] of kernels) {
       h.close('done')
     }
 
-    // 4. Write with no output asks 0 syncs while work is in flight until (a) an output, (b) quiescence, or (c) stop()
+    // 4. A silent write asks immediately. Output, quiescence and stop do not duplicate the wait.
     for (const trigger of ['output', 'quiescence', 'stop']) {
       const { s, flushQueued } = makeManualSim()
       let finishWork
@@ -3193,24 +3201,25 @@ for (const [name, kernel] of kernels) {
       void h.send('s', { type: 'SILENT' })
       void h.send('s', { type: 'SILENT' })
       equal(s.store.count(), 2, `${trigger}: silent writes committed`)
-      equal(s.store.syncCount(), 0, `${trigger}: write with no output asks 0 syncs while work is in flight`)
+      equal(s.store.syncTargets(), [1], `${trigger}: the first silent turn started a sync while work was in flight`)
 
       if (trigger === 'output') {
         void h.send('s', { type: 'LOUD' })
-        equal(s.store.syncCount(), 1, 'output step triggers 1 sync covering prior silent writes')
+        equal(s.store.syncCount(), 1, 'output waits on the first sync')
       } else if (trigger === 'quiescence') {
         finishWork()
-        equal(s.store.syncCount(), 1, 'quiescence triggers 1 sync for held silent writes')
+        equal(s.store.syncCount(), 1, 'quiescence adds no duplicate wait')
       } else {
         void h.stop()
-        equal(s.store.syncCount(), 1, 'stop() triggers 1 sync for held silent writes')
+        equal(s.store.syncCount(), 1, 'stop adds no duplicate wait')
       }
       flushQueued()
+      equal(s.store.syncTargets(), [1, 2], 'one follow-up covers the remaining write')
       h.close('done')
     }
 
-    // 5b. Pure quiescence sync: write-only step with NO outputs (only log) on an idle system triggers sync via turn() quiescence,
-    //     and a write-only step while an async hold release is landing triggers sync via rest() once release finishes.
+    // 5b. Silent writes sync both when idle and while waiting on an asynchronous hold release.
+
     {
       const { s, flushQueued } = makeManualSim()
       const h = host({ kernel, store: s.store, clock: s.clock, calls: s.calls })
@@ -3269,9 +3278,9 @@ for (const [name, kernel] of kernels) {
       await h.send('s', { type: 'LEAVE' })
       ok(finishRelease !== undefined, 'hold release is in flight (landing === 1)')
       const p = h.send('s', { type: 'SILENT' })
-      equal(s.store.syncCount(), 0, 'write-only step asks 0 syncs while hold release is still landing')
+      equal(s.store.syncCount(), 1, 'the silent write does not wait for hold release')
       finishRelease()
-      equal(s.store.syncCount(), 1, 'rest() asks 1 sync once final landing hold release completes')
+      equal(s.store.syncCount(), 1, 'release does not ask twice')
       flushQueued()
       await p
       equal(s.store.durableGet('after-release'), 1)
@@ -3327,7 +3336,7 @@ for (const [name, kernel] of kernels) {
       h.start('s', st)
       // Write-only step commits at 3 (no output, work running -> 0 syncs)
       void h.send('s', { type: 'SILENT' })
-      equal(syncTargets, [], 'write-only step at commit 3 while work runs asks 0 syncs')
+      equal(syncTargets, [3], 'silent step asks for commit 3 while work runs')
       // Read-only ask at snapshot commit 2 is blocked behind held commit 3 -> host must ask sync(3), not sync(2)
       const ask = h.ask('s', 'GET', {})
       equal(syncTargets, [3], 'host asks sync(3) covering the blocking commit ahead of lower-commit output step')
@@ -3394,8 +3403,7 @@ for (const [name, kernel] of kernels) {
       ok(defects[0].includes('commit 3'))
       h.close('done')
     }
-
-    // 5e. Child `ended` output (with only log) is ignored by hasOutput, so write-only steps stay at 0 syncs while parent work runs
+    // 5e. A child ending adds no duplicate wait to a silent turn
     {
       const { s, flushQueued } = makeManualSim()
       let finishRelease
@@ -3443,10 +3451,10 @@ for (const [name, kernel] of kernels) {
       ok(finishRelease !== undefined, 'child hold release is in flight')
       equal(s.store.syncCount(), 0)
       void h.send('p', { type: 'SILENT' })
-      equal(s.store.syncCount(), 0, 'silent write asks 0 syncs while parent work is running')
+      equal(s.store.syncCount(), 1, 'the silent write syncs while the parent works')
       // Completing child hold release emits [{ kind: 'ended', ref: 'p/kid' }, { kind: 'log' }] -> NOT a visible output
       finishRelease()
-      equal(s.store.syncCount(), 0, 'child ended output does not trigger sync for write-only step while parent is busy')
+      equal(s.store.syncCount(), 1, 'child ended adds no duplicate sync')
       h.close('done')
     }
 
@@ -3476,7 +3484,7 @@ for (const [name, kernel] of kernels) {
       h.close('done')
     }
 
-    // 5g. Trailing write-only step after an output step in the same turn is NOT synced while work is running
+    // 5g. Trailing write-only step after an output step in the same turn is synced with the output while work is running
     {
       let commit = 0
       const syncTargets = []
@@ -3525,11 +3533,11 @@ for (const [name, kernel] of kernels) {
       })
       h.start('trigger', define({ data: { go: false }, on: { GO: () => ({ data: { go: true } }) } }))
       void h.send('trigger', { type: 'GO' })
-      equal(syncTargets, [1], 'wantedSyncTarget asks sync(1) for LOUD and skips trailing SILENT commit 2')
+      equal(syncTargets, [2], 'the end of the turn covers the trailing silent commit too')
       h.close('done')
     }
 
-    // 5h. Same turn launching work (kernel.idle === false, landing === 0 while launch is held in gate) + silent write skips silent commit 2
+    // 5h. Same turn launching work (kernel.idle === false, landing === 0 while launch is held in gate) + silent write includes silent commit 2
     {
       let commit = 0
       const syncTargets = []
@@ -3582,11 +3590,7 @@ for (const [name, kernel] of kernels) {
       })
       h.start('trigger', define({ data: { go: false }, on: { GO: () => ({ data: { go: true } }) } }))
       void h.send('trigger', { type: 'GO' })
-      equal(
-        syncTargets,
-        [1],
-        'kernel.idle(config) === false keeps quiescent false even while launch is still held in gate (landing === 0)',
-      )
+      equal(syncTargets, [2], 'a held work launch cannot prevent the trailing write from syncing')
       h.close('done')
     }
 
@@ -4993,6 +4997,113 @@ for (const [name, kernel] of kernels) {
       ok(hh.closed())
       equal(defs.length, 1)
       ok(defs[0].endsWith(': Symbol(boom)'), `watch.lost should coerce Symbol error.message, got: ${defs[0]}`)
+    }
+  })
+}
+
+for (const [name, kernel] of kernels) {
+  // holds: host.simulated-ports-fail
+  for (const mode of ['throw', 'duplicate', 'land then throw']) {
+    test(`${name}: calls port ${mode} finishes each launch exactly once`, async () => {
+      const faults = []
+      const steps = []
+      const launched = []
+      const store = sim({ later: () => {}, clock: { now: () => 0, after: () => () => {} } })
+      const h = host({
+        kernel,
+        store: store.store,
+        clock: store.clock,
+        outside: { fault: (error, what) => faults.push([what, error.message]) },
+        watch: { stepped: ({ input }) => steps.push(input.kind) },
+        calls(what, _id, job, landed) {
+          launched.push(what)
+          if (mode === 'throw') throw new Error(what)
+          landed({ ok: true, value: job() })
+          if (mode === 'land then throw') throw new Error(what)
+          landed({ ok: false, error: new Error('late failure') })
+        },
+      })
+      const outcomes = []
+      h.start(
+        's',
+        define({
+          run: {
+            work: () => 42,
+            done: (outcome) => {
+              outcomes.push(outcome.ok)
+            },
+          },
+          holds: { r: { acquire: () => 1, release: () => {} } },
+        }),
+      )
+      await h.settled()
+      equal(outcomes, [mode !== 'throw'])
+      await h.stop()
+      await h.settled()
+      equal(
+        steps.filter((k) => k === 'settled' || k === 'acquired' || k === 'released').sort(),
+        mode === 'throw' ? ['acquired', 'settled'] : ['acquired', 'released', 'settled'],
+      )
+      equal(faults, mode === 'duplicate' ? [] : launched.map((what) => ['calls', what]))
+      ok(h.idle())
+      h.close('done')
+    })
+  }
+}
+
+for (const [name, kernel] of kernels) {
+  // holds: gate.watermark-order
+  test(`${name}: only actual commits can be confirmed, including by a grouped sync or on loss`, async () => {
+    for (const source of ['startup', 'close', 'lost', 'step', 'group']) {
+      let told
+      let commit = 0
+      let upTo = source === 'startup' ? 1 : 0
+      const defects = []
+      const targets = []
+      const h = host({
+        kernel,
+        clock: { now: () => 0, after: () => () => {} },
+        outside: { defect: (d) => defects.push(d.message) },
+        store: {
+          watermark: true,
+          committed: () => commit,
+          durable: () => upTo,
+          watch: (t) => {
+            told = t
+            return () => {}
+          },
+          sync: (n) => {
+            targets.push(n)
+          },
+          step: (run) => {
+            if (source === 'step' && commit === 1) return { kind: 'lost', durable: 2, why: 'loss' }
+            run((fn) => fn())
+            return { kind: 'committed', commit }
+          },
+        },
+      })
+      if (source !== 'startup') {
+        h.start('s', define({ data: { n: 0 }, on: { INC: () => ({ data: { n: ++commit } }) } }))
+        const first = h.send('s', { type: 'INC' })
+        upTo = 2
+        if (source === 'group') {
+          const next = h.send('s', { type: 'INC' })
+          told.durable(2)
+          await Promise.all([first, next])
+          equal([h.read('s').data.n, targets, defects], [2, [1], []])
+          h.close('done')
+          continue
+        }
+        if (source === 'lost') told.lost(2, 'loss')
+        else if (source === 'step')
+          await rejects(h.send('s', { type: 'INC' }), (e) => e instanceof CommitFailed && e.kind === 'unknown')
+        else h.close('done')
+        await first
+        equal(h.read('s').data.n, 0, source)
+      }
+      ok(h.closed(), source)
+      equal(defects.length, 1, source)
+      ok(defects[0].includes('committed'), source)
     }
   })
 }

@@ -1343,7 +1343,7 @@ const place = (
   // What is left is taken down while the state is still on the path it leaves, so that its exits see it there
   leave(w, r.ref, leaving, false)
   setRunning(w, { ...r, path, entered, data: Object.freeze(data), moves: starting ? 0 : r.moves + 1 }, r.ref)
-  dirtyDecls(w, r.ref, Object.keys(give))
+  if (!starting) dirtyDecls(w, r.ref, Object.keys(give))
   const moved: SetupMove[] = []
   for (let depth = keep + 1; depth < defs.length; depth++) {
     const move = enter(w, r.ref, depth)
@@ -3595,22 +3595,26 @@ const snapshot = (config: Config): Readonly<Record<string, Value>> => {
 }
 
 /** How much a value keeps: each field of each plain object and each place of each list it reaches, once. */
-const sizeOf = (value: unknown, seen: Set<object>): number => {
-  if (
-    value === null ||
-    typeof value !== 'object' ||
-    seen.has(value) ||
-    defined(value) ||
-    copiedDefs.has(value) ||
-    !plain(value)
-  )
-    return 0
-  seen.add(value)
+const sizeOf = (config: Config): number => {
+  const pending: unknown[] = [config]
+  const seen = new Set<object>()
   let size = 0
-  for (const key of Reflect.ownKeys(value)) {
-    if (key === 'length' && Array.isArray(value)) continue
-    const field = Reflect.getOwnPropertyDescriptor(value, key)
-    size += 1 + (field !== undefined && 'value' in field ? sizeOf(field.value, seen) : 0)
+  while (pending.length > 0) {
+    const value = pending.pop()
+    if (value === null || typeof value !== 'object' || seen.has(value) || defined(value) || copiedDefs.has(value))
+      continue
+    seen.add(value)
+    try {
+      if (!plain(value)) continue
+      for (const key of Reflect.ownKeys(value)) {
+        if (key === 'length' && Array.isArray(value)) continue
+        const field = Reflect.getOwnPropertyDescriptor(value, key)
+        size++
+        if (field !== undefined && 'value' in field) pending.push(field.value)
+      }
+    } catch {
+      // A stored proxy may have been revoked. Count the other values we can still inspect.
+    }
   }
   return size
 }
@@ -3632,5 +3636,5 @@ export const reference: Kernel = {
     // A stop that is not finished is owed work or a release, so it needs no clause of its own
     return cfg.work.length === 0 && cfg.holds.every((hold) => hold.status === 'held')
   },
-  size: (config) => sizeOf(config, new Set()),
+  size: sizeOf,
 }

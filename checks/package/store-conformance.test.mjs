@@ -17,9 +17,11 @@ import { sqliteStore } from '../real/sqlite-store.mjs'
 const manualSchedule = () => {
   const queued = []
   return {
-    queued,
     schedule: {
       later: (lane, run) => void queued.push({ lane, run }),
+      drain: () => {
+        while (queued.length > 0) queued.shift().run()
+      },
       clock: { now: () => 0, after: () => () => {} },
     },
   }
@@ -34,6 +36,7 @@ test('checkStore passes all 7 cases on sim store with watermark: true (0 skipped
         store: s.store,
         put: s.store.put,
         get: s.store.get,
+        drain: schedule.drain,
         sync: () => s.store.sync(),
         crash: () => s.store.crash().durable,
         crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
@@ -46,6 +49,66 @@ test('checkStore passes all 7 cases on sim store with watermark: true (0 skipped
     results.filter((r) => r.status === 'skipped'),
     [],
     'all 7 cases ran and passed on sim watermark store',
+  )
+})
+
+test('checkStore exercises Store.sync directly, then holds the second request for both fault injections', async () => {
+  const calls = []
+  const windows = []
+  const results = await checkStore({
+    create: () => {
+      const { schedule } = manualSchedule()
+      const { store } = sim(schedule, { watermark: true })
+      calls.push(store.syncTargets)
+      const observe = () => windows.push([store.durable(), store.committed()])
+      return {
+        store,
+        put: store.put,
+        get: store.get,
+        sync: () => store.sync(),
+        drain: schedule.drain,
+        crash: () => {
+          observe()
+          return store.crash().durable
+        },
+        loseTail: async () => {
+          await Promise.resolve()
+          schedule.drain()
+          observe()
+          store.loseTail()
+        },
+      }
+    },
+  })
+  equal(results.length, 7)
+  ok(calls[3]().includes(3), 'the host requested durability for the independent third PUT')
+  equal([calls[4](), calls[6]()], [[1], [1]])
+  equal(windows, [
+    [1, 2],
+    [1, 2],
+  ])
+})
+
+test('checkStore flags a drain that flushes the row before the crash', async () => {
+  await rejects(
+    checkStore({
+      create: () => {
+        const { schedule } = manualSchedule()
+        const { store } = sim(schedule, { watermark: true })
+        return {
+          store,
+          put: store.put,
+          get: store.get,
+          sync: () => store.sync(),
+          drain: () => {
+            schedule.drain()
+            if (store.get('k2') !== undefined) store.sync()
+          },
+          crash: () => store.crash().durable,
+        }
+      },
+    }),
+    /SAVE\(k2\) became durable before crash/,
   )
 })
 
@@ -268,6 +331,7 @@ test('checkStore catches a store whose durable() or watch durable() goes backwar
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               s.store.sync()
               if (s.store.durableCount() >= 2) told?.durable(1)
@@ -318,6 +382,7 @@ test('checkStore catches broken nested rollback, broken mid-step crash, and brok
             store: s.store,
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             crashBetweenHandlers: () =>
               s.store.failNext({ kind: 'throw', when: 'after', error: new Error('mid-step leak') }),
@@ -343,6 +408,7 @@ test('checkStore catches broken nested rollback, broken mid-step crash, and brok
         },
         put: s.store.put,
         get: s.store.get,
+        drain: schedule.drain,
         sync: () => s.store.sync(),
         loseTail: () => {
           s.store.crash()
@@ -368,6 +434,7 @@ test('checkStore catches broken nested rollback, broken mid-step crash, and brok
             store: s.store,
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             loseTail: () => {
               // Drops k2 silently WITHOUT closing or rejecting step 3
@@ -411,6 +478,7 @@ test('checkStore calls every supplied callback unbound (this === undefined)', as
         },
         drain() {
           seenThis.push(['drain', this])
+          schedule.drain()
         },
         crash() {
           seenThis.push(['crash', this])
@@ -445,13 +513,21 @@ test('sim store with watermark: true and syncsLater: false delivers durability n
         store: s.store,
         put: s.store.put,
         get: s.store.get,
+        drain: schedule.drain,
         sync: () => s.store.sync(),
         crash: () => s.store.crash().durable,
         crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
+        loseTail: () => {
+          throw new Error('no tail to lose')
+        },
       }
     },
   })
-  equal(results.filter((r) => r.status === 'passed').length, 6)
+  equal(results.filter((r) => r.status === 'passed').length, 5)
+  for (const index of [4, 6]) {
+    equal(results[index].status, 'skipped')
+    ok(results[index].reason.includes('durable on return'))
+  }
 })
 
 test('checkStore catches cross-channel durable regressions between store.durable() and watch.durable()', async () => {
@@ -469,6 +545,7 @@ test('checkStore catches cross-channel durable regressions between store.durable
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
           }
         },
@@ -567,6 +644,7 @@ test('checkStore Case 5 validates the recovered commit number returned by crash(
             store: s.store,
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             crash: () => {
               s.store.crash()
@@ -589,6 +667,7 @@ test('checkStore Case 5 validates the recovered commit number returned by crash(
             store: s.store,
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             crash: () => {
               s.store.crash() // drops row k2
@@ -628,6 +707,7 @@ test('checkStore Case 6 fails immediately instead of deadlocking when a broken w
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             crashBetweenHandlers: () => {
               armed = true
@@ -712,6 +792,7 @@ test('checkStore Case 5 passes when crash() poisons the pre-crash Store handle a
           s.store.put(k, v)
         },
         get: (k) => (dead ? recovered.get(k) : s.store.get(k)),
+        drain: schedule.drain,
         sync: () => s.store.sync(),
         crash: () => {
           const rec = s.store.crash()
@@ -790,6 +871,7 @@ test('checkStore Case 5 catches synchronous early durable notifications (no drai
             },
             put: s.store.put,
             get: s.store.get,
+            ...(c === 5 ? {} : { drain: schedule.drain }),
             sync: () => s.store.sync(),
             crash: () => s.store.crash().durable,
           }
@@ -849,6 +931,7 @@ test('checkStore Case 5 catches synchronous early durable notifications (no drai
             get: s.store.get,
             sync: () => s.store.sync(),
             drain: async () => {
+              schedule.drain()
               await pending
             },
             crash: () => s.store.crash().durable,
@@ -885,6 +968,7 @@ test('checkStore Case 5 catches a store whose durable() lies (returns committed(
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             crash: () => s.store.crash().durable,
           }
@@ -915,6 +999,7 @@ test('checkStore fails promptly naming the case when sync() stalls or stops at c
             store: s.store,
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {},
           }
         },
@@ -944,6 +1029,7 @@ test('checkStore fails promptly naming the case when sync() stalls or stops at c
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               const cap = s.store.committed() <= 1 ? s.store.committed() : s.store.committed() - 1
               if (durable < cap) {
@@ -1012,6 +1098,7 @@ test('checkStore fails promptly naming the case when sync() stalls or stops at c
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               durable = Math.min(s.store.committed() - 0.1, durable + 0.1)
             },
@@ -1031,6 +1118,7 @@ test('checkStore fails promptly naming the case when sync() stalls or stops at c
         store: s.store,
         put: s.store.put,
         get: s.store.get,
+        drain: schedule.drain,
         sync: () =>
           new Promise((resolve) => {
             asyncTimers.push(
@@ -1063,6 +1151,7 @@ test('checkStore fails promptly naming the case when sync() stalls or stops at c
             put: s.store.put,
             get: s.store.get,
             // Fire-and-forget: returns void before timer notifies watch.durable (violates sync() contract)
+            drain: schedule.drain,
             sync: () => {
               ffTimers.push(setTimeout(() => s.store.sync(), 5))
             },
@@ -1085,6 +1174,8 @@ test('checkStore fails promptly naming the case when sync() stalls or stops at c
       return {
         store: {
           ...s.store,
+          // This fixture models a watcher-only store. Its durability advances in the harness.
+          sync: undefined,
           durable: () => durable,
           watch: (t) => {
             told = t
@@ -1116,6 +1207,8 @@ test('checkStore fails promptly naming the case when sync() stalls or stops at c
       return {
         store: {
           ...s.store,
+          // This fixture models a watcher-only store. Its durability advances in the harness.
+          sync: undefined,
           step: (run) => {
             const ended = s.store.step(run)
             return ended.kind === 'committed' ? { kind: 'committed', commit: ended.commit * 100 } : ended
@@ -1175,6 +1268,7 @@ test('checkStore fails promptly naming the case when sync() stalls or stops at c
             get: s.store.get,
             sync: () => s.store.sync(),
             drain: async () => {
+              schedule.drain()
               await pendingMicrotask
             },
             crash: () => s.store.crash(),
@@ -1201,6 +1295,7 @@ test('checkStore Case 7 passes an epoch-compare store that only suspects tail lo
         },
         put: s.store.put,
         get: s.store.get,
+        drain: schedule.drain,
         sync: () => s.store.sync(),
         loseTail: () => {
           // Do NOT drop k2: simulates a recovery that kept k2 while changing epoch so the store only suspects loss
@@ -1386,6 +1481,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
           }
         },
@@ -1428,6 +1524,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               const ahead = s.store.committed() + 1
               s.store.sync()
@@ -1487,6 +1584,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             store: s.store,
             put: s.store.put,
             get: (k) => (wiped ? undefined : s.store.get(k)),
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             crash: () => {
               const rec = s.store.crash()
@@ -1510,6 +1608,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             store: s.store,
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             // Reports recovered durable 1 without discarding k2
             crash: () => 1,
@@ -1559,6 +1658,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               if (k !== 'base') s.store.put(k, v)
             },
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
           }
@@ -1579,6 +1679,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             store: s.store,
             put: s.store.put,
             get: (k) => (wipedBase && k === 'base' ? undefined : s.store.get(k)),
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             crashBetweenHandlers: () => {
               s.store.failNext({ kind: 'crash-between-handlers', after: 1 })
@@ -1645,6 +1746,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
             loseTail: () => {
               told?.durable(s.store.committed())
@@ -1688,6 +1790,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               bogusDurable = s.store.committed() + 5
             },
@@ -1715,6 +1818,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               if (extraCommit < 20) {
                 extraCommit += 1
@@ -1766,6 +1870,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               told?.lost(0, new Error('lost on PUT'))
             },
@@ -1794,6 +1899,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               syncs += 1
               s.store.sync()
@@ -1826,6 +1932,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 if (c === 2) told?.lost(0, new Error('lost on GO'))
                 else s.store.sync()
@@ -1858,6 +1965,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 s.store.sync()
                 if (c === 2) told?.lost(s.store.durable(), new Error('spurious C2 lost'))
@@ -1891,6 +1999,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 syncs += 1
                 s.store.sync()
@@ -1924,6 +2033,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 if (c === 4) told?.lost(0, new Error('lost on C4'))
                 else s.store.sync()
@@ -1956,6 +2066,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 s.store.sync()
                 if (c === 4) told?.lost(s.store.durable(), new Error('spurious C4 lost'))
@@ -1988,6 +2099,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 if (c === 5) told?.lost(0, new Error('lost on C5 step 1'))
                 else s.store.sync()
@@ -2021,6 +2133,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 s.store.sync()
                 if (c === 5) told?.lost(s.store.durable(), new Error('spurious C5 step 1 lost'))
@@ -2056,6 +2169,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               get: s.store.get,
               sync: () => s.store.sync(),
               drain: () => {
+                schedule.drain()
                 if (c === 5) told?.lost(s.store.durable(), new Error('spurious C5 step 2 lost'))
               },
               crash: () => {
@@ -2101,6 +2215,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 if (c === 7) told?.lost(0, new Error('lost on C7 step 1'))
                 else s.store.sync()
@@ -2126,6 +2241,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               store: { ...s.store, durable: () => Number.NaN, watch: () => () => {} },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 syncCalls += 1
               },
@@ -2151,6 +2267,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               store: { ...s.store, durable: () => d, watch: () => () => {} },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 syncCalls += 1
                 d = Number.NaN
@@ -2175,6 +2292,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             store: { ...s.store, durable: () => d, watch: () => () => {} },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               d += 1e-9
             },
@@ -2198,6 +2316,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               store: { ...s.store, durable: () => d, watch: () => () => {} },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 syncCalls += 1
                 d = s.store.committed()
@@ -2227,6 +2346,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               regressed = true
             },
@@ -2392,6 +2512,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               get: s.store.get,
               sync: () => s.store.sync(),
               drain: () => {
+                schedule.drain()
                 if (c === 5) told?.durable(Number.NaN)
               },
               crash: () => s.store.crash().durable,
@@ -2451,6 +2572,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               loseTail: () => {
                 lost = true
@@ -2486,6 +2608,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => s.store.sync(),
           }
         },
@@ -2533,6 +2656,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
             }
           },
@@ -2564,6 +2688,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               crash: () => 1,
             }
@@ -2596,6 +2721,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 syncCalls += 1
               },
@@ -2622,6 +2748,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
             },
             put: s.store.put,
             get: s.store.get,
+            drain: schedule.drain,
             sync: () => {
               inSync = true
             },
@@ -2710,6 +2837,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
             }
           },
@@ -2738,6 +2866,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 s.store.sync()
                 if (c === 3 && !fired) {
@@ -2780,6 +2909,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
             }
           },
@@ -2811,6 +2941,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               get: s.store.get,
               sync: () => s.store.sync(),
               drain: () => {
+                schedule.drain()
                 if (c === 5) {
                   told?.durable(Number.NEGATIVE_INFINITY)
                   told?.durable(1)
@@ -2846,6 +2977,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               crash: () => s.store.crash().durable,
             }
@@ -2884,6 +3016,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
             }
           },
@@ -2921,6 +3054,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
             }
           },
@@ -2952,6 +3086,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
             }
           },
@@ -2982,6 +3117,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
             }
           },
@@ -3017,6 +3153,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               crash: () => s.store.crash().durable,
             }
@@ -3048,6 +3185,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               crash: () => s.store.crash().durable,
             }
@@ -3090,6 +3228,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 if (stalled) {
                   creep += 0.0001
@@ -3132,6 +3271,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
             }
           },
@@ -3169,6 +3309,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               crash: () => s.store.crash().durable,
             }
@@ -3196,6 +3337,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
             }
           },
@@ -3256,6 +3398,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               ...extra(s),
             }
@@ -3290,6 +3433,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               ...extra(s),
             }
@@ -3320,6 +3464,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               ...extra(s),
             }
@@ -3373,6 +3518,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               store: s.store,
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => {
                 if (c === 5) return
                 s.store.sync()
@@ -3405,6 +3551,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               loseTail: () => {
                 if (c === 7) {
@@ -3421,8 +3568,9 @@ test('checkStore has a firing lying store for every store-reachable contract ass
       (error) => {
         ok(error instanceof Error)
         ok(
-          error.message.includes('lost step ask SAVE(k2) answered ok') &&
-            error.message.includes('lost/post-loss output left'),
+          error.message.includes('watch durable(1000000) exceeded committed(1)') &&
+            !error.message.includes('lost step ask SAVE(k2) answered ok') &&
+            !error.message.includes('lost/post-loss output left'),
           `expected epoch-crossing watermark after tail loss to fail Case 7, got: ${error.message}`,
         )
         return true
@@ -3455,6 +3603,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
           store: rawStore,
           put: s.store.put,
           get: s.store.get,
+          drain: schedule.drain,
           sync: () => s.store.sync(),
           crash: () => s.store.crash().durable,
           crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
@@ -3495,6 +3644,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               loseTail: () => s.store.loseTail(),
             }
@@ -3534,6 +3684,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
               },
               put: s.store.put,
               get: s.store.get,
+              drain: schedule.drain,
               sync: () => s.store.sync(),
               crashBetweenHandlers: () => s.store.failNext({ kind: 'crash-between-handlers', after: 1 }),
             }

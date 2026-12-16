@@ -127,6 +127,23 @@ type Table = Readonly<Record<string, unknown>>
 const keysOf = (held: unknown): unknown =>
   Array.isArray(held) || held === null || typeof held !== 'object' ? held : Object.keys(held)
 
+/** Keep the same names for argument selection and dependency tracking, even when `each` adds another field. */
+const namesOf = (from: unknown): readonly string[] | undefined => {
+  if (!Array.isArray(from)) return undefined
+  if (Object.getPrototypeOf(from) !== Array.prototype) throw new TypeError('from must be a plain array')
+  const names: string[] = []
+  const length: unknown = Object.getOwnPropertyDescriptor(from, 'length')?.value
+  if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0)
+    throw new TypeError('from must be a plain array')
+  for (let i = 0; i < length; i++) {
+    const field = Object.getOwnPropertyDescriptor(from, i)
+    if (!field) throw new TypeError(`from has no field at ${i}`)
+    if (!('value' in field)) throw new TypeError(`from reads ${i} through a getter`)
+    names.push(field.value)
+  }
+  return Object.freeze(names)
+}
+
 /** The fields named, and no other. */
 const picked = (data: Table, from: readonly string[]): Table =>
   Object.freeze(Object.fromEntries(from.map((field) => [field, data[field]])))
@@ -139,7 +156,7 @@ const picked = (data: Table, from: readonly string[]): Table =>
 export const standing = (entry: Table, reads: 'named' | 'whole'): Declared & Table => {
   const { each, from, args, ...rest } = entry
   const made: Record<string, unknown> = { ...rest }
-  const named = Array.isArray(from) ? (from as readonly string[]) : undefined
+  const named = namesOf(from)
   if (typeof each === 'string') {
     made['each'] = (data: Table): unknown => keysOf(data[each])
     // A `from` that is no list is handed on as it is, for the kernel to refuse
@@ -147,7 +164,7 @@ export const standing = (entry: Table, reads: 'named' | 'whole'): Declared & Tab
   } else {
     // What is no field's name is handed on as it is, for the kernel to refuse
     if (each !== undefined) made['each'] = each
-    if (from !== undefined) made['from'] = from
+    if (from !== undefined) made['from'] = named ?? from
   }
   if (typeof args === 'function') {
     const given = args as (...given: unknown[]) => unknown

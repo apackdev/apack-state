@@ -494,11 +494,25 @@ const kept = (transact: Unit): Store => {
 
 /** Package-internal run-targeted operations for bindings (never exported from `package/index.ts`). */
 interface RunOps {
+  readonly bind: (system: System, listener: Subscriber) => BindingSubscription
   readonly run: (ref: string) => number | undefined
   readonly send: (to: string, event: AnyEvent, run: number) => Promise<void>
 }
 
 const runOps = new WeakMap<object, RunOps>()
+
+type Subscriber = (refs: readonly string[]) => void
+interface BindingSubscription {
+  readonly start: () => void
+  readonly stop: () => void
+}
+
+/** One binding per runtime system, even if two apps use different forwarding wrappers. */
+export const bindingKey = (system: System): object => runOps.get(system)!
+
+/** Use the regular subscription lifetime, but refresh the mirror before any ordinary subscriber reads it. */
+export const subscribeBinding = (system: System, listener: Subscriber): BindingSubscription =>
+  runOps.get(system)!.bind(system, listener)
 
 /** A forwarded system may wrap its subscription or either operation. Register it once at the binding boundary. */
 export const forBinding = (system: System): System => {
@@ -676,6 +690,15 @@ export const runtime =
         liveRoots.delete(ref)
         removeListed(ref)
       }
+    })
+
+    // The Vue binding shares one subscription per system. Publish after bookkeeping and before
+    // earlier ordinary subscribers, including callers that only read an already-cached computed.
+    const bindings = new Set<Subscriber>()
+    let publication = 0
+    h.subscribe((refs) => {
+      publication++
+      for (const publish of bindings) publish(refs)
     })
 
     /**
@@ -862,6 +885,27 @@ export const runtime =
       onClose: h.onClose,
     }
     const ops: RunOps = {
+      bind: (system, listener) => {
+        // Only the mirror runs early. A wrapper can forward through a different callback and register
+        // ordinary subscribers of its own. Keep their usual order and publish once per host notification.
+        let seen = publication
+        const publish: Subscriber = (refs) => {
+          if (seen === publication || !bindings.has(publish)) return
+          seen = publication
+          listener(refs)
+        }
+        let off: (() => void) | undefined
+        return {
+          start: () => {
+            bindings.add(publish)
+            if (system.subscribe !== h.subscribe) off = system.subscribe(publish)
+          },
+          stop: () => {
+            bindings.delete(publish)
+            off?.()
+          },
+        }
+      },
       run: h.run,
       send: (to, event, run) =>
         unnamed(to, () => `sent ${typeOf(event)}`) ? Promise.resolve() : h.send(to, event, undefined, run),

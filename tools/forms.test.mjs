@@ -164,6 +164,21 @@ test('minimal synthetic tree passes', () => {
   deepStrictEqual(checkTree(), [])
 })
 
+test('the checker resolves a direct state builder re-exported from another module', () => {
+  const files = {
+    'door/index.ts': miniDoor.replace(
+      'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+      "import { state } from './builder.ts'\nexport { state }",
+    ),
+    'exemplars/one.ts': miniExemplar.replace('state()({', 'state({'),
+    'door/builder.ts': `
+import type { Typed } from './index.ts'
+export const state = <S = {}>(def: Typed<S>) => def
+`,
+  }
+  deepStrictEqual(checkTree(files), [])
+})
+
 test('adding a key to Typed via inline, helper, utility, mapped, string-literal, generic, or imported type fails naming it', () => {
   const cases = [
     [
@@ -4457,4 +4472,19 @@ export const run = async () => void s
       `${form}: ${shadowProblems.join('; ')}`,
     )
   }
+})
+
+test('a generic signature shadows a builder parameter without hiding real definition keys', () => {
+  const fixture = (extra) =>
+    checkTree({
+      'door/index.ts': `${miniDoor}
+    type Metadata = { readonly externalMetadata: () => void }
+    interface Builder<K> {
+      <K extends Typed<{}>>(def: K ${extra}): K
+    }
+    export type NetDefiner = Builder<Metadata>
+    `,
+    })
+  deepStrictEqual(fixture(''), [])
+  ok(fixture('& { readonly newForm?: () => void }').some((error) => error.includes("door form 'newForm'")))
 })

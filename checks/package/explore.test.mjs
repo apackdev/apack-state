@@ -64,7 +64,11 @@ test('real saving exemplar runs cleanly under explore with a scheduled fake remo
   strictEqual(result.stoppedBy, undefined)
   strictEqual(result.failure, undefined)
   ok(result.orderings > 1, `expected multiple orderings, got ${result.orderings}`)
-  ok(formatExplored(result).includes(`${result.orderings} orderings passed (complete, unreduced, one system)`))
+  ok(
+    formatExplored(result).includes(
+      `${result.orderings} orderings passed (complete for the scheduled model, unreduced, one system)`,
+    ),
+  )
 })
 
 // holds: package.explore-one-system
@@ -839,8 +843,8 @@ test('runtime options (name, log, deliver, views, limits, traces) and replay val
 
   // formatExplored singular wording and empty-taken failure formatting.
   strictEqual(
-    formatExplored({ scope: 'one-system', orderings: 1, complete: true, reduced: false }),
-    '1 ordering passed (complete, unreduced, one system)',
+    formatExplored({ scope: 'one-system', orderings: 1, complete: true, reduced: false, times: [0] }),
+    '1 ordering passed (complete for the scheduled model, unreduced, one system)\nClock times visited across all steps (ms): 0',
   )
   strictEqual(
     formatExplored({
@@ -849,9 +853,10 @@ test('runtime options (name, log, deliver, views, limits, traces) and replay val
       complete: false,
       reduced: false,
       stoppedBy: 'failure',
+      times: [0],
       failure: { choices: [], taken: [], error: 'plain string error' },
     }),
-    'Failed on ordering 1 (INCOMPLETE: failed, unreduced, one system; replay with []):\nplain string error',
+    'Failed on ordering 1 (INCOMPLETE: failed, unreduced, one system; replay with []):\nplain string error\nClock times visited across all steps (ms): 0',
   )
 
   // Stale/out-of-range choices throw RangeError in replay.
@@ -1121,4 +1126,152 @@ test('unexpected defects during a postcondition fail exploration', async () => {
   })
   strictEqual(result.complete, false, 'the failing reader was reported as a pass')
   ok(result.failure.error.message.includes('reader failed'))
+})
+
+// holds: package.explore-one-system
+test('clock times across orderings differ from the times an untimed click can run', async () => {
+  const scenario =
+    (checkpoint, armOnClick, clicks) =>
+    ({ system, schedule }) => {
+      const h = system.start(
+        'counter',
+        state()({
+          entered: ({ arm }) => {
+            arm('countdown')
+          },
+          arms: { countdown: { after: 100, expired: () => {} }, later: { after: 50, expired: () => {} } },
+          on: {
+            CLICK: (_event, { arm }) => {
+              if (armOnClick) arm('later')
+            },
+          },
+        }),
+      )
+      if (checkpoint) schedule.clock.after(50, () => {})
+      schedule.does('user', [
+        'click',
+        () => {
+          const now = schedule.clock.now()
+          clicks.push(now)
+          if (0 < now && now < 100) throw new Error(`clicked during countdown at ${now} ms`)
+          void system.send(h, { type: 'CLICK' })
+        },
+      ])
+    }
+  const clicks = []
+  const without = await everyOrder(scenario(false, false, clicks))
+  strictEqual(without.orderings, 2)
+  deepStrictEqual(without.times, [0, 100])
+  deepStrictEqual(
+    clicks.sort((a, b) => a - b),
+    [0, 100],
+  )
+
+  const whenArmed = []
+  const together = await everyOrder(scenario(false, true, whenArmed))
+  strictEqual(together.orderings, 2)
+  deepStrictEqual(together.times, [0, 50, 100, 150])
+  deepStrictEqual(
+    whenArmed.sort((a, b) => a - b),
+    [0, 100],
+  )
+  ok(formatExplored(together).includes('\nClock times visited across all steps (ms): 0, 50, 100, 150'))
+
+  const timed = scenario(true, false, [])
+  const result = await explore(timed)
+  strictEqual(result.complete, false)
+  deepStrictEqual(result.failure.choices, [0, 1])
+  deepStrictEqual(result.times, [0, 50, 100])
+  const again = await replay(timed, result.failure.choices)
+  deepStrictEqual(again.times, [0, 50])
+  strictEqual(again.error.message, 'clicked during countdown at 50 ms')
+  deepStrictEqual(again.taken, result.failure.taken)
+  deepStrictEqual((await sample(scenario(false, false, []), { seed: 1, runs: 2 })).times, [0, 100])
+})
+
+// holds: package.explore-one-system
+test('repeating a choice prefix must reproduce its ready lanes and labels', async () => {
+  let round = 0
+  const swapped = await explore(({ schedule }) => {
+    const lanes = ++round % 2 === 1 ? ['a', 'b'] : ['b', 'a']
+    const seen = []
+    for (const name of lanes) schedule.does(name, ['step', () => seen.push(name)])
+    return () => deepStrictEqual(seen, ['a', 'b'])
+  })
+  strictEqual(swapped.complete, false)
+  strictEqual(swapped.orderings, 2)
+  ok(swapped.failure.error.message.includes('diverged at step 1'))
+  ok(swapped.failure.error.message.includes('ready lanes'))
+  ok(!formatExplored(swapped).includes('replay with'))
+  let iter = 0
+  const changed = await explore(({ schedule }) => {
+    schedule.does('start', [
+      'open',
+      () => {
+        schedule.later({ label: 'same' }, () => {})
+        schedule.later({ label: ++iter % 2 === 1 ? 'left' : 'right' }, () => {})
+      },
+    ])
+  })
+  strictEqual(changed.complete, false)
+  ok(changed.failure.error.message.includes('diverged at step 2'))
+  let visits = 0
+  const extra = await explore(({ schedule }) => {
+    schedule.does('a', ['one', () => {}])
+    schedule.does('b', ['two', () => {}])
+    if (++visits > 1) schedule.does('c', ['three', () => {}])
+  })
+  strictEqual(extra.complete, false)
+  ok(extra.failure.error.message.includes('diverged at step 1'))
+})
+
+// holds: package.explore-one-system
+test('a postcondition waiting on a held stop is diagnosed and the scheduled stop runs cleanly', async () => {
+  const held = state()({ holds: { connection: { acquire: () => true, release: () => {} } } })
+  const stopAfter = ({ system }) => {
+    const h = system.start('held', held)
+    return async () => {
+      await system.stop(h)
+    }
+  }
+  const result = await explore(stopAfter)
+  strictEqual(result.complete, false)
+  ok(result.failure.error.message.includes('Postcondition'))
+  ok(result.failure.error.message.includes('schedule came to rest'))
+  const again = await replay(stopAfter, result.failure.choices)
+  strictEqual(again.error.message, result.failure.error.message)
+  const never = await explore(() => () => new Promise(() => {}))
+  strictEqual(never.complete, false)
+  ok(never.failure.error.message.includes('Postcondition'))
+  const clean = await everyOrder(({ system, schedule }) => {
+    const h = system.start('held', held)
+    let stopped
+    schedule.does('user', [
+      'stop',
+      () => {
+        stopped = system.stop(h)
+      },
+    ])
+    return async () => {
+      await stopped
+      strictEqual(system.read(h), undefined)
+    }
+  })
+  strictEqual(clean.complete, true)
+})
+
+// holds: package.explore-one-system
+test('postcondition callback faults are checked after async reads', async () => {
+  const result = await explore(({ system }) => {
+    const h = system.start('box', state()({ data: { n: 0 }, on: { INC: () => ({ data: { n: 1 } }) } }))
+    system.subscribe(() => {
+      throw new Error('observer failed')
+    })
+    return async () => {
+      await Promise.resolve()
+      await system.send(h, { type: 'INC' })
+    }
+  })
+  strictEqual(result.complete, false)
+  ok(result.failure.error.message.includes('unexpected fault in subscriber: observer failed'))
 })

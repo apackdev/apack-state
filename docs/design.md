@@ -154,6 +154,19 @@ It is `Kernel.gate` in the contract, with a configuration of its own:
 With a store that only commits the gate is made with `watermark: false`, holds nothing, and a step's outputs leave
 when its commit returns.
 
+### Checking a store
+
+`checkStore` from `@apackdev/state/testing` runs seven cases with a fresh harness for each. For a watermark store,
+supply a harness `sync()` that advances durability and delivers the corresponding watcher notifications before it
+returns or resolves. When the store exposes `Store.sync(upTo)`, Case 4 checks it independently. The host requests
+durability for an extra write and the harness leaves that write to the store.
+
+Supply `drain()` if the store needs a manual scheduler, a timer, or more than a microtask to deliver queued
+callbacks. It should run pending callbacks without requesting another flush. Cases 5 and 7 withhold the host's sync
+request for the second write to test a crash or loss of the unsynced tail. A watermark store already durable on
+return has no such window, so the result reports that check as skipped. A drain that flushes the tail before the
+crash fails the check.
+
 ## The runtime
 
 The host (`host/`) is this loop, written once over ports: a store, a clock, the calls outside, and what it calls
@@ -193,8 +206,13 @@ What a system adds for a program, each held by a claim:
   work reports until the frame comes into one `progress` input, so a state takes it in one step. The kernel is not
   told of frames: a frame decides only how updates are grouped, which is the host's to do. Without `frame`, each
   update is an input. `windowFrame` is the frame of a window: a paint while it shows, a turn while it is hidden.
-- **What is sent and asked can be awaited.** `send` settles once the step it began has left, so what is read then
-  is that step's; an ask is a promise of its outcome. `onClose` says when the system stops, and why.
+- **What is sent and asked can be awaited.** `send` resolves when the step leaves, no step starts or the system
+  closes. If the send's own commit fails, it rejects with `CommitFailed`. Closure can drop a committed step before
+  the store confirms durability. Its rows may survive recovery. For confirmation, use `ask` and check stored rows
+  before retrying an `unconfirmed` operation. `onClose` says when the system stops and why.
+- **Writes sync when the input queue drains.** A silent write can finish while unrelated work is running.
+  A long turn also requests sync at the held-step bound. Only one wait runs at a time. A partial watermark
+  preserves the wait and its deadline. `settled()` still waits for outstanding work.
 - **A system may be held to a net**, `system<N>()`: its peers are then the names `N` declares, none where it declares
   none or says nothing of peers, each told that peer's events as `Read` types them. One held to no net takes any name.
   A peer is a function or a port, so the port of a transport is a peer as it is. A system held to a net is a `System`
@@ -253,6 +271,22 @@ A loop, and the only code that awaits:
 2. Inside the store's transaction, run the step.
 3. Give the step's outputs and the commit's number to the gate.
 4. Do what the gate lets go. What that brings back, work settling, a timer expiring, is an input.
+
+### Route synchronization
+
+Call `useRouteSync` once in component setup or after the router is ready. The default comparison accepts
+primitives, flat arrays and flat records, including query fields such as `{ tag: ['a', 'b'] }`. Supply `equal`
+for nested slices. An invalid initial projection throws before either watcher starts. A later one stops both
+watchers and reports the problem once.
+
+An active navigation error is reported and sync stays active. A failed route-driven send normally rolls the
+URL back. To navigate elsewhere, call `takeOver()` synchronously inside `onError(error, takeOver)` before
+starting the recovery navigation. Without a handler, errors go to `console.error`. A superseded attempt,
+duplicate navigation or ordinary guard cancellation stays quiet.
+
+The built-in Vue binding lets the router see the route send's own snapshot when several commits become durable
+together. Pass through the original `state` ref and `send` promise in a wrapper to preserve that information.
+Custom surfaces that return a different promise or use a different projection rely on the visible snapshots.
 
 ## What a step takes from outside
 
@@ -695,6 +729,8 @@ contract's definition back, having checked it. The shape says the fields of each
   handler tells, what its work asks and what it follows are then held to it: a name the net does not have, an event
   that state does not take and rows of another type do not compile. Neither does a name that may be one of several, nor
   work written for no net, which could ask any name.
+  Use `AnyNet` to read `peers` and `resolve` across different nets. A concrete `DefinedNet<N>` keeps the builders
+  tied to that net. The explicit `DefinedNet<any>` annotation opts out of that check.
 - **Typed `given` fields**: `givenOf<T>()` returns the contract's own `given` symbol typed as `GivenField<T>`, so a
   data literal carries its `given` types directly and `InferShape<{ data: typeof data, ... }>` derives the shape's
   `data` and `given` fields without repeating them.
@@ -1111,8 +1147,8 @@ and at rest, and a failure names the order that broke it.
 - **What only a host can hold is checked on it** in `checks/differential/host.test.mjs`, under every order: that a
   gate that closes gives back what is outside and ends every ask, that a callback that throws ends nothing early,
   and that what ties two systems' logs names a system and a step and nothing they said.
-- **The store confirms a commit by itself or a group at once**, on a lane each, so a model sees a store that is
-  durable past one held step and not the next.
+- **The store can confirm a single commit or a group.** Prompt responses use their own lane and can land before
+  or after an application timer. Only delayed or absent answers can trip a simulated sync deadline.
 - **A timer that was taken back still expires in a model.** Its expiry was on its way, and the kernel is to take none
   of it.
 - **A step commits to the store when a handler wrote a row.** A step that wrote none carries the commit it read at.
@@ -1303,8 +1339,9 @@ walks definitions itself needs are the analyser's, so it asks for them rather th
 Where a field no longer means what it did:
 
 - **`GraphEdge.kind` has no `broadcast`**: a broadcast is a tell of a peer.
-- **`GraphEdge.targetKind` is `'system'` or `'peer'`**, where it was `'system'` or `'surface'`. A peer is resolved
-  through the wiring, and `closed` does not say a peer no state is wired as is missing.
+- **`GraphEdge.targetKind`** distinguishes `'system'`, `'peer'` and `'child'`. When the net's type and origin leave
+  a name ambiguous, the analyser reports `'unknown'` and marks the graph incomplete. Closed composition skips
+  the missing-system diagnostic for that edge. A peer is resolved through the wiring.
 - **`StateGraph.calls` lists only the calls that can be called**, as `arms` lists only the timers that can be armed:
   a call nothing calls is a finding, said by its cause, and the ask it makes is an edge that cannot be made.
 
@@ -1437,8 +1474,10 @@ Each was the owner's to decide, was needed to go on, and can be reversed:
   whether or not another state holds the same data object. A snapshot lists its states by name, in the one order
   an object can keep them in: array indices first, as numbers, then the rest in code-unit order. A kernel is then
   free in how it keeps a value, and what a component compares by identity changes only when the state does.
-- **A component reads a whole state**, and is told when any of it changes: what reads one field of it compares
-  that field, which is the same value where a step did not change it.
+- **Vue publishes a whole step before ordinary subscribers run.** The binding stages the running status, run
+  number and data of every changed address before updating reactive versions together. A synchronous watcher
+  reading a parent and child sees the same step even through cached computed fields. A reader of an unchanged
+  field keeps its previous value without running again.
 - **A system is made for a kernel**, `runtime(kernel)`, which is given a clock; the package's `system` is
   `runtime(core)` on the real clock unless it is given one.
 - **What is told to a name no peer has goes to every system attached**, and with none attached it is a defect.

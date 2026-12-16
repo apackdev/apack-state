@@ -789,23 +789,25 @@ const settleDef = (def: unknown, what: string, seen: Set<object>, frozen: boolea
   if (typeof def !== 'object' || def === null || seen.has(def)) return
   seen.add(def)
   settle(def, what, frozen)
-  const ownOf = (key: string): unknown => {
-    const held = descriptorOf(def, key, what)
+  const ownOf = (key: string, table: object = def, where = what): unknown => {
+    const held = descriptorOf(table, key, where)
     return held !== undefined && held.enumerable ? held.value : undefined
   }
   for (const key of TABLES) settle(ownOf(key), `${what}'s ${key}`, frozen)
-  const data = ownOf('data')
-  if (data !== undefined) checkPlainData(data, `${what}'s data`, frozen)
+  checkPlainData(ownOf('data'), `${what}'s data`, frozen)
+  checkPlainData(ownOf('postpones'), `${what}'s postpones`, frozen)
   for (const key of NESTED) {
     const entries = ownOf(key)
     if (typeof entries !== 'object' || entries === null) continue
     for (const [name, entry] of ownEntries(entries, `${what}'s ${key}`)) {
-      settle(entry, `${what}'s ${key} ${name}`, frozen)
+      const where = `${what}'s ${key} ${name}`
+      settle(entry, where, frozen)
+      if (typeof entry !== 'object' || entry === null) continue
+      if (key === 'starts' || key === 'follows' || key === 'loads')
+        checkPlainData(ownOf('from', entry, where), `${where} from`, frozen)
+      if (key === 'loads') checkPlainData(ownOf('every', entry, where), `${where} every`, frozen)
       // A state it starts is a definition of its own, settled as this one is
-      if (key === 'starts' && typeof entry === 'object' && entry !== null) {
-        const child = descriptorOf(entry, 'state', `${what}'s ${key} ${name}`)
-        if (child !== undefined && child.enumerable) settleDef(child.value, `${what}'s ${key} ${name}`, seen, frozen)
-      }
+      if (key === 'starts') settleDef(ownOf('state', entry, where), where, seen, frozen)
     }
   }
   const states = ownOf('states')

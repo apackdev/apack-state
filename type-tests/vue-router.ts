@@ -230,3 +230,15 @@ export const refusals = () => {
     },
   })
 }
+
+// holds: package.vue-router-sync
+export const arrayQuery = useRouteSync(router, bound, {
+  readRoute: (loc) => (typeof loc.params.id === 'string' ? loc.params.id : null),
+  readState: (v) => v.data.selectedId,
+  toEvent: (id) => ({ type: 'ROUTE_SYNCED', id, panel: 'chat', tags: [] }),
+  toLocation: () => ({ path: '/threads', query: { tag: ['a', 'b'] } }),
+  onError: (_error, takeOver) => {
+    takeOver()
+    void router.push('/other')
+  },
+})

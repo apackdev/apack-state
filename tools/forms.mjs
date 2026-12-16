@@ -447,114 +447,22 @@ const satisfiesTypeOfVar = (d) => {
 
 const nonThisParamsTop = (params) => params.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this'))
 
-const lookupStaticPropTypeNode = (objNode, keyName, declsByName, seen = new Set(), depth = 0) => {
-  if (objNode === undefined || depth > 24 || seen.has(objNode)) return undefined
-  seen.add(objNode)
-  try {
-    if (ts.isParenthesizedTypeNode(objNode)) {
-      return lookupStaticPropTypeNode(objNode.type, keyName, declsByName, seen, depth + 1)
+/** Ask TypeScript for the builder's overloads, including imported, inherited, and indexed signatures. */
+const builderSignature = (type) => {
+  let best
+  const visit = (current) => {
+    if (current.isUnionOrIntersection()) {
+      for (const part of current.types) visit(part)
+      return
     }
-    if (ts.isTypeAliasDeclaration(objNode)) {
-      return lookupStaticPropTypeNode(objNode.type, keyName, declsByName, seen, depth + 1)
+    for (const signature of current.getCallSignatures()) {
+      const outerParamCount = signature.getTypeParameters()?.length ?? 0
+      if (best === undefined || outerParamCount > best.outerParamCount)
+        best = { outerParamCount, curried: signature.getParameters().length === 0 }
     }
-    if (ts.isIntersectionTypeNode(objNode) || ts.isUnionTypeNode(objNode)) {
-      for (const part of objNode.types) {
-        const hit = lookupStaticPropTypeNode(part, keyName, declsByName, seen, depth + 1)
-        if (hit !== undefined) return hit
-      }
-      return undefined
-    }
-    if (ts.isTypeLiteralNode(objNode) || ts.isInterfaceDeclaration(objNode)) {
-      for (const member of objNode.members) {
-        if (ts.isPropertySignature(member) && propNameOf(member.name) === keyName && member.type !== undefined) {
-          return member.type
-        }
-        if (ts.isMethodSignature(member) && propNameOf(member.name) === keyName) return member
-      }
-      if (ts.isInterfaceDeclaration(objNode)) {
-        for (const clause of objNode.heritageClauses ?? []) {
-          for (const expr of clause.types) {
-            if (ts.isIdentifier(expr.expression)) {
-              const hit = lookupStaticPropTypeNode(
-                declsByName.get(expr.expression.text),
-                keyName,
-                declsByName,
-                seen,
-                depth + 1,
-              )
-              if (hit !== undefined) return hit
-            }
-          }
-        }
-      }
-      return undefined
-    }
-    if (ts.isTypeReferenceNode(objNode) && ts.isIdentifier(objNode.typeName)) {
-      const target = declsByName.get(objNode.typeName.text)
-      if (target !== undefined) return lookupStaticPropTypeNode(target, keyName, declsByName, seen, depth + 1)
-    }
-    return undefined
-  } finally {
-    seen.delete(objNode)
   }
-}
-
-const inspectStateTypeForProbe = (node, declsByName, seen = new Set(), depth = 0) => {
-  if (node === undefined || depth > 24 || seen.has(node)) return undefined
-  seen.add(node)
-  try {
-    if (ts.isParenthesizedTypeNode(node)) return inspectStateTypeForProbe(node.type, declsByName, seen, depth + 1)
-    if (ts.isTypeAliasDeclaration(node)) return inspectStateTypeForProbe(node.type, declsByName, seen, depth + 1)
-    if (ts.isFunctionTypeNode(node) || ts.isCallSignatureDeclaration(node) || ts.isMethodSignature(node)) {
-      const params = nonThisParamsTop(node.parameters)
-      const curried = params.length === 0 && node.type !== undefined
-      return { outerParamCount: node.typeParameters?.length ?? 0, curried }
-    }
-    if (ts.isIndexedAccessTypeNode(node)) {
-      if (ts.isLiteralTypeNode(node.indexType) && ts.isStringLiteral(node.indexType.literal)) {
-        const propType = lookupStaticPropTypeNode(node.objectType, node.indexType.literal.text, declsByName)
-        if (propType !== undefined) return inspectStateTypeForProbe(propType, declsByName, seen, depth + 1)
-      }
-      return undefined
-    }
-    if (ts.isIntersectionTypeNode(node) || ts.isUnionTypeNode(node)) {
-      let best
-      for (const part of node.types) {
-        const hit = inspectStateTypeForProbe(part, declsByName, seen, depth + 1)
-        if (hit !== undefined && (best === undefined || hit.outerParamCount > best.outerParamCount)) best = hit
-      }
-      return best
-    }
-    if (ts.isTypeLiteralNode(node) || ts.isInterfaceDeclaration(node)) {
-      let best
-      for (const member of node.members) {
-        if (ts.isCallSignatureDeclaration(member)) {
-          const hit = inspectStateTypeForProbe(member, declsByName, seen, depth + 1)
-          if (hit !== undefined && (best === undefined || hit.outerParamCount > best.outerParamCount)) best = hit
-        }
-      }
-      if (best !== undefined) return best
-      if (ts.isInterfaceDeclaration(node)) {
-        for (const clause of node.heritageClauses ?? []) {
-          for (const expr of clause.types) {
-            if (ts.isIdentifier(expr.expression)) {
-              const target = declsByName.get(expr.expression.text)
-              const hit = inspectStateTypeForProbe(target, declsByName, seen, depth + 1)
-              if (hit !== undefined && (best === undefined || hit.outerParamCount > best.outerParamCount)) best = hit
-            }
-          }
-        }
-      }
-      return best
-    }
-    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
-      const target = declsByName.get(node.typeName.text)
-      if (target !== undefined) return inspectStateTypeForProbe(target, declsByName, seen, depth + 1)
-    }
-    return undefined
-  } finally {
-    seen.delete(node)
-  }
+  if (type !== undefined) visit(type)
+  return best
 }
 
 const expandReturnExprBranches = (rawExpr, out = []) => {
@@ -726,7 +634,27 @@ const collectExportedStateDecls = (statements) => collectExportedValueDecls(stat
 export function doorForms(root) {
   const file = path.join(root, 'door', 'index.ts')
   if (!fs.existsSync(file)) return { error: 'door/index.ts not found', keys: new Set(), calls: new Set() }
-  const src = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true)
+  const compilerOptions = {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    allowImportingTsExtensions: true,
+    noEmit: true,
+    strict: true,
+    skipLibCheck: true,
+    types: [],
+  }
+  const baseHost = ts.createCompilerHost(compilerOptions, true)
+  // Resolve callable shapes first. Reuse these sources in the probe that instantiates their type parameters.
+  const door = ts.createProgram([file], compilerOptions, baseHost)
+  const src = door.getSourceFile(file)
+  const types = door.getTypeChecker()
+  const moduleSymbol = types.getSymbolAtLocation(src)
+  const exports = moduleSymbol === undefined ? [] : types.getExportsOfModule(moduleSymbol)
+  const valueType = (name) => {
+    const symbol = exports.find((s) => s.name === name)
+    return symbol === undefined ? undefined : types.getTypeOfSymbol(symbol)
+  }
   const exportsFound = new Set()
   const declsByName = new Map()
   for (const stmt of src.statements) {
@@ -736,64 +664,12 @@ export function doorForms(root) {
       declsByName.set(stmt.name.text, stmt)
     }
   }
-  const srcStateDecls = collectExportedStateDecls(src.statements)
-  let stateProbeInfo
-  if (srcStateDecls.fnStmts.length > 0) {
-    const overloads = srcStateDecls.fnStmts.filter((s) => s.body === undefined)
-    if (overloads.length > 0) {
-      for (const ov of overloads) {
-        const curried = nonThisParamsTop(ov.parameters).length === 0 && ov.type !== undefined
-        const count = ov.typeParameters?.length ?? 0
-        if (stateProbeInfo === undefined || count > stateProbeInfo.outerParamCount) {
-          stateProbeInfo = { outerParamCount: count, curried }
-        }
-      }
-    } else {
-      const found = findStateDefParam(srcStateDecls.fnStmts[0], srcStateDecls.targetName)
-      if (found !== undefined) {
-        stateProbeInfo = { outerParamCount: found.outer.typeParameters?.length ?? 0, curried: found.curried }
-      }
-    }
-  } else if (srcStateDecls.varDecl !== undefined) {
-    const declType = declaredTypeOfVar(srcStateDecls.varDecl)
-    const fromType = declType !== undefined ? inspectStateTypeForProbe(declType, declsByName) : undefined
-    if (fromType !== undefined) {
-      stateProbeInfo = fromType
-    } else {
-      const found = findStateDefParam(srcStateDecls.varDecl.parent.parent, srcStateDecls.targetName)
-      if (found !== undefined) {
-        stateProbeInfo = { outerParamCount: found.outer.typeParameters?.length ?? 0, curried: found.curried }
-      } else {
-        stateProbeInfo = { outerParamCount: 0, curried: true }
-      }
-    }
-  } else if (srcStateDecls.hasExport) {
-    stateProbeInfo = { outerParamCount: 0, curried: true }
+  const stateProbeInfo = builderSignature(valueType('state'))
+  const defineNet = valueType('defineNet')
+  const netBuilder = (name) => {
+    const decl = declsByName.get(name + 'Shape') ?? declsByName.get(name)
+    return decl === undefined ? undefined : builderSignature(types.getTypeAtLocation(decl))
   }
-  const srcDefineNetDecls = collectExportedValueDecls(src.statements, 'defineNet')
-  let defineNetParamCount = 0
-  if (srcDefineNetDecls.fnStmts.length > 0) {
-    const overloads = srcDefineNetDecls.fnStmts.filter((s) => s.body === undefined)
-    const sigs = overloads.length > 0 ? overloads : srcDefineNetDecls.fnStmts
-    for (const s of sigs) defineNetParamCount = Math.max(defineNetParamCount, s.typeParameters?.length ?? 0)
-  } else if (srcDefineNetDecls.varDecl !== undefined) {
-    const declType = declaredTypeOfVar(srcDefineNetDecls.varDecl)
-    const fromType = declType !== undefined ? inspectStateTypeForProbe(declType, declsByName) : undefined
-    if (fromType !== undefined) {
-      defineNetParamCount = fromType.outerParamCount
-    } else if (srcDefineNetDecls.varDecl.initializer !== undefined) {
-      const fn = unwrapExpr(srcDefineNetDecls.varDecl.initializer)
-      if (fn !== undefined && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
-        defineNetParamCount = fn.typeParameters?.length ?? 0
-      }
-    }
-  }
-  const netStateShapeDecl = declsByName.get('NetStateBuilderShape') ?? declsByName.get('NetStateBuilder')
-  const netStateProbeInfo =
-    netStateShapeDecl !== undefined ? inspectStateTypeForProbe(netStateShapeDecl, declsByName) : undefined
-  const netNamedShapeDecl = declsByName.get('NetNamedBuilderShape') ?? declsByName.get('NetNamedBuilder')
-  const netNamedProbeInfo =
-    netNamedShapeDecl !== undefined ? inspectStateTypeForProbe(netNamedShapeDecl, declsByName) : undefined
   const typedDecl = declsByName.get('Typed')
   const answerScopeDecl = declsByName.get('AnswerScope')
   const scopeDecl = declsByName.get('Scope')
@@ -820,25 +696,14 @@ export function doorForms(root) {
     callFromParamCount: declsByName.get('CallFrom')?.typeParameters?.length ?? 0,
     workGivenParamCount: declsByName.get('WorkGiven')?.typeParameters?.length ?? 0,
     netDefinerParamCount: declsByName.get('NetDefiner')?.typeParameters?.length ?? 0,
-    netStateParamCount: netStateProbeInfo?.outerParamCount,
-    netNamedParamCount: netNamedProbeInfo?.outerParamCount,
-    hasDefineNetValue: srcDefineNetDecls.hasExport,
-    defineNetParamCount,
+    netStateParamCount: netBuilder('NetStateBuilder')?.outerParamCount,
+    netNamedParamCount: netBuilder('NetNamedBuilder')?.outerParamCount,
+    hasDefineNetValue: defineNet !== undefined,
+    defineNetParamCount: builderSignature(defineNet)?.outerParamCount ?? 0,
     stateDecl: stateProbeInfo,
     stateOuterParamCount: stateProbeInfo?.outerParamCount ?? 0,
     stateCurried: stateProbeInfo?.curried ?? false,
   })
-  const compilerOptions = {
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.NodeNext,
-    moduleResolution: ts.ModuleResolutionKind.NodeNext,
-    allowImportingTsExtensions: true,
-    noEmit: true,
-    strict: true,
-    skipLibCheck: true,
-    types: [],
-  }
-  const baseHost = ts.createCompilerHost(compilerOptions, true)
   const isProbe = (name) => path.resolve(name) === probeFile
   const program = ts.createProgram([probeFile], compilerOptions, {
     ...baseHost,
@@ -847,7 +712,7 @@ export function doorForms(root) {
     getSourceFile: (name, version, onError, fresh) =>
       isProbe(name)
         ? ts.createSourceFile(name, probeText, version, true)
-        : baseHost.getSourceFile(name, version, onError, fresh),
+        : (door.getSourceFile(name) ?? baseHost.getSourceFile(name, version, onError, fresh)),
   })
   const checker = program.getTypeChecker()
   const probeSource = program.getSourceFile(probeFile)
@@ -2716,6 +2581,13 @@ export function doorForms(root) {
     return out
   }
   const hasAnyParams = (unwrapped) => unwrapped.slots.length > 0 || unwrapped.rest.length > 0
+  const builderParams = (signature, outer) => {
+    // A call signature can introduce its own K even if the enclosing builder has a K.
+    // Its name parameter must not inherit the builder's metadata as a definition type.
+    const env = new Map(outer)
+    for (const local of signature.typeParameters ?? []) env.delete(local.name.text)
+    return unwrapParamTypesAst(signature.parameters, env)
+  }
   const collectDefParamAstNodes = (node, env, out, seen = new Set(), depth = 0) => {
     if (node === undefined || depth > 24 || seen.has(node)) return
     seen.add(node)
@@ -2744,7 +2616,7 @@ export function doorForms(root) {
         ts.isMethodDeclaration(node) ||
         ts.isMethodSignature(node)
       ) {
-        for (const p0 of paramEntriesAt(unwrapParamTypesAst(node.parameters, env), 0)) out.push(p0)
+        out.push(...paramEntriesAt(builderParams(node, env), 0))
         return
       }
       if (ts.isTypeQueryNode(node)) {
@@ -2801,7 +2673,7 @@ export function doorForms(root) {
         }
         for (const member of node.members) {
           if (ts.isCallSignatureDeclaration(member)) {
-            for (const p0 of paramEntriesAt(unwrapParamTypesAst(member.parameters, env), 0)) out.push(p0)
+            out.push(...paramEntriesAt(builderParams(member, env), 0))
           }
         }
         return
@@ -2864,8 +2736,9 @@ export function doorForms(root) {
         ts.isFunctionDeclaration(node) ||
         ts.isMethodDeclaration(node)
       ) {
-        const params = unwrapParamTypesAst(node.parameters, env)
-        if (!hasAnyParams(params) && node.type !== undefined) {
+        const params = builderParams(node, env)
+        // A builder returning another callable takes a name or options here. Its definition comes later.
+        if (node.type && (!hasAnyParams(params) || checker.getTypeFromTypeNode(node.type).getCallSignatures().length)) {
           collectDefParamAstNodes(node.type, env, out)
         } else {
           for (const p0 of paramEntriesAt(params, 0)) out.push(p0)
@@ -6328,9 +6201,9 @@ export function exemplarDeclarations(root, forms = FORMS) {
     const sig = checker.getResolvedSignature(callNode)
     const decl = sig?.declaration
     if (decl === undefined) return false
-    if (path.resolve(decl.getSourceFile().fileName) !== doorFileAbs) return false
+    // An explicitly exported builder can have its canonical signature in a different source file.
     if (doorBuilderDecls.has(decl)) return true
-    return returnsDoorState(sig)
+    return path.resolve(decl.getSourceFile().fileName) === doorFileAbs && returnsDoorState(sig)
   }
 
   const isExemplarModuleFile = (fileName) => {

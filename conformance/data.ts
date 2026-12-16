@@ -429,7 +429,7 @@ export const data: readonly Case[] = [
           equal(defined(cfgTableDef), false, 'refused configurable table liar def is not marked defined')
 
           // (b) configurable: false, writable: true (posed as accessor during Object.freeze so writable stayed true)
-          const makeAccessorFreezeLiar = (target: Record<string, unknown>, key: string) => {
+          const makeAccessorFreezeLiar = <T extends object>(target: T, key: string) => {
             let freezing = false
             return new Proxy(target, {
               preventExtensions(t) {
@@ -460,6 +460,20 @@ export const data: readonly Case[] = [
             'define refuses non-configurable writable handler-table Proxy left unfrozen by Object.freeze accessor lie',
           )
           equal(defined(wrTableDef), false, 'refused writable table accessor-lie def is not marked defined')
+
+          const work = () => 1
+          const done = () => {}
+          for (const def of [
+            { postpones: makeAccessorFreezeLiar(['X'], '0') },
+            { loads: { l: { work, done, from: makeAccessorFreezeLiar(['n'], '0') } } },
+            { loads: { l: { work, done, every: makeAccessorFreezeLiar({ ms: 10 }, 'ms') } } },
+          ]) {
+            ok(
+              throws(() => define(def)),
+              'define refuses declaration options left writable by a proxy',
+            )
+            equal(defined(def), false, 'the writable definition was refused')
+          }
 
           // Empty Proxy that dodges freezeThrough AND throws from isExtensible trap is refused (isExtensible catch returns true)
           let extCalls = 0
@@ -968,6 +982,57 @@ export const data: readonly Case[] = [
         `work result refuses Map at outcome.value.got: ${workMsg}`,
       )
       equal((b.read('s')?.data['kept'] as { kind?: string })?.kind, 'failed', 'work settles as failed')
+    },
+  },
+
+  // holds: data.plain-values
+  {
+    name: 'starting does not enumerate given again for declarations that have yet to start',
+    run: (kernel) => {
+      const b = bench(kernel)
+      let reads = 0
+      const input = new Proxy(
+        { n: 2 },
+        {
+          ownKeys(target) {
+            if (++reads >= 6) throw new Error('extra enumeration')
+            return Reflect.ownKeys(target)
+          },
+        },
+      )
+      const out = b.start('s', define({ data: { n: given } }), input)
+      equal(of(out, 'defect'), [], 'start succeeds with the validated input')
+      equal(b.read('s')?.data['n'], 2, 'the given value was kept')
+    },
+  },
+
+  // holds: data.definition-frozen
+  {
+    name: 'definition lists and polling options must be plain and frozen',
+    run: () => {
+      class Fields extends Array<string> {}
+      class Poll {
+        ms = 10
+      }
+      const work = () => 1
+      const done = () => {}
+      const bad: Def[] = [
+        { postpones: new Fields('X') },
+        { starts: { child: { from: new Fields('n'), state: {} } } },
+        { follows: { rows: { from: new Fields('n'), feature: 'f', view: 'v', updated() {} } } },
+        { loads: { l: { from: new Fields('n'), work, done } } },
+        { loads: { l: { every: new Poll(), work, done } } },
+      ]
+      for (const def of bad) {
+        ok(
+          throws(() => define(def)),
+          'a non-plain declaration option is refused',
+        )
+        equal(Object.isFrozen(def), false, 'refusal precedes freezing')
+      }
+      const def = define({ postpones: ['X'], loads: { l: { from: ['n'], every: { ms: 10 }, work, done } } })
+      for (const option of [def.postpones, def.loads.l.from, def.loads.l.every])
+        ok(Object.isFrozen(option), 'a plain declaration option is frozen')
     },
   },
 

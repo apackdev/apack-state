@@ -11,6 +11,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import v8 from 'node:v8'
 import vm from 'node:vm'
+import { workErrors } from '../work-errors.mjs'
 import {
   computed,
   createApp,
@@ -3252,6 +3253,45 @@ test('system() from the package ignores any dynamically passed calls option and 
   equal(sys.read(h)?.data.done, true, 'work still settles on the host default promise runner')
 })
 
+// holds: data.definition-frozen
+test('keyed loads select arguments from the same frozen fields that trigger the load', async (t) => {
+  for (const kernel of [reference, core]) {
+    const sys = runtime(kernel)({ clock: manualClock() })
+    t.after(() => sys.close())
+    const from = ['n']
+    const seen = []
+    const build = (fields) =>
+      state()({
+        data: { keys: ['k'], n: 1, other: 40 },
+        on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) },
+        loads: (load) => ({
+          page: load({
+            each: 'keys',
+            from: fields,
+            args: (key, data) => ({ key, n: data.n }),
+            work: (args) => void seen.push(args),
+            done() {},
+          }),
+        }),
+      })
+    const h = sys.start('s', build(from))
+    await sys.settled()
+    from[0] = 'other'
+    await sys.send(h, { type: 'INC' })
+    await sys.settled()
+    equal(seen, [
+      { key: 'k', n: 1 },
+      { key: 'k', n: 2 },
+    ])
+    class Fields extends Array {}
+    throws(() => build(new Fields('n')), TypeError)
+    let reads = 0
+    const accessor = Object.defineProperty([], '0', { get: () => ++reads })
+    throws(() => build(accessor), /through a getter/)
+    equal(reads, 0)
+  }
+})
+
 // holds: data.plain-values
 test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.2 Map row) and normalises thrown work errors', async (t) => {
   // Appendix A.11 & A.2 Map row: Map in state data is refused by state()/define()
@@ -3581,418 +3621,7 @@ test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.
         equal(typeof failure.error.message, 'string')
       },
     ],
-    ...(() => {
-      const counts = { name: 0, msg: 0 }
-      return [
-        [
-          'C-4: Error with non-string message (5 then second) and mutating name (N1 then N2) reads each once',
-          () => {
-            counts.name = 0
-            counts.msg = 0
-            const err = new Error('initial')
-            Object.defineProperty(err, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'N1' : 'N2'
-              },
-              configurable: true,
-            })
-            Object.defineProperty(err, 'message', {
-              get() {
-                counts.msg += 1
-                return counts.msg === 1 ? 5 : 'second'
-              },
-              configurable: true,
-            })
-            throw err
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(counts.msg, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'N1')
-            equal(failure.error.message, '')
-            equal(failure.error.stack, undefined)
-            equal(failure.message, 'N1: 5')
-          },
-        ],
-        [
-          'C-4: Error whose first message read throws and name mutates reads each once',
-          () => {
-            counts.name = 0
-            counts.msg = 0
-            const err = new Error('initial')
-            Object.defineProperty(err, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'N1' : 'N2'
-              },
-              configurable: true,
-            })
-            Object.defineProperty(err, 'message', {
-              get() {
-                counts.msg += 1
-                if (counts.msg === 1) throw new Error('msg boom')
-                return 'second'
-              },
-              configurable: true,
-            })
-            throw err
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(counts.msg, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'N1')
-            equal(failure.error.message, '')
-            equal(failure.error.stack, undefined)
-            equal(failure.message, 'N1')
-          },
-        ],
-        [
-          'C-4: Error whose message returns itself does not re-read name or message',
-          () => {
-            counts.name = 0
-            counts.msg = 0
-            const err = new Error('initial')
-            Object.defineProperty(err, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'SelfErr' : 'N2'
-              },
-              configurable: true,
-            })
-            Object.defineProperty(err, 'message', {
-              get() {
-                counts.msg += 1
-                return counts.msg === 1 ? err : 'second'
-              },
-              configurable: true,
-            })
-            throw err
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(counts.msg, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'SelfErr')
-            equal(failure.error.message, '')
-            equal(failure.error.stack, undefined)
-            equal(failure.message, 'SelfErr: [Circular]')
-          },
-        ],
-        [
-          'C-4: Error with only a mutating name getter and data message reads name once without triggering native stack',
-          () => {
-            counts.name = 0
-            counts.msg = 0
-            const err = new Error('ok')
-            Object.defineProperty(err, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'N1' : 'N2'
-              },
-              configurable: true,
-            })
-            throw err
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'N1')
-            equal(failure.error.message, 'ok')
-            equal(failure.error.stack, undefined)
-            equal(failure.message, 'ok')
-          },
-        ],
-        [
-          'C-4: Error with data name and only a mutating message getter reads message once without triggering native stack',
-          () => {
-            counts.name = 0
-            counts.msg = 0
-            const err = new Error('initial')
-            Object.defineProperty(err, 'message', {
-              get() {
-                counts.msg += 1
-                return counts.msg === 1 ? 5 : 'second'
-              },
-              configurable: true,
-            })
-            throw err
-          },
-          (failure) => {
-            equal(counts.msg, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'Error')
-            equal(failure.error.message, '')
-            equal(failure.error.stack, undefined)
-            equal(failure.message, 'Error: 5')
-          },
-        ],
-        [
-          'C-4: Error subclass with prototype getters for name and message reads each once without triggering native stack',
-          () => {
-            counts.name = 0
-            counts.msg = 0
-            class ProtoAccErr extends Error {
-              get name() {
-                counts.name += 1
-                return counts.name === 1 ? 'ProtoN1' : 'ProtoN2'
-              }
-              get message() {
-                counts.msg += 1
-                return counts.msg === 1 ? 'proto-m1' : 'proto-m2'
-              }
-            }
-            const err = new ProtoAccErr('ignored')
-            delete err.message
-            throw err
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(counts.msg, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'ProtoN1')
-            equal(failure.error.message, 'proto-m1')
-            equal(failure.error.stack, undefined)
-            equal(failure.message, 'proto-m1')
-          },
-        ],
-        [
-          'C-4: cross-realm Error with mutating getters reads name and message once without triggering cross-realm native stack',
-          () => {
-            counts.name = 0
-            counts.msg = 0
-            const err = vm.runInNewContext('new Error("x")')
-            Object.defineProperty(err, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'CrossN1' : 'CrossN2'
-              },
-              configurable: true,
-            })
-            Object.defineProperty(err, 'message', {
-              get() {
-                counts.msg += 1
-                return counts.msg === 1 ? 'cross-m1' : 'cross-m2'
-              },
-              configurable: true,
-            })
-            throw err
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(counts.msg, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'CrossN1')
-            equal(failure.error.message, 'cross-m1')
-            equal(failure.error.stack, undefined)
-            equal(failure.message, 'cross-m1')
-          },
-        ],
-        [
-          'C-4: Error with empty name and non-string message formats summary without leading colon',
-          () => {
-            const err = new Error('ignored')
-            Object.defineProperty(err, 'name', { value: '', configurable: true })
-            Object.defineProperty(err, 'message', { value: 5, configurable: true })
-            throw err
-          },
-          (failure) => {
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, '')
-            equal(failure.error.message, '')
-            equal(failure.message, '5')
-          },
-        ],
-        [
-          'C-4: Error with non-empty name and non-string message whose stringification is empty formats summary as name',
-          () => {
-            const err = new Error('ignored')
-            Object.defineProperty(err, 'name', { value: 'EmptyMsgErr', configurable: true })
-            Object.defineProperty(err, 'message', { value: { toString: () => '' }, configurable: true })
-            throw err
-          },
-          (failure) => {
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'EmptyMsgErr')
-            equal(failure.error.message, '')
-            equal(failure.message, 'EmptyMsgErr')
-          },
-        ],
-        [
-          'C-4: Proxy Error whose getOwnPropertyDescriptor throws on stack fails closed and reads name and message once',
-          () => {
-            counts.name = 0
-            counts.msg = 0
-            const target = new Error('orig')
-            Object.defineProperty(target, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'T1' : 'T2'
-              },
-              configurable: true,
-            })
-            Object.defineProperty(target, 'message', {
-              get() {
-                counts.msg += 1
-                return counts.msg === 1 ? 5 : 'second'
-              },
-              configurable: true,
-            })
-            throw new Proxy(target, {
-              getOwnPropertyDescriptor(t, k) {
-                if (k === 'stack') throw new Error('stack desc boom')
-                return Reflect.getOwnPropertyDescriptor(t, k)
-              },
-              get(t, k, r) {
-                if (k === 'stack') return Reflect.get(t, k, t)
-                return Reflect.get(t, k, r)
-              },
-            })
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(counts.msg, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'T1')
-            equal(failure.error.message, '')
-            equal(failure.error.stack, undefined)
-            equal(failure.message, 'T1: 5')
-          },
-        ],
-        [
-          'C-4: Error with own undefined message formats summary as name without ": undefined"',
-          () => {
-            const err = new Error('ignored')
-            Object.defineProperty(err, 'message', { value: undefined, configurable: true })
-            throw err
-          },
-          (failure) => {
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'Error')
-            equal(failure.error.message, '')
-            equal(failure.message, 'Error')
-          },
-        ],
-        [
-          'C-4: Proxy Error whose getOwnPropertyDescriptor throws on name fails closed in isDataField and reads name once',
-          () => {
-            counts.name = 0
-            const target = new Error('orig')
-            Object.defineProperty(target, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'N1' : 'N2'
-              },
-              configurable: true,
-            })
-            throw new Proxy(target, {
-              getOwnPropertyDescriptor(t, k) {
-                if (k === 'name') throw new Error('name desc boom')
-                return Reflect.getOwnPropertyDescriptor(t, k)
-              },
-              get(t, k, r) {
-                return k === 'stack' ? Reflect.get(t, k, t) : Reflect.get(t, k, r)
-              },
-            })
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'N1')
-            equal(failure.error.message, 'orig')
-            equal(failure.error.stack, undefined)
-          },
-        ],
-        [
-          'C-4: Error with native stack getter beyond prototype depth 64 fails closed and reads name once',
-          () => {
-            counts.name = 0
-            const nativeStackDesc = Object.getOwnPropertyDescriptor(new Error('base'), 'stack')
-            let tail = Object.create(Error.prototype)
-            Object.defineProperty(tail, 'stack', nativeStackDesc)
-            for (let i = 0; i < 65; i++) tail = Object.create(tail)
-            tail.name = 'Error'
-            tail.message = ''
-            const err = new Error('orig')
-            delete err.stack
-            Object.defineProperty(err, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'S1' : 'S2'
-              },
-              configurable: true,
-            })
-            Object.setPrototypeOf(err, tail)
-            throw err
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'S1')
-            equal(failure.error.message, 'orig')
-            equal(failure.error.stack, undefined)
-          },
-        ],
-        [
-          'C-4: Error with mutating name getter and plain string data stack preserves stack and reads name once',
-          () => {
-            counts.name = 0
-            const err = new Error('boom')
-            Object.defineProperty(err, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'N1' : 'N2'
-              },
-              configurable: true,
-            })
-            Object.defineProperty(err, 'stack', { value: 'custom-data-stack', configurable: true })
-            throw err
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'N1')
-            equal(failure.error.message, 'boom')
-            equal(failure.error.stack, 'custom-data-stack')
-          },
-        ],
-        [
-          'C-4: Error with mutating name getter beyond prototype depth 64 fails closed in isDataField and reads name once',
-          () => {
-            counts.name = 0
-            let tail = Object.create(Error.prototype)
-            Object.defineProperty(tail, 'name', {
-              get() {
-                counts.name += 1
-                return counts.name === 1 ? 'D1' : 'D2'
-              },
-              configurable: true,
-            })
-            for (let i = 0; i < 65; i++) tail = Object.create(tail)
-            const target = new Error('orig')
-            Object.setPrototypeOf(target, tail)
-            let protoCalls = 0
-            throw new Proxy(target, {
-              getPrototypeOf(t) {
-                return ++protoCalls === 1 ? Error.prototype : Reflect.getPrototypeOf(t)
-              },
-              get(t, k, r) {
-                return k === 'stack' ? Reflect.get(t, k, t) : Reflect.get(t, k, r)
-              },
-            })
-          },
-          (failure) => {
-            equal(counts.name, 1)
-            equal(failure.kind, 'failed')
-            equal(failure.error.name, 'D1')
-            equal(failure.error.message, 'orig')
-            equal(failure.error.stack, undefined)
-          },
-        ],
-      ]
-    })(),
+    ...workErrors(),
     [
       'thrown cyclic plain object becomes { name: Thrown, message }',
       () => {
@@ -4734,7 +4363,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       `${kname}: B-2 Scenario A: parent sync watch calling child Bound.send reaches restarted child run 2`,
     )
     // Retain the child's mirror view in an outer scope before the parent's sync watcher unmounts scenAKid & scenAKid2:
-    // the shared subscriber skips the now-deleted entry so the stopped mirror is not mutated or re-triggered.
+    // all addresses of the step have already advanced together before that watcher may stop the mirror.
     const retainedKidView = scenAKid.got.state.value
     const retainedSeen = []
     const retainedScope = effectScope()
@@ -4759,10 +4388,11 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
       [3, 3, 3],
       `${kname}: B-2 Scenario A: mid-step scope disposal snaps handle and named state.value to run 3 (matching frozen run 3)`,
     )
+    await sys.send(scenAH, { type: 'SET', show: true, ver: 4 })
     equal(
       [retainedKidView?.data.ver, retainedSeen],
-      [2, [2]],
-      `${kname}: unmounted child entry is not mutated when subscriber reaches it (stopped mirror stays frozen)`,
+      [3, [2, 3]],
+      `${kname}: the retained view advanced to the published restart before disposal and then froze`,
     )
 
     // 1c-2. Mounting a second binding during a sibling's sync watcher (Scenario A) when a child stops in that step
@@ -5299,7 +4929,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     )
     moveDMounted.scope.stop()
 
-    // 3d. Re-entrancy and leak safety when reading() syncs an existing entry during an in-flight step:
+    // 3d. Re-entrancy and leak safety during publication of a full step:
     // (i) disposing a handle-form binding during switchTo() keeps its old ref+run frozen (never pairs new ref with
     // old run), leaves a newly mounted reader on the old ref attached, and leaks zero system subscriptions;
     // (ii) re-entrantly redirecting during switchTo() keeps the inner target and leaks zero subscriptions;
@@ -5307,10 +4937,12 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
     {
       let activeSubs = 0
       const reDefects = []
+      const reFaults = []
       const reTraces = []
       const rawSys = makeSys({
         clock: manualClock(),
         onDefect: (d) => void reDefects.push(d.message),
+        onFault: (err) => void reFaults.push(err.message),
         trace: (about, line) => void reTraces.push({ about, line }),
       })
       t.after(() => rawSys.close())
@@ -5361,7 +4993,7 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         watch(
           () => reHostM.got.state.value.data.ver,
           (ver) => {
-            if (ver === 2 && mode === 'dispose') target1.value = reHostM.got.child('one')
+            if (ver === 2 && mode === 'dispose') target1.value = reCH
             if (ver === 3 && mode === 'redirect') target1.value = reHostM.got.child('one')
             if (ver === 4 && mode === 'redirectBack') target1.value = reHostM.got.child('one')
             if (ver === 5 && mode === 'stopMount') {
@@ -5392,12 +5024,6 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         watch(
           () => reB1.got.state.value?.data.ver,
           (ver) => {
-            if (ver === 2 && mode === 'dispose') {
-              h1Disposed = true
-              h1Dep.value += 1
-              h1.scope.stop()
-              freshA = reMount(() => reUseState('reA'))
-            }
             if (ver === 3 && mode === 'redirect') {
               target1.value = reCH
               void h2.got.state.value
@@ -5422,20 +5048,28 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         )
       })
 
-      // (i) Dispose during switchTo + freshA mounted on reA
+      // (i) Exercise disposal inside reading() via the initial read of a fresh target. An existing
+      // child's watcher can no longer interrupt this operation as it is published with its parent.
+      const origRead = rawSys.read
+      rawSys.read = (handle) => {
+        if (handle.ref === reCH.ref) {
+          h1Disposed = true
+          h1Dep.value += 1
+          h1.scope.stop()
+          freshA = reMount(() => reUseState('reA'))
+        }
+        return origRead(handle)
+      }
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 2 })
+      rawSys.read = origRead
       equal(
         h1CallsAfterDispose,
         0,
         `${kname}: switchTo skips peekRef() when reading() already disposed the binding (kills N13)`,
       )
       await h1.got.send({ type: 'INC' })
-      equal(
-        rawSys.read(reAH)?.data.n,
-        1,
-        `${kname}: disposed binding kept frozen reA + reA run (not reHost/one + reA run)`,
-      )
-      equal(rawSys.read(reHostM.got.child('one'))?.data.n, 0, `${kname}: reHost/one untouched by disposed h1`)
+      equal(rawSys.read(reAH)?.data.n, 1, `${kname}: disposed binding kept frozen reA + reA run (not reC + reA run)`)
+      equal(rawSys.read(reCH)?.data.n, 0, `${kname}: reC untouched by disposed h1`)
       await rawSys.send(reAH, { type: 'INC' })
       equal(
         freshA.got.state.value.data.n,
@@ -5677,10 +5311,10 @@ test('Vue binding sends the shown run, keeps it while shown nothing, drops box w
         `${kname}: inactive-scope and initial self-disposing bindings froze run 1 and do not send by place to run 2`,
       )
 
-      // (iii-d) Throwing watcher inside syncEntry during named useState
+      // (iii-d) A child watcher throwing on publication reports through the host once, outside the named mount.
       mode = 'throwMount'
       await rawSys.send(reHostH, { type: 'SET', show: true, ver: 7 })
-      equal(threwCount, 1, `${kname}: throwing watcher during syncEntry unwound cleanly`)
+      equal([threwCount, reFaults], [0, ['watcher boom']], `${kname}: child watcher fault did not interrupt mounting`)
 
       // (iii-e) Throwing or self-disposing peekRef() inside switchTo must release next.done() with zero leak
       const peekFaults = []
