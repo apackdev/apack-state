@@ -408,16 +408,20 @@ A click and a state change can start in the same tick. For direct navigations, s
 the guards become visible. An earlier click that fails cannot hide the later state push's error. Each
 redirect destination can supersede another navigation. For example, if `/c` redirects to `/k` after a
 click to `/d`, a failure at `/k` still belongs to the push of `/c`. A duplicate has no guard of its own.
-Vue Router exposes its completion but not its start. If the duplicate finishes before the failing
-guard reaches sync, sync reports the error. If it finishes afterwards but before the failure, the
-duplicate displaced that push and the error stays quiet.
+Vue Router exposes its completion but not its start. Both push orders in the same tick can produce
+identical hooks. If sync sees the duplicate finish and then sees the failing guard start, it reports
+the error. If the duplicate finishes between that start and the failure, sync treats the push as
+displaced. A guard installed before sync can throw before sync sees the start at all. In that case
+a same-tick duplicate can suppress `onError` even if the duplicate started first.
 
 Sync waits for observed guards that could redirect over recovery. A guard that never finishes can delay
-both rollback and the error report until the next state move or successful user navigation. That move
+both rollback and the error report until the next state move or a new click that changes the URL. That move
 releases the pending notification exactly once and supersedes the earlier rollback. A click can itself
 redirect or change only the query while the projected page stays the same. Sync still applies the final
 URL if state differs. A redirect from a guard already waiting when the error occurred cannot take the
-place of a new click.
+place of a new click. For example, an earlier click can redirect to `/login` after `/c` fails. While
+another guard hangs, the URL can show `/login` and the state can still show `c`. A fresh click through
+a redirect to `/x` releases the report and brings the state to `x`.
 
 Call `takeOver()` synchronously inside `onError(error, takeOver)` before starting a recovery navigation.
 Otherwise sync reconciles against the visible route. A state change made inside a router error hook

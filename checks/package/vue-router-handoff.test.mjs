@@ -18,16 +18,28 @@ function mount(t, sys, source) {
   })
   return scope.run(() => app.runWithContext(() => useState(source)))
 }
-async function setup(t, { openInHook = false, recover = true } = {}) {
+async function setup(t, { openInHook = false, recovery = 'navigate', redirectFirst = false } = {}) {
   const sys = system()
   sys.start('page', state()({ data: { id: 'a' }, on: { OPEN: ({ id }) => ({ data: { id } }) } }))
   const page = mount(t, sys, 'page')
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:id', component: {} }] })
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/record', redirect: '/x' },
+      { path: '/:id', component: {} },
+    ],
+  })
   await router.push('/a')
   const sent = [],
     notified = [],
     seen = []
   const open = (id) => page.send({ type: 'OPEN', id })
+  const redirect = (to) => {
+    if (to.path === '/link') return '/x'
+    if (to.path === '/slow') return turn().then(() => '/x')
+    if (to.path === '/also') return '/link'
+  }
+  if (redirectFirst) router.beforeEach(redirect)
   t.after(
     useRouteSync(router, page, {
       readState: (v) => v.data.id,
@@ -39,18 +51,17 @@ async function setup(t, { openInHook = false, recover = true } = {}) {
       },
       onError(e, takeOver) {
         notified.push(e.message)
-        if (!recover) return
+        if (recovery === 'automatic') return
         takeOver()
-        void router.replace('/safe')
+        if (recovery === 'navigate') void router.replace('/safe')
       },
     }),
   )
+  if (!redirectFirst) router.beforeEach(redirect)
   const gates = Object.fromEntries(['b', 'c', 'd', 'k'].map((id) => [id, Promise.withResolvers()]))
   router.beforeEach((to) => {
     seen.push(to.params.id)
     if ('click' in to.query) return gates.d.promise
-    if (to.path === '/link') return '/x'
-    if (to.path === '/also') return '/link'
     if (to.path === '/missing') return { name: 'unknown-route' }
     return gates[to.params.id]?.promise
   })
@@ -137,49 +148,71 @@ test('an external click already displaced the rejection when the next state arri
   assert.deepEqual(await s.result(), { page: 'x', path: '/x', sent: [], notified: [] })
 })
 
-for (const pending of ['state push', 'outside click', 'invalid external redirect']) {
-  for (const path of ['/x', '/link', '/also', '/a?tab=new']) {
-    // holds: package.vue-router-sync
-    test('user click to ' + path + ' while error recovery waits for ' + pending, async (t) => {
-      const s = await setup(t, { recover: false })
-      let previous
-      const sent = []
-      if (pending === 'state push') await s.move('b')
-      else {
-        if (pending === 'outside click') {
-          previous = s.router.push('/b')
-          await turn()
-        } else {
-          // Production Vue Router omits the human-readable message.
-          await assert.rejects(
-            s.router.push('/missing'),
-            (error) => isNavigationFailure(error) && error.location?.name === 'unknown-route',
-          )
-        }
-        for (const id of ['p', 'q']) {
-          await s.router.push('/' + id)
-          sent.push(id)
-        }
+function checkClick(pending, path, redirectFirst, recovery) {
+  const order = redirectFirst ? 'before' : 'after'
+  // holds: package.vue-router-sync
+  test(`${path} while waiting for ${pending}, redirects ${order} sync, ${recovery}`, async (t) => {
+    const s = await setup(t, { redirectFirst, recovery })
+    let previous
+    const sent = []
+    if (pending === 'state push') await s.move('b')
+    else {
+      if (pending === 'outside click') {
+        previous = s.router.push('/b')
+        await turn()
+      } else {
+        // Production Vue Router omits the human-readable message.
+        await assert.rejects(
+          s.router.push('/missing'),
+          (error) => isNavigationFailure(error) && error.location?.name === 'unknown-route',
+        )
       }
-      await s.move('c')
-      s.c.reject(Error('c'))
-      await turn()
-      await turn()
-      assert.equal(await s.router.push(path), undefined)
-      const id = path.startsWith('/a?') ? 'a' : 'x'
-      const expected = { page: id, path: '/' + id, sent: [...sent, id], notified: ['c'] }
-      // Check before resolving b. A guard is allowed to stay pending indefinitely.
-      assert.deepEqual(await s.result(), expected)
-      s.b.resolve(true)
-      await previous
-      assert.deepEqual(await s.result(), expected)
-    })
+      for (const id of ['p', 'q']) {
+        await s.router.push('/' + id)
+        sent.push(id)
+      }
+    }
+    await s.move('c')
+    s.c.reject(Error('c'))
+    await turn()
+    await turn()
+    assert.equal(await s.router.push(path), undefined)
+    const id = path.startsWith('/a?') ? 'a' : 'x'
+    const expected = { page: id, path: '/' + id, sent: [...sent, id], notified: ['c'] }
+    // Check before resolving b. A guard is allowed to stay pending indefinitely.
+    assert.deepEqual(await s.result(), expected)
+    s.b.resolve(true)
+    await previous
+    assert.deepEqual(await s.result(), expected)
+  })
+}
+for (const pending of ['state push', 'outside click', 'invalid external redirect']) {
+  for (const recovery of ['automatic', 'takeOver']) {
+    for (const path of ['/x', '/record', '/a?tab=new']) checkClick(pending, path, false, recovery)
+    for (const path of ['/link', '/slow', '/also']) {
+      for (const first of [false, true]) checkClick(pending, path, first, recovery)
+    }
   }
 }
+// holds: package.vue-router-sync
+test('a redirect from an older click waits for recovery, a fresh redirected click releases it', async (t) => {
+  const s = await setup(t, { recovery: 'takeOver' })
+  await s.move('b')
+  const previous = s.router.push('/d')
+  await turn()
+  await s.move('c')
+  s.c.reject(Error('c'))
+  await turn()
+  s.d.resolve('/login')
+  await previous
+  assert.deepEqual(await s.result(), { page: 'c', path: '/login', sent: [], notified: [] })
+  await s.router.push('/slow')
+  assert.deepEqual(await s.result(), { page: 'x', path: '/x', sent: ['x'], notified: ['c'] })
+})
 for (const when of ['before', 'after']) {
   // holds: package.vue-router-sync
   test('duplicate observed ' + when + ' the failing push reaches sync', async (t) => {
-    const s = await setup(t, { recover: false })
+    const s = await setup(t, { recovery: 'automatic' })
     const sent = s.open('c')
     if (when === 'after') await turn()
     assert.equal((await s.router.push('/a')).type, 16)
