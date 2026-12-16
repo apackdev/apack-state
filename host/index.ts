@@ -651,9 +651,10 @@ export const host = (ports: Ports): Host => {
   const deliveries = new Map<string, Delivered>()
   /** The same for each piece of work an answer launched, by the work, until it has settled. */
   const working = new Map<number, Delivered>()
+  type BatchReceipt = { readonly ref: string; readonly delivery: Delivery }
   /** What waits for the step an input begins to leave, by the input, until it is taken. */
   type SendWaiter = {
-    readonly receipt?: { readonly ref: string; readonly delivery: Delivery }
+    readonly receipt?: BatchReceipt
     readonly resolve: (outputs?: readonly Output[]) => void
     readonly reject: (error: unknown) => void
   }
@@ -1384,7 +1385,7 @@ export const host = (ports: Ports): Host => {
     }
     // Track requested receipts only for the duration of one gate flush. Subscriber
     // inputs run in later turns, even if their promises settle together.
-    let receipts: Map<string, Delivery> | undefined
+    let receipts: BatchReceipt[] | undefined
     for (const output of stepped.outputs) {
       switch (output.kind) {
         case 'go': {
@@ -1400,19 +1401,13 @@ export const host = (ports: Ports): Host => {
             safe('log', () => outside.log?.(step, tie))
           }
           for (const one of output.outputs) {
-            if (receipts && one.kind === 'publish') {
-              for (const ref of one.changed) {
-                const prior = receipts.get(ref)
-                if (prior) prior.followed = true
-              }
-            }
             watch.leaves?.(one, output.commit)
             act(one, step?.number ?? 0)
           }
           const receipt = leftStep?.waiter?.receipt
           if (receipt && stepped.outputs.length > 1) {
-            receipts ??= new Map()
-            receipts.set(receipt.ref, receipt.delivery)
+            receipts ??= []
+            receipts.push(receipt)
           }
           // The gate lets steps go and drops them in the order they were given to it
           released(leftStep?.waiter, output.outputs)
@@ -1435,6 +1430,9 @@ export const host = (ports: Ports): Host => {
           if (closed === undefined) shut('lost', loss, lossReason(input))
           break
       }
+    }
+    if (receipts) {
+      for (const { ref, delivery } of receipts) delivery.batchEnd = same(ref, kernel.read(shown, ref))
     }
     // What was held up to here has left, and with it any answer to an ask given up by then
     if (input.kind === 'durable') {

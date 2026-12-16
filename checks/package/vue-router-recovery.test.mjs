@@ -622,10 +622,11 @@ for (const old of ['allow', 'abort', 'throw', 'same error']) {
 }
 
 const listPage = state()({
-  data: { id: 'a' },
+  data: { id: 'a', revision: 0 },
   on: {
     OPEN: (e) => ({ data: { id: e.id } }),
     ROUTE: (e) => ({ data: { id: e.id === 'norm' ? 'list' : e.id } }),
+    EDIT: (_, { data }) => ({ data: { revision: data.revision + 1 } }),
   },
 })
 
@@ -680,7 +681,7 @@ test('a later move in the same watermark flush gets its own recovery, including 
   }
 })
 
-for (const timing of ['direct', 'alternating']) {
+for (const timing of ['direct', 'alternating', 'alternating with edit']) {
   for (const limit of [1, 16]) {
     // holds: package.vue-router-sync
     test(timing + ' subscriber recovery stays bounded for ' + limit + ' blocked moves', async (t) => {
@@ -689,7 +690,7 @@ for (const timing of ['direct', 'alternating']) {
       const sys = timing === 'direct' ? system() : system({ store })
       t.after(() => sys.close())
       const h = sys.start('page', listPage)
-      if (timing === 'alternating') {
+      if (timing !== 'direct') {
         flush()
         let requests = 0
         // Delay the route event, then publish the subscriber's competing
@@ -702,9 +703,24 @@ for (const timing of ['direct', 'alternating']) {
       const bound = mount(t, sys)
       let attempts = 0
       router.beforeEach((to) => to.path !== '/private')
-      t.after(useRouteSync(router, bound, pages))
+      const edit = timing === 'alternating with edit'
+      t.after(
+        useRouteSync(
+          router,
+          {
+            state: bound.state,
+            send(event) {
+              const sent = bound.send(event)
+              if (edit) void bound.send({ type: 'EDIT' })
+              return sent
+            },
+          },
+          pages,
+        ),
+      )
       sys.subscribe(() => {
-        if (sys.read(h).data.id === 'list' && attempts < limit) {
+        const { id, revision } = sys.read(h).data
+        if (id === 'list' && (!edit || revision > attempts) && attempts < limit) {
           attempts++
           void bound.send({ type: 'OPEN', id: 'private' })
         }
@@ -808,7 +824,7 @@ test('real router interleavings respect pending replacements and reconcile when 
   const ids = ['a', 'b', 'c', 'slow', 'block', 'redirect', 'throw']
   // Keep throw-then-redirect, duplicate-during-correction, overlapping redirects
   // and an obsolete guard from before the pending push (2746).
-  const seeds = [3209, 3697, 1854, 2746, ...Array.from({ length: 512 }, (_, i) => i + 1)]
+  const seeds = [3209, 3697, 1854, 2746, 16135, ...Array.from({ length: 512 }, (_, i) => i + 1)]
   const run = async (early, seed) => {
     const random = seeded(seed)
     const router = await real('/start', '/a')

@@ -658,6 +658,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
       return sendRun(system, { ref }, unwrapped, run, delivery).then(() => {
         const receipt = delivery.published
         if (!receipt?.value) return
+        if (delivery.batchEnd) delivery.batchEnd = views.get(delivery.batchEnd)
         const value = views.get(receipt.value)
         if (value) delivery.published = { ...receipt, value }
         else delete delivery.published

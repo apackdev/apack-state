@@ -373,15 +373,14 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
                   // No push claimed this observed guard. An external replacement
                   // finished out of order. Other live guards must still settle.
                   settled = true
-                  wake?.()
                 }
               }
               // All failures may have been claimed by our pushes. With no
               // outstanding work, reconcile without discarding a pending error.
-              if (pushing === 0 && !token.navigating) {
-                settled = true
-                wake?.()
-              }
+              if (pushing === 0 && !token.navigating) settled = true
+              // An unrelated older push may still be waiting when the last
+              // relevant guard finishes. Recheck the wait condition in either case.
+              wake?.()
             })
           }
           const seen = token.failures.get(failure) ?? { current: 0, obsolete: 0, tracked, observed: latest }
@@ -511,8 +510,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     beforeRaw: unknown,
     policy: ApplyPolicy,
     sentRaw: unknown,
-    delivery: Delivery['published'],
-    followed: boolean,
+    { published: delivery, batchEnd }: Delivery,
   ): void => {
     const afterValue = bound.state.value
     const afterRaw = toRaw(afterValue)
@@ -540,7 +538,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
           moved = !same(after, applied)
         }
         if (delivery && !moved && (!delivery.changed || Object.is(committed, beforeRaw))) return
-        if (moved && followed) {
+        if (moved && batchEnd !== undefined && Object.is(batchEnd, afterRaw)) {
           // Another move already held behind this event starts a fresh recovery.
           void syncToRouter(after, mode?.(after, routeSlice, afterValue) === 'replace')
         } else if (policy !== 'apply-no-normalize') {
@@ -596,8 +594,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       return fail(error)
     }
     const sentRaw = pendingSend === token && policy === 'apply-no-normalize' ? toRaw(bound.state.value) : undefined
-    const finish = () =>
-      settle(() => finishRouteSend(next, beforeRaw, policy, sentRaw, delivery.published, !!delivery.followed))
+    const finish = () => settle(() => finishRouteSend(next, beforeRaw, policy, sentRaw, delivery))
     if (isPromiseLike(sent)) {
       void sent.then(finish, fail)
       return

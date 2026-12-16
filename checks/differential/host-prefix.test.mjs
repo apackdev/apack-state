@@ -199,6 +199,37 @@ for (const [name, kernel] of [
     equal([store.durable(), h.read('s').data.n, store.crash().rows.get('n')], [2, 2, 2])
   })
 
+  test(`${name}: each delivery keeps its own snapshot and the final snapshot of its flush`, async () => {
+    const { store, clock } = fixture()
+    const h = host({ kernel, clock, store: { ...store, sync() {} } })
+    h.start(
+      's',
+      define({
+        data: { n: 0 },
+        on: {
+          SET: ({ n }) => {
+            store.put('n', n)
+            return { data: { n } }
+          },
+          NOOP: () => {},
+        },
+      }),
+    )
+    const first = {},
+      second = {}
+    const sends = [
+      h.send('s', { type: 'SET', n: 1 }, undefined, undefined, first),
+      h.send('s', { type: 'NOOP' }, undefined, undefined, second),
+      h.send('s', { type: 'SET', n: 2 }),
+    ]
+    store.sync()
+    await Promise.all(sends)
+    for (const receipt of [first, second]) {
+      equal(receipt.published.value.data.n, 1)
+      equal(receipt.batchEnd, h.read('s'))
+    }
+  })
+
   test(`${name}: a grouped flush may confirm writes beyond the requested target`, async () => {
     const { store, clock } = fixture()
     const calls = []
