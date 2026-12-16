@@ -36,7 +36,7 @@ import {
   type Unwritten,
 } from './from.ts'
 import type { PlainDeclared } from './plain.ts'
-import type { Givable, Read } from './read.ts'
+import type { Givable, PrepareArgs, Read, WorkInput } from './read.ts'
 import type { Refused, Unshadowed } from './shadow.ts'
 
 export type { Read } from './read.ts'
@@ -1106,9 +1106,6 @@ export interface BuiltFor<Kind extends string, Against> extends Built<Kind> {
  */
 type Handed<In> = In extends Forwarded | Answered | Refusal ? never : In
 
-// Returning the original frozen arguments passes their declared type to work as for a direct answer.
-type WorkInput<Q, In> = SeenIn<[Handed<In>], [Read<ArgsOf<Q>>]> extends true ? ArgsOf<Q> : Handed<In>
-
 interface Phases<
   R,
   H extends string,
@@ -1123,7 +1120,7 @@ interface Phases<
   /** A step: it may refuse, answer at once, forward instead, or say what the work is given and change its state. */
   readonly prepare: (
     this: void,
-    args: Read<ArgsOf<Q>>,
+    args: PrepareArgs<ArgsOf<Q>>,
     scope: AnswerScope<R, H, E, I, Q, K>,
   ) =>
     | Settled<Handed<In>>
@@ -1132,7 +1129,7 @@ interface Phases<
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
   /** The input is frozen. Work reports progress to whoever asked. */
-  readonly work: Work<WorkInput<Q, In>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<WorkInput<Handed<In>>, Out, ProgressOf<Q>, NetOf<R>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
@@ -1178,7 +1175,7 @@ interface PhasesNoDone<
   /** A step: it may refuse, answer at once, forward instead, or say what the work is given and change its state. */
   readonly prepare: (
     this: void,
-    args: Read<ArgsOf<Q>>,
+    args: PrepareArgs<ArgsOf<Q>>,
     scope: AnswerScope<R, H, E, I, Q, K>,
   ) =>
     | Settled<Handed<In>>
@@ -1187,7 +1184,7 @@ interface PhasesNoDone<
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
   /** The input is frozen. Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
-  readonly work: Work<WorkInput<Q, In>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<WorkInput<Handed<In>>, Out, ProgressOf<Q>, NetOf<R>>
   readonly done?: undefined
 }
 
@@ -1234,7 +1231,7 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
   ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   <
     K extends keyof A & string,
-    In = Read<ArgsOf<A[NoInfer<K>]>>,
+    In = PrepareArgs<ArgsOf<A[NoInfer<K>]>>,
     const Out extends Answer<A[NoInfer<K>]> = Answer<A[NoInfer<K>]>,
   >(
     phases: PhasesNoDone<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, AnswerPromise<Out>>,
@@ -1248,13 +1245,13 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
     phases: DirectPhasesNoDone<R, A[NoInfer<K>], Out>,
   ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   /** Key-less two-phase answer with `prepare` and without `done`: `work`'s value is the answer. */
-  <K extends keyof A & string, In = Read<ArgsOf<A[NoInfer<K>]>>, const Out = Answer<A[NoInfer<K>]>>(
+  <K extends keyof A & string, In = PrepareArgs<ArgsOf<A[NoInfer<K>]>>, const Out = Answer<A[NoInfer<K>]>>(
     phases: PhasesNoDone<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, Out>,
   ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   /** Key-less two-phase answer with `prepare` and `done`. */
   <
     K extends keyof A & string,
-    In = Read<ArgsOf<A[NoInfer<K>]>>,
+    In = PrepareArgs<ArgsOf<A[NoInfer<K>]>>,
     Out = unknown,
     Res extends Ends<R, H, A[NoInfer<K>]> = Ends<R, H, A[NoInfer<K>]>,
   >(

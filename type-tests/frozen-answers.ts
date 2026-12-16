@@ -129,3 +129,54 @@ export function genericSaving<T>(save: (value: T) => number) {
     answers: (answer) => ({ SAVE: answer({ work: (value) => save(value) }) }),
   })
 }
+
+declare function many(ids: number[]): number
+type Save = { args: Row; answer: number }
+type Lists = { ids: number[]; fixed: readonly number[] }
+type Both = { args: Lists; answer: number }
+export const preparedRows = state<{}, never, { COPY: Save; EDIT: Save }>()({
+  answers: (answer) => ({
+    COPY: answer({ prepare: (row) => ({ ...row }), work: (row) => saveRow(row) }),
+    EDIT: answer({
+      prepare: (row) => ({ ...row, id: row.id.trim() }),
+      work: (row) => saveRow(row),
+      done: (_, { input }) => {
+        // @ts-expect-error The step still sees the frozen list.
+        input.tags.sort()
+        return input.tags.length
+      },
+    }),
+  }),
+})
+
+export const preparedLists = state<{}, never, { LIST: Both; PICK: Both; FIXED: Both; AS_LIST: Both; AS_ROW: Both }>()({
+  answers: (answer) => ({
+    LIST: answer({ prepare: ({ ids }) => ids, work: (ids) => many(ids) }),
+    PICK: answer({ prepare: ({ ids }) => ({ ids }), work: ({ ids }) => many(ids) }),
+    FIXED: answer({
+      prepare: (args) => {
+        // @ts-expect-error The step cannot mutate even a writable argument.
+        args.ids.sort()
+        return args.fixed
+      },
+      // @ts-expect-error The original declaration is readonly.
+      work: (ids) => many(ids),
+    }),
+    AS_LIST: answer({
+      prepare: (args): readonly number[] => args.ids,
+      // @ts-expect-error An explicit readonly return type wins.
+      work: (ids) => many(ids),
+    }),
+    AS_ROW: answer({
+      prepare: (args): { readonly ids: readonly number[]; readonly fixed: readonly number[] } => args,
+      // @ts-expect-error Even a whole record shaped like the frozen arguments can declare a readonly list.
+      work: (args) => many(args.ids),
+    }),
+  }),
+})
+
+export const optionalLists = state<{}, never, { MAYBE: { args: { ids?: number[] }; answer: number } }>()({
+  answers: (answer) => ({
+    MAYBE: answer({ prepare: ({ ids }) => ids ?? [], work: (ids) => many(ids) }),
+  }),
+})
