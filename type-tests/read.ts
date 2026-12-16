@@ -21,6 +21,33 @@ type ShelfEvent =
 const shelfData: Shelf['data'] = { items: [], count: 0, byId: {}, books: [] }
 const shelf = { data: shelfData, initial: 'open', states: { open: {}, shut: {} } } as const
 
+// Beyond a field, arrays retain their declared shape and their elements are still read through.
+declare const brand: unique symbol
+type NestedLists = {
+  pair: [number, string]
+  rest: readonly [string, ...number[]]
+  tagged: number[] & { readonly [brand]: true }
+  extra: string[] & { source?: string }
+  slot: string[] & { readonly 0?: 'first' }
+  mutable: Book[]
+  fixed: readonly Book[]
+}
+
+// holds: data.read-only-through
+export function nestedLists({ nested }: Read<{ nested: NestedLists }>) {
+  const first: number = nested.pair[0]
+  const name: string = nested.rest[0]
+  const tagged: true = nested.tagged[brand]
+  const source: string | undefined = nested.extra.source
+  const slot: 'first' | undefined = nested.slot[0]
+  nested.mutable.push({ title: name, tags: [] })
+  // @ts-expect-error A declared readonly list stays readonly.
+  nested.fixed.push({ title: name, tags: [] })
+  // @ts-expect-error An element's fields stay readonly even inside a list declared mutable.
+  if (nested.mutable[0]) nested.mutable[0].title = 'changed'
+  return { first, name, tagged, source, slot }
+}
+
 // holds: data.read-only-through
 export const handled = [
   state<Shelf, ShelfEvent>()({
@@ -559,6 +586,7 @@ type Depth17Date = { a: Depth16Date }
 
 // holds: data.plain-values
 export const plainErrorLikeAndRecursive = [
+  (value: Read<{ json: PlainJson }>) => (typeof value.json === 'string' ? value.json.length : 0),
   state<{ data: { contacts: Contact[] } }>()({ data: { contacts: [] } }),
   state<{ data: { note: NamedMessage } }, { type: 'LOG'; note: NamedMessage }>()({
     data: { note: { name: 'a', message: 'b' } },

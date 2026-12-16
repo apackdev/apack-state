@@ -29,11 +29,7 @@ export const frozenAnswers = state<{}, never, Questions>()({
       },
     }),
     PREPARED: answer({
-      prepare: (args) => {
-        // @ts-expect-error The original arguments are already frozen in prepare.
-        args.id++
-        return { ids: [args.id] }
-      },
+      prepare: (args) => ({ ids: [args.id] }),
       work: (input) => count(input),
       done: (_, { args, input }) => {
         // @ts-expect-error The original arguments remain frozen after prepare.
@@ -154,11 +150,7 @@ export const preparedLists = state<{}, never, { LIST: Both; PICK: Both; FIXED: B
     LIST: answer({ prepare: ({ ids }) => ids, work: (ids) => many(ids) }),
     PICK: answer({ prepare: ({ ids }) => ({ ids }), work: ({ ids }) => many(ids) }),
     FIXED: answer({
-      prepare: (args) => {
-        // @ts-expect-error The step cannot mutate even a writable argument.
-        args.ids.sort()
-        return args.fixed
-      },
+      prepare: (args) => args.fixed,
       // @ts-expect-error The original declaration is readonly.
       work: (ids) => many(ids),
     }),
@@ -178,5 +170,34 @@ export const preparedLists = state<{}, never, { LIST: Both; PICK: Both; FIXED: B
 export const optionalLists = state<{}, never, { MAYBE: { args: { ids?: number[] }; answer: number } }>()({
   answers: (answer) => ({
     MAYBE: answer({ prepare: ({ ids }) => ids ?? [], work: (ids) => many(ids) }),
+  }),
+})
+
+// A keyed answer defaults to the declared argument type. Inference must not turn an explicitly
+// readonly return into a mutable list to satisfy that default.
+type ReadonlyRow = { readonly ids: readonly number[] }
+export const explicitReadonly = state<{}, never, { SAVE: Count }>()({
+  answers: (answer) => {
+    answer<'SAVE'>({
+      // @ts-expect-error A readonly result cannot satisfy the default { ids: number[] } input.
+      prepare: (args): ReadonlyRow => args,
+      work: (input) => count(input),
+    })
+    return {
+      SAVE: answer<'SAVE', ReadonlyRow>({
+        prepare: (args): ReadonlyRow => args,
+        work: (input) => count({ ids: [...input.ids] }),
+      }),
+    }
+  },
+})
+
+export const declaredReadonly = state<{}, never, { SAVE: { args: ReadonlyRow; answer: number } }>()({
+  answers: (answer) => ({
+    SAVE: answer<'SAVE'>({
+      prepare: (args) => args,
+      // @ts-expect-error A readonly list declared by the ask stays readonly in work.
+      work: (input) => count(input),
+    }),
   }),
 })

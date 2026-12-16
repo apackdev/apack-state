@@ -728,14 +728,19 @@ for (const [name, kernel] of kernels) {
             },
           }),
           PREPARED: answer({
-            prepare: ({ id }) => ({ ids: [id, 1] }),
+            prepare: (args) => {
+              // prepare can pass arguments to a helper with a mutable signature, but the values stay frozen.
+              throws(() => args.id++, TypeError)
+              throws(() => args.ids.sort(), TypeError)
+              return { ids: [args.id, ...args.ids] }
+            },
             work: first,
           }),
         }),
       }),
     )
     equal(await sys.ask(s, 'DIRECT', { ids: [3, 2] }).outcome, { ok: true, value: 2 })
-    equal(await sys.ask(s, 'PREPARED', { id: 3 }).outcome, { ok: true, value: 1 })
+    equal(await sys.ask(s, 'PREPARED', { id: 3, ids: [2, 1] }).outcome, { ok: true, value: 1 })
     equal(defects, [])
   })
 

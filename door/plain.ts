@@ -7,7 +7,7 @@ type Whole = string | number | bigint | boolean | symbol | null | undefined
 type Bytes = ArrayBufferLike | ArrayBufferView
 
 /** Strict type identity (not structural assignability), so plain records with `name`/`message`/`stack` are not confused with `Error`. */
-type Exact<A, B> = (<V>() => V extends A ? 1 : 2) extends <V>() => V extends B ? 1 : 2 ? true : false
+export type Exact<A, B> = (<V>() => V extends A ? 1 : 2) extends <V>() => V extends B ? 1 : 2 ? true : false
 
 /** Whether `T` is one of `Seen`, by type identity, so recursive plain types stop cleanly without a shallow depth cap. */
 type SeenIn<T, Seen> = [Seen] extends [never]
