@@ -189,3 +189,15 @@ export const lists = state<
     MAYBE: answer({ prepare: (ids) => ids ?? ['a'], work: (ids) => count(ids) }),
   }),
 })
+
+// A recursively nested pair must be readable without expanding it eagerly in done.
+type Pair = string | [Pair, Pair]
+export const readPair = state<{}, never, { SAVE: { args: { id: string; pair: Pair }; answer: number } }>()({
+  answers: (answer) => ({
+    SAVE: answer({
+      prepare: ({ id }) => id,
+      work: async (id) => lookup(id),
+      done: (_, { args }) => (typeof args.pair === 'string' ? args.pair.length : 0),
+    }),
+  }),
+})

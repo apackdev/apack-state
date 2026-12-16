@@ -27,7 +27,7 @@ type NestedLists = {
   pair: [number, string]
   rest: readonly [string, ...number[]]
   tagged: number[] & { readonly [brand]: true }
-  extra: string[] & { source?: string }
+  extra: string[] & { source?: string; info: { name: string } }
   slot: string[] & { readonly 0?: 'first' }
   mutable: Book[]
   fixed: readonly Book[]
@@ -40,6 +40,8 @@ export function nestedLists({ nested }: Read<{ nested: NestedLists }>) {
   const tagged: true = nested.tagged[brand]
   const source: string | undefined = nested.extra.source
   const slot: 'first' | undefined = nested.slot[0]
+  // @ts-expect-error A scalar list can carry additional object data.
+  nested.extra.info.name = name
   nested.mutable.push({ title: name, tags: [] })
   // @ts-expect-error A declared readonly list stays readonly.
   nested.fixed.push({ title: name, tags: [] })
