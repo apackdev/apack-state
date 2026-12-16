@@ -49,13 +49,18 @@ function delayed() {
     },
   }
 }
-function mount(t, sys, name = 'page') {
+function mounted(sys, name = 'page') {
   const app = createApp({ render: () => null })
   const { provide, useState } = vueBinding()
   provide(app, sys)
   const scope = effectScope()
-  t.after(() => scope.stop())
-  return scope.run(() => app.runWithContext(() => useState(name)))
+  const bound = scope.run(() => app.runWithContext(() => useState(name)))
+  return { bound, dispose: () => scope.stop() }
+}
+function mount(t, sys, name) {
+  const { bound, dispose } = mounted(sys, name)
+  t.after(dispose)
+  return bound
 }
 
 const page = state()({
@@ -625,7 +630,7 @@ const listPage = state()({
   data: { id: 'a', revision: 0 },
   on: {
     OPEN: (e) => ({ data: { id: e.id } }),
-    ROUTE: (e) => ({ data: { id: e.id === 'norm' ? 'list' : e.id } }),
+    ROUTE: (e) => ({ data: { id: e.id === 'n' ? 'a' : e.id === 'norm' ? 'list' : e.id } }),
     EDIT: (_, { data }) => ({ data: { revision: data.revision + 1 } }),
   },
 })
@@ -681,61 +686,183 @@ test('a later move in the same watermark flush gets its own recovery, including 
   }
 })
 
-for (const timing of ['direct', 'alternating', 'alternating with edit']) {
-  for (const limit of [1, 16]) {
+for (const timing of ['direct', 'immediate', 'alternating', 'alternating with edit']) {
+  for (const limit of [0, 1, 2, 3, 16]) {
     // holds: package.vue-router-sync
-    test(timing + ' subscriber recovery stays bounded for ' + limit + ' blocked moves', async (t) => {
-      const router = await real('/a')
-      const { store, flush } = delayed()
-      const sys = timing === 'direct' ? system() : system({ store })
-      t.after(() => sys.close())
-      const h = sys.start('page', listPage)
-      if (timing !== 'direct') {
-        flush()
-        let requests = 0
-        // Delay the route event, then publish the subscriber's competing
-        // move in a different flush before the first promise settles.
-        store.sync = () => {
-          if (++requests % 2) queueMicrotask(flush)
-          else flush()
+    test(`${timing} subscriber recovery after ${limit} competing moves`, async (t) => {
+      for (const make of [system, runtime(reference)]) {
+        for (const redirect of [false, true]) {
+          const router = await real('/a')
+          const { store, flush } = delayed()
+          const sys = make({ clock: manualClock(), ...(timing === 'direct' ? {} : { store }) })
+          t.after(() => sys.close())
+          const h = sys.start('page', listPage)
+          if (timing !== 'direct') {
+            flush()
+            let requests = 0
+            store.sync = () => {
+              // Alternate a delayed route event and an immediate subscriber
+              // move so both can publish before the first promise settles.
+              if (timing !== 'immediate' && ++requests % 2) queueMicrotask(flush)
+              else flush()
+            }
+          }
+          const bound = mount(t, sys)
+          const edit = timing === 'alternating with edit'
+          const sends = [],
+            errors = []
+          let attempts = 0
+          router.beforeEach((to) => {
+            if (to.path === '/b') return false
+            if (redirect && to.path === '/a') return '/home'
+          })
+          t.after(
+            useRouteSync(
+              router,
+              {
+                state: bound.state,
+                send(event) {
+                  sends.push(event.id)
+                  const sent = bound.send(event)
+                  if (edit) void bound.send({ type: 'EDIT' })
+                  return sent
+                },
+              },
+              { ...pages, onError: (error) => errors.push(error) },
+            ),
+          )
+          sys.subscribe(() => {
+            const { id, revision } = sys.read(h).data
+            if (id === 'a' && (!edit || revision > attempts) && attempts < limit) {
+              attempts++
+              void bound.send({ type: 'OPEN', id: 'b' })
+            }
+          })
+          await router.push('/n')
+          await turn()
+          await turn()
+          const label = (make === system ? 'core' : 'reference') + (redirect ? ' with redirect' : '')
+          assert.deepEqual(errors, [], label)
+          // A persistent subscriber has a safety cutoff well beyond the four
+          // allowed sends. A final redirect can legitimately take a fifth send.
+          if (limit === 16) {
+            assert.deepEqual([attempts, sends], [4, ['n', 'n', 'n', 'n']], label)
+          } else {
+            const id = redirect ? 'home' : 'a'
+            assert.equal(attempts, limit, label)
+            assert.deepEqual([bound.state.value.data.id, router.currentRoute.value.path], [id, '/' + id], label)
+            const expected = Array(limit + 1).fill('n')
+            if (redirect) expected.push('home')
+            assert.deepEqual(sends, expected, label)
+          }
         }
       }
-      const bound = mount(t, sys)
-      let attempts = 0
-      router.beforeEach((to) => to.path !== '/private')
-      const edit = timing === 'alternating with edit'
-      t.after(
-        useRouteSync(
-          router,
-          {
-            state: bound.state,
-            send(event) {
-              const sent = bound.send(event)
-              if (edit) void bound.send({ type: 'EDIT' })
-              return sent
-            },
-          },
-          pages,
-        ),
-      )
-      sys.subscribe(() => {
-        const { id, revision } = sys.read(h).data
-        if (id === 'list' && (!edit || revision > attempts) && attempts < limit) {
-          attempts++
-          void bound.send({ type: 'OPEN', id: 'private' })
-        }
-      })
-      await router.push('/norm')
-      await turn()
-      await turn()
-      assert.ok(attempts > 0 && attempts <= 4, 'corrections: ' + attempts)
-      if (limit === 1) assert.deepEqual([bound.state.value.data.id, router.currentRoute.value.path], ['list', '/list'])
     })
   }
 }
 
 // holds: package.vue-router-sync
-test('seeded guards on both sides of sync reconcile across delayed store confirmations', async (t) => {
+test('seeded limited subscribers reconcile through delayed confirmations and guards on both sides', async (t) => {
+  // Seed 6 used to strand the URL on /norm after a blocked move and an early throw.
+  const counts = { converged: 0, exhausted: 0, unreachable: 0 }
+  for (let seed = 1; seed <= 128; seed++) {
+    const random = seeded(seed)
+    const moves = Array.from({ length: random.int(5) }, () => random.pick(['block', 'early', 'late']))
+    const target = random.pick(['open', 'redirect', 'unreachable'])
+    const label = 'seed ' + seed + ' ' + moves.join(',') + ' -> ' + target
+    const router = await real('/a')
+    const clock = manualClock()
+    const { store, flush } = delayed()
+    const sys = system({ store, clock })
+    sys.start('page', listPage)
+    flush()
+    let immediate = false
+    store.sync = () => {
+      // Route writes take 2–8 ms. A subscriber competes in that turn,
+      // before the route send settles.
+      if (immediate) {
+        immediate = false
+        flush()
+      } else clock.after(2 + random.int(7), flush)
+    }
+    const { bound, dispose } = mounted(sys)
+    const sends = [],
+      attempts = [],
+      failures = [],
+      errors = []
+    let targetBlocked = false
+    const fail = () => {
+      const error = new Error('guard ' + failures.length)
+      failures.push(error)
+      throw error
+    }
+    router.beforeEach((to) => {
+      const id = to.params.id
+      if (id === 'list' && target === 'unreachable') {
+        targetBlocked = true
+        return false
+      }
+      if (id === 'list' && target === 'redirect') return '/home'
+      if (id === 'early' || id === 'late' || id === 'block') attempts.push(id)
+      if (id === 'early') fail()
+    })
+    const stop = useRouteSync(router, bound, {
+      ...pages,
+      toEvent(id) {
+        sends.push(id)
+        return pages.toEvent(id)
+      },
+      onError: (error) => errors.push(error),
+    })
+    router.beforeEach((to) => {
+      if (to.path === '/late') fail()
+      if (to.path === '/block') return false
+    })
+    let moved = 0
+    sys.subscribe(() => {
+      if (bound.state.value.data.id !== 'list' || moved >= moves.length) return
+      immediate = true
+      void bound.send({ type: 'OPEN', id: moves[moved++] })
+    })
+    try {
+      await router.push('/norm')
+      for (let i = 0; i < 12; i++) {
+        await turn()
+        clock.advance(8)
+      }
+      assert.equal(store.committed(), store.durable(), label)
+      assert.deepEqual(attempts, moves, label)
+      assert.equal(failures.length, moves.filter((id) => id !== 'block').length, label)
+      assert.equal(errors.length, failures.length, label)
+      for (const [i, error] of errors.entries()) assert.equal(error, failures[i], label)
+      const result = [bound.state.value.data.id, router.currentRoute.value.params.id]
+      if (moves.length === 4) {
+        assert.deepEqual(sends, ['norm', 'norm', 'norm', 'norm'], label)
+        assert.deepEqual(result, [moves[3], 'norm'], label)
+        counts.exhausted++
+      } else if (target === 'unreachable') {
+        assert.ok(targetBlocked, label)
+        assert.deepEqual(result, ['list', 'norm'], label)
+        counts.unreachable++
+      } else {
+        const id = target === 'redirect' ? 'home' : 'list'
+        assert.deepEqual(result, [id, id], label)
+        counts.converged++
+      }
+    } finally {
+      stop()
+      dispose()
+      sys.close()
+    }
+  }
+  t.diagnostic(
+    `Subscriber schedules: ${counts.converged} converged, ${counts.exhausted} exhausted, ${counts.unreachable} unreachable`,
+  )
+  for (const count of Object.values(counts)) assert.ok(count > 0)
+})
+
+// holds: package.vue-router-sync
+test('seeded guards on both sides of sync reconcile across delayed store confirmations', async () => {
   // Keep later moves during a retry, a cancelled normalization and multiple
   // overlapping confirmations from longer runs.
   const seeds = [829, 1566, 3510, ...Array.from({ length: 128 }, (_, i) => i + 1)]
@@ -750,7 +877,7 @@ test('seeded guards on both sides of sync reconcile across delayed store confirm
     store.sync = () => {
       clock.after(2 + random.int(7), flush)
     }
-    const bound = mount(t, sys)
+    const { bound, dispose } = mounted(sys)
     const errors = [],
       failures = [],
       trace = []
@@ -814,6 +941,7 @@ test('seeded guards on both sides of sync reconcile across delayed store confirm
       assert.equal(bound.state.value.data.id, router.currentRoute.value.params.id, label)
     } finally {
       stop()
+      dispose()
       sys.close()
     }
   }

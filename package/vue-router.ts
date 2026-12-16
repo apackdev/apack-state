@@ -67,7 +67,11 @@ export interface RouteSyncSpec<V, E, Slice, Route, To> {
   readonly onError?: (this: void, error: unknown, takeOver: () => void) => void
 }
 
-type ApplyPolicy = 'apply' | 'apply-moved' | 'apply-no-normalize' | 'apply-once'
+// Each competing subscriber move consumes one of the four route sends in a
+// recovery. If the subscriber stops, the stable result can still normalize
+// the URL and accept a redirect from that normalization.
+const afterMove = { apply: 1, 1: 2, 2: 3, 3: 'stop' } as const
+type ApplyPolicy = keyof typeof afterMove | 'apply-no-normalize' | 'apply-once'
 type AbortPolicy = ApplyPolicy | 'stop'
 
 const isPlain = (value: unknown): value is Record<string, unknown> => {
@@ -542,13 +546,11 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
           // Another move already held behind this event starts a fresh recovery.
           void syncToRouter(after, mode?.(after, routeSlice, afterValue) === 'replace')
         } else if (policy !== 'apply-no-normalize') {
-          // A synchronous subscriber can move again on every publication.
-          // Give its first move one fresh correction, then only spend retries.
-          const retry = moved && policy === 'apply' ? 'apply-moved' : 'apply-no-normalize'
+          const retry = policy === 'apply-once' ? 'stop' : moved ? afterMove[policy] : 'apply-no-normalize'
           void syncToRouter(
             after,
             (mode?.(after, routeSlice, afterValue) ?? (moved ? 'push' : 'replace')) === 'replace',
-            policy === 'apply-once' ? 'stop' : retry,
+            retry,
           )
         } else if (delivery ? moved : !Object.is(committed, afterRaw) && !same(after, prevStateSlice)) {
           // A later commit overtook our correction. Allow one navigation
