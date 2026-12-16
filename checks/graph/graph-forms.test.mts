@@ -408,6 +408,7 @@ class Field {
   static set = (() => this.net = Object.assign({}, this.net, { state }))()
 }
 const Alias = Expression
+const Holder = { Block, Expression }
 class Inherited extends Expression {}
 class Stable {
   static net = net
@@ -416,14 +417,14 @@ class Stable {
   net = net
   replace() { this.net = Object.assign({}, this.net, { state }) }
 }
-${['Block', 'Method', 'Field', 'Expression', 'Alias', 'Inherited', 'Stable']
+${['Block', 'Method', 'Field', 'Expression', 'Alias', 'Inherited', 'Holder.Block', 'Holder.Expression', 'Stable']
   .map(
     (name) =>
-      `export const from${name} = ${name}.net.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => { tell('target', { type: 'X' }) } } })`,
+      `export const from${name.replace('.', '')} = ${name}.net.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => { tell('target', { type: 'X' }) } } })`,
   )
   .join('\n')}`
       const senders = compiled(source, beside)
-      strictEqual(senders.length, 7)
+      strictEqual(senders.length, 9)
       for (const sender of senders.slice(0, -1)) unresolved(sender)
       strictEqual(senders.at(-1)!.complete, true)
       deepStrictEqual(edges(senders.at(-1)!), ['tell peer target X'])
@@ -434,6 +435,8 @@ ${['Block', 'Method', 'Field', 'Expression', 'Alias', 'Inherited', 'Stable']
         fromExpression: [],
         fromAlias: [],
         fromInherited: [],
+        fromHolderBlock: [],
+        fromHolderExpression: [],
         fromStable: ['target'],
       })
     },

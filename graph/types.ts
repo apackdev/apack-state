@@ -1092,31 +1092,44 @@ export const peersOf = (
     }
     const sym = checker.getSymbolAtLocation(declName)
     if (!sym) return false
-    // A static block, initializer or method can replace the field through `this`. Match the
-    // declaration, so a constructor alias or inherited field counts but an instance field does not.
-    const first = netPath[0]
-    const field =
-      first === undefined
-        ? undefined
-        : checker.getTypeOfSymbolAtLocation(sym, declName).getProperty(first)?.valueDeclaration
-    const refersToField = (n: TS.Node): boolean =>
-      n.kind === ts.SyntaxKind.ThisKeyword &&
-      first !== undefined &&
-      field !== undefined &&
-      ts.isPropertyDeclaration(field) &&
-      checker.getTypeAtLocation(n).getProperty(first)?.valueDeclaration === field
+    // A static block, initializer or method can replace a field through this, even on a class
+    // reached via a container. Match the field declaration, not just its name or receiver text.
+    const fields: { field: TS.PropertyDeclaration; path: readonly string[] }[] = []
+    if (netPath.length) {
+      let type = checker.getTypeOfSymbolAtLocation(sym, declName)
+      for (const [i, key] of netPath.entries()) {
+        const prop = checker.getNonNullableType(type).getProperty(key)
+        if (!prop) break
+        const field = prop.valueDeclaration
+        if (field && ts.isPropertyDeclaration(field)) fields.push({ field, path: netPath.slice(i) })
+        if (i + 1 < netPath.length) type = checker.getTypeOfSymbolAtLocation(prop, declName)
+      }
+    }
+    const pathAt = (n: TS.Node): readonly string[] | undefined => {
+      if (ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) return netPath
+      if (n.kind !== ts.SyntaxKind.ThisKeyword || !fields.length) return undefined
+      const access = outerUse(n).parent
+      const key =
+        ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access) ? accessKey(access) : undefined
+      const receiver = checker.getTypeAtLocation(n)
+      return fields.find(
+        ({ field, path }) =>
+          (key === undefined || key === path[0]) && receiver.getProperty(path[0]!)?.valueDeclaration === field,
+      )?.path
+    }
     seen.add(decl)
     try {
       let ok = true
       const visit = (n: TS.Node): void => {
         if (!ok) return
-        if ((ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) || refersToField(n)) {
+        const path = pathAt(n)
+        if (path) {
           // A shorthand export leaves the binding intact.
           if (ts.isExportSpecifier(n.parent)) return
           // Follow a nested net to the actual value being used. A read of n.box may be a write
           // to the net, as in Object.assign(n.box, ...), or let an alias escape.
           let top = outerUse(n)
-          for (const expected of netPath) {
+          for (const expected of path) {
             const access = top.parent
             if (
               !(ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) ||
@@ -1203,7 +1216,7 @@ export const peersOf = (
       const scope = ts.isParameter(decl) ? decl.parent : decl.getSourceFile()
       visit(scope)
       // An alias or subclass may import the field from another module.
-      if (field && ts.isPropertyDeclaration(field) && field.getSourceFile() !== scope) visit(field.parent)
+      for (const { field } of fields) if (field.getSourceFile() !== scope) visit(field.parent)
       return ok
     } finally {
       seen.delete(decl)
