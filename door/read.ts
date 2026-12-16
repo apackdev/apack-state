@@ -45,3 +45,27 @@ type Inside<T> = T extends unknown
 
 /** What a field may be given: its own type, or that read from somewhere it cannot be written. */
 export type Givable<D> = { readonly [K in keyof D]: D[K] | Read<D[K]> }
+
+// Only lists made readonly by prepare's view should regain their declared type in work.
+// The optional key follows a list through destructuring and spread. A declared readonly
+// list (including an explicit prepare return annotation) has no such key.
+declare const ORIGINAL: unique symbol
+type PreparedField<T> = T extends unknown[] ? Held<T> & { readonly [ORIGINAL]?: T } : Held<T>
+export type PrepareArgs<T> = T extends unknown
+  ? Left<T> extends true
+    ? T
+    : T extends unknown[]
+      ? Read<T> & { readonly [ORIGINAL]?: T }
+      : { readonly [K in keyof T]: PreparedField<T[K]> }
+  : never
+
+type WorkFields<T> = { [K in keyof T]: WorkInput<T[K]> }
+export type WorkInput<T> = T extends unknown
+  ? Left<T> extends true
+    ? T
+    : T extends readonly unknown[]
+      ? typeof ORIGINAL extends keyof T
+        ? NonNullable<T[typeof ORIGINAL]>
+        : WorkFields<T>
+      : WorkFields<T>
+  : never
