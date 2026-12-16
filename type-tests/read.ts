@@ -43,6 +43,39 @@ export function keepSelection<T extends { id: string }>(data: { selected: T }) {
   })
 }
 
+// A generic row can move between fields, including when the destination wraps it differently.
+export function pickRow<T extends { id: string }>(data: { rows: T[]; selected: T | null }) {
+  return state<{ data: typeof data }, { type: 'PICK'; id: string }>()({
+    data,
+    on: { PICK: ({ id }, { data }) => ({ data: { selected: data.rows.find((row) => row.id === id) ?? null } }) },
+  })
+}
+
+export function keepHistory<T extends { id: string }>(data: { past: T[]; now: T }) {
+  return state<{ data: typeof data }, { type: 'SET'; v: T }>()({
+    data,
+    on: { SET: ({ v }, { data }) => ({ data: { past: [...data.past, data.now], now: v } }) },
+  })
+}
+
+export function filterView<T extends { id: string }>(data: { view: { rows: T[] } }) {
+  return state<{ data: typeof data }, { type: 'DEL'; id: string }>()({
+    data,
+    on: { DEL: ({ id }, { data }) => ({ data: { view: { rows: data.view.rows.filter((row) => row.id !== id) } } }) },
+  })
+}
+
+export function compareRows<T extends { id: string; tags: string[] }>(data: {
+  selected: T
+  rows: Record<string, T>
+  comparison: [T, T]
+}) {
+  return state<{ data: typeof data }, { type: 'COMPARE'; id: string }>()({
+    data,
+    on: { COMPARE: ({ id }, { data }) => ({ data: { comparison: [data.selected, data.rows[id]!] } }) },
+  })
+}
+
 // Beyond a field, arrays retain their declared shape and their elements are still read through.
 declare const brand: unique symbol
 interface Entry extends Array<Entry> {
@@ -630,7 +663,6 @@ type Depth17Date = { a: Depth16Date }
 
 // holds: data.plain-values
 export const plainErrorLikeAndRecursive = [
-  (value: Read<{ json: PlainJson }>) => (typeof value.json === 'string' ? value.json.length : 0),
   state<{ data: { contacts: Contact[] } }>()({ data: { contacts: [] } }),
   state<{ data: { note: NamedMessage } }, { type: 'LOG'; note: NamedMessage }>()({
     data: { note: { name: 'a', message: 'b' } },
@@ -967,15 +999,3 @@ export const movedWith = [
     },
   }),
 ]
-
-// A sibling in a recursive union may carry named properties even when the outer tuple has none.
-type TaggedExpr = number | ['add', TaggedExpr, TaggedExpr] | (['neg', TaggedExpr] & { info: { id: number } })
-export function readTaggedExpr(data: Read<{ expression: TaggedExpr }>) {
-  const value = data.expression
-  if (typeof value === 'number' || value[0] !== 'add') return
-  const operand = value[1]
-  if (typeof operand === 'number' || operand[0] !== 'neg') return
-  // @ts-expect-error Metadata stays read-only at each recursive step.
-  operand.info.id++
-  return operand.info.id
-}

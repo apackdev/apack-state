@@ -218,8 +218,8 @@ export const readExpr = state<{}, never, { SAVE: { args: { v: Expr }; answer: nu
   }),
 })
 
-// Unlike a scalar expression, a tuple that reaches an object must protect its fields.
-type Node = { id: number } | ['neg', Node]
+// Recursive inputs preserve explicit readonly fields.
+type Node = { readonly id: number } | ['neg', Node]
 declare function evaluateNode(node: Node): number
 export const readNode = state<{}, never, { SAVE: { args: { v: Node }; answer: number } }>()({
   answers: (answer) => ({
@@ -231,7 +231,7 @@ export const readNode = state<{}, never, { SAVE: { args: { v: Node }; answer: nu
         if ('id' in node) return node.id
         const inner = node[1]
         if ('id' in inner) {
-          // @ts-expect-error An object inside a recursive tuple is read-only.
+          // @ts-expect-error The node declares its id readonly.
           inner.id++
           return inner.id
         }

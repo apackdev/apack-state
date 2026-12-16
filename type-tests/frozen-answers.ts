@@ -1,12 +1,12 @@
-import { defineNet, prepared, state } from '../package/index.ts'
+import { answered, defineNet, prepared, state } from '../package/index.ts'
 
 // An external API can require the declared type even when it only reads the input.
 declare function count(value: { ids: number[] }): number
 
 type Questions = {
-  IMMEDIATE: { args: { ids: number[] }; answer: number }
+  IMMEDIATE: { args: { ids: readonly number[] }; answer: number }
   DIRECT: { args: { ids: number[] }; answer: number }
-  PREPARED: { args: { id: number }; answer: number }
+  PREPARED: { args: { readonly id: number }; answer: number }
   WORK: { args: { ids: number[] }; answer: number }
   PREPARED_WORK: { args: { id: number }; answer: number }
 }
@@ -14,29 +14,21 @@ type Questions = {
 export const frozenAnswers = state<{}, never, Questions>()({
   answers: (answer) => ({
     IMMEDIATE: ({ ids }) => {
-      // @ts-expect-error An immediate answer receives frozen arguments too.
+      // @ts-expect-error The ask declares a readonly list.
       ids.sort()
       return ids.length
     },
     DIRECT: answer({
       work: (input) => count(input),
-      done: (_, { args, input }) => {
-        // @ts-expect-error The same frozen arguments are also in scope as args.
-        args.ids.sort()
-        // @ts-expect-error The kernel froze the arguments before handing them to work.
-        input.ids.sort()
-        return input.ids.length
-      },
+      done: (_, { args, input }) => count(args) + count(input),
     }),
     PREPARED: answer({
       prepare: (args) => ({ ids: [args.id] }),
       work: (input) => count(input),
       done: (_, { args, input }) => {
-        // @ts-expect-error The original arguments remain frozen after prepare.
+        // @ts-expect-error The original argument field is declared readonly.
         args.id++
-        // @ts-expect-error A prepared input is frozen too.
-        input.ids.sort()
-        return input.ids.length
+        return count(input)
       },
     }),
     WORK: answer({
@@ -49,24 +41,25 @@ export const frozenAnswers = state<{}, never, Questions>()({
   }),
 })
 
-// A work result is frozen before done sees it, even when work inferred a tuple from a literal.
-export const frozenResults = state<{}, never, { DIRECT: { answer: number[] }; PREPARED: { answer: number[] } }>()({
+// A readonly result declared by work stays readonly in done, including across an await.
+type ReadonlyAnswer = { answer: readonly number[] }
+export const frozenResults = state<{}, never, { DIRECT: ReadonlyAnswer; PREPARED: ReadonlyAnswer }>()({
   answers: (answer) => ({
     DIRECT: answer({
-      work: async () => [1, 2],
+      work: async (): Promise<readonly number[]> => [1, 2],
       done: (outcome) => {
         if (!outcome.ok) return []
-        // @ts-expect-error A literal tuple cannot be mutated in done.
+        // @ts-expect-error Work declares a readonly result.
         outcome.value.push(2)
         return outcome.value
       },
     }),
     PREPARED: answer({
       prepare: () => 1,
-      work: (id) => [id],
+      work: (id): readonly number[] => [id],
       done: (outcome) => {
         if (!outcome.ok) return []
-        // @ts-expect-error The result of prepared work is frozen too.
+        // @ts-expect-error Prepared work also declares a readonly result.
         outcome.value.push(2)
         return outcome.value
       },
@@ -111,11 +104,7 @@ export const savingCopy = state<{}, never, { SAVE: { args: Row; answer: number }
     SAVE: answer<'SAVE'>({
       prepare: (args) => ({ ...args, tags: [...args.tags] }),
       work: (row) => saveRow(row),
-      done: (_, { input }) => {
-        // @ts-expect-error Returning a copy does not make the step input mutable.
-        input.tags.push('changed')
-        return input.tags.length
-      },
+      done: (_, { input }) => saveRow(input),
     }),
   }),
 })
@@ -136,11 +125,7 @@ export const preparedRows = state<{}, never, { COPY: Save; EDIT: Save }>()({
     EDIT: answer({
       prepare: (row) => ({ ...row, id: row.id.trim() }),
       work: (row) => saveRow(row),
-      done: (_, { input }) => {
-        // @ts-expect-error The step still sees the frozen list.
-        input.tags.sort()
-        return input.tags.length
-      },
+      done: (_, { input }) => saveRow(input),
     }),
   }),
 })
@@ -187,6 +172,11 @@ export const explicitReadonly = state<{}, never, { SAVE: Count }>()({
       SAVE: answer<'SAVE', ReadonlyRow>({
         prepare: (args): ReadonlyRow => args,
         work: (input) => count({ ids: [...input.ids] }),
+        done: (_, { input }) => {
+          // @ts-expect-error The declared prepared input stays readonly.
+          input.ids.sort()
+          return input.ids.length
+        },
       }),
     }
   },
@@ -214,8 +204,6 @@ export const forwardingTags = state<
   answers: (answer) => ({
     NOW: (args, { call, refuse }) => {
       call('save', { tags: args.tags })
-      // @ts-expect-error The caller cannot change the list it passes on.
-      args.tags.push('new')
       // @ts-expect-error A call still checks the input's element type.
       call('save', { tags: [1] })
       // @ts-expect-error A refusal still requires the declared fields.
@@ -238,4 +226,77 @@ export const forwardingTags = state<
       },
     }),
   }),
+})
+
+// A handler can pass the original argument to an outside helper or wrap it in an answer, event or change.
+declare function exportRows(ids: string[]): number
+export const exportState = state<{}, never, { EXPORT: { args: { ids: string[] }; answer: number } }>()({
+  answers: { EXPORT: ({ ids }) => exportRows(ids) },
+})
+
+type Wrapped = { row: Tags }
+type SetRow = { type: 'SET'; row: Tags }
+type StoreRow = { args: Tags; answer: number; refuses: { rejected: Wrapped } }
+export const wrapRow = state<
+  { calls: { save: { single: Wrapped } }; reports: SetRow },
+  SetRow,
+  { SAVE: { args: Tags; answer: Wrapped }; CHECK: StoreRow }
+>()({
+  calls: ({ single }) => ({ save: single({ work: ({ row }) => row.tags.length }) }),
+  answers: {
+    SAVE: (row) => ({ row }),
+    CHECK: (row, { call, refuse, raise, report }) => {
+      raise({ type: 'SET', row })
+      report({ type: 'SET', row })
+      call('save', { row })
+      return refuse('rejected', 'bad', { row })
+    },
+  },
+})
+
+export const appendRow = state<{ data: { rows: Tags[] } }, never, { SAVE: StoreRow; LATER: StoreRow }>()({
+  data: { rows: [] },
+  answers: (answer) => ({
+    SAVE: (row, { data }) => answered(1, { data: { rows: [...data.rows, row] } }),
+    LATER: answer({
+      work: (row) => row,
+      done: (outcome, { data }) => (outcome.ok ? answered(1, { data: { rows: [...data.rows, outcome.value] } }) : 0),
+    }),
+  }),
+})
+
+export function answerRows<T extends { id: string }>() {
+  return state<{}, never, { GET: { args: { v: T[] }; answer: T[] } }>()({
+    answers: (answer) => ({ GET: answer({ work: () => 0, done: (_, { args }) => args.v }) }),
+  })
+}
+
+export function wrapGenericRow<T extends { id: string }>() {
+  return state<{}, never, { GET: { args: T; answer: { row: T } } }>()({
+    answers: { GET: (row) => ({ row }) },
+  })
+}
+
+// The handler reads state through Read. When the destination requires a mutable list, copy it.
+export const tagsFromState = state<{ data: Tags; calls: { save: { single: Tags } } }, never, { SAVE: CheckTags }>()({
+  data: { tags: [] },
+  calls: ({ single }) => ({ save: single({ work: ({ tags }) => tags.length }) }),
+  answers: {
+    SAVE: (_, { data, call, refuse }) => {
+      // @ts-expect-error State supplies a readonly list.
+      call('save', { tags: data.tags })
+      // @ts-expect-error The refusal also declares a mutable list.
+      refuse('bad', 'no', { tags: data.tags })
+      const tags = [...data.tags]
+      call('save', { tags })
+      return refuse('bad', 'no', { tags })
+    },
+  },
+})
+
+// Forwarding the whole argument into a refusal must not expand recursive fields.
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
+type SaveJson = { args: { v: Json }; answer: number; refuses: { bad: { v: Json } } }
+export const rejectJson = state<{}, never, { SAVE: SaveJson }>()({
+  answers: { SAVE: (args, { refuse }) => refuse('bad', 'invalid', args) },
 })

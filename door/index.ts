@@ -413,10 +413,8 @@ type Refusals<Q> = Q extends { readonly refuses: infer R }
     : R
   : None
 type Refuses<Q> = keyof Refusals<Q> & string
-/** Refusals and calls can forward a frozen value exactly as the handler reads it. */
-type Forwardable<T> = T | Read<T>
 /** What `refuse` is given beside the kind and the message: the fields that kind carries, where it carries any. */
-type RefusalData<D> = [keyof D] extends [never] ? [] : None extends D ? [data?: Forwardable<D>] : [data: Forwardable<D>]
+type RefusalData<D> = [keyof D] extends [never] ? [] : None extends D ? [data?: D] : [data: D]
 
 /**
  * How an ask ends that nothing answered: its handler or its work `failed`; the work that asked ended, so it was
@@ -735,7 +733,7 @@ type CallRest<C> = [C] extends [never]
     : [CallKind<C>] extends ['single'] | ['many']
       ? Calling<C>
       : never
-type Calling<C> = [C] extends [string] ? [] : [C] extends [object] ? [input: Forwardable<Taken<C>>] : never
+type Calling<C> = [C] extends [string] ? [] : [C] extends [object] ? [input: Taken<C>] : never
 
 /** Which timers declare how long they wait, one or one for each key. */
 type EachArm = 'each' | { readonly each: 'at arm' }
@@ -1138,11 +1136,8 @@ interface Phases<
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Outcome<NoInfer<Read<Out>>>,
-    scope: AnswerScope<R, H, E, I, Q, K> & {
-      readonly args: Read<ArgsOf<Q>>
-      readonly input: NoInfer<Read<Handed<In>>>
-    },
+    outcome: Outcome<NoInfer<Out>>,
+    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: NoInfer<Handed<In>> },
   ) => Res
 }
 
@@ -1162,8 +1157,8 @@ interface DirectPhases<
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Outcome<NoInfer<Read<Out>>>,
-    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: Read<ArgsOf<Q>>; readonly input: Read<ArgsOf<Q>> },
+    outcome: Outcome<NoInfer<Out>>,
+    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: ArgsOf<Q> },
   ) => Res
 }
 
@@ -1269,7 +1264,7 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
 
 type Answerer<R, H extends string, E extends AnyEvent, I extends AnyEvent, Q extends AskShape, K extends string> = (
   this: void,
-  args: Read<ArgsOf<Q>>,
+  args: ArgsOf<Q>,
   scope: AnswerScope<R, H, E, I, Q, K>,
 ) => Ends<R, H, Q>
 
@@ -2291,6 +2286,10 @@ export type Typed<R, H extends string, S, E extends AnyEvent, A extends Asks, I 
         scope: Scope<R, H, E, I>,
       ) => Next<R, H> | void
     }
+    /**
+     * Ask arguments, prepared inputs and work results keep their declared or inferred types.
+     * The runtime freezes these values before the handler receives them. Copy before editing.
+     */
     readonly answers?:
       | AnswerTable<R, H, E, A, I>
       | ((this: void, answer: AnswerBuilder<R, H, E, A, I>) => BuiltAnswers<R, H, E, A, I>)
