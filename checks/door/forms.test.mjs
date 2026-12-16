@@ -2049,7 +2049,6 @@ for (const [name, kernel] of kernels) {
     equal(defects, [])
   })
 
-  // holds: work.reports-a-defect
   test(`${name}: work reports the original defect even when its message cannot be read`, async (t) => {
     const reported = [],
       faults = []

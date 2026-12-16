@@ -200,6 +200,7 @@ export const handlers: readonly Case[] = [
         text: 'b',
         'a list': [{ at: 'b' }],
         'a Map': new Map(),
+        'a Set': new Set(),
         'a promise': Promise.resolve({ at: 'b' }),
         'a key that is neither at nor data': { at: 'b', to: 'b' },
         'a path that is not text': { at: 7 },
@@ -245,6 +246,16 @@ export const handlers: readonly Case[] = [
         equal(b.read('s'), { at: 'a', data: { n: 0 }, pending: {}, armed: {} }, `${what}: nothing changed`)
       }
       equal(ran, [], 'nothing a refused handler raised ran')
+
+      class Move {
+        readonly at = 'b'
+      }
+      for (const change of [new Move(), Object.create({ at: 'b' }) as Next]) {
+        const other = bench(kernel)
+        other.start('page', define({ initial: 'a', states: { a: {}, b: {} }, on: { GO: () => change } }))
+        other.event('page', 'GO')
+        equal(other.read('page')?.at, 'b', 'a change can supply its destination through a class or prototype')
+      }
 
       const made = b.event('s', Object.assign({ type: 'RETURN' }, { value: { at: 'b', data: { n: 1 } } }))
       equal([b.read('s'), ran], [{ at: 'b', data: { n: 1 }, pending: {}, armed: {} }, ['SAID']], 'and a change is made')

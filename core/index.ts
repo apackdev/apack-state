@@ -1164,7 +1164,15 @@ interface Taken {
 /** Reads the change a handler returned and makes it the kernel's, or throws `Refused`: nothing is made of it yet. */
 const changeOf = (next: Next | void): Taken | undefined => {
   if (next === undefined) return undefined
-  if (!table(next) || thenable(next)) {
+  // A class or inherited change may supply at or data. Only a plain record can be an empty
+  // change, so an opaque value such as a Map cannot keep effects from an invalid handler.
+  if (
+    typeof next !== 'object' ||
+    next === null ||
+    Array.isArray(next) ||
+    thenable(next) ||
+    (!table(next) && !('at' in next) && !('data' in next))
+  ) {
     throw new Refused('a handler returns a change or nothing, and is synchronous')
   }
   for (const key of Object.keys(next)) {
