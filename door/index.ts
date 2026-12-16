@@ -413,8 +413,10 @@ type Refusals<Q> = Q extends { readonly refuses: infer R }
     : R
   : None
 type Refuses<Q> = keyof Refusals<Q> & string
+/** Refusals and calls can forward a frozen value exactly as the handler reads it. */
+type Forwardable<T> = T | Read<T>
 /** What `refuse` is given beside the kind and the message: the fields that kind carries, where it carries any. */
-type RefusalData<D> = [keyof D] extends [never] ? [] : None extends D ? [data?: D] : [data: D]
+type RefusalData<D> = [keyof D] extends [never] ? [] : None extends D ? [data?: Forwardable<D>] : [data: Forwardable<D>]
 
 /**
  * How an ask ends that nothing answered: its handler or its work `failed`; the work that asked ended, so it was
@@ -733,7 +735,7 @@ type CallRest<C> = [C] extends [never]
     : [CallKind<C>] extends ['single'] | ['many']
       ? Calling<C>
       : never
-type Calling<C> = [C] extends [string] ? [] : [C] extends [object] ? [input: Taken<C>] : never
+type Calling<C> = [C] extends [string] ? [] : [C] extends [object] ? [input: Forwardable<Taken<C>>] : never
 
 /** Which timers declare how long they wait, one or one for each key. */
 type EachArm = 'each' | { readonly each: 'at arm' }

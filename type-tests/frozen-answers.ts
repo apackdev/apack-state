@@ -201,3 +201,41 @@ export const declaredReadonly = state<{}, never, { SAVE: { args: ReadonlyRow; an
     }),
   }),
 })
+
+// A refusal or a call can forward the frozen fields that an answer has just read.
+type Tags = { tags: string[] }
+type CheckTags = { args: Tags; answer: number; refuses: { bad: Tags } }
+export const forwardingTags = state<
+  { calls: { save: { single: Tags } } },
+  never,
+  Record<'NOW' | 'DONE' | 'PREPARED', CheckTags>
+>()({
+  calls: ({ single }) => ({ save: single({ work: ({ tags }) => tags.length }) }),
+  answers: (answer) => ({
+    NOW: (args, { call, refuse }) => {
+      call('save', { tags: args.tags })
+      // @ts-expect-error The caller cannot change the list it passes on.
+      args.tags.push('new')
+      // @ts-expect-error A call still checks the input's element type.
+      call('save', { tags: [1] })
+      // @ts-expect-error A refusal still requires the declared fields.
+      refuse('bad', 'no', {})
+      return refuse('bad', 'no', { tags: args.tags })
+    },
+    DONE: answer({
+      work: () => 0,
+      done: (_, { args, call, refuse }) => {
+        call('save', { tags: args.tags })
+        return refuse('bad', 'no', { tags: args.tags })
+      },
+    }),
+    PREPARED: answer({
+      prepare: ({ tags }) => ({ tags }),
+      work: ({ tags }) => tags.length,
+      done: (_, { input, call, refuse }) => {
+        call('save', input)
+        return refuse('bad', 'no', input)
+      },
+    }),
+  }),
+})

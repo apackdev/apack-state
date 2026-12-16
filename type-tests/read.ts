@@ -21,6 +21,28 @@ type ShelfEvent =
 const shelfData: Shelf['data'] = { items: [], count: 0, byId: {}, books: [] }
 const shelf = { data: shelfData, initial: 'open', states: { open: {}, shut: {} } } as const
 
+// Giving back a field of data keeps the exact row type, even inside a generic state factory.
+export function removeRow<T extends { id: string }>(data: { rows: T[] }) {
+  return state<{ data: { rows: T[] } }, { type: 'REMOVE'; id: string }>()({
+    data,
+    on: { REMOVE: (event, { data }) => ({ data: { rows: data.rows.filter((row) => row.id !== event.id) } }) },
+  })
+}
+
+export function copyRows<T extends { tags: string[] }>(data: { rows: readonly T[] }) {
+  return state<{ data: { rows: readonly T[] } }, { type: 'COPY' }>()({
+    data,
+    on: { COPY: (_, { data }) => ({ data: { rows: [...data.rows] } }) },
+  })
+}
+
+export function keepSelection<T extends { id: string }>(data: { selected: T }) {
+  return state<{ data: { selected: T } }, { type: 'KEEP' }>()({
+    data,
+    on: { KEEP: (_, { data }) => ({ data: { selected: data.selected } }) },
+  })
+}
+
 // Beyond a field, arrays retain their declared shape and their elements are still read through.
 declare const brand: unique symbol
 interface Entry extends Array<Entry> {
@@ -30,6 +52,8 @@ type Branch = string | ([Branch, Branch] & { info: { id: number } })
 type NestedLists = {
   pair: [number, string]
   rest: readonly [string, ...number[]]
+  opaque: [string, ...unknown[]]
+  records: [number, ...object[]]
   tagged: number[] & { readonly [brand]: true }
   extra: string[] & { source?: string; info: { name: string } }
   slot: string[] & { readonly 0?: 'first' }
@@ -44,6 +68,10 @@ type NestedLists = {
 export function nestedLists({ nested }: Read<{ nested: NestedLists }>) {
   const first: number = nested.pair[0]
   const name: string = nested.rest[0]
+  const child: Branch = nested.branches[0]
+  // Assignability to an element such as unknown or object does not make a tuple recursive.
+  const opaque: NestedLists['opaque'] = nested.opaque
+  const records: NestedLists['records'] = nested.records
   const tagged: true = nested.tagged[brand]
   const source: string | undefined = nested.extra.source
   const slot: 'first' | undefined = nested.slot[0]
@@ -61,7 +89,7 @@ export function nestedLists({ nested }: Read<{ nested: NestedLists }>) {
   nested.fixed.push({ title: name, tags: [] })
   // @ts-expect-error An element's fields stay readonly even inside a list declared mutable.
   if (nested.mutable[0]) nested.mutable[0].title = 'changed'
-  return { first, name, tagged, source, slot }
+  return { first, name, child, opaque, records, tagged, source, slot }
 }
 
 // holds: data.read-only-through
@@ -939,3 +967,15 @@ export const movedWith = [
     },
   }),
 ]
+
+// A sibling in a recursive union may carry named properties even when the outer tuple has none.
+type TaggedExpr = number | ['add', TaggedExpr, TaggedExpr] | (['neg', TaggedExpr] & { info: { id: number } })
+export function readTaggedExpr(data: Read<{ expression: TaggedExpr }>) {
+  const value = data.expression
+  if (typeof value === 'number' || value[0] !== 'add') return
+  const operand = value[1]
+  if (typeof operand === 'number' || operand[0] !== 'neg') return
+  // @ts-expect-error Metadata stays read-only at each recursive step.
+  operand.info.id++
+  return operand.info.id
+}

@@ -35,31 +35,51 @@ type Held<T> = T extends unknown ? (Left<T> extends true ? T : { readonly [K in 
 // Only ordinary arrays can be rebuilt this way. Mapping preserves tuple positions, brands and extra keys.
 type OrdinaryList<T extends readonly unknown[]> = Exact<T, T extends unknown[] ? T[number][] : readonly T[number][]>
 
-// A tuple of scalars and further tuples of its own type has no object fields to make
-// readonly. Rebuilding it eagerly would expand a recursive pair without end.
-// Require type identity. A subtype may add object fields even when it fits the same array.
-type ScalarList<T extends readonly unknown[]> = keyof T extends keyof unknown[] | `${number}`
-  ? Exact<Exclude<T[number], Whole>, T>
-  : false
+// A union of scalars and tuples of that same union has no fields to protect. Check every
+// alternative before keeping it intact, since a sibling can carry extra object properties.
+type ScalarLists<T, All = T> = T extends Whole
+  ? true
+  : T extends readonly unknown[]
+    ? keyof T extends keyof unknown[] | `${number}`
+      ? [T[number]] extends [Whole]
+        ? true
+        : Exact<Exclude<T[number], Whole>, Exclude<All, Whole>>
+      : false
+    : false
+
+// Look for the tuple itself among its elements. An open tuple can also fit an
+// element typed object or unknown, but still needs its original tuple shape.
+type RecursiveTuple<T extends readonly unknown[], Item = T[number]> = Item extends unknown ? Exact<T, Item> : never
+
+type Items<T extends readonly unknown[]> = T extends unknown[] ? Inside<T[number]>[] : readonly Inside<T[number]>[]
+
+// Keep an array base so the tuple remains assignable to its declared type and
+// callbacks see the same objects as indexing. Defer positions and metadata until read.
+type LazyTuple<T extends readonly unknown[]> = Items<T> & {
+  [K in keyof T as K extends 'length' ? K : K extends keyof Items<T> ? never : K]: K extends 'length'
+    ? T[K]
+    : Inside<T[K]>
+}
 
 /**
  * What is further in than a field: an object's fields cannot be assigned, at any depth, and a list is as it was
  * declared. A read-only object is taken wherever a writable one is expected, so saying it costs no caller anything. A
  * read-only list is not, so one further in is left writable in its type, and frozen.
  */
-type Inside<T> = T extends unknown
-  ? Left<T> extends true
+type Inside<T> =
+  ScalarLists<T> extends true
     ? T
-    : T extends readonly unknown[]
-      ? ScalarList<T> extends true
+    : T extends unknown
+      ? Left<T> extends true
         ? T
-        : OrdinaryList<T> extends true
-          ? T extends unknown[]
-            ? Inside<T[number]>[]
-            : readonly Inside<T[number]>[]
-          : { [K in keyof T]: Inside<T[K]> }
-      : { readonly [K in keyof T]: Inside<T[K]> }
-  : never
+        : T extends readonly unknown[]
+          ? OrdinaryList<T> extends true
+            ? Items<T>
+            : true extends RecursiveTuple<T>
+              ? LazyTuple<T>
+              : { [K in keyof T]: Inside<T[K]> }
+          : { readonly [K in keyof T]: Inside<T[K]> }
+      : never
 
-/** What a field may be given: its own type, or that read from somewhere it cannot be written. */
-export type Givable<D> = { readonly [K in keyof D]: D[K] | Read<D[K]> }
+/** A field accepts its declared type, a whole value read elsewhere, or the field as read from data. */
+export type Givable<D> = { readonly [K in keyof D]: D[K] | Read<D[K]> | Held<D[K]> }

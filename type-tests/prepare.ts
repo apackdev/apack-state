@@ -201,3 +201,46 @@ export const readPair = state<{}, never, { SAVE: { args: { id: string; pair: Pai
     }),
   }),
 })
+
+// A recursive tuple may have several constructors, with different lengths and positions.
+type Expr = number | ['add', Expr, Expr] | ['neg', Expr]
+declare function evaluate(expr: Expr): number
+export const readExpr = state<{}, never, { SAVE: { args: { v: Expr }; answer: number } }>()({
+  answers: (answer) => ({
+    SAVE: answer({
+      work: () => 1,
+      done: (_, { args }) => {
+        const expr = args.v
+        if (typeof expr === 'number') return expr
+        return expr[0] === 'add' ? evaluate(expr[1]) + evaluate(expr[2]) : -evaluate(expr[1])
+      },
+    }),
+  }),
+})
+
+// Unlike a scalar expression, a tuple that reaches an object must protect its fields.
+type Node = { id: number } | ['neg', Node]
+declare function evaluateNode(node: Node): number
+export const readNode = state<{}, never, { SAVE: { args: { v: Node }; answer: number } }>()({
+  answers: (answer) => ({
+    SAVE: answer({
+      prepare: (row) => row,
+      work: () => 1,
+      done: (_, { input }) => {
+        const node = input.v
+        if ('id' in node) return node.id
+        const inner = node[1]
+        if ('id' in inner) {
+          // @ts-expect-error An object inside a recursive tuple is read-only.
+          inner.id++
+          return inner.id
+        }
+        inner.forEach((part) => {
+          // @ts-expect-error Iteration offers the same read-only view as indexing.
+          if (typeof part === 'object' && 'id' in part) part.id++
+        })
+        return evaluateNode(inner)
+      },
+    }),
+  }),
+})
