@@ -1153,8 +1153,20 @@ const leave = (w: Working, ref: string, leaving: readonly number[], stopping: bo
 
 /** Preserve the synchronous-args diagnostic without reading a getter ahead of the plain data check. */
 const freezeArgs = (input: unknown, subject: string, starts = false): void => {
-  if (input != null && typeof Object.getOwnPropertyDescriptor(input, 'then')?.value === 'function')
-    throw new Refused(`${subject} is synchronous, and gives what could be awaited`)
+  // Native promises inherit then. Stop at the first descriptor, even an accessor, without
+  // invoking it. A proxy can fabricate an endless prototype chain, so bound this diagnostic.
+  if ((typeof input === 'object' && input !== null) || typeof input === 'function') {
+    let target: object | null = input
+    for (let depth = 0; target !== null && depth < 32; depth++) {
+      const then = Object.getOwnPropertyDescriptor(target, 'then')
+      if (then !== undefined) {
+        if (typeof then.value === 'function')
+          throw new Refused(`${subject} is synchronous, and gives what could be awaited`)
+        break
+      }
+      target = Object.getPrototypeOf(target) as object | null
+    }
+  }
   if (starts && !table(input)) throw new Error('its args gives what is not the fields of a state')
   freeze(input, 'args')
 }
