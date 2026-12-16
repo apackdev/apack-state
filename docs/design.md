@@ -342,8 +342,12 @@ An async wrapper may return a different promise. A projection or a wrapper that 
 an await relies on the visible snapshots.
 
 When a later navigation cancels a push, Vue Router's `afterEach` and `onError` hooks tell sync when the later
-navigation ends, including failure without a route change. A router without those hooks can only reconcile
-against the route visible when the push settles and any subsequent changes to that route.
+navigation ends, including failure without a route change. Two URLs can share a projection, so sync matches
+a failed navigation with the result of its push. An earlier guard can hide a pending navigation from
+`beforeEach`. If the router provides no evidence of a replacement, sync reconciles against the visible
+route. A normalization can then supersede the hidden navigation. Install sync before asynchronous guards
+when possible. A router without hooks can only reconcile against the route visible when the push settles
+and any subsequent changes to that route.
 
 ## What a step takes from outside
 
