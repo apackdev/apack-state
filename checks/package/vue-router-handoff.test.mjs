@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate as turn } from 'node:timers/promises'
 import { createApp, effectScope } from 'vue'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { createMemoryHistory, createRouter, isNavigationFailure } from 'vue-router'
 import { state, system } from '../../package/index.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
@@ -149,7 +149,13 @@ for (const pending of ['state push', 'outside click', 'invalid external redirect
         if (pending === 'outside click') {
           previous = s.router.push('/b')
           await turn()
-        } else await assert.rejects(s.router.push('/missing'), /No match/)
+        } else {
+          // Production Vue Router omits the human-readable message.
+          await assert.rejects(
+            s.router.push('/missing'),
+            (error) => isNavigationFailure(error) && error.location?.name === 'unknown-route',
+          )
+        }
         for (const id of ['p', 'q']) {
           await s.router.push('/' + id)
           sent.push(id)
