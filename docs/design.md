@@ -203,6 +203,15 @@ container yields to an own `__v_raw` key — readers of one address through the 
 two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 
+Send plain snapshots of editable Vue forms. For example, use `{ name: form.value.name, tags: [...form.value.tags] }`
+for a name and a list of text tags. The kernel freezes accepted event data recursively. Passing the live form
+or its underlying object can freeze the form and make nested fields unreadable.
+
+While preparing an event, `Bound.send` replaces binding views with snapshots without calling getters or
+subscribing the sender to those views. If a proxy refuses inspection, the binding leaves that object for the
+kernel to validate and continues converting its siblings. This isolation covers the event walk. A synchronous
+subscriber that reads a Vue ref can still add a dependency to the effect that called `send`.
+
 Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and
 `subscribe` identifies the system. Forward the original handle when decorating `send` so a click stays with
 the run the reader saw. A decorated `read` can project a snapshot, for example to format its data.
@@ -246,8 +255,11 @@ What a system adds for a program, each held by a claim:
   the store confirms durability. Its rows may survive recovery. For confirmation, use `ask` and check stored rows
   before retrying an `unconfirmed` operation. `onClose` says when the system stops and why.
 - **Writes sync when the input queue drains.** A silent write can finish while unrelated work is running.
-  A long turn also requests sync at the held-step bound. Only one wait runs at a time. A partial watermark
-  preserves the wait and its deadline. `settled()` still waits for outstanding work.
+  In a long turn the host also requests sync for waiting outputs every `sync.turnSteps` steps, and for all
+  pending writes at the soft count limit. Only one wait runs at a time. A partial watermark preserves the
+  wait and its deadline. Once the store confirms the target, the next batch can request sync even while
+  publication of the first batch is queued. Subscribers still see the commits in order. If `sync` confirms
+  and then throws, the host publishes confirmed steps and stops. `settled()` still waits for outstanding work.
 - **A system may be held to a net**, `system<N>()`: its peers are then the names `N` declares, none where it declares
   none or says nothing of peers, each told that peer's events as `Read` types them. One held to no net takes any name.
   A peer is a function or a port, so the port of a transport is a peer as it is. A system held to a net is a `System`
@@ -345,19 +357,25 @@ useRouteSync(router, pair, {
 
 The default comparison accepts primitives, flat arrays and flat records, including query fields such as
 `{ tag: ['a', 'b'] }`. Supply `equal` for nested slices. With a custom comparator you can return `v.data`
-directly or include it in a plain record or array. With `equal`, the watcher reads the binding's current
-snapshot before running `readState`, so even a nested projection retains the values from that revision.
+directly or include it in a plain record or array. The watcher reads the binding's current snapshot before
+running `readState`, so even a nested projection retains the values from that revision.
+
+Read refs and computed values inside `readState` and return plain values. For example, use
+`readState: (v) => ({ selection: v.data, lang: lang.value })`. This also works for nested selections such
+as `{ page: { selection: v.data }, lang: lang.value }`. Relying on `reactive({ selection, lang })` to
+unwrap refs later can leave the URL stale when those refs change.
+
 If the projection also captures a view from another binding, return that view directly or in a direct
 field or array item. Sync does not walk through objects owned by the application. For example, comparing
 `a.page === b.page` keeps the original page identities without subscribing to each page's children.
-Event delivery still unwraps mirrors throughout the payload without subscribing the sender.
 An invalid initial projection throws before either watcher starts. A later one stops both watchers and
 reports the problem once.
 
 An active navigation error is reported and sync stays active. A failed route-driven send normally rolls the
 URL back. To navigate elsewhere, call `takeOver()` synchronously inside `onError(error, takeOver)` before
-starting the recovery navigation. Without a handler, errors go to `console.error`. A superseded attempt,
-duplicate navigation or ordinary guard cancellation stays quiet.
+starting the recovery navigation. Without a handler, errors go to `console.error`. An older push reaching
+a guard late cannot hide the active navigation’s error. A superseded attempt, duplicate navigation or
+ordinary guard cancellation stays quiet.
 
 The built-in Vue binding captures the route event's own publication even if a watcher sends another event
 before the first send returns. Keep the original `state` ref and forward immediately to `bound.send(event)`.
@@ -373,6 +391,11 @@ An older failure cannot release that wait. A duplicate of the current URL can en
 When the last observed navigation settles, sync compares state and URL again. A cancelled normalization
 allows one final correction after queued redirects settle. An ignored event, `takeOver()` or disposal
 still stops that correction.
+
+A later state change published alongside a delayed route event gets its own navigation and recovery.
+For example, if a new page is blocked, sync reapplies the visible route and lets the state normalize it.
+Sync limits repeated corrections made by a synchronous subscriber. A change published after recovery
+looks like fresh user input. Avoid subscribers that send a competing navigation on every route update.
 
 An earlier guard can hide a pending navigation from `beforeEach`. If the router provides no evidence of a
 replacement, sync reconciles against the visible route. A normalization can then supersede the hidden
@@ -681,9 +704,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   on the work entry in the configuration. The ask's declared argument type reaches `prepare` unchanged.
   Its prepared value reaches `work` with the inferred or explicitly declared type, so an external API can
   accept a list declared mutable. Both inputs are frozen at runtime. Copy a list before sorting or editing it.
-  A one-step answer sees read-only arguments. The `done` handler sees read-only arguments, input and work
-  results. Both can pass a list they read to `refuse` or `call` without copying it. A handler can also return
-  the rows it reads from a generic state, including a filtered list, as a change to the same field.
+  A one-step answer receives the declared argument type. In `done`, the arguments, prepared input and
+  successful work result retain their declared or inferred types, including explicit `readonly` modifiers.
+  These values are also frozen. If `ids` is declared as `string[]`, `args.ids.sort()` compiles but throws.
+  Use `[...args.ids].sort()` to sort a copy.
 - **`forward(to)` answers with another's answer**: it stores `{ to, ask, args }` as plain data on the work entry
   (carrying no runtime closure), launches `FORWARD_WORK` to ask `to` the same name with the same arguments, and
   answers with the outcome, a refusal kept with its kind and what it carries. It may be returned from an answerer, a
@@ -792,12 +816,11 @@ contract's definition back, having checked it. The shape says the fields of each
   extends included, of another state of the same root, or of a state that takes or raises other events, whose data
   and scope its steps were not written for. A table of answers written as it is takes steps
   only; a two-phase answer goes in the table the builder's function returns.
-- **What an author is handed of data cannot be written.** `Read<T>` is what a handler's and every scope's `data`
-  is, and what `initial`, an `args`, and a reader or a component is shown: a field is not assigned, a
-  list or table a field holds is not changed in place, and a field of a plain object is not assigned however far
-  in. A list further in than a field keeps the type it was declared with, as legacy's did, and is frozen when it
-  runs. Wherever a value is handed on, as a change, an event, an ask, a view's args, an answer, progress or what a
-  state is started with, the door takes what was read as it is, so nothing read needs a copy to be passed along.
+- **State data is read-only.** `Read<T>` describes the state data seen by handlers, `initial`, input selectors,
+  readers and components. It protects object fields at every depth and prevents in-place changes to lists
+  and tables held directly in a field. Deeper lists keep their declared type. All are frozen at runtime.
+  A generic handler can return its own filtered rows as a state change. When a helper, `call` or `refuse`
+  requires a mutable list, copy a list read from state data, for example `{ tags: [...data.tags] }`.
 - **What the kernel keeps is plain data, so `Read` types plain objects and arrays as frozen.** A `Map`, a `Set`, a
   `WeakMap`, a `WeakSet`, a `Date`, a `RegExp`, bytes, a `Promise`, an `Error`, a function, an instance of a class,
   and a cycle are refused at run time naming the path; the door's types refuse non-plain kinds where declared (and
