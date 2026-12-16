@@ -199,6 +199,7 @@ export const handlers: readonly Case[] = [
       const wrong: Record<string, unknown> = {
         text: 'b',
         'a list': [{ at: 'b' }],
+        'a Map': new Map(),
         'a promise': Promise.resolve({ at: 'b' }),
         'a key that is neither at nor data': { at: 'b', to: 'b' },
         'a path that is not text': { at: 7 },

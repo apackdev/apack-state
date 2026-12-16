@@ -2049,6 +2049,39 @@ for (const [name, kernel] of kernels) {
     equal(defects, [])
   })
 
+  // holds: work.reports-a-defect
+  test(`${name}: work reports the original defect even when its message cannot be read`, async (t) => {
+    const reported = [],
+      faults = []
+    const { sys } = make(t, kernel, { onDefect: (d) => reported.push(d), onFault: (err) => faults.push(err) })
+    const errors = [
+      Object.create(null),
+      Object.defineProperty(new Error(), 'message', {
+        get() {
+          throw new Error('getter')
+        },
+      }),
+    ]
+    sys.start(
+      's',
+      state()({
+        run: {
+          work: (_, { defect }) => {
+            for (const error of errors) defect(error)
+          },
+          done: () => {},
+        },
+      }),
+    )
+    await sys.settled()
+    equal(reported.length, errors.length)
+    reported.forEach((d, i) => {
+      ok(d.error === errors[i])
+      ok(d.message.includes('the work of s failed outside its outcome'))
+    })
+    equal(faults, [])
+  })
+
   test(`${name}: a cleanup that throws as its work is dropped is a defect, once every other has run`, async (t) => {
     const { sys, defects } = make(t, kernel)
     const did = []

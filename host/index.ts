@@ -1156,7 +1156,7 @@ export const host = (ports: Ports): Host => {
               defect: (error) =>
                 safe('defect', () =>
                   outside.defect?.({
-                    message: `the work of ${output.ref} failed outside its outcome: ${error instanceof Error ? error.message : String(error)}`,
+                    message: `the work of ${output.ref} failed outside its outcome: ${safeReason(error)}`,
                     ref: output.ref,
                     error,
                   }),

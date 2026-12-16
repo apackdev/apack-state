@@ -1157,7 +1157,7 @@ interface Taken {
 /** Reads the change a handler returned and makes it the kernel's, or throws `Refused`: nothing is made of it yet. */
 const changeOf = (next: Next | void): Taken | undefined => {
   if (next === undefined) return undefined
-  if (typeof next !== 'object' || next === null || Array.isArray(next) || thenable(next)) {
+  if (!table(next) || thenable(next)) {
     throw new Refused('a handler returns a change or nothing, and is synchronous')
   }
   for (const key of Object.keys(next)) {
@@ -2843,6 +2843,25 @@ const unasked = (w: Working, d: Decl, { kind, name }: Declaration, where: string
     },
   )
 
+/** Validate the entire list before running args. An array supplied by each can override methods or
+ * change between reads, so consume only the indexed values captured here. */
+const keysOfEach = (input: readonly string[]): string[] => {
+  if (thenable(input)) throw new Error('its each is synchronous, and gives what could be awaited')
+  if (!Array.isArray(input)) throw new Error('its each gives what is not a list of keys')
+  const length = input.length
+  if (!Number.isSafeInteger(length) || length < 0) throw new Error('its each gives what is not a list of keys')
+  const seen = new Set<string>()
+  const keys: string[] = []
+  for (let i = 0; i < length; i++) {
+    const key: unknown = Object.hasOwn(input, i) ? input[i] : undefined
+    if (typeof key !== 'string') throw new Error('its each gives what is not a list of keys')
+    if (seen.has(key)) throw new Error('its each gives a key twice')
+    seen.add(key)
+    keys.push(key)
+  }
+  return keys
+}
+
 /**
  * Asks a declaration what it wants, where it has not been asked for the values its fields now hold. One that
  * throws, or gives what cannot be asked for, is a defect: what it has live goes on, and it is not asked again
@@ -2857,11 +2876,7 @@ const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl 
   const { each } = declaration.declared
   try {
     const data = visible(r, d.depth)
-    const keys: readonly (string | undefined)[] = each === undefined ? [undefined] : each(data)
-    if (thenable(keys)) throw new Error('its each is synchronous, and gives what could be awaited')
-    if (!Array.isArray(keys) || (each !== undefined && keys.some((key) => typeof key !== 'string')))
-      throw new Error('its each gives what is not a list of keys')
-    if (new Set(keys).size !== keys.length) throw new Error('its each gives a key twice')
+    const keys = each === undefined ? [undefined] : keysOfEach(each(data))
     const asked: (string | undefined)[] = []
     let wanted = empty<Wanted>()
     keys.forEach((key: string | undefined) => {
