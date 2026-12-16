@@ -288,17 +288,20 @@ What a system adds for a program, each held by a claim:
   `afterTransact`; the queue in its window shell is the code this makes unnecessary.
 - **The package's `system` runs on the real clock unless given one.** The runtime layer is compiled against no
   platform, so `runtime(kernel)` keeps requiring a clock; the package, which runs on one, gives it.
-  A watermark store reports durability through `watch` even if it omits `sync`. The host warns after one
-  second and closes a stalled system after 30 seconds or 16,384 held steps by default. Check watcher delivery
-  or implement `Store.sync` to request a flush. Increase `sync.hardMs` or `sync.hardHeld` for slower stores.
-  The wait starts with the request. A late warning and time spent in `onDefect` consume the same budget.
-  If the warning arrives past a later hard deadline, the host queues a zero-delay timeout. A durability
-  report already waiting can run first. Equal soft and hard limits use one timeout with no warning.
-  If either elapsed-time reading throws, the host reports the clock fault and uses the normal interval
-  between soft and hard timeouts. A backwards reading queues the timeout without granting extra time.
+  A watermark store reports durability through `watch` even if it omits `sync`. By default the host warns at
+  one second or 1,024 held steps and closes a stalled system at about 30 seconds or 16,384 held steps.
+  Check watcher delivery or implement `Store.sync` to request a flush. Increase `sync.hardMs` or
+  `sync.hardHeld` for slower stores.
+  When the soft timer fires, the host arms a second timer for `hardMs - softMs` before calling `onDefect`.
+  A slow warning handler consumes that interval. A late soft timer shifts the hard deadline by the same delay,
+  so a store paused with the host still has time to finish. For example, with 100 ms and 300 ms limits, a
+  warning delivered at 1,000 ms schedules the timeout for 1,200 ms. After the warning, a pause can still leave
+  that timer due on resume. Equal bounds use one timer without a warning. Ordinary sync uses relative timers
+  and never measures the interval from wall time, even on a clock without `elapsed()`.
   A whole-system `stop()` shares one soft time budget across durability waits, pausing it during cleanup.
-  A custom clock can omit `elapsed()` if `now()` advances in step with its timers. If wall time can jump, supply
-  `elapsed()` in monotonic milliseconds so the host can measure a wait before cancelling its timer for cleanup.
+  For that stop budget, a custom clock can omit `elapsed()` if `now()` advances in step with its timers.
+  If wall time can jump, supply `elapsed()` in monotonic milliseconds so the host can measure a wait
+  before cancelling its timer for cleanup.
   If the measured interval is negative, the next sync gets no extra wait. A smaller clock correction can go
   undetected because it looks like a shorter wait.
 - **A test waits for a state, bounded.** `waitFor` is given up at once when the state is not running, as legacy's
@@ -342,9 +345,14 @@ useRouteSync(router, pair, {
 
 The default comparison accepts primitives, flat arrays and flat records, including query fields such as
 `{ tag: ['a', 'b'] }`. Supply `equal` for nested slices. With a custom comparator you can return `v.data`
-directly or include it in a plain record or array. The watcher tracks the binding's revision and retains its
-snapshot for comparison. Unrelated objects keep their identity. An invalid initial projection throws before
-either watcher starts. A later one stops both watchers and reports the problem once.
+directly or include it in a plain record or array. With `equal`, the watcher reads the binding's current
+snapshot before running `readState`, so even a nested projection retains the values from that revision.
+If the projection also captures a view from another binding, return that view directly or in a direct
+field or array item. Sync does not walk through objects owned by the application. For example, comparing
+`a.page === b.page` keeps the original page identities without subscribing to each page's children.
+Event delivery still unwraps mirrors throughout the payload without subscribing the sender.
+An invalid initial projection throws before either watcher starts. A later one stops both watchers and
+reports the problem once.
 
 An active navigation error is reported and sync stays active. A failed route-driven send normally rolls the
 URL back. To navigate elsewhere, call `takeOver()` synchronously inside `onError(error, takeOver)` before
@@ -361,12 +369,15 @@ navigation ends, including failure without a route change. Two URLs can share a 
 a failed navigation with the result of its push. A redirect to the current URL can finish a replacement
 without changing that URL. Before rolling back, sync checks whether a newer navigation is still pending.
 The same check delays a correction from a pending route event until the new navigation settles.
-If another navigation displaced a normalization, sync allows one bounded correction.
-An earlier guard can hide a pending navigation from
-`beforeEach`. If the router provides no evidence of a replacement, sync reconciles against the visible
-route. A normalization can then supersede the hidden navigation. Install sync before asynchronous guards
-when possible. A router without hooks can only reconcile against the route visible when the push settles
-and any subsequent changes to that route.
+An older failure cannot release that wait. A duplicate of the current URL can end it without a route change.
+When the last observed navigation settles, sync compares state and URL again. A cancelled normalization
+allows one final correction after queued redirects settle. An ignored event, `takeOver()` or disposal
+still stops that correction.
+
+An earlier guard can hide a pending navigation from `beforeEach`. If the router provides no evidence of a
+replacement, sync reconciles against the visible route. A normalization can then supersede the hidden
+navigation. Install sync before asynchronous guards when possible. A router without hooks can only
+reconcile against the route visible when the push settles and any subsequent changes to that route.
 
 ## What a step takes from outside
 
@@ -670,7 +681,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   on the work entry in the configuration. The ask's declared argument type reaches `prepare` unchanged.
   Its prepared value reaches `work` with the inferred or explicitly declared type, so an external API can
   accept a list declared mutable. Both inputs are frozen at runtime. Copy a list before sorting or editing it.
-  The `done` handler sees read-only arguments, input and work results.
+  A one-step answer sees read-only arguments. The `done` handler sees read-only arguments, input and work
+  results. Both can pass a list they read to `refuse` or `call` without copying it. A handler can also return
+  the rows it reads from a generic state, including a filtered list, as a change to the same field.
 - **`forward(to)` answers with another's answer**: it stores `{ to, ask, args }` as plain data on the work entry
   (carrying no runtime closure), launches `FORWARD_WORK` to ask `to` the same name with the same arguments, and
   answers with the outcome, a refusal kept with its kind and what it carries. It may be returned from an answerer, a
