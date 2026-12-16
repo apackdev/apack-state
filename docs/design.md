@@ -181,6 +181,15 @@ listened to once), `windowFrame`, and what a test uses (a clock moved by hand, a
 keeps defects, two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 
+Vue captures the runtime methods at each `provide`. A wrapper must preserve the runtime's original `read` or
+`send` method. Forward the original handle when decorating `send` so a click stays with the run the reader saw.
+Initial attachment checks the forwarded snapshot. Publication and disposal read the runtime directly so an
+unrelated wrapper cannot interrupt other readers.
+
+A reader that switches addresses remembers the last run shown at each address until its scope ends. This costs
+one map entry per distinct address seen. Forgetting a previously displayed run could send a stale click to its
+replacement while the store still holds the new snapshot. An address never shown can receive a send by place.
+
 What a system adds for a program, each held by a claim:
 
 - **An ask is delivered as something, and its answer is done inside it.** `ask` and a port's `ask` take a
@@ -235,6 +244,11 @@ What a system adds for a program, each held by a claim:
   `afterTransact`; the queue in its window shell is the code this makes unnecessary.
 - **The package's `system` runs on the real clock unless given one.** The runtime layer is compiled against no
   platform, so `runtime(kernel)` keeps requiring a clock; the package, which runs on one, gives it.
+  A whole-system `stop()` shares one soft time budget across durability waits, pausing it during cleanup.
+  A custom clock can omit `elapsed()` if `now()` advances in step with its timers. If wall time can jump, supply
+  `elapsed()` in monotonic milliseconds so the host can measure a wait before cancelling its timer for cleanup.
+  If the measured interval is negative, the next sync gets no extra wait. A smaller clock correction can go
+  undetected because it looks like a shorter wait.
 - **A test waits for a state, bounded.** `waitFor` is given up at once when the state is not running, as legacy's
   was, and later when it stops, the system closes, a signal aborts or a number of that state's own steps pass, so
   a test is not left waiting for its own deadline and how busy other states are does not decide it. A wait begun

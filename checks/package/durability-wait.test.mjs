@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
+import { core } from '../../core/index.ts'
 import { state, system } from '../../package/index.ts'
 import { manualClock } from '../../package/testing.ts'
+import { reference } from '../../reference/index.ts'
+import { runtime } from '../../runtime/index.ts'
 
 // holds: package.transact-wraps-step
 test('a stale transaction wrapper cannot silently disappear from shared options', () => {
@@ -68,5 +71,101 @@ for (const withSync of [true, false]) {
     clock.advance(1)
     await nextTurn()
     assert.ok(stopped, 'still waiting at t=' + clock.now() + ', active timers=' + clock.pending())
+  })
+}
+
+for (const withSync of [true, false]) {
+  test(
+    'wall clock corrections cannot extend a stop' + (withSync ? ' across sync targets' : ' on a watcher-only store'),
+    async (t) => {
+      const { store, targets, flush } = manualStore(withSync)
+      const timer = manualClock(1000)
+      let correction = 0
+      const clock = { now: () => timer.now() + correction, after: timer.after }
+      const sys = system({ store, clock, sync: { softMs: 100, hardMs: 300 } })
+      t.after(() => sys.close())
+      sys.start('s', state()({ data: {} }))
+      let stopped = false
+      void sys.stop().then(() => {
+        stopped = true
+      })
+      timer.advance(90)
+      correction = -100
+      flush(1)
+      assert.deepEqual(targets, withSync ? [1, 2] : [])
+      timer.advance(9)
+      assert.equal(sys.closed(), false)
+      timer.advance(1)
+      await nextTurn()
+      assert.ok(stopped)
+      assert.equal(timer.pending(), 0)
+    },
+  )
+}
+
+for (const [name, kernel] of [
+  ['core', core],
+  ['reference', reference],
+]) {
+  test(`${name}: the stop budget pauses during cleanup between commits`, async (t) => {
+    for (const mode of ['steady', 'corrected', 'backward without elapsed']) {
+      const { store, flush } = manualStore()
+      const timer = manualClock(1000)
+      let correction = 0
+      const clock = {
+        now: () => timer.now() + correction,
+        after: timer.after,
+        ...(mode === 'corrected' ? { elapsed: timer.now } : {}),
+      }
+      const sys = runtime(kernel)({ store, clock, sync: { softMs: 100, hardMs: 300 } })
+      t.after(() => sys.close())
+      let release
+      sys.start(
+        's',
+        state()({
+          data: {},
+          holds: (hold) => ({
+            resource: hold({
+              acquire: () => 'r',
+              release: () =>
+                new Promise((resolve) => {
+                  release = resolve
+                }),
+            }),
+          }),
+        }),
+      )
+      flush()
+      await nextTurn()
+      flush()
+      await sys.settled()
+
+      let stopped = false
+      void sys.stop().then(() => {
+        stopped = true
+      })
+      timer.advance(90)
+      if (mode !== 'steady') correction = -100
+      flush()
+      await nextTurn()
+      assert.equal(timer.pending(), 0)
+      timer.advance(500)
+      assert.equal(sys.closed(), false)
+      assert.equal(stopped, false)
+      release()
+      await nextTurn()
+      assert.equal(store.committed(), 4)
+      if (mode === 'backward without elapsed') {
+        // A backwards jump leaves no reliable measurement of the first wait.
+        timer.advance(0)
+      } else {
+        timer.advance(9)
+        assert.equal(sys.closed(), false)
+        timer.advance(1)
+      }
+      await nextTurn()
+      assert.equal(stopped, true, mode)
+      assert.equal(timer.pending(), 0)
+    }
   })
 }

@@ -300,7 +300,7 @@ export const held: readonly Case[] = [
   // holds: held.declared
   // holds: data.plain-values
   {
-    name: 'hold, write and run arguments refuse a then getter without invoking it',
+    name: 'all argument declarations refuse a then getter without invoking it',
     run: (kernel) => {
       let reads = 0
       const args = (): object => {
@@ -319,13 +319,20 @@ export const held: readonly Case[] = [
         holds: { listener: { args, acquire: () => {}, release: () => {} } },
         write: { args, work: () => {}, done: () => {} },
         run: { args, work: () => {} },
+        starts: { child: { args, state: define({ data: { n: 0 } }) } },
+        follows: { rows: { args, feature: 'notes', view: 'all', updated: () => {} } },
+        loads: { page: { args, work: () => {}, done: () => {} } },
+        calls: { save: { kind: 'single', args, work: () => {} } },
+        on: { GO: (_, { call }) => call('save') },
       })
       const b = bench(kernel)
-      const outputs = b.start('s', state)
+      const outputs = [...b.start('s', state), ...b.event('s', 'GO')]
       equal(reads, 0, 'a getter cannot remove itself before the plain data check')
       equal(of(outputs, 'acquire'), [], 'the hold was not acquired')
-      equal(of(outputs, 'launch'), [], 'neither write nor run was launched')
-      equal(of(outputs, 'defect').length, 3, 'each declaration reports its own invalid argument')
+      equal(of(outputs, 'launch'), [], 'no work was launched')
+      equal(of(outputs, 'follow'), [], 'no view was followed')
+      equal(b.read('s/child'), undefined, 'no child was started')
+      equal(of(outputs, 'defect').length, 7, 'each declaration reports its own invalid argument')
       ok(kernel.idle(b.config), 'nothing remains in flight')
     },
   },

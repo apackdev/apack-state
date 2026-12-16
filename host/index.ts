@@ -22,6 +22,7 @@ import type {
   WorkFailure,
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
+import type { Delivery } from './delivery.ts'
 
 /** An input without its time, which the host reads from its clock. */
 export type Body = Input extends infer I ? (I extends unknown ? Omit<I, 'at'> : never) : never
@@ -87,6 +88,8 @@ export interface Store {
 
 export interface Clock {
   readonly now: () => Time
+  /** Monotonic milliseconds advancing at the rate of `after`. Omit only if `now` already does this. */
+  readonly elapsed?: () => number
   /** Runs `run` once, `ms` from now, and gives a way to take that back. */
   readonly after: (ms: number, run: () => void) => () => void
 }
@@ -234,7 +237,7 @@ export interface Host {
    * delivers the event only if that exact run is still running at `to`. It settles once the step the event began
    * has left, or was dropped, or once it is taken where it began none.
    */
-  readonly send: (to: string, event: AnyEvent, from?: Tie, run?: number) => Promise<void>
+  readonly send: (to: string, event: AnyEvent, from?: Tie, run?: number, delivery?: Delivery) => Promise<void>
   readonly ask: (
     to: string,
     name: string,
@@ -672,7 +675,10 @@ export const host = (ports: Ports): Host => {
   /** The same for each piece of work an answer launched, by the work, until it has settled. */
   const working = new Map<number, Delivered>()
   /** What waits for the step an input begins to leave, by the input, until it is taken. */
-  type SendWaiter = { readonly resolve: () => void; readonly reject: (error: unknown) => void }
+  type SendWaiter = {
+    readonly resolve: (outputs?: readonly Output[]) => void
+    readonly reject: (error: unknown) => void
+  }
   interface LeavingStep {
     readonly commit: number
     readonly hasOutput: boolean
@@ -687,13 +693,14 @@ export const host = (ports: Ports): Host => {
   let stepsInTurn = 0
   /** The single in-flight host-asked sync, if any. */
   let syncAsk: { readonly target: number } | undefined
-  let cancelSyncTimer: (() => void) | undefined
+  let syncTimer: { cancel: () => void } | undefined
   let softTimeTripped = false
   let softCountTripped = false
   let stopping = false
   // One soft budget for all durability waits during a system stop. Time spent solely on cleanup is free.
   let stopRemaining = syncBounds.softMs
   let stopWaitingSince: number | undefined
+  const elapsed = (): number => clock.elapsed?.() ?? clock.now()
   /** What each piece of work reported since the last frame, in the order the first of each was reported. */
   const batches = new Map<number, unknown[]>()
   /** Whether a frame has been asked for and has not yet come. */
@@ -717,9 +724,9 @@ export const host = (ports: Ports): Host => {
   }
 
   const clearSyncTimers = (): void => {
-    const cancel = cancelSyncTimer
-    cancelSyncTimer = undefined
-    if (cancel !== undefined) safe('timer', cancel)
+    const timer = syncTimer
+    syncTimer = undefined
+    if (timer !== undefined) safe('timer', timer.cancel)
   }
 
   const stopBySync = (why: string, defectMessage: string, error?: unknown): void => {
@@ -773,44 +780,50 @@ export const host = (ports: Ports): Host => {
     return Number.isFinite(target) ? target : undefined
   }
 
+  const armSyncTimer = (mine: { readonly target: number }): void => {
+    if (syncTimer !== undefined) return
+    const onHardTimeout = (): void => {
+      if (closed !== undefined || syncAsk !== mine) return
+      syncTimer = undefined
+      const msg = `sync hard time bound (${syncBounds.hardMs} ms) exceeded while waiting for commit ${mine.target}`
+      stopBySync(msg, msg)
+    }
+    const timer = {
+      cancel: clock.after(stopping ? stopRemaining : syncBounds.softMs, () =>
+        turn(() => {
+          if (syncTimer !== timer || closed !== undefined) return
+          syncTimer = undefined
+          if (stopping) {
+            stopOnSoftTimeout(`stop timed out waiting for sync past ${syncBounds.softMs} ms`)
+            return
+          }
+          if (syncBounds.hardMs <= syncBounds.softMs) {
+            onHardTimeout()
+            return
+          }
+          softTimeTripped = true
+          safe('defect', () =>
+            outside.defect?.({
+              message: `sync soft time bound (${syncBounds.softMs} ms) exceeded while waiting for commit ${mine.target}`,
+            }),
+          )
+          if (closed === undefined && syncAsk === mine) {
+            syncTimer = { cancel: clock.after(syncBounds.hardMs - syncBounds.softMs, () => turn(onHardTimeout)) }
+          }
+        }),
+      ),
+    }
+    syncTimer = timer
+  }
+
   const maybeAskSync = (forceAll: boolean): void => {
     if (!store.watermark || closed !== undefined || syncAsk !== undefined || leaving.length === 0) return
     const target = wantedSyncTarget(forceAll)
     if (target === undefined || target <= durable) return
-    if (stopping) stopWaitingSince = clock.now()
+    if (stopping) stopWaitingSince ??= elapsed()
     const mine = { target }
     syncAsk = mine
-    const onHardTimeout = (): void => {
-      if (closed !== undefined || syncAsk !== mine) return
-      cancelSyncTimer = undefined
-      const msg = `sync hard time bound (${syncBounds.hardMs} ms) exceeded while waiting for commit ${mine.target}`
-      stopBySync(msg, msg)
-    }
-    let softFired = false
-    cancelSyncTimer = clock.after(stopping ? stopRemaining : syncBounds.softMs, () =>
-      turn(() => {
-        if (softFired || closed !== undefined || syncAsk !== mine) return
-        softFired = true
-        cancelSyncTimer = undefined
-        if (stopping) {
-          stopOnSoftTimeout(`stop timed out waiting for sync past ${syncBounds.softMs} ms`)
-          return
-        }
-        if (syncBounds.hardMs <= syncBounds.softMs) {
-          onHardTimeout()
-          return
-        }
-        softTimeTripped = true
-        safe('defect', () =>
-          outside.defect?.({
-            message: `sync soft time bound (${syncBounds.softMs} ms) exceeded while waiting for commit ${mine.target}`,
-          }),
-        )
-        if (closed === undefined && syncAsk === mine) {
-          cancelSyncTimer = clock.after(syncBounds.hardMs - syncBounds.softMs, () => turn(onHardTimeout))
-        }
-      }),
-    )
+    armSyncTimer(mine)
     // A watcher-only store still owes the same notification within the same bounds.
     if (store.sync === undefined) return
     let gave: unknown
@@ -965,7 +978,7 @@ export const host = (ports: Ports): Host => {
   }
 
   /** What waits for a step is let go: the step has left, was dropped, or will never be. */
-  const released = (waiter: SendWaiter | undefined): void => waiter?.resolve()
+  const released = (waiter: SendWaiter | undefined, outputs?: readonly Output[]): void => waiter?.resolve(outputs)
 
   /** Hands over what work reported since the last frame, each piece of work's as one input. */
   const flush = (): void => {
@@ -1314,7 +1327,10 @@ export const host = (ports: Ports): Host => {
         break
       case 'stopped':
         waiters(stops, output.ref ?? '', output.gaveUp)
-        if (output.ref === undefined && !stops.has('')) stopping = false
+        if (output.ref === undefined && !stops.has('')) {
+          stopping = false
+          if (syncAsk === undefined) clearSyncTimers()
+        }
         break
       case 'drained':
         waiters(drains, output.owner, output.gaveUp)
@@ -1331,13 +1347,19 @@ export const host = (ports: Ports): Host => {
     gate = stepped.gate
     if (input.kind === 'durable') {
       durable = Math.max(durable, input.upTo)
-      if (syncAsk !== undefined && durable >= syncAsk.target) {
-        if (stopWaitingSince !== undefined) {
-          stopRemaining = Math.max(0, stopRemaining - Math.max(0, clock.now() - stopWaitingSince))
-          stopWaitingSince = undefined
+      if (syncAsk !== undefined && durable >= syncAsk.target) syncAsk = undefined
+      if (syncAsk === undefined) {
+        // Keep the original timer across contiguous waits on clocks that can jump. When the gate
+        // drains, pause the budget so a slow release alone never times out a stop.
+        if (!stopping || softTimeTripped || clock.elapsed !== undefined || kernel.gate.idle(gate)) {
+          if (stopWaitingSince !== undefined) {
+            const waited = elapsed() - stopWaitingSince
+            // A custom clock that ran backwards gives no safe remaining time to carry across cleanup.
+            stopRemaining = waited >= 0 ? Math.max(0, stopRemaining - waited) : 0
+            stopWaitingSince = undefined
+          }
+          clearSyncTimers()
         }
-        syncAsk = undefined
-        clearSyncTimers()
         softTimeTripped = false
       }
     }
@@ -1360,7 +1382,7 @@ export const host = (ports: Ports): Host => {
             act(one, step?.number ?? 0)
           }
           // The gate lets steps go and drops them in the order they were given to it
-          released(leftStep?.waiter)
+          released(leftStep?.waiter, output.outputs)
           break
         }
         case 'dropped':
@@ -1634,7 +1656,7 @@ export const host = (ports: Ports): Host => {
       if (ref === undefined && closed === undefined && !stopping) {
         stopping = true
         stopRemaining = syncBounds.softMs
-        stopWaitingSince = syncAsk === undefined ? undefined : clock.now()
+        stopWaitingSince = syncAsk === undefined ? undefined : elapsed()
       }
       const waited = waitFor(stops, ref ?? '', ref === undefined ? { kind: 'stop' } : { kind: 'stop', ref })
       if (ref === undefined && closed === undefined && softTimeTripped) {
@@ -1647,8 +1669,8 @@ export const host = (ports: Ports): Host => {
       return waited
     },
     drain: (owner) => waitFor(drains, owner, { kind: 'drain', owner }),
-    send: (to, event, from, run) =>
-      new Promise((resolve, reject) => {
+    send: (to, event, from, run, delivery) =>
+      new Promise<void>((resolve, reject) => {
         // What another system's step caused carries that step as its origin, into the log of the step that takes it
         const input: Body = {
           kind: 'event',
@@ -1658,7 +1680,19 @@ export const host = (ports: Ports): Host => {
           ...(run === undefined ? {} : { run }),
         }
         if (from !== undefined) ties.set(input, from)
-        awaited.set(input, { resolve, reject })
+        awaited.set(input, {
+          resolve: (outputs) => {
+            if (delivery) {
+              delivery.published = {
+                value: same(to, kernel.read(shown, to)),
+                changed: outputs?.some((one) => one.kind === 'publish' && one.changed.includes(to)) ?? false,
+                run: kernel.run(shown, to),
+              }
+            }
+            resolve()
+          },
+          reject,
+        })
         send(input)
       }),
     ask: (to, ask, args, asker) => {

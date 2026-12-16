@@ -1117,7 +1117,7 @@ interface Phases<
   /** A step: it may refuse, answer at once, forward instead, or say what the work is given and change its state. */
   readonly prepare: (
     this: void,
-    args: ArgsOf<Q>,
+    args: Read<ArgsOf<Q>>,
     scope: AnswerScope<R, H, E, I, Q, K>,
   ) =>
     | Settled<Handed<In>>
@@ -1126,12 +1126,15 @@ interface Phases<
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
   /** What it reports is for whoever asked, and is what the ask says its progress is. */
-  readonly work: Work<Handed<In>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<Read<Handed<In>>, Out, ProgressOf<Q>, NetOf<R>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
     outcome: Outcome<NoInfer<Out>>,
-    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: NoInfer<Read<Handed<In>>> },
+    scope: AnswerScope<R, H, E, I, Q, K> & {
+      readonly args: Read<ArgsOf<Q>>
+      readonly input: NoInfer<Read<Handed<In>>>
+    },
   ) => Res
 }
 
@@ -1147,12 +1150,12 @@ interface DirectPhases<
 > {
   readonly prepare?: undefined
   /** What it reports is for whoever asked, and is what the ask says its progress is. */
-  readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<Read<ArgsOf<Q>>, Out, ProgressOf<Q>, NetOf<R>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
     outcome: Outcome<NoInfer<Out>>,
-    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: Read<ArgsOf<Q>> },
+    scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: Read<ArgsOf<Q>>; readonly input: Read<ArgsOf<Q>> },
   ) => Res
 }
 
@@ -1169,7 +1172,7 @@ interface PhasesNoDone<
   /** A step: it may refuse, answer at once, forward instead, or say what the work is given and change its state. */
   readonly prepare: (
     this: void,
-    args: ArgsOf<Q>,
+    args: Read<ArgsOf<Q>>,
     scope: AnswerScope<R, H, E, I, Q, K>,
   ) =>
     | Settled<Handed<In>>
@@ -1178,14 +1181,14 @@ interface PhasesNoDone<
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
   /** Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
-  readonly work: Work<Handed<In>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<Read<Handed<In>>, Out, ProgressOf<Q>, NetOf<R>>
   readonly done?: undefined
 }
 
 interface DirectPhasesNoDone<R, Q extends AskShape, Out> {
   readonly prepare?: undefined
   /** Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
-  readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<Read<ArgsOf<Q>>, Out, ProgressOf<Q>, NetOf<R>>
   readonly done?: undefined
 }
 
@@ -1217,17 +1220,17 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
     phases: DirectPhases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, Out, Res>,
   ): TwoPhase<R, H, E, A, I, K, IsUnion<K> extends true ? AnswerResult<Res> : Answer<A[K]>>
   /** Key-less two-phase answer without `prepare` or `done`: `work`'s value is the answer. */
-  <K extends keyof A & string, const Out = unknown>(
+  <K extends keyof A & string, const Out = Answer<A[NoInfer<K>]>>(
     phases: DirectPhasesNoDone<R, A[NoInfer<K>], Out>,
   ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   /** Key-less two-phase answer with `prepare` and without `done`: `work`'s value is the answer. */
-  <K extends keyof A & string, In = ArgsOf<A[NoInfer<K>]>, const Out = unknown>(
+  <K extends keyof A & string, In = Read<ArgsOf<A[NoInfer<K>]>>, const Out = Answer<A[NoInfer<K>]>>(
     phases: PhasesNoDone<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, Out>,
   ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   /** Key-less two-phase answer with `prepare` and `done`. */
   <
     K extends keyof A & string,
-    In = ArgsOf<A[NoInfer<K>]>,
+    In = Read<ArgsOf<A[NoInfer<K>]>>,
     Out = unknown,
     Res extends Ends<R, H, A[NoInfer<K>]> = Ends<R, H, A[NoInfer<K>]>,
   >(
@@ -1237,7 +1240,7 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
 
 type Answerer<R, H extends string, E extends AnyEvent, I extends AnyEvent, Q extends AskShape, K extends string> = (
   this: void,
-  args: ArgsOf<Q>,
+  args: Read<ArgsOf<Q>>,
   scope: AnswerScope<R, H, E, I, Q, K>,
 ) => Ends<R, H, Q>
 

@@ -4,8 +4,9 @@
 // `initial(data)`, and calls `useRouteSync(router, bound, spec)` once (either in `setup()` for automatic
 // `onScopeDispose` teardown, or at app bootstrap right after `await router.isReady()`). Structurally typed against
 // any router offering `currentRoute`, `push`, and `replace` (such as `vue-router` 4/5 or typed `unplugin-vue-router`),
-// importing only `vue` at runtime.
+// with `vue` as its only external runtime dependency.
 import { getCurrentScope, onScopeDispose, toRaw, watch, type Ref } from 'vue'
+import { observeDelivery, type Delivery } from '../host/delivery.ts'
 
 /** Structural subset of a router (such as `vue-router`'s `Router`) needed for bidirectional sync. */
 export interface RouteSyncRouter<Route = unknown, To = unknown> {
@@ -223,6 +224,7 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     beforeRaw: unknown,
     policy: ApplyPolicy,
     sentRaw: unknown,
+    delivery: Delivery['published'],
   ): void => {
     if (pendingSend !== token) return
     pendingSend = undefined
@@ -241,13 +243,23 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
       // Do not overwrite `lastRouteSlice` or clobber a newer same-tick external route change waiting for `stopRoute`.
       if (!same(routeSlice, lastRouteSlice)) return
       if (!same(after, routeSlice)) {
+        // More steps can leave before send returns or in the same watermark flush.
+        // Compare with this event's publication. Custom surfaces only have visible snapshots.
+        const committed = delivery ? delivery.value : sentRaw
+        let moved = false
+        if (delivery && committed !== undefined && !Object.is(committed, afterRaw)) {
+          const applied = readState(committed as V)
+          if (!active) return
+          moved = !same(after, applied)
+        }
+        if (delivery && !moved && (!delivery.changed || Object.is(committed, beforeRaw))) return
         if (policy !== 'apply-no-normalize') {
           void syncToRouter(
             after,
-            mode?.(after, routeSlice, afterValue) !== 'push',
+            (mode?.(after, routeSlice, afterValue) ?? (moved ? 'push' : 'replace')) === 'replace',
             policy === 'apply-once' ? 'stop' : 'apply-no-normalize',
           )
-        } else if (!Object.is(sentRaw, afterRaw) && !same(after, prevStateSlice)) {
+        } else if (delivery ? moved : !Object.is(committed, afterRaw) && !same(after, prevStateSlice)) {
           // A guard redirected our correction. A new value already produced by that send is another
           // normalization, never a user move. A later commit could be a user move behind a watermark.
           // Allow one such navigation and a final correction, without opening another retry cycle.
@@ -273,8 +285,9 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
     if (!active) return
     const token = (pendingSend = {})
     let sent: void | Promise<unknown>
+    const delivery: Delivery = {}
     try {
-      sent = bound.send(event)
+      sent = observeDelivery(bound.state, delivery, () => bound.send(event))
     } catch (error) {
       if (pendingSend !== token) return
       pendingSend = undefined
@@ -282,18 +295,16 @@ export function useRouteSync<V, const E, const Slice, Route, const To>(
       return
     }
     const sentRaw = pendingSend === token && policy === 'apply-no-normalize' ? toRaw(bound.state.value) : undefined
+    const finish = () => finishRouteSend(token, next, beforeRaw, policy, sentRaw, delivery.published)
     if (isPromiseLike(sent)) {
-      void sent.then(
-        () => finishRouteSend(token, next, beforeRaw, policy, sentRaw),
-        (error: unknown) => {
-          if (pendingSend !== token) return
-          pendingSend = undefined
-          handleSendFailure(error, policy !== 'apply-no-normalize')
-        },
-      )
+      void sent.then(finish, (error: unknown) => {
+        if (pendingSend !== token) return
+        pendingSend = undefined
+        handleSendFailure(error, policy !== 'apply-no-normalize')
+      })
       return
     }
-    finishRouteSend(token, next, beforeRaw, policy, sentRaw)
+    finish()
   }
 
   // 1. State -> route.

@@ -43,18 +43,21 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
+import { takeDelivery } from '../host/delivery.ts'
 import {
   address,
   forBinding,
+  published,
   sendRun,
   shownRun,
   type ChildOf,
   type Handle,
   type Shown,
+  type Binding,
   type System,
 } from '../runtime/index.ts'
 
-const SYSTEM: InjectionKey<System> = Symbol.for('@apackdev/state/vue/system')
+const SYSTEM: InjectionKey<Binding> = Symbol.for('@apackdev/state/vue/system')
 
 /** A running state of the shape `S`, as a component has it. */
 export interface Bound<V, E extends AnyEvent, S = Shape> {
@@ -88,18 +91,13 @@ const slotCleanup = new FinalizationRegistry<{
   if (map.get(key) === ref) map.delete(key)
 })
 
-const readValue = (system: System, ref: string): Value | undefined => {
-  const raw = system.read({ ref }) as Partial<Value> | undefined
-  if (raw === undefined) return undefined
-  if (raw.at !== undefined && raw.data !== undefined && raw.pending !== undefined && raw.armed !== undefined) {
-    return raw as Value
-  }
-  return {
-    at: raw.at ?? '',
-    data: raw.data ?? EMPTY_RECORD,
-    pending: raw.pending ?? EMPTY_RECORD,
-    armed: raw.armed ?? EMPTY_RECORD,
-  }
+// Only initial attachment calls a forwarding read. A projected or stale value cannot safely
+// be paired with a run number from the host.
+const readValue = (system: Binding, ref: string): Value | undefined => {
+  const value = system.read({ ref })
+  const snapshot = system.ops.read(ref)
+  if (!Object.is(value, snapshot)) throw new Error('A Vue binding must forward the original system snapshot')
+  return snapshot
 }
 
 const keysDiffer = (a: object, b: object): boolean => {
@@ -487,7 +485,7 @@ interface Boxes {
   readonly at: Map<string, Entry>
   readonly stop: () => void
 }
-const boxes = new WeakMap<System, Boxes>()
+const boxes = new WeakMap<Binding, Boxes>()
 
 const applyEntry = (found: Entry, now: Value | undefined): void => {
   if (now === undefined) {
@@ -506,10 +504,9 @@ const applyEntry = (found: Entry, now: Value | undefined): void => {
   }
 }
 
-const syncEntry = (system: System, found: Entry, ref: string): void => {
-  const now = readValue(system, ref)
+const syncEntry = (system: Binding, found: Entry, ref: string): void => {
+  const { value: now, run: nowRun } = published(system, ref)
   if (now !== undefined) {
-    const nowRun = shownRun(system, { ref })
     if (nowRun !== undefined) {
       for (const r of found.readers) r.run = nowRun
     }
@@ -518,7 +515,7 @@ const syncEntry = (system: System, found: Entry, ref: string): void => {
 }
 
 const reading = (
-  system: System,
+  system: Binding,
   ref: string,
   reader: Reader,
 ): {
@@ -529,12 +526,16 @@ const reading = (
   // If an entry already exists for `ref` while an in-flight step has not yet updated it (inside a sync watcher on a
   // sibling address or an early `system.subscribe`), sync its readers' runs and mirror to `shown` BEFORE mutating
   // any box tables or adding `reader` so a throwing or unmounting watcher can never leak `reader` or orphan it.
+  // Initial reads can throw, mount, or release the last reader. Finish them before taking ownership.
+  readValue(system, ref)
   const existing = boxes.get(system)?.at.get(ref)
   if (existing !== undefined) syncEntry(system, existing, ref)
   let all = boxes.get(system)
   if (all === undefined) {
     const at: Boxes['at'] = new Map()
-    const stop = system.subscribe((refs) => {
+    // Observe the runtime that supplied the run, even when a decorator substitutes another subscription.
+    const off = system.subscribe === system.ops.subscribe ? undefined : system.subscribe(() => {})
+    const unsubscribe = system.ops.subscribe((refs) => {
       let firstError: unknown
       let hasError = false
       for (const changed of refs) {
@@ -551,11 +552,16 @@ const reading = (
       }
       if (hasError) throw firstError
     })
-    all = { at, stop }
+    all = {
+      at,
+      stop: () => {
+        unsubscribe()
+        off?.()
+      },
+    }
     boxes.set(system, all)
   }
-  const liveNow = readValue(system, ref)
-  const liveRun = liveNow === undefined ? undefined : shownRun(system, { ref })
+  const { value: liveNow, run: liveRun } = published(system, ref)
   let found = all.at.get(ref)
   if (found === undefined) {
     const mirror = liveNow === undefined ? undefined : makeMirror(liveNow)
@@ -578,8 +584,8 @@ const reading = (
       if (mine.at.get(ref) === found) mine.at.delete(ref)
       if (mine.at.size > 0) return
       if (boxes.get(system) === mine) {
-        mine.stop()
         boxes.delete(system)
+        mine.stop()
       }
     },
   }
@@ -592,16 +598,17 @@ const reading = (
  */
 export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resolve?: (name: string) => string) => {
   const bound = (
-    system: System,
+    system: Binding,
     state: ComputedRef<unknown>,
     target: () => { readonly ref: string; readonly run: number | undefined },
     childRef: () => string = () => target().ref,
   ): Bound<unknown, AnyEvent> => ({
     state,
     send: (event) => {
+      const delivery = takeDelivery(state)
       const { ref, run } = target()
       const unwrapped = unwrap(event) as never
-      return run === undefined ? system.send({ ref }, unwrapped) : sendRun(system, { ref }, unwrapped, run)
+      return sendRun(system, { ref }, unwrapped, run, delivery)
     },
     child: ((name: string, key?: string) => system.at(address(childRef(), name, key))) as ChildOf<Shape>,
   })
@@ -634,8 +641,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
           const finish = done
           done = undefined
           finish?.()
-          const liveNow = readValue(system, ref)
-          const live = liveNow === undefined ? undefined : shownRun(system, { ref })
+          const { value: liveNow, run: live } = published(system, ref)
           if (live !== undefined) reader.run = live
           const snap =
             liveNow ?? (lastShown === undefined ? undefined : (mirrorRaw.get(lastShown)?.() as Value | undefined))
@@ -643,15 +649,14 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         })
       }
       if (disposed) {
-        const liveNow = readValue(system, ref)
-        const live = liveNow === undefined ? undefined : shownRun(system, { ref })
+        const { value: liveNow, run: live } = published(system, ref)
         if (live !== undefined) reader.run = live
         last = shallowRef<Value | undefined>(liveNow)
       } else {
         const attached = reading(system, ref, reader)
         if (disposed) {
           attached.done()
-          last = shallowRef<Value | undefined>(readValue(system, ref))
+          last = shallowRef<Value | undefined>(published(system, ref).value)
         } else {
           // A component that is being taken down still reads what it last drew. Use `view` (plain field, not
           // `box.value`) so calling `useState(name)` inside an active effect never tracks `box`.
@@ -704,8 +709,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     let hasTarget = false
     let disposed = scope !== undefined && !scope.active
     const captureDisposed = (target: string, nextReader: Reader): void => {
-      const liveNow = readValue(system, target)
-      const live = liveNow === undefined ? undefined : shownRun(system, { ref: target })
+      const { value: liveNow, run: live } = published(system, target)
       if (live !== undefined) nextReader.run = live
       hasTarget = true
       currentRef = target
@@ -777,8 +781,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         currentDone = undefined
         finish?.()
         if (hadTarget) {
-          const liveNow = readValue(system, currentRef)
-          const live = liveNow === undefined ? undefined : shownRun(system, { ref: currentRef })
+          const { value: liveNow, run: live } = published(system, currentRef)
           if (live !== undefined) currentReader.run = live
           // Snap `boxRef` to a private ref holding the frozen kernel snapshot from `shown` at dispose time so a
           // co-mounted reader mutating the shared mirror (including same-step restarts) cannot advance `state.value`,

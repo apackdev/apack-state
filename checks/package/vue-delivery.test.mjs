@@ -6,7 +6,7 @@ import { manualClock } from '../../package/testing.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
 import { createRouter, createMemoryHistory } from 'vue-router'
-import { createApp, effectScope, reactive, shallowReactive, ref } from 'vue'
+import { createApp, effectScope, reactive, shallowReactive, ref, watch } from 'vue'
 
 function mount(t, sys, source) {
   const app = createApp({ render: () => null })
@@ -149,6 +149,7 @@ for (const [mode, wrap] of [
   ['Vue proxy', reactive],
   ['shallow Vue proxy', shallowReactive],
   ['a forwarded system', (sys) => ({ ...sys })],
+  ['a decorated send', (sys) => ({ ...sys, send: (to, event) => sys.send({ ...to }, event) })],
   ['A → B → A', (sys) => sys],
 ]) {
   // holds: step.named-run
@@ -218,4 +219,179 @@ test('a wrapper that conceals runtime identity cannot fall back to sending by ad
   const h = sys.start('a', state()({ data: { n: 0 } }))
   const wrapped = { ...sys, read: (h) => sys.read(h), send: (h, e) => sys.send(h, e) }
   assert.throws(() => mount(t, wrapped, h), /system/i)
+})
+
+// holds: step.named-run
+test('provide binds each app to the runtime its methods belong to and preserves send decorators', async (t) => {
+  const a = system(),
+    b = system()
+  t.after(() => {
+    a.close()
+    b.close()
+  })
+  const start = (sys, id) =>
+    sys.start('p', state()({ data: { id, n: 0 }, on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) } }))
+  const ha = start(a, 'a'),
+    hb = start(b, 'b')
+  let calls = 0
+  const wrapper = {
+    ...a,
+    send(to, event) {
+      calls++
+      return a.send(to, event)
+    },
+  }
+  assert.throws(() => mount(t, { ...a, read: (h) => b.read(h) }, ha), /original system snapshot/)
+  const first = mount(t, wrapper, ha)
+  Object.assign(wrapper, b)
+  const second = mount(t, wrapper, hb)
+  assert.equal(first.state.value.data.id, 'a')
+  assert.equal(second.state.value.data.id, 'b')
+  await second.send({ type: 'INC' })
+  assert.deepEqual([a.read(ha).data.n, b.read(hb).data.n, calls], [0, 1, 0])
+  await first.send({ type: 'INC' })
+  assert.deepEqual([a.read(ha).data.n, b.read(hb).data.n, calls], [1, 1, 1])
+  assert.throws(() => mount(t, { ...a, send: b.send }, ha), /same system/)
+  assert.throws(() => mount(t, { ...a, subscribe: b.subscribe }, ha), /same system/)
+})
+
+// holds: package.vue-router-sync
+test('a synchronous user move following a guard redirect starts a new navigation', async (t) => {
+  const { router, bound } = await routed(t, (v) => ({ id: v.data.id }))
+  router.beforeEach((to) => (to.path === '/safe' ? '/other' : true))
+  const stop = watch(
+    () => bound.state.value.data.id,
+    (id) => {
+      if (id === 'other') void bound.send({ type: 'SYNC', id: 'user' })
+    },
+    { flush: 'sync' },
+  )
+  t.after(stop)
+  await router.push('/expired')
+  await nextTurn()
+  assert.equal(bound.state.value.data.id, 'user')
+  assert.equal(router.currentRoute.value.path, '/user')
+  stop()
+  router.back()
+  await nextTurn()
+  assert.equal(router.currentRoute.value.path, '/other')
+})
+
+// holds: step.named-run
+test('a stale forwarding subscription cannot leave a reader attached to a retired run', async (t) => {
+  const sys = system(),
+    other = system()
+  t.after(() => {
+    sys.close()
+    other.close()
+  })
+  const model = (id) => state()({ data: { id, n: 0 }, on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) } })
+  const a = sys.start('p', model('a'))
+  const binding = mount(t, { ...sys, subscribe: (cb) => other.subscribe(cb) }, a)
+  await sys.stop(a)
+  sys.start('p', model('b'))
+  assert.equal(binding.state.value.data.id, 'b')
+  await binding.send({ type: 'INC' })
+  assert.equal(sys.read(a).data.n, 1)
+})
+
+// holds: step.named-run
+test('a forwarding decorator can queue the target through Vue and include it in a plain event', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start('p', state()({ data: { dest: '' }, on: { SHOW: (e) => ({ data: { dest: e.target.ref } }) } }))
+  const q = reactive([])
+  const binding = mount(
+    t,
+    {
+      ...sys,
+      send(to, e) {
+        q.push(to)
+        return sys.send(q.shift(), { ...e, target: to })
+      },
+    },
+    h,
+  )
+  await binding.send({ type: 'SHOW' })
+  assert.equal(sys.read(h).data.dest, 'p')
+})
+
+// holds: package.binding-per-field
+test('a failed initial snapshot check leaves no forwarding subscription', (t) => {
+  const sys = system(),
+    other = system()
+  t.after(() => {
+    sys.close()
+    other.close()
+  })
+  const h = sys.start('p', state()({ data: { n: 0 } }))
+  let listeners = 0
+  const wrapper = {
+    ...sys,
+    read: (v) => other.read(v),
+    subscribe(fn) {
+      listeners++
+      const off = sys.subscribe(fn)
+      return () => {
+        listeners--
+        off()
+      }
+    },
+  }
+  for (let i = 0; i < 3; i++) assert.throws(() => mount(t, wrapper, h), /original system snapshot/)
+  assert.equal(listeners, 0)
+})
+
+// holds: package.vue-router-sync
+test('after a redirect a second move may return to the previous slice, but an unrelated edit does not push', async (t) => {
+  for (const edit of [false, true]) {
+    const sys = system()
+    t.after(() => sys.close())
+    const h = sys.start(
+      'page',
+      state()({
+        data: { id: 'home', revision: 0 },
+        on: {
+          GO: (e) => ({ data: { id: e.id === 'bad' ? 'safe' : edit && e.id === 'other' ? 'second' : e.id } }),
+          EDIT: () => ({ data: { revision: 1 } }),
+        },
+      }),
+    )
+    const bound = mount(t, sys, h)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:id', component: { render: () => null } }],
+    })
+    await router.push('/home')
+    let redirected = false
+    router.beforeEach((to) => {
+      if (!redirected && to.path === '/safe') {
+        redirected = true
+        return '/other'
+      }
+    })
+    const stop = watch(
+      () => bound.state.value.data.id,
+      (id) => {
+        if (id === (edit ? 'second' : 'other')) void bound.send(edit ? { type: 'EDIT' } : { type: 'GO', id: 'safe' })
+      },
+      { flush: 'sync' },
+    )
+    t.after(stop)
+    t.after(
+      useRouteSync(router, bound, {
+        readState: (v) => v.data.id,
+        readRoute: (r) => r.params.id,
+        toEvent: (id) => ({ type: 'GO', id }),
+        toLocation: (id) => '/' + id,
+      }),
+    )
+    await router.push('/bad')
+    await nextTurn()
+    assert.equal(router.currentRoute.value.path, edit ? '/other' : '/safe')
+    stop()
+    router.back()
+    await nextTurn()
+    assert.equal(router.currentRoute.value.path, edit ? '/home' : '/other')
+  }
 })
