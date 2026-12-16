@@ -107,6 +107,35 @@ for (const [name, kernel] of [
   ['core', core],
   ['reference', reference],
 ]) {
+  // holds: gate.sync-bounds
+  test(`${name}: a sync after a completed stop gets a fresh timer`, async (t) => {
+    const { store, targets, flush } = manualStore()
+    const timer = manualClock()
+    const defects = []
+    const sys = runtime(kernel)({
+      store,
+      clock: { now: timer.now, after: timer.after },
+      sync: { softMs: 100, hardMs: 300 },
+      onDefect: (d) => defects.push(d.message),
+    })
+    t.after(() => sys.close())
+    const page = state()({ data: {} })
+    sys.start('a', page)
+    const stopped = sys.stop()
+    sys.start('b', page)
+    timer.advance(90)
+    flush(2)
+    await stopped
+    assert.deepEqual(targets, [1, 3])
+    timer.advance(99)
+    assert.deepEqual(defects, [])
+    timer.advance(1)
+    assert.equal(defects.length, 1)
+    assert.match(defects[0], /soft time bound .*commit 3/)
+    flush()
+    assert.equal(timer.pending(), 0)
+  })
+
   test(`${name}: the stop budget pauses during cleanup between commits`, async (t) => {
     for (const mode of ['steady', 'corrected', 'backward without elapsed']) {
       const { store, flush } = manualStore()

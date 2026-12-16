@@ -620,7 +620,8 @@ export const host = (ports: Ports): Host => {
   /** Includes valid reports already received but still queued behind the current step. */
   let received = durable
   /** The first loss or impossible report already has a place in the queue and will close the gate. */
-  let storeEnding = false
+  let storeEnding: 'beforeNextStep' | 'inOrder' | undefined
+  let inStep = false
   const signals = new Map<number, Aborts>()
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
@@ -1447,28 +1448,65 @@ export const host = (ports: Ports): Host => {
   // Validate against what was committed when the watcher was called. Publication and failures
   // both wait their turn, so a notification from inside step() or sync() cannot re-enter the gate.
   const reportWatermark = (input: Extract<GateInput, { kind: 'durable' | 'lost' }>): void => {
-    if (closed !== undefined || storeEnding) return
+    if (closed !== undefined) return
+    if (storeEnding) {
+      if (input.kind === 'lost') storeEnding = 'beforeNextStep'
+      return
+    }
     const value = input.kind === 'durable' ? input.upTo : input.durable
     try {
       checkWatermark(value, input.kind === 'lost')
     } catch (error) {
-      storeEnding = true
+      // A bad report from outside a step waits behind inputs already queued. Inside a step
+      // the store itself failed, and no later input can safely enter another transaction.
+      storeEnding = inStep ? 'beforeNextStep' : 'inOrder'
       turn(() => {
-        storeEnding = false
+        storeEnding = undefined
         if (closed === undefined) failCommit('unknown', error, undefined, undefined, undefined)
       })
       return
     }
-    if (input.kind === 'lost') storeEnding = true
+    if (input.kind === 'lost') storeEnding = 'beforeNextStep'
     else received = Math.max(received, value)
     turn(() => {
       if (closed === undefined) into(input)
     })
   }
 
+  const storeStopped = (): boolean => storeEnding === 'beforeNextStep'
+
   const take = (input: Body): void => {
     const from = ties.get(input)
     ties.delete(input)
+    let before: number | undefined
+    let stepped: ReturnType<Kernel['step']> | undefined
+    let ended: StepEnded | undefined
+    if (closed === undefined) {
+      // Leave receipts in place for shut() until the queued verdict publishes the confirmed prefix.
+      if (storeStopped()) return
+      const begun =
+        input.kind === 'ask'
+          ? deliveries.get(input.from)
+          : input.kind === 'settled'
+            ? working.get(input.work)
+            : undefined
+      try {
+        inStep = true
+        before = store.committed()
+        if (!Number.isFinite(before)) throw new Error('the store gave back a non-finite commit number')
+        if (storeStopped()) return
+        ended = store.step((unit) => {
+          // A store can report the loss when it opens the transaction, before it calls run.
+          if (storeStopped()) return
+          stepped = within(begun, () => kernel.step(config, { ...input, at: clock.now() } as Input, unit))
+        })
+      } catch (error) {
+        ended = { kind: 'unknown', why: error }
+      } finally {
+        inStep = false
+      }
+      if (stepped === undefined && ended?.kind === 'committed' && storeStopped()) return
+    }
     const waiter = awaited.get(input)
     awaited.delete(input)
     const taken = starting.get(input)
@@ -1477,40 +1515,23 @@ export const host = (ports: Ports): Host => {
       if (taken !== undefined) safe('taken', () => taken(false))
       return released(waiter)
     }
-    const begun =
-      input.kind === 'ask' ? deliveries.get(input.from) : input.kind === 'settled' ? working.get(input.work) : undefined
-    let before: number
-    try {
-      before = store.committed()
-    } catch (error) {
-      return failCommit('unknown', error, input, waiter, taken)
-    }
-    if (typeof before !== 'number' || !Number.isFinite(before)) {
-      return failCommit('unknown', new Error('the store gave back a non-finite commit number'), input, waiter, taken)
-    }
-    let stepped: ReturnType<Kernel['step']> | undefined
-    let ended: StepEnded
-    try {
-      ended = store.step((unit) => {
-        stepped = within(begun, () => kernel.step(config, { ...input, at: clock.now() } as Input, unit))
-      })
-    } catch (error) {
-      return failCommit('unknown', error, input, waiter, taken)
-    }
     if (ended === null || typeof ended !== 'object') {
       return failCommit('unknown', new Error('the store gave back no step outcome'), input, waiter, taken)
     }
     if (ended.kind === 'lost') {
-      try {
-        checkWatermark(ended.durable, true)
-      } catch (error) {
-        return failCommit('unknown', error, input, waiter, taken)
+      // A synchronous loss report was already validated. Its queued verdict owns the gate.
+      if (storeEnding) storeEnding = 'beforeNextStep'
+      else {
+        try {
+          checkWatermark(ended.durable, true)
+        } catch (error) {
+          return failCommit('unknown', error, input, waiter, taken)
+        }
       }
-      const reason = safeReason(ended.why)
       if (taken !== undefined) safe('taken', () => taken(false))
       if (waiter !== undefined) waiter.reject(new CommitFailed('lost', ended.why))
       if (closed === undefined && !storeEnding) {
-        into({ kind: 'lost', durable: ended.durable, why: reason })
+        into({ kind: 'lost', durable: ended.durable, why: safeReason(ended.why) })
       }
       return
     }

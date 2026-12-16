@@ -487,6 +487,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
   const observeBasicStore = (
     rawStore: Store | undefined,
     holdSync: () => boolean = () => false,
+    beforeStep?: () => void,
   ): { readonly store: Store | undefined; readonly violation: () => string | undefined } => {
     if (rawStore === undefined) return { store: undefined, violation: () => undefined }
     const violations: string[] = []
@@ -494,6 +495,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
       store: {
         watermark: rawStore.watermark,
         step: (run) => {
+          beforeStep?.()
           const ended = rawStore.step(run)
           checkEndedCommit(ended, rawStore, (m) => void violations.push(m))
           return ended
@@ -1238,7 +1240,12 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
       const defects: Defect[] = []
       const peerKeys: string[] = []
       let holdSync = false
-      const observed = observeBasicStore(harness.store, () => holdSync)
+      let queueMore: (() => void) | undefined
+      const observed = observeBasicStore(
+        harness.store,
+        () => holdSync,
+        () => queueMore?.(),
+      )
       const sys = openSystem(harness, {
         ...(observed.store === undefined ? {} : { store: observed.store }),
         onDefect: (d) => void defects.push(d),
@@ -1299,18 +1306,31 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
         // Attempting step 3 after tail loss must satisfy strictly the three guarantees (and no more, so both a store
         // that knows of the loss and one that only suspects it pass):
         // (1) no step is written on top of the lost one, (2) nothing of the lost step leaves, (3) the system is closed.
-        const step3 = sys.send(h, { type: 'WRITE', key: 'k3', value: 'v3' }).catch(() => {})
+        // A watcher may report loss inside step 3 and the step may also return lost. Queue two more
+        // inputs in that turn, before the verdict. Sending them after send() returns tests only a closed system.
+        const sends: Promise<void>[] = []
+        const write = (n: number): void => {
+          sends.push(sys.send(h, { type: 'WRITE', key: `k${n}`, value: `v${n}` }).catch(() => {}))
+        }
+        queueMore = () => {
+          queueMore = undefined
+          write(4)
+          write(5)
+        }
+        write(3)
         const violations: string[] = []
         const postObserved = observed.violation()
         if (postObserved !== undefined) violations.push(postObserved)
-        if (get('k3') !== undefined) {
-          violations.push(`step 3 row k3 was written on top of lost commit: ${String(get('k3'))}`)
+        for (const n of [3, 4, 5]) {
+          const row = get(`k${n}`)
+          if (row !== undefined)
+            violations.push(`step ${n} row k${n} was written on top of lost commit: ${String(row)}`)
         }
         if (!sys.closed()) violations.push('system closed after tail loss')
-        else await step3
+        else await Promise.all(sends)
         await Promise.resolve()
         if (a2AnsweredOk) violations.push('lost step ask SAVE(k2) answered ok')
-        if (peerKeys.includes('k2') || peerKeys.includes('k3')) {
+        if (peerKeys.some((key) => key !== 'k1')) {
           violations.push(`lost/post-loss output left: [${peerKeys.join(', ')}]`)
         }
         assertThat(violations.length === 0, violations.join('; '))

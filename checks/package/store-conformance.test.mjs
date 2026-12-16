@@ -52,6 +52,45 @@ test('checkStore passes all 7 cases on sim store with watermark: true (0 skipped
   )
 })
 
+test('checkStore Case 7 queues successors before the store both reports and returns loss', async () => {
+  let losses = 0
+  const results = await checkStore({
+    create: () => {
+      const { schedule } = manualSchedule()
+      const { store } = sim(schedule, { watermark: true })
+      let told
+      let lost = false
+      return {
+        store: {
+          ...store,
+          watch(w) {
+            told = w
+            return store.watch(w)
+          },
+          step(run) {
+            if (!lost) return store.step(run)
+            lost = false
+            losses++
+            const durable = store.durable()
+            told.lost(durable, 'new epoch')
+            return { kind: 'lost', durable, why: 'new epoch' }
+          },
+        },
+        put: store.put,
+        get: store.get,
+        drain: schedule.drain,
+        sync: () => store.sync(),
+        loseTail: () => {
+          store.crash()
+          lost = true
+        },
+      }
+    },
+  })
+  equal(losses, 1)
+  equal(results[6].status, 'passed')
+})
+
 test('checkStore exercises Store.sync directly, then holds the second request for both fault injections', async () => {
   const calls = []
   const windows = []
@@ -447,6 +486,8 @@ test('checkStore catches broken nested rollback, broken mid-step crash, and brok
       ok(error instanceof Error)
       ok(
         error.message.includes('step 3 row k3 was written on top of lost commit') &&
+          error.message.includes('step 4 row k4 was written on top of lost commit') &&
+          error.message.includes('step 5 row k5 was written on top of lost commit') &&
           error.message.includes('system closed after tail loss'),
         `expected broken loseTail to report both k3 written and system not closed, got: ${error.message}`,
       )

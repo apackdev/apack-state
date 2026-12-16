@@ -165,7 +165,8 @@ Supply `drain()` if the store needs a manual scheduler, a timer, or more than a 
 callbacks. It should run pending callbacks without requesting another flush. Cases 5 and 7 withhold the host's sync
 request for the second write to test a crash or loss of the unsynced tail. A watermark store already durable on
 return has no such window, so the result reports that check as skipped. A drain that flushes the tail before the
-crash fails the check.
+crash fails the check. Case 7 queues two more writes in the same turn as the first attempt after loss. A
+watcher reporting loss inside that step must prevent both writes, even when the step also returns `lost`.
 
 ## The runtime
 

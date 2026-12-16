@@ -198,6 +198,102 @@ for (const [name, kernel] of [
     equal([store.durable(), h.read('s').data.n, store.crash().rows.get('n')], [1, 1, 1])
   })
 
+  // holds: gate.watermark-order
+  for (const signal of [
+    'callback + return',
+    'return',
+    'callback',
+    'callback before run',
+    'callback + throw',
+    'impossible watermark',
+  ]) {
+    test(`${name}: ${signal} inside step prevents a later store call in the same turn`, async () => {
+      const { store, clock } = fixture()
+      const defects = []
+      const starts = []
+      const closed = []
+      const receipt = {}
+      const later = []
+      let told
+      let calls = 0
+      let reported = false
+      const h = host({
+        kernel,
+        clock,
+        outside: { defect: (d) => defects.push(d.message) },
+        store: {
+          ...store,
+          watch(w) {
+            told = w
+            return store.watch(w)
+          },
+          committed() {
+            if (reported) later.push('committed')
+            return store.committed()
+          },
+          step(run) {
+            // The initial start and first SAVE. Report its confirmation while taking x1.
+            if (++calls !== 3) return store.step(run)
+            store.sync()
+            const lost = { kind: 'lost', durable: 1, why: 'step loss' }
+            if (signal === 'return') return lost
+            if (signal === 'callback before run') {
+              told.lost(1, 'watcher loss')
+              reported = true
+              return store.step(run)
+            }
+            const result = signal === 'callback' || signal === 'impossible watermark' ? store.step(run) : lost
+            if (signal === 'impossible watermark') told.durable(3)
+            else {
+              if (signal === 'callback') store.crash()
+              told.lost(1, 'watcher loss')
+            }
+            reported = true
+            if (signal === 'callback + throw') throw new Error('after loss')
+            return result
+          },
+        },
+      })
+      h.onClose((why) => closed.push(why))
+      const put = ({ key }) => {
+        store.put(key, true)
+        return { data: { key } }
+      }
+      const state = define({
+        data: { key: 'initial' },
+        on: { PUT: put },
+        answers: { SAVE: (arg) => answered(arg.key, put(arg)) },
+      })
+      let batch
+      h.subscribe(() => {
+        if (batch) return
+        batch = [
+          h.ask('s', 'SAVE', { key: 'first' }).outcome,
+          h.send('s', { type: 'PUT', key: 'x1' }).catch((e) => e.kind),
+          h.send('s', { type: 'PUT', key: 'x2' }, undefined, undefined, receipt),
+          h.ask('s', 'SAVE', { key: 'x3' }).outcome,
+        ]
+        h.start('t', state, undefined, undefined, (started) => starts.push([started, h.read('s').data.key]))
+      })
+      h.start('s', state)
+      equal(calls, 3, 'no later store.step, even for a queued start')
+      equal(later, [], 'do not read a failed store again')
+      equal(h.closed(), true)
+      const [first, x1, , x3] = await Promise.all(batch)
+      equal(first, { ok: true, value: 'first' })
+      equal(x1, signal.includes('return') ? 'lost' : signal === 'callback + throw' ? 'unknown' : undefined)
+      equal(x3.failure.kind, signal === 'impossible watermark' ? 'unconfirmed' : 'lost')
+      equal(receipt.published.value.data.key, 'first')
+      equal(starts, [[false, 'first']])
+      equal([store.get('first'), store.get('x2'), store.get('x3')], [true, undefined, undefined])
+      if (signal !== 'impossible watermark') equal(store.get('x1'), undefined)
+      equal(closed.length, 1)
+      if (signal === 'impossible watermark') match(defects[0], /watermark 3 exceeds the committed number 2/)
+      else match(closed[0], signal === 'return' ? /step loss/ : /watcher loss/)
+      equal(defects.length, signal === 'callback + throw' ? 2 : 1)
+    })
+  }
+
   for (const report of ['durable', 'lost']) {
     test(`${name}: a queued write cannot validate an earlier ${report} report`, async () => {
       const { store, clock } = fixture()
