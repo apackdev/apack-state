@@ -108,6 +108,46 @@ for (const [name, kernel] of [
   ['reference', reference],
 ]) {
   // holds: gate.sync-bounds
+  test(`${name}: a new sync cannot inherit the previous target's soft warning`, async (t) => {
+    const { store, targets, flush } = manualStore()
+    const clock = manualClock()
+    const defects = []
+    let second
+    const sys = runtime(kernel)({
+      store,
+      clock,
+      sync: { turnSteps: 1, softMs: 10, hardMs: 100 },
+      onDefect: ({ message }) => {
+        defects.push(message)
+        if (second) return
+        // Queue another write before the old confirmation reaches the publication queue.
+        second = sys.send(h, { type: 'INC' })
+        flush()
+      },
+    })
+    t.after(() => sys.close())
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) },
+        answers: { GET: (_, { data }) => data.n },
+      }),
+    )
+    flush()
+    const first = sys.send(h, { type: 'INC' })
+    clock.advance(10)
+    assert.deepEqual(targets, [1, 2, 3])
+    const reply = sys.ask(h, 'GET')
+    flush()
+    await Promise.all([first, second])
+    assert.deepEqual(await reply, { ok: true, value: 2 })
+    assert.equal(defects.length, 1)
+    assert.match(defects[0], /soft time bound .*commit 2/)
+    assert.equal(clock.pending(), 0)
+  })
+
+  // holds: gate.sync-bounds
   test(`${name}: the hard timer is already running while a slow warning is reported`, (t) => {
     const { store } = manualStore()
     const clock = manualClock()

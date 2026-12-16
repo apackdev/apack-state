@@ -658,7 +658,6 @@ export const host = (ports: Ports): Host => {
   }
   interface LeavingStep {
     readonly commit: number
-    readonly hasOutput: boolean
     readonly waiter: SendWaiter | undefined
   }
   const awaited = new Map<Body, SendWaiter>()
@@ -666,6 +665,8 @@ export const host = (ports: Ports): Host => {
   const starting = new Map<Body, (started: boolean) => void>()
   /** For each step given to the gate and not yet let go or dropped, in the order given. */
   const leaving: LeavingStep[] = []
+  // Commit numbers only rise. Once this output leaves, received already covers it.
+  let lastOutputCommit = Number.NEGATIVE_INFINITY
   /** Steps held in the current turn since the last mid-turn sync ask. */
   let stepsInTurn = 0
   /** The single in-flight host-asked sync, if any. */
@@ -762,26 +763,6 @@ export const host = (ports: Ports): Host => {
     stopBySync(`sync failed: ${reason}`, `sync could not be confirmed: ${reason}`, error)
   }
 
-  const wantedSyncTarget = (forceAll: boolean): number | undefined => {
-    if (leaving.length === 0) return undefined
-    let last = forceAll ? leaving.length - 1 : -1
-    if (!forceAll) {
-      for (let i = leaving.length - 1; i >= 0; i--) {
-        if (leaving[i]!.hasOutput) {
-          last = i
-          break
-        }
-      }
-    }
-    if (last < 0) return undefined
-    let target = Number.NEGATIVE_INFINITY
-    for (let i = 0; i <= last; i++) {
-      const commit = leaving[i]!.commit
-      if (commit > target) target = commit
-    }
-    return Number.isFinite(target) ? target : undefined
-  }
-
   const armSyncTimer = (mine: { readonly target: number }): void => {
     if (syncTimer !== undefined) return
     const onHardTimeout = (): void => {
@@ -825,9 +806,21 @@ export const host = (ports: Ports): Host => {
   }
 
   const maybeAskSync = (forceAll: boolean): void => {
-    if (!watermark || closed !== undefined || storeEnding || syncAsk !== undefined || leaving.length === 0) return
-    const target = wantedSyncTarget(forceAll)
-    if (target === undefined || target <= received) return
+    if (!watermark || closed !== undefined || storeEnding || leaving.length === 0) return
+    // Publication waits behind queued inputs. A confirmed target need not block their next
+    // flush. Retire it here, outside the watcher, so a sync that reports then throws still fails.
+    if (syncAsk !== undefined) {
+      if (received < syncAsk.target) return
+      syncAsk = undefined
+      // A system stop shares its timer across consecutive targets.
+      if (!stopping) {
+        softTimeTripped = false
+        clearSyncTimers()
+        if (storeEnding || closed !== undefined) return
+      }
+    }
+    const target = forceAll ? leaving[leaving.length - 1]!.commit : lastOutputCommit
+    if (target <= received) return
     if (stopping) stopWaitingSince ??= elapsed()
     const mine = { target }
     syncAsk = mine
@@ -1674,8 +1667,8 @@ export const host = (ports: Ports): Host => {
     }
     const logged = stepped.outputs.find((one) => one.kind === 'log')
     if (from !== undefined && logged?.kind === 'log') caused.set(logged.step.number, from)
-    const entry: LeavingStep = { commit, hasOutput: hasOutput(stepped.outputs), waiter }
-    leaving.push(entry)
+    if (watermark && hasOutput(stepped.outputs)) lastOutputCommit = commit
+    leaving.push({ commit, waiter })
     into({
       kind: 'committed',
       commit,

@@ -26,6 +26,69 @@ for (const [name, kernel] of [
   ['core', core],
   ['reference', reference],
 ]) {
+  // holds: gate.host-asks-sync
+  for (const stop of [false, true]) {
+    test(`${name}: a burst can sync again before publication${stop ? ' while stopping' : ''}`, async () => {
+      const { store, clock } = fixture()
+      const targets = [],
+        seen = [],
+        defects = []
+      const h = host({
+        kernel,
+        clock,
+        sync: { turnSteps: 2, softHeld: 2, hardHeld: 3 },
+        store: {
+          ...store,
+          sync(target) {
+            targets.push(target)
+            store.sync()
+          },
+        },
+        outside: { defect: (d) => defects.push(d.message) },
+      })
+      let saves, stopped
+      h.subscribe(() => {
+        const value = h.read('s')
+        if (value) seen.push(value.data.n)
+        if (saves) return
+        // All five inputs and the optional stop are queued before even the first sync.
+        saves = Array.from({ length: 5 }, () => h.ask('s', 'SAVE').outcome)
+        if (stop) stopped = h.stop()
+      })
+      h.start('s', counter(store))
+      const replies = await Promise.all(saves)
+      if (stop) equal(await stopped, [])
+      equal([targets, defects, h.closed()], [[2, 4, 5], [], false])
+      equal(seen, [0, 1, 2, 3, 4, 5])
+      equal(
+        replies,
+        [1, 2, 3, 4, 5].map((value) => ({ ok: true, value })),
+      )
+      equal([store.durable(), store.crash().rows.get('n')], [5, 5])
+    })
+  }
+
+  test(`${name}: a sync that confirms then throws stops after releasing the confirmed step`, async () => {
+    const { store, clock } = fixture()
+    const defects = []
+    const h = host({
+      kernel,
+      clock,
+      store: {
+        ...store,
+        sync() {
+          store.sync()
+          throw new Error('failure after confirmation')
+        },
+      },
+      outside: { defect: (d) => defects.push(d.message) },
+    })
+    h.start('s', counter(store))
+    equal(await h.ask('s', 'SAVE').outcome, { ok: true, value: 1 })
+    equal([h.closed(), h.read('s').data.n, defects.length], [true, 1, 1])
+    match(defects[0], /failure after confirmation/)
+  })
+
   for (const size of [1, 3]) {
     test(`${name}: synchronous confirmation at hardHeld=${size} keeps every reply`, async () => {
       const { store, clock } = fixture()
