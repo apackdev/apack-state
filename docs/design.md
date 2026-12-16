@@ -187,7 +187,10 @@ the run the reader saw. A decorated `read` can project a snapshot, for example t
 Return a stable view for each snapshot, preserve whether the state is running, and read the same
 address on the same system. Apps can display different views of one address. Each view is cached
 by the original snapshot, including for a route send that settles after another change. Mixing methods
-from different known systems is an error.
+from different known systems is an error. If a projection fails after reading a replacement snapshot,
+the binding reports the error and keeps the last displayed run. A forwarded handle can pass through a
+proxy that refuses either symbol reads or descriptor lookup. If both throw, delivery fails because the
+runtime cannot verify the original target.
 
 A component test can provide just `read`, `send` and `subscribe`. Add `at` if the component calls
 `child`. When all three identifying methods

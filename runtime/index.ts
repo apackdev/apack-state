@@ -518,7 +518,9 @@ let reading: ((owner: RunOps, ref: string) => void) | undefined
 export const projectedRead = (system: Binding, ref: string, previous?: Value): Partial<Value> | undefined => {
   const outer = reading
   let crossed = false
+  let read = false
   reading = (owner, address) => {
+    read = true
     if (owner !== system.ops || address !== ref) crossed = true
   }
   try {
@@ -526,9 +528,9 @@ export const projectedRead = (system: Binding, ref: string, previous?: Value): P
     if (crossed) throw new Error('A Vue binding must read the original system snapshot at its address')
     return value
   } catch (error) {
-    // A failed forwarding hook cannot interrupt a publication. Never substitute a
-    // raw snapshot for a projected view or accept a different system's read.
-    if (!crossed && previous && system.views?.get(previous) === previous) return system.ops?.read(ref)
+    // Recover a failed forwarding hook only before it reads the snapshot.
+    // A later throw may be a formatting failure even if the previous view was unchanged.
+    if (!read && previous && system.views?.get(previous) === previous) return system.ops?.read(ref)
     throw error
   } finally {
     reading = outer
