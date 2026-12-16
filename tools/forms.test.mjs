@@ -143,8 +143,13 @@ const checkTree = (files = {}, forms = miniForms, scopes = miniScopes) => {
   }
 }
 
-test('this repository passes the ledger of forms check with every form derived from door/index.ts', () => {
+test('this repository passes the ledger of forms check with every form derived from door/index.ts', (t) => {
+  // Compare this check on the same machine with node --test --test-name-pattern='this repository' tools/forms.test.mjs.
+  const started = performance.now()
   deepStrictEqual(formsProblems(ROOT), [])
+  t.diagnostic(
+    `formsProblems checked ${Object.keys(FORMS).length} forms in ${Math.round(performance.now() - started)} ms`,
+  )
   const door = doorForms(ROOT)
   deepStrictEqual(door.error, undefined)
   ok(door.keys.size === 14, `expected 14 Typed key forms, got ${door.keys.size}: ${[...door.keys].join(', ')}`)
@@ -401,14 +406,14 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'sneaky',
     ],
     [
-      'generic interface extending Partial<T> inside conditional branch',
+      'generic interface extending Partial of an object with a type parameter inside a conditional branch',
       {
         'door/index.ts': miniDoor
           .replace(
             'type CallsKey<S>',
             [
-              'interface Box<T> extends Partial<T> {}',
-              'type Cond<S> = S extends { extra: unknown } ? Box<{ readonly sneaky: () => void }> : {}',
+              'interface Box<T> extends Partial<{ readonly sneaky: () => T }> {}',
+              'type Cond<S> = S extends { extra: unknown } ? Box<S> : {}',
               'type CallsKey<S>',
             ].join('\n'),
           )
@@ -694,21 +699,6 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       'secret',
     ],
     [
-      'Extract over reversed generic `keyof Record<string, S>` preserves literal form key',
-      {
-        'door/index.ts': miniDoor
-          .replace(
-            'type CallsKey<S>',
-            [
-              "type Extra<S> = S extends { readonly magic: true } ? { readonly [K in Extract<keyof Record<string, S>, 'secret'>]?: S } : {}",
-              'type CallsKey<S>',
-            ].join('\n'),
-          )
-          .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
-      },
-      'secret',
-    ],
-    [
       'Extract over generic index-signature alias `keyof Base<S>` preserves non-named literal form key',
       {
         'door/index.ts': miniDoor
@@ -732,7 +722,8 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
             'type CallsKey<S>',
             [
               'interface BaseI<S> { readonly [k: string]: S | undefined; readonly dummy?: S }',
-              'type Extra<S> = S extends { readonly magic: true } ? Pick<{ readonly dummy?: S; readonly sneaky?: () => void }, keyof BaseI<S>> : {}',
+              'type Other<S> = { readonly dummy?: S; readonly sneaky?: () => void }',
+              'type Extra<S> = S extends { readonly magic: true } ? Pick<Other<S>, keyof Other<S> & keyof BaseI<S>> : {}',
               'type CallsKey<S>',
             ].join('\n'),
           )
@@ -779,7 +770,8 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
             'type CallsKey<S>',
             [
               'type TplBase<S> = { readonly [k: `x_${string}`]: S | undefined; readonly dummy?: S }',
-              'type Extra<S> = S extends { readonly magic: true } ? Pick<{ readonly dummy?: S; readonly x_secret?: () => void }, keyof TplBase<S>> : {}',
+              'type Other<S> = { readonly dummy?: S; readonly x_secret?: () => void }',
+              'type Extra<S> = S extends { readonly magic: true } ? Pick<Other<S>, keyof Other<S> & keyof TplBase<S>> : {}',
               'type CallsKey<S>',
             ].join('\n'),
           )
@@ -1438,6 +1430,21 @@ test('adding a key to Typed via inline, helper, utility, mapped, string-literal,
       `${label}: ${problems.join('; ') || 'no problems'}`,
     )
   }
+
+  // Extract<string, 'secret'> is never. Reversing the arguments must not
+  // produce the key that Extract<'secret', string> produces above.
+  const reversedExtract = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        [
+          "type Extra<S> = S extends { readonly magic: true } ? { readonly [K in Extract<keyof Record<string, S>, 'secret'>]?: S } : {}",
+          'type CallsKey<S>',
+        ].join('\n'),
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & Extra<S>'),
+  })
+  deepStrictEqual(reversedExtract, [])
 
   // Omit must not falsely flag the omitted key itself
   const omitDropsOmittedKey = checkTree({
@@ -3158,7 +3165,7 @@ type RareWrapped<S> = S extends { readonly __rareWrap: true }
   ? {
       readonly on?: Readonly<{ readonly [K in string]?: (event: unknown, scope: Scope & { readonly sneakyReadonlyOnVerb: () => void }) => void }> & { readonly [K in string]?: RareHandlers['fn'] }
       readonly calls?: (build: Readonly<{ readonly single: (opts: { readonly work: () => unknown; readonly sneakyReadonlyCallOpt?: number }) => Built<'call single'> }> & Record<'each', (opts: { readonly work: () => unknown; readonly sneakyRecordCallOpt?: number }) => Built<'call each'>>) => unknown
-      readonly run?: Readonly<(run: (opts: { readonly work: () => unknown; readonly sneakyOuterReadonlyOpt?: number }) => Built<'run'>) => unknown>
+      readonly run?: Readonly<{ build: (run: (opts: { readonly work: () => unknown; readonly sneakyOuterReadonlyOpt?: number }) => Built<'run'>) => unknown }>['build']
     }
   : {}
 type CallsKey<S>`,
@@ -3274,7 +3281,7 @@ export const state = (() => (def: any) => def) satisfies StateMaker`,
     satisfiesStateMaker.join('; '),
   )
 
-  // R5-2: `isBuiltReturnAst` threads `env`, follows `Readonly<Built<...>>`, and follows constrained `<R extends Built<...>>`
+  // R5-2: preserve builder options through `Readonly<Built<...>>` and constrained `<R extends Built<...>>`
   const builtReturnVariants = checkTree({
     'door/index.ts': miniDoor
       .replace(
@@ -3370,7 +3377,7 @@ export const state: StateMakers['make'] = (() => (def: unknown) => def) as unkno
     directObjectUnionForm.join('; '),
   )
 
-  // R6-4: `[BUILT]` brand on inline TypeLiteralNode return type is recognized by `isBuiltReturnAst`
+  // R6-4: `[BUILT]` brand on an inline return type still exposes builder options
   const builtBrandLiteral = checkTree({
     'door/index.ts': miniDoor
       .replace(
@@ -3779,13 +3786,13 @@ export const defineNet = <N extends Net>() => (false as boolean ? ({} as Pick<Ex
     )
   }
 
-  // R10-5: `collectDirectEntryTableAst` walks interface heritage and indexed-access table types
+  // R10-5: direct entry tables include inherited and indexed properties
   const directTableHeritageAndIndexed = checkTree(
     {
       'door/index.ts': miniDoor
         .replace(
           'type CallsKey<S>',
-          `interface BaseAnsTable { readonly [K in string]?: { readonly work: () => unknown; readonly sneakyExtAnsOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyExtAnsVerb: () => void }) => void } }
+          `interface BaseAnsTable { readonly [key: string]: { readonly work: () => unknown; readonly sneakyExtAnsOpt?: boolean; readonly done?: (out: unknown, scope: Scope & { readonly sneakyExtAnsVerb: () => void }) => void } }
 interface ExtAnsTable extends BaseAnsTable {}
 type TableHolder = { readonly answers: { readonly [K in string]?: { readonly work: () => unknown; readonly sneakyIdxAnsOpt?: boolean } } }
 type RareAns<S> = S extends { readonly __rareAns: true } ? { readonly answers?: (a: (o: { readonly work: () => unknown }) => Built<'answer'>) => ExtAnsTable | TableHolder['answers'] } : {}
@@ -3818,7 +3825,8 @@ type CallsKey<S>`,
     )
   }
 
-  // R11-1: generic/non-literal IndexedAccessTypeNode falls back to all property/index values across AST walkers
+  // R11-1: use the concrete lookup keys for both handler scope and run builder.
+  // keyof S includes __rareR11 here, so testing keyof S extends 'a' would always give never.
   const nonLiteralIndexed = checkTree({
     'door/index.ts': miniDoor
       .replace(
@@ -3830,7 +3838,7 @@ type DirectRec<K extends string> = Record<string, { readonly work: () => unknown
 type RareNonLitIdx<S> = S extends { readonly __rareR11: true }
   ? ExtraByStr<keyof S & string> & {
       readonly on?: { readonly [K in keyof S & string]?: OnHandlers[K extends keyof OnHandlers ? K : never] }
-      readonly run?: ((b: RunBuilders[keyof S extends keyof RunBuilders ? keyof S : never]) => Built<'run'>) | DirectRec<keyof S & string>
+      readonly run?: ((b: RunBuilders[keyof RunBuilders extends keyof S ? keyof RunBuilders : never]) => Built<'run'>) | DirectRec<keyof S & string>
     }
   : {}
 type CallsKey<S>`,
@@ -3849,7 +3857,7 @@ type CallsKey<S>`,
     )
   }
 
-  // R11-2: `collectStatesChildAstNodes` handles `IndexedAccessTypeNode` under `states`
+  // R11-2: an indexed access under `states` exposes child definitions
   const indexedStatesBox = checkTree({
     'door/index.ts': miniDoor
       .replace(
@@ -4256,7 +4264,7 @@ export function state<S = {}>(...args: unknown[]): unknown { return args[0] }`,
     overloadRestTuple.join('; '),
   )
 
-  // R14-2: function-local type alias capturing an outer generic type parameter is expanded via AST
+  // R14-2: a function-local type alias captures an outer generic type parameter
   const localTypeAliasCapture = checkTree({
     'door/index.ts': miniDoor.replace(
       'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
@@ -4487,4 +4495,87 @@ test('a generic signature shadows a builder parameter without hiding real defini
     })
   deepStrictEqual(fixture(''), [])
   ok(fixture('& { readonly newForm?: () => void }').some((error) => error.includes("door form 'newForm'")))
+})
+
+test('the compiler resolves aliased guards and intrinsic remaps, including the removed arm', () => {
+  const result = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        [
+          "type Enabled = { readonly feature: 'enabled' }",
+          "type WhenEnabled<S> = S extends Enabled ? { [K in 'save' | 'drop' as K extends 'drop' ? never : Capitalize<K>]?: (s:S) => void } : {}",
+          'type CallsKey<S>',
+        ].join('\n'),
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & WhenEnabled<S>'),
+  })
+  deepStrictEqual(result, ["door form 'Save' (on Typed in door/index.ts) has no row in tools/forms.mjs"])
+})
+
+test('a mapped-away call signature and an impossible indexed lookup expose no options', () => {
+  const result = checkTree({
+    'door/index.ts': miniDoor
+      .replace(
+        'type CallsKey<S>',
+        [
+          "type Builder = (opts: { ghost: number }) => Built<'run'>",
+          'type Table = { a: Builder }',
+          'type Blocked<S> = S extends { enabled: true } ? {',
+          '  run?: Readonly<(build: Builder) => unknown> | ((build: Table[keyof S extends keyof Table ? keyof S : never]) => unknown)',
+          '} : {}',
+          'type CallsKey<S>',
+        ].join('\n'),
+      )
+      .replace('& CallsKey<S>', '& CallsKey<S> & Blocked<S>'),
+  })
+  deepStrictEqual(result, [])
+})
+
+test('a second instantiation of the same builder alias contributes its own definition keys', () => {
+  const result = checkTree({
+    'door/index.ts': `${miniDoor}
+    export interface Net { here: unknown; peers: unknown; views: unknown }
+    type Entry<N> = N extends { field: infer K extends string } ? Partial<Record<K, number>> : {}
+    interface NetStateBuilderShape<N> {
+      <S>(): <D extends Typed<S>>(def: D & Entry<N>) => D
+    }
+    export type NetStateBuilder<N> = NetStateBuilderShape<N>
+    export type DefinedNet<N> = {
+      state: NetStateBuilder<N>
+      extra: NetStateBuilder<{ field: 'secondBuilder' }>
+    }`,
+  })
+  deepStrictEqual(result, [
+    "door form 'secondBuilder' (on state()/NetDefiner in door/index.ts) has no row in tools/forms.mjs",
+  ])
+})
+
+test('one guard cannot mask another when conditions require different field values', () => {
+  const guards = {
+    literal: "{ feature: 'red' }",
+    text: '{ tag: string }',
+    aliased: 'Guard',
+    nested: "{ nested: { mode: 'x' } }",
+    disabled: '{ enabled: false }',
+    enabled: '{ enabled: true }',
+    pair: '{ id: number; label: string }',
+    flag: '{ show: boolean }',
+    optional: '{ id?: string }',
+    intersection: '{ k: string } & { x: number }',
+    union: '{ foo: true } | { bar: true }',
+  }
+  const extra = Object.entries(guards)
+    .map(([name, guard]) => ` & (S extends ${guard} ? { readonly ${name}?: string } : {})`)
+    .join('\n')
+  const result = checkTree({
+    'door/index.ts':
+      "type Guard = { config: { tag: 'a' | 'b' } }\n" + miniDoor.replace('& CallsKey<S>', '& CallsKey<S>' + extra),
+  })
+  deepStrictEqual(
+    result.sort(),
+    Object.keys(guards)
+      .map((name) => `door form '${name}' (on Typed in door/index.ts) has no row in tools/forms.mjs`)
+      .sort(),
+  )
 })
