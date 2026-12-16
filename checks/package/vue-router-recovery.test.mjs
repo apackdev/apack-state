@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate as turn } from 'node:timers/promises'
-import { createApp, createRenderer, effectScope, ref, shallowRef, nextTick, watch } from 'vue'
+import { computed, createApp, createRenderer, effectScope, ref, shallowRef, nextTick, watch } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { CommitFailed, state, system } from '../../package/index.ts'
 import { manualClock } from '../../package/testing.ts'
@@ -48,13 +48,13 @@ function delayed() {
     },
   }
 }
-function mount(t, sys) {
+function mount(t, sys, name = 'page') {
   const app = createApp({ render: () => null })
   const { provide, useState } = vueBinding()
   provide(app, sys)
   const scope = effectScope()
   t.after(() => scope.stop())
-  return scope.run(() => app.runWithContext(() => useState('page')))
+  return scope.run(() => app.runWithContext(() => useState(name)))
 }
 
 const page = state()({
@@ -497,36 +497,133 @@ test('a forwarding async send retains a delayed normalization and Back skips the
 })
 
 // holds: package.vue-router-sync
-test('stop detaches navigation hooks while the replacement is pending', async () => {
-  let off = 0
-  const router = {
-    currentRoute: ref('a'),
-    push: async () => ({ type: 8 }),
-    replace: async () => {},
-    afterEach: () => () => {
-      off++
-    },
-    onError: () => () => {
-      off++
-    },
-  }
+test('taking over a failed navigation preserves intent and leaves the next move live', async (t) => {
+  const router = await real('/a')
+  router.onError(() => {})
+  router.beforeEach((to) => {
+    if (to.path === '/b') throw new Error('guard failure')
+  })
   const current = ref('a')
-  const stop = useRouteSync(
-    router,
-    {
-      state: current,
-      send() {
-        assert.fail('disposed')
+  const sends = [],
+    errors = []
+  t.after(
+    useRouteSync(
+      router,
+      {
+        state: current,
+        send(id) {
+          sends.push(id)
+          current.value = id
+        },
       },
-    },
-    plain,
+      {
+        ...byId,
+        onError(error, takeOver) {
+          errors.push(error.message)
+          takeOver()
+        },
+      },
+    ),
   )
   current.value = 'b'
   await turn()
-  stop()
+  assert.deepEqual(errors, ['guard failure'])
+  assert.deepEqual([current.value, router.currentRoute.value.path, sends], ['b', '/a', []])
+  current.value = 'c'
   await turn()
-  assert.equal(off, 2)
+  assert.deepEqual([current.value, router.currentRoute.value.path, sends], ['c', '/c', []])
 })
+
+// holds: package.vue-router-sync
+test('one route projection preserves two states moving in the same tick', async (t) => {
+  const router = await real('/test?x=a&y=b&keep=yes#hash')
+  const sys = system()
+  t.after(() => sys.close())
+  const change = (e) => ({ data: { id: e.id } })
+  sys.start(
+    'x',
+    state()({
+      data: { id: 'a' },
+      on: {
+        OPEN: change,
+        ROUTE: ({ x, y }, { tell }) => {
+          tell('y', { type: 'OPEN', id: y })
+          return { data: { id: x } }
+        },
+      },
+    }),
+  )
+  sys.start('y', state()({ data: { id: 'b' }, on: { OPEN: change } }))
+  const x = mount(t, sys, 'x'),
+    y = mount(t, sys, 'y')
+  const moves = []
+  router.afterEach((to) => moves.push(to.fullPath))
+  const pair = {
+    state: computed(() => ({ x: x.state.value.data.id, y: y.state.value.data.id })),
+    send: x.send,
+  }
+  t.after(
+    useRouteSync(router, pair, {
+      readState: identity,
+      readRoute: ({ query }) => ({ x: query.x, y: query.y }),
+      toEvent: (slice) => ({ type: 'ROUTE', ...slice }),
+      toLocation: (slice, route) => ({ path: route.path, query: { ...route.query, ...slice }, hash: route.hash }),
+    }),
+  )
+  await Promise.all([x.send({ type: 'OPEN', id: 'A' }), y.send({ type: 'OPEN', id: 'B' })])
+  await turn()
+  assert.deepEqual(moves, ['/test?x=A&y=B&keep=yes#hash'])
+  assert.deepEqual(pair.state.value, { x: 'A', y: 'B' })
+  router.back()
+  await turn()
+  assert.deepEqual(pair.state.value, { x: 'a', y: 'b' })
+  assert.equal(moves.length, 2)
+})
+
+for (const disposal of ['manual', 'scope']) {
+  // holds: package.vue-router-sync
+  test(disposal + ' stop detaches all navigation hooks while the replacement is pending', async () => {
+    const active = { beforeEach: 0, afterEach: 0, onError: 0 }
+    const register = (hook) => () => {
+      active[hook]++
+      return () => {
+        active[hook]--
+      }
+    }
+    const router = {
+      currentRoute: ref('a'),
+      push: async () => ({ type: 8 }),
+      replace: async () => {},
+      beforeEach: register('beforeEach'),
+      afterEach: register('afterEach'),
+      onError: register('onError'),
+    }
+    const current = ref('a')
+    const scope = effectScope()
+    const stop = scope.run(() =>
+      useRouteSync(
+        router,
+        {
+          state: current,
+          send() {
+            assert.fail('disposed')
+          },
+        },
+        plain,
+      ),
+    )
+    current.value = 'b'
+    await turn()
+    assert.deepEqual(active, { beforeEach: 1, afterEach: 1, onError: 1 })
+    if (disposal === 'manual') stop()
+    else scope.stop()
+    await turn()
+    assert.deepEqual(active, { beforeEach: 0, afterEach: 0, onError: 0 })
+    stop()
+    scope.stop()
+    assert.deepEqual(active, { beforeEach: 0, afterEach: 0, onError: 0 })
+  })
+}
 
 // holds: package.vue-router-sync
 test('an obsolete guard cannot complete a newer navigation while its replacement is pending', async (t) => {

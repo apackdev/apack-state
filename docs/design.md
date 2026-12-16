@@ -299,8 +299,26 @@ A loop, and the only code that awaits:
 
 ### Route synchronization
 
-Call `useRouteSync` once in component setup or after the router is ready. The default comparison accepts
-primitives, flat arrays and flat records, including query fields such as `{ tag: ['a', 'b'] }`. Supply `equal`
+Use one `useRouteSync` per router in component setup or after the router is ready. Independent pushes in one
+tick can cancel each other and roll back an earlier edit. Combine all URL-owned fields in one projection.
+For example, when two bound states share a URL, the first can handle a `ROUTE` event and tell the second
+its new value in the same step. The router then sees both edits in one navigation.
+
+```ts
+const pair = {
+  state: computed(() => ({ x: x.state.value.data.id, y: y.state.value.data.id })),
+  send: x.send,
+}
+useRouteSync(router, pair, {
+  readState: (value) => value,
+  readRoute: ({ query }) => ({ x: String(query.x ?? ''), y: String(query.y ?? '') }),
+  toEvent: (slice) => ({ type: 'ROUTE' as const, ...slice }),
+  toLocation: (slice, route) => ({ path: route.path, query: { ...route.query, ...slice }, hash: route.hash }),
+})
+```
+
+The default comparison accepts primitives, flat arrays and flat records, including query fields such as
+`{ tag: ['a', 'b'] }`. Supply `equal`
 for nested slices. An invalid initial projection throws before either watcher starts. A later one stops both
 watchers and reports the problem once.
 

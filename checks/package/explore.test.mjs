@@ -1364,3 +1364,34 @@ test('postcondition callback faults are checked after async reads', async () => 
   strictEqual(result.complete, false)
   ok(result.failure.error.message.includes('unexpected fault in subscriber: observer failed'))
 })
+
+// holds: package.explore-one-system
+test('an unexpectedly empty replay exposes the missing ready lanes at rest', async () => {
+  let runs = 0
+  await rejects(
+    explore(({ schedule }) => {
+      if (runs++ !== 0) return
+      schedule.does('a', ['step', () => {}])
+      schedule.does('b', ['step', () => {}])
+    }),
+    (error) => {
+      ok(error.cause?.message.includes('diverged at step 1'))
+      ok(error.cause.message.includes('expected ready lanes ["#1 a: step","#2 b: step"], got []'))
+      return true
+    },
+  )
+})
+
+// holds: package.explore-one-system
+test('a completed postcondition cannot leave new work pending', async () => {
+  const scenario =
+    ({ schedule }) =>
+    () => {
+      schedule.later({ label: 'too late' }, () => {})
+    }
+  const result = await explore(scenario)
+  strictEqual(result.complete, false)
+  ok(result.failure.error.message.includes('schedule came to rest'))
+  const again = await replay(scenario, result.failure.choices)
+  strictEqual(again.error.message, result.failure.error.message)
+})

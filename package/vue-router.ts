@@ -141,7 +141,8 @@ const redirectedFromOf = <Route>(route: Route): Route | undefined => {
 
 /**
  * Reconciles a reactive router bidirectionally with a running `@apackdev/state/vue` surface using superseding
- * latest-wins semantics.
+ * latest-wins semantics. Install one sync per router. Combine fields from multiple states in one
+ * projection so edits in the same tick produce a single navigation.
  *
  * - Waits on the promise `bound.send` returns, so hosts that commit asynchronously (such as a store with a durability
  *   watermark) converge once the commit becomes durable; a rejected commit puts the route back to what the state says.
