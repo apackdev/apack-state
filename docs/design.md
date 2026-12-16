@@ -143,8 +143,14 @@ It is `Kernel.gate` in the contract, with a configuration of its own:
 - **A store that kept less than a step that left on its word needed is a loss whenever it says so.** A stop that
   finds it so is told as a loss is. After the gate has closed it is still a defect, and halts a gate that had only
   stopped. A later, deeper loss of a confirmed step raises another defect. Future asks fail as `lost`.
-  Cleanup and each `onClose` callback run only once. The host checks the retained prefix against commit
-  numbers it has seen, since the store itself may be unavailable after a loss.
+  Cleanup and each `onClose` callback run only once.
+- **Another writer can extend the retained prefix.** A finite loss report, through the watcher or the return
+  from `step`, immediately prevents new transactions. An open host checks `committed()` at most once, only
+  when the reported prefix exceeds every commit it has seen. This is the only store operation allowed after
+  a loss. A verified prefix releases held steps through that number. If verification throws or returns a
+  nonfinite or lower number, only previously confirmed steps leave. The remaining held steps are dropped as
+  `unconfirmed`. The interrupted send and future asks still fail as `lost`. Repeated reports never repeat
+  the read or shutdown. A nonfinite watermark is invalid and never establishes a retained prefix.
 - **A loss is measured against the last step that left.** The gate keeps that beside what the store said. A stop
   below what the store said and not below any step that left is a stop. What the store says is durable after the
   gate closed lets nothing go, so losing it is no loss of what left.
@@ -282,6 +288,14 @@ What a system adds for a program, each held by a claim:
   `afterTransact`; the queue in its window shell is the code this makes unnecessary.
 - **The package's `system` runs on the real clock unless given one.** The runtime layer is compiled against no
   platform, so `runtime(kernel)` keeps requiring a clock; the package, which runs on one, gives it.
+  A watermark store reports durability through `watch` even if it omits `sync`. The host warns after one
+  second and closes a stalled system after 30 seconds or 16,384 held steps by default. Check watcher delivery
+  or implement `Store.sync` to request a flush. Increase `sync.hardMs` or `sync.hardHeld` for slower stores.
+  The wait starts with the request. A late warning and time spent in `onDefect` consume the same budget.
+  If the warning arrives past a later hard deadline, the host queues a zero-delay timeout. A durability
+  report already waiting can run first. Equal soft and hard limits use one timeout with no warning.
+  If either elapsed-time reading throws, the host reports the clock fault and uses the normal interval
+  between soft and hard timeouts. A backwards reading queues the timeout without granting extra time.
   A whole-system `stop()` shares one soft time budget across durability waits, pausing it during cleanup.
   A custom clock can omit `elapsed()` if `now()` advances in step with its timers. If wall time can jump, supply
   `elapsed()` in monotonic milliseconds so the host can measure a wait before cancelling its timer for cleanup.
@@ -327,9 +341,10 @@ useRouteSync(router, pair, {
 ```
 
 The default comparison accepts primitives, flat arrays and flat records, including query fields such as
-`{ tag: ['a', 'b'] }`. Supply `equal`
-for nested slices. An invalid initial projection throws before either watcher starts. A later one stops both
-watchers and reports the problem once.
+`{ tag: ['a', 'b'] }`. Supply `equal` for nested slices. With a custom comparator you can return `v.data`
+directly or include it in a plain record or array. The watcher tracks the binding's revision and retains its
+snapshot for comparison. Unrelated objects keep their identity. An invalid initial projection throws before
+either watcher starts. A later one stops both watchers and reports the problem once.
 
 An active navigation error is reported and sync stays active. A failed route-driven send normally rolls the
 URL back. To navigate elsewhere, call `takeOver()` synchronously inside `onError(error, takeOver)` before
@@ -343,7 +358,11 @@ an await relies on the visible snapshots.
 
 When a later navigation cancels a push, Vue Router's `afterEach` and `onError` hooks tell sync when the later
 navigation ends, including failure without a route change. Two URLs can share a projection, so sync matches
-a failed navigation with the result of its push. An earlier guard can hide a pending navigation from
+a failed navigation with the result of its push. A redirect to the current URL can finish a replacement
+without changing that URL. Before rolling back, sync checks whether a newer navigation is still pending.
+The same check delays a correction from a pending route event until the new navigation settles.
+If another navigation displaced a normalization, sync allows one bounded correction.
+An earlier guard can hide a pending navigation from
 `beforeEach`. If the router provides no evidence of a replacement, sync reconciles against the visible
 route. A normalization can then supersede the hidden navigation. Install sync before asynchronous guards
 when possible. A router without hooks can only reconcile against the route visible when the push settles
@@ -424,9 +443,10 @@ work already has.
 
 ## What the contract has so far
 
-`contract/index.ts` is the contract, and the reference meets all of it. A kernel is six functions over a
-configuration that is never written to: `create`, `step`, `read`, `snapshot`, `idle`, and `size`, which says how
-much a configuration keeps, by a measure of the kernel's own (`step.keeps-what-is-live`).
+`contract/index.ts` is the contract, and the reference meets all of it. A kernel exposes seven functions
+over an immutable configuration. They are `create`, `step`, `read`, `run`, `snapshot`, `idle` and `size`.
+`run` identifies the current run at an address. `size` measures what a configuration keeps
+(`step.keeps-what-is-live`).
 
 A state declares:
 
@@ -647,7 +667,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   is outside every step. A store that retries calls its unit afresh, from a new step.
 - **A two-phase answer's `done` is handed what its work was given** (`answer.done-input`): `scope.input` holds what
   `prepare` returned (unwrapped from `prepared`), or the ask's `args` where there is no `prepare`, frozen and stored
-  on the work entry in the configuration.
+  on the work entry in the configuration. The ask's declared argument type reaches `prepare` unchanged.
+  Its prepared value reaches `work` with the inferred or explicitly declared type, so an external API can
+  accept a list declared mutable. Both inputs are frozen at runtime. Copy a list before sorting or editing it.
+  The `done` handler sees read-only arguments, input and work results.
 - **`forward(to)` answers with another's answer**: it stores `{ to, ask, args }` as plain data on the work entry
   (carrying no runtime closure), launches `FORWARD_WORK` to ask `to` the same name with the same arguments, and
   answers with the outcome, a refusal kept with its kind and what it carries. It may be returned from an answerer, a
