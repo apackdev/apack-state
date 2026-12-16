@@ -8,7 +8,7 @@ import { reference } from '../../reference/index.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
 import { createRouter, createMemoryHistory } from 'vue-router'
-import { createApp, effectScope, reactive, readonly, shallowReactive, ref, watch, watchSyncEffect } from 'vue'
+import { computed, createApp, effectScope, reactive, readonly, shallowReactive, ref, watch, watchSyncEffect } from 'vue'
 
 function mount(t, sys, source) {
   const app = createApp({ render: () => null })
@@ -235,6 +235,40 @@ test('a reactive projection keeps Vue ref unwrapping and reactive page identity'
   assert.equal(router.currentRoute.value.path, '/fr/b')
   assert.deepEqual(events, [])
 })
+
+for (const shape of ['flat', 'nested', 'ref', 'computed']) {
+  // holds: package.vue-router-sync
+  test(`a plain ${shape} projection reads the locale ref alongside the selection`, async (t) => {
+    const sys = system()
+    t.after(() => sys.close())
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:lang/:id', component: { render: () => null } }],
+    })
+    await router.push('/en/a')
+    const h = sys.start('page', state()({ data: { id: 'a' }, on: { OPEN: (e) => ({ data: { id: e.id } }) } }))
+    const bound = mount(t, sys, h)
+    const lang = ref('en')
+    const selection = shape === 'computed' ? computed(() => bound.state.value.data) : ref(bound.state.value.data)
+    const slice = (data, lang) => (shape === 'nested' ? { page: { data }, lang } : { selection: data, lang })
+    const id = (v) => (shape === 'nested' ? v.page.data.id : v.selection.id)
+    t.after(
+      useRouteSync(router, bound, {
+        readState: (v) => slice(shape === 'ref' || shape === 'computed' ? selection.value : v.data, lang.value),
+        readRoute: ({ params }) => slice({ id: params.id }, params.lang),
+        toEvent: (v) => ({ type: 'OPEN', id: id(v) }),
+        toLocation: (v) => '/' + v.lang + '/' + id(v),
+        equal: (a, b) => a.lang === b.lang && id(a) === id(b),
+      }),
+    )
+    await bound.send({ type: 'OPEN', id: 'b' })
+    await nextTurn()
+    assert.equal(router.currentRoute.value.path, '/en/b')
+    lang.value = 'fr'
+    await nextTurn()
+    assert.equal(router.currentRoute.value.path, '/fr/b')
+  })
+}
 
 async function pageSync(t, spec) {
   const sys = system()
@@ -467,6 +501,163 @@ test('sending a reactive array of mirrors never tracks the array or loses caller
   })
   await bound.send({ type: 'COPY', items: opaque })
   assert.deepEqual(received, [1, 2, 1])
+})
+
+for (const [name, make] of [
+  ['core', system],
+  ['reference', runtime(reference)],
+]) {
+  for (const trap of ['ownKeys', 'getPrototypeOf', 'getOwnPropertyDescriptor']) {
+    // holds: package.binding-per-field
+    test(`${name}: a previously accepted payload refusing ${trap} preserves its identity beside a live mirror`, async (t) => {
+      const defects = [],
+        received = []
+      const sys = make({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
+      t.after(() => sys.close())
+      const h = sys.start(
+        's',
+        state()({
+          data: { n: 1 },
+          on: {
+            SAVE: (e) => {
+              received.push(e)
+            },
+          },
+        }),
+      )
+      const bound = mount(t, sys, h)
+      const snapshot = bound.state.value.data
+      const incidental = ref(0)
+      let locked = false
+      const payload = new Proxy(
+        { n: 42 },
+        {
+          [trap](...args) {
+            if (locked) {
+              void incidental.value
+              throw new Error('cannot inspect again')
+            }
+            return Reflect[trap](...args)
+          },
+        },
+      )
+      // The kernel has already inspected and frozen this subtree, so it can accept it again by identity.
+      await sys.send(h, { type: 'SAVE', payload })
+      locked = true
+      await sys.send(h, { type: 'SAVE', payload })
+      const sends = []
+      t.after(
+        watchSyncEffect(() => {
+          sends.push(bound.send({ type: 'SAVE', payload, snapshot }))
+        }),
+      )
+      await sends[0]
+      incidental.value++
+      assert.equal(sends.length, 1)
+      assert.deepEqual(defects, [])
+      assert.equal(received.length, 3)
+      assert.equal(received[2].payload, payload)
+      assert.equal(received[2].snapshot, sys.read(h).data)
+    })
+  }
+}
+
+// holds: package.binding-per-field
+test('a mirror container is copied from the first complete inspection', async (t) => {
+  let received,
+    lookups = 0,
+    scans = 0,
+    descriptors = 0
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start(
+    's',
+    state()({
+      data: { n: 1 },
+      on: {
+        SAVE: (e) => {
+          received = e
+        },
+      },
+    }),
+  )
+  const bound = mount(t, sys, h)
+  const box = new Proxy(
+    { snapshot: bound.state.value.data },
+    {
+      getPrototypeOf(target) {
+        if (++lookups > 1) throw new Error('second prototype lookup')
+        return Reflect.getPrototypeOf(target)
+      },
+      ownKeys(target) {
+        if (++scans > 1) throw new Error('second enumeration')
+        return Reflect.ownKeys(target)
+      },
+      getOwnPropertyDescriptor(target, key) {
+        if (key === 'snapshot' && ++descriptors > 1) throw new Error('second descriptor lookup')
+        return Reflect.getOwnPropertyDescriptor(target, key)
+      },
+    },
+  )
+  await bound.send({ type: 'SAVE', box })
+  assert.equal(received.box.snapshot, sys.read(h).data)
+  assert.deepEqual([lookups, scans, descriptors], [1, 1, 1])
+})
+
+// holds: package.binding-per-field
+test('an uninspectable payload still goes through kernel validation beside a mirror', async (t) => {
+  let delivered = 0,
+    reads = 0
+  const defects = []
+  const sys = system({ onDefect: (d) => defects.push(d.message) })
+  t.after(() => sys.close())
+  const h = sys.start(
+    's',
+    state()({
+      data: {},
+      on: {
+        SAVE: () => {
+          delivered++
+        },
+      },
+    }),
+  )
+  const bound = mount(t, sys, h)
+  const snapshot = bound.state.value.data
+  const opaque = Proxy.revocable({}, {})
+  opaque.revoke()
+  const partial = new Proxy(
+    { snapshot, bad: 0 },
+    {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === 'bad') throw new Error('no descriptor')
+        return Reflect.getOwnPropertyDescriptor(target, key)
+      },
+    },
+  )
+  const cycle = { snapshot }
+  cycle.self = cycle
+  const accessor = {
+    snapshot,
+    get bad() {
+      return ++reads
+    },
+  }
+  // A proxy can report a shorter or invalid length while the target's length is still writable.
+  const wrongLength = (length) =>
+    new Proxy([snapshot], {
+      getOwnPropertyDescriptor(target, key) {
+        const field = Reflect.getOwnPropertyDescriptor(target, key)
+        return key === 'length' ? { ...field, value: length } : field
+      },
+    })
+  for (const payload of [opaque.proxy, partial, cycle, accessor, wrongLength(0), wrongLength(-1)]) {
+    const before = defects.length
+    await bound.send({ type: 'SAVE', payload, snapshot })
+    assert.equal(defects.length, before + 1)
+  }
+  assert.equal(delivered, 0)
+  assert.equal(reads, 0)
 })
 
 function manualStore() {

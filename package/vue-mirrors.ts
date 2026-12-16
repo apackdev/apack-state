@@ -15,18 +15,12 @@ const untracked = <T>(read: () => T): T => {
   }
 }
 
-const isPlainObject = (value: object): boolean => {
-  const proto: unknown = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
-}
-
 // Vue wrappers forward property descriptors, even with a user field called __v_raw. A private
 // descriptor lets us find our own mirrors without asking an arbitrary event proxy for Vue metadata.
 const rawOf = (value: unknown, track: boolean): object | undefined => {
   if (value === null || typeof value !== 'object') return undefined
   const direct = mirrorRaw.get(value)
   if (direct) return direct(track)
-  if (!track && !isPlainObject(value)) return undefined
   let key: unknown
   try {
     key = Object.getOwnPropertyDescriptor(value, mirrorKey)?.value
@@ -97,7 +91,7 @@ export const routeProjection = <V, S>(value: V, select: (value: V) => S): S => {
 }
 
 /**
- * Sending an event must never subscribe its sender.
+ * Looking for mirrors must never subscribe the sender.
  * Replace mirrors by their frozen snapshots, copying only containers on a path to a mirror. A field sent next to
  * its containing snapshot must still be the very same field. Follow reverse edges so all paths through a shared
  * container are copied together, even in a cyclic payload (which the kernel will refuse).
@@ -107,47 +101,70 @@ export const unwrapMirrors = (root: unknown): unknown => {
   return untracked(() => unwrapEvent(root))
 }
 
+interface Container {
+  readonly source: object
+  readonly proto: object | null
+  readonly array: boolean
+  readonly fields: PropertyDescriptorMap
+}
+
+// A proxy can report an impossible length. Defining that length on the copy would
+// throw or silently truncate it. Leave the original array to kernel validation.
+const copyableLength = (length: unknown, keys: readonly PropertyKey[]): boolean => {
+  if (typeof length !== 'number' || !Number.isInteger(length) || length < 0 || length > 0xffffffff) return false
+  return !keys.some((key) => {
+    if (typeof key !== 'string') return false
+    const index = Number(key)
+    return index >= length && index < 0xffffffff && Number.isInteger(index) && String(index) === key
+  })
+}
+
 const unwrapEvent = (root: object): object => {
-  const parents = new Map<object, object[]>([[root, []]])
+  const parents = new Map<object, Container[]>([[root, []]])
   const copies = new Map<object, object>()
   for (const value of parents.keys()) {
-    const raw = rawOf(value, false)
-    if (raw !== undefined) {
-      copies.set(value, raw)
+    let parent: Container
+    try {
+      const proto = Object.getPrototypeOf(value) as object | null
+      const array = Array.isArray(value)
+      if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) continue
+      const raw = array ? undefined : rawOf(value, false)
+      if (raw !== undefined) {
+        copies.set(value, raw)
+        continue
+      }
+      // Capture all descriptors before indexing any children. A proxy may refuse the next lookup.
+      parent = { source: value, proto, array, fields: Object.getOwnPropertyDescriptors(value) }
+    } catch {
+      // Leave this branch to kernel validation. Its siblings can still contain mirrors.
       continue
     }
-    if (!Array.isArray(value) && !isPlainObject(value)) continue
-    for (const key of Reflect.ownKeys(value)) {
-      const desc = Object.getOwnPropertyDescriptor(value, key)
-      if (desc === undefined || !('value' in desc)) continue
-      const child: unknown = desc.value
+    const keys = Reflect.ownKeys(parent.fields)
+    if (parent.array && !copyableLength(parent.fields.length!.value, keys)) continue
+    for (const key of keys) {
+      const child: unknown = parent.fields[key]!.value
       if (child === null || typeof child !== 'object') continue
       const incoming = parents.get(child)
-      if (incoming === undefined) parents.set(child, [value])
-      else incoming.push(value)
+      if (incoming === undefined) parents.set(child, [parent])
+      else incoming.push(parent)
     }
   }
 
-  const changed: object[] = []
+  const changed: Container[] = []
   for (const child of copies.keys()) {
     for (const parent of parents.get(child)!) {
-      if (copies.has(parent)) continue
-      const proto = Object.getPrototypeOf(parent) as object | null
-      copies.set(parent, Array.isArray(parent) ? Object.setPrototypeOf([], proto) : Object.create(proto))
+      if (copies.has(parent.source)) continue
+      copies.set(parent.source, parent.array ? [] : Object.create(parent.proto))
       changed.push(parent)
     }
   }
-  for (const src of changed) {
-    const dst = copies.get(src)!
-    for (const key of Reflect.ownKeys(src)) {
-      const desc = Object.getOwnPropertyDescriptor(src, key)
-      if (desc === undefined) continue
-      if ('value' in desc) {
-        const child: unknown = desc.value
-        desc.value = child !== null && typeof child === 'object' ? (copies.get(child) ?? child) : child
-      }
-      Object.defineProperty(dst, key, desc)
+  for (const { source, fields } of changed) {
+    for (const key of Reflect.ownKeys(fields)) {
+      const desc = fields[key]!
+      const child: unknown = desc.value
+      if (child !== null && typeof child === 'object') desc.value = copies.get(child) ?? child
     }
+    Object.defineProperties(copies.get(source)!, fields)
   }
   return copies.get(root) ?? root
 }
