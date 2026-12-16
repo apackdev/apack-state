@@ -17,6 +17,210 @@ const parent = state()({
   on: { SHOW: (e) => ({ data: { id: e.id } }) },
 })
 
+const mountReader = (t, sys, source) => {
+  const app = createApp({})
+  const { provide, useState } = vueBinding()
+  provide(app, sys)
+  const scope = effectScope()
+  t.after(() => {
+    scope.stop()
+    sys.close()
+  })
+  return { bound: scope.run(() => app.runWithContext(() => useState(source))), scope }
+}
+
+for (const named of [true, false]) {
+  for (const when of ['log', 'an earlier projection', 'a later projection']) {
+    // holds: step.named-run
+    test(`a click during ${when} targets the displayed child on restart (${named ? 'named' : 'handle'})`, async (t) => {
+      for (const make of [system, runtime(reference)]) {
+        let inspect, click, visible
+        const sys = make({
+          clock: manualClock(),
+          log() {
+            if (when === 'log') inspect?.()
+          },
+        })
+        const h = sys.start('p', parent)
+        const source = named ? 'p/doc' : sys.at('p/doc')
+        const projected = {
+          ...sys,
+          read(to) {
+            const raw = sys.read(to)
+            inspect?.()
+            return raw
+          },
+        }
+        if (when === 'an earlier projection') mountReader(t, projected, source)
+        const { bound: child, scope } = mountReader(t, sys, source)
+        if (when === 'a later projection') mountReader(t, projected, source)
+        const rendered = []
+        scope.run(() => watchEffect(() => void rendered.push(child.state.value.data.id), { flush: 'sync' }))
+        inspect = () => {
+          inspect = undefined
+          visible = child.state.value.data.id
+          click = child.send({ type: 'CLICK' })
+        }
+        await sys.send(h, { type: 'SHOW', id: 'two' })
+        await click
+        assert.equal(visible, 'one')
+        assert.deepEqual(rendered, ['one', 'two'])
+        assert.deepEqual({ ...child.state.value.data }, { id: 'two', clicks: 0 })
+        await child.send({ type: 'CLICK' })
+        assert.equal(child.state.value.data.clicks, 1)
+      }
+    })
+  }
+}
+
+// holds: package.binding-per-field
+test('a projection can retire a reader and remount at the same address during publication', async (t) => {
+  const sys = system()
+  const h = sys.start('p', parent)
+  const first = mountReader(t, sys, 'p/doc')
+  const retired = first.bound.state.value
+  let next
+  const projected = {
+    ...sys,
+    read(to) {
+      const raw = sys.read(to)
+      if (raw.data.id === 'two' && !next) {
+        first.scope.stop()
+        next = mountReader(t, sys, 'p/doc').bound
+      }
+      return raw
+    },
+  }
+  const observer = mountReader(t, projected, 'p/doc').bound
+  for (const id of ['two', 'three']) {
+    await sys.send(h, { type: 'SHOW', id })
+    assert.equal(retired.data.id, 'one')
+    assert.equal(next.state.value.data.id, id)
+    assert.equal(observer.state.value.data.id, id)
+  }
+})
+
+// holds: package.binding-per-field
+test('a nested publication during a stand-in read supersedes the prepared values', async (t) => {
+  let n = 0
+  let notify, nested, a
+  const standIn = {
+    read({ ref }) {
+      if (ref === 'b' && n === 1) nested = a.send({ type: 'INC' })
+      return { data: { n } }
+    },
+    subscribe(f) {
+      notify = f
+      return () => {}
+    },
+    async send() {
+      n++
+      notify(['a', 'b'])
+    },
+  }
+  const app = createApp({})
+  const scope = effectScope()
+  const { provide, useState } = vueBinding()
+  provide(app, standIn)
+  t.after(() => scope.stop())
+  const seen = []
+  scope.run(() =>
+    app.runWithContext(() => {
+      a = useState('a')
+      const b = useState('b')
+      watchEffect(() => void seen.push([a.state.value.data.n, b.state.value.data.n]), { flush: 'sync' })
+    }),
+  )
+  await a.send({ type: 'INC' })
+  await nested
+  assert.deepEqual(seen, [
+    [0, 0],
+    [2, 2],
+  ])
+})
+
+const keyed = state()({
+  data: { n: 0 },
+  calls: ({ each }) => ({ byKey: each({ work: () => new Promise(() => {}) }) }),
+  arms: { byKey: { each: true, after: 50, expired() {} } },
+  on: {
+    ARM: (e, { arm }) => void arm('byKey', e.key),
+    CALL: (e, { call }) => void call('byKey', e.key, e.key),
+    NEXT: (_, { data }) => ({ data: { n: data.n + 1 } }),
+  },
+})
+
+for (const [group, type] of [
+  ['armed', 'ARM'],
+  ['pending', 'CALL'],
+]) {
+  for (const key of ['one', '__v_skip', '__v_isRef']) {
+    // holds: package.binding-per-field
+    test(`deep watches keep following ${group} keys after ${key}`, async (t) => {
+      for (const make of [system, runtime(reference)]) {
+        const sys = make({ clock: manualClock() })
+
+        const h = sys.start('s', keyed)
+        const { bound: b, scope } = mountReader(t, sys, h)
+        const keys = () => b.state.value[group].byKey
+        const seen = [],
+          each = [],
+          untouched = []
+        scope.run(() => {
+          watch(b.state, () => seen.push(Object.keys(keys())), { deep: true, flush: 'sync' })
+          watch(keys, () => each.push(Object.keys(keys())), { deep: true, flush: 'sync' })
+          watchEffect(() => void untouched.push(keys().other), { flush: 'sync' })
+        })
+        await b.send({ type, key })
+        await b.send({ type, key: 'two' })
+        assert.equal(keys()[key], true)
+        assert.deepEqual(seen, [[key], [key, 'two']])
+        await b.send({ type: 'NEXT' })
+        assert.deepEqual(each, [[key], [key, 'two']])
+        assert.deepEqual(untouched, [undefined])
+      }
+    })
+  }
+}
+
+for (const key of ['__v_skip', '__v_isRef']) {
+  // holds: package.binding-per-field
+  test(`deep watches still see sibling fields when data and armed own ${key}`, async (t) => {
+    for (const make of [system, runtime(reference)]) {
+      const sys = make({ clock: manualClock() })
+
+      const h = sys.start(
+        's',
+        state()({
+          data: { [key]: true, n: 0 },
+          arms: { [key]: { after: 50, expired() {} }, others: { each: true, after: 50, expired() {} } },
+          on: {
+            FLAG: (_, { arm }) => void arm(key),
+            MORE: (_, { arm }) => void arm('others', 'two'),
+            NEXT: (_, { data }) => ({ data: { n: data.n + 1 } }),
+          },
+        }),
+      )
+      const { bound: b, scope } = mountReader(t, sys, h)
+      const seen = []
+      scope.run(() =>
+        watch(b.state, (v) => seen.push([v.data.n, v.armed[key], Object.keys(v.armed.others)]), {
+          deep: true,
+          flush: 'sync',
+        }),
+      )
+      await b.send({ type: 'FLAG' })
+      await b.send({ type: 'NEXT' })
+      await b.send({ type: 'MORE' })
+      assert.deepEqual(seen, [
+        [0, true, []],
+        [1, true, []],
+        [1, true, ['two']],
+      ])
+    }
+  })
+}
+
 for (const named of [true, false]) {
   for (const early of [true, false]) {
     // holds: step.named-run
