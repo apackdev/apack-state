@@ -1151,24 +1151,31 @@ const leave = (w: Working, ref: string, leaving: readonly number[], stopping: bo
   return gaveUp
 }
 
-/** Preserve the synchronous-args diagnostic without reading a getter ahead of the plain data check. */
-const freezeArgs = (input: unknown, subject: string, starts = false): void => {
-  // Native promises inherit then. Stop at the first descriptor, even an accessor, without
-  // invoking it. A proxy can fabricate an endless prototype chain, so bound this diagnostic.
-  if ((typeof input === 'object' && input !== null) || typeof input === 'function') {
+// Only inspect rejected inputs. Native promises inherit then, and neither a getter nor a proxy
+// manufacturing an endless prototype chain should be able to replace the validation error.
+const hasThenMethod = (input: unknown): boolean => {
+  if ((typeof input !== 'object' || input === null) && typeof input !== 'function') return false
+  try {
     let target: object | null = input
     for (let depth = 0; target !== null && depth < 32; depth++) {
       const then = Object.getOwnPropertyDescriptor(target, 'then')
-      if (then !== undefined) {
-        if (typeof then.value === 'function')
-          throw new Refused(`${subject} is synchronous, and gives what could be awaited`)
-        break
-      }
+      if (then !== undefined) return typeof then.value === 'function'
       target = Object.getPrototypeOf(target) as object | null
     }
+  } catch {
+    return false
   }
-  if (starts && !table(input)) throw new Error('its args gives what is not the fields of a state')
-  freeze(input, 'args')
+  return false
+}
+
+const freezeArgs = (input: unknown, subject: string, starts = false): void => {
+  try {
+    if (starts && !table(input)) throw new Error('its args gives what is not the fields of a state')
+    freeze(input, 'args')
+  } catch (error) {
+    if (hasThenMethod(input)) throw new Refused(`${subject} is synchronous, and gives what could be awaited`)
+    throw error
+  }
 }
 
 /** What `args` makes of a state's data, or that it threw: a defect, and the declaration asks for nothing. */
