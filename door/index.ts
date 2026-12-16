@@ -1130,7 +1130,7 @@ interface Phases<
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Outcome<NoInfer<Out>>,
+    outcome: Outcome<NoInfer<Read<Out>>>,
     scope: AnswerScope<R, H, E, I, Q, K> & {
       readonly args: Read<ArgsOf<Q>>
       readonly input: NoInfer<Read<Handed<In>>>
@@ -1154,7 +1154,7 @@ interface DirectPhases<
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Outcome<NoInfer<Out>>,
+    outcome: Outcome<NoInfer<Read<Out>>>,
     scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: Read<ArgsOf<Q>>; readonly input: Read<ArgsOf<Q>> },
   ) => Res
 }
@@ -1214,7 +1214,25 @@ type TwoPhase<
   readonly [ANSWERS]: (key: K) => Ans
 }
 
+/**
+ * TypeScript 5.7 uses the first matching callback shape to infer a return type before it chooses an overload.
+ * Keep the promise overloads first. The intersection leaves every promise valid (it is an object) and keeps
+ * T visible to synchronous work, so both kinds of callback retain literal answers.
+ */
+type AnswerPromise<T> = PromiseLike<T> & (T | object)
+
 type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I extends AnyEvent> = {
+  /** Promised answers without `done`, with or without `prepare`. */
+  <K extends keyof A & string, const Out extends Answer<A[NoInfer<K>]> = Answer<A[NoInfer<K>]>>(
+    phases: DirectPhasesNoDone<R, A[NoInfer<K>], AnswerPromise<Out>>,
+  ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
+  <
+    K extends keyof A & string,
+    In = Read<ArgsOf<A[NoInfer<K>]>>,
+    const Out extends Answer<A[NoInfer<K>]> = Answer<A[NoInfer<K>]>,
+  >(
+    phases: PhasesNoDone<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, AnswerPromise<Out>>,
+  ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   /** Key-less two-phase answer without `prepare`, with `done`. */
   <K extends keyof A & string, const Out = unknown, Res extends Ends<R, H, A[NoInfer<K>]> = Ends<R, H, A[NoInfer<K>]>>(
     phases: DirectPhases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, Out, Res>,

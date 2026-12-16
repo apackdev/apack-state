@@ -93,6 +93,25 @@ const importFeatureOnlyPackage = () => {
 const tsc = path.join('node_modules', 'typescript/bin/tsc')
 const typeProblems = runStatus([tsc, '-b'])
 if (typeProblems.length === 0) {
+  // The project compiler can infer literal answers that the oldest supported compiler widens.
+  // Check the same positive and negative examples without inheriting newer tsconfig options.
+  typeProblems.push(
+    ...runStatus([
+      path.join('node_modules', 'typescript-5.7/bin/tsc'),
+      '--noEmit',
+      '--strict',
+      '--exactOptionalPropertyTypes',
+      '--noUncheckedIndexedAccess',
+      '--allowImportingTsExtensions',
+      '--skipLibCheck',
+      '--target',
+      'es2022',
+      '--module',
+      'nodenext',
+      'type-tests/answers.ts',
+      'type-tests/frozen-answers.ts',
+    ]),
+  )
   typeProblems.push(...importFeatureOnlyPackage())
   typeProblems.push(...runStatus([tsc, '-p', path.join('checks', 'real', 'import', 'tsconfig.json'), '--noEmit']))
 }
