@@ -37,9 +37,9 @@ type OrdinaryList<T extends readonly unknown[]> = Exact<T, T extends unknown[] ?
 
 // A tuple of scalars and further tuples of its own type has no object fields to make
 // readonly. Rebuilding it eagerly would expand a recursive pair without end.
-// Keep mapping lists that also carry named or symbol fields.
-type ScalarList<T extends readonly unknown[]> = [T[number], keyof T] extends [Whole | T, keyof unknown[] | `${number}`]
-  ? true
+// Require type identity. A subtype may add object fields even when it fits the same array.
+type ScalarList<T extends readonly unknown[]> = keyof T extends keyof unknown[] | `${number}`
+  ? Exact<Exclude<T[number], Whole>, T>
   : false
 
 /**

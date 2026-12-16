@@ -23,6 +23,10 @@ const shelf = { data: shelfData, initial: 'open', states: { open: {}, shut: {} }
 
 // Beyond a field, arrays retain their declared shape and their elements are still read through.
 declare const brand: unique symbol
+interface Entry extends Array<Entry> {
+  info: { id: number }
+}
+type Branch = string | ([Branch, Branch] & { info: { id: number } })
 type NestedLists = {
   pair: [number, string]
   rest: readonly [string, ...number[]]
@@ -31,6 +35,9 @@ type NestedLists = {
   slot: string[] & { readonly 0?: 'first' }
   mutable: Book[]
   fixed: readonly Book[]
+  children: Entry[]
+  branches: [Branch, Branch]
+  leaves: (string | (never[] & { info: { id: number } }))[]
 }
 
 // holds: data.read-only-through
@@ -42,6 +49,13 @@ export function nestedLists({ nested }: Read<{ nested: NestedLists }>) {
   const slot: 'first' | undefined = nested.slot[0]
   // @ts-expect-error A scalar list can carry additional object data.
   nested.extra.info.name = name
+  // Elements may be assignable to their container while carrying additional fields.
+  // @ts-expect-error A recursive array retains read-only metadata.
+  nested.children[0]!.info.id++
+  // @ts-expect-error A recursive tuple can also carry metadata.
+  if (typeof nested.branches[0] !== 'string') nested.branches[0].info.id++
+  // @ts-expect-error Even an empty list can carry metadata.
+  if (typeof nested.leaves[0] === 'object') nested.leaves[0].info.id++
   nested.mutable.push({ title: name, tags: [] })
   // @ts-expect-error A declared readonly list stays readonly.
   nested.fixed.push({ title: name, tags: [] })
