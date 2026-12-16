@@ -640,6 +640,33 @@ test('a projection that switches systems after forwarding a value reports the mi
   await sys.send(h, { type: 'INC' })
   assert.equal(view.state.value.data.n, 3)
 })
+
+// holds: package.binding-per-field
+test('a projection mounted in a disposed scope captures its own frozen view', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start('p', state()({ data: { n: 1 }, on: { INC: () => ({ data: { n: 2 } }) } }))
+  const { provide, useState } = vueBinding()
+  const app = createApp({ render: () => null })
+  provide(app, {
+    ...sys,
+    read(to) {
+      const raw = sys.read(to)
+      return raw && { ...raw, data: { n: raw.data.n + 100 } }
+    },
+  })
+  const scope = effectScope()
+  const views = scope.run(() => {
+    scope.stop()
+    return app.runWithContext(() => [useState(h), useState('p')])
+  })
+  await views[0].send({ type: 'INC' })
+  assert.equal(sys.read(h).data.n, 2)
+  assert.deepEqual(
+    views.map((view) => view.state.value?.data.n),
+    [101, 101],
+  )
+})
 const refuseSymbols = {
   get(target, key) {
     if (typeof key === 'symbol') throw new Error('unreadable symbol')

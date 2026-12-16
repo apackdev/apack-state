@@ -174,11 +174,11 @@ name or by a handle and mirrors it a field at a time over identity-stable read-o
 it; a watcher tracking a field or using `{ deep: true }` runs when a step that changed it leaves, `Bound.send` unwraps
 mirror proxies automatically and names the run last shown at that address so a click never reaches a state started
 after the snapshot it was drawn from — keeping that run while shown nothing until the last reader unmounts, and sending
-by place when no run has been shown — `toRaw(bound.state.value)` always gives the frozen kernel snapshot and its
+by place before the first run — for direct bindings, `toRaw(bound.state.value)` gives the frozen snapshot and its
 `.data`, `.pending`, and `.armed` objects for raw `System.send` or `structuredClone` — whereas `toRaw` on a child
-container yields to an own `__v_raw` key — components reading one address through the same provider share one box, and the system is
-listened to once), `windowFrame`, and what a test uses (a clock moved by hand, a wait for a state to be some way, a
-keeps defects, two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
+container yields to an own `__v_raw` key — readers of one address through the same provider share one box),
+`windowFrame`, and what a test uses (a clock moved by hand, a wait for a state to be some way, a record of defects,
+two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 
 Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and

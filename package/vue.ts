@@ -119,6 +119,12 @@ const readValue = (system: Binding, ref: string, previous?: Value): Value | unde
   return view
 }
 
+// An already disposed scope has no live reader to prepare the projection for it.
+const capture = (system: Binding, ref: string) => ({
+  value: readValue(system, ref),
+  run: system.ops?.run(ref),
+})
+
 // Disposal and run selection must not call a decorator again or pair a failed read with a newer run.
 const published = (system: Binding, ref: string) => {
   const raw = system.ops ? system.ops.read(ref) : readValue(system, ref)
@@ -689,7 +695,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         })
       }
       if (disposed) {
-        const { value: liveNow, run: live } = published(system, ref)
+        const { value: liveNow, run: live } = capture(system, ref)
         if (live !== undefined) reader.run = live
         last = shallowRef<Value | undefined>(liveNow)
       } else {
@@ -749,7 +755,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     let hasTarget = false
     let disposed = scope !== undefined && !scope.active
     const captureDisposed = (target: string, nextReader: Reader): void => {
-      const { value: liveNow, run: live } = published(system, target)
+      const { value: liveNow, run: live } = capture(system, target)
       if (live !== undefined) nextReader.run = live
       hasTarget = true
       currentRef = target
