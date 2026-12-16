@@ -260,6 +260,17 @@ const isNonFormCheckedType = (type) => {
   return false
 }
 
+// A conditional definition can reveal a new property. A conditional property
+// value, however, may resolve only to Refused. Count it when a probe exposes
+// a usable value, without treating the constraint as a possible argument.
+const hasFormValue = (type) => {
+  if (type.isUnion()) return type.types.some(hasFormValue)
+  return (
+    !isNonFormCheckedType(type) &&
+    !(type.flags & (ts.TypeFlags.Conditional | ts.TypeFlags.IndexedAccess | ts.TypeFlags.Never))
+  )
+}
+
 const isSymbolPropName = (name) => name.startsWith('__@')
 
 const compilerOptions = {
@@ -583,7 +594,9 @@ function inspectDoor(root, examples) {
       for (const t of type.types) yield* parts(t, seen)
       return
     }
-    if (type.flags & (ts.TypeFlags.TypeVariable | ts.TypeFlags.Conditional)) {
+    // An unresolved indexed access can have a much wider constraint than
+    // any reachable value. Let the concrete probes resolve its index.
+    if (type.flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.Conditional)) {
       yield* parts(checker.getBaseConstraintOfType(type), seen)
       return
     }
@@ -691,7 +704,7 @@ function inspectDoor(root, examples) {
         if (form === 'states') {
           for (const child of values(value)) inspectDef(child, typed)
         }
-        if (excluded.has(form) || isNonFormCheckedType(value)) continue
+        if (excluded.has(form) || !hasFormValue(value)) continue
         keys.add(form)
         if (typed) typedKeys.add(form)
         inspectForm(form, value)
@@ -721,6 +734,11 @@ function inspectDoor(root, examples) {
       factories.get(t.aliasSymbol).add(t.aliasTypeArguments[0])
     } else if (!['typed', 'builder', 'net'].includes(kind)) addKeys(t, (scopes[kind] ??= new Set()))
   }
+  // Preserve conditional arms before a concrete shape rules them out. The
+  // specialized probes below also resolve mapped keys and overloads.
+  const doorModule = checker.getSymbolAtLocation(program.getSourceFile(file))
+  const typed = checker.getExportsOfModule(doorModule).find((s) => s.name === 'Typed')
+  inspectDef(checker.getDeclaredTypeOfSymbol(typed), true)
   for (const [kind, t] of resolved) if (kind === 'typed') inspectDef(t, true)
   for (const [kind, t] of resolved) if (kind === 'builder') inspectFactory(t)
   for (const [kind, t] of resolved) {

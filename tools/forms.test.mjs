@@ -4579,3 +4579,21 @@ test('one guard cannot mask another when conditions require different field valu
       .sort(),
   )
 })
+
+test('generic guards expose forms outside the concrete probe shapes', () => {
+  const result = checkTree({
+    'door/index.ts': miniDoor.replace(
+      '& CallsKey<S>',
+      `& CallsKey<S>
+       & ('feature' extends keyof S ? { readonly surprise?: () => void } : {})
+       & ([S] extends [{ attribute: true }] ? { readonly narrow?: string } : {})
+       & (S extends { states: unknown } ? {} : S extends { flag: true } ? { readonly leaf?: string } : {})`,
+    ),
+  })
+  deepStrictEqual(
+    result.sort(),
+    ['leaf', 'narrow', 'surprise'].map(
+      (key) => `door form '${key}' (on Typed in door/index.ts) has no row in tools/forms.mjs`,
+    ),
+  )
+})
