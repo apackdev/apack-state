@@ -628,7 +628,7 @@ for (const disposal of ['manual', 'scope']) {
 // holds: package.vue-router-sync
 test('an obsolete guard cannot complete a newer navigation while its replacement is pending', async (t) => {
   for (const early of [true, false])
-    for (const error of [false, true]) {
+    for (const error of [false, true, 'primitive']) {
       const router = await real('/a')
       const current = ref('a')
       const sends = []
@@ -655,7 +655,7 @@ test('an obsolete guard cannot complete a newer navigation while its replacement
       await turn()
       const external = router.push('/c')
       await turn()
-      if (error) guards['/x'].reject(new Error('obsolete'))
+      if (error) guards['/x'].reject(error === 'primitive' ? 'obsolete' : new Error('obsolete'))
       else guards['/x'].resolve(false)
       await turn()
       guards['/b'].resolve()
@@ -666,4 +666,188 @@ test('an obsolete guard cannot complete a newer navigation while its replacement
       await turn()
       assert.deepEqual([sends, current.value, router.currentRoute.value.path], [['c'], 'c', '/c'])
     }
+})
+
+// holds: package.vue-router-sync
+test('an external guard abort is distinct from a pending push with the same projected id', async (t) => {
+  const router = await real('/a')
+  router.beforeEach((to) => to.query.block !== '1')
+  const current = ref('a')
+  const sends = []
+  t.after(
+    useRouteSync(
+      router,
+      {
+        state: current,
+        send(id) {
+          sends.push(id)
+          current.value = id
+        },
+      },
+      byId,
+    ),
+  )
+  current.value = 'x'
+  await nextTick()
+  current.value = 'b'
+  await nextTick()
+  const failure = await router.push('/x?block=1')
+  assert.equal(failure.type, 4)
+  await turn()
+  assert.deepEqual([sends, current.value, router.currentRoute.value.fullPath], [['a'], 'a', '/a'])
+})
+
+// holds: package.vue-router-sync
+test('a duplicate external push completes while a previous push for the same id is still held', async (t) => {
+  for (const early of [true, false]) {
+    const router = await real('/a')
+    const current = ref('a')
+    const x = Promise.withResolvers(),
+      b = Promise.withResolvers()
+    const hold = () =>
+      router.beforeEach((to) => {
+        if (to.query.allow !== '1') return to.path === '/x' ? x.promise : b.promise
+      })
+    const failures = []
+    router.afterEach((_, __, failure) => {
+      if (failure) failures.push(failure.type)
+    })
+    if (early) hold()
+    t.after(
+      useRouteSync(
+        router,
+        {
+          state: current,
+          send(id) {
+            current.value = id
+          },
+        },
+        byId,
+      ),
+    )
+    if (!early) hold()
+    current.value = 'x'
+    await turn()
+    await router.push('/x?allow=1')
+    await turn()
+    current.value = 'b'
+    await turn()
+    await router.push('/x?allow=1')
+    await turn()
+    b.resolve()
+    await turn()
+    assert.equal(current.value, 'x')
+    x.resolve()
+    await turn()
+    assert.deepEqual([failures, current.value, router.currentRoute.value.fullPath], [[16, 8, 8], 'x', '/x?allow=1'])
+  }
+})
+
+// holds: package.vue-router-sync
+test('an obsolete and an external guard may reject with the very same Error', async (t) => {
+  for (const early of [true, false])
+    for (const order of [
+      ['/x', '/c'],
+      ['/c', '/x'],
+    ]) {
+      const router = await real('/a')
+      const current = ref('a')
+      const guards = { '/x': Promise.withResolvers(), '/b': Promise.withResolvers(), '/c': Promise.withResolvers() }
+      const install = () => router.beforeEach((to) => guards[to.path]?.promise)
+      if (early) install()
+      t.after(
+        useRouteSync(
+          router,
+          {
+            state: current,
+            send(id) {
+              current.value = id
+            },
+          },
+          byId,
+        ),
+      )
+      if (!early) install()
+      current.value = 'x'
+      await turn()
+      current.value = 'b'
+      await turn()
+      const external = assert.rejects(router.push('/c'), /refused/)
+      await turn()
+      const failure = new Error('refused')
+      for (const path of order) guards[path].reject(failure)
+      await external
+      guards['/b'].resolve()
+      await turn()
+      assert.deepEqual([current.value, router.currentRoute.value.path], ['a', '/a'])
+    }
+})
+
+// holds: package.vue-router-sync
+test('an observed replacement stays pending if the guard it superseded aborts or throws', async (t) => {
+  for (const fails of [false, true]) {
+    const router = await real('/a')
+    const current = ref('a'),
+      sends = [],
+      errors = []
+    t.after(
+      useRouteSync(
+        router,
+        {
+          state: current,
+          send(id) {
+            sends.push(id)
+            current.value = id === 'a' ? 'd' : id
+          },
+        },
+        { ...byId, onError: (e) => errors.push(e) },
+      ),
+    )
+    const b = Promise.withResolvers(),
+      c = Promise.withResolvers()
+    router.beforeEach((to) => (to.path === '/b' ? b.promise : c.promise))
+    current.value = 'b'
+    await turn()
+    const external = router.push('/c')
+    await turn()
+    if (fails) b.reject(new Error('old'))
+    else b.resolve(false)
+    await turn()
+    assert.deepEqual([sends, errors], [[], []])
+    c.resolve()
+    await external
+    await turn()
+    assert.deepEqual([sends, current.value, router.currentRoute.value.path], [['c'], 'c', '/c'])
+  }
+})
+
+// holds: package.vue-router-sync
+test('the active push still reports its own rejection when an older push shares the error', async (t) => {
+  const router = await real('/a')
+  const current = ref('a')
+  const errors = []
+  t.after(
+    useRouteSync(
+      router,
+      {
+        state: current,
+        send(id) {
+          current.value = id
+        },
+      },
+      { ...byId, onError: (e) => errors.push(e) },
+    ),
+  )
+  const x = Promise.withResolvers(),
+    b = Promise.withResolvers()
+  router.beforeEach((to) => (to.path === '/x' ? x.promise : b.promise))
+  current.value = 'x'
+  await turn()
+  current.value = 'b'
+  await turn()
+  const failure = new Error('refused')
+  b.reject(failure)
+  x.reject(failure)
+  await turn()
+  assert.deepEqual([errors, current.value, router.currentRoute.value.path], [[failure], 'a', '/a'])
 })

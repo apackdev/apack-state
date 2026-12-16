@@ -81,6 +81,76 @@ const deliveries = async (
 }
 
 run([
+  // holds: graph.peers-resolve
+  [
+    'aliases inherit a super write across modules until a subclass declares its own net',
+    async () => {
+      const beside = {
+        'base.ts': `${PRELUDE}
+type N = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
+export const net = defineNet<N>({ peers: { target: true } })
+export class Base { static net = net; static count = 0 }
+export const Changed = class extends Base { static { super.net = Object.assign({}, net, { state }) } }`,
+      }
+      const source = `
+import { Base, Changed, net } from './base.ts'
+const Alias = Changed
+class Child extends Changed {}
+class Replaced extends Base { static { this.net = Object.assign({}, net, { state }) } }
+class Restored extends Changed { static override net = net }
+class Untouched extends Base { static { super.count++; void super.net } }
+${['Alias', 'Child', 'Replaced', 'Restored', 'Untouched']
+  .map(
+    (name) =>
+      `export const from${name} = ${name}.net.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => { tell('target', { type: 'X' }) } } })`,
+  )
+  .join('\n')}`
+      const senders = compiled(source, beside)
+      strictEqual(senders.length, 5)
+      for (const sender of senders.slice(0, 3)) unresolved(sender)
+      for (const sender of senders.slice(3)) {
+        strictEqual(sender.complete, true)
+        deepStrictEqual(edges(sender), ['tell peer target X'])
+      }
+      deepStrictEqual(await deliveries(source, senders, beside), {
+        fromAlias: [],
+        fromChild: [],
+        fromReplaced: [],
+        fromRestored: ['target'],
+        fromUntouched: ['target'],
+      })
+    },
+  ],
+  // holds: graph.peers-resolve
+  [
+    'a static super write changes the derived receiver but leaves sibling peer nets intact',
+    async () => {
+      const source = `
+type N = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
+const net = defineNet<N>({ peers: { target: true } })
+class Base { static net = net }
+class Derived extends Base { static { super.net = Object.assign({}, net, { state }) } }
+class Override extends Base { static override net = net; static { super['net'] = Object.assign({}, net, { state }) } }
+class Stable extends Base {}
+${['Derived', 'Override', 'Stable']
+  .map(
+    (name) =>
+      `export const from${name} = ${name}.net.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => { tell('target', { type: 'X' }) } } })`,
+  )
+  .join('\n')}`
+      const senders = compiled(source)
+      strictEqual(senders.length, 3)
+      unresolved(senders[0]!)
+      unresolved(senders[1]!)
+      strictEqual(senders[2]!.complete, true)
+      deepStrictEqual(edges(senders[2]!), ['tell peer target X'])
+      deepStrictEqual(await deliveries(source, senders), {
+        fromDerived: [],
+        fromOverride: [],
+        fromStable: ['target'],
+      })
+    },
+  ],
   // holds: graph.complete-names-every-move
   [
     '`entered` moves and arms as a handler does, once its state is entered, under its own label; one that moves nowhere changes the data only, and a change that is an edit of a draft is read as the change it is, alone or beside where it moves',

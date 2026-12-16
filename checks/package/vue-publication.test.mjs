@@ -578,3 +578,132 @@ test('a failed stand-in read still publishes the other notified addresses once',
     [3, 3],
   ])
 })
+
+// holds: package.binding-per-field
+test('a parent, child and two projected readers share one publication across providers', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start('p', parent)
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const mount = (source, name) => {
+    const app = createApp({ render: () => null })
+    const { provide, useState } = vueBinding()
+    provide(app, source)
+    return scope.run(() => app.runWithContext(() => useState(sys.at(name))))
+  }
+  const decorated = (prefix) => ({
+    ...sys,
+    read(to) {
+      const raw = sys.read(to)
+      return raw && { ...raw, data: { ...raw.data, id: prefix + raw.data.id } }
+    },
+  })
+  const top = mount(sys, 'p')
+  const a = mount(decorated('a:'), 'p/doc')
+  const b = mount(decorated('b:'), 'p/doc')
+  const child = mount(sys, 'p/doc')
+  const seen = []
+  const cached = computed(() => b.state.value?.data.id)
+  scope.run(() =>
+    watchEffect(
+      () => {
+        seen.push([top.state.value.data.id, a.state.value?.data.id, cached.value, child.state.value?.data.id])
+      },
+      { flush: 'sync' },
+    ),
+  )
+  for (const id of ['two', null, 'three']) await sys.send(h, { type: 'SHOW', id })
+  assert.deepEqual(seen, [
+    ['one', 'a:one', 'b:one', 'one'],
+    ['two', 'a:two', 'b:two', 'two'],
+    [null, undefined, undefined, undefined],
+    ['three', 'a:three', 'b:three', 'three'],
+  ])
+})
+
+// holds: package.binding-per-field
+test('a warmed subset never wakes the third member of a wider group', () => {
+  let notify
+  const { provide, useState } = vueBinding()
+  const app = createApp({ render: () => null })
+  provide(app, {
+    read: () => ({ data: { n: 1 } }),
+    subscribe(fn) {
+      notify = fn
+      return () => {}
+    },
+    send: async () => {},
+    at: (ref) => ({ ref }),
+  })
+  const scope = effectScope()
+  try {
+    let invalidations = 0
+    scope.run(() =>
+      app.runWithContext(() => {
+        useState('a')
+        useState('b')
+        const c = useState('c')
+        watchEffect(
+          () => {
+            void c.state.value.data.n
+          },
+          { flush: 'sync', onTrigger: () => invalidations++ },
+        )
+      }),
+    )
+    notify(['a', 'b', 'c'])
+    notify(['a', 'b'])
+    invalidations = 0
+    notify(['a', 'b'])
+    assert.equal(invalidations, 0)
+  } finally {
+    scope.stop()
+  }
+})
+
+// holds: package.binding-per-field
+test('the last reader retires its group while other families stay mounted', async (t) => {
+  const sys = system()
+  t.after(() => sys.close())
+  const h = sys.start('p', parent)
+  const { provide, useState } = vueBinding()
+  const app = createApp({ render: () => null })
+  provide(app, sys)
+  const mount = () => {
+    const scope = effectScope()
+    t.after(() => scope.stop())
+    const top = scope.run(() =>
+      app.runWithContext(() => {
+        useState('p/doc')
+        return useState('p')
+      }),
+    )
+    return { scope, top }
+  }
+  const keeper = effectScope()
+  t.after(() => keeper.stop())
+  keeper.run(() => app.runWithContext(() => useState(sys.at('unrelated'))))
+  const first = mount()
+  const second = mount()
+  const oldView = first.top.state.value
+  let invalidations = 0
+  keeper.run(() =>
+    watchEffect(
+      () => {
+        void oldView.data.id
+      },
+      { flush: 'sync', onTrigger: () => invalidations++ },
+    ),
+  )
+  first.scope.stop()
+  await sys.send(h, { type: 'SHOW', id: 'two' })
+  assert.equal(oldView.data.id, 'two')
+  second.scope.stop()
+  const fresh = mount()
+  invalidations = 0
+  await sys.send(h, { type: 'SHOW', id: 'three' })
+  assert.equal(fresh.top.state.value.data.id, 'three')
+  assert.equal(oldView.data.id, 'two')
+  assert.equal(invalidations, 0)
+})

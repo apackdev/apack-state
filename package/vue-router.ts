@@ -112,6 +112,21 @@ const shallowEqual = (a: unknown, b: unknown): boolean => {
   return true
 }
 
+// Cross a task boundary without guessing how many promise continuations a router needs.
+declare const MessageChannel: new () => {
+  readonly port1: { onmessage: () => void; close(): void }
+  readonly port2: { postMessage(message: number): void; close(): void }
+}
+const afterSettlements = (check: () => void): void => {
+  const { port1, port2 } = new MessageChannel()
+  port1.onmessage = () => {
+    port1.close()
+    port2.close()
+    check()
+  }
+  port2.postMessage(0)
+}
+
 declare const console: { error?: (error: unknown) => void } | undefined
 const report = (error: unknown): void => {
   try {
@@ -165,10 +180,15 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   const same = equal ?? shallowEqual
   let active = true
   let installed = false
+  interface Failures {
+    current: number
+    obsolete: number
+  }
   interface Navigation {
     readonly target: Slice
     readonly onAbort: AbortPolicy
     readonly startRoute: Route
+    failures?: Map<unknown, Failures>
     detach?: () => void
   }
   let pendingNav: Navigation | undefined
@@ -181,15 +201,17 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   let stopTracking: (() => void) | undefined
   let latest: unknown
   const started = new WeakSet<object>()
-  const pushing = new Set<Navigation>()
-  const obsolete = (to: unknown): boolean => {
-    if (typeof to !== 'object' || to === null) return false
-    if (started.has(to)) return to !== latest
-    // A guard registered before sync can abort before our beforeEach sees it. Disregard
-    // failures for our own superseded destinations that still have a push outstanding.
-    for (const prior of pushing) {
-      if (prior !== pendingNav && same(prior.target, projectRoute(to as Route))) return true
+  let pushing = 0
+  // The push promise settles after the hook. Match its failure by identity, once
+  // per occurrence because several guards may reject with the very same Error.
+  const superseded = (token: Navigation, failure: unknown): boolean => {
+    const seen = pendingNav?.failures?.get(failure)
+    if (!seen) return false
+    if (seen.obsolete > 0 && (token !== pendingNav || !seen.current)) {
+      seen.obsolete--
+      return true
     }
+    seen.current--
     return false
   }
   let stopState: (() => void) | undefined
@@ -198,7 +220,6 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     active = false
     endNavigation()
     pendingSend = undefined
-    pushing.clear()
     stopTracking?.()
     stopTracking = undefined
     stopState?.()
@@ -252,19 +273,40 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     const token: Navigation = { target: slice, onAbort, startRoute }
     pendingNav = token
     let caught: { readonly error: unknown } | undefined
+    let replacement: Promise<void> | undefined
+    pushing++
     try {
       const loc = toLocation(slice, startRoute)
       if (token !== pendingNav) return
       // A replacement can abort, duplicate the current URL or fail without ever changing
       // currentRoute. Subscribe before push since it can finish before our cancellation arrives.
-      let replacement: Promise<void> | undefined
       if (router.afterEach) {
         let finish!: () => void
         replacement = new Promise<void>((resolve) => {
           finish = resolve
         })
+        const failed = (to: unknown, failure: unknown): void => {
+          const obsolete = typeof to === 'object' && to !== null && started.has(to) && to !== latest
+          if (!obsolete && pushing <= 1) return finish()
+          // An early guard or a duplicate can bypass beforeEach. Give outstanding
+          // pushes one turn to claim their failures, then reconcile any remaining
+          // replacement. A projected value alone cannot identify a navigation.
+          if (!token.failures) {
+            const failures = (token.failures = new Map<unknown, Failures>())
+            afterSettlements(() => {
+              delete token.failures
+              if (pendingNav !== token) return
+              for (const seen of failures.values()) if (seen.current > 0) return finish()
+            })
+          }
+          const seen = token.failures.get(failure) ?? { current: 0, obsolete: 0 }
+          if (obsolete) seen.obsolete++
+          else seen.current++
+          token.failures.set(failure, seen)
+        }
         const off = router.afterEach((to, _from, failure) => {
-          if (!cancelled(failure) && !obsolete(to)) finish()
+          if (!failure) finish()
+          else if (!cancelled(failure)) failed(to, failure)
         })
         let offError: (() => void) | undefined
         token.detach = () => {
@@ -272,17 +314,15 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
           offError?.()
           finish()
         }
-        offError = router.onError?.((_error, to) => {
-          if (!obsolete(to)) finish()
-        })
+        offError = router.onError?.((error, to) => failed(to, error))
       }
-      pushing.add(token)
       const outcome = await (replace ? router.replace(loc) : router.push(loc))
-      if (cancelled(outcome) && replacement) await replacement
+      if (cancelled(outcome) || superseded(token, outcome)) await replacement
     } catch (error) {
-      caught = { error }
+      if (superseded(token, error)) await replacement
+      else caught = { error }
     } finally {
-      pushing.delete(token)
+      pushing--
     }
     if (token !== pendingNav) return
     endNavigation()

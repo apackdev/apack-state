@@ -142,7 +142,9 @@ It is `Kernel.gate` in the contract, with a configuration of its own:
   left, its asks were answered by it.
 - **A store that kept less than a step that left on its word needed is a loss whenever it says so.** A stop that
   finds it so is told as a loss is. After the gate has closed it is still a defect, and halts a gate that had only
-  stopped.
+  stopped. A later, deeper loss of a confirmed step raises another defect. Future asks fail as `lost`.
+  Cleanup and each `onClose` callback run only once. The host checks the retained prefix against commit
+  numbers it has seen, since the store itself may be unavailable after a loss.
 - **A loss is measured against the last step that left.** The gate keeps that beside what the store said. A stop
   below what the store said and not below any step that left is a stop. What the store says is durable after the
   gate closed lets nothing go, so losing it is no loss of what left.
@@ -188,19 +190,26 @@ name or by a handle and mirrors it a field at a time over identity-stable read-o
 it; a watcher tracking a field or using `{ deep: true }` runs when a step that changed it leaves, `Bound.send` unwraps
 mirror proxies automatically and names the run last shown at that address so a click never reaches a state started
 after the snapshot it was drawn from — keeping that run while shown nothing until the last reader unmounts, and sending
-by place when no run has been shown — `toRaw(bound.state.value)` always gives the frozen kernel snapshot and its
+by place before the first run — for direct bindings, `toRaw(bound.state.value)` gives the frozen snapshot and its
 `.data`, `.pending`, and `.armed` objects for raw `System.send` or `structuredClone` — whereas `toRaw` on a child
-container yields to an own `__v_raw` key — every component reading one address shares one box, and the system is
-listened to once), `windowFrame`, and what a test uses (a clock moved by hand, a wait for a state to be some way, a
-keeps defects, two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
+container yields to an own `__v_raw` key — readers of one address through the same provider share one box),
+`windowFrame`, and what a test uses (a clock moved by hand, a wait for a state to be some way, a record of defects,
+two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 
 Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and
 `subscribe` identifies the system. Forward the original handle when decorating `send` so a click stays with
-the run the reader saw. Initial attachment checks the forwarded snapshot. Publication and disposal read
-the runtime directly. Mixing methods from different known systems is an error.
+the run the reader saw. A decorated `read` can project a snapshot, for example to format its data.
+Return a stable view for each snapshot, preserve whether the state is running, and read the same
+address on the same system. Apps can display different views of one address. Each view is cached
+by the original snapshot, including for a route send that settles after another change. Mixing methods
+from different known systems is an error. If a projection fails after reading a replacement snapshot,
+the binding reports the error and keeps the last displayed run. A forwarded handle can pass through a
+proxy that refuses either symbol reads or descriptor lookup. If both throw, delivery fails because the
+runtime cannot verify the original target.
 
-A component test can provide just `read`, `send`, `subscribe` and `at`. When all three identifying methods
+A component test can provide just `read`, `send` and `subscribe`. Add `at` if the component calls
+`child`. When all three identifying methods
 are wrapped or supplied by a stand-in, Vue reads through the wrapper and updates on its notifications.
 Sends go by address. A replacement run can receive a delayed click, and route synchronization has no
 host receipt for the exact step that handled a send.
@@ -333,8 +342,12 @@ An async wrapper may return a different promise. A projection or a wrapper that 
 an await relies on the visible snapshots.
 
 When a later navigation cancels a push, Vue Router's `afterEach` and `onError` hooks tell sync when the later
-navigation ends, including failure without a route change. A router without those hooks can only reconcile
-against the route visible when the push settles and any subsequent changes to that route.
+navigation ends, including failure without a route change. Two URLs can share a projection, so sync matches
+a failed navigation with the result of its push. An earlier guard can hide a pending navigation from
+`beforeEach`. If the router provides no evidence of a replacement, sync reconciles against the visible
+route. A normalization can then supersede the hidden navigation. Install sync before asynchronous guards
+when possible. A router without hooks can only reconcile against the route visible when the push settles
+and any subsequent changes to that route.
 
 ## What a step takes from outside
 
