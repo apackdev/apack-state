@@ -51,6 +51,10 @@ const kid = state<Child, never, {}, Raised>()({
 })
 const read = (): Rows => ['r']
 const pageOnly = ['page'] as const
+// The compiler can mark either the load or its handler, so keep them together under the same expectation.
+const readPage = { from: pageOnly, work: read }
+const askPage = { from: pageOnly, done: () => {} }
+const setPage = (page: number) => ({ data: { page } })
 const maybeFrom: readonly 'page'[] | undefined = ['page'] as readonly 'page'[] | undefined
 const yes = true as boolean
 const wide: ('page' | 'note')[] = ['page']
@@ -95,13 +99,8 @@ export const refused: readonly CircleCase[] = [
       initial: 'a',
       states: { a: { initial: 'x', states: { x: {}, y: {} } }, b: {} },
       loads: (load) => ({
-        list: load({
-          from: ['page'],
-          args: ({ page }) => page,
-          work: read,
-          // @ts-expect-error a load's done sets the field it is asked from
-          done: (_outcome, { data }) => ({ data: { page: data.page + 1 } }),
-        }),
+        // @ts-expect-error a load's done sets the field it is asked from
+        list: load({ ...readPage, args: ({ page }) => page, done: (_outcome, { data }) => setPage(data.page + 1) }),
       }),
     }),
   },
@@ -113,14 +112,8 @@ export const refused: readonly CircleCase[] = [
       initial: 'a',
       states: { a: { initial: 'x', states: { x: {}, y: {} } }, b: {} },
       loads: (load) => ({
-        list: load({
-          from: ['page'],
-          args: ({ page }) => page,
-          work: read,
-          // @ts-expect-error and so does its progress
-          progress: (update: number) => ({ data: { page: update } }),
-          done: () => {},
-        }),
+        // @ts-expect-error and so does its progress
+        list: load({ ...readPage, args: ({ page }) => page, progress: setPage, done: () => {} }),
       }),
     }),
   },
@@ -149,13 +142,8 @@ export const refused: readonly CircleCase[] = [
       initial: 'a',
       states: { a: { initial: 'x', states: { x: {}, y: {} } }, b: {} },
       loads: (load) => ({
-        list: load({ peer: 'far' }, 'GET', {
-          from: ['page'],
-          args: ({ page }) => ({ page }),
-          // @ts-expect-error and its progress, asking a peer
-          progress: (update) => ({ data: { page: update } }),
-          done: () => {},
-        }),
+        // @ts-expect-error and its progress, asking a peer
+        list: load({ peer: 'far' }, 'GET', { ...askPage, args: ({ page }) => ({ page }), progress: (n) => setPage(n) }),
       }),
     }),
   },
@@ -246,13 +234,8 @@ export const refused: readonly CircleCase[] = [
           initial: 'x',
           states: { x: {}, y: {} },
           loads: (load) => ({
-            list: load({
-              from: ['page'],
-              args: ({ page }) => page,
-              work: read,
-              // @ts-expect-error a move that stays inside the state that declares it does not leave it
-              done: () => ({ at: 'a.y', data: { page: 2 } }),
-            }),
+            // @ts-expect-error a move that stays inside the state that declares it does not leave it
+            list: load({ ...readPage, args: ({ page }) => page, done: () => ({ at: 'a.y', data: { page: 2 } }) }),
           }),
         },
         b: {},
@@ -267,13 +250,8 @@ export const refused: readonly CircleCase[] = [
       initial: 'a',
       states: { a: { initial: 'x', states: { x: {}, y: {} } }, b: {} },
       loads: (load) => ({
-        list: load({
-          from: ['page'],
-          args: ({ page }) => page,
-          work: read,
-          // @ts-expect-error the root is never left, so no move of it leaves the state that declares it
-          done: () => ({ at: 'b', data: { page: 2 } }),
-        }),
+        // @ts-expect-error the root is never left, so no move of it leaves the state that declares it
+        list: load({ ...readPage, args: ({ page }) => page, done: () => ({ at: 'b', data: { page: 2 } }) }),
       }),
     }),
   },
@@ -995,13 +973,8 @@ export const same: readonly CircleCase[] = [
       initial: 'a',
       states: { a: { initial: 'x', states: { x: {}, y: {} } }, b: {} },
       loads: (load) => ({
-        list: load({
-          from: ['page'],
-          args: ({ page }) => page,
-          work: read,
-          // @ts-expect-error the types cannot tell the value from another
-          done: (_outcome, { data }) => ({ data: { page: data.page } }),
-        }),
+        // @ts-expect-error the types cannot tell the value from another
+        list: load({ ...readPage, args: ({ page }) => page, done: (_outcome, { data }) => setPage(data.page) }),
       }),
     }),
   },

@@ -199,7 +199,7 @@ export const unbound = [
   calling({
     ...base,
     calls: (call) => ({
-      one: call.single('peer', 'READ', {
+      one: call.single<Nothing>('peer', 'READ', {
         // @ts-expect-error nor the done of a call that asks
         done(this: Bound) {
           void this.a

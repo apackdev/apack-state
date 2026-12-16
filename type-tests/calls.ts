@@ -51,6 +51,8 @@ type Typed = {
 }
 type Letters = { type: 'A' } | { type: 'B' } | { type: 'C' } | { type: 'D' } | { type: 'E' }
 
+const commit = { args: ({ text }: Pick<Jobs['data'], 'text'>) => ({ message: text }) }
+
 // holds: call.named-by-shape
 export const calledByName = [
   inNet<Jobs, JobsEvent>()({
@@ -64,7 +66,7 @@ export const calledByName = [
       on: {
         calls: ({ single, each }) => ({
           run: each('svc', 'UPLOAD', { args: (id) => ({ file: id }), done: () => {} }),
-          save: single('svc', 'COMMIT', { args: (data) => ({ message: data.text }), done: () => {} }),
+          save: single('svc', 'COMMIT', { ...commit, done: () => {} }),
         }),
         on: {
           // @ts-expect-error a job is one for each key, so calling one takes its key
@@ -190,11 +192,8 @@ export const builtByKind = [
         calls: ({ single }) => ({
           // @ts-expect-error a job is one for each key, so it is built with `each`
           run: single('svc', 'UPLOAD', { args: () => ({ file: '' }), done: () => {} }),
-          save: single('svc', 'COMMIT', {
-            args: (data) => ({ message: data.text }),
-            // @ts-expect-error done is given how the ask ended: its answer is text, and the list is not
-            done: (outcome) => (outcome.ok ? { data: { done: outcome.value } } : undefined),
-          }),
+          // @ts-expect-error COMMIT answers with text, but done holds a list
+          save: single('svc', 'COMMIT', { ...commit, done: (o) => (o.ok ? { data: { done: o.value } } : undefined) }),
         }),
       },
       off: {},
