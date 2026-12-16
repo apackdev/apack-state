@@ -263,8 +263,9 @@ const isNonFormCheckedType = (type) => {
 // A conditional definition can reveal a new property. A conditional property
 // value, however, may resolve only to Refused. Count it when a probe exposes
 // a usable value, without treating the constraint as a possible argument.
-const hasFormValue = (type) => {
-  if (type.isUnion()) return type.types.some(hasFormValue)
+const hasFormValue = (type, observed) => {
+  if (type.isUnion()) return type.types.some((t) => hasFormValue(t, observed))
+  if (type.flags & ts.TypeFlags.Conditional) observed.add(type.root.node)
   return (
     !isNonFormCheckedType(type) &&
     !(type.flags & (ts.TypeFlags.Conditional | ts.TypeFlags.IndexedAccess | ts.TypeFlags.Never))
@@ -290,7 +291,7 @@ const arity = (type) => Math.max(0, ...type.getCallSignatures().map((s) => s.get
 // A type such as S extends { optionalFeature: true } ? ... : {} hides its true arm from
 // the standard examples. Use these guards as additional inputs to the compiler. The
 // checker still decides which keys survive conditional types, Omit, remapping, etc.
-const samples = (program) => {
+const samples = (program, typed) => {
   const checker = program.getTypeChecker()
   const cases = new Set()
   // For a conditional lookup T[K extends keyof T ? K : never], also
@@ -308,14 +309,17 @@ const samples = (program) => {
     ts.forEachChild(node, needsScope)
 
   const printer = ts.createPrinter()
+  const printClosed = (node, type) => {
+    const flags = ts.NodeBuilderFlags.NoTruncation | ts.NodeBuilderFlags.InTypeAlias
+    const expanded = checker.typeToTypeNode(type, undefined, flags)
+    if (expanded && !needsScope(expanded))
+      return printer.printNode(ts.EmitHint.Unspecified, expanded, node.getSourceFile())
+  }
   const closedGuard = (node, guard) => {
     if (!needsScope(node)) return node.getText()
     const symbol = guard.aliasSymbol ?? guard.getSymbol()
     if (!symbol?.declarations?.some((d) => !program.isSourceFileDefaultLibrary(d.getSourceFile()))) return
-    const flags = ts.NodeBuilderFlags.NoTruncation | ts.NodeBuilderFlags.InTypeAlias
-    const expanded = checker.typeToTypeNode(guard, undefined, flags)
-    if (expanded && !needsScope(expanded))
-      return printer.printNode(ts.EmitHint.Unspecified, expanded, node.getSourceFile())
+    return printClosed(node, guard)
   }
   const sampleGuard = (target) => {
     const guard = checker.getTypeFromTypeNode(target)
@@ -349,12 +353,142 @@ const samples = (program) => {
       if (fields.length) cases.add(`{ ${fields.join('; ')} }`)
     }
   }
+  // Keep the three inputs separate. Adding an event's fields to the *shape*
+  // cannot reveal a property conditional on the event or an ask.
+  const events = new Set()
+  const asks = new Set()
+  const skipped = []
+  // Only combine event and ask samples belonging to the same conditional.
+  const guards = new Map()
+  const pair = (node, name, sample) => {
+    let root = node
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (ts.isConditionalTypeNode(parent)) root = parent
+    }
+    if (!guards.has(root)) guards.set(root, { events: new Set(), asks: new Set() })
+    guards.get(root)[name].add(sample)
+  }
+  let builders = false
+  const params = typed.typeParameters?.map((p) => checker.getTypeAtLocation(p)) ?? []
+  const input = (node) => {
+    if (!ts.isTypeReferenceNode(node)) return
+    const type = checker.getTypeFromTypeNode(node)
+    if (!type.isTypeParameter()) return
+    const constraint = type.getConstraint()
+    // A helper may rename the parameter while keeping its constraint.
+    const matches = (i) => {
+      if (type === params[i]) return true
+      const expected = params[i]?.getConstraint()
+      return (
+        constraint &&
+        expected &&
+        (constraint === expected ||
+          (constraint.flags & ts.TypeFlags.Object &&
+            checker.isTypeAssignableTo(constraint, expected) &&
+            checker.isTypeAssignableTo(expected, constraint)))
+      )
+    }
+    if (matches(3) || matches(5)) return 'event'
+    if (matches(4)) return 'asks'
+    if (type === params[0] || type === params[2]) return 'shape'
+  }
+  const askMap = (target, type) => {
+    const index = type.getStringIndexType()
+    const fields = new Map(type.getProperties().map((prop) => [prop.name, checker.getTypeOfSymbol(prop)]))
+    if (index && !fields.size) fields.set('Q', index)
+    const entries = []
+    for (const [name, value] of fields) {
+      const item = printClosed(target, value)
+      const extra = index && index !== value ? printClosed(target, index) : 'unknown'
+      if (!item || !extra) return false
+      entries.push(JSON.stringify(name) + ': { answer: unknown } & (' + item + ') & (' + extra + ')')
+    }
+    return '{' + entries.join('; ') + '}'
+  }
+  const sampleInput = (node) => {
+    const { checkType: check, extendsType: target } = node
+    const event = (text) => {
+      events.add(text)
+      pair(node, 'events', text)
+    }
+    const ask = (text) => {
+      asks.add(text)
+      pair(node, 'asks', text)
+    }
+    // Both 'SAVE' extends E['type'] and E['type'] extends 'SAVE'.
+    for (const [access, value] of [
+      [target, check],
+      [check, target],
+    ]) {
+      if (!ts.isIndexedAccessTypeNode(access) || input(access.objectType) !== 'event') continue
+      if (checker.getTypeFromTypeNode(access.indexType).value !== 'type') continue
+      const type = checker.getTypeFromTypeNode(value)
+      if (!(type.flags & ts.TypeFlags.StringLiteral)) break
+      event('{type:' + JSON.stringify(type.value) + '}')
+      return true
+    }
+    if (ts.isTypeOperatorNode(target) && target.operator === ts.SyntaxKind.KeyOfKeyword) {
+      const key = checker.getTypeFromTypeNode(check)
+      const source = input(target.type)
+      if (source && key.flags & ts.TypeFlags.StringLiteral) {
+        const name = JSON.stringify(key.value)
+        if (source === 'event' && key.value !== 'type') event('{ type: string; ' + name + ': string }')
+        if (source === 'asks') ask('{' + name + ': {answer: number}}')
+        if (source === 'shape') cases.add('{' + name + ': unknown}')
+        return true
+      }
+    }
+    if (
+      ts.isTypeOperatorNode(check) &&
+      check.operator === ts.SyntaxKind.KeyOfKeyword &&
+      input(check.type) === 'asks' &&
+      target.kind === ts.SyntaxKind.NeverKeyword
+    )
+      return true // empty map
+    const source = input(check)
+    if (source === 'event' || source === 'asks') {
+      const guard = checker.getTypeFromTypeNode(target)
+      if (guard.flags & ts.TypeFlags.Primitive) return true
+      if (source === 'asks') {
+        const map = askMap(target, guard)
+        if (!map) return false
+        ask(map)
+        return true
+      }
+      // A conflicting discriminator would make type: never, which is
+      // assignable to every tag and would admit impossible branches.
+      const tag = guard.getProperty('type')
+      if (tag) {
+        const type = checker.getNonNullableType(checker.getTypeOfSymbol(tag))
+        const string = checker.getStringType()
+        if (!checker.isTypeAssignableTo(type, string) && !checker.isTypeAssignableTo(string, type)) return true
+      }
+      const text = closedGuard(target, guard)
+      if (!text) return false
+      event('{ type: string } & (' + text + ')')
+      return true
+    }
+  }
   const visit = (node) => {
     if (ts.isIndexedAccessTypeNode(node) && ts.isConditionalTypeNode(node.indexType)) {
       const target = checker.getTypeFromTypeNode(node.objectType)
       for (const prop of target.getProperties()) if (!isSymbolPropName(prop.name)) indexed.add(prop.name)
     }
-    if (ts.isConditionalTypeNode(node) && ts.isTypeReferenceNode(node.checkType)) {
+    if (ts.isConditionalTypeNode(node)) {
+      if (sampleInput(node)) {
+        // A guard declared on Typed is shared by all its builders. A
+        // separate builder or helper can introduce keys of its own.
+        if (!ts.findAncestor(node, (n) => n === typed)) builders = true
+      } else {
+        const usesInput = (n) => ['event', 'asks'].includes(input(n)) || ts.forEachChild(n, usesInput)
+        if (usesInput(node.checkType) || usesInput(node.extendsType)) skipped.push(node)
+      }
+    }
+    if (
+      ts.isConditionalTypeNode(node) &&
+      ts.isTypeReferenceNode(node.checkType) &&
+      !['event', 'asks'].includes(input(node.checkType))
+    ) {
       const target = node.extendsType
       if (
         ts.isTypeLiteralNode(target) ||
@@ -375,7 +509,7 @@ const samples = (program) => {
   }
   for (const file of program.getSourceFiles()) if (!file.isDeclarationFile) visit(file)
   if (indexed.size) cases.add('{' + [...indexed].map((n) => JSON.stringify(n) + ': unknown').join('; ') + '}')
-  return cases
+  return { features: cases, events, asks, skipped, builders, guards }
 }
 
 const buildProbe = (program, source, decls) => {
@@ -412,9 +546,9 @@ const buildProbe = (program, source, decls) => {
     type Asks = { Q: { args: { x: number }; answer: number; progress: string; refuses: string } }
     type Event = { type: 'E' }
     type Internal = { type: 'I' }
-    type Net = {
-      here: { h: { events: Event; asks: Asks } }
-      peers: { p: { events: Event; asks: Asks } }
+    type Net<E,A> = {
+      here: { h: { events: E; asks: A } }
+      peers: { p: { events: E; asks: A } }
       views: { f: { v: { args: { x: number }; rows: readonly number[] } } }
     }
   `,
@@ -428,10 +562,10 @@ const buildProbe = (program, source, decls) => {
   }
   // Ask the compiler for actual callable types. Parameters<T> would throw
   // away all but the last overload, including on an intersection of builders.
-  const inspect = (shape, extra) => {
-    const net = 'Net & ' + extra
-    const params = [shape, 'Event', 'Asks', 'Internal']
-    const scope = [shape, "''", 'Event', 'Internal']
+  const inspect = (shape, extra, event = 'Event', ask = 'Asks', internal = 'Internal') => {
+    const net = 'Net<' + event + ',' + ask + '> & ' + extra
+    const params = [shape, event, ask, internal]
+    const scope = [shape, "''", event, internal]
     const named = (kind, name, args) => {
       if (!decls.has(name)) return
       emit(kind, 'Door.' + name + typeArgs(args, decls.get(name).typeParameters?.length))
@@ -467,7 +601,7 @@ const buildProbe = (program, source, decls) => {
         const decl = decls.get('NetNamedBuilderShape') ?? decls.get('NetNamedBuilder')
         emit(
           'builder',
-          'typeof named' + probes.length + typeArgs([shape, 'Internal'], arity(checker.getTypeAtLocation(decl))),
+          'typeof named' + probes.length + typeArgs([shape, internal], arity(checker.getTypeAtLocation(decl))),
         )
       }
     }
@@ -477,7 +611,28 @@ const buildProbe = (program, source, decls) => {
   inspect('Shape', '{}')
   inspect('{}', '{}')
   inspect("Pick<Shape, 'data'>", '{}')
-  const features = samples(program)
+  const { features, events, asks, skipped, builders, guards } = samples(program, decls.get('Typed'))
+  const count = decls.get('Typed').typeParameters?.length
+  const sample = (event, ask) => {
+    if (builders) inspect('Shape', '{}', event, ask, event)
+    else emit('typed', 'Door.Typed' + typeArgs(['Shape', "''", 'Shape', event, ask, event], count))
+  }
+  for (const event of events) {
+    sample(event, 'Asks')
+    if (count >= 5) sample(event, '{}')
+  }
+  for (const group of guards.values()) {
+    for (const event of group.events) for (const ask of group.asks) sample(event, ask)
+  }
+  // An empty ask map and a named ask omitting a field are different inputs.
+  // Include all subsets of the optional fields in the ordinary ask.
+  asks.add('{}')
+  const subsets = ["'answer'"]
+  for (const field of ['args', 'refuses', 'progress']) {
+    subsets.push(...subsets.map((fields) => fields + ' | ' + JSON.stringify(field)))
+  }
+  for (const fields of subsets.slice(0, -1)) asks.add("{Q: Pick<Asks['Q'], " + fields + '>}')
+  if (count >= 5) for (const ask of asks) sample('Event', ask)
   for (const extra of features) {
     const name = 'Feature' + probes.length
     lines.push('type ' + name + ' = ' + extra)
@@ -492,24 +647,27 @@ const buildProbe = (program, source, decls) => {
     inspect('Shape & Features', 'Features')
     // A branded primitive can meet a structural guard, while its intersection
     // with an incompatible literal reduces to never.
-    const count = decls.get('Typed').typeParameters?.length
     emit(
       'typed',
       'Door.Typed' +
         typeArgs(['Shape & Features & number', "''", 'Shape & Features & number', 'Event', 'Asks', 'Internal'], count),
     )
   }
-  return { probes, extraDeclaration, text: lines.join('\n') }
+  return { probes, extraDeclaration, text: lines.join('\n'), skipped }
 }
 
 /** Read the surface of the door as the compiler exposes it to a consumer. */
 export const doorForms = (root) => inspectDoor(root, []).door
 
-function inspectDoor(root, examples) {
+function inspectDoor(root, examples, override) {
   const file = path.resolve(root, 'door', 'index.ts')
   const failure = (error) => ({ door: { error, keys: new Set(), calls: new Set() } })
   if (!fs.existsSync(file)) return failure('door/index.ts not found')
   const host = ts.createCompilerHost(compilerOptions, true)
+  if (override) {
+    const original = host.readFile
+    host.readFile = (name) => (name === override.file ? override.text : original(name))
+  }
   const door = ts.createProgram([file], compilerOptions, host)
   const source = door.getSourceFile(file)
   const decls = new Map(
@@ -519,7 +677,7 @@ function inspectDoor(root, examples) {
   )
   for (const name of ['Typed', 'AnswerScope'])
     if (!decls.has(name)) return failure('door/index.ts declares no ' + name + ' type')
-  const { probes, extraDeclaration, text } = buildProbe(door, source, decls)
+  const { probes, extraDeclaration, text, skipped } = buildProbe(door, source, decls)
   const probeFile = path.resolve(root, '__forms_probe__.ts')
   const program = ts.createProgram([probeFile, ...examples], compilerOptions, {
     ...host,
@@ -586,6 +744,7 @@ function inspectDoor(root, examples) {
 
   // Flatten only the exposed union and intersection arms. Looking up a property
   // directly on the merged type loses optional overloads and branch-specific keys.
+  const observed = new Set()
   function* parts(type, seen = new Set()) {
     if (seen.has(type)) return
     seen.add(type)
@@ -596,6 +755,7 @@ function inspectDoor(root, examples) {
     }
     // An unresolved indexed access can have a much wider constraint than
     // any reachable value. Let the concrete probes resolve its index.
+    if (type.flags & ts.TypeFlags.Conditional) observed.add(type.root.node)
     if (type.flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.Conditional)) {
       yield* parts(checker.getBaseConstraintOfType(type), seen)
       return
@@ -704,7 +864,7 @@ function inspectDoor(root, examples) {
         if (form === 'states') {
           for (const child of values(value)) inspectDef(child, typed)
         }
-        if (excluded.has(form) || !hasFormValue(value)) continue
+        if (excluded.has(form) || !hasFormValue(value, observed)) continue
         keys.add(form)
         if (typed) typedKeys.add(form)
         inspectForm(form, value)
@@ -752,7 +912,48 @@ function inspectDoor(root, examples) {
   const calls = new Set(
     [...scopes.AnswerScope].filter((name) => !scopes.Scope?.has(name) && !ANSWER_SCOPE_HELPERS.has(name)),
   )
+  if (!override) {
+    const problems = []
+    for (const guard of skipped) {
+      // Inspect public declarations even when specialization already
+      // erased the condition. Internal helpers matter only where their
+      // conditional type reaches a declaration the ledger inspects.
+      const exported = ts.findAncestor(
+        guard,
+        (n) => ts.isStatement(n) && ts.getCombinedModifierFlags(n) & ts.ModifierFlags.Export,
+      )
+      if (!observed.has(guard) && !exported) continue
+      const result = unresolved(root, guard)
+      if (result) problems.push(result)
+    }
+    if (problems.length) return failure(problems.join('\n'))
+  }
   return { door: { keys, typedKeys, calls, scopes, entryOptions }, program }
+}
+
+// Only for guards without a sample: ask the compiler whether choosing
+// either branch could change the ledger. The substituted types are never
+// evidence of a real form. Each check is isolated in its own in-memory door.
+function unresolved(root, guard) {
+  const file = guard.getSourceFile()
+  const condition = guard.checkType.getText() + ' extends ' + guard.extendsType.getText()
+  const label = 'doorForms cannot sample ' + condition
+  const surface = (test) => {
+    const text = file.text.slice(0, guard.checkType.getStart()) + test + file.text.slice(guard.extendsType.end)
+    const { door } = inspectDoor(root, [], { file: file.fileName, text })
+    if (door.error) return
+    const names = new Set(door.keys)
+    for (const name of door.calls) names.add('AnswerScope.' + name)
+    for (const [name, members] of [...Object.entries(door.scopes), ...door.entryOptions])
+      for (const member of members) names.add(name + '.' + member)
+    return names
+  }
+  const yes = surface('never extends ' + guard.extendsType.getText())
+  const no = surface('unknown extends ((' + guard.extendsType.getText() + ') & never)')
+  if (!yes || !no) return label
+  const diff = yes.symmetricDifference(no)
+  if (diff.size) return label + ' which can change ' + [...diff].join(', ')
+  console.warn(label + ' (skipped, same ledger in both branches)')
 }
 
 /** Reads `STATE_KEYS` property names from `graph/tables.ts` by syntax tree. */

@@ -4597,3 +4597,180 @@ test('generic guards expose forms outside the concrete probe shapes', () => {
     ),
   )
 })
+
+test('the real door exposes conditional keys and property values for concrete event and ask arguments', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'forms-door-'))
+  try {
+    for (const dir of ['contract', 'door']) fs.cpSync(path.join(ROOT, dir), path.join(root, dir), { recursive: true })
+    const file = path.join(root, 'door', 'index.ts')
+    const original = fs.readFileSync(file, 'utf8')
+    const conditions = {
+      submit: "'SAVE' extends E['type']",
+      publish: "E['type'] extends 'PUBLISH'",
+      withId: 'E extends { readonly id: string }',
+      remove: "I extends { type: 'REMOVE'; row: number }",
+      empty: 'keyof A extends never',
+      silent: 'A extends Record<string, { progress?: undefined }>',
+      noArgs: 'A extends Record<string, { args?: undefined }>',
+      noRefusals: 'A extends Record<string, { refuses?: undefined }>',
+      named: "'Publish' extends keyof A",
+      mixed: 'A extends { Q: { args: { x: number }; progress?: undefined; refuses: string } }',
+      custom: "A extends Record<string, { progress: 'pending' }> & { Q: unknown }",
+      impossible: 'E extends number',
+      badTag: 'E extends { type: number }',
+    }
+    const guards = Object.entries(conditions)
+    const around = guards.map(([name, guard]) => `(${guard} ? { ${name}Key?: () => void } : {})`).join(' & ')
+    const values = guards.map(([name, guard]) => `readonly ${name}?: ${guard} ? () => void : undefined`).join('\n')
+    const marker = 'StartsKey<R, H, S, I> & {'
+    ok(original.includes(marker))
+    fs.writeFileSync(file, original.replace(marker, `StartsKey<R, H, S, I> & ${around} & {\n${values}`))
+    const door = doorForms(root)
+    deepStrictEqual(door.error, undefined)
+    const keys = Object.keys(conditions).flatMap((name) => [name, name + 'Key'])
+    deepStrictEqual(
+      keys.filter((name) => !door.keys.has(name)),
+      ['impossible', 'impossibleKey', 'badTag', 'badTagKey'],
+    )
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+const eventDoor = miniDoor.replace(
+  'export type Typed<S>',
+  'export type Typed<S, H = "", R = S, E extends { type: string } = {type: "E"}>',
+)
+
+test('a guard with no concrete sample fails by name when it can change a ledger entry', () => {
+  const guard = "Uppercase<E['type']> extends 'SAVE'"
+  const result = checkTree({
+    'door/index.ts': eventDoor.replace(
+      'readonly on?: unknown',
+      `readonly submit?: ${guard} ? () => void : undefined\n readonly on?: unknown`,
+    ),
+  })
+  ok(
+    result.some((p) => p.includes(guard) && p.includes('submit')),
+    result.join('; '),
+  )
+})
+
+test('an unsampled condition that changes no ledger entries is reported without failing', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {})
+  const guard = "Uppercase<E['type']> extends 'SAVE'"
+  deepStrictEqual(
+    checkTree({
+      'door/index.ts': eventDoor.replace('readonly on?: unknown', `readonly on?: ${guard} ? string : number`),
+    }),
+    [],
+  )
+  ok(warn.mock.calls.some(({ arguments: args }) => args.join(' ').includes(guard)))
+})
+
+test('a conditional in an event helper cannot hide an unresolved property value', () => {
+  const guard = "Uppercase<Msg['type']> extends 'SEND'"
+  const result = checkTree({
+    'door/index.ts':
+      'type Event = { type: string }\n' +
+      `type Helper<Msg extends Event> = { readonly send?: ${guard} ? () => void : undefined }\n` +
+      eventDoor
+        .replace('E extends { type: string }', 'E extends Event')
+        .replace('& CallsKey<S>', '& CallsKey<S> & Helper<E>'),
+  })
+  ok(
+    result.some((p) => p.includes(guard) && p.includes('send')),
+    result.join('; '),
+  )
+})
+
+test('a conditional builder exposes its own forms for a sampled event', () => {
+  const result = checkTree({
+    'door/index.ts':
+      'type Event = { type: string }\n' +
+      eventDoor.replace('E extends { type: string }', 'E extends Event').replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `export const state = <S = {}, E extends Event = {type:'E'}>() =>
+           <D extends Typed<S, '', S, E>>(def: D & { readonly archive?: 'ARCHIVE' extends E['type'] ? string : undefined }) => def`,
+      ),
+  })
+  deepStrictEqual(result, [
+    "door form 'archive' (on state()/NetDefiner in door/index.ts) has no row in tools/forms.mjs",
+  ])
+})
+
+test('an unsampled condition that changes only an option or scope still fails by name', () => {
+  const guard = "Lowercase<E['type']> extends 'go'"
+  const result = checkTree({
+    'door/index.ts': eventDoor
+      .replace(
+        'readonly on?: unknown',
+        `readonly on?: { GO: (_: unknown, scope: Scope & (${guard} ? { archive(): void } : {})) => void }`,
+      )
+      .replace('run: (opts: {', `run: (opts: (${guard} ? { paired: true } : {}) & {`),
+  })
+  for (const changed of ['Scope.archive', 'run.paired']) {
+    ok(
+      result.some((p) => p.includes(guard) && p.includes(changed)),
+      result.join('; '),
+    )
+  }
+})
+
+test('a conditional builder with no sample fails even if Typed has no such key', () => {
+  const guard = "Lowercase<E['type']> extends 'archive'"
+  const result = checkTree({
+    'door/index.ts':
+      'type Event = { type: string }\n' +
+      eventDoor.replace('E extends { type: string }', 'E extends Event').replace(
+        'export const state = <S = {}>() => <D extends Typed<S>>(def: D) => def',
+        `export const state = <S = {}, E extends Event = {type:'E'}>() =>
+           <D extends Typed<S, '', S, E>>(def: D & { readonly archive?: ${guard} ? string : undefined }) => def`,
+      ),
+  })
+  ok(
+    result.some((p) => p.includes(guard) && p.includes('archive')),
+    result.join('; '),
+  )
+})
+
+test('a single property can require both a specific event and a specific ask map', () => {
+  const result = checkTree({
+    'door/index.ts': eventDoor.replace('= {type: "E"}>', '= {type: "E"}, A = {}>').replace(
+      'readonly on?: unknown',
+      `
+        readonly on?: unknown
+        readonly save?: 'SAVE' extends E['type'] ? keyof A extends never ? () => void : undefined : undefined
+        readonly edit?: 'Update' extends keyof A ? E['type'] extends 'EDIT' ? () => void : undefined : undefined
+        readonly approve?: 'OK' extends E['type'] ? A extends { Check: { progress: number } } ? string : undefined : undefined
+      `,
+    ),
+  })
+  deepStrictEqual(
+    result.sort(),
+    ['approve', 'edit', 'save'].map(
+      (name) => `door form '${name}' (on Typed in door/index.ts) has no row in tools/forms.mjs`,
+    ),
+  )
+})
+
+test('a structurally equivalent event constraint in a helper still identifies skipped guards', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {})
+  const guard = "Uppercase<Msg['type']> extends 'SAVE'"
+  const check = (property, arms) =>
+    checkTree({
+      'door/index.ts':
+        `type Use<Msg extends { readonly type: string }> = ${guard} ? ${arms}\n` +
+        eventDoor.replace(
+          'readonly on?: unknown',
+          `readonly ${property}?: Use<E>${property === 'on' ? '' : '\n  readonly on?: unknown'}`,
+        ),
+    })
+  const result = check('checkKey', '() => void : undefined')
+  ok(
+    result.some((p) => p.includes(guard) && p.includes('checkKey')),
+    result.join('; '),
+  )
+  deepStrictEqual(check('on', 'string : number'), [])
+  ok(warn.mock.calls.some(({ arguments: args }) => args.join(' ').includes(guard)))
+})
