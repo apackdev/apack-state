@@ -1092,12 +1092,25 @@ export const peersOf = (
     }
     const sym = checker.getSymbolAtLocation(declName)
     if (!sym) return false
+    // A static block, initializer or method can replace the field through `this`. Match the
+    // declaration, so a constructor alias or inherited field counts but an instance field does not.
+    const first = netPath[0]
+    const field =
+      first === undefined
+        ? undefined
+        : checker.getTypeOfSymbolAtLocation(sym, declName).getProperty(first)?.valueDeclaration
+    const refersToField = (n: TS.Node): boolean =>
+      n.kind === ts.SyntaxKind.ThisKeyword &&
+      first !== undefined &&
+      field !== undefined &&
+      ts.isPropertyDeclaration(field) &&
+      checker.getTypeAtLocation(n).getProperty(first)?.valueDeclaration === field
     seen.add(decl)
     try {
       let ok = true
       const visit = (n: TS.Node): void => {
         if (!ok) return
-        if (ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) {
+        if ((ts.isIdentifier(n) && isRefToSymbol(n, declName, sym)) || refersToField(n)) {
           // A shorthand export leaves the binding intact.
           if (ts.isExportSpecifier(n.parent)) return
           // Follow a nested net to the actual value being used. A read of n.box may be a write
@@ -1187,7 +1200,10 @@ export const peersOf = (
         }
         ts.forEachChild(n, visit)
       }
-      visit(ts.isParameter(decl) ? decl.parent : decl.getSourceFile())
+      const scope = ts.isParameter(decl) ? decl.parent : decl.getSourceFile()
+      visit(scope)
+      // An alias or subclass may import the field from another module.
+      if (field && ts.isPropertyDeclaration(field) && field.getSourceFile() !== scope) visit(field.parent)
       return ok
     } finally {
       seen.delete(decl)

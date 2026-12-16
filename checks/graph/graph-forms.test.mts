@@ -376,6 +376,70 @@ export const local = other.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell })
   ],
   // holds: graph.peers-resolve
   [
+    'the static receiver can replace a class net, while an instance or another field leaves that net alone',
+    async () => {
+      const setup = `
+type N = { here: {}; peers: { target: { events: { type: 'X' } } }; views: {} }
+const net = defineNet<N>({ peers: { target: true } })
+`
+      const beside = {
+        'box.ts': `${PRELUDE}${setup}
+export const Expression = class {
+  static net = net
+  static {
+    const owner = this
+    owner.net = Object.assign({}, owner.net, { state })
+  }
+}`,
+      }
+      const source = `${setup}
+import { Expression } from './box.ts'
+class Block {
+  static net = net
+  static { this.net = Object.assign({}, this.net, { state }) }
+}
+class Method {
+  static net = net
+  static replace() { this['net'] = Object.assign({}, this.net, { state }) }
+}
+Method.replace()
+class Field {
+  static net = net
+  static set = (() => this.net = Object.assign({}, this.net, { state }))()
+}
+const Alias = Expression
+class Inherited extends Expression {}
+class Stable {
+  static net = net
+  static count = 0
+  static { this.count++; void this.net }
+  net = net
+  replace() { this.net = Object.assign({}, this.net, { state }) }
+}
+${['Block', 'Method', 'Field', 'Expression', 'Alias', 'Inherited', 'Stable']
+  .map(
+    (name) =>
+      `export const from${name} = ${name}.net.state<{}, { type: 'GO' }>()({ on: { GO: (_, { tell }) => { tell('target', { type: 'X' }) } } })`,
+  )
+  .join('\n')}`
+      const senders = compiled(source, beside)
+      strictEqual(senders.length, 7)
+      for (const sender of senders.slice(0, -1)) unresolved(sender)
+      strictEqual(senders.at(-1)!.complete, true)
+      deepStrictEqual(edges(senders.at(-1)!), ['tell peer target X'])
+      deepStrictEqual(await deliveries(source, senders, beside), {
+        fromBlock: [],
+        fromMethod: [],
+        fromField: [],
+        fromExpression: [],
+        fromAlias: [],
+        fromInherited: [],
+        fromStable: ['target'],
+      })
+    },
+  ],
+  // holds: graph.peers-resolve
+  [
     'a name a net says is a peer is told and asked as a peer, bare as by `{ peer }`, and composed it reaches the state of its name on the other side',
     async () => {
       const source = `
