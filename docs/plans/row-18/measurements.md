@@ -1,5 +1,32 @@
 # What ownership costs
 
+## One-field update after review
+
+The [first CI comparison](https://github.com/spankyed/apack-state/actions/runs/50173712632) measured
+`df0ccd80` against `634de9ed`. The core kernel used 10.8% more CPU to increment one counter beside
+10,000 stored rows. All four paired increases exceeded the 1.4% maximum difference between two
+copies of the baseline. Main-thread CPU stayed roughly level. Background CPU rose from 0.02 to
+0.71 µs per update. Profiling pointed to source identity lookup and garbage collection.
+
+In `f5d72ac7`, a single newly inspected object gets its source key in a separate weak map from the
+objects in a larger capture. This keeps frequent insertions for short-lived events and changes out
+of the table holding the rows. Definitions use the latter table. The first encounter chooses the
+table. Every subsequent lookup can find the same token in either table, so a value can move between
+standalone, nested and default positions. Both tables use weak keys and share the same version rules.
+The tradeoff is a second lookup on misses and for sources first seen in a graph or definition.
+
+In two local `steady` runs with opposite starting orders, core kernel CPU fell by 8.6% and 5.1%
+against `634de9ed`. CPU through the host fell by 11.3% and 9.4%. Each run used seven alternating
+pairs of 25,000 updates after 125,000 warmups per build and path. Each figure is the median of
+the seven paired changes. See the [CI repeat](https://github.com/spankyed/apack-state/actions/runs/50177049342)
+for the same test on a hosted runner, including the previous build and two baseline controls.
+
+Compare each implementation against `634de9ed` in a fresh process. Compatible copies share the
+identity registry installed by the first copy. Loading `df0ccd80` first preserves identity but
+selects its original single table for both builds.
+
+## Original local comparison
+
 The core one-field update took 4.16 µs through the host, against 4.47 µs before. In the running Vue
 system, a fresh 20,000-row bound event fell from 31.9 to 17.9 ms on core and 32.7 to 17.8 ms on reference.
 The bound path now resolves mirrors in the same traversal. With one row supplied by a second
@@ -46,8 +73,8 @@ node --expose-gc tools/ownership-bench.mjs live .
 node --expose-gc tools/ownership-bench.mjs history .
 ```
 
-The [driver](../../../tools/ownership-bench.mjs) prints one JSON object per line. Insert the previous
-checkout between both paths for three-way timings. Run `space` and `live` separately in fresh
+The [driver](../../../tools/ownership-bench.mjs) prints one JSON object per line. The original
+three-way timings also included `04d7fbf5`. Run `space` and `live` separately in fresh
 processes per build.
 For `time`, the driver warms each build for two batches then alternates the order of builds over seven
 rounds. Each operation awaits one completion.
