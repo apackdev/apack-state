@@ -9,7 +9,7 @@
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { withEdits, type Editing } from '../contract/result.ts'
-import { inspectChange, unpack } from '../contract/change.ts'
+import { inspectChange } from '../contract/change.ts'
 import { returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
@@ -197,9 +197,9 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
  * edited before it is left, so it is left out. What is no change with an edit is handed on as it is, for the kernel
  * to judge.
  */
-const settleNext = (gave: unknown, data: Data, root: Def, editing?: Editing, scopeKey?: object): unknown => {
+const settleNext = (gave: unknown, data: Data, root: Def, scopeKey: object, editing?: Editing): unknown => {
   if (typeof gave !== 'object' || gave === null) return gave
-  const change = scopeKey ? inspectChange(scopeKey, gave) : unpack(gave)
+  const change = inspectChange(scopeKey, gave)
   if (
     typeof change.data !== 'function' ||
     (change.envelope.proto !== Object.prototype && change.envelope.proto !== null)
@@ -222,7 +222,7 @@ const answerStep = (fn: unknown, root: Def): unknown => {
     withEdits(
       scope.raise,
       (fn as Fn)(value, scope),
-      (next, editing) => settleNext(next, scope.data, root, editing) as Next,
+      (next, editing) => settleNext(next, scope.data, root, scope.raise, editing) as Next,
     )
 }
 
@@ -231,7 +231,7 @@ const step = (fn: unknown, at: number, root: Def): unknown => {
   if (typeof fn !== 'function') return fn
   return (...given: unknown[]): unknown => {
     const { data, raise } = given[at] as { readonly data: Data; readonly raise: object }
-    return settleNext((fn as Fn)(...given), data, root, undefined, raise)
+    return settleNext((fn as Fn)(...given), data, root, raise)
   }
 }
 

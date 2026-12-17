@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { state, system, answered, prepared } from '../../package/index.ts'
+import { state, system, answered, prepared, defineNet } from '../../package/index.ts'
 import { manualClock } from '../../package/testing.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
@@ -119,6 +119,47 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
     const h = sys.start('s', state()({ data: { n: 0 }, answers: { A: () => answered(proxy, proxy) } }))
     const reply = await sys.ask(h, 'A')
     assert.deepEqual([reply.value?.data.n, sys.read(h).data.n], [1, 1])
+  })
+
+  run('an inspection cannot resolve a name or make its failure count against the handler', async (sys) => {
+    let attempts = 0
+    const build = defineNet({
+      resolve(name) {
+        if (name === 'missing') {
+          attempts++
+          throw Error('missing')
+        }
+        return name
+      },
+    }).state()
+    const change = (ctx) =>
+      new Proxy(
+        { __proto__: null, data: { n: 1 } },
+        {
+          ownKeys(target) {
+            try {
+              ctx.tell('missing', { type: 'BAD' })
+            } catch {}
+            return Reflect.ownKeys(target)
+          },
+        },
+      )
+    const h = sys.start(
+      's',
+      build({
+        data: { n: 0 },
+        on: { SET: (_, ctx) => change(ctx) },
+        answers: (answer) => ({
+          ONE: (_, ctx) => answered(1, change(ctx)),
+          PREPARE: answer({ prepare: (_, ctx) => prepared(1, change(ctx)), work: (x) => x }),
+          DONE: answer({ work: () => 1, done: (o, ctx) => answered(o.value, change(ctx)) }),
+        }),
+      }),
+    )
+    await sys.send(h, { type: 'SET' })
+    assert.equal(sys.read(h).data.n, 1)
+    for (const ask of ['ONE', 'PREPARE', 'DONE']) assert.equal((await sys.ask(h, ask)).value, 1)
+    assert.deepEqual([sys.read(h).data.n, attempts], [1, 0])
   })
 
   for (const [kind, proto] of Object.entries({
