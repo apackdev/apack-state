@@ -625,8 +625,9 @@ test('a binding updates atomically for sync watchers, supports Vue watch/isReact
   equal(isReadonly(bound.state.value.pending), true, 'pending view is readonly')
   equal(isReactive(bound.state.value.armed), true, 'armed view is reactive')
   equal(isReadonly(bound.state.value.armed), true, 'armed view is readonly')
-  equal(isReactive(bound.state.value.armed.byKey), true, 'armed each view is reactive')
-  equal(isReadonly(bound.state.value.armed.byKey), true, 'armed each view is readonly')
+  // Every string is a possible key in an each table, including Vue's own proxy flags.
+  equal(Reflect.set(bound.state.value.armed.byKey, 'missing', true), false, 'armed each view rejects writes')
+  equal(Reflect.set(bound.state.value.pending.each, 'missing', true), false, 'pending each view rejects writes')
 
   const rState = ref(null)
   rState.value = bound.state.value
@@ -1091,13 +1092,13 @@ test('deep watch, field getter watch, and toRaw(container) for System.send and s
   equal(fieldARuns, 1, 'field getter for data.a did not fire on state move')
   equal(deepStateRuns, 3, 'deep watch on state fired on state move')
 
-  // toRaw unwraps every mirror container to its exact frozen kernel object, safe for structuredClone and raw sys.send
+  // Take raw per-key tables through their parent so the table can use __v_raw as an ordinary key.
   const rawState = toRaw(bound.state.value)
   const rawData = toRaw(bound.state.value.data)
   const rawPending = toRaw(bound.state.value.pending)
-  const rawPendingEach = toRaw(bound.state.value.pending.each)
+  const rawPendingEach = rawPending.each
   const rawArmed = toRaw(bound.state.value.armed)
-  const rawArmedByKey = toRaw(bound.state.value.armed.byKey)
+  const rawArmedByKey = rawArmed.byKey
 
   const kernelSnap = sys.read(h)
   ok(rawState === kernelSnap && Object.isFrozen(rawState), 'toRaw(state.value) is the frozen kernel snapshot')
@@ -1105,12 +1106,12 @@ test('deep watch, field getter watch, and toRaw(container) for System.send and s
   ok(rawPending === kernelSnap.pending && Object.isFrozen(rawPending), 'toRaw(pending) is the frozen kernel pending')
   ok(
     rawPendingEach === kernelSnap.pending.each && Object.isFrozen(rawPendingEach),
-    'toRaw(pending.each) is the frozen kernel per-key pending table',
+    'toRaw(pending).each is the frozen kernel per-key pending table',
   )
   ok(rawArmed === kernelSnap.armed && Object.isFrozen(rawArmed), 'toRaw(armed) is the frozen kernel armed')
   ok(
     rawArmedByKey === kernelSnap.armed.byKey && Object.isFrozen(rawArmedByKey),
-    'toRaw(armed.byKey) is the frozen kernel per-key armed table',
+    'toRaw(armed).byKey is the frozen kernel per-key armed table',
   )
 
   equal(structuredClone(rawState).data.a, 1)

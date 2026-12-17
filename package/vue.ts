@@ -20,8 +20,8 @@
 //   `armed`, and per-key `pending`/`armed` tables) whose field values are handed out as the kernel froze them, never
 //   copied and never deep-proxied; `Bound.send` unwraps mirror proxies automatically, `toRaw(bound.state.value)`
 //   always returns the frozen kernel snapshot (and its `.data`, `.pending`, `.armed` objects) for raw `System.send`
-//   or `structuredClone` (whereas `toRaw` on a child container yields to an own `__v_raw` key), and whole-state or
-//   whole-data watches use `{ deep: true }` or a field getter (shallow `watch(bound.state, cb)` fires only on start,
+//   or `structuredClone`. Read raw per-key tables through their parent since every Vue flag is a legal key.
+//   Whole-state or whole-data watches use `{ deep: true }` or a field getter (shallow `watch(bound.state, cb)` fires only on start,
 //   stop, target change, or when an outer watcher observes scope disposal snapping to the frozen kernel snapshot).
 import {
   ReactiveEffect,
@@ -112,16 +112,29 @@ const asValue = (raw: Partial<Value> | undefined): Value | undefined => {
 // A provider owns its projection. The same raw snapshot can have different views in
 // different apps, and a pending route send needs the view of its own committed step.
 const readValue = (system: Binding, ref: string, previous?: Value): Value | undefined => {
-  if (!system.ops) return asValue(system.read({ ref }))
-  const snapshot = system.ops.read(ref)
-  const { views } = system
+  const { ops, views } = system
+  if (!ops) return asValue(system.read({ ref }))
+  let snapshot = ops.read(ref)
   if (!views) return snapshot
-  const cached = snapshot && views.get(snapshot)
-  if (cached) return cached
-  const view = asValue(projectedRead(system, ref, previous))
-  if (snapshot && view) views.set(snapshot, view)
-  else if (snapshot !== view) throw new Error('A Vue binding must preserve whether its state is running')
-  return view
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cached = snapshot && views.get(snapshot)
+    if (cached) return cached
+    // During publication the host queues nested sends. On first mount a decorator can
+    // synchronously replace this run before the subscription has an entry to update.
+    const run = previous === undefined ? ops.run(ref) : undefined
+    const view = asValue(projectedRead(system, ref, previous))
+    if (previous === undefined) {
+      const current = ops.read(ref)
+      if (current !== snapshot || run !== ops.run(ref)) {
+        snapshot = current
+        continue
+      }
+    }
+    if (snapshot && view) views.set(snapshot, view)
+    else if (snapshot !== view) throw new Error('A Vue binding must preserve whether its state is running')
+    return view
+  }
+  throw new Error(`A Vue projection keeps changing ${ref} during its first read`)
 }
 
 // An already disposed scope has no live reader to prepare the projection for it.
@@ -230,9 +243,12 @@ const makeTracked = (
 
   const view: Record<string, unknown> = new Proxy(Object.create(proto) as Record<string, unknown>, {
     get: (_, prop, receiver) => {
-      if (prop === '__v_isReadonly' && !Object.hasOwn(getObj(), prop)) return true
-      if (prop === '__v_isShallow' && !Object.hasOwn(getObj(), prop)) return kind !== 'group'
-      if (prop === '__v_raw' && !Object.hasOwn(getObj(), prop)) return rawCarrier
+      // In a per-key table, absent IDs must read as undefined and track future activation.
+      if (kind !== 'keys') {
+        if (prop === '__v_isReadonly' && !Object.hasOwn(getObj(), prop)) return true
+        if (prop === '__v_isShallow' && !Object.hasOwn(getObj(), prop)) return kind !== 'group'
+        if (prop === '__v_raw' && !Object.hasOwn(getObj(), prop)) return rawCarrier
+      }
       const v = valOf(prop)
       if (v === MISSING) return proto !== null ? Reflect.get(proto, prop, receiver) : undefined
       // Vue's deep traversal stops at its skip and ref flags. If an application

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { computed, createApp, effect, effectScope, ref, watch, watchEffect } from 'vue'
+import { computed, createApp, effect, effectScope, readonly, ref, toRaw, watch, watchEffect } from 'vue'
 import { state, system, given } from '../../package/index.ts'
+import { seeded } from '../../package/random.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { manualClock } from '../../package/testing.ts'
 import { reference } from '../../reference/index.ts'
@@ -29,7 +30,86 @@ const mountReader = (t, sys, source) => {
   return { bound: scope.run(() => app.runWithContext(() => useState(source))), scope }
 }
 
+// holds: step.named-run
+test('a first projected read that keeps changing the same run is refused and releases its subscription', async (t) => {
+  for (const make of [system, runtime(reference)]) {
+    const sys = make({ clock: manualClock() })
+    const h = sys.start('doc', doc, { id: 'one' })
+    const sibling = sys.start('other', doc, { id: 'two' })
+    const pending = []
+    let changing = true
+    let active = 0
+    const projected = {
+      ...sys,
+      read(to) {
+        const raw = sys.read(to)
+        if (pending.length < 4) pending.push(sys.send(changing ? h : sibling, { type: 'CLICK' }))
+        return raw
+      },
+      subscribe(listener) {
+        active++
+        const off = sys.subscribe(listener)
+        return () => {
+          active--
+          off()
+        }
+      },
+    }
+    assert.throws(() => mountReader(t, projected, 'doc'), /projection.*chang.*doc/)
+    assert.equal(active, 0)
+    assert.equal(pending.length, 2)
+    changing = false
+    const { bound } = mountReader(t, projected, 'doc')
+    assert.equal(active, 1)
+    assert.equal(bound.state.value.data.clicks, 2)
+    assert.equal(pending.length, 3)
+    await Promise.all(pending)
+  }
+})
+
 for (const named of [true, false]) {
+  for (const lifetime of ['mounted', 'disposed during read', 'already disposed']) {
+    // holds: step.named-run
+    test(`first projected read restarts the displayed child (${named ? 'named' : 'handle'}, ${lifetime})`, async (t) => {
+      for (const make of [system, runtime(reference)]) {
+        const sys = make({ clock: manualClock() })
+        const h = sys.start('p', parent)
+        const target = sys.at('p/doc')
+        const app = createApp({})
+        const { provide, useState } = vueBinding()
+        const scope = effectScope()
+        t.after(() => {
+          scope.stop()
+          sys.close()
+        })
+        let restart
+        provide(app, {
+          ...sys,
+          read(to) {
+            const raw = sys.read(to)
+            if (!restart) {
+              restart = sys.send(h, { type: 'SHOW', id: 'two' })
+              if (lifetime === 'disposed during read') scope.stop()
+            }
+            return { ...raw, data: { ...raw.data, id: 'view:' + raw.data.id } }
+          },
+        })
+        const child = scope.run(() => {
+          if (lifetime === 'already disposed') scope.stop()
+          return app.runWithContext(() => useState(named ? 'p/doc' : target))
+        })
+        await restart
+        const visible = child.state.value.data.id
+        await child.send({ type: 'CLICK' })
+        assert.deepEqual([visible, sys.read(target).data.clicks], ['view:two', 1])
+        await sys.send(h, { type: 'SHOW', id: 'three' })
+        await child.send({ type: 'CLICK' })
+        const live = lifetime === 'mounted'
+        assert.equal(child.state.value.data.id, live ? 'view:three' : 'view:two')
+        assert.equal(sys.read(target).data.clicks, live ? 1 : 0)
+      }
+    })
+  }
   for (const when of ['log', 'an earlier projection', 'a later projection']) {
     // holds: step.named-run
     test(`a click during ${when} targets the displayed child on restart (${named ? 'named' : 'handle'})`, async (t) => {
@@ -140,21 +220,107 @@ test('a nested publication during a stand-in read supersedes the prepared values
 })
 
 const keyed = state()({
-  data: { n: 0 },
+  data: { n: 0, saved: null },
   calls: ({ each }) => ({ byKey: each({ work: () => new Promise(() => {}) }) }),
   arms: { byKey: { each: true, after: 50, expired() {} } },
   on: {
     ARM: (e, { arm }) => void arm('byKey', e.key),
     CALL: (e, { call }) => void call('byKey', e.key, e.key),
+    DISARM: (e, { disarm }) => void disarm('byKey', e.key),
+    CANCEL: (e, { cancel }) => void cancel('byKey', e.key),
+    SAVE: (e) => ({ data: { saved: e.value } }),
     NEXT: (_, { data }) => ({ data: { n: data.n + 1 } }),
   },
 })
 
-for (const [group, type] of [
-  ['armed', 'ARM'],
-  ['pending', 'CALL'],
+for (const [group, type, clear] of [
+  ['armed', 'ARM', 'DISARM'],
+  ['pending', 'CALL', 'CANCEL'],
 ]) {
-  for (const key of ['one', '__v_skip', '__v_isRef']) {
+  // holds: package.binding-per-field
+  test(`seeded ${group} key changes match the kernel even for Vue metadata names`, async (t) => {
+    const keys = [
+      'one',
+      '__proto__',
+      'constructor',
+      '__v_isReadonly',
+      '__v_isShallow',
+      '__v_raw',
+      '__v_isReactive',
+      '__v_skip',
+      '__v_isRef',
+    ]
+    for (const make of [system, runtime(reference)]) {
+      const sys = make({ clock: manualClock() })
+      const h = sys.start('s', keyed)
+      const { bound, scope } = mountReader(t, sys, h)
+      const table = bound.state.value[group].byKey
+      const active = new Set()
+      const seen = new Map()
+      scope.run(() => {
+        for (const key of keys) {
+          watchEffect(
+            () => {
+              seen.set(key, [table[key], Boolean(table[key]), Object.hasOwn(table, key), key in table])
+            },
+            { flush: 'sync' },
+          )
+        }
+      })
+      const check = (step) => {
+        assert.equal(bound.state.value[group].byKey, table)
+        const raw = sys.read(h)[group].byKey
+        assert.deepEqual(Object.keys(table), Object.keys(raw))
+        for (const key of keys) {
+          const has = active.has(key)
+          assert.deepEqual(seen.get(key), [has ? true : undefined, has, has, has], step + ' ' + key)
+        }
+      }
+      check('initial')
+      for (let seed = 1; seed <= 16; seed++) {
+        const random = seeded(seed)
+        for (let i = 0; i < 12; i++) {
+          const key = random.pick(keys)
+          const remove = active.delete(key)
+          if (!remove) active.add(key)
+          await bound.send({ type: remove ? clear : type, key })
+          check(`seed ${seed} move ${i}`)
+        }
+        for (const key of active) await bound.send({ type: clear, key })
+        active.clear()
+        check(`seed ${seed} cleared`)
+      }
+    }
+  })
+  // holds: package.binding-per-field
+  test(`${group} metadata key reads alone track activation, removal and the snapshot sent back`, async (t) => {
+    for (const make of [system, runtime(reference)]) {
+      const sys = make({ clock: manualClock() })
+      const h = sys.start('s', keyed)
+      const { bound, scope } = mountReader(t, sys, h)
+      const table = bound.state.value[group].byKey
+      for (const key of ['__v_raw', '__v_isReadonly', '__v_isShallow']) {
+        const values = []
+        scope.run(() => watchEffect(() => void values.push(table[key] === true), { flush: 'sync' }))
+        await bound.send({ type, key })
+        const sends = []
+        for (const value of [table, readonly(table)]) {
+          const expected = sys.read(h)[group].byKey
+          assert.equal(toRaw(bound.state.value[group]).byKey, expected)
+          assert.equal(toRaw(bound.state.value)[group].byKey, expected)
+          scope.run(() => watchEffect(() => void sends.push(bound.send({ type: 'SAVE', value })), { flush: 'sync' }))
+          await sends.at(-1)
+          assert.equal(sys.read(h).data.saved, expected)
+        }
+        await bound.send({ type: clear, key })
+        assert.deepEqual(values, [false, true, false])
+        assert.equal(sends.length, 2)
+        assert.equal(sys.read(h).data.saved[key], true)
+        assert.deepEqual(Object.keys(table), [])
+      }
+    }
+  })
+  for (const key of ['one', '__v_skip', '__v_isRef', '__v_isReadonly', '__v_isShallow', '__v_raw']) {
     // holds: package.binding-per-field
     test(`deep watches keep following ${group} keys after ${key}`, async (t) => {
       for (const make of [system, runtime(reference)]) {
