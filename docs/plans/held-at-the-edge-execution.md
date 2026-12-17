@@ -11,7 +11,8 @@ Section numbers below are the RFC's. "Appendix A.n" is a program printed in it.
 
 - **Read first:** `CLAUDE.md`, the RFC sections the pull request names, and `docs/design.md` for the form touched.
 - **Target `master`.** Never touch `legacy`. Start after pull request 244 is merged.
-- **The nine decisions of RFC section 12 are taken**, by the owner on 2026-12-10. No row waits on one.
+- **Decisions 1 to 9 are taken.** Merging pull request 265 adopts decision 10 and lets row 18 start.
+  The [permission checks](row-18/identity.md#migration-checks) gate apack's migration.
 - **One pull request does one row of the table below.** If the work needs something a later row owns, stop and
   report. Do not widen the scope and do not add a form, an option or an export the row does not name.
 - **What RFC section 10 lists as not built is not proposed again by argument.** Each row says what would change it:
@@ -72,6 +73,7 @@ Stop, and report the question with what was found, when:
 | 15 | The gate is checked on a store that syncs later | 1 | `sim/`, `models/`, `checks/`, `tools/`, `package/testing.ts` |
 | 16 | The host asks for the sync, and a store says what it is | 15 | `host/`, `runtime/`, `sim/`, `models/`, `checks/`, `package/`, `type-tests/` |
 | 17 | A click reaches the state it was shown | 1, 9 | `contract/`, `reference/`, `core/`, `conformance/`, `host/`, `runtime/`, `package/`, `type-tests/` |
+| 18 | A kernel holds only what it made | 1 to 17 merged, decision 10 adopted by merging 265 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `runtime/`, `package/`, `conformance/`, `type-tests/`, `exemplars/`, `docs/` |
 
 The last column names the layers whose source changes. Every row also adds its cases under `checks/`, and a row
 that adds a claim also changes `tools/claims.mjs`.
@@ -81,9 +83,12 @@ that adds a claim also changes `tools/claims.mjs`.
 270, 271, 276, 277, 278, 279 and 280). Whatever merges after 0a keeps its feature passing. 15 and 16 are taken straight
 after 1. 12, 13, 15, 16 and 17 land before apack moves.
 
-**Not in this plan**, each needing a plan of its own once 1 to 8 are merged: the workspace, the manual, the rest of
-section 8, the paper, and apack's move. Three more are owed before apack moves and have no row here:
+Pull request 284 integrated the later fixes. The [audit for row 18](row-18/audit.md) is complete.
 
+**Not in this plan**, each needing a plan of its own once 1 to 8 are merged: the workspace, the manual, the rest of
+section 8, the paper, and apack's move. Four items precede the move.
+
+- [apack's changes to permission checks](row-18/identity.md#migration-checks), including making `RESET_APP` an ask.
 - Building RFC 6.4, what is held, after row 11's design is reviewed.
 - apack's adapter over elmdb's version 3. It is specified after row 16, and it is apack's.
 - A design for the key press that replaces `HotkeyEvent`'s `preventDefault`. It is apack's, in
@@ -104,6 +109,7 @@ section 8, the paper, and apack's move. Three more are owed before apack moves a
 | 11 | 15 |
 | 12 | 16 |
 | 14 | 17 |
+| 15 | 18 |
 | 8, 9, 13 | none: apack's move, the workspace and manual, the paper |
 | none | 0a: one feature run whole, kept passing by every row after it |
 
@@ -317,8 +323,8 @@ items of RFC 5.3 are done (decision 3, taken in two stages).
 
 **Must stay true.**
 
-- The pass that freezes is the pass that refuses. There is no second walk, and a value already frozen by the
-  kernel is not walked again. The costs in `core/README.md` still hold.
+- Row 4 freezes accepted data in place. Row 18 replaces that operation with a single pass that captures a
+  frozen value or its refusal. Owned data still skips the walk. The costs in `core/README.md` still hold.
 - A value reached twice is allowed, as a value: the two places hold the same frozen object. Only a value that
   holds itself is refused. What an edit through one place does is row 10's.
 - A refused value means the step is not kept: same outcome as a handler that throws.
@@ -960,6 +966,220 @@ send by place once it is shown nothing; compare the run a reader is shown and no
 
 **Verify.** `npm run check` passes with the new claim held, and no case that existed before the row is changed. What
 wraps a `Kernel` gains `run` with it, `checks/differential/host.test.mjs` among them.
+
+## 18. A kernel holds only what it made
+
+[RFC 5.8](../rfcs/held-at-the-edge-where-next.md#58-a-kernel-holds-only-what-it-made), decision 10.
+This is the next row after 17 and precedes the apack migration. It includes the Vue form fix. The paper and
+building the design of row 11 do not gate this row.
+
+### Before writing code
+
+Read the [audit at 4d5a51db and apack 1b6afd41](row-18/audit.md). The implementation pull request must link
+the inventories below, give the two revisions and add every difference up to its base.
+
+- [Assertions and instruments](row-18/assertions.md) cover frozen values, sent versus stored identity, weak
+  retention tests and proxies in checks, conformance and exemplars. Show the old and new expectation for each
+  change. Keep tests of the original guarantee where it still applies.
+- [Inputs, waits and costs](row-18/audit.md) list where capture must happen and what row 10 measures.
+- [Handlers](row-18/handlers.md) identify reads outside arguments, including definitions, shared constants and
+  work. [Comparisons](row-18/identity.md) separate handlers, readers and components, including indirect keys.
+  The audit gives replacements at the affected apack call sites.
+
+**Before apack switches runtimes**, prove the seven existing asks and the new `RESET_APP` ask each use their
+own trusted delivery. Deny missing or mismatched authority. Never authorise an ordinary event from the
+surrounding scope. Exercise the [migration checks](row-18/identity.md#migration-checks) through the real bus.
+This work belongs to apack. The permission change does not delay decision 10 or row 18.
+
+### Order of work
+
+1. Write the claims and failing cases first. Make the first failure at each entry observable through the public
+   path as well as the kernel. Establish the current timings, memory and operation counts before changing code.
+2. Separate default data from executable declarations in `contract/` and the door. Capture at `define` for
+   plain, nested, started and named definitions, including data shared by more than one. A defined state stays
+   immutable and recognisable by `defined`. An invalid definition throws a diagnostic `TypeError` and leaves
+   its source alone. Never freeze the original by following another path through a definition table.
+3. Implement the reference, then `core/` independently. Each replaces the in-place data freeze with an
+   operation that returns the value to keep or a path and reason. Both traversals must be stack safe.
+   The host uses its selected kernel's operation. Keep the distinction between ordinary and owned values
+   private. Type-test that an unchecked value cannot enter a configuration. Check the packed declarations and
+   stop if this needs a public export, option, author annotation or wider `Kernel` contract for consumers.
+4. Integrate the host, including queued refusals and per-call progress. Keep a single current history version
+   per system. Supply it privately with the input just before the kernel runs. Thread the successor through
+   direct kernel callers too. Preserve reservations, receipts, delivery, gate behaviour and failure channels.
+5. **In its own commit after the kernels**, integrate `runtime/` and `package/`. Replace the event pre-walk
+   with mirror resolution during capture. Test real `Bound.send`, decorators, stand-ins and the packed consumer.
+   No Vue dependency in either kernel. Measure [#290](https://github.com/spankyed/apack-state/issues/290) again.
+
+### Claims to hold together
+
+| Claim in `tools/claims.mjs` | Requirement for this row |
+|---|---|
+| New ownership claim | The kernel keeps only its own frozen values. The first observation or refusal is final. Each handoff leaves the source untouched. State the per-system identity rule and the separate rule for owned values. |
+| `data.frozen` | The kernel's copy stays frozen, including when a change is discarded. The original can still be edited. |
+| `data.definition-frozen` | The definition and its detached defaults stay frozen. Construction cannot freeze caller data or depend on a live caller proxy at start. |
+| `step.input-frozen` | Keep the frozen view before the first handler, the rules for bad envelopes, failure outcomes and release of resources. Replace the sentence requiring a getter exposed only by freezing to be found. |
+| `data.plain-values` | Preserve kinds, observed refusals, paths, aliases, type limits and error normalisation. Specify what a descriptor walk can observe. No promise to catch a lie visible only on a write or second read. |
+| `data.checked-once` | Check an outside node once per handoff, including on a repeated send. Skip an owned subtree at any depth. Remove dependence on freezing or later invoking a source proxy. |
+| `step.function` and `step.takes-only-its-input` | Keep the strict claims. Include the history version in the complete execution input and return its successor. A branch cannot alter any earlier input. |
+| `step.keeps-what-is-live` and `step.no-runtime-functions` | Keep history out of application configurations and published values. Measure retained history separately, including undo records and checkpoints. |
+| `package.binding-per-field` | Unchanged live versions cause no extra watch or child work. Retain run targeting and forwarding checks. |
+
+Regenerate the claims document with the implementation. Keep the full identity and refusal examples in the
+design guide. Show the new meaning of comparing an outside value with a stored one.
+
+### Failing cases and controls
+
+Run the following matrix on both kernels. Each probe records what was delivered, the defect or outcome, the
+order and number of observations, which values are identical, and whether the original can still be written.
+
+**Data and delivery**
+
+- Cover every entry and wait in the audit. Edit and revoke immediately after handoff. A valid value made bad
+  stays valid. A bad value repaired before delivery keeps the original path and reason. A trap throwing only
+  once cannot make a retry succeed. Include a failure late in a graph and a queued refusal followed by a good
+  input. Check direct steps, a failed ask, bad work, abandonment, store loss, mid-capture close and stop.
+- Count prototype, key and descriptor requests in traversal order, including a changing trap. Use zero
+  getter calls for `then`, event type, outcome, iterator, refusal and answer recognition. Check existing
+  asynchronous diagnostics. Never use source values after the walk, even in logging or a later defect.
+- Test symbols, non-enumerable keys, null prototypes, array holes and length, an impossible array shape, an
+  own `__proto__`, a frozen outside object and nesting 20,000 deep. Keep cross-realm and non-plain refusals.
+  Exercise observed invalid descriptors, cycles and throwing traps separately from freeze-only surprises.
+- A trap inside an admitted event or ask sends another event. Both observations are complete before their
+  respective calls return. The outer position runs first. Include the same source in both, a rejected outer
+  value and nested close. Resolve versions in admission order within this pair, without rereading either
+  observation or committing a partial graph.
+- Work returns a shared object that a flush callback edits. Capture before flushing. For progress, reuse a
+  writable object at 1, 2 and 3, edit it again afterwards and assert exactly 1, 2, 3 both within one frame
+  and over separate frames. Repeat with a hold report and queued view rows.
+
+### Identity outcomes
+
+**ADD and REMOVE.** Start empty. Append the item in `ADD` and filter by `!==` in `REMOVE`. Each cell counts
+items remaining after two separate sends. D means `system.send` and B means `Bound.send`. The first letter
+is the ADD path. Test both kernels on Vue 3.5.0, 3.5.13 and 3.5.47.
+
+| What REMOVE receives | D → D | B → B | D → B | B → D |
+|---|---:|---:|---:|---:|
+| Same unchanged source as ADD | 0 | 0 | 0 | 0 |
+| Item read back from the system or displayed binding | 0 | 0 | 0 | 0 |
+| Distinct object with equal contents | 1 | 1 | 1 | 1 |
+| Separate plain clones made for ADD and REMOVE | 1 | 1 | 1 | 1 |
+
+All 48 same-path and 48 mixed-path controls passed on the existing runtime with zero defects. Require the
+same outcomes after implementation. Independent clones show why a fresh copy on every send breaks removal.
+
+**ADD, INSPECT, REMOVE.** Send `ADD(x)` with `x.v = 0`. Keep its stored snapshot A alive. Edit `x.v` to 1,
+run the middle operation, restore `x.v` to 0 and send `REMOVE(x)`. INSPECT stores nothing.
+
+| Middle operation | Items remaining | Why |
+|---|---:|---|
+| `INSPECT(x)` succeeds and discards its result | 1 | The edit advanced history. Restoring 0 creates a new version. |
+| Same, then the intermediate snapshot is collected | 1 | A miss cannot resurrect A. |
+| Capture reads x, then refuses a later sibling in the same graph | 0 | A remains current for x. The handler never runs. |
+| No handover of the edit, or only a different system sees it | 0 | This system still recognises A. |
+
+These are acceptance criteria for row 18. The current runtime freezes the source, so it cannot exercise the
+edit sequence end to end. Cover all four paths and both kernels. For a refused graph also check a nested
+child independently. For the collection case force a cache miss deterministically in the test harness.
+
+Also check the following sharing rules.
+
+- Use `includes` to acknowledge the first of two failures with identical text. The second remains.
+- Start with a module constant, return it five times and also send it. Count zero extra watcher firings
+  and zero reruns of the child's arguments. Test a shared nested constant in a fresh parent, and both a
+  mutation and a revocation between definition and start. Starting again uses the detached default.
+- A single source in multiple positions, in `answered(x, { data: { value: x } })` or in the corresponding
+  `prepared` result is read once and stays shared. An owned object at the top and three levels down passes
+  through untouched. Pass a value between kernels in both directions and require an equal, distinct copy.
+- Edit one leaf and keep its sibling identical. Replace a child with a distinct equal one. Include key order,
+  enumerability, a hole versus `undefined`, `NaN` and signed zero.
+
+### Replay, ordering and lifetime
+
+Use [the execution input in RFC 5.8](../rfcs/held-at-the-edge-where-next.md#where-the-history-travels).
+Run the same tests with an independent reference model and with `core/`. Compare observable identities within
+each run, configurations, outputs and the results of subsequent inputs. Separate executions need not allocate
+the same JavaScript objects.
+
+- **Replay.** From a configuration holding A, raise an event with the constant that supplied A. Report the
+  identity comparison as a boolean. Run a branch observing an edit and restore the source. Replay the original
+  input from its original checkpoint and require `true` both times. A fresh handover on the edited branch
+  must give `false`. Interleave a second system and repeat from intermediate checkpoints in both directions.
+- **Queue.** Capture two inputs while a subscriber holds the turn. Mutate their shared source between sends.
+  Each receives its original contents. When the first runs, its handler captures against the latest history,
+  including the second handover. Neither a stale version nor recapturing the first input can undo the second.
+- **Reentry.** While a handler captures a constant to store, have a trap enqueue `REMOVE` of that same source.
+  Guard the trap against recursion. The nested call finishes reading before returning. The active step goes
+  first and the removal succeeds against its successor. Include a reentrant store callback, a no-op step and
+  an observer that sends immediately after commit. Reject any attempt to overwrite a newer observation.
+- **Rollback.** Capture an event successfully, then throw in the handler. Require the discarded event to
+  advance history if its enclosing step commits. Contrast a refused capture, which advances no node. Abort a
+  complete speculative step and check its parent is unchanged. For store abort, unknown outcome and loss,
+  preserve shutdown and the confirmed prefix. Replaying gate publication never repeats a capture.
+- **Lifetime.** Retain just a nested snapshot or an answer and require reuse under collection pressure.
+  Retain only weak membership and allow either outcome. When undoing a change whose old snapshot has died,
+  restore a miss. Release abandoned sources even while copies live. Check release of old copies and undo
+  records once their last owners and checkpoints go away.
+
+### Binding and callers
+
+- Use a real Vue `ref({ name: 'b', tags: ['x'] })`. Append a tag, send its value nested in an event, store it,
+  read it and edit the form again. The read stays frozen and unchanged. Also test a revoked draft, a proxy
+  made inside a pure handler and a reactive object returned from a module.
+- Run inside a Vue effect on the minimum, pinned and latest supported Vue. Include nested displayed mirrors,
+  repeated aliases, own Vue metadata names and a proxy refusing metadata reads. Count zero added dependencies
+  and verify that the effect still tracks its next read after success and failure. Keep projections shallow.
+- Repeat the ordering test with bound and direct sends. Preserve displayed-run targeting through restart,
+  delayed forwarding, spread and wrapped handles, wrong system and wrong address, projected readers and
+  stand-ins. Document where a wrapper takes custody before the runtime ever sees an event.
+
+**Mutants the tests must catch.** Keep an outside array or handler result, trust a frozen proxy, read a key
+twice, lose a symbol or an alias, copy an owned value, capture at dequeue or frame flush, retry a refusal,
+omit work or definition data, publish part of a rejected graph, share history between systems, collapse equal
+objects, forget a discarded version, resurrect a superseded version, use a later history during replay,
+overwrite a nested capture, let a mirror walk reorder events or read different keys in the two kernels.
+
+### Measurements before selecting a cache
+
+Publish paired results on the same machine and versions, with warmup, repeated alternating runs, spread and
+sample counts. Use running systems on both kernels, direct and bound where applicable. Compare current master,
+a fresh-copy control, a weak key with a strong last snapshot and a weak key with a weak reference to that
+snapshot. A control that fails identity is for costing only. Measure wall and processor time, allocations,
+peak live bytes and retained bytes after collection. Include operation counts for walks, hits and retries.
+
+| Workload | What to separate |
+|---|---|
+| Change one field beside 10,000 kept items, hand back the list, append one item | Work on the changed path, a reused subtree and a new container |
+| Small events, an event carrying one stored item, repeated constant result | Lookup overhead, watcher firings and child argument calls |
+| The same 10,000-row source sent repeatedly, fresh rows, a single edit, a stored list sent back | Full outside inspection versus the owned fast path |
+| #290's plain 20,000-row event and the same shape with mirrors | Kernel, host and binding costs, including any remaining second walk |
+| Work returning 10,000 objects, batched progress, an emptied long-lived source | Peak, retained after drain and after stop, with source live, resubmitted or dropped and old copies held or dropped |
+
+Measure whether a separate per-handoff map is needed. Distinguish ancestors, completed aliases and the last
+successful version. Record every successful capture, including results that nobody keeps. Run both cache
+policies against the same strong-reachability contract. Do not require a weak mark to survive collection.
+
+Compare Baker's rerooting with an independent, simple versioned model. Treat a single mutable table as a timing
+control only. Reproduce the [reported prototype workloads](row-18/audit.md#history-and-replay) in the
+implementation review. Include seeded random branches, alternating distant checkpoints, the newest version
+alone, and one old checkpoint held across 100,000 further captures. Measure switching cost by the number of
+changes traversed. Measure retained memory with that checkpoint held and again after release. Include weak
+source keys, both snapshot policies, oldest-branch undo and collection of intermediate versions. Keep the walk
+stack safe over a long version chain.
+
+Repeat the [host retention probe](row-18/audit.md#how-long-the-host-holds-a-configuration) with publication
+delayed, and check that old versions are retained only for active execution or explicit replay. Recheck every
+[row 10 measurement](row-18/audit.md#row-10-costs) and publish both figures even where both pass.
+
+**Stop** on a reproducible slowdown beyond run-to-run variation for the one-field step, a lost locality
+guarantee or a worse real use in this row. If event or retention costs are unacceptable, report the options before
+selecting one. No partial version that freezes a handler's value in place is authorised.
+
+**Verify** with `npm run check -- --all`, the packed import and SQLite paths, all supported type-test versions,
+the real Vue matrix, differential and replay cases and CI. Require independent review of capture, identity,
+host order and the binding. Leave the public package surface unchanged. No new data kinds, zero-copy API,
+apack changes or unrelated draft, subscription or timer fixes belong here.
 
 ## The adapter over elmdb: apack's, specified here
 
