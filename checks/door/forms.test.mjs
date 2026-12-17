@@ -1400,11 +1400,13 @@ for (const [name, kernel] of kernels) {
         on: { GO: () => ({ data: (draft) => void (draft.n = 1) }) },
       }),
     )
+    const before = sys.read(s).data
+    ok(before.deep !== deep)
     sys.send(s, { type: 'GO' })
     await sys.settled()
     const after = sys.read(s).data
     equal(after.n, 1)
-    ok(after.deep === deep, 'the deep field it did not touch is the very value it was')
+    ok(after.deep === before.deep, 'the deep field it did not touch is the very value it was')
     equal(defects, [])
   })
 

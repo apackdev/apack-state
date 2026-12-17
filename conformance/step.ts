@@ -1,4 +1,5 @@
 // A step: a function of the configuration and one input, whole or not at all.
+import { execute, History } from '../contract/ownership.ts'
 import {
   answered,
   define,
@@ -61,8 +62,10 @@ export const step: readonly Case[] = [
       for (const [what, event] of Object.entries(inputs)) {
         const input: Body = { kind: 'event', to: 's', event }
         const before = b.config
+        const history = b.history.fork()
         const once = b.step(input)
         b.config = before
+        b.history = history
         const twice = b.step(input)
         equal(logOf(once)?.handled[0]?.outcome, 'threw', `${what}: a handler that writes to it fails`)
         equal(logOf(twice)?.handled, logOf(once)?.handled, `${what}: and the same input again does the same`)
@@ -104,10 +107,11 @@ export const step: readonly Case[] = [
 
       // Played once to learn the identifiers its later inputs name
       const inputs: Input[] = []
+      const recording = new History(kernel)
       let config = kernel.create()
       const play = (input: Input): readonly Output[] => {
         inputs.push(input)
-        const stepped = kernel.step(config, input)
+        const stepped = execute(recording, kernel, config, input)
         config = stepped.config
         return stepped.outputs
       }
@@ -120,11 +124,11 @@ export const step: readonly Case[] = [
       play({ kind: 'expired', at: 7, timer })
       play({ kind: 'stop', at: 8 })
 
-      const rest = (from: Config, index: number): unknown => {
+      const rest = (history: History, from: Config, index: number): unknown => {
         const outputs: (readonly Output[])[] = []
         let at = from
         for (const input of inputs.slice(index)) {
-          const stepped = kernel.step(at, input)
+          const stepped = execute(history, kernel, at, input)
           outputs.push(stepped.outputs)
           at = stepped.config
         }
@@ -132,11 +136,15 @@ export const step: readonly Case[] = [
       }
 
       const given: Config[] = []
+      const history = new History(kernel)
+      const versions: History[] = []
       const first: (readonly Output[])[] = []
       let at = kernel.create()
       inputs.forEach((input, index) => {
-        const once = kernel.step(at, input)
-        const again = kernel.step(at, input)
+        versions.push(history.fork())
+        const branch = history.fork()
+        const once = execute(history, kernel, at, input)
+        const again = execute(branch, kernel, at, input)
         equal(again.outputs, once.outputs, `input ${index + 1} gives the same outputs a second time`)
         equal(
           kernel.snapshot(again.config),
@@ -144,8 +152,8 @@ export const step: readonly Case[] = [
           `input ${index + 1} gives the same states a second time`,
         )
         equal(
-          rest(again.config, index + 1),
-          rest(once.config, index + 1),
+          rest(branch, again.config, index + 1),
+          rest(history.fork(), once.config, index + 1),
           `what follows input ${index + 1} is the same from either configuration`,
         )
         given.push(at)
@@ -155,7 +163,7 @@ export const step: readonly Case[] = [
       ok(first.flat().length > 12, 'the program made outputs to compare')
       inputs.forEach((input, index) => {
         equal(
-          kernel.step(given[index] as Config, input).outputs,
+          execute(versions[index]!, kernel, given[index] as Config, input).outputs,
           first[index],
           `the configuration input ${index + 1} was given is as it was`,
         )

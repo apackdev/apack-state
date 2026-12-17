@@ -1,4 +1,5 @@
 // What the kernel holds whatever its host does: addresses, time, limits and the log.
+import { execute, History } from '../contract/ownership.ts'
 import { define, given, type Def, type Input, type Output } from '../contract/index.ts'
 import { answersTo, bench, logOf, of, only, type Case } from './bench.ts'
 import { equal, ok } from './expect.ts'
@@ -12,12 +13,13 @@ export const host: readonly Case[] = [
     run: (kernel) => {
       const seen: number[] = []
       const state = define({ on: { NOW: (_event, { now }) => void seen.push(now) } })
+      const history = new History(kernel)
       let config = kernel.create()
       const at = (
         time: number,
         input: Input extends infer I ? (I extends unknown ? Omit<I, 'at'> : never) : never,
       ): readonly Output[] => {
-        const stepped = kernel.step(config, { ...input, at: time } as Input)
+        const stepped = execute(history, kernel, config, { ...input, at: time } as Input)
         config = stepped.config
         return stepped.outputs
       }

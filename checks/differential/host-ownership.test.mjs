@@ -1,0 +1,556 @@
+// The first handover can precede a step, a frame, store callbacks and publication.
+import { deepStrictEqual as equal, match, notEqual, ok, strictEqual as same } from 'node:assert/strict'
+import { test } from 'node:test'
+import { define, given } from '../../contract/index.ts'
+import { core } from '../../core/index.ts'
+import { host } from '../../host/index.ts'
+import { reference } from '../../reference/index.ts'
+
+const store = {
+  watermark: false,
+  step: (run) => (run((unit) => unit()), { kind: 'committed', commit: 0 }),
+  committed: () => 0,
+  durable: () => 0,
+  watch: () => () => {},
+}
+const clock = { now: () => 0, after: () => () => {} }
+const make = (kernel, ports) => host({ kernel, store, clock, ...ports })
+
+const duringPublication = (h, run) => {
+  const off = h.subscribe(() => {
+    off()
+    run()
+  })
+  h.start('trigger', define({}))
+  equal(h.faults, [])
+}
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ': starts, events, asks, raw inputs and ties are observed before a busy turn returns', async () => {
+    const seen = []
+    const origins = []
+    const h = make(kernel, { outside: { log: (_step, from) => from && origins.push(from) } })
+    const state = define({
+      data: { first: given },
+      on: { SEE: ({ n }, { data }) => void seen.push([data.first.n, n]) },
+      answers: { SEE: (args) => args },
+    })
+    const starts = []
+    let first, second, reply
+    const data = { n: 1 }
+    const cause = { system: 'app', step: 1 }
+    duringPublication(h, () => {
+      h.start('s', state, { first: data }, undefined, (ok) => starts.push(ok))
+      data.n = 2
+      first = h.send('s', { type: 'SEE', n: data.n }, cause)
+      cause.step++
+      const raw = { kind: 'event', to: 's', event: { type: 'SEE', n: 3 } }
+      h.input(raw)
+      raw.to = 'missing'
+      raw.event.n = 30
+      data.n = 4
+      reply = h.ask('s', 'SEE', data, { caused: cause }).outcome
+      cause.step++
+      data.n = 5
+      const { proxy, revoke } = Proxy.revocable({ type: 'SEE', n: 5 }, {})
+      second = h.send('s', proxy)
+      revoke()
+    })
+    const [result] = await Promise.all([reply, first, second])
+    equal(starts, [true])
+    equal(seen, [
+      [1, 2],
+      [1, 3],
+      [1, 5],
+    ])
+    equal(result, { ok: true, value: { n: 4 } })
+    equal(
+      origins.map((o) => o.step),
+      [1, 2],
+    )
+    ok(origins.every(Object.isFrozen))
+    ok(Object.isFrozen(result.value))
+    notEqual(result.value, data)
+    equal(data.n, 5)
+  })
+
+  test(
+    name + ': a refused capture retains its first path, settles the ask and leaves earlier children unchanged',
+    async () => {
+      const defects = []
+      const h = make(kernel, { outside: { defect: (d) => defects.push(d.message) } })
+      const received = []
+      h.start('s', define({ on: { SEE: (e) => void received.push(e.item) }, answers: { SAVE: () => 'bad' } }))
+      const item = { n: 0 }
+      const failure = { item, bad: [new Map()] }
+      let result,
+        last,
+        visits = 0
+      duringPublication(h, () => {
+        h.send('s', { type: 'SEE', item })
+        item.n++
+        result = h.ask('s', 'SAVE', failure).outcome
+        failure.bad = []
+        const invalid = new Proxy(
+          {},
+          {
+            ownKeys() {
+              if (++visits === 1) throw Error('first read')
+              return []
+            },
+          },
+        )
+        h.send('s', { type: 'SEE', item: invalid })
+        item.n--
+        last = h.send('s', { type: 'SEE', item })
+      })
+      await last
+      equal((await result).failure.kind, 'failed')
+      match((await result).failure.message, /args\.bad\[0\].*Map/)
+      equal(visits, 1)
+      equal(defects.length, 2)
+      match(defects[1], /event\.item/)
+      equal(received, [{ n: 0 }, { n: 0 }])
+      same(received[0], received[1])
+    },
+  )
+
+  test(name + ': raw envelopes never invoke accessors, even to reserve an ask', () => {
+    const defects = []
+    let reads = 0
+    const h = make(kernel, { outside: { defect: (d) => defects.push(d.message) } })
+    for (const key of ['kind', 'from', 'args']) {
+      const raw = { kind: 'ask', to: 's', from: 'open', name: 'READ', args: {} }
+      Object.defineProperty(raw, key, { get: () => ++reads })
+      h.input(raw)
+    }
+    equal(reads, 0)
+    equal(defects.length, 3)
+    for (const message of defects) match(message, /getter/)
+    h.input({ kind: 'ask', to: 's', from: 'open', name: 'READ', args: {} })
+  })
+
+  test(name + ': a raw envelope refuses a failing trap once, and a malformed ask holds no name', () => {
+    const defects = []
+    const h = make(kernel, { outside: { defect: ({ message }) => defects.push(message) } })
+    let reads = 0
+    const valid = { kind: 'ask', from: 'test', to: 's', name: 'HELLO', args: undefined }
+    const broken = new Proxy(valid, {
+      ownKeys(target) {
+        if (++reads === 1) throw Error('keys unavailable')
+        return Reflect.ownKeys(target)
+      },
+    })
+    duringPublication(h, () => {
+      h.input(broken)
+      h.input({ ...valid, to: 0 })
+      h.input(valid)
+    })
+    equal(reads, 1)
+    equal(defects.length, 2)
+    match(defects[0], /could not be read.*keys unavailable/)
+    match(defects[1], /whose to is 0/)
+  })
+
+  for (const action of ['deliver', 'reject', 'close', 'stop']) {
+    test(name + ': a nested send inside capture reserves its own turn, outer ' + action, async () => {
+      const seen = []
+      const defects = []
+      const h = make(kernel, { outside: { defect: (d) => defects.push(d.message) } })
+      h.start('s', define({ on: { SEE: (e) => void seen.push(e) } }))
+      let nested,
+        stopped,
+        entered = false
+      const item = new Proxy(
+        { n: 1 },
+        {
+          ownKeys(target) {
+            if (!entered) {
+              entered = true
+              const event = { type: 'SEE', position: 'inner', item }
+              nested = h.send('s', event)
+              event.position = 'too late'
+              if (action === 'close') h.close('done')
+              if (action === 'stop') stopped = h.stop()
+            }
+            return Reflect.ownKeys(target)
+          },
+        },
+      )
+      await h.send('s', { type: 'SEE', position: 'outer', item, extra: action === 'reject' ? new Map() : 1 })
+      await Promise.all([nested, stopped])
+      equal(
+        seen.map((e) => e.position),
+        action === 'reject' ? ['inner'] : ['outer', 'inner'],
+      )
+      if (seen.length > 1) same(seen[0].item, seen[1].item)
+      equal(defects.length, Number(action === 'reject'))
+      equal(h.closed(), action === 'close')
+      if (action === 'stop') same(h.read('s'), undefined)
+    })
+  }
+
+  for (const where of ['input', 'handler']) {
+    test(name + ': nested observations during ' + where + ' resolve in admission order, not return order', async () => {
+      const h = make(kernel)
+      const item = { n: 0 }
+      const seen = []
+      const send = (level) => h.send('s', { type: 'SEE', item, nested: descend(level) })
+      // The item is read before the next trap. A third handover finishes before the second one does.
+      const descend = (n) =>
+        n === 2
+          ? {}
+          : new Proxy(
+              {},
+              {
+                ownKeys() {
+                  item.n++
+                  send(n + 1)
+                  item.n--
+                  return []
+                },
+              },
+            )
+      h.start(
+        's',
+        define({
+          on: { SEE: (event) => void seen.push(event.item) },
+          answers: { READ: () => ({ item, nested: descend(0) }) },
+        }),
+      )
+      await send(2)
+      if (where === 'input') await send(0)
+      else {
+        const result = await h.ask('s', 'READ').outcome
+        seen.splice(1, 0, result.value.item)
+      }
+      item.n = 2
+      await send(2)
+      equal(
+        seen.map((x) => x.n),
+        [0, 0, 1, 2, 2],
+      )
+      same(seen[0], seen[1])
+      same(seen[3], seen[4])
+    })
+  }
+
+  test(name + ': a handler and a reentrant send use one history even across the store verdict', async () => {
+    let h,
+      entered = false,
+      fromHandler,
+      fromStore
+    const seen = []
+    const item = new Proxy(
+      { n: 1 },
+      {
+        ownKeys(target) {
+          if (!entered) {
+            entered = true
+            fromHandler = h.send('s', { type: 'SEE', item })
+          }
+          return Reflect.ownKeys(target)
+        },
+      },
+    )
+    h = make(kernel, {
+      store: {
+        ...store,
+        step(run) {
+          const result = store.step(run)
+          if (entered && !fromStore) fromStore = h.send('s', { type: 'SEE', item })
+          return result
+        },
+      },
+    })
+    h.start(
+      's',
+      define({
+        data: { item: null },
+        on: {
+          STORE: () => ({ data: { item } }),
+          SEE: (e, { data }) => void seen.push(e.item === data.item),
+        },
+      }),
+    )
+    await h.send('s', { type: 'STORE' })
+    await Promise.all([fromHandler, fromStore])
+    equal(seen, [true, true])
+    notEqual(h.read('s').data.item, item)
+  })
+
+  for (const mode of ['unbatched', 'one frame', 'separate frames', 'synchronous frame', 'throwing frame']) {
+    test(name + ': each work report captures a reusable object, ' + mode, async () => {
+      let frame
+      const seen = []
+      const update = { n: 0 }
+      const h = make(kernel, {
+        frame:
+          mode === 'unbatched'
+            ? undefined
+            : (flush) => {
+                if (mode === 'throwing frame') throw Error('no frame')
+                if (mode === 'synchronous frame') flush()
+                else frame = flush
+              },
+      })
+      h.start(
+        's',
+        define({
+          answers: {
+            SAVE: {
+              work: async (_, { progress }) => {
+                for (let i = 1; i <= 3; i++) {
+                  update.n = i
+                  progress(update)
+                  if (mode === 'separate frames') frame()
+                  await Promise.resolve()
+                }
+                update.n = 4
+                return 'ok'
+              },
+              done: (result) => (result.ok ? result.value : 'failed'),
+            },
+          },
+        }),
+      )
+      const ask = h.ask('s', 'SAVE', {}, { progress: (items) => seen.push(items) })
+      equal(await ask.outcome, { ok: true, value: 'ok' })
+      equal(
+        seen.map((items) => items.map((v) => v.n)),
+        mode === 'one frame' ? [[1, 2, 3]] : [[1], [2], [3]],
+      )
+      ok(seen.flat().every(Object.isFrozen))
+      equal(update.n, 4)
+      frame?.()
+      equal(seen.flat().length, 3)
+    })
+  }
+
+  test(name + ': work is captured at landing before a pending progress callback can edit it', async () => {
+    let land
+    const h = make(kernel, {
+      frame: () => {},
+      calls: (_what, _id, job, landed) => {
+        job()
+        land = landed
+      },
+    })
+    const result = { n: 1 }
+    h.start(
+      's',
+      define({
+        answers: { SAVE: { work: (_, { progress }) => progress(1), done: (outcome) => outcome.value } },
+      }),
+    )
+    const ask = h.ask(
+      's',
+      'SAVE',
+      {},
+      {
+        progress: () => {
+          result.n++
+        },
+      },
+    )
+    land({ ok: true, value: result })
+    land({ ok: true, value: { n: 3 } })
+    equal(await ask.outcome, { ok: true, value: { n: 1 } })
+    equal(result.n, 2)
+    equal(h.faults, [])
+  })
+
+  test(name + ': views and hold reports can reuse rows and events before their first callback returns', async () => {
+    const seen = []
+    const resource = new Map()
+    let released
+    const h = make(kernel, {
+      outside: {
+        view: (_feature, _name, _args, rows) => {
+          const list = [{ n: 0 }]
+          for (let i = 1; i <= 3; i++) {
+            list[0].n = i
+            rows(list)
+          }
+          return () => {}
+        },
+      },
+    })
+    h.start(
+      's',
+      define({
+        internal: { PING: ({ n }) => void seen.push(['hold', n]) },
+        holds: {
+          handle: {
+            acquire(_, { report }) {
+              const event = { type: 'PING', n: 0 }
+              for (let i = 1; i <= 3; i++) {
+                event.n = i
+                report(event)
+              }
+              return resource
+            },
+            release: (item) => {
+              released = item
+            },
+          },
+        },
+        follows: { rows: { feature: 'f', view: 'v', updated: ([row]) => void seen.push(['view', row.n]) } },
+      }),
+    )
+    for (const kind of ['hold', 'view'])
+      equal(
+        seen.filter(([k]) => k === kind).map(([, n]) => n),
+        [1, 2, 3],
+      )
+    await h.stop()
+    same(released, resource)
+  })
+  for (const at of ['queue', 'committed', 'transaction', 'delivery', 'clock', 'observer']) {
+    test(name + ': a step uses the latest committed history at ' + at, async () => {
+      let h, interleave
+      const item = { n: 0 }
+      function fire(phase) {
+        if (interleave && phase === at) {
+          interleave = false
+          item.n++
+          h.send('s', { type: 'INSPECT', item })
+          item.n--
+        }
+      }
+      h = make(kernel, {
+        store: {
+          ...store,
+          committed: () => {
+            fire('committed')
+            return 0
+          },
+          step: (run) => {
+            fire('transaction')
+            return store.step(run)
+          },
+        },
+        clock: {
+          ...clock,
+          now: () => {
+            fire('clock')
+            return 0
+          },
+        },
+        deliver: (_, run) => {
+          fire('delivery')
+          return run()
+        },
+        watch: { stepped: () => fire('observer') },
+      })
+      h.start(
+        's',
+        define({
+          on: { INSPECT: () => {} },
+          answers: { READ: () => item },
+        }),
+      )
+      const read = () => h.ask('s', 'READ', {}, { delivery: 0 }).outcome
+      const first = await read()
+      let second
+      if (at === 'queue') {
+        duringPublication(h, () => {
+          second = read()
+          interleave = true
+          fire('queue')
+        })
+      } else {
+        interleave = true
+        second = read()
+      }
+      const next = await second
+      const last = await read()
+      equal(first, { ok: true, value: { n: 0 } })
+      equal(next, first)
+      equal(last, first)
+      equal(interleave, false)
+      if (at === 'observer') {
+        same(next.value, first.value)
+        notEqual(last.value, next.value)
+      } else {
+        notEqual(next.value, first.value)
+        same(last.value, next.value)
+      }
+    })
+  }
+
+  test(name + ': pending progress and work refusal survive repair and a synchronous flush', async () => {
+    const defects = []
+    const updates = []
+    const h = make(kernel, {
+      outside: { defect: ({ message }) => defects.push(message) },
+      frame: () => {},
+      calls: (_what, _id, job, landed) => {
+        job()
+        const result = { bad: new Map() }
+        landed({ ok: true, value: result })
+        result.bad = 'repaired'
+      },
+    })
+    h.start(
+      's',
+      define({
+        answers: {
+          SAVE: {
+            work: (_input, { progress }) => {
+              progress({ n: 1 })
+              const bad = { n: new Set() }
+              progress(bad)
+              bad.n = 2
+            },
+            done: (outcome) => (outcome.ok ? 'unexpected' : outcome.failure.message),
+          },
+        },
+      }),
+    )
+    const result = await h.ask('s', 'SAVE', {}, { progress: (batch) => updates.push(batch) }).outcome
+    equal(updates, [])
+    equal(result.ok, true)
+    match(result.value, /outcome.value.bad.*Map/)
+    equal(defects.length, 2)
+    match(defects[0], /progress\[1\]\.n.*Set/)
+    match(defects[1], /outcome.value.bad.*Map/)
+  })
+
+  test(name + ': a loss during capture does not strand a queued receipt, stop or ask', async () => {
+    let told, stopped, nested, reply
+    const closed = []
+    const h = make(kernel, {
+      store: {
+        ...store,
+        watch: (watch) => {
+          told = watch
+          return () => {}
+        },
+      },
+    })
+    h.start('s', define({ on: { MOVE: () => {} }, answers: { SAVE: () => 'ok' } }))
+    h.onClose((why) => closed.push(why))
+    const outer = h.send(
+      's',
+      new Proxy(
+        { type: 'MOVE' },
+        {
+          ownKeys(target) {
+            if (!nested) {
+              nested = h.send('s', { type: 'MOVE' })
+              reply = h.ask('s', 'SAVE').outcome
+              stopped = h.stop()
+              told.lost(0, 'closed')
+            }
+            return Reflect.ownKeys(target)
+          },
+        },
+      ),
+    )
+    await Promise.all([outer, nested, stopped])
+    equal((await reply).failure.kind, 'lost')
+    equal(closed.length, 1)
+    ok(h.closed())
+  })
+}

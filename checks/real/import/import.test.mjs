@@ -121,6 +121,10 @@ for (const [name, makeSystem] of runners) {
     equal(outcome.ok, true, 'the import ask ends done')
     const expected = { id: 'doc-1', path: file, text: 'hello world', revision: 1 }
     equal(outcome.value, expected)
+    ok(outcome.value === ctx.sys.read(ctx.docs).data.document)
+    ok(outcome.value !== ctx.saved[0] && Object.isFrozen(outcome.value))
+    ctx.saved[0].text = 'later'
+    equal(outcome.value, expected)
     ok(
       durableWhenAnswered >= committedWhenAnswered && committedWhenAnswered >= 1,
       `answer left at durable=${durableWhenAnswered}, committed=${committedWhenAnswered}`,

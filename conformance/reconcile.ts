@@ -63,7 +63,7 @@ export const reconcile: readonly Case[] = [
         }),
         ['x'],
       )
-      equal(reads, 1, 'an array entry is read once')
+      equal(reads, 0, 'no array entry is read through a get trap')
       check(Object.assign(['x'], { flatMap: undefined }) as unknown as string[], ['x'])
       check(['x', 'x'], [])
       const sparse = ['x']
@@ -259,7 +259,11 @@ export const reconcile: readonly Case[] = [
         [[['a', [{ id: 1 }]]], ['updated s rows ok'], 1],
         'rows are handed to updated in a step, with the key they are for',
       )
-      ok(Object.isFrozen(rows) && Object.isFrozen(rows[0]), 'frozen through, as any input is')
+      ok(!Object.isFrozen(rows) && !Object.isFrozen(rows[0]), 'the producer still owns the rows')
+      rows[0]!.id++
+      const received = (seen[0] as [string, typeof rows])[1]
+      ok(Object.isFrozen(received) && Object.isFrozen(received[0]), 'the handler saw a frozen snapshot')
+      equal(received, [{ id: 1 }], 'later edits did not change the snapshot')
 
       const more = b.event('s', { type: 'SET', keys: ['a', 'b', 'none'] } as AnyEvent)
       equal(

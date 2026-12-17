@@ -399,7 +399,9 @@ export const forwarding: readonly Case[] = [
       }
       const mutLaunch = only(b.ask('raw', 'MUTABLE', 'mut', undefined), 'launch')
       equal(Object.isFrozen(mutLaunch.input), true, 'valid Forwarded launches with a frozen target wrapper')
-      equal(Object.isFrozen(mutableArgs), true, 'plain args on a valid Forwarded are frozen through')
+      ok(!Object.isFrozen(mutableArgs), 'the source of forwarded arguments stays writable')
+      mutableArgs.x++
+      ok(Object.isFrozen((mutLaunch.input as { args: object }).args), 'forwarded arguments are frozen through')
       equal(mutLaunch.input, { to: 'other', ask: 'GET', args: { x: 1 } }, 'valid Forwarded launches with frozen target')
     },
   },

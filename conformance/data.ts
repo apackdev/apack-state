@@ -15,7 +15,7 @@ class MyArr extends Array<unknown> {}
 export const data: readonly Case[] = [
   // holds: data.frozen
   {
-    name: 'data is frozen through before a handler sees it, and what a handler returns is frozen whether or not it is taken',
+    name: 'readers see frozen snapshots and the sender retains a writable source even after a refused change',
     run: (kernel) => {
       const seen: boolean[] = []
       const handed = { deep: [1] }
@@ -84,10 +84,9 @@ export const data: readonly Case[] = [
       const out = b.event('s', 'BAD')
       equal(of(out, 'defect').length, 1, 'a change to a field no state declares is refused')
       ok(b.read('s')?.data['extra'] === kept, 'and is not made')
-      ok(
-        Object.isFrozen(handed) && Object.isFrozen(handed.deep),
-        'and what it handed over is frozen all the same: a handler gives up what it returns',
-      )
+      ok(!Object.isFrozen(handed) && !Object.isFrozen(handed.deep), 'the handler retains what it returned')
+      handed.deep.push(2)
+      ok(b.read('s')?.data['extra'] === kept, 'a later edit cannot affect the state')
     },
   },
 
@@ -145,7 +144,7 @@ export const data: readonly Case[] = [
       )
       ok(!Object.isFrozen(cycDef), 'define leaves def unfrozen after refusing a cycle')
 
-      // Lying Proxy in define(): hides a non-plain value or cycle until pass 2 (after freezeThrough), caught by post-freeze settleDef
+      // A later inspection would reveal a Map or cycle. Only the first observation is retained.
       const makeLyingDefData = (revealed: unknown): Record<string, unknown> => {
         let looks = 0
         const target: Record<string, unknown> = { secret: revealed }
@@ -156,14 +155,11 @@ export const data: readonly Case[] = [
               : Reflect.getOwnPropertyDescriptor(t, k),
         })
       }
-      ok(
-        throws(() => define({ data: makeLyingDefData(new Map()) })),
-        'define refuses a lying Proxy that reveals a Map only after freezing',
-      )
-      ok(
-        throws(() => define({ data: makeLyingDefData(makeCycle()) })),
-        'define refuses a lying Proxy that reveals a cycle only after freezing',
-      )
+      for (const hidden of [new Map(), makeCycle()]) {
+        const result = define({ data: makeLyingDefData(hidden) })
+        equal(result.data['secret'], { ok: 1 }, 'the observed plain value is detached')
+        ok(Object.isFrozen(result.data['secret']), 'the copy is frozen')
+      }
       const makeLieProto = (): object => new Proxy(new Map(), { getPrototypeOf: () => Object.prototype })
       const makeLieProtoOnce = (): object => {
         let lied = false
@@ -177,9 +173,10 @@ export const data: readonly Case[] = [
           },
         })
       }
-      ok(
-        throws(() => define({ data: { hidden: makeLieProto() } })),
-        'define refuses a Proxy that lies about its prototype',
+      equal(
+        define({ data: { hidden: makeLieProto() } }).data.hidden,
+        {},
+        'a masked Map contributes only its plain own fields',
       )
       {
         let getterMsg = ''
@@ -365,137 +362,55 @@ export const data: readonly Case[] = [
             `define refuses root throwing-prototype Proxy data cleanly: ${rootThrowMsg}`,
           )
         }
-        // Proxy that lies during freezeThrough (pass 3) to avoid being frozen is refused on pass 2 (never left mutable)
-        {
-          const makePass3Liar = (target: Record<string, unknown>, sealOnPass4 = false) => {
-            let calls = 0
-            return new Proxy(target, {
-              getPrototypeOf() {
-                calls += 1
-                if (calls === 3) return Date.prototype
-                if (sealOnPass4 && calls === 4) Object.preventExtensions(target)
-                return Object.prototype
-              },
-            })
-          }
-          // Empty targets isolate `isExtensible` on pass 2 (no own keys to trip writable/configurable)
-          const nestedEmptyDef = { data: { p: makePass3Liar({}) } }
-          ok(
-            throws(() => define(nestedEmptyDef)),
-            'define refuses empty nested data Proxy left extensible after freezeThrough',
-          )
-          equal(defined(nestedEmptyDef), false, 'refused nested empty pass-3 liar def is not marked defined')
-
-          const rootEmptyDef = { data: makePass3Liar({}) }
-          ok(
-            throws(() => define(rootEmptyDef)),
-            'define refuses empty root data Proxy left extensible after freezeThrough',
-          )
-          equal(defined(rootEmptyDef), false, 'refused root empty pass-3 liar def is not marked defined')
-
-          const tableEmptyDef = { on: makePass3Liar({}) as unknown as Record<string, Handler> }
-          ok(
-            throws(() => define(tableEmptyDef)),
-            'define refuses empty handler-table Proxy left extensible after freezeThrough',
-          )
-          equal(defined(tableEmptyDef), false, 'refused empty table pass-3 liar def is not marked defined')
-
-          // Isolate both arms of `held.configurable || held.writable` in `checkPlainData` and `settle`:
-          // (a) configurable: true, writable: false (dodged freezeThrough via pass-3 lie, sealed on pass 4)
-          const cfgReadOnlyData = Object.defineProperty({}, 'x', {
-            value: 1,
-            writable: false,
-            configurable: true,
-            enumerable: true,
+        // A source can lie during a freeze or a later inspection. Neither operation is necessary.
+        let writes = 0
+        const hostile = <T extends object>(value: T) => {
+          let looks = 0
+          return new Proxy(value, {
+            getPrototypeOf(t) {
+              if (++looks > 1) throw new Error('inspected twice')
+              return Object.getPrototypeOf(t)
+            },
+            isExtensible() {
+              throw new Error('tested extensibility')
+            },
+            preventExtensions() {
+              writes++
+              throw new Error('tried to freeze')
+            },
           })
-          const cfgDataDef = { data: { p: makePass3Liar(cfgReadOnlyData, true) } }
-          ok(
-            throws(() => define(cfgDataDef)),
-            'define refuses non-extensible configurable non-writable data Proxy',
-          )
-          equal(defined(cfgDataDef), false, 'refused configurable data liar def is not marked defined')
-
-          const cfgReadOnlyTable = Object.defineProperty({}, 'A', {
-            value: () => {},
-            writable: false,
-            configurable: true,
-            enumerable: true,
-          })
-          const cfgTableDef = { on: makePass3Liar(cfgReadOnlyTable, true) as unknown as Record<string, Handler> }
-          ok(
-            throws(() => define(cfgTableDef)),
-            'define refuses non-extensible configurable non-writable handler-table Proxy',
-          )
-          equal(defined(cfgTableDef), false, 'refused configurable table liar def is not marked defined')
-
-          // (b) configurable: false, writable: true (posed as accessor during Object.freeze so writable stayed true)
-          const makeAccessorFreezeLiar = <T extends object>(target: T, key: string) => {
-            let freezing = false
-            return new Proxy(target, {
-              preventExtensions(t) {
-                freezing = true
-                return Reflect.preventExtensions(t)
-              },
-              getOwnPropertyDescriptor(t, k) {
-                if (freezing && k === key) {
-                  freezing = false
-                  return { get: () => 1, set: () => {}, enumerable: true, configurable: true }
-                }
-                return Reflect.getOwnPropertyDescriptor(t, k)
-              },
-            })
-          }
-          const wrDataDef = { data: { p: makeAccessorFreezeLiar({ x: 1 }, 'x') } }
-          ok(
-            throws(() => define(wrDataDef)),
-            'define refuses non-configurable writable data Proxy left unfrozen by Object.freeze accessor lie',
-          )
-          equal(defined(wrDataDef), false, 'refused writable data accessor-lie def is not marked defined')
-
-          const wrTableDef = {
-            on: makeAccessorFreezeLiar({ A: () => {} }, 'A') as unknown as Record<string, Handler>,
-          }
-          ok(
-            throws(() => define(wrTableDef)),
-            'define refuses non-configurable writable handler-table Proxy left unfrozen by Object.freeze accessor lie',
-          )
-          equal(defined(wrTableDef), false, 'refused writable table accessor-lie def is not marked defined')
-
-          const work = () => 1
-          const done = () => {}
-          for (const def of [
-            { postpones: makeAccessorFreezeLiar(['X'], '0') },
-            { loads: { l: { work, done, from: makeAccessorFreezeLiar(['n'], '0') } } },
-            { loads: { l: { work, done, every: makeAccessorFreezeLiar({ ms: 10 }, 'ms') } } },
-          ]) {
-            ok(
-              throws(() => define(def)),
-              'define refuses declaration options left writable by a proxy',
-            )
-            equal(defined(def), false, 'the writable definition was refused')
-          }
-
-          // Empty Proxy that dodges freezeThrough AND throws from isExtensible trap is refused (isExtensible catch returns true)
-          let extCalls = 0
-          const throwExtProxy = new Proxy(
-            {},
-            {
-              getPrototypeOf() {
-                extCalls += 1
-                return extCalls === 3 ? Date.prototype : Object.prototype
-              },
-              isExtensible() {
-                throw new Error('isExtensible trap threw')
+        }
+        const raw = {
+          data: hostile({
+            n: 0,
+            p: hostile(Object.defineProperty({}, 'x', { value: 1, enumerable: true, configurable: true })),
+          }),
+          on: hostile({ A: () => {} }),
+          postpones: hostile(['X']),
+          loads: { l: { work: () => 1, done: () => {}, from: hostile(['n']), every: hostile({ ms: 10 }) } },
+        }
+        const copy = define(raw)
+        ok(defined(copy) && !defined(raw), 'only the detached definition can be started')
+        for (const value of [copy.data, copy.data.p, copy.on, copy.postpones, copy.loads.l.from, copy.loads.l.every])
+          ok(Object.isFrozen(value), 'the definition table or default was frozen')
+        equal(copy.data.p, { x: 1 }, 'the captured default was kept')
+        equal(writes, 0, 'no source was frozen')
+        for (const bad of [
+          { on: Object.defineProperty({}, 'A', { enumerable: true, get: () => () => {} }) },
+          {
+            loads: {
+              l: {
+                work: () => 1,
+                done: () => {},
+                every: Object.defineProperty({}, 'ms', { enumerable: true, get: () => 10 }),
               },
             },
-          )
-          const throwExtDef = { data: throwExtProxy }
+          },
+        ])
           ok(
-            throws(() => define(throwExtDef)),
-            'define refuses pass-3 liar Proxy whose isExtensible trap throws',
+            throws(() => define(bad as Def)),
+            'an actual accessor at first inspection is refused',
           )
-          equal(defined(throwExtDef), false, 'refused throwing-isExtensible def is not marked defined')
-        }
       }
 
       // Null-prototype objects are plain and allowed in define(), start(), events, changes, and answers
@@ -656,7 +571,7 @@ export const data: readonly Case[] = [
       )
       ok(topArgsMsg !== topOriginMsg, 'top-level args and origin refusal messages are distinct')
 
-      // Root-level Proxy hiding a Map until preventExtensions/freeze runs is refused on Pass 2 in both kernels
+      // A freeze-only trap cannot smuggle the underlying Map into the system.
       const makeRootPostFreezeLieProto = (): object => {
         let frozen = false
         return new Proxy(new Map([['a', 1]]), {
@@ -670,13 +585,8 @@ export const data: readonly Case[] = [
         })
       }
       const rootLieOut = b.ask('s', 'ECHO', 'root-lie-proto', makeRootPostFreezeLieProto())
-      const rootLieMsg = only(rootLieOut, 'defect').message
-      const [rootLieAns] = answersTo(rootLieOut, 'root-lie-proto')
-      ok(
-        rootLieMsg.includes('at args') && rootLieMsg.includes('Map'),
-        `root post-freeze lying-proto Proxy refused at args naming Map: ${rootLieMsg}`,
-      )
-      ok(rootLieAns?.ok === false && rootLieAns.failure.kind === 'failed', 'root post-freeze lying-proto ask failed')
+      equal(of(rootLieOut, 'defect'), [], 'the first view of the source was plain')
+      equal(answersTo(rootLieOut, 'root-lie-proto'), [{ ok: true, value: {} }], 'the answer is an empty plain table')
 
       // Exotic Array / ArrayBufferView with mutated Object.prototype or null prototype refused cleanly without freezing
       for (const [label, makeExotic, expectedKind] of [
@@ -884,8 +794,7 @@ export const data: readonly Case[] = [
         `origin input refuses Date at origin.badOrig: ${origBadMsg}`,
       )
 
-      // Proxy that poses an own key as an accessor during Object.freeze leaves that data property writable; both
-      // kernels must refuse it naming the path and never cache it as verified-frozen
+      // The source remains writable, and the next handover reads it anew.
       {
         const target: Record<string, unknown> = { x: 1 }
         let freezing = false
@@ -902,15 +811,10 @@ export const data: readonly Case[] = [
             return Reflect.getOwnPropertyDescriptor(t, k)
           },
         })
-        const beforeLiar = b.read('s')?.data['n']
         const liarOut1 = b.event('s', carrying('SET', accessorFreezeLiar))
-        const liarMsg1 = only(liarOut1, 'defect').message
-        ok(
-          liarMsg1.includes('at event.value.x') && liarMsg1.includes('could not be frozen'),
-          `kernel refuses Object.freeze accessor-lie Proxy naming path: ${liarMsg1}`,
-        )
-        equal(b.read('s')?.data['n'], beforeLiar, 'accessor-lie Proxy event is not taken')
-        // Verify it was NOT cached as verifiedFrozen/alreadyFrozen: mutating target to a Date/cycle is still refused
+        equal(of(liarOut1, 'defect'), [], 'the first observed data descriptor was valid')
+        equal(b.read('s')?.data['kept'], { x: 1 }, 'the snapshot contains the observed value')
+        ok(!freezing && Object.isExtensible(target), 'the kernel never attempted to freeze the proxy')
         target['x'] = new Date(0)
         const liarOut2 = b.event('s', carrying('SET', accessorFreezeLiar))
         const liarMsg2 = only(liarOut2, 'defect').message
@@ -920,58 +824,42 @@ export const data: readonly Case[] = [
         )
       }
 
-      // 5. Lying-prototype Proxy refused identically at every entry point (never leaks Map into state)
+      // A masked Map contributes only an empty table at every entry. No Map survives.
       for (const [label, makeProxy] of [
         ['always-lies prototype Proxy', makeLieProto],
         ['lies-once prototype Proxy', makeLieProtoOnce],
       ] as const) {
-        const prevN = b.read('s')?.data['n']
-        const evProxyOut = b.event('s', carrying('SET', makeProxy()))
+        const sent = makeProxy()
+        const accepted = (outputs: ReturnType<typeof b.step>) => equal(of(outputs, 'defect'), [], label)
+        accepted(b.event('s', carrying('SET', sent)))
+        const kept = b.read('s')?.data['kept'] as object
         ok(
-          only(evProxyOut, 'defect').message.includes('is not plain data'),
-          `${label}: event refused naming plain-data refusal`,
+          kept !== sent && Object.isFrozen(kept) && Object.getPrototypeOf(kept) === Object.prototype,
+          'detached plain snapshot',
         )
-        equal(b.read('s')?.data['n'], prevN, `${label}: event does not mutate state`)
-
+        equal(kept, {}, 'only observed fields')
         makeBad = makeProxy
-        const chProxyOut = b.event('s', 'MAKE_BAD')
-        ok(only(chProxyOut, 'defect').message.includes('is not plain data'), `${label}: handler change refused`)
-        equal(b.read('s')?.data['n'], prevN, `${label}: handler change rolls back`)
-
-        const givenProxyOut = b.start(`lp-${label}`, state, { kept: makeProxy() })
-        ok(only(givenProxyOut, 'defect').message.includes('is not plain data'), `${label}: start given refused`)
-        equal(b.read(`lp-${label}`), undefined, `${label}: start given starts nothing`)
-
-        const askProxyOut = b.ask('s', 'ECHO', `lp-ask-${label}`, { askBadKey: makeProxy() })
-        ok(only(askProxyOut, 'defect').message.includes('is not plain data'), `${label}: ask args refused`)
-
-        const ansProxyOut = b.ask('s', 'BAD_DIRECT', `lp-ans-${label}`)
-        ok(only(ansProxyOut, 'defect').message.includes('is not plain data'), `${label}: answer refused`)
-
-        const originProxyOut = b.step({
+        accepted(b.event('s', 'MAKE_BAD'))
+        equal(b.read('s')?.data['kept'], { nested: [{}] }, 'handler result')
+        accepted(b.start('lp-' + label, state, { kept: makeProxy() }))
+        equal(b.read('lp-' + label)?.data['kept'], {}, 'start given')
+        const echo = b.ask('s', 'ECHO', 'echo', { payload: makeProxy() })
+        equal(answersTo(echo, 'echo'), [{ ok: true, value: { payload: {} } }], 'ask and answer')
+        const fresh = b.ask('s', 'BAD_DIRECT', 'fresh')
+        equal(answersTo(fresh, 'fresh'), [{ ok: true, value: { wrap: { bad: {} } } }], 'fresh answer')
+        const sentWithOrigin = b.step({
           kind: 'event',
           to: 's',
           event: { type: 'SIDE' },
-          origin: { bad: makeProxy() } as unknown as undefined,
+          origin: { payload: makeProxy() },
         })
-        ok(only(originProxyOut, 'defect').message.includes('is not plain data'), `${label}: origin refused`)
-
-        const progProxyOut = b.step({ kind: 'progress', work: runId, updates: [makeProxy()] })
-        ok(only(progProxyOut, 'defect').message.includes('is not plain data'), `${label}: progress refused`)
-
-        const raiseProxyOut = b.event('s', 'RAISE_BAD')
-        ok(only(raiseProxyOut, 'defect').message.includes('is not plain data'), `${label}: raise refused`)
-
-        const resWorkId = only(b.ask('s', 'TWO_PHASE_OK', `lp-wres-${label}`), 'launch').work
-        const wresOut = b.settle(resWorkId, { ok: true, value: makeProxy() })
-        ok(only(wresOut, 'defect').message.includes('is not plain data'), `${label}: work result refused`)
-
-        const errWorkId = only(b.ask('s', 'TWO_PHASE_OK', `lp-werr-${label}`), 'launch').work
-        const werrOut = b.settle(errWorkId, {
-          ok: false,
-          failure: { kind: 'failed', message: 'bad', error: makeProxy() },
-        })
-        ok(only(werrOut, 'defect').message.includes('is not plain data'), `${label}: work error refused`)
+        equal(logOf(sentWithOrigin)?.handled[0]?.origin, { payload: {} }, 'origin')
+        accepted(b.step({ kind: 'progress', work: runId, updates: [makeProxy()] }))
+        equal(b.read('s')?.data['kept'], {}, 'progress')
+        accepted(b.event('s', 'RAISE_BAD'))
+        const done = () => only(b.ask('s', 'TWO_PHASE_OK', 'p'), 'launch').work
+        accepted(b.settle(done(), { ok: true, value: makeProxy() }))
+        accepted(b.settle(done(), { ok: false, failure: { kind: 'failed', message: 'bad', error: makeProxy() } }))
       }
 
       // 6. Work result holding non-plain value is refused with defect naming path and settled as failed (never left in flight)
@@ -995,7 +883,7 @@ export const data: readonly Case[] = [
         { n: 2 },
         {
           ownKeys(target) {
-            if (++reads >= 6) throw new Error('extra enumeration')
+            if (++reads > 1) throw new Error('extra enumeration')
             return Reflect.ownKeys(target)
           },
         },
@@ -1162,7 +1050,7 @@ export const data: readonly Case[] = [
 
   // holds: data.frozen
   {
-    name: 'what is read is frozen wherever it is read, and what a refused move was handed is frozen like any other',
+    name: 'a reader sees a frozen snapshot and a refused move leaves its source alone',
     run: (kernel) => {
       const bare: { inner: object } = Object.assign(Object.create(null), { inner: { x: 1 } })
       const handed = { list: [1] }
@@ -1180,17 +1068,25 @@ export const data: readonly Case[] = [
       })
       const b = bench(kernel)
       b.start('s', state, { bag: bare })
-      ok(Object.isFrozen(bare) && Object.isFrozen(bare.inner), 'an object with no prototype is frozen through')
+      const bag = b.read('s')?.data['bag'] as typeof bare
+      ok(!Object.isFrozen(bare) && !Object.isFrozen(bare.inner), 'a null-prototype source stays mutable')
+      ok(
+        Object.getPrototypeOf(bag) === null && Object.isFrozen(bag) && Object.isFrozen(bag.inner),
+        'the null-prototype copy is frozen through',
+      )
       equal([wrote, b.read('s')?.data['n']], [false, 0], 'what an initial chooses by cannot be written to')
       equal(of(b.event('s', 'MOVE'), 'defect').length, 1, 'a move to no state is refused')
-      ok(Object.isFrozen(handed) && Object.isFrozen(handed.list), 'and what it was handed is frozen all the same')
+      ok(
+        !Object.isFrozen(handed) && !Object.isFrozen(handed.list) && b.read('s')?.data['handed'] === 0,
+        'a refused move affects neither side',
+      )
       ok(Object.isFrozen(kernel.snapshot(b.config)), 'and a snapshot is frozen as each state in it is')
     },
   },
 
   // holds: data.checked-once
   {
-    name: 'a value is read for plainness once on entry, not re-read once frozen by the kernel, and a post-accept throwing Proxy rolls back the handler with a defect',
+    name: 'outside nodes are observed once per handover and remain detached from all subsequent reads',
     run: (kernel) => {
       const counted = (target: Record<string, unknown>) => {
         const counts = { getPrototypeOf: 0, ownKeys: 0, getOwnPropertyDescriptor: 0 }
@@ -1210,12 +1106,8 @@ export const data: readonly Case[] = [
         })
         return { proxy, counts }
       }
-      // Single-key plain object { a: 1 }:
-      // - Kernel freeze (Pass 1: proto 1, ownKeys 1, desc 1; Pass 2: proto 1 + Object.freeze internal ownKeys 1/desc 1 +
-      //   post-freeze proto 1 + ownKeys 1 + desc 1) -> exact { 3, 3, 3 }, identical in both reference and core.
-      // - contract.define() walks and freezes definition data once before any kernel runs -> { 4, 5, 5 }, and start adds 0.
-      const EXPECTED_DEFINE = { getPrototypeOf: 4, ownKeys: 5, getOwnPropertyDescriptor: 5 }
-      const EXPECTED_ONCE = { getPrototypeOf: 3, ownKeys: 3, getOwnPropertyDescriptor: 3 }
+      const EXPECTED_ONCE = { getPrototypeOf: 1, ownKeys: 1, getOwnPropertyDescriptor: 1 }
+      const EXPECTED_DEFINE = EXPECTED_ONCE
 
       const cDefine = counted({ a: 1 })
       const cGiven = counted({ a: 1 })
@@ -1264,13 +1156,20 @@ export const data: readonly Case[] = [
       equal(cGiven.counts, EXPECTED_ONCE, 'start reads given once with exact trap counts')
       const runWork = only(started, 'launch').work
 
-      // Event -> change keeping the exact same value: zero additional trap calls on change or on a second event
+      // Reusing an owned snapshot needs no read. The source must be inspected on every handover.
       const keepOut = b.event('s', carrying('KEEP', cEvent.proxy))
       equal(of(keepOut, 'defect'), [], 'event + change keeping same value accepted')
       equal(cEvent.counts, EXPECTED_ONCE, 'event + change keeping same frozen value reads traps only once')
+      const first = b.read('s')?.data['kept']
       const reenterOut = b.event('s', carrying('KEEP', cEvent.proxy))
-      equal(of(reenterOut, 'defect'), [], 're-entering already-frozen value in second event accepted')
-      equal(cEvent.counts, EXPECTED_ONCE, 're-entering already-frozen value calls zero traps')
+      equal(of(reenterOut, 'defect'), [], 'the next handover was accepted')
+      ok(first === b.read('s')?.data['kept'], 'an unchanged source reuses its prior live snapshot')
+      b.event('s', carrying('KEEP', first))
+      equal(
+        cEvent.counts,
+        { getPrototypeOf: 2, ownKeys: 2, getOwnPropertyDescriptor: 2 },
+        'twice for the source, none for a readback',
+      )
 
       // Shared acyclic DAG inside a single entry is walked once per node (`seen.has`), not once per incoming edge
       const cShared = counted({ a: 1 })
@@ -1281,15 +1180,11 @@ export const data: readonly Case[] = [
       for (let i = 0; i < 30; i++) deepDag = { l: deepDag, r: deepDag }
       equal(of(b.event('s', carrying('KEEP', deepDag)), 'defect'), [], '30-level diamond DAG accepted without blowup')
 
-      // Ask args -> answer returning the exact same value:
-      // - Top-level answer runs `isRefusal(told)` (`instanceof Error`) once on the top answer object, adding 1 prototype
-      //   check identically in both kernels and 0 ownKeys/getOwnPropertyDescriptor calls.
-      // - Wrapped inside an answer object, the already-frozen value incurs 0 additional calls on all 3 traps.
       const echoOut = b.ask('s', 'ECHO', 'a1', { v: cAsk.proxy })
       equal(of(echoOut, 'defect'), [], 'ask + top-level answer returning same value accepted')
       equal(
         cAsk.counts,
-        { getPrototypeOf: 4, ownKeys: 3, getOwnPropertyDescriptor: 3 },
+        EXPECTED_ONCE,
         'ask args + top-level answer returning same frozen value has exact identical trap counts in both kernels',
       )
       const echoWrappedOut = b.ask('s', 'ECHO_WRAPPED', 'a1w', { v: cAskNested.proxy })
@@ -1329,7 +1224,7 @@ export const data: readonly Case[] = [
       )
       equal(cWorkErr.counts, EXPECTED_ONCE, 'work error reads traps once')
 
-      // Honest until accepted and frozen, then throws when a handler later reads it: rolled back with a defect
+      // Once accepted, no trap on the original can affect a handler.
       let armed = false
       const delayedTrap = new Proxy(
         { x: 7 },
@@ -1344,9 +1239,8 @@ export const data: readonly Case[] = [
       armed = true
       const readOut = b.event('s', 'READ_TRAP')
       const defects = of(readOut, 'defect')
-      equal(defects.length, 1, 'post-accept throwing Proxy produces one defect when read by a handler')
-      ok(defects[0]?.message.includes('post-accept trap'), 'defect names the thrown error')
-      equal(b.read('s')?.data['n'], 1, 'handler was rolled back and kept prior state')
+      equal(defects, [], 'the later read uses the snapshot')
+      equal(b.read('s')?.data['n'], 107, 'the handler used the captured 7')
     },
   },
 
@@ -1525,8 +1419,6 @@ export const data: readonly Case[] = [
           {
             getPrototypeOf(t) {
               protoReads += 1
-              // Pass 1 + Pass 2 inside freeze() read prototype 3 times; the 4th is step's table(given) check;
-              // a 5th would only occur if start/startTop re-read table(give) outside try/catch.
               if (protoReads >= atCall) throw new Error('late given proto trap')
               return Reflect.getPrototypeOf(t)
             },
@@ -1636,12 +1528,21 @@ export const data: readonly Case[] = [
       const holdId = only(started, 'acquire').hold
       b.step({ kind: 'acquired', hold: holdId, outcome: { ok: true } })
 
-      // 1. event input: throws on 1st type read -> refused cleanly with defect
+      // Only a throwing descriptor can prevent this delivery.
       const evFirstOut = b.step({ kind: 'event', to: 's', event: makeEventThrowsOnFirstType() as never })
-      equal(of(evFirstOut, 'defect').length, 1, 'event throwing on 1st type read produces a defect')
+      equal(of(evFirstOut, 'defect'), [], 'a get trap is never called')
+      equal(b.read('s')?.data['n'], 1, 'the own type was delivered')
+      const invalid = new Proxy(
+        { type: 'PING' },
+        {
+          getOwnPropertyDescriptor() {
+            throw new Error('descriptor failed')
+          },
+        },
+      )
       ok(
-        only(evFirstOut, 'defect').message.includes('an input was not taken'),
-        `event 1st-read refusal uses standard input wording: ${only(evFirstOut, 'defect').message}`,
+        only(b.event('s', invalid), 'defect').message.includes('event.type'),
+        'a throwing descriptor is refused at its path',
       )
 
       // 2. event input: honest on 1st type read, throws on 2nd -> handled cleanly (takeEvent, keep, endKept, missing target)
@@ -1673,20 +1574,24 @@ export const data: readonly Case[] = [
       equal(of(repOut, 'defect'), [], 'reported event throwing on 2nd type read is handled cleanly')
       equal(b.read('s')?.data['n'], 3, 'reported late-throwing event updates state data')
 
-      // 4. start given Proxy throwing on 4th getPrototypeOf (caught in step's try) and on 5th (never re-read in start/startTop)
+      // Only the first prototype read can refuse a given value.
       const startOut = b.step({
         kind: 'start',
+
         ref: 'bad-given',
         state,
         given: makeGivenThrowsAfterFreeze(4) as never,
       })
-      equal(of(startOut, 'defect').length, 1, 'start given throwing after freeze produces a defect without throwing')
+      equal(of(startOut, 'defect'), [], 'no fourth prototype read')
+      equal(b.read('bad-given')?.data['n'], 1, 'the accepted value starts the state')
+      b.stop('bad-given')
       ok(
-        only(startOut, 'defect').message.includes('an input was not taken'),
-        `start given refusal uses input wording: ${only(startOut, 'defect').message}`,
+        only(b.start('invalid-given', state, makeGivenThrowsAfterFreeze(1)), 'defect').message.includes(
+          'an input was not taken',
+        ),
+        'the first prototype read is required',
       )
-      equal(b.read('bad-given'), undefined, 'refused start starts nothing')
-
+      equal(b.read('invalid-given'), undefined, 'refused input cannot start a state')
       const startFifthOut = b.step({
         kind: 'start',
         ref: 'ok-given-5',
@@ -1705,25 +1610,17 @@ export const data: readonly Case[] = [
         ['index 0', makeProgressThrowsOnIndex],
       ] as const) {
         const progOut = b.step({ kind: 'progress', work: callWork, updates: makeProg() as never })
-        equal(of(progOut, 'defect').length, 1, `progress throwing on ${label} produces one defect without throwing`)
-        ok(
-          only(progOut, 'defect').message.includes('an input was not taken'),
-          `progress ${label} refusal uses input wording: ${only(progOut, 'defect').message}`,
-        )
+        equal(of(progOut, 'defect'), [], label)
       }
       equal(
         seen.filter((s) => s.startsWith('prog:')),
-        [],
-        'refused progress updates invoke no progress handler',
+        ['prog:1', 'prog:2', 'prog:1', 'prog:2'],
+        'both arrays deliver exactly the captured updates',
       )
 
-      // 6. raise: 1st-read throw (handler fails cleanly) and 2nd-read throw (internal delivery + halt)
+      // Raised events use the same rule as an outside event.
       const raiseFirstOut = b.event('s', 'DO_RAISE_FIRST')
-      equal(of(raiseFirstOut, 'defect').length, 1, 'raise with 1st-read throwing Proxy produces a defect')
-      ok(
-        only(raiseFirstOut, 'defect').message.includes('what it said was not taken'),
-        `raise 1st-read defect wording: ${only(raiseFirstOut, 'defect').message}`,
-      )
+      equal(of(raiseFirstOut, 'defect'), [], 'raise also ignores the type get trap')
       const raiseLateOut = b.event('s', 'DO_RAISE_LATE')
       equal(of(raiseLateOut, 'defect'), [], 'raise with 2nd-read throwing Proxy delivers internal event cleanly')
       equal(b.read('s')?.data['n'], 2, 'raised late-throwing event updates state data')
@@ -1753,7 +1650,7 @@ export const data: readonly Case[] = [
       const reportRootOut = b.event('s', 'DO_REPORT_ROOT')
       equal(of(reportRootOut, 'defect'), [], 'report with 2nd-read throwing Proxy on root state emits trace cleanly')
 
-      // 9. R1-2: progress Proxy spoofing .entries or a sparse hole to smuggle a Map is refused cleanly on both call and answer progress
+      // Fabricated progress updates cannot enter either call or answer progress.
       const mapEntriesProxy = new Proxy([1], {
         get(t, k, r) {
           if (k === 'entries') {
@@ -1777,20 +1674,15 @@ export const data: readonly Case[] = [
         ['sparse hole spoof', mapHoleProxy],
       ] as const) {
         const spoofOut = b.step({ kind: 'progress', work: callWork, updates: spoof as never })
-        equal(of(spoofOut, 'defect').length, 1, `progress ${label} produces one defect`)
-        ok(
-          only(spoofOut, 'defect').message.includes('an input was not taken') &&
-            only(spoofOut, 'defect').message.includes('Map'),
-          `progress ${label} refuses Map naming input: ${only(spoofOut, 'defect').message}`,
-        )
+        equal(of(spoofOut, 'defect'), [], label)
       }
       equal(
-        seen.filter((s) => s.startsWith('prog:')),
-        [],
-        'spoofed progress updates invoke no progress handler',
+        seen.filter((s) => s.startsWith('prog:')).slice(-2),
+        ['prog:1', 'prog:undefined'],
+        'only the captured values, including the hole, are delivered',
       )
 
-      // Also verify progress refuses Array subclasses and arrays with non-plain extra own properties (kills dropping freeze(input.updates, 'progress'))
+      // Array subclasses and arrays with non-plain extra own properties remain invalid.
       class SubArr extends Array {}
       const subArr = new SubArr(1)
       const subArrOut = b.step({ kind: 'progress', work: callWork, updates: subArr as never })
@@ -1809,7 +1701,7 @@ export const data: readonly Case[] = [
         `progress extra-property refusal names path and kind: ${only(extraPropOut, 'defect').message}`,
       )
 
-      // Also verify answer progress forwarding refuses .entries spoof
+      // Forward the captured array and preserve its holes.
       const ansState = define({
         data: {},
         answers: {
@@ -1819,8 +1711,10 @@ export const data: readonly Case[] = [
       b.start('ans', ansState)
       const ansWork = only(b.ask('ans', 'LONG', 'a-spoof'), 'launch').work
       const ansSpoofOut = b.step({ kind: 'progress', work: ansWork, updates: mapEntriesProxy as never })
-      equal(of(ansSpoofOut, 'defect').length, 1, 'answer progress .entries spoof produces one defect')
-      equal(of(ansSpoofOut, 'progress'), [], 'answer progress .entries spoof forwards nothing')
+      equal(of(ansSpoofOut, 'defect'), [], 'answer progress ignores spoofed entries')
+      equal(only(ansSpoofOut, 'progress').updates, [1], 'the actual first update was forwarded')
+      const hole = only(b.step({ kind: 'progress', work: ansWork, updates: mapHoleProxy }), 'progress').updates
+      ok(hole.length === 1 && !Object.hasOwn(hole, 0), 'the forwarded hole is preserved')
       b.stop('ans')
 
       // 10. R1-3: starts child whose args Proxy throws on 5th getPrototypeOf matches core/reference parity without throwing
@@ -1878,8 +1772,6 @@ export const data: readonly Case[] = [
             getOwnPropertyDescriptor(t, k) {
               if (k === 'message') {
                 descReads += 1
-                // Pass 1 (1) + Object.freeze (2) + Pass 2 (3) read descriptor 3 times;
-                // call 4 is Object.keys(failure) and call 5 is Object.getOwnPropertyDescriptor(failure, key) inside ended().
                 if (descReads >= atCall) throw new Error(`late failure descriptor trap at ${atCall}`)
               }
               return Reflect.getOwnPropertyDescriptor(t, k)
@@ -1899,8 +1791,9 @@ export const data: readonly Case[] = [
       for (const [label, makeFail, expectWrong] of [
         ['1st-read get(message)', () => makeLateMsgFailure(1), false],
         ['2nd-read get(message)', () => makeLateMsgFailure(2), false],
-        ['late getOwnPropertyDescriptor(message) at 4 (Object.keys)', () => makeLateDescFailure(4), true],
-        ['late getOwnPropertyDescriptor(message) at 5 (descriptor read)', () => makeLateDescFailure(5), true],
+        ['first descriptor', () => makeLateDescFailure(1), true],
+        ['later descriptor 4', () => makeLateDescFailure(4), false],
+        ['later descriptor 5', () => makeLateDescFailure(5), false],
       ] as const) {
         const wb = bench(kernel)
         const wStart = wb.start('w', workState)
@@ -1916,12 +1809,11 @@ export const data: readonly Case[] = [
           ['answer', askW],
         ] as const) {
           const out = wb.step({ kind: 'settled', work: wid, outcome: { ok: false, failure: makeFail() as never } })
-          if (expectWrong) {
-            ok(
-              of(out, 'defect').some((d) => d.message.includes('it failed, and does not say how')),
-              `settled(${wlabel}) ${label} reports wrong-outcome defect`,
-            )
-          }
+          equal(
+            of(out, 'defect').some((d) => d.message.includes('an input did not say how something ended')),
+            expectWrong,
+            label,
+          )
           if (wlabel === 'answer') {
             const [ans] = answersTo(out, 'ask-id')
             ok(ans !== undefined && !ans.ok && ans.failure.kind === 'failed', `settled(answer) ${label} fails ask`)
@@ -1933,12 +1825,11 @@ export const data: readonly Case[] = [
           hold: holdAcquire,
           outcome: { ok: false, failure: makeFail() as never },
         })
-        if (expectWrong) {
-          ok(
-            of(acqOut, 'defect').some((d) => d.message.includes('it failed, and does not say how')),
-            `acquired ${label} reports wrong-outcome defect`,
-          )
-        }
+        equal(
+          of(acqOut, 'defect').some((d) => d.message.includes('an input did not say how something ended')),
+          expectWrong,
+          label,
+        )
         wb.stop('w')
         ok(kernel.idle(wb.config), `${label}: no work or hold leaked in flight after stop`)
 
@@ -1956,12 +1847,11 @@ export const data: readonly Case[] = [
           outcome: { ok: false, failure: makeFail() as never },
         })
         ok(of(relOut, 'defect').length >= 1, `released ${label} emits release-failure defect without throwing`)
-        if (expectWrong) {
-          ok(
-            of(relOut, 'defect').some((d) => d.message.includes('it failed, and does not say how')),
-            `released ${label} reports wrong-outcome defect`,
-          )
-        }
+        equal(
+          of(relOut, 'defect').some((d) => d.message.includes('an input did not say how something ended')),
+          expectWrong,
+          label,
+        )
         ok(kernel.idle(rb.config), `released ${label} does not leak hold`)
       }
 
@@ -2079,11 +1969,8 @@ export const data: readonly Case[] = [
         vb.start('v', vState)
         const vw = only(vb.event('v', 'C'), 'launch').work
         const vOut = vb.step({ kind: 'settled', work: vw, outcome: lateValueOutcome as never })
-        ok(
-          of(vOut, 'defect').some((d) => d.message.includes('late value descriptor trap at 4')),
-          `settled late value descriptor throw emits defect: ${JSON.stringify(of(vOut, 'defect'))}`,
-        )
-        equal(vb.read('v')?.data['got'], 'failed', 'late value descriptor throw settles as failed, not ok:undefined')
+        equal(of(vOut, 'defect'), [], 'late value descriptor trap cannot run')
+        equal([valueDescReads, vb.read('v')?.data['got']], [1, 42], 'the first success was delivered')
         ok(kernel.idle(vb.config), 'late value descriptor throw leaves no work in flight')
       }
 
@@ -2253,7 +2140,7 @@ export const data: readonly Case[] = [
         equal(cb.read('rp')?.data['heard'], 1, 'starter internal handler received child report cleanly')
       }
 
-      // 17. R4-1: reconcile -> same(want.args, live.held) with late-throwing Proxy emits a defect instead of throwing raw out of step
+      // Reconciliation compares snapshots and never consults the sources again.
       {
         const lateGetProxy = new Proxy(
           { q: 1 },
@@ -2283,13 +2170,8 @@ export const data: readonly Case[] = [
         const firstOut = rb.step({ kind: 'event', to: 'rs', event: { type: 'SET', filter: lateGetProxy } as never })
         equal(of(firstOut, 'defect'), [], 'initial event with late-get Proxy enters cleanly')
         const secondOut = rb.step({ kind: 'event', to: 'rs', event: { type: 'SET', filter: { q: 2 } } as never })
-        equal(of(secondOut, 'defect').length, 1, 'reconcile same() throw emits one defect instead of throwing raw')
-        ok(
-          only(secondOut, 'defect').message.includes('comparing what loads q asks for threw') &&
-            only(secondOut, 'defect').message.includes('event-originated proxy threw in same()'),
-          `reconcile same() defect wording: ${only(secondOut, 'defect').message}`,
-        )
-        equal(of(secondOut, 'launch').length, 1, 'reconcile replaces live load with new clean args after defect')
+        equal(of(secondOut, 'defect'), [], 'the source cannot throw during reconciliation')
+        equal(only(secondOut, 'launch').input, { q: 2 }, 'the changed query replaced its predecessor')
 
         // Also starts child whose live.held throws on 5th getPrototypeOf when reconciled on a second event
         const p2Def = define({
@@ -2309,11 +2191,7 @@ export const data: readonly Case[] = [
         equal(of(sb.event('sp', 'NEXT'), 'defect'), [], 'first NEXT starts child with 5th-call proto Proxy')
         equal(sb.read('sp/kid')?.data['x'], 7, 'child starts with x: 7')
         const nextOut = sb.event('sp', 'NEXT')
-        equal(of(nextOut, 'defect').length, 1, 'second NEXT catches same() proto throw as a defect')
-        ok(
-          only(nextOut, 'defect').message.includes('comparing what starts kid asks for threw'),
-          `starts reconcile defect wording: ${only(nextOut, 'defect').message}`,
-        )
+        equal(of(nextOut, 'defect'), [], 'the new child arguments compare without consulting the old source')
         equal(sb.read('sp/kid')?.data['x'], 8, 'child restarts cleanly with new x: 8')
       }
 
@@ -2340,6 +2218,8 @@ export const data: readonly Case[] = [
         } catch (err) {
           defineErr = err
         }
+        equal(calls, 1, 'define reads own keys exactly once')
+        equal(defineErr !== undefined, N === 1, 'only the first throw can fire')
         if (defineErr !== undefined) {
           ok(
             defineErr instanceof TypeError &&
@@ -2351,19 +2231,9 @@ export const data: readonly Case[] = [
         const cb = bench(kernel)
         const startOut = cb.start('s', def!)
         const startDefects = of(startOut, 'defect')
-        if (startDefects.length > 0) {
-          equal(startDefects.length, 1, `C-1 N=${N}: refused start emits one defect`)
-          ok(
-            startDefects[0]!.message.includes('could not be read') &&
-              startDefects[0]!.message.includes('so nothing was started'),
-            `C-1 N=${N}: start refusal wording: ${startDefects[0]!.message}`,
-          )
-          equal(cb.read('s'), undefined, `C-1 N=${N}: refused start starts nothing`)
-        } else {
-          const pingOut = cb.event('s', 'PING')
-          equal(of(pingOut, 'defect'), [], `C-1 N=${N}: accepted start handles PING with zero defects`)
-          equal(cb.read('s')?.data['n'], 1, `C-1 N=${N}: accepted start updates n to 1`)
-        }
+        equal(startDefects, [], 'the stored definition starts independently')
+        equal(of(cb.event('s', 'PING'), 'defect'), [], 'the handler succeeds')
+        equal([cb.read('s')?.data['n'], calls], [1, 1], 'the state changes without rereading defaults')
       }
       // C-1 errorText safety: throwing a Proxy whose getPrototypeOf throws inside ownKeys must still throw TypeError from define()
       {
@@ -2396,7 +2266,7 @@ export const data: readonly Case[] = [
         )
       }
 
-      // 19. C-3: progress updates Proxy returning an endless generator for entries / Symbol.iterator is bounded and refused
+      // Neither generator should be entered when progress is captured.
       {
         let entriesYields = 0
         let iterYields = 0
@@ -2420,13 +2290,10 @@ export const data: readonly Case[] = [
           ['Symbol.iterator', Symbol.iterator],
         ] as const) {
           const endOut = b.step({ kind: 'progress', work: callWork, updates: makeEndless(prop) as never })
-          equal(of(endOut, 'defect').length, 1, `C-3 ${label}: endless progress iterator produces one defect`)
-          ok(
-            only(endOut, 'defect').message.includes('an input was not taken'),
-            `C-3 ${label}: refusal uses input wording: ${only(endOut, 'defect').message}`,
-          )
+          equal(of(endOut, 'defect'), [], label)
+          equal(seen.slice(-2), ['prog:1', 'prog:2'], 'only captured updates are delivered')
         }
-        ok(entriesYields <= 3, `C-3: endless entries generator bounded by length (got ${entriesYields} yields)`)
+        equal(entriesYields, 0, 'an endless entries generator is never entered')
         equal(iterYields, 0, 'C-3: endless Symbol.iterator generator is never entered')
       }
 
@@ -2528,7 +2395,7 @@ export const data: readonly Case[] = [
           const eb = bench(kernel)
           const def = define({ data: { x: 0 }, loads: { l: { every, work: sharedWork, done: sharedDone } } })
           const out = eb.start('e', def)
-          ok(Array.isArray(out), `C-1 every root get N=${N}: step returned outputs without throwing`)
+          equal([gets, only(out, 'timer').after], [0, 100], 'polling options are detached at definition')
           ok(typeof kernel.size(eb.config) === 'number', `C-1 every root get N=${N}: size() did not throw`)
         }
         // Substate entry + late-throwing ownKeys / getOwnPropertyDescriptor / getPrototypeOf on loads.l.every
@@ -2599,13 +2466,8 @@ export const data: readonly Case[] = [
           } catch (err) {
             protoErr = err
           }
-          ok(protoErr instanceof TypeError, `C-1 define(): N=${N} getPrototypeOf throw throws TypeError`)
-          if (N >= 2 && N <= 3) {
-            ok(
-              (protoErr as TypeError).message.includes(`PROTO_${N}_BOOM`),
-              `C-1 define(): N=${N} getPrototypeOf TypeError includes cause: ${(protoErr as TypeError).message}`,
-            )
-          }
+          equal(protoCalls, 1, 'one prototype check')
+          equal(protoErr instanceof TypeError, N === 1, 'only the first inspection can refuse the source')
         }
 
         // R6-4: unprintable thrown error (Object.create(null)), nested data ownKeys throw, and def 2nd getOwnPropertyDescriptor throw
@@ -2670,13 +2532,28 @@ export const data: readonly Case[] = [
           } catch (err) {
             defDescErr = err
           }
-          ok(defDescErr instanceof TypeError, 'C-1 define(): def 2nd getOwnPropertyDescriptor throw becomes TypeError')
-          ok(
-            (defDescErr as TypeError).message.includes('DEF_DESC_BOOM'),
-            `C-1 define(): def 2nd getOwnPropertyDescriptor TypeError includes cause: ${(defDescErr as TypeError).message}`,
-          )
+          equal([defDescErr, defDescCalls], [undefined, 1], 'the enclosing definition is inspected once')
 
-          // R7-2: descriptorOf across settle, ownEntries, settleDef starts.state, readThrough, freezeThrough, plus errorText non-string message
+          // Inspect declarations and their nested tables only once. A throwing first descriptor still
+          // gets a diagnostic with the original cause.
+          for (const wrap of [
+            (v: object) => ({ states: { a: v } }),
+            (v: object) => ({ starts: { c: v } }),
+            (v: object) => ({ extra: v }),
+          ]) {
+            let visits = 0
+            const source = new Proxy(
+              { state: {} },
+              {
+                getOwnPropertyDescriptor(t, k) {
+                  if (++visits > 1) throw new Error('extra descriptor read')
+                  return Reflect.getOwnPropertyDescriptor(t, k)
+                },
+              },
+            )
+            define(wrap(source) as Def)
+            equal(visits, 1, 'the nested descriptor is inspected once')
+          }
           const r7Cases: readonly [string, () => unknown, string][] = [
             [
               'settle descriptorOf',
@@ -2702,7 +2579,7 @@ export const data: readonly Case[] = [
                     { a: {} },
                     {
                       getOwnPropertyDescriptor(t, k) {
-                        if (++n === 2) throw new Error('OWNENTRIES_DESC_BOOM')
+                        if (++n === 1) throw new Error('OWNENTRIES_DESC_BOOM')
                         return Reflect.getOwnPropertyDescriptor(t, k)
                       },
                     },
@@ -2721,7 +2598,7 @@ export const data: readonly Case[] = [
                       { state: {} },
                       {
                         getOwnPropertyDescriptor(t, k) {
-                          if (++n === 2) throw new Error('STARTS_STATE_DESC_BOOM')
+                          if (++n === 1) throw new Error('STARTS_STATE_DESC_BOOM')
                           return Reflect.getOwnPropertyDescriptor(t, k)
                         },
                       },
@@ -2745,24 +2622,6 @@ export const data: readonly Case[] = [
                   ),
                 } as never),
               'READTHROUGH_DESC_BOOM',
-            ],
-            [
-              'freezeThrough descriptorOf',
-              () => {
-                let n = 0
-                return define({
-                  extra: new Proxy(
-                    { a: 1 },
-                    {
-                      getOwnPropertyDescriptor(t, k) {
-                        if (++n === 3) throw new Error('FREEZETHROUGH_DESC_BOOM')
-                        return Reflect.getOwnPropertyDescriptor(t, k)
-                      },
-                    },
-                  ),
-                } as never)
-              },
-              'FREEZETHROUGH_DESC_BOOM',
             ],
             [
               'errorText non-string error.message',
@@ -2920,7 +2779,7 @@ export const data: readonly Case[] = [
         }
       }
 
-      // 24. R6-2 (C-3): fast-path progress refuses a function produced by a sparse-array Proxy hole
+      // A fabricated function in a hole is ignored. A real function is refused.
       {
         let progressCalls = 0
         const fnProgState = define({
@@ -2928,7 +2787,8 @@ export const data: readonly Case[] = [
           loads: {
             l: {
               work: () => 1,
-              progress: () => {
+              progress: (v) => {
+                equal(v, undefined, 'a hole is delivered as undefined')
                 progressCalls += 1
               },
               done: () => {},
@@ -2947,12 +2807,11 @@ export const data: readonly Case[] = [
           },
         })
         const fOut = fb.step({ kind: 'progress', work: fWork, updates: sparseFnUpdates })
-        const fd = only(fOut, 'defect')
-        ok(
-          fd.message.includes('progress') && fd.message.includes('function'),
-          `C-3 sparse-array Proxy function refused: ${fd.message}`,
-        )
-        equal(progressCalls, 0, 'C-3 sparse-array Proxy function never reaches progress handler')
+        equal(of(fOut, 'defect'), [], 'the hole has no descriptor')
+        const bad = fb.step({ kind: 'progress', work: fWork, updates: [() => {}] })
+        const fd = only(bad, 'defect')
+        ok(fd.message.includes('progress[0]') && fd.message.includes('function'), 'an actual function is refused')
+        equal(progressCalls, 1, 'only the hole reaches progress')
 
         // R8-2: bounded custom-entries progress batch freezes the forwarded updates list on both kernels
         const ansProgState = define({

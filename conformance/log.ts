@@ -1,7 +1,7 @@
 // What a step's log says of where what it handled came from, and of what it sent.
 import { define, Refusal, type Handled } from '../contract/index.ts'
 import { bench, logOf, of, only, type Case } from './bench.ts'
-import { equal } from './expect.ts'
+import { equal, ok } from './expect.ts'
 
 /** The log's entries as `kind name`, with the place of each one's cause where it names one. */
 const lines = (handled: readonly Handled[] | undefined): string[] =>
@@ -94,9 +94,13 @@ export const log: readonly Case[] = [
       )
       equal(
         [origin, origin.at, origin.at.path].map((one) => Object.isFrozen(one)),
-        [true, true, true],
-        'a plain one frozen through, as the input is',
+        [false, false, false],
+        'the original remains mutable',
       )
+      const recorded = handled[0]?.origin as typeof origin
+      origin.at.path.push('c')
+      equal(recorded.at.path, ['a', 'b'], 'the log keeps the snapshot')
+      ok([recorded, recorded.at, recorded.at.path].every(Object.isFrozen), 'the log origin is frozen through')
       // Non-plain origins are refused as defects without invoking getters and left unfrozen
       class Tie {
         get secret(): never {
