@@ -226,14 +226,16 @@ container yields to an own `__v_raw` key — readers of one address through the 
 two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 
-Send plain snapshots of editable Vue forms. For example, use `{ name: form.value.name, tags: [...form.value.tags] }`
-for a name and a list of text tags. The kernel freezes accepted event data recursively. Passing the live form
-or its underlying object can freeze the form and make nested fields unreadable.
+A Vue form holding plain data can be sent directly. For example, after
+`const form = ref({ name: 'b', tags: ['x'] })`, call `bound.send({ type: 'SAVE', v: form.value })`.
+Even if the event waits for another step, editing `form.value.tags` afterwards leaves the saved tags alone.
+The form remains writable. Sending the same value through `system.send` also captures its contents.
 
-While preparing an event, `Bound.send` replaces binding views with snapshots without calling getters or
-subscribing the sender to those views. If a proxy refuses inspection, the binding leaves that object for the
-kernel to validate and continues converting its siblings. This isolation covers the event walk. A synchronous
-subscriber that reads a Vue ref can still add a dependency to the effect that called `send`.
+`Bound.send` resolves displayed mirrors to their frozen snapshots during capture. It neither calls getters
+nor subscribes the sender to what it visits. A refusal takes the event's place in the queue. Only the walk
+is isolated from tracking. A synchronous subscriber can still add a dependency to the sending effect.
+A decorator that waits before forwarding the event owns that wait. Capture begins when it calls the runtime.
+A stand-in implementing its own `send` decides how to handle its argument.
 
 Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and
 `subscribe` identifies the system. Forward the original handle when decorating `send` so a click stays with
@@ -523,6 +525,7 @@ something not on it is a finding**, to be added here before the kernel is writte
 | The definitions, and how a name is resolved | Given once, when a state is started. Resolving a name must be pure |
 | Limits: steps allowed, the budget of one step, how many a state may keep, how deep asks may nest | Given once, when the configuration is made |
 | Rows | Read and written by handlers through the host's transaction. The kernel never sees them |
+| History at execution | The input privately carries the current version of this system’s snapshot history. The step gives its successor back to the host. |
 | The unit of that transaction | Given with the input, as `step(config, input, unit)`. The kernel runs each handler inside it, so the rows a failed handler wrote are undone with everything else it did |
 
 The last row was not on this list when the reference was begun. It is the finding the list asks for: a step that
@@ -532,7 +535,11 @@ that handler began.
 Two things follow from the rows being the store's.
 
 - **A step is a function of the configuration, the input and the snapshot it reads.** Run again on the same three it
-  gives the same result. That is what a replay after a write conflict would rest on.
+  gives the same result, including which values compare equal. A waiting event keeps its captured contents.
+  Immediately before the step runs, the host pairs it with the history after every intervening handover.
+  Replay takes that same version. A speculative branch cannot change its parent. A committed attempt keeps
+  successful captures even if one handler rolled back. A store abort, unknown result or loss discards the
+  attempted successor. Neither the gate nor a published configuration keeps a history checkpoint.
 - **The kernel cannot hold a handler to it.** A handler that reads a clock or draws a random number of its own is
   outside what the kernel can see. A step's scope gives it the time so that it has no need to.
 
@@ -637,11 +644,13 @@ Settled in it, each a claim in [claims.md](claims.md):
 - **A promise is no value a handler gives.** `answered(promise)` and `prepared(promise)` are refused as an `async`
   handler is. A promise is what `await` would wait for, an object whose `then` is a function: a field named `then`
   is data.
-- **What is frozen at its top is frozen through all the same**, data and inputs alike.
+- **An outside value with a frozen top is still checked through.** Only a kernel’s own snapshots pass straight in.
 - **What a handler is handed is frozen through**: an event, an ask's arguments, what work gave.
 - **A definition is checked for what it is called by** before it is started: work with no `work`, a hold with no
   `release`, a handler that is no function.
-- **Progress.** A batch of what work reported is one input. An answer's goes to its asker as an output and is no
+- **Progress.** The host takes a snapshot on each call. Set `p.n` to 1, 2 and 3 in turn and call
+  `progress(p)` each time. The asker sees 1, 2 and 3, even in one frame. Work can keep editing `p`.
+  A batch of what work reported is one input. An answer's goes to its asker as an output and is no
   step; a state's own work's runs the `progress` its `write` or `run` declares, once for each update, in one step.
   A handler of progress that drops the work ends the batch. Past the limit on steps, or once the work has settled
   or was dropped, it is ignored. Each update is a handler run and counts against the step's budget: a batch that
@@ -672,13 +681,39 @@ Settled in it, each a claim in [claims.md](claims.md):
   no limit at all. `create` throws for one that is not, so no step is halted before it ran a handler.
 - **A scope dies when its handler returns**, before the change the handler returned is made. An `initial`, an
   `args` or a `setup` the move calls cannot raise, tell, arm or refuse through a scope kept from the handler.
-- **What a handler returns is the kernel's.** The data of a change is frozen through when it is returned, whether
-  or not the change is made. Freezing has to come before anything reads the data, an `initial`, an `args`, a
-  `setup`, and any of those may refuse the change, so a refused change that left its values unfrozen would need
-  every value copied. This replaces "what it was handed stays unfrozen".
+- **The kernel owns the copy.** Capture happens when an input is handed over, work settles, a handler
+  returns a change or uses its scope to pass data. The source stays with its caller and remains editable.
+  The snapshot is frozen through before any handler sees it, even if the change is later discarded.
+  A start uses the defaults detached by `define`, even if their original source has since been revoked.
+  Table builders run before this handover. A computed destination (`get at()`) is executable too. It
+  runs once after the handler scope closes and the change data has been captured. A getter on `data`
+  or inside it is refused without being called.
+- **Compare snapshots with snapshots.** After `ADD(x)` the item in state is distinct from the outside `x`.
+  Compare a value read back from the state or use a domain identifier. A weak table keyed by `x` misses
+  when queried with its snapshot. Two distinct equal sources remain distinct. An owned value sent back
+  passes through by identity at any depth. A different kernel copies it.
+- **The same source can be handed over again.** Each system reuses its last snapshot of that source while
+  the snapshot is strongly reachable and the contents are unchanged. Weak membership alone gives no guarantee.
+  Shape, key order, enumerability, primitives by `Object.is` and child identities determine a match.
+  Editing a child replaces the path to that child and keeps the other branches. This applies to module
+  constants, including a default later returned by a handler. A detached definition keeps a private
+  identity for the original, so starting a second definition still recognises a shared default after
+  collection. While a source or such a definition lives, each live system can keep one latest snapshot,
+  even if that snapshot differs from the default.
+  A handler returning `answered(x, { data: { value: x } })` shares one snapshot in the answer and the
+  change. So does `prepared` for work and its change.
+- **Every successful capture counts.** A handler filtering by `!==` in `REMOVE(x)` removes an unchanged
+  item added by `ADD(x)`. Edit `x`, send `INSPECT(x)`, then restore it before `REMOVE(x)` and the item stays,
+  even when `INSPECT` stored nothing. If only another system saw the edit, removal succeeds. A refusal
+  anywhere in the graph also leaves the whole history unchanged, including children already visited.
+  [Both tables](plans/held-at-the-edge-execution.md#identity-outcomes) apply to direct and bound sends.
+- **A refusal waits its turn.** Send `{ type: 'SAVE', v: { bad: new Map() } }` during publication, then
+  replace `bad` with a string. The defect still names `event.v.bad` and `Map`. A good value edited to
+  become bad likewise arrives as first observed. A send from a proxy trap completes its own observation
+  before returning. Its position and the identities it receives follow the enclosing handover or step.
 - **What is plain.** A kernel keeps only plain data with no cycles: primitives (`null`, `undefined`, booleans, numbers,
   text, bigints, symbols), plain arrays (`Array.isArray` with `Array.prototype`), and plain objects (`Object.prototype`
-  or `Object.create(null)`). It reads into and freezes plain objects and arrays through every own key, text or symbol,
+  or `Object.create(null)`). It copies and freezes plain objects and arrays through every own key, text or symbol,
   listed or not, and calls no getter. Any getter, non-plain object or function (such as a `Map`, `Set`, `Date`, bytes,
   `Error`, `RegExp`, `Promise`, or class instance — including an `Array` subclass — from any realm), or cycle, at any
   depth, is refused with a message naming its path. A plain value reached twice without holding itself is kept as the
@@ -691,16 +726,15 @@ Settled in it, each a claim in [claims.md](claims.md):
   `{ name: 'Thrown', message }`. An acquire or a release gives the kernel
   nothing but whether it went well, so one that does not say it failed is taken to have gone well, whatever else it
   says or fails to say: that is the reading that leaks nothing, since what may be held is then released when its state
-  is left. What it could not read is a defect. A value is read whole before any of it is frozen, so what is not taken
-  is left as it was. An input's own fields are read once each, through no getter; an input that reads one through a
-  getter is a defect and nothing else. A value can be made to say a key is a field once and read it through a getter or
-  hide a non-plain child after; once frozen it cannot, so each key and prototype is looked at again as its value is
-  frozen, and a violation found then is refused. That value is left partly frozen, which only a value made to lie is. A
-  value is walked for plainness and frozen once when it first enters a kernel, and a value the kernel has already frozen
-  is skipped by that walk when it re-enters (with top-level structural checks such as `isRefusal` still running
-  identically in both kernels when returned at the top level of an answer); a Proxy that is honest until accepted and
-  frozen and throws later when a handler reads it is not caught at entry, and instead throws inside the handler, rolling
-  the handler back with a defect. At the door, the types refuse concrete non-plain kinds on string/number-keyed
+  is left. What it could not read is a defect.
+- **One observation per outside node per handover.** Inspect its prototype, then its own keys, then each
+  own descriptor in order, descending into a child as it is met. Keep symbols, hidden fields, `__proto__`,
+  array lengths and holes. A proxy can report indices or symbols in an order no plain object can reproduce.
+  Visit them as reported and store them in ordinary JavaScript key order. A trap can affect a field still
+  to be visited. The kernel never freezes the source or looks again for a lie visible only on a second read
+  or a write. No source proxy enters state. Sending the same outside list again costs a full inspection.
+  Sending a stored list back requires only an identity check.
+- **Type limits.** At the door, the types refuse concrete non-plain kinds on string/number-keyed
   properties up to depth 16 (depth 0 = declared root, depth 16 = 16 nested property/array hops; deeper positions,
   symbol-keyed properties, and unresolved type parameters are checked at run time). Under the required TypeScript 5.7+
   and `lib: es2022` floor (also required by source use of `Object.hasOwn`), strict identity refuses `Error` and
@@ -755,12 +789,12 @@ Settled in it, each a claim in [claims.md](claims.md):
   no definition makes `step` throw.
 - **`define` refuses what it cannot settle**: a table that is not a plain object, and one that reads a field through a
   getter, in its tables or anywhere in its data. A kernel starts only what `define` built, which `defined` tells; a
-  definition frozen by hand is refused.
+  definition frozen by hand is refused. Keep the value `define` returns. Its declarations and default data
+  are detached from the caller’s containers.
 - **What is no input is a defect.** One that is not a plain object, is of no kind, or does not say what its kind must
   (where an event goes and the event itself, a table whose `type` is text; which work settled; who asks) takes no step
   and gives back the configuration it was given. `step` does not throw for it. Work that ended without saying how has
-  failed. How something ended is frozen as it is read, so a value that hides a getter from the first look is found
-  while the kernel can still say the work ended: it failed.
+  failed. A refusal while capturing the outcome still ends the work as failed.
 - **An event is a table whose `type` is text**, and it is looked at once it is frozen, when it can no longer say of
   its type what is not so. An input whose event is none is a defect. A handler that raises or tells what is none has
   failed, as one that sets a timer for no time has: a trace that nothing handles `undefined` would hide the mistake.

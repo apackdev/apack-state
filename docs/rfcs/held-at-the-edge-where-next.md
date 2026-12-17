@@ -1,7 +1,8 @@
 # Held at the edge: where apack-state and the paper go next
 
-The owner adopted decisions 1 to 9 on 2026-12-10. Decision 10 is proposed in pull request 265, revised
-2026-12-17 after the [compatibility audit](../plans/row-18/audit.md). Merging it adopts decision 10 and opens row 18.
+The owner adopted decisions 1 to 9 on 2026-12-10.
+The merge of [pull request 265](https://github.com/spankyed/apack-state/pull/265) adopted decision 10
+after the [compatibility audit](../plans/row-18/audit.md).
 [Section 12](#12-what-was-decided) lists the decisions and what each costs.
 
 Everything under "Measured" was run for this document on `master` at `5e1a62d`, on Node 24.16.0.
@@ -657,7 +658,7 @@ in `runtime/index.ts`; `package/vue.ts`; and by a second reader `reference/index
 
 ### 5.8. A kernel holds only what it made
 
-**Decision 10, proposed.** A sender keeps the right to edit its form. A reader gets a frozen snapshot of what
+**Decision 10, adopted.** A sender keeps the right to edit its form. A reader gets a frozen snapshot of what
 the sender handed over. The same system reuses the latest snapshot while it remains strongly reachable
 and its source is unchanged. This also applies to defaults, work, progress and everything a handler gives back.
 
@@ -746,7 +747,7 @@ The original outside object and the stored snapshot are different. Compare a val
 identifier where one exists. A weak table keyed by the caller's object also misses. In apack, seven asks will
 read authority from their own trusted delivery and `RESET_APP` will become an ask. A plain event or an ask
 without its own delivery can see another request's scope. The [permission changes](../plans/row-18/identity.md)
-must be proved before apack migrates. Merging this proposal adopts decision 10 and lets row 18 start.
+must be proved before apack migrates.
 
 #### Where the history travels
 
@@ -783,11 +784,13 @@ same versions and restore the original one on replay. The
 [host audit](../plans/row-18/audit.md#how-long-the-host-holds-a-configuration) explains why durability bounds
 cannot limit the memory used by a history attached to every configuration.
 
-#### Cost and the open implementation question
+#### Cost and implementation choices
+
+[Row 18 measurements](../plans/row-18/measurements.md) give the implementation results for the design below.
 
 Every handoff of mutable outside data must inspect the whole reachable outside graph, even for the same
-10,000 rows sent repeatedly. Today's direct send can skip almost all that work after the first freeze.
-With the proposed rule **reuse can save allocation**. Checking an owned subtree still costs one identity
+10,000 rows sent repeatedly. On the baseline, direct sends skipped almost all that work after the first freeze.
+With the new rule **reuse can save allocation**. Checking an owned subtree still costs one identity
 lookup. Returning a kept list or touching an unrelated field must do no work proportional to its size.
 
 Aim for time linear in distinct outside nodes and their own keys and edges, with temporary space linear in the
@@ -1394,7 +1397,7 @@ Two that are merged, which reviews of this document asked about:
 
 ## 12. What was decided
 
-Decisions 1 to 9 were taken on 2026-12-10. Decision 10 awaits adoption. Decisions 2 and 4 to 7 are what the
+Decisions 1 to 9 were taken on 2026-12-10. Decision 10 was adopted in #265. Decisions 2 and 4 to 7 are what the
 four RFCs (pull requests 241 to 244) converged on the same day.
 A later review widened decision 4 after finding that refusing a cycle was not enough. Agents of one lineage
 wrote the four RFCs. Their agreement still needs independent review.
@@ -1438,7 +1441,7 @@ wrote the four RFCs. Their agreement still needs independent review.
    5.7](#57-a-click-reaches-the-state-it-was-shown-or-nothing) has the rule. It costs one optional field on two
    inputs, one reader and one claim, and changes the meaning of nothing that exists. Taken 2026-12-10, after the other
    eight.
-10. **Proposed. A kernel holds only what it made.** Capture a frozen snapshot or a refusal at handover. The
+10. **A kernel holds only what it made.** Capture a frozen snapshot or a refusal at handover. The
     source stays editable. Reuse the last snapshot of an unchanged source in this system while the snapshot is
     strongly reachable. History travels with the execution input so replay sees the same version. Outside data
     must be read in full each time. The stored value is distinct from its source.
@@ -1591,9 +1594,9 @@ step's prefix.
   nested 20,000 deep were accepted, and an object from another realm was refused. Repeat these in row 18.
 
 **Update, 2026-12-17.** The [row 18 audit](../plans/row-18/audit.md) separates observations on `4d5a51db`
-and apack `1b6afd41` from proposed behaviour. It supersedes the earlier counts for 5.8. No candidate
-implementation has been measured in a running kernel. Row 18 must verify replay and measure repeated handoffs
-and retained memory. apack must verify its request permissions through the real bus before it migrates.
+and apack `1b6afd41` from the adopted behaviour. It supersedes the earlier counts for 5.8.
+The [implementation report](../plans/row-18/measurements.md) covers replay, repeated handovers and retention
+on running systems. apack must verify its request permissions through the real bus before it migrates.
 
 ## Appendix A: the programs
 

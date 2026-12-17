@@ -11,7 +11,7 @@ Section numbers below are the RFC's. "Appendix A.n" is a program printed in it.
 
 - **Read first:** `CLAUDE.md`, the RFC sections the pull request names, and `docs/design.md` for the form touched.
 - **Target `master`.** Never touch `legacy`. Start after pull request 244 is merged.
-- **Decisions 1 to 9 are taken.** Merging pull request 265 adopts decision 10 and lets row 18 start.
+- **All ten decisions are taken.** Pull request 265 adopted decision 10.
   The [permission checks](row-18/identity.md#migration-checks) gate apack's migration.
 - **One pull request does one row of the table below.** If the work needs something a later row owns, stop and
   report. Do not widen the scope and do not add a form, an option or an export the row does not name.
@@ -973,6 +973,10 @@ wraps a `Kernel` gains `run` with it, `checks/differential/host.test.mjs` among 
 This is the next row after 17 and precedes the apack migration. It includes the Vue form fix. The paper and
 building the design of row 11 do not gate this row.
 
+The [implementation measurements](row-18/measurements.md) compare the two cache policies, the baseline and
+copying afresh. They include the one-field check, the cost of resending outside data and the memory kept
+by explicit replay checkpoints.
+
 ### Before writing code
 
 Read the [audit at 4d5a51db and apack 1b6afd41](row-18/audit.md). The implementation pull request must link
@@ -1079,7 +1083,7 @@ run the middle operation, restore `x.v` to 0 and send `REMOVE(x)`. INSPECT store
 | Capture reads x, then refuses a later sibling in the same graph | 0 | A remains current for x. The handler never runs. |
 | No handover of the edit, or only a different system sees it | 0 | This system still recognises A. |
 
-These are acceptance criteria for row 18. The current runtime freezes the source, so it cannot exercise the
+These are acceptance criteria for row 18. The baseline froze the source, so it could not exercise the
 edit sequence end to end. Cover all four paths and both kernels. For a refused graph also check a nested
 child independently. For the collection case force a cache miss deterministically in the test harness.
 

@@ -2,7 +2,7 @@
 
 At `4d5a51db` the audit found **20 checks of freezing on caller objects** and **four identity comparisons** to change.
 No exemplar needs to compare a stored value with an outside object. The cases below use the current code as the
-baseline. The proposed expectations are for row 18, still to be built.
+baseline. The new expectations apply to row 18.
 
 I checked the syntax trees of all 118 TypeScript and JavaScript files under `checks/`, `conformance/` and
 `exemplars/`, then followed the values through the tests. I checked fixture text separately. Below,

@@ -322,7 +322,7 @@ export const CLAIMS = [
   {
     id: 'data.owned',
     says: 'At handover the kernel takes an immutable snapshot or a refusal with its path and reason. Neither changes with the source, which stays the caller’s. Each system reuses the last snapshot of the same unchanged source while that snapshot remains strongly reachable. An edited node replaces the changed path and preserves unchanged children. Separate equal sources stay distinct. Every successful capture counts, even if discarded. A refusal changes no history. Owned values pass through by identity.',
-    from: 'held-at-the-edge RFC `5.8, decision 10',
+    from: 'held-at-the-edge RFC §5.8, decision 10',
     needs: { conformance: 1, package: 1 },
   },
   {
