@@ -156,12 +156,20 @@ It is `Kernel.gate` in the contract, with a configuration of its own:
   rule applies to successive loss reports and to a read of a commit that was previously confirmed.
   If a peer reports a loss while a step is being published, the host finishes that step and checks
   the retained prefix again before starting the next one. This also applies while closing. A dropped
-  step publishes no snapshot, successful reply or peer event.
+  step publishes no snapshot, successful reply or peer event. A read of an older snapshot still
+  depends on earlier steps of this host, including those already published. Another writer's
+  commit alone creates no such dependency.
 - **Confirmation and publication can differ.** Suppose the store confirmed commit 2, but a peer
   reports a loss to 0 while the first step is leaving. The diagnostic records confirmation through 2
   and publication through 1. The host replays the confirmation on the original gate with the number
   of steps that actually left. This keeps a later read waiting even if it shares a commit with that
-  first step. Replay runs no callbacks.
+  first step. Replay runs no callbacks. Each interruption accounts for newly published steps,
+  even if the next loss reports an equal or lower watermark. An ordinary repeated confirmation
+  releases nothing.
+- **A loss during close still ends the system once.** A watermark verified by `close()` counts as a
+  confirmation even before the watcher reports it. If the store later becomes unreadable, the host
+  keeps that confirmation. A second loss beyond the known commits can supersede the first without
+  another store read. It must still finish the interrupted shutdown and settle all pending asks.
 - **A loss is measured against the last step that left.** The gate keeps that beside what the store said. A stop
   below what the store said and not below any step that left is a stop. What the store says is durable after the
   gate closed lets nothing go, so losing it is no loss of what left.
@@ -247,6 +255,10 @@ host receipt for the exact step that handled a send.
 With a known runtime, a click names the run staged with the displayed snapshot. A step's `log` callback can
 run after the host has advanced to a replacement and before the binding has shown it. A click from
 that callback still names the earlier run, so the replacement ignores it.
+On first mount, a projected read may synchronously restart the state before the reader is installed.
+The binding checks the snapshot and run together and retries the projection once if either changed.
+If the projection changes that address again on the retry, mounting fails with an error naming the
+address. An unrelated state change does not trigger a retry.
 
 The binding finishes reading all provider projections before advancing any existing reader. A projection
 can inspect another binding or send a click without seeing a mixture of the old and new runs. The binding
@@ -260,6 +272,13 @@ Application keys such as `__v_skip` and `__v_isRef` keep their values. Vue reads
 decide whether to traverse a container. When a value would stop traversal, the binding tracks the
 container for that read so deep watchers still see sibling changes. An explicit read of the same
 flag can also subscribe to those changes. Other keys retain their individual dependencies.
+
+In a keyed `pending` or `armed` table every string is an application ID, including `__v_raw`,
+`__v_isReadonly` and `__v_isShallow`. A lookup returns `true` for an active ID and `undefined` for an
+absent one. The table rejects writes and tracks reads, but Vue's proxy helpers also read those names.
+Watch a key with a getter such as `() => bound.state.value.armed.byKey[id]`. To get a frozen table,
+take the snapshot first, for example `toRaw(bound.state.value).armed.byKey`. Calling `toRaw` on the
+table itself can return the live view or the value of the ID named `__v_raw`.
 
 A reader that switches addresses remembers the last run shown at each address until its scope ends. This costs
 one map entry per distinct address seen. Forgetting a previously displayed run could send a stale click to its
@@ -446,7 +465,13 @@ allows one final correction after queued redirects settle. An ignored event, `ta
 still stops that correction.
 
 A later state change published alongside a delayed route event gets its own navigation and recovery.
-For example, if a new page is blocked, sync reapplies the visible route and lets the state normalize it.
+When another navigation is in a guard, the route event's own normalization or rollback waits for that
+guard. An independent move to a different projected state takes precedence, whether it was confirmed
+in the same batch or later. For example, after a click to `/d` starts saving, a guard can start waiting
+on `/guard`. If the save finishes and the user opens `x`, sync navigates to `/x` without waiting for
+the older guard. Editing an unrelated field leaves the guard in control.
+
+If the new page is blocked, sync reapplies the visible route and lets the state normalize it.
 If a synchronous subscriber keeps moving state away from the route and each move is blocked, sync stops
 after four route sends. State and URL can then differ. If the subscriber stops after up to three moves,
 the stable state can still normalize the URL. A redirect from that normalization can require a fifth
