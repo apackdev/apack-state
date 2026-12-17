@@ -85,10 +85,59 @@ for (const kernel of [reference, core]) {
     assert.equal(late.defaults(a.data.x).v, 0)
     assert.equal(late.take(x), seen)
   })
+  test(name + ' a checkpoint taken in a speculative attempt survives a later abort', () => {
+    const h = new History(kernel)
+    const x = { n: 0 }
+    const first = h.take(x)
+    h.begin()
+    x.n++
+    const inside = h.take(x)
+    const checkpoint = h.fork()
+    x.n++
+    h.take(x)
+    h.finish(false)
+    x.n = 0
+    assert.equal(h.take(x), first)
+    x.n = 1
+    assert.equal(checkpoint.take(x), inside)
+  })
+
+  test(name + ' new definitions keep an owned default even through nested lists', () => {
+    const history = new History(kernel)
+    const x = history.take({ n: 1 })
+    const def = define({ data: { x, child: { list: [x] } } })
+    for (const reader of [kernel, kernel === core ? reference : core]) {
+      const h = new History(reader)
+      const cfg = execute(h, reader, reader.create(), { kind: 'start', at: 1, ref: 's', state: def }).config
+      const data = reader.read(cfg, 's').data
+      assert.equal(data.x, data.child.list[0])
+      assert.equal(data.x, h.take(x))
+      assert.equal(data.x === x, reader === kernel)
+    }
+  })
+
+  test(name + ' a lost intermediate copy cannot resurrect an earlier version at any depth', () => {
+    const h = new History(kernel)
+    const child = { n: 0 }
+    const parent = { child }
+    const first = h.take(parent)
+    child.n++
+    h.take(parent)
+    // Force the miss a weak last-snapshot cache could see without relying on a particular GC schedule.
+    h.version.table.delete(parent)
+    h.version.table.delete(child)
+    child.n--
+    const restored = h.take(parent)
+    assert.notEqual(first, restored)
+    assert.notEqual(first.child, restored.child)
+    assert.equal(restored, h.take(parent))
+  })
+
   test(name + ' identity depends on symbols, hidden fields, holes, prototype, key order and Object.is', () => {
     const h = new History(kernel)
     const sym = Symbol('key')
-    const list = new Array(4)
+    const list = []
+    list.length = 4
     const source = Object.create(null)
     Object.defineProperty(source, '__proto__', { value: list, enumerable: true })
     Object.defineProperty(source, sym, { value: NaN, enumerable: false, configurable: true })

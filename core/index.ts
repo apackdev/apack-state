@@ -441,7 +441,7 @@ interface Working {
   readonly refusing: boolean
   readonly out: Output[]
   /** Cached `event.type` for each `send` output pushed in this step, read once when `tell` accepted it. */
-  readonly sendNames: Map<Output, string>
+  sendNames?: Map<Output, string>
   /**
    * What the step began and then ended itself, by id: work it launched, timers it set and holds it began to acquire.
    * Neither the beginning nor the end of any of it is sent, so nothing runs for it.
@@ -482,12 +482,12 @@ interface Working {
   /** What the handler running asked of calls, done once it has returned. */
   readonly calling: Calling[]
   /** The reads this step ended to ask again, each as its declaration's place and key: they do not wait. */
-  readonly again: Set<string>
+  again?: Set<string>
   /**
    * The names whose calls, loads or timers may show other than before the step, by address, each `p` or `a` and the
    * name. What a reader is given is made anew for these alone, as the step ends.
    */
-  readonly flight: Map<string, Set<string>>
+  flight?: Map<string, Set<string>>
   /** The handler running now, where one is. */
   doing: Cause | undefined
   /** Where in `handled` each handler of this step is, by its count. */
@@ -1270,8 +1270,10 @@ const make = (w: Working, ref: string, { at, give }: Taken): void => {
 
 /** Notes that what a reader is shown of one name of a running state may have changed: `p` or `a`, and the name. */
 const touch = (w: Working, ref: string, named: string): void => {
-  let names = w.flight.get(ref)
-  if (names === undefined) w.flight.set(ref, (names = new Set()))
+  let names = w.flight?.get(ref)
+  if (names === undefined) {
+    ;(w.flight ??= new Map()).set(ref, (names = new Set()))
+  }
   names.add(named)
 }
 
@@ -1564,13 +1566,13 @@ const LEAVING: Purpose = Object.freeze({ leaving: true })
 
 /**
  * Runs `body`, a handler, with a scope for the state at `depth`, and ends the scope when it returns: before the
- * change it returned is made, so nothing the move calls can use it. `answering` is the scope an answerer is given.
+ * change it returned is made, so nothing the move calls can use it. Only an answerer builds the extra scope.
  */
 function within<T>(
   w: Working,
   ref: string,
   depth: number,
-  body: (scope: StepScope, answering: AnswerScope) => T,
+  body: (scope: StepScope, answering: () => AnswerScope) => T,
   purpose: Purpose = NO_PURPOSE,
 ): T {
   const r = current(w, ref)
@@ -1694,7 +1696,7 @@ function within<T>(
       if (target === undefined) throw new Error(`${where}: what it told is neither an address, a peer nor a root`)
       if ('peer' in target) {
         const out: Output = { kind: 'send', peer: target.peer, event: captured }
-        w.sendNames.set(out, type)
+        ;(w.sendNames ??= new Map()).set(out, type)
         w.out.push(out)
         return
       }
@@ -1771,7 +1773,7 @@ function within<T>(
       w.reloads.push({ place: declaredAs('loads', name), key })
     }),
   }
-  const answering: AnswerScope = {
+  const answering = (): AnswerScope => ({
     ...scope,
     refuse: (kind: string, message: string, data?: Data) => {
       alive()
@@ -1786,7 +1788,7 @@ function within<T>(
         throw new Error(`${where}: what it forwards to is neither an address, a peer nor a root`)
       return forwarding(target, asked.name, asked.args)
     }),
-  }
+  })
   try {
     const made = body(scope, answering)
     if (broke !== undefined) throw broke.error
@@ -1911,7 +1913,7 @@ const run = (
       ran = true
       try {
         body()
-        dispatch(w, saved.calling)
+        if (w.calling.length > saved.calling) dispatch(w, saved.calling)
       } catch (error) {
         threw = true
         thrown.error = error
@@ -2227,7 +2229,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
         ended.outcome = conclude(
           w,
           r.ref,
-          within(w, r.ref, depth, (_scope, answering) => answerer(item.args, answering), purpose),
+          within(w, r.ref, depth, (_scope, answering) => answerer(item.args, answering()), purpose),
           asked,
         )
         return
@@ -2235,7 +2237,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
       let input = item.args
       const prepare = answerer.prepare
       if (prepare !== undefined) {
-        const made = within(w, r.ref, depth, (_scope, answering) => prepare(item.args, answering), purpose)
+        const made = within(w, r.ref, depth, (_scope, answering) => prepare(item.args, answering()), purpose)
         if (isRefusal(made) || isAnswered(made)) {
           ended.outcome = conclude(w, r.ref, made, asked)
           return
@@ -2387,7 +2389,7 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
           void (ended.outcome = conclude(
             w,
             r.ref,
-            within(w, r.ref, work.depth, (_scope, answering) => then(answering), { asked }),
+            within(w, r.ref, work.depth, (_scope, answering) => then(answering()), { asked }),
             asked,
           )),
         (error) => {
@@ -3057,7 +3059,7 @@ const begin = (w: Working, d: Decl, item: Wanted): void => {
   }
   const every = pollOf(declaration.declared as Loads)
   // One that waits before its first read is read when its timer expires, unless this step asks it again
-  if (every?.after === true && !w.again.has(againOf(d.place, key))) poll(w, d, key, every.ms)
+  if (every?.after === true && !w.again?.has(againOf(d.place, key))) poll(w, d, key, every.ms)
   else queue(w, d.ref, d.depth, 'load', declaration.name, { id, key, input: undefined, given: args })
   live(id, undefined)
 }
@@ -3144,7 +3146,7 @@ const reconcile = (w: Working, phase: 'begin' | 'again' | 'end'): boolean => {
         if (id === undefined || id > w.since) continue
         const live = must(get(d.live, id))
         if (waitsForSlot(w, d, live)) continue
-        w.again.add(againOf(place, live.key))
+        ;(w.again ??= new Set()).add(againOf(place, live.key))
         end(w, d, live)
         endedAny = true
         did = true
@@ -3230,7 +3232,9 @@ const reconcile = (w: Working, phase: 'begin' | 'again' | 'end'): boolean => {
           refuseCircle(w, d, live, must(want).args)
           continue
         }
-        if (phase === 'again') w.again.add(againOf(place, live.key))
+        if (phase === 'again') {
+          ;(w.again ??= new Set()).add(againOf(place, live.key))
+        }
         end(w, d, live)
         did = true
       }
@@ -3422,7 +3426,7 @@ const shown = (r: Running, names: ReadonlySet<string>): Value => {
 
 /** What a reader is given of a state in the middle of a step: what has been set or taken back so far shows, as its data does. */
 const valueNow = (w: Working, r: Running): Value => {
-  const names = w.flight.get(r.ref)
+  const names = w.flight?.get(r.ref)
   return names === undefined ? r.value : shown(r, names)
 }
 
@@ -3433,6 +3437,7 @@ const valueNow = (w: Working, r: Running): Value => {
  */
 const refresh = (w: Working, before: Cfg): Map<string, { readonly pending: boolean; readonly armed: boolean }> => {
   const flown = new Map<string, { readonly pending: boolean; readonly armed: boolean }>()
+  if (!w.flight) return flown
   for (const [ref, names] of w.flight) {
     const r = get(w.s.running, ref)
     let value = r?.value
@@ -3486,7 +3491,7 @@ const finish = (w: Working, before: Config): Stepped => {
   for (const { ref, fields, moved } of w.changes) {
     const so = changed[ref]
     changed[ref] = {
-      fields: [...new Set([...(so?.fields ?? []), ...fields])].sort(),
+      fields: !so && !moved && fields.length <= 1 ? fields : [...new Set([...(so?.fields ?? []), ...fields])].sort(),
       moved: moved || (so?.moved ?? false),
       at: get(w.s.running, ref)?.value.at,
       pending: flown.get(ref)?.pending ?? false,
@@ -3494,10 +3499,11 @@ const finish = (w: Working, before: Config): Stepped => {
     }
   }
   // Then the states whose calls, loads or timers alone changed, by address
-  for (const ref of [...flown.keys()].sort()) {
-    const { pending, armed } = must(flown.get(ref))
-    changed[ref] ??= { fields: [], moved: false, at: get(w.s.running, ref)?.value.at, pending, armed }
-  }
+  if (flown.size)
+    for (const ref of [...flown.keys()].sort()) {
+      const { pending, armed } = must(flown.get(ref))
+      changed[ref] ??= { fields: [], moved: false, at: get(w.s.running, ref)?.value.at, pending, armed }
+    }
   const refs = Object.keys(changed)
 
   const outputs: Output[] = refs.length === 0 ? [...w.out] : [{ kind: 'publish', changed: refs }, ...w.out]
@@ -3505,7 +3511,7 @@ const finish = (w: Working, before: Config): Stepped => {
   const sent: Sent[] = []
   for (const output of outputs) {
     left[output.kind] = (left[output.kind] ?? 0) + 1
-    if (output.kind === 'send') sent.push({ kind: 'send', to: output.peer, name: must(w.sendNames.get(output)) })
+    if (output.kind === 'send') sent.push({ kind: 'send', to: output.peer, name: must(w.sendNames?.get(output)) })
     else if (output.kind === 'answer')
       sent.push({ kind: 'answer', to: output.to, outcome: output.outcome.ok ? 'ok' : output.outcome.failure.kind })
   }
@@ -3709,7 +3715,6 @@ const advance = (
     number: cfg.steps + 1,
     refusing: cfg.steps >= cfg.limits.steps,
     out: [],
-    sendNames: new Map(),
     withdrawn: [],
     back: [],
     head: 0,
@@ -3727,8 +3732,6 @@ const advance = (
     begun: cfg,
     finished: [],
     calling: [],
-    again: new Set(),
-    flight: new Map(),
     doing: undefined,
     places: [],
     hearing: undefined,
@@ -3757,7 +3760,10 @@ const advance = (
     if (input.kind === 'event' || input.kind === 'reported') {
       if (input.kind === 'event' && input.origin !== undefined)
         Object.assign(input, history.take({ event: input.event, origin: input.origin }))
-      else Object.assign(input, { event: history.take(input.event, 'event') })
+      else {
+        const arrived: { event: AnyEvent } = input
+        arrived.event = history.take(input.event, 'event')
+      }
       eventType = eventOf(input.event).type
     }
     if (input.kind === 'ask') {
@@ -3836,6 +3842,8 @@ const advance = (
     // What follows from data is begun and ended by a step. An input that took none begins nothing, what a halted
     // step left owed included: that waits for the next step.
     if (w.halted || w.refusing || w.handled.length === 0) break
+    // No declaration needs to be checked, and no handler asked for another read.
+    if (!w.s.dirty.size && !w.reloads.length) break
     if (reconcile(w, 'begin') || reconcile(w, 'again') || reconcile(w, 'end')) continue
     // Every declaration that was looked at is as its data asks, unless a reload in `again` left an unbegun key
     w.s.dirty = w.deferredDirty ?? empty()

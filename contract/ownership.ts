@@ -58,10 +58,33 @@ export class Sample {
 }
 
 export type Reader = (value: object, root: string, adapter?: Adapter) => Sample[]
-const owners = new WeakMap<Reader, WeakSet<object>>()
-export const owned = (reader: Reader): WeakSet<object> => {
+// A private field identifies only containers built by this reader. It creates no own key,
+// changes no prototype and cannot be read through a proxy or inherited by a different object.
+// The derived constructor installs it on the new plain container returned by the base.
+class Container {
+  constructor(value: object) {
+    return value
+  }
+}
+interface Marks {
+  has(value: object): boolean
+  add(value: object): void
+}
+const brand = (): Marks =>
+  class OwnedCopy extends Container {
+    // oxlint-disable-next-line no-unused-private-class-members -- the presence check below is the only read
+    #made = true
+    static has(value: object): boolean {
+      return #made in value
+    }
+    static add(value: object): void {
+      if (!(#made in value)) new OwnedCopy(value)
+    }
+  }
+const owners = new WeakMap<Reader, Marks>()
+export const owned = (reader: Reader): Marks => {
   let set = owners.get(reader)
-  if (!set) owners.set(reader, (set = new WeakSet()))
+  if (!set) owners.set(reader, (set = brand()))
   return set
 }
 declare const OWNER: unique symbol
@@ -230,7 +253,7 @@ function materialize(node: Sample, previous: object | undefined): object {
       Object.is((previous as Record<PropertyKey, unknown>)[key], value)
     )
       return previous!
-    return Object.freeze({ [key]: value })
+    return key === 'type' ? { type: value } : { [key]: value }
   }
   // For a dense, ordinary array, fields is already a detached array in index order
   // with one extra entry for length. Sparse or unusual arrays take the descriptor path.
@@ -260,31 +283,43 @@ function materialize(node: Sample, previous: object | undefined): object {
   if (same) return previous!
   if (dense) {
     fields.length = node.length
-    return Object.freeze(fields)
+    return fields
   }
   if (prototype === Object.prototype && !hidden && keys.length === 2)
-    return Object.freeze({ [keys[0]!]: fields[0], [keys[1]!]: fields[1] })
+    return { [keys[0]!]: fields[0], [keys[1]!]: fields[1] }
   const copy = prototype === Array.prototype ? [] : Object.create(prototype)
   for (let i = 0; i < fields.length; i++) {
     const key = keys[i]!
     if (prototype === Array.prototype && key === 'length') copy.length = node.length
     else Object.defineProperty(copy, key, { enumerable: !hidden?.has(i), value: fields[i] })
   }
-  return Object.freeze(copy)
+  return copy
 }
 
 type Run = (history: History, config: Config, input: Input, unit?: Unit, handed?: boolean) => Stepped
+type Validate = (fields: Readonly<Record<string, unknown>>) => string | undefined
 const kernels = new WeakMap<Kernel['step'], Run>()
 const readers = new WeakMap<Kernel['step'] | Kernel['create'], Reader>()
+const validators = new WeakMap<Kernel['step'] | Kernel['create'], Validate>()
 const versions = new WeakMap<Input, History>()
+
+// A raw host input must pass the selected kernel's envelope check before its payload
+// contributes to history. The fields here have already been collected by the host.
+export function validateEnvelope(kernel: Kernel, fields: Readonly<Record<string, unknown>>): string | undefined {
+  const validate = validators.get(kernel.step) ?? validators.get(kernel.create)
+  if (!validate) throw new Error('the kernel has no input validation')
+  return validate(fields)
+}
 
 // The wrapper keeps the private input off the public Kernel interface and off logs and receipts.
 // Instrumented kernels can wrap the call without having to know about the history.
-export function stepping(reader: Reader, run: Run, create: Kernel['create']): Kernel['step'] {
+export function stepping(reader: Reader, run: Run, create: Kernel['create'], validate: Validate): Kernel['step'] {
   const step: Kernel['step'] = (config, input, unit) =>
     run(versions.get(input) ?? new History(reader), config, input, unit)
   readers.set(step, reader)
   readers.set(create, reader)
+  validators.set(step, validate)
+  validators.set(create, validate)
   kernels.set(step, run)
   return step
 }
@@ -313,7 +348,7 @@ type Resolve<T> = (history: History) => T
 export class History {
   private version: Version
   private readonly reader: Reader
-  private readonly ours: WeakSet<object>
+  private readonly ours: Marks
 
   constructor(kernel: Kernel | Reader, version?: Version) {
     const reader = typeof kernel === 'function' ? kernel : (readers.get(kernel.step) ?? readers.get(kernel.create))
@@ -324,6 +359,15 @@ export class History {
   }
 
   fork(): History {
+    // A first checkpoint inside an attempt makes its provisional changes replayable too.
+    // Move them onto the edge from the parent so abort can rewind without changing the fork.
+    if (!this.version.branched && this.attempt?.length) {
+      const head = { table: current(this.version) }
+      this.version.branched = true
+      turn(this.version, head, this.attempt)
+      this.version = head
+      this.attempt = []
+    }
     this.version.branched = true
     return new History(this.reader, this.version)
   }
@@ -348,9 +392,6 @@ export class History {
     }
     this.attempt = undefined
     this.start = undefined
-  }
-  adopt(next: History): void {
-    this.version = next.version
   }
   own<T extends object>(value: T): Owned<T> {
     return own(this.reader, value)
@@ -401,10 +442,13 @@ export class History {
       const before = entry?.value
       const detached = defaults && source !== node.source ? table.get(node.source) : undefined
       const cached = detached?.value
-      const copy = cached ?? materialize(node, before)
+      // A definition built from a read already has a snapshot for this kernel. Its detached
+      // data remains usable when the original is gone or belongs to another kernel.
+      const copy = cached ?? (defaults && this.ours.has(source) ? source : materialize(node, before))
       node.value = copy
       if (copy !== before && !cached) {
         this.ours.add(copy)
+        Object.freeze(copy)
         // Starting a state never replaces a more recent observation with an old default.
         if (!defaults || !entry?.value) put(table, source, entry, copy, log)
       }
