@@ -672,6 +672,7 @@ function detach<D extends Def>(def: D): D {
   // descriptors until we know whether the hidden and symbol keys belong to data too.
   const declarations = new Map<object, Declaration>()
   const stack: Declaration[] = []
+  const activeData = new Set<object>()
   function location(): string {
     const path = pathOf(stack)
     if (path === 'data') return "the definition's data"
@@ -680,13 +681,16 @@ function detach<D extends Def>(def: D): D {
     return path ? 'the definition at ' + path : 'the definition'
   }
   function visit(value: unknown, data = false): unknown {
+    if (data && typeof value === 'function') throw new TypeError(location() + ' is not plain data (function)')
     if (typeof value !== 'object' || value === null || defined(value) || detachedDefaults.has(value)) return value
+    if (data && activeData.has(value)) throw new TypeError(location() + ' holds itself, so it is not plain data')
     const prior = copies.get(value)
     if (prior) {
       const table = data ? declarations.get(value) : undefined
       if (table) {
         if (!table.finished) throw new TypeError(location() + ' holds itself, so it is not plain data')
         declarations.delete(value)
+        activeData.add(value)
         stack.push({ ...table, next: 0, data: true })
       }
       return prior
@@ -719,7 +723,8 @@ function detach<D extends Def>(def: D): D {
       data: data || array,
       ...(data || array ? {} : { fields: [] }),
     }
-    if (!frame.data) declarations.set(value, frame)
+    if (frame.data) activeData.add(value)
+    else declarations.set(value, frame)
     stack.push(frame)
     return copy
   }
@@ -734,8 +739,10 @@ function detach<D extends Def>(def: D): D {
           throw new TypeError(location() + ' has an array length that does not cover its own indices')
         frame.copy['length'] = frame.length
       }
-      if (frame.data) Object.freeze(frame.copy)
-      else frame.finished = true
+      if (frame.data) {
+        activeData.delete(frame.value)
+        Object.freeze(frame.copy)
+      } else frame.finished = true
       continue
     }
     const key = frame.keys[frame.next++]!
