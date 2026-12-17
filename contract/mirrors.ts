@@ -1,6 +1,6 @@
 // A wrapper can reach the same system through either send method. Both must
 // identify the same mirror and compare the same fields at handover.
-import type { Adapter } from '../contract/ownership.ts'
+import type { Adapter } from './ownership.ts'
 
 // A component can hand its mirror to a binding from another installation. Share
 // discovery, without retaining mirrors or exposing a marker on ordinary data.

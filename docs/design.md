@@ -243,8 +243,11 @@ key list in the same order, enumerability and resolved values allow reuse of the
 A transparent proxy and Vue's `readonly()` can follow the mirror as it changes. Once a wrapper supplies
 a different view, that system tracks the wrapper as an ordinary source, even if the two views later
 agree. A constant projection keeps its identity when only the displayed data changes. Direct sends,
-bound sends, ask arguments, progress and work results use the same history. A wrapper that hides the
-mirror descriptor starts its own history, since the host cannot verify that it forwards the mirror.
+bound sends, ask arguments, progress, work results and handler results use the same lookup and history.
+That includes a mirror returned directly as an answer or as input to work, and one nested in a draft.
+When a handler observes a projection that differs from the mirror, changing it back later cannot restore
+the earlier identity. A wrapper that hides the mirror descriptor starts its own history, since the host
+cannot verify that it forwards the mirror.
 Aborting a step or replaying another branch restores both the snapshot and how the wrapper was treated.
 
 Compatible package installations in the same realm share target checks and route receipts. Each
@@ -706,6 +709,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   returns a change or uses its scope to pass data. The source stays with its caller and remains editable.
   The snapshot is frozen through before any handler sees it, even if the change is later discarded.
   A start uses the defaults detached by `define`, even if their original source has since been revoked.
+  A definition used as data must itself be plain. An executable field there fails immediately, before
+  any later sibling is inspected. A valid definition used both as data and as a child stays startable.
   Only the defaults used on entry are resolved. Shared subtrees are visited once in that history.
   Sending a detached definition field as an ordinary event does not resolve the original source's default.
   The built-in scheduler captures a synchronous work result before a queued progress listener can
@@ -734,8 +739,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   Spreading `answered` or `prepared` preserves the meaning of the result. A helper returned directly from
   ask arguments, work or stored data still supplies its payload and change. A helper nested inside an
   answer payload remains data. Forwarding proxies can wrap either helper or a declared refusal.
-  Control fields must be own data properties. A malformed helper
-  fails the ask before any change is applied.
+  A helper's control fields must be own data properties. A malformed helper fails the ask before any
+  change is applied. The change itself can supply inherited fields. Inspection runs with the handler
+  scope closed. Only the draft body can use that scope again.
 - **Every successful capture counts.** A handler filtering by `!==` in `REMOVE(x)` removes an unchanged
   item added by `ADD(x)`. Edit `x`, send `INSPECT(x)`, then restore it before `REMOVE(x)` and the item stays,
   even when `INSPECT` stored nothing. If only another system saw the edit, removal succeeds. A refusal
@@ -762,7 +768,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   says or fails to say: that is the reading that leaks nothing, since what may be held is then released when its state
   is left. What it could not read is a defect.
 - **One observation per outside node per handover.** Inspect its prototype, then its own keys, then each
-  own descriptor in order, descending into a child as it is met. Keep symbols, hidden fields, `__proto__`,
+  own descriptor in order, descending into a child as it is met. A compound result is one handover.
+  For example, in `answered({ saved: change }, change)`, the answer and the state use the same reading
+  of `change.data`. The same applies to `prepared(change, change)`. The data walk reuses descriptors
+  already inspected as controls, including fields found on a prototype. Keep symbols, hidden fields, `__proto__`,
   array lengths and holes. A proxy can report indices or symbols in an order no plain object can reproduce.
   Visit them as reported and store them in ordinary JavaScript key order. A trap can affect a field still
   to be visited. The kernel never freezes the source or looks again for a lie visible only on a second read

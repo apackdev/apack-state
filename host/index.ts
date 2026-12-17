@@ -25,7 +25,7 @@ import { targetOf } from '../contract/index.ts'
 import type { Adapter } from '../contract/ownership.ts'
 import { returning } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
-import { mirrors } from './mirrors.ts'
+import { mirrors } from '../contract/mirrors.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
 
 /** An input without its time, which the host reads from its clock. */

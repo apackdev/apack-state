@@ -3,7 +3,7 @@
 import type { Config, Input, Kernel, Stepped, Unit } from '../contract/index.ts'
 import { type Adapter, execute, History, invalidEnvelope, refused, validateEnvelope } from '../contract/ownership.ts'
 import type { Body, Landed } from './index.ts'
-import { mirrors } from './mirrors.ts'
+import { mirrors } from '../contract/mirrors.ts'
 
 type Resolve = (history: History) => void
 

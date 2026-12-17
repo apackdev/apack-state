@@ -1,13 +1,55 @@
 // Private protocol between the host and a kernel. No mark, version or lookup table is part of a public value.
 import type { Config, Input, Kernel, Stepped, Unit, Value } from './index.ts'
+import { mirrors } from './mirrors.ts'
 
 type Keys = (string | symbol)[]
+export type Enumeration = Keys | { via: object; keys: Keys }
+// A result can contain its own change envelope at any depth. Retain the
+// observations on this handover only, including absent descriptors.
+export interface Header {
+  source: object
+  proto: object | null
+  enumeration: Enumeration | undefined
+  fields?: (PropertyDescriptor | undefined)[]
+  partial?: Map<PropertyKey, PropertyDescriptor | undefined>
+  inherited?: Map<object, Header>
+}
 export interface Adapter {
-  head?: { source: object; proto: object | null; keys: Keys | undefined }
-  keys?(value: object): Keys | { via: object; keys: Keys }
+  header?(value: object): Header | undefined
+  keys?(value: object): Enumeration
   resolve(value: object): object
   untracked<T>(run: () => T): T
 }
+
+// The returned value and the change (including any inherited controls)
+// can already be partly inspected. Share that work and both resolvers.
+export class Handover implements Adapter {
+  readonly result: Header | undefined
+  readonly envelope: Header | undefined
+  readonly drafts: Adapter | undefined
+  constructor(result?: Header, change?: Header, drafts?: Adapter) {
+    this.result = result
+    this.envelope = change
+    this.drafts = drafts
+  }
+  header(value: object): Header | undefined {
+    if (this.envelope?.source === value) return this.envelope
+    if (this.result?.source === value) return this.result
+    return this.envelope?.inherited?.get(value)
+  }
+  resolve(value: object): object {
+    const resolved = this.drafts?.resolve(value) ?? value
+    return mirrors.direct?.resolve(resolved) ?? resolved
+  }
+  keys(value: object): Enumeration {
+    return enumerate(value)
+  }
+  untracked<T>(read: () => T): T {
+    return read()
+  }
+}
+
+export const enumerate = (source: object): Enumeration => mirrors.direct?.keys?.(source) ?? Reflect.ownKeys(source)
 
 export class CaptureError extends Error {
   partial?: Readonly<Fields>
@@ -31,6 +73,8 @@ export class Sample {
   count = 0
   hidden: Set<number> | undefined = undefined
   declare candidate?: object
+  declare partial?: Map<PropertyKey, PropertyDescriptor | undefined>
+  declare saved?: (PropertyDescriptor | undefined)[]
   value?: object
   next = 0
   length = -1
@@ -42,6 +86,11 @@ export class Sample {
     this.keys = keys
     // oxlint-disable-next-line unicorn/no-new-array -- reserve one slot per key without visiting it twice
     this.fields = new Array<unknown>(keys.length)
+  }
+  descriptor(key: string | symbol): PropertyDescriptor | undefined {
+    if (this.saved) return this.saved[this.next - 1]
+    if (this.partial?.has(key)) return this.partial.get(key)
+    return Reflect.getOwnPropertyDescriptor(this.source, key)
   }
   add(key: string | symbol, value: unknown, enumerable: boolean): void {
     if (!enumerable) (this.hidden ??= new Set()).add(this.count)
@@ -71,16 +120,20 @@ export class Sample {
 
 // Resolving a wrapper never lets an adapter declare an arbitrary object to be owned.
 // A different kernel still inspects the fields. This reader can reuse its own snapshot.
-export function inspect(reader: Reader, value: object, prototype: object | null, adapter?: Adapter): Sample {
-  const found =
-    (adapter?.head?.source === value ? adapter.head.keys : undefined) ??
-    adapter?.keys?.(value) ??
-    Reflect.ownKeys(value)
-  if (Array.isArray(found)) return new Sample(value, prototype, found)
-  // An outer proxy can filter keys or project different values while still forwarding
-  // the mirror descriptor. Its own observations must agree before reusing the snapshot.
-  const sample = new Sample(value, prototype, found.keys)
-  if (owned(reader).has(found.via)) sample.candidate = found.via
+export function inspect(
+  reader: Reader,
+  value: object,
+  prototype: object | null,
+  adapter?: Adapter,
+  header?: Header,
+): Sample {
+  const found = header?.enumeration ?? adapter?.keys?.(value) ?? Reflect.ownKeys(value)
+  const keys = Array.isArray(found) ? found : found.keys
+  // The reader compacts missing fields in place. Leave any earlier inspection intact.
+  const sample = new Sample(value, prototype, header?.fields ? keys.slice() : keys)
+  if (header?.fields) sample.saved = header.fields
+  else if (header?.partial) sample.partial = header.partial
+  if (!Array.isArray(found) && owned(reader).has(found.via)) sample.candidate = found.via
   return sample
 }
 
@@ -568,7 +621,7 @@ export class History {
   }
 
   take<T>(value: T, root?: string, adapter?: Adapter): Captured<T>
-  take<T>(value: T, root = '', adapter?: Adapter): T {
+  take<T>(value: T, root = '', adapter: Adapter | undefined = mirrors.direct): T {
     if (typeof value === 'function') throw invalid(root, [], 'is not plain data (function)')
     if (typeof value !== 'object' || value === null || this.ours.has(value)) return value
     const source = adapter ? adapter.resolve(value) : value

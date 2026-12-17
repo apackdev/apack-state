@@ -706,7 +706,13 @@ function detach<D extends Def>(def: D): D {
   function visit(value: unknown, position: Position): unknown {
     const data = position === 'data'
     if (data && typeof value === 'function') throw new TypeError(location() + ' is not plain data (function)')
-    if (typeof value !== 'object' || value === null || defined(value) || detachedDefaults.has(value)) return value
+    // A built declaration may contain executable handlers. In a data position
+    // validate it before proceeding to the next sibling, like any other value.
+    if (typeof value !== 'object' || value === null || detachedDefaults.has(value)) return value
+    if (defined(value)) {
+      if (data) checkPlainData(value, location(), false, true)
+      return value
+    }
     if (data && activeData.has(value)) throw new TypeError(location() + ' holds itself, so it is not plain data')
     const prior = copies.get(value)
     if (prior) {
@@ -821,11 +827,15 @@ function detach<D extends Def>(def: D): D {
 }
 
 /** The detached graph is inert. Only the data positions forbid cycles and executable entries. */
-const checkPlainData = (value: unknown, what: string, names = false): void => {
+const checkPlainData = (value: unknown, what: string, names = false, nested = false): void => {
   if (typeof value === 'function') throw new TypeError(what + ' is not plain data (function)')
   if (typeof value !== 'object' || value === null) return
   if (Array.isArray(value) && names) readNames(value, what)
   if (detachedDefaults.has(value)) return
+  const where = () => {
+    const path = pathOf(open)
+    return what + (nested ? (path.startsWith('[') ? '' : '.') : ' at ') + path
+  }
   const active = new Set<object>([value])
   const done = new Set<object>()
   const open: PlainFrame[] = [{ value, array: Array.isArray(value), keys: Reflect.ownKeys(value), next: 0 }]
@@ -838,9 +848,9 @@ const checkPlainData = (value: unknown, what: string, names = false): void => {
       continue
     }
     const child = (frame.value as Record<PropertyKey, unknown>)[frame.keys[frame.next++]!]
-    if (typeof child === 'function') throw new TypeError(what + ' at ' + pathOf(open) + ' is not plain data (function)')
+    if (typeof child === 'function') throw new TypeError(where() + ' is not plain data (function)')
     if (typeof child !== 'object' || child === null || done.has(child)) continue
-    if (active.has(child)) throw new TypeError(what + ' at ' + pathOf(open) + ' holds itself, so it is not plain data')
+    if (active.has(child)) throw new TypeError(where() + ' holds itself, so it is not plain data')
     active.add(child)
     open.push({ value: child, array: Array.isArray(child), keys: Reflect.ownKeys(child), next: 0 })
   }

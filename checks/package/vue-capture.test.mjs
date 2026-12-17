@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { createApp, effectScope, reactive, readonly, ref, watchSyncEffect } from 'vue'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
-import { state } from '../../package/index.ts'
+import { state, answered, prepared } from '../../package/index.ts'
 import { manualClock } from '../../package/testing.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { eventCapture } from '../../package/vue-mirrors.ts?second'
@@ -297,6 +297,100 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.deepEqual(received[0].item, { title: 'one' })
     assert.deepEqual(received[1].item, sys.read(h).data)
     assert.notEqual(received[1].item, sys.read(h).data)
+  })
+
+  for (const path of ['root', 'nested', 'draft', 'change', 'prepared'])
+    test(name + ': a transparent wrapper follows a moved mirror through a handler / ' + path, async (t) => {
+      const { sys, h, received } = setup(t)
+      const b = mount(t, sys)
+      const item = new Proxy(b.state.value.data, {})
+      const reader = sys.start(
+        'reader',
+        state()({
+          data: { item: null },
+          answers: (answer) => ({
+            root: () => item,
+            nested: () => ({ item }),
+            draft: () =>
+              answered(item, {
+                data(d) {
+                  d.item = item
+                },
+              }),
+            change: () => answered(item, { data: { item } }),
+            prepared: answer({ prepare: () => prepared(item), work: (x) => x }),
+          }),
+        }),
+      )
+      await b.send({ type: 'SAVE', item })
+      await b.send({ type: 'RENAME', title: 'second' })
+      const reply = await sys.ask(reader, path)
+      assert.equal(reply.ok, true)
+      const second = sys.read(h).data
+      assert.equal(path === 'nested' ? reply.value.item : reply.value, second)
+      if (path === 'draft' || path === 'change') assert.equal(sys.read(reader).data.item, second)
+      await b.send({ type: 'RENAME', title: 'third' })
+      await b.send({ type: 'SAVE', item })
+      assert.equal(received[1].item, sys.read(h).data)
+    })
+
+  for (const phase of ['answer', 'prepare', 'alias', 'nested', 'prepared'])
+    test(name + ': a projected reader returned directly by ' + phase + ' is opened once', async (t) => {
+      const { sys } = setup(t)
+      let reads = 0
+      const data = new Proxy(
+        { data: { n: 1 } },
+        {
+          ownKeys(target) {
+            if (++reads > 1) throw Error('projection read twice')
+            return Reflect.ownKeys(target)
+          },
+        },
+      )
+      const b = mount(t, { ...sys, read: (h) => ({ ...sys.read(h), data }) })
+      const item = b.state.value.data
+      const reader = sys.start(
+        'reader',
+        state()({
+          data: { n: 0 },
+          answers: (answer) => ({
+            answer: () => item,
+            prepare: answer({ prepare: () => item, work: (x) => x }),
+            alias: () => answered(item, item),
+            nested: () => answered({ item }, item),
+            prepared: answer({ prepare: () => prepared(item, item), work: (x) => x }),
+          }),
+        }),
+      )
+      reads = 0
+      const reply = await sys.ask(reader, phase)
+      const result = phase === 'nested' ? reply.value?.item : reply.value
+      assert.deepEqual([reply.ok, result?.data.n, reads], [true, 1, 1])
+      if (phase !== 'answer' && phase !== 'prepare') assert.equal(sys.read(reader).data.n, 1)
+    })
+
+  test(name + ': a handler observing a changed projection breaks forwarding before removal', async (t) => {
+    const { sys, h } = setup(t)
+    let title = 'one'
+    const item = project(mount(t, sys).state.value.data, () => title)
+    const list = sys.start(
+      'list',
+      state()({
+        data: { items: [] },
+        answers: { SHOW: () => item },
+        on: {
+          ADD: ({ item }) => ({ data: { items: [item] } }),
+          REMOVE: ({ item }, { data }) => ({ data: { items: data.items.filter((x) => x !== item) } }),
+        },
+      }),
+    )
+    const b = mount(t, sys, 'list')
+    await b.send({ type: 'ADD', item })
+    title = 'projected'
+    assert.equal((await sys.ask(list, 'SHOW')).value.title, title)
+    title = 'one'
+    await b.send({ type: 'REMOVE', item })
+    assert.equal(sys.read(list).data.items[0], sys.read(h).data)
   })
 
   test(name + ': returning an unchanged wrapper as an answer preserves its forwarding history', async (t) => {

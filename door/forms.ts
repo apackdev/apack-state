@@ -8,9 +8,8 @@
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
-import { withEdits, type Editing } from '../contract/result.ts'
-import { Change } from '../contract/change.ts'
-import { CaptureError } from '../contract/ownership.ts'
+import { deferChange, withEdits, type Editing } from '../contract/result.ts'
+import { unpack } from '../contract/change.ts'
 import { returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
@@ -198,34 +197,23 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
  * edited before it is left, so it is left out. What is no change with an edit is handed on as it is, for the kernel
  * to judge.
  */
-const settleNext = (gave: unknown, data: Data, root: Def, editing?: Editing): unknown => {
-  if (typeof gave !== 'object' || gave === null || Object.getPrototypeOf(gave) !== Object.prototype) return gave
-  let target: unknown
-  let destination: (() => unknown) | undefined
-  let fields: unknown
-  for (const key of Reflect.ownKeys(gave)) {
-    const held = Object.getOwnPropertyDescriptor(gave, key)
-    if (!held || typeof key !== 'string') continue
-    if (key === 'at' && held.get) {
-      destination = held.get
-      continue
-    }
-    if (!('value' in held) || (key === 'then' && typeof held.value === 'function'))
-      throw new CaptureError('a handler returns a change or nothing, and is synchronous')
-    if (key === 'data') fields = held.value
-    else if (key === 'at') target = held.value
-    else if (held.enumerable) throw new CaptureError('a change has no ' + key)
+const settleNext = (gave: unknown, data: Data, root: Def, editing: Editing): unknown => {
+  if (typeof gave !== 'object' || gave === null) return gave
+  const change = unpack(gave)
+  if (
+    typeof change.data !== 'function' ||
+    (change.envelope.proto !== Object.prototype && change.envelope.proto !== null)
+  )
+    return change
+  const edit = change.data as (draft: unknown) => unknown
+  const changed = edited(data, (draft) => editing(() => edit(draft)))
+  const target: unknown = change.destination?.value
+  if (typeof target === 'string') {
+    const kept = fieldsAlong(root, target)
+    for (const field of Object.keys(changed)) if (!kept.has(field)) delete changed[field]
   }
-  if (typeof fields !== 'function')
-    return destination ? Change.computed(gave, destination, fields) : new Change(target, fields)
-  const edit = fields as (draft: unknown) => unknown
-  const changed = edited(data, editing ? (draft) => editing(() => edit(draft)) : edit)
-  if (destination) return Change.computed(gave, destination, changed)
-  if (typeof target !== 'string') return new Change(target, changed)
-  const kept = fieldsAlong(root, target)
-  // Keep the edit's fresh table and its draft resolver together through capture.
-  for (const field of Object.keys(changed)) if (!kept.has(field)) delete changed[field]
-  return new Change(target, changed)
+  change.data = changed
+  return change
 }
 
 const answerStep = (fn: unknown, root: Def): unknown => {
@@ -243,7 +231,7 @@ const step = (fn: unknown, at: number, root: Def): unknown => {
   if (typeof fn !== 'function') return fn
   return (...given: unknown[]): unknown => {
     const scope = given[at] as { readonly data: Data }
-    return settleNext((fn as Fn)(...given), scope.data, root)
+    return deferChange((fn as Fn)(...given), (next, editing) => settleNext(next, scope.data, root, editing) as Next)
   }
 }
 

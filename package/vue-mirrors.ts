@@ -1,7 +1,7 @@
 import { effectScope, isRef, ReactiveEffect } from 'vue'
 import type { Adapter } from '../contract/ownership.ts'
 
-import { directCapture, rawOf } from '../host/mirrors.ts'
+import { directCapture, rawOf } from '../contract/mirrors.ts'
 
 // Even enumerating the keys of a reactive array subscribes the surrounding effect.
 // Isolate that bookkeeping, then release its dependencies even if a proxy throws.

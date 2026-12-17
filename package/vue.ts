@@ -46,7 +46,7 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { mirrorRaw, mirrorKey, mirrorKeys, registerMirror } from '../host/mirrors.ts'
+import { mirrorRaw, mirrorKey, mirrorKeys, registerMirror } from '../contract/mirrors.ts'
 import { eventCapture } from './vue-mirrors.ts'
 import { takeDelivery } from '../host/delivery.ts'
 import {

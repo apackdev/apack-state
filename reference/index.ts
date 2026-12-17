@@ -10,6 +10,7 @@ import {
   envelopeFailure,
   own as freezeOwned,
   type Adapter,
+  type Handover,
   type Captured,
   type Checked,
   type Fields,
@@ -17,8 +18,8 @@ import {
   type Owned,
   type OwnedValue,
 } from '../contract/ownership.ts'
-import { resultOf, payloadOf, rollback, type Result, type FinishResult } from '../contract/result.ts'
-import { Change as Inspected, draftsOf } from '../contract/change.ts'
+import { finishChange, resultOf, payloadOf, rollback, type Result, type FinishResult } from '../contract/result.ts'
+import { unpack, type Change as Envelope } from '../contract/change.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
 import {
@@ -1319,45 +1320,6 @@ interface Taken {
   readonly give: Fields
 }
 
-// A change is a control envelope. A class may provide an inherited destination or data field. Read
-// descriptors even for that case. Only a computed destination is executable.
-const unpack = (next: Next): { at: unknown; data: unknown } => {
-  const invalid = 'a handler returns a change or nothing, and is synchronous'
-  if (typeof next !== 'object' || next === null || Array.isArray(next)) throw new Refused(invalid)
-  const proto: object | null = Object.getPrototypeOf(next)
-  if (proto === Inspected.prototype && Inspected.known(next)) return next
-  let at: PropertyDescriptor | undefined
-  let data: PropertyDescriptor | undefined
-  let then: PropertyDescriptor | undefined
-  for (const key of Reflect.ownKeys(next)) {
-    const field = Object.getOwnPropertyDescriptor(next, key)
-    if (field === undefined) continue
-    if (key === 'at') at = field
-    else if (key === 'data') data = field
-    else if (key === 'then') {
-      then = field
-      if (field.enumerable) throw new Refused(invalid)
-    } else if (typeof key === 'string' && field.enumerable) throw new Refused(`a change has no ${key}`)
-  }
-  if (proto !== null && proto !== Object.prototype) {
-    let base: object | null = proto
-    const seen = new Set<object>([next])
-    while (base !== null && base !== Object.prototype && (!at || !data || !then)) {
-      if (seen.has(base)) throw new Refused(invalid)
-      seen.add(base)
-      then ??= Object.getOwnPropertyDescriptor(base, 'then')
-      at ??= Object.getOwnPropertyDescriptor(base, 'at')
-      data ??= Object.getOwnPropertyDescriptor(base, 'data')
-      base = Object.getPrototypeOf(base)
-    }
-    if (!at && !data) throw new Refused(invalid)
-  }
-  if (then && (!('value' in then) || typeof then.value === 'function')) throw new Refused(invalid)
-  if ((data && !('value' in data)) || (at && !('value' in at) && !at.get)) throw new Refused(invalid)
-  if (at?.get) return Inspected.computed(next, at.get, data?.value)
-  return { at: at?.value, data: data?.value }
-}
-
 const readChange = (at: unknown, data: Checked): Taken => {
   if (data !== undefined && !table(data)) throw new Refused('the data of a change is its fields')
   return { at, give: data === undefined ? DECLARED_NO_ARGS : (data as Fields) }
@@ -1366,7 +1328,7 @@ const readChange = (at: unknown, data: Checked): Taken => {
 const changeOf = (w: Working, next: Next | void): Taken | undefined => {
   if (next === undefined) return undefined
   const change = unpack(next)
-  const data = w.history.take(change.data, 'data', draftsOf(change.data))
+  const data = w.history.take(change.data, 'data', change.access())
   return readChange(change.at, data)
 }
 
@@ -1800,12 +1762,15 @@ function within<T>(
     }),
   }
   try {
-    const made = body(scope, answering, (run, field) => {
+    const raw = body(scope, answering, (run, field) => {
       // Reading the result cannot use a saved scope. Only the declared edit
       // beside a tagged answer or preparation is still handler code.
       return resultOf(w.history, scope.raise, run, field, (active) => {
         live = active
       })
+    })
+    const made = finishChange(scope.raise, raw, (active) => {
+      live = active
     })
     if (broke !== undefined) throw broke.error
     return made
@@ -1964,23 +1929,20 @@ const beside = (
   w: Working,
   name: 'answer' | 'prepared' | 'refusal',
   value: unknown,
-  next?: Next,
-  adapter?: Adapter,
+  change?: Envelope,
+  adapter?: Handover,
 ) => {
   const message =
     name === 'prepared'
       ? 'a handler is synchronous, and so is what it prepares'
       : 'a handler is synchronous, and so is what it answers with'
-  if (next === undefined) return { value: capture(w, value, name, name, message, adapter), change: undefined }
-  const change = unpack(next)
-  const drafts = draftsOf(change.data)
-  const access = drafts && adapter ? { ...adapter, resolve: drafts.resolve } : (drafts ?? adapter)
-  const pair = capture(w, { [name]: value, data: change.data }, undefined, name, message, access)
+  if (change === undefined) return { value: capture(w, value, name, name, message, adapter), change: undefined }
+  const pair = capture(w, { [name]: value, data: change.data }, undefined, name, message, change.access(adapter))
   return { value: pair[name], change: readChange(change.at, pair.data) }
 }
 
 // The exception itself is a control object. A user can still have replaced any of its fields.
-const refusalOutcome = (w: Working, r: Refusal, ref?: string, next?: Next): Outcome => {
+const refusalOutcome = (w: Working, r: Refusal, ref?: string, next?: Envelope): Outcome => {
   const read = (key: string): unknown => {
     const field = Object.getOwnPropertyDescriptor(r, key)
     if (field !== undefined && !('value' in field)) throw new Refused(`a refusal reads ${key} through a getter`)
@@ -2094,10 +2056,11 @@ const forwardTarget = (forwarded: Forwarded & Checked): ForwardTarget => {
 const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcome | undefined => {
   const { value, refusal, adapter } = result
   if (refusal) throw rollback(refusal)
-  const payload = isAnswered(value) ? payloadOf(w.history, value.answer) : undefined
-  if (payload?.refusal && isAnswered(value)) return refusalOutcome(w, payload.refusal, ref, value.next)
+  const next = isAnswered(value) && value.next !== undefined ? unpack(value.next) : undefined
+  const payload = isAnswered(value) ? payloadOf(w.history, value.answer, next) : undefined
+  if (payload?.refusal && isAnswered(value)) return refusalOutcome(w, payload.refusal, ref, next)
   const { value: answer, change } = isAnswered(value)
-    ? beside(w, 'answer', value.answer, value.next, payload?.adapter)
+    ? beside(w, 'answer', payload?.value, next, payload?.adapter)
     : { value: capture(w, value, 'answer', 'answer', 'a handler is synchronous', adapter), change: undefined }
   const target = isForwarded(answer) ? forwardTarget(answer) : undefined
   if (change !== undefined) make(w, ref, change)
@@ -2242,7 +2205,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
             return
           }
           if (isPrepared(made)) {
-            const result = beside(w, 'prepared', made.input, made.next)
+            const result = beside(w, 'prepared', made.input, made.next === undefined ? undefined : unpack(made.next))
             if (result.change !== undefined) make(w, r.ref, result.change)
             input = result.value
           } else {

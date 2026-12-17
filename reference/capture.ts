@@ -24,20 +24,22 @@ export const reader: Reader = (source, root, adapter) => {
     if (visiting.has(item)) throw invalid(root, stack, 'holds itself, so it is not plain data')
     const prior = seen.get(item)
     if (prior) return prior
+    const header = adapter?.header?.(item)
     let prototype: object | null
     try {
-      prototype = adapter?.head?.source === item ? adapter.head.proto : Object.getPrototypeOf(item)
+      prototype = header ? header.proto : Object.getPrototypeOf(item)
     } catch {
       throw invalid(root, stack, 'is not plain data (non-plain object)')
     }
-    const plain = Array.isArray(item)
-      ? prototype === Array.prototype
-      : prototype === null || prototype === Object.prototype
+    const plain =
+      !header?.fields && Array.isArray(item)
+        ? prototype === Array.prototype
+        : prototype === null || prototype === Object.prototype
     if (!plain || ArrayBuffer.isView(item)) {
       const kind = kindOf(item, prototype)
       throw invalid(root, stack, 'is not plain data (' + kind + ')', kind === 'Promise' || asynchronous(prototype))
     }
-    const entry = inspect(reader, item, prototype, adapter)
+    const entry = inspect(reader, item, prototype, adapter, header)
     seen.set(item, entry)
     visiting.add(item)
     stack.push(entry)
@@ -55,7 +57,7 @@ export const reader: Reader = (source, root, adapter) => {
         continue
       }
       const key = entry.keys[entry.next++]!
-      const field = Object.getOwnPropertyDescriptor(entry.source, key)
+      const field = entry.descriptor(key)
       if (!field) continue
       if (!('value' in field))
         throw invalid(root, stack, 'reads ' + String(key) + ' through a getter, so it is not one value')

@@ -15,20 +15,21 @@ import {
 
 function enter(value: object, root: string, open: Sample[], adapter?: Adapter): Sample {
   check(value)
+  const header = adapter?.header?.(value)
   let proto: object | null
   try {
-    proto = adapter?.head?.source === value ? adapter.head.proto : Object.getPrototypeOf(value)
+    proto = header ? header.proto : Object.getPrototypeOf(value)
   } catch {
     throw invalid(root, open, 'is not plain data (non-plain object)')
   }
   if (
     ArrayBuffer.isView(value) ||
-    (Array.isArray(value) ? proto !== Array.prototype : proto !== Object.prototype && proto !== null)
+    (!header?.fields && Array.isArray(value) ? proto !== Array.prototype : proto !== Object.prototype && proto !== null)
   ) {
     const kind = kindOf(value, proto)
     throw invalid(root, open, 'is not plain data (' + kind + ')', kind === 'Promise' || asynchronous(proto))
   }
-  return inspect(reader, value, proto, adapter)
+  return inspect(reader, value, proto, adapter, header)
 }
 
 export const reader: Reader = (source, root, adapter) => {
@@ -49,7 +50,7 @@ export const reader: Reader = (source, root, adapter) => {
         continue
       }
       const key = node.keys[node.next++]!
-      const field = Reflect.getOwnPropertyDescriptor(node.source, key)
+      const field = node.descriptor(key)
       if (!field) continue
       if (!('value' in field))
         throw invalid(root, open, 'reads ' + String(key) + ' through a getter, so it is not one value')
