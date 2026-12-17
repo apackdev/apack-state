@@ -32,16 +32,14 @@ function enter(value: object, root: string, open: Sample[], adapter?: Adapter): 
 }
 
 export const reader: Reader = (source, root, adapter) => {
-  const open: Sample[] = []
+  let open: Sample[] = []
   let visited: Map<object, Sample | null> | undefined
   let done: Sample[] | undefined
   try {
-    open.push(enter(source, root, open, adapter))
+    open = [enter(source, root, open, adapter)]
     while (true) {
       const node = open[open.length - 1]!
       if (node.next === node.keys.length) {
-        // A trap can report a key with no descriptor. Compact once, even for a long run of missing fields.
-        if (node.fields.length < node.keys.length) node.keys.length = node.fields.length
         node.finish(root, open)
         if (!visited) return open
         open.pop()
@@ -73,7 +71,7 @@ export const reader: Reader = (source, root, adapter) => {
           }
         }
       }
-      if (node.fields.length !== node.next - 1) node.keys[node.fields.length] = key
+      if (node.count !== node.next - 1) node.keys[node.count] = key
       node.add(key, child, !!field.enumerable)
     }
   } catch (error) {

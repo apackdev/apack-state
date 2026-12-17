@@ -3604,11 +3604,12 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
   released: { hold: count },
 })
 
+const ENVELOPE_RULES = new Map(Object.entries(SAYS).map(([kind, fields]) => [kind, Object.entries(fields)]))
 const checkEnvelope = (fields: Readonly<Record<string, unknown>>): string | undefined => {
   const kind = fields['kind']
-  const says = typeof kind === 'string' && Object.hasOwn(SAYS, kind) ? SAYS[kind] : undefined
+  const says = typeof kind === 'string' ? ENVELOPE_RULES.get(kind) : undefined
   if (says === undefined) return `its kind is ${describe(kind)}, which is no kind of input`
-  for (const [field, right] of Object.entries(says)) {
+  for (const [field, right] of says) {
     if (!right(fields[field])) return `it is a ${String(kind)} whose ${field} is ${describe(fields[field])}`
   }
   return undefined

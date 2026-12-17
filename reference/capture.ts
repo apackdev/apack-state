@@ -48,7 +48,6 @@ export const reader: Reader = (source, root, adapter) => {
     while (stack.length > 0) {
       const entry = stack[stack.length - 1]!
       if (entry.next === entry.keys.length) {
-        entry.keys.length = entry.fields.length
         entry.finish(root, stack)
         visiting.delete(entry.source)
         stack.pop()
@@ -63,7 +62,7 @@ export const reader: Reader = (source, root, adapter) => {
       const child: unknown = field.value
       if (typeof child === 'function') throw invalid(root, stack, 'is not plain data (function)', key === 'then')
       // Compact missing descriptors as we go. Moving the whole tail after each gap would be quadratic.
-      entry.keys[entry.fields.length] = key
+      entry.keys[entry.count] = key
       const value = child !== null && typeof child === 'object' ? visit(adapter?.resolve(child) ?? child) : child
       entry.add(key, value, !!field.enumerable)
     }

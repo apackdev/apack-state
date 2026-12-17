@@ -26,7 +26,8 @@ export class Sample {
   readonly source: object
   readonly prototype: object | null
   readonly keys: (string | symbol)[]
-  readonly fields: unknown[] = []
+  readonly fields: unknown[]
+  count = 0
   hidden: Set<number> | undefined = undefined
   value?: object
   next = 0
@@ -37,9 +38,11 @@ export class Sample {
     this.source = source
     this.prototype = prototype
     this.keys = keys
+    // oxlint-disable-next-line unicorn/no-new-array -- reserve one slot per key without visiting it twice
+    this.fields = new Array<unknown>(keys.length)
   }
   add(key: string | symbol, value: unknown, enumerable: boolean): void {
-    if (!enumerable) (this.hidden ??= new Set()).add(this.fields.length)
+    if (!enumerable) (this.hidden ??= new Set()).add(this.count)
     if (this.prototype === Array.prototype && typeof key === 'string') {
       if (key === 'length') {
         if (typeof value === 'number' && Object.is(value >>> 0, value) && !enumerable) this.length = value
@@ -48,9 +51,14 @@ export class Sample {
         if (i < 4294967295 && String(i) === key && i > this.lastIndex) this.lastIndex = i
       }
     }
-    this.fields.push(value)
+    this.fields[this.count++] = value
   }
   finish(root: string, open: readonly Sample[]): void {
+    // A trap can report a key with no descriptor. Compact once, even for a long run of missing fields.
+    if (this.count < this.keys.length) {
+      this.fields.length = this.count
+      this.keys.length = this.count
+    }
     if (this.prototype !== Array.prototype || this.length > this.lastIndex) return
     // It is the array itself that is malformed, regardless of which field was visited last.
     const reason =
