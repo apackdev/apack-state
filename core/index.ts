@@ -61,8 +61,12 @@ import {
   envelopeFailure,
   own as freezeOwned,
   type Adapter,
+  type Captured,
+  type Checked,
+  type Fields,
   type History,
   type Owned,
+  type OwnedValue,
 } from '../contract/ownership.ts'
 import { Change as Inspected, draftsOf } from '../contract/change.ts'
 import { reader } from './capture.ts'
@@ -181,9 +185,9 @@ interface Running {
   readonly run: number
   /** Its path, the root first. */
   readonly levels: readonly Level[]
-  readonly data: Owned<Data>
+  readonly data: Owned<Readonly<Fields>>
   /** What a reader is given, made when the path or the data last changed. */
-  readonly value: Value
+  readonly value: OwnedValue
   /** What the root postponed. */
   readonly kept: PMap<Item>
   /** The address of the state that started it, where a state did. */
@@ -309,7 +313,7 @@ interface Owner {
 /** One thing a declaration asks for, under one key: `at` is its place among the keys its `each` gave. */
 interface Wanted {
   readonly key: string | undefined
-  readonly args: unknown
+  readonly args: Captured
   readonly at: number
 }
 
@@ -578,7 +582,7 @@ const withLevel = (levels: readonly Level[], depth: number, level: Level): Level
 const visible = (r: Running, depth: number): Data => {
   // The innermost state reads every field there is, in the order the data holds them
   if (depth === r.levels.length - 1) return r.data
-  const data: Record<string, unknown> = {}
+  const data: Fields = {}
   for (let d = 0; d <= depth; d++) for (const field of must(r.levels[d]).node.fields) data[field] = r.data[field]
   return freezeOwned(reader, data)
 }
@@ -843,7 +847,7 @@ const capture = <T>(
   field: string,
   message: string,
   adapter?: Adapter,
-): T => {
+): Captured<T> => {
   if (typeof input === 'function' && typeof Object.getOwnPropertyDescriptor(input, 'then')?.value === 'function')
     throw new Refused(message)
   try {
@@ -854,7 +858,7 @@ const capture = <T>(
   }
 }
 
-const captureArgs = (w: Working, input: unknown, subject: string, starts = false): unknown => {
+const captureArgs = (w: Working, input: unknown, subject: string, starts = false): Captured => {
   const args = capture(w, input, 'args', 'args', `${subject} is synchronous, and gives what could be awaited`)
   if (starts && !table(args)) throw new Error('its args gives what is not the fields of a state')
   return args
@@ -1025,8 +1029,8 @@ const wrote = (w: Working, r: Running, fields: readonly string[], keep: number):
  * then starts in the state its `initial` names, read once that state is entered, so from the fields its `setup`
  * changed.
  */
-const place = (w: Working, r: Running, root: Node, keep: number, target: readonly string[], give: Data): void => {
-  const data: Record<string, unknown> = {}
+const place = (w: Working, r: Running, root: Node, keep: number, target: readonly string[], give: Fields): void => {
+  const data: Fields = {}
   const touched = new Set<string>(Object.keys(give))
   const nodes: Node[] = []
 
@@ -1100,7 +1104,7 @@ const place = (w: Working, r: Running, root: Node, keep: number, target: readonl
     if (child === undefined)
       throw new Refused(`${whereOf(r.ref, node)} starts in ${String(name)}, which is not one of its states`)
     node = child
-    const fields: Record<string, unknown> = { ...now.data }
+    const fields: Fields = { ...now.data }
     for (const field of node.fields) {
       const value = lists(give, field) ? give[field] : w.history.defaults(node.defaults[field])
       if (value === given) throw new Refused(`${whereOf(r.ref, node)} is entered without its field ${field}`)
@@ -1184,7 +1188,7 @@ const makeSetupMoves = (w: Working, ref: string, moved: SetupMove[]): void => {
 /** A change a handler returned, read and frozen: where it moves, if it moves, and the fields it gives. */
 interface Taken {
   readonly at: unknown
-  readonly give: Data
+  readonly give: Fields
 }
 
 // A change is a control envelope. A class may provide an inherited destination or data field. Read
@@ -1226,9 +1230,9 @@ const unpack = (next: Next): { at: unknown; data: unknown } => {
   return { at: at?.value, data: data?.value }
 }
 
-const readChange = (at: unknown, data: unknown): Taken => {
+const readChange = (at: unknown, data: Checked): Taken => {
   if (data !== undefined && !table(data)) throw new Refused('the data of a change is its fields')
-  return { at, give: data === undefined ? DECLARED_NO_ARGS : data }
+  return { at, give: data === undefined ? DECLARED_NO_ARGS : (data as Fields) }
 }
 
 const changeOf = (w: Working, next: Next | void): Taken | undefined => {
@@ -1252,7 +1256,7 @@ const make = (w: Working, ref: string, { at, give }: Taken): void => {
     const fields = Object.keys(give)
     if (fields.length === 0) return
     const leaf = leafOf(r)
-    const data: Record<string, unknown> = { ...r.data }
+    const data: Fields = { ...r.data }
     for (const field of fields) {
       if (!(field in leaf.declares)) throw new Refused(`no state on ${whereOf(ref, leaf)} declares the field ${field}`)
       const value = give[field]
@@ -1829,7 +1833,7 @@ const told = (w: Working, item: Item): { cause?: number; origin?: unknown } => (
  * What a handler told or forwarded to that is no address, read once: a peer by its name, read first, or a state an
  * input started by its address, each text. What is neither is nothing.
  */
-const targetOf = (to: unknown): Peer | Root | undefined => {
+const targetOf = (to: unknown): Owned<Peer | Root> | undefined => {
   if (to === null || typeof to !== 'object') return undefined
   const peer: unknown = (to as { peer?: unknown }).peer
   if (typeof peer === 'string') return freezeOwned(reader, { peer })
@@ -2009,7 +2013,7 @@ const refusalOutcome = (w: Working, r: Refusal, ref?: string, next?: Next): Outc
   const message = textField('message')
   const { value, change } = beside(w, 'refusal', read('data'), next)
   if (change !== undefined) make(w, must(ref), change)
-  return { ok: false, failure: w.history.own({ ...(value as Data), kind, message }) }
+  return { ok: false, failure: w.history.own({ ...(value as Fields | undefined), kind, message }) }
 }
 
 /** What an ask ends with when its handler failed: the refusal it threw, or `failed` and a defect. */
@@ -2087,20 +2091,20 @@ const launchAnswer = (
   w.out.push({ kind: 'launch', work: id, ref, fn, input, ...(asked.from === undefined ? {} : { asked: asked.from }) })
 }
 
-const ownData = (value: object, key: string): unknown => {
+const ownData = (value: Forwarded & Checked, key: string): Checked => {
   const held = Object.getOwnPropertyDescriptor(value, key)
   if (held === undefined) throw new Refused(`a forwarded answer has no ${key}`)
   return held.value
 }
 
-const forwardTarget = (forwarded: Forwarded): ForwardTarget => {
+const forwardTarget = (forwarded: Forwarded & Checked): ForwardTarget => {
   const rawTo = ownData(forwarded, 'to')
   const to = typeof rawTo === 'string' ? rawTo : targetOf(rawTo)
   if (to === undefined) throw new Refused('what it forwards to is neither an address, a peer nor a root')
   const ask = ownData(forwarded, 'ask')
   if (typeof ask !== 'string') throw new Refused('a forwarded answer’s ask is not text')
   const args = ownData(forwarded, 'args')
-  const target: ForwardTarget = { to, ask, args }
+  const target = { to, ask, args }
   return freezeOwned(reader, target)
 }
 
@@ -2616,7 +2620,7 @@ const released = (w: Working, id: number, failed: WorkFailure | undefined): void
 
 // ---- Starting and stopping ----
 
-const NO_DATA: Owned<Data> = freezeOwned(reader, {})
+const NO_DATA: Owned<Readonly<Fields>> = freezeOwned(reader, {})
 
 /** The addresses an address is under: what comes before each `/` in it, the shortest first. */
 const over = (ref: string): string[] => {
@@ -2662,7 +2666,7 @@ const start = (
   w: Working,
   ref: string,
   root: Node | string,
-  give: Data,
+  give: Fields,
   starter: Running | undefined,
   owner: string | undefined,
 ): number | undefined => {
@@ -2674,7 +2678,7 @@ const start = (
   }
   handle(w, { ref, kind: 'start', name: 'start' }, () => {
     const run = nextId(w)
-    const value: Value = freezeOwned(reader, { at: '', data: NO_DATA, ...nothingOf(must(root.flight)) })
+    const value: OwnedValue = freezeOwned(reader, { at: '', data: NO_DATA, ...nothingOf(must(root.flight)) })
     if (starter === undefined && owner !== undefined) {
       const theirs = get(w.s.owners, owner) ?? NO_OWNER
       w.s.owners = put(w.s.owners, owner, { ...theirs, tops: put(theirs.tops, run, ref) })
@@ -2711,7 +2715,7 @@ const startTop = (
   w: Working,
   ref: string,
   state: Def,
-  give: Data,
+  give: Fields,
   owner: string | undefined,
   givenIsTable: boolean,
 ): void => {
@@ -3060,7 +3064,7 @@ const begin = (w: Working, d: Decl, item: Wanted): void => {
     const ref = childRef(d.ref, declaration.name, key)
     // What a state starts was read with it, so a state that is started is not read again
     const root = taken(w, ref, r.owner) ?? must(declaration.child?.node)
-    const run = start(w, ref, root, args as Data, r, r.owner)
+    const run = start(w, ref, root, args as Fields, r, r.owner)
     // One that could not be started is not asked for again until what it is asked from changes
     if (run === undefined)
       return void setDecl(w, d.place, { wanted: drop(must(get(w.s.decls, d.place)).wanted, keyOf(key)) })
@@ -3394,7 +3398,7 @@ const firstOf = (ids: PMap<number>): number => {
 }
 
 /** What a reader is shown of one name of a running state, read from the level of the state that declares it. */
-const shownOf = (r: Running, under: string, name: string, sort: Sort): Pending => {
+const shownOf = (r: Running, under: string, name: string, sort: Sort): Captured<Pending> => {
   const leaf = leafOf(r)
   const depth = under === 'a' ? leaf.arms[name]?.depth : (leaf.calls[name]?.depth ?? leaf.loads[name]?.depth)
   const level = depth === undefined ? undefined : must(r.levels[depth])
@@ -3417,10 +3421,10 @@ const shownOf = (r: Running, under: string, name: string, sort: Sort): Pending =
 }
 
 /** What a reader is given of a state whose calls, loads or timers under `names` may show other than its value has them. */
-const shown = (r: Running, names: ReadonlySet<string>): Value => {
+const shown = (r: Running, names: ReadonlySet<string>): OwnedValue => {
   const flight = must(must(r.levels[0]).node.flight)
-  let pending: Record<string, Pending> | undefined
-  let armed: Record<string, Armed> | undefined
+  let pending: Record<string, Captured<Pending>> | undefined
+  let armed: Record<string, Captured<Armed>> | undefined
   for (const named of names) {
     const under = named.slice(0, 1)
     const name = named.slice(1)
@@ -3636,7 +3640,7 @@ const checkEnvelope = (fields: Readonly<Record<string, unknown>>): string | unde
  * nothing, since what may be held is then released.
  */
 const ended = (history: History, kind: string, source: unknown): { outcome: WorkOutcome | Settled; wrong?: string } => {
-  let outcome: unknown
+  let outcome: Captured | Readonly<Fields>
   let wrong: string | undefined
   try {
     outcome = history.take(source, 'outcome')
@@ -3650,7 +3654,7 @@ const ended = (history: History, kind: string, source: unknown): { outcome: Work
     outcome: history.own({ ok: false as const, failure: history.own({ kind: 'failed' as const, message }) }),
     wrong: message,
   })
-  const read = (field: string): unknown =>
+  const read = (field: string): Checked =>
     table(outcome) && Object.hasOwn(outcome, field) ? outcome[field] : undefined
   const ok = read('ok')
   if (typeof ok !== 'boolean') wrong ??= 'it does not say whether it went well'
@@ -3666,7 +3670,7 @@ const ended = (history: History, kind: string, source: unknown): { outcome: Work
     !text(failure['message'])
   )
     return failed('it failed, and does not say how')
-  return { outcome: history.own({ ok: false as const, failure: failure as unknown as WorkFailure }) }
+  return { outcome: history.own({ ok: false as const, failure: failure as typeof failure & WorkFailure }) }
 }
 
 /**
@@ -3810,7 +3814,14 @@ const advance = (
 
   switch (input.kind) {
     case 'start':
-      startTop(w, input.ref, input.state, input.given === undefined ? {} : input.given, input.owner, givenIsTable)
+      startTop(
+        w,
+        input.ref,
+        input.state,
+        input.given === undefined ? {} : (input.given as Fields),
+        input.owner,
+        givenIsTable,
+      )
       break
     case 'stop':
       stop(w, input.ref)
@@ -3884,7 +3895,7 @@ const advance = (
 const step = stepping(reader, advance, create, checkEnvelope)
 
 const snapshot = (config: Config): Readonly<Record<string, Value>> => {
-  const all: Record<string, Value> = Object.create(null)
+  const all: Record<string, OwnedValue> = Object.create(null)
   each(open(config).running, (r) => {
     all[r.ref] = r.value
   })

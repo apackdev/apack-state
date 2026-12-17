@@ -1,5 +1,5 @@
 // Private protocol between the host and a kernel. No mark, version or lookup table is part of a public value.
-import type { Config, Input, Kernel, Stepped, Unit } from './index.ts'
+import type { Config, Input, Kernel, Stepped, Unit, Value } from './index.ts'
 
 type Keys = (string | symbol)[]
 export interface Adapter {
@@ -9,7 +9,7 @@ export interface Adapter {
 }
 
 export class CaptureError extends Error {
-  partial?: unknown
+  partial?: Readonly<Fields>
   asyncAt?: string
 }
 
@@ -110,12 +110,24 @@ export const owned = (reader: Reader): Marks => {
   if (!set) owners.set(reader, (set = brand()))
   return set
 }
-declare const OWNER: unique symbol
-/** A kernel-created container with checked children. No symbol is inserted into user data. */
-export type Owned<T> = T & { readonly [OWNER]: true }
-export const own = <T extends object>(reader: Reader, value: T): Owned<T> => {
+// Private evidence, like the runtime mark above, does not survive a spread.
+declare class Ownership {
+  // oxlint-disable-next-line no-unused-private-class-members -- nominal evidence only, erased on emit
+  #checked
+}
+export type Owned<T> = T & Ownership
+type Primitive = string | number | boolean | null | undefined | symbol | bigint
+export type Checked = Primitive | Ownership
+export type Captured<T = unknown> = T extends object
+  ? Owned<T & { readonly [K in keyof T]: Checked }>
+  : T & (Primitive | Owned<Readonly<Fields>>)
+export type OwnedValue = Owned<{ [K in keyof Value]: Captured<Value[K]> }>
+export type Fields = Record<string, Checked>
+
+/** Assemble a new kernel record. Every object it keeps must have crossed capture already. */
+export const own = <T extends Record<PropertyKey, Checked>>(reader: Reader, value: T): Owned<T & Readonly<Fields>> => {
   owned(reader).add(value)
-  return Object.freeze(value) as Owned<T>
+  return Object.freeze(value) as Owned<T & Readonly<Fields>>
 }
 
 // A default may outlive its source. Remember the source's identity without keeping
@@ -509,12 +521,11 @@ export class History {
     this.attempt = undefined
     this.start = undefined
   }
-  own<T extends object>(value: T): Owned<T> {
+  own<T extends Record<PropertyKey, Checked>>(value: T): Owned<T & Readonly<Fields>> {
     return own(this.reader, value)
   }
 
-  take<T extends object>(value: T, root?: string, adapter?: Adapter): Owned<T>
-  take<T>(value: T, root?: string, adapter?: Adapter): T
+  take<T>(value: T, root?: string, adapter?: Adapter): Captured<T>
   take<T>(value: T, root = '', adapter?: Adapter): T {
     if (typeof value === 'function') throw invalid(root, [], 'is not plain data (function)')
     if (typeof value !== 'object' || value === null || this.ours.has(value)) return value
@@ -551,6 +562,7 @@ export class History {
     return this.resolve(this.reader(data, '', table), true) as T
   }
 
+  defaults<T>(data: T): T & Checked
   private resolve(graph: Sample[], defaults = false): object {
     const table = current(this.version)
     const undo: Undo[] | undefined = this.version.branched ? [] : undefined

@@ -6,7 +6,7 @@
 // has the table above as its prototype. A name is then found on the innermost state that declares it, which is the
 // order the contract gives, and a state costs only its own declarations to read.
 import type { Arm, Call, Data, Declared, Def, Hold, Loads, Run, Value, Write } from '../contract/index.ts'
-import { own } from '../contract/ownership.ts'
+import { own, type Captured, type OwnedValue } from '../contract/ownership.ts'
 import { reader } from './capture.ts'
 import { table } from './value.ts'
 
@@ -487,16 +487,16 @@ const flightOf = (root: Node): Flight => {
  * What a reader is shown of a definition where nothing is in flight: tables with no prototype, made anew for each
  * state started, so that no two states, and no two names, are shown one object. It costs by the names declared.
  */
-export const nothingOf = (flight: Flight): Pick<Value, 'pending' | 'armed'> => {
-  const table = (sorts: Table<Sort>): Value['pending'] => {
-    const shown: Record<string, Value['pending'][string]> = Object.create(null)
+export const nothingOf = (flight: Flight): Pick<OwnedValue, 'pending' | 'armed'> => {
+  const table = (sorts: Table<Sort>): OwnedValue['pending'] => {
+    const shown: Record<string, Captured<Value['pending'][string]>> = Object.create(null)
     for (const name of Object.keys(sorts)) {
       shown[name] = sorts[name] === 'many' ? 0 : sorts[name] === 'each' ? own(reader, Object.create(null)) : false
     }
     return own(reader, shown)
   }
   // Only pending calls can be many.
-  return { pending: table(flight.pending), armed: table(flight.armed) as Value['armed'] }
+  return { pending: table(flight.pending), armed: table(flight.armed) as OwnedValue['armed'] }
 }
 
 /** Snapshot copies of definitions read once at `start`, skipped by `sizeOf` just like `defined(def)`. */
