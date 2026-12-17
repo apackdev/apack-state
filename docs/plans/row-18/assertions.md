@@ -154,9 +154,10 @@ side. Preserve those watcher and removal results, reverse that last effect and e
 
 For the cache comparison include a weak-key observer. Store a token under a read-back snapshot in a `WeakMap`,
 drop state and all other strong references to the snapshot, retain the source and run collection across turns.
-Resend the unchanged source and look up the token using the new read. Missing the token is observable even
-without keeping a strong reference to the old copy. Also test that the index releases an abandoned source and
-report the cost of retaining the last snapshot when a caller empties a large source list without resending it.
+Resend the unchanged source and look up the token using the new read. Record the result. Weak membership
+alone is outside the guarantee. Repeat with a strong reference to the last snapshot and require the token
+to survive. Check a child retained without its parent too. Test that the index releases an abandoned source
+and measure what stays live when a caller empties a large source list without resending it.
 
 I checked that observation outside the kernel on Node 24.16.0. I kept 100 sources per group, marked a separate
 frozen copy of each in a second `WeakMap`, then forced collection on eight successive turns with `--expose-gc`.
@@ -168,7 +169,9 @@ For each source I looked up its copy, remaking it with the same id if collected,
 | `WeakRef` to copy, with an independent strong holder | 100 |
 | `WeakRef` to copy alone | 0 |
 
-Thus a weak reference alone cannot guarantee stable observable identity. Collection timing varies. This probe
-illustrates the semantic risk. It gives no cost or retention estimate for a kernel.
+Both cache candidates pass this control. Only the first two groups must keep all marks. Collection timing
+varies for the third. Even if a later snapshot dies, a miss cannot restore a superseded identity. The
+[INSPECT cases](../held-at-the-edge-execution.md#identity-outcomes) test that separately. The probe gives no
+cost or retention estimate for a kernel.
 
 [Return to the row 18 audit](audit.md)

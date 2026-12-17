@@ -1,16 +1,18 @@
 # Row 18 audit before implementation
 
-**Hold implementation for a compatibility decision.** Eight apack handlers use the original request as a key
-for permission to act. Handing them a copy breaks legitimate requests. Keeping the same copy between sends
-cannot fix a lookup made with the original. Two surface delivery tests also associate a reply with the exact
-incoming event. The [consumer inventory](identity.md) gives each use, its replacement and tests to run.
+**Merging pull request 265 adopts decision 10 and lets row 18 start.** Each system reuses the last snapshot
+of an unchanged source while the snapshot remains strongly reachable. Every successful capture counts, including
+one whose result is discarded. Refusing a graph leaves the whole history unchanged.
 
-I recommend keeping the ownership rule and carrying authority with a single trusted delivery in apack.
-Look up the service or permission when handling that delivery, including after a wait. Check revocation,
-cancellation, nested sends and forwarding. Prove that equal or reused payloads cannot inherit authority.
-The [delivery control](identity.md#what-the-current-runtime-can-carry) worked for asks on both kernels.
-Ordinary events have no equivalent hook. Evaluate a host-internal ask for the reset command.
-Settle the adapter design and author cost before adopting decision 10. Keep changes to apack separate.
+The [history review](#history-and-replay) explains how to preserve `step.function`. The host supplies the
+current version with the execution input. Keeping old versions on every configuration could retain an
+[unbounded chain of changes](#how-long-the-host-holds-a-configuration) while publication waits.
+
+**Before apack migrates**, move the five settings asks and two development asks to their own trusted
+deliveries and convert `RESET_APP` to an ask. Copying the original payload breaks the eight existing
+permission lookups and two surface reply tests. A queued event or an ask without a delivery can see the
+outer request's scope. The [consumer inventory](identity.md) records the replacements and tests. These changes
+belong to the migration. The runtime work can proceed independently once decision 10 is adopted.
 
 | Audit at the two pinned revisions | Result |
 |---|---|
@@ -80,6 +82,83 @@ Two details deserve their own tests. An input body is used as a map key. Replaci
 after registering it can orphan a waiter. Also, `shownAs` at 959–969 keys stable reads by data and address.
 A needless copy of kept data can change what the reader sees even when every field compares equal.
 
+## How long the host holds a configuration
+
+Keep history versions out of configurations. The host holds the current version privately.
+Only an active execution or an explicit replay checkpoint needs an earlier version. The following lifetimes
+are for the existing configurations. Bare line numbers refer to [host/index.ts][host] at `4d5a51db`.
+
+| Holder | Lines | What it retains and when it lets go |
+|---|---|---|
+| `config` and `shown` | 616–617, 1407, 1733, 1922–1930, 1036–1072 | One latest committed configuration and one last published configuration, initially the same. Each stays until replaced. Both can outlive close while the host is reachable. |
+| Gate | 618, 1747–1753, `core/gate.ts:66–90,142–158`, `reference/gate.ts:62–68,113–130` | One configuration per held step until publication or drop. The gate clears the remainder on shutdown. There is no fixed maximum queue length. |
+| Publication in `into` | 1376–1380, 1398–1473 | The previous gate and the batch of `go` results can retain the whole prefix through synchronous callbacks and replay of an interrupted release. The call releases its locals on return. |
+| Step in `take` | 1629–1672, 1697–1753 | One candidate result until the store verdict and host processing finish. A successful result can pass into `config` and the gate. Failed attempts must release their history too. |
+| Callbacks | 990–997, 1650–1665, `core/index.ts:1852–1888,3665`, `reference/index.ts:1981–2016,3481` | The delivery callback caches the step result. A store unit callback can reach the working and saved configurations. Normally these last one call. A callback or result kept by outside code has no lifetime bound. Clear private history references on every exit. |
+
+The waiting queue, `leaving`, progress batches, reader cache and receipts hold jobs, waiters, updates or
+values (623, 654–669, 688, 959–969, 1465–1467, 1854–1863). Keep history off those objects and off the
+input and outputs exposed to observers at 1723. A single old checkpoint can retain every intervening undo
+record even if all intermediate checkpoints have been dropped.
+
+**Sync bounds cannot cap this memory.** A subscriber queued 1,000 sends in one turn with `softHeld` and
+`hardHeld` both set to 1. The store confirmed each commit inside its step. Both kernels held 1,000
+configurations at once, then delivered all 1,001 sends including the trigger with no defects. The host
+records confirmation immediately but queues publication behind waiting inputs (1599–1620). The count checks
+cover only unconfirmed steps (734–735, 1754–1760). The timeout depends on the clock and a turn (772–809).
+Neither limit bounds the number of captures since the oldest live version.
+
+## History and replay
+
+**A mutable table alone changes a step's answer.** Suppose a configuration stores snapshot A of an object
+at 0. A handler raises an event carrying that same source at 0. The next handler reports whether its argument
+is A. It answers true. Another branch sees the source at 1. Restore 0 and replay the original step. Looking up
+the other branch's last entry would produce a fresh copy and a false answer. Replaying with the original
+version preserves true. Comparing the boolean output exposes the difference even in a test that ignores
+object identity.
+
+The logical call is `step(C, (I, H)) → (C′, outputs, H′)`. C is the application configuration, I the captured
+input with its time and H the history at step entry. H is immutable from the caller's perspective. Repeating
+the same call gives equivalent successors, including the same identity relationships in each execution.
+This preserves `step.function` and `step.takes-only-its-input` (`tools/claims.mjs:112–129`). The existing store
+snapshot and deterministic handler assumptions still apply (`docs/design.md:525–539`). A handler consulting
+a mutable external store or weak membership can observe a change independently of its arguments.
+
+| Boundary at `4d5a51db` | Where the version belongs in row 18 |
+|---|---|
+| `contract/index.ts:909,1121–1132,1223–1227` | Pair the input privately with the version and return the successor separately from the configuration and outputs. Callers cannot supply history through event fields. Keep the public package surface unchanged. |
+| `host/index.ts:889–909,1147–1155,1648–1666` | Capture the payload when handed over. Queued observations can advance history before this body runs. Supply the current version after the store, delivery and clock callbacks, just before calling the kernel. |
+| `core/index.ts:3610–3644` and `reference/index.ts:3426–3460` | Both rebuild an input from enumerable fields. Carry private history explicitly past that check. A mark on a raw body can be lost during reconstruction. Both kernels must implement the same version semantics independently. |
+| `core/index.ts:1896–1905` and `reference/index.ts:2023–2032` | Each restores application state and truncates outputs on a handler failure. A successful standalone capture in that execution still counts. Stage updates for a compound result until the entire graph passes. |
+| `host/index.ts:1667–1733` | Keep the successor provisional through the store verdict, including reentry after the kernel returns. On commit install it and resolve pending observations in admission order before `watch.stepped`, the start callback or the no-change return. Reentry must never overwrite a newer version. |
+| `host/index.ts:1456–1467,1477–1500,1685–1707` | Throw, abort, unknown outcome and lost step follow the existing close or loss path. Discard the attempted successor. Gate replay only releases the confirmed prefix. It never executes a handler or advances capture history again. |
+| `conformance/bench.ts:83–94`, `conformance/step.ts:107–160` and `checks/differential/kernel.test.mjs:1824,1873` | Thread the successor for the next direct step. Checkpoint the original full input to replay. Abandoning an exploratory branch must leave its parent unchanged. |
+
+For a nested send during capture, read before returning but do not decide identity against the predecessor
+of the still-running step. Suppose that step stores x while a trap queues `REMOVE(x)`. Resolving both
+independently against an empty history can create two different objects. Resolve the nested observation
+against the active step's successor. The handler must then remove the stored object. This is a requirement
+for the new implementation, alongside the [identity outcomes](../held-at-the-edge-execution.md#identity-outcomes).
+
+### Candidate measurements
+
+An outside reviewer reported the following results for a standalone prototype of Baker's rerooting over
+a `WeakMap`. They have not been independently reproduced here. They are workloads to repeat in both kernels.
+
+| Prototype check | Reported observation |
+|---|---|
+| Replay the comparison above | Same answer both times |
+| About 16,000 random branching captures | No disagreements with the model |
+| 3.6 million captures | Memory levelled off around 12 MB |
+| Time | About the same as the plain weak cache |
+| One old version retained across 100,000 more captures | About 42 MB retained |
+
+An implementation must avoid retaining dead sources through undo records. If a live source's old
+snapshot was collected, undo must clear the entry. Otherwise the current branch's value could remain visible.
+Measure both strong and weak snapshots. Include repeated switches between distant branches and a long chain
+with just one checkpoint, then release it. Compare the same histories with a simple reference model. Retained
+memory and the cost of switching roots remain open measurements.
+
 ## Kernel paths
 
 There are 21 explicit data `freeze` calls in each `index.ts` at this revision, excluding `Object.freeze` on
@@ -135,12 +214,13 @@ and defaults. Six controls pass. The repository suite has different expectations
 
 - Both kernels preserve answer and prepared aliases. A getter named `then` on a returned answer ran once
   before refusal on each kernel. Require zero such reads of caller data.
-- Five returns of the default object produced zero watcher callbacks, five fresh equal objects produced five.
-  All four combinations of direct and bound ADD and REMOVE worked with the same source or the stored item
-  on both kernels. A distinct equal source left the item in the list.
-- In the [weak-key control](assertions.md#shared-constants-and-repeat-handovers), collection erased all 100
-  observable marks when only weak references held the snapshots. Each strong control preserved 100. This
-  rules out a weak reference alone for the proposed guarantee. It does not choose a cache.
+- Five returns of the default object produced zero watcher callbacks. Five fresh equal objects produced five.
+  The [two outcome tables](../held-at-the-edge-execution.md#identity-outcomes) distinguish existing controls
+  from future acceptance cases. Both kernels passed all 96 ADD and REMOVE combinations, with no defects, on
+  Vue 3.5.0, 3.5.13 and 3.5.47. The ADD, INSPECT, REMOVE sequence needs an editable source and remains unbuilt.
+- In the [weak-key control](assertions.md#shared-constants-and-repeat-handovers), each strong control retained
+  100 of 100 marks. Weak references alone retained zero in that run. Both outcomes meet the proposed lifetime
+  guarantee. The weak-only result may vary with collection. Neither cache has been selected.
 
 For a cost baseline, create a list of plain `{ id }` objects once per size. Send a fresh `{ type: 'SAVE', rows }`
 each time to a handler storing the same list. Use one live binding, a manual clock and the memory store.

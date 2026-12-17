@@ -1,8 +1,9 @@
 # apack consumers of object identity
 
-**Stop before building.** No shipping handler, snapshot reader or Vue component was found to require stored
-data to be the caller's original object. Eight host handlers depend on the original **input** as a key.
-Copying would refuse legitimate requests. Two test handlers would also lose the link to the delivered message.
+**apack must migrate its permission checks before switching runtimes.** Decision 10 and row 18 can proceed
+independently. No shipping handler, snapshot reader or Vue component was found to require stored data to be
+the caller's original object. Eight host handlers depend on the original **input** as a key. Copying would
+refuse legitimate requests. Two test handlers would also lose the link to the delivered message.
 Reusing a copy on every subsequent send cannot make it the key that the caller registered before the first send.
 
 These are apack paths at `1b6afd41079c0b685e53afa3e97e6a70fb277ae6`, relative to `packages/`.
@@ -29,45 +30,70 @@ Below, `host` means `apack-host/src`, `sdk` means `apack-sdk/src` and `features`
   `authorizedDevRequests.has(args)` misses the copy. Keep the permission with the individual trusted control
   request through dispatch and check it at entry alongside the environment check.
 
-**Recommendation.** Give the host adapter a way to bind context to one delivery through queueing, cancellation
-and nested sends. A handler would ask that delivery for the settings service or development permission. Keep the
-resolver and permission out of the data. Neither an ID supplied by the caller, a comparison of equal contents,
-a global variable around `send`, nor a mark on a reusable snapshot establishes which request this is.
-The following is the target at the app call sites, expressed as pseudocode. It assumes no new kernel API.
+**Migration decision.** The five settings asks and two development asks will read permission from their own
+trusted delivery. Convert `RESET_APP` to an ask inside the host. This conversion remains to be built.
+Bind authority to the receiver, operation and individual request. Reject missing or mismatched authority even
+when the arguments match a permitted request or the same source was authorised earlier. Keep the resolver and
+permission outside the payload. Bind it before the bus copies the payload, including when it builds
+`incomingEvent` from the arguments in `host/bus/bus.ts:746–748`. Preserve that context through queueing.
+Neither an ID in the payload nor a mark on a reusable snapshot identifies a trusted delivery.
 
-| Current expression | Desired read from the host adapter |
+The following app expressions are pseudocode. They assume no new kernel API.
+
+| Current expression | Read from the host adapter |
 |---|---|
 | `settingsRequestAdmin(args)` or `settingsRequestAdmin(event)` | `delivery.settingsAdmin()` |
 | `settingsRequestAccess(args).service` | `delivery.settingsService()` |
 | `isDevPackRequestAuthorized(args)` | `delivery.allowsDevPackRequest()` |
 
-The extra plumbing is a real cost. No equally simple replacement has been demonstrated. Settle the adapter
-and its public cost before adopting the decision. Keep the present denials for unmarked calls, even if their
-arguments equal those of an authorized request or a source is sent again after its permission expires.
-
-Use the real app paths in `apack-host/tests/features/settings/be/system.spec.ts:194–266`,
-`apack-host/tests/features/packs/be/system.spec.ts:1492–1549`,
-`apack-host/tests/services/write-ownership.spec.ts:434–444,518–522` and
-`server/tests/transport/tool-server.spec.ts:722`. Exercise a queued request, cancellation and revocation too.
+The adapter and direct tests need extra work. Application handlers should have one place to ask for access.
+The migration review must show the before and after at the real call sites and verify the bus paths below.
 
 ### What the current runtime can carry
 
-The first option to test for the seven asks is the existing `port.ask` delivery argument and the host's
-`deliver` wrapper in `runtime/index.ts:115–145,218–222,713–725,916–925` and `host/index.ts:990–998,1638–1657`.
-Have the trusted adapter associate the resolver with the delivery at dispatch. Restrict access to the intended
-handler and request. The wrapper runs a whole step, so forwarding, raised events and nested requests must not
-gain permission merely by running inside it. Work itself can run later outside the wrapper.
+Use the `port.ask` delivery argument and the host's `deliver` wrapper in apack-state
+`runtime/index.ts:115–145,218–222,713–725,916–925` and `host/index.ts:990–998,1638–1657`.
+Preserve the origin.
+Pass an explicit neutral delivery for unprivileged calls so they cannot inherit an enclosing permission.
+A plain event or an ask without its own delivery must never gain authority from the surrounding scope.
+The wrapper runs a whole step. Verify that raised events, forwarded messages and nested asks get no implicit
+permission, and restore the enclosing delivery on return or throw. Work can run later outside the wrapper.
 
-A control on `4d5a51db` queued two asks from a subscriber using the very same argument object and two different
-delivery contexts. On both kernels `prepare` saw contexts 1 then 2 and `done` saw 1 then 2. An ordinary event
-in between saw neither. This demonstrates separation at the runtime boundary. The apack transport and its
-permission checks were not connected to it.
+The bus sets and restores a variable around dispatch in `host/bus/delivery.ts:54–56` and
+`sdk/events/delivery.ts:157–174`. In a control using those SDK helpers and both kernels at `4d5a51db`, a
+subscriber queued messages in an inner delivery while handling an outer one. The inner scope returned before
+the queue drained. Both kernels observed the same results.
 
-`RESET_APP` is an event. `port.tell` receives only origin metadata. Evaluate translating this one command to a
-host-internal ask at the existing bus boundary. Keep the external event contract, the idle-state check and
-the failure broadcast at `host/features/settings/be/system.ts:240–246`. Check both permitted and denied calls
-through the bus, including a queued reset that becomes invalid before dispatch. If the translation changes
-ordering, failure delivery or how an author has to express the operation, bring that example back for review.
+| Queued message | Scope seen on entry |
+|---|---|
+| Plain event | Outer |
+| Ask without a delivery | Outer |
+| Ask with its own delivery | Inner |
+| Ask with an explicit neutral delivery | Neutral |
+
+In a separate control with no enclosing scope, two queued asks shared an argument object but had different
+deliveries. On both kernels `prepare` saw contexts 1 then 2 and `done` saw 1 then 2. An ordinary event in
+between saw neither. These controls exercise scope, without the application's permission checks.
+
+Keep the renderer's reset request and the existing completion and failure broadcasts
+(`renderer/src/runtime/settings.ts:45–46`, `host/features/settings/fe/machine.ts:352–356`). Translate the
+request at the bus boundary. Start only when idle and authorised, refuse during data replacement, ignore
+duplicates during reset and preserve busy and partial failure handling. Check `APP_RESET_COMPLETE` and
+`APP_RESET_FAILED` without an extra reply (`host/features/settings/be/system.ts:239–315`).
+
+### Migration checks
+
+An outside reviewer reported four failures after copying every payload through apack's real bus. All four
+passed when permission came from the existing delivery scope. The reviewer also identified five tests that
+bypass the bus and need updating. Those counts have not been independently rerun here. Give direct tests
+their own delivery or exercise the bus. Keep negative cases for calls with no authority.
+
+Use `apack-host/tests/features/settings/be/system.spec.ts:159–285`,
+`apack-host/tests/features/packs/be/system.spec.ts:1492–1549`,
+`apack-host/tests/services/write-ownership.spec.ts:434–444,518–522` and
+`server/tests/transport/tool-server.spec.ts:722`. Exercise queued requests, cancellation, revocation,
+replacement of a pack runtime and repeated equal payloads with different permissions. Include a queued reset
+that loses permission before dispatch.
 
 ### Comparisons inside handlers
 

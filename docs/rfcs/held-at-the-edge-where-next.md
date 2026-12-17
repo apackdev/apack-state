@@ -1,7 +1,7 @@
 # Held at the edge: where apack-state and the paper go next
 
 The owner adopted decisions 1 to 9 on 2026-12-10. Decision 10 is proposed in pull request 265, revised
-2026-12-17 after the [compatibility audit](../plans/row-18/audit.md). Merging that proposal records adoption.
+2026-12-17 after the [compatibility audit](../plans/row-18/audit.md). Merging it adopts decision 10 and opens row 18.
 [Section 12](#12-what-was-decided) lists the decisions and what each costs.
 
 Everything under "Measured" was run for this document on `master` at `5e1a62d`, on Node 24.16.0.
@@ -658,8 +658,8 @@ in `runtime/index.ts`; `package/vue.ts`; and by a second reader `reference/index
 ### 5.8. A kernel holds only what it made
 
 **Decision 10, proposed.** A sender keeps the right to edit its form. A reader gets a frozen snapshot of what
-the sender handed over. Sending the same unchanged object twice gives the receiving system the same snapshot.
-This is also the rule for defaults, work, progress and everything a handler gives back.
+the sender handed over. The same system reuses the latest snapshot while it remains strongly reachable
+and its source is unchanged. This also applies to defaults, work, progress and everything a handler gives back.
 
 On [the audited version](../plans/row-18/audit.md) the following all happen.
 
@@ -681,8 +681,9 @@ On the input's turn use the usual rules for delivery, failure, abandonment, shut
 no retry against the caller's object and no new synchronous throw from `send`.
 
 Reserve the position, target and receipt of an admitted input before inspecting the payload. A trap can send a
-second event. Capture it before the nested send returns, and deliver the outer event first. No partially captured
-input can run. An admission that loses its target or races a close still settles exactly once.
+second event. Finish reading it before the nested send returns. Identity resolution can wait for the enclosing
+operation as described [below](#where-the-history-travels). Deliver the outer event first. No partial input can
+run. An admission that loses its target or races a close still settles exactly once.
 
 | First handoff | What that means |
 |---|---|
@@ -717,33 +718,70 @@ of `data.frozen` and `data.checked-once`. The allowed data kinds and the guarant
 
 #### Which objects compare equal
 
-**Unchanged means unchanged since this system last successfully took this source.** This applies across entry
-points and separate sends, even when the previous value did not end up in state. Rejection of a graph changes
-no part of that history. Neither another system, a cache eviction nor garbage collection may change a result.
-Use the most recent version only. When capture reenters, order the observations by admission. A nested
-call must finish reading its source before returning. It can wait for the outer capture to finish before
-resolving identities. A later delivery failure cannot change the observation.
+**Reuse the last snapshot of an unchanged source while that snapshot is strongly reachable.** Unchanged means
+unchanged since this system last successfully captured that source. Apply the rule at each node, including a
+child retained without its parent. State, a queued value, an answer or a reader can keep a snapshot alive.
+Weak membership alone gives no guarantee. Once the last strong reference goes away, reuse and a fresh copy
+are both allowed. Another system's observations and cache eviction cannot break a live identity.
 
-- Compare the observed shape above, primitive values by `Object.is` and children by the identities of their
-  captured versions. Changing a child replaces the path to it and preserves untouched siblings. Replacing a child
-  by a distinct equal object counts as a change. Two equal objects created separately stay distinct.
-- `ADD(x)` followed by `REMOVE(x)` must remove the item when the handler filters by `!==`. If the system took
-  an edited `x` in between, editing it back does not recover the old identity. An edit that the system never saw
-  cannot count. Sending a value read from that state back into the same system preserves the value itself.
+Every successful capture advances history, even if the recipient discards the result. A refused capture changes
+nothing, including for children visited before the refusal. Losing the most recent snapshot to collection can
+cause a miss. It can never make an earlier version current again.
+
+- Compare the observed shape above, primitive values by `Object.is` and children by their captured identities.
+  Changing a child replaces the path to it and preserves unchanged siblings. Replacing a child with a distinct
+  equal object counts as a change. Two equal objects created separately stay distinct.
+- After `ADD(x)`, `REMOVE(x)` must remove the item when the handler filters by `!==`. If `INSPECT(x)` took an
+  edited version in between and kept nothing, restoring the original contents does **not** restore the old
+  identity. If inspection was refused, the same removal succeeds. See the
+  [two outcome tables](../plans/held-at-the-edge-execution.md#identity-outcomes).
 - `answered(x, { data: { value: x } })` gives the caller the very value stored. The same holds for the input to
   work in `prepared`. Even a source with traps is inspected just once across both parts.
-- A constant used as default data and then returned by a handler or sent in an event has one identity in the
-  system while unchanged. Compare a later handoff with the default as captured at definition. Starting must
-  neither revisit the source nor overwrite a newer observation of that source with an old default.
-- A different kernel copies a foreign value. Replaying a captured input from the same configuration gives the
-  same observable result. A later step, another run or an exploration branch cannot change a previous comparison.
-  A mutable process-wide table consulted during replay would violate `step.function`.
+- Match a constant returned by a handler or sent in an event to the live default captured at definition if it
+  is still the same version. Starting must neither revisit the source nor replace a newer observation with an
+  old default. Distinct systems can use the same definition independently.
+- An owned value read from the system and sent back keeps its identity. A different kernel copies it.
 
-**One comparison does change.** The original outside object and the stored snapshot are different. A caller
-must compare a value read back, or use a domain identifier where one exists. A weak table keyed by the caller's
-object also misses. The [caller audit](../plans/row-18/identity.md) found request authority tied to object
-identity in apack. Those paths need a trusted replacement before migration. A field in untrusted data cannot
-supply authority. This is a reason to stop and review compatibility before building.
+The original outside object and the stored snapshot are different. Compare a value read back or use a domain
+identifier where one exists. A weak table keyed by the caller's object also misses. In apack, seven asks will
+read authority from their own trusted delivery and `RESET_APP` will become an ask. A plain event or an ask
+without its own delivery can see another request's scope. The [permission changes](../plans/row-18/identity.md)
+must be proved before apack migrates. Merging this proposal adopts decision 10 and lets row 18 start.
+
+#### Where the history travels
+
+**Keep `step.function` strict.** The same configuration and the same complete input must give the same
+configuration and outputs, including observable sharing. A system's history is a sequence of immutable logical
+versions. The version used to run a step belongs to its private execution input. The step returns its successor
+alongside the result. Neither kernel may depend on which version a shared table happens to hold.
+
+1. **At handover**, reserve order and finish reading the source before returning. Resolve each successful
+   observation in admission order against the host's current history. Queue the snapshot or refusal. A waiting
+   input keeps its own contents even if more handovers advance history before it runs.
+2. **Immediately before execution**, after the store, delivery and clock have had their callbacks, pair that
+   input with the then-current version. Pinning the version at enqueue would let an earlier input undo later
+   observations. Putting it only in the application configuration would miss handovers between steps.
+3. **Inside the step**, each capture sees earlier successful captures in that execution. A send that reenters
+   the host during capture or execution must finish observing its own source synchronously. Resolve its identity
+   after the enclosing capture or step, in admission order, without reading the source again. This prevents a
+   nested send and a handler result from independently creating copies against the same predecessor.
+4. **On commit**, install the successor and resolve pending observations in order before notifying observers,
+   taking the unchanged-state shortcut or invoking another step. Rolling back a handler's changes leaves
+   separate successful captures in that live execution intact. Discarding an entire speculative attempt
+   leaves its parent untouched. A store abort, unknown outcome or loss publishes no
+   attempted successor. The host follows its existing shutdown rules. There is no new automatic retry.
+
+Replay uses the original execution input and its version. For example, a handler raises an event carrying a
+constant. The receiver compares it with the item already in state and emits `true`. A different branch sees
+an edit. Restore the constant and replay the first step from its checkpoint. It must still emit `true`.
+Using the second branch's history could make it emit `false` even with identical handler reads. As with store
+reads, replay assumes the same observations by the handler. History cannot reproduce a changed external read.
+
+Only the active execution and deliberately retained replay checkpoints need old versions. Keep them out of
+application data, published configurations, the gate, logs and receipts. Direct kernel callers must thread the
+same versions and restore the original one on replay. The
+[host audit](../plans/row-18/audit.md#how-long-the-host-holds-a-configuration) explains why durability bounds
+cannot limit the memory used by a history attached to every configuration.
 
 #### Cost and the open implementation question
 
@@ -757,11 +795,20 @@ graph and stack-safe traversal in both kernels. One handoff needs to distinguish
 even if a longer-lived index exists. Measure whether that requires a separate map. Keep each system's history
 independent, with no strong path from the index back to an otherwise dead source.
 
-Compare a weak key with a strong last snapshot against a weak key with a weak reference to the last snapshot.
-The former can retain a large old graph while an emptied source lives. The latter can forget an identity still
-observable through a `WeakMap` keyed by a previously returned snapshot. Test both, including that observation.
-An optimisation that skips recording a value must also preserve version changes when nothing stored the value.
-No cache is selected here. Report any conflict with the guarantees before changing one.
+Measure both a strong and a weak reference to the last snapshot under a weak source key. The strong variant
+can retain a large graph while an emptied source lives. The weak variant may lose a mark visible only through
+a `WeakMap`. Both must meet the same strong-reachability guarantee and record every successful capture.
+
+One candidate is **Baker's rerooting** over a `WeakMap`. The current root holds the table. Other versions
+point towards it through records of how to undo the changes. Selecting an old version reverses that path and
+applies the differences. This sharing is private. Looking up any version must always give the answer for that
+version, regardless of which branch used the table last. The usual path stays at the newest version.
+
+An old checkpoint can keep all the differences since it alive. Dropping one intermediate version need not
+free them. Switching distant branches costs work proportional to the differences traversed. Benchmark both
+costs and keep source keys weak even in undo records. A collected prior snapshot must restore a miss on undo,
+never a different branch's value. The [audit](../plans/row-18/audit.md#history-and-replay) separates reported
+prototype results from required kernel measurements. The representation remains open.
 
 Row 18 measures full systems on both kernels. A repeatable loss on a one-field step stops the work for review.
 If repeated events or retained memory cost too much, show the alternatives and the tradeoffs. Freezing handler
@@ -797,6 +844,10 @@ Design says the configuration is "plain data, and all the kernel remembers". Tha
 possible that section 11.1 of the settled writes RFC wants: a system started from a configuration that was kept, a
 recording that begins partway through a session, and a configuration an inspector can show. A recording that begins
 where its session began does not need it: run again from the start, the handlers make the same functions again.
+
+Under [section 5.8](#where-the-history-travels), a replay also needs the complete input, including its history
+version. The host supplies this version. The configuration stays plain data. Replaying an in-process checkpoint
+does not promise to preserve JavaScript object identity across a restart.
 
 It is true of almost everything. A handler, a piece of declared work and its `done` are functions, but a definition
 gives each back by its name and place, so the configuration need only say which. **What an answer `awaits` is not
@@ -1387,13 +1438,12 @@ wrote the four RFCs. Their agreement still needs independent review.
    5.7](#57-a-click-reaches-the-state-it-was-shown-or-nothing) has the rule. It costs one optional field on two
    inputs, one reader and one claim, and changes the meaning of nothing that exists. Taken 2026-12-10, after the other
    eight.
-10. **Proposed. A kernel holds only what it made.** A handoff fixes an owned, frozen snapshot or a refusal.
-    Outside values stay editable. An unchanged source gives the same snapshot in that system across handoffs.
-    An edit replaces only affected paths. A caller's object and the stored copy are distinct. This costs a full
-    read on every handoff of outside data and can break callers using the original as a key. The
-    [audit](../plans/row-18/audit.md) records the cases that need a decision before building.
-    [Section 5.8](#58-a-kernel-holds-only-what-it-made) specifies the guarantee. Row 18 measures the mechanisms
-    before choosing one. A slower one-field step stops the work for review.
+10. **Proposed. A kernel holds only what it made.** Capture a frozen snapshot or a refusal at handover. The
+    source stays editable. Reuse the last snapshot of an unchanged source in this system while the snapshot is
+    strongly reachable. History travels with the execution input so replay sees the same version. Outside data
+    must be read in full each time. The stored value is distinct from its source.
+    [Section 5.8](#58-a-kernel-holds-only-what-it-made) specifies the contract. Row 18 measures the alternatives.
+    The [permission migration](../plans/row-18/identity.md) belongs to apack before its switch to this runtime.
 
 Also settled: `graph/` is kept and frozen. It has a consumer, apack's pack build (`validate-graphs.ts`,
 `validate-machine-handlers.ts`). It reads declared tables, removing `awaits` deletes its reader that follows
@@ -1411,7 +1461,7 @@ one line, and if the boundary cannot be named, the step stops and reports it. Th
 an import on SQLite through the public package and the Vue binding, that every step after it keeps passing: it is the
 one place the package, a real store and the binding meet before the workspace of step 9. Step 2 is where a real use is
 most at risk of getting worse: a field that held a `Date` holds a number, and an event that carried a `Set` carries a
-list.
+list. The [delivery changes](../plans/row-18/identity.md) belong to step 8. Review their author cost there.
 
 | | Builds | Its gate |
 |---|---|---|
@@ -1422,14 +1472,14 @@ list.
 | 5 | The rest of [section 7](#7-milestone-3-locality), the draft after 2 | Each row a claim with a measurement in the check |
 | 6 | [6.4](#64-what-is-held-finished) | `open-files.ts` rewritten on it |
 | 7 | The runtime takes `calls`, after 1. Then [section 8](#8-the-dividend)'s first item for one system, once step 3 has removed `awaits` | The package's options are unchanged. A race seeded in an exemplar is found, and replayed from what the failure gave. A run that was not complete says so |
-| 8 | apack moves, after 1 to 3, 6, 7, 11, 12, 14 and 15, with its measures written first, with its adapter over elmdb's version 3 ([5.5](#55-what-leaves-waits-for-the-disk-on-apacks-store-too)), and after the key press of [section 6.1](#what-apack-holds-today) has a design. That design is apack's to write, in `@apackdev/sdk/fe`, and has no step here | As the README has it. The three items of 5.3 are done. The adapter passes the testing kit's cases for a store, and the reading of the delay on apack's store is in the adapter's pull request |
+| 8 | apack moves, after 1 to 3, 6, 7, 11, 12, 14 and 15, with its measures written first, with its adapter over elmdb's version 3 ([5.5](#55-what-leaves-waits-for-the-disk-on-apacks-store-too)), and after the key press of [section 6.1](#what-apack-holds-today) has a design. That design is apack's to write, in `@apackdev/sdk/fe`, and has no step here | Prove [apack's permission changes](../plans/row-18/identity.md#migration-checks) through its bus. The three items of 5.3 are done. The adapter passes the testing kit's cases for a store, and the reading of the delay on apack's store is in the adapter's pull request |
 | 9 | [6.5](#65-one-application-through-the-package) and [6.7](#67-a-manual-for-someone-building) | The workspace runs from the manual's examples. A seeded race in it is found and replayed |
 | 10 | The router binding, on the binding of 4, from pull request 246. After 1 to 3, so that it does not take from them | Its cases pass on a send that returns a promise and a binding that tracks fields. Its use is shown by its cases, which mount a component under a router |
 | 11 | [5.5](#55-what-leaves-waits-for-the-disk-on-apacks-store-too), first half, after 1 and before 8: the claim, the crash check, and a store's cases in the testing kit | The crash check fails on a store wired as apack's is today, a `transact` with no watermark, and names the output that left |
 | 12 | 5.5, second half, before 8: the host asks for the sync, the bounds, a store that says what it is. All in this package, on the simulated store | The crash check and the sync counts pass under every schedule. No test or exemplar gains a line |
 | 13 | [Section 9](#9-the-paper): the paper, version 0.2 | Every "demonstrated" names a program in the published artifact, at one pinned commit |
 | 14 | [5.7](#57-a-click-reaches-the-state-it-was-shown-or-nothing): what a component sends names the run it was shown. After 1 and 4 | A click on a state that was stopped and started again at its address reaches nothing, on SQLite through the binding with the sync held. A handle reaches the one there now, as before |
-| 15 | [5.8](#58-a-kernel-holds-only-what-it-made), after execution rows 1 to 17 and before step 8. Row 11 covers design only. Building 6.4 and writing the paper do not delay this row | Resolve the audit stops first. Preserve identity across sends, detach defaults and handler results, keep forms editable, deliver values and refusals in order and preserve each progress report. Keep step 5's costs and the cost of a one-field step |
+| 15 | [5.8](#58-a-kernel-holds-only-what-it-made), after execution rows 1 to 17 and before step 8. Row 11 covers design only. Building 6.4 and writing the paper do not delay this row | Reuse live snapshots and replay the original history. Detach defaults and handler results, keep forms editable, deliver values and refusals in order and preserve each progress report. Preserve step 5's costs and the cost of a one-field step |
 
 ## 14. What was run, what was read, and what was not verified
 
@@ -1542,8 +1592,8 @@ step's prefix.
 
 **Update, 2026-12-17.** The [row 18 audit](../plans/row-18/audit.md) separates observations on `4d5a51db`
 and apack `1b6afd41` from proposed behaviour. It supersedes the earlier counts for 5.8. No candidate
-implementation has been measured in a running kernel. The cost of repeated handoffs, retained memory, replay
-and the replacement for apack's request authority all need verification before shipping.
+implementation has been measured in a running kernel. Row 18 must verify replay and measure repeated handoffs
+and retained memory. apack must verify its request permissions through the real bus before it migrates.
 
 ## Appendix A: the programs
 
