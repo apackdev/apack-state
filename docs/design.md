@@ -741,7 +741,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   answer payload remains data. Forwarding proxies can wrap either helper or a declared refusal.
   A helper's control fields must be own data properties. A malformed helper fails the ask before any
   change is applied. The change itself can supply inherited fields. Inspection runs with the handler
-  scope closed. Only the draft body can use that scope again.
+  scope closed. Only the draft body can use that scope again. A handler can spread the change
+  returned by another handler without copying private inspection records.
 - **Every successful capture counts.** A handler filtering by `!==` in `REMOVE(x)` removes an unchanged
   item added by `ADD(x)`. Edit `x`, send `INSPECT(x)`, then restore it before `REMOVE(x)` and the item stays,
   even when `INSPECT` stored nothing. If only another system saw the edit, removal succeeds. A refusal

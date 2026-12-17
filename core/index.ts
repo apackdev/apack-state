@@ -69,8 +69,8 @@ import {
   type Owned,
   type OwnedValue,
 } from '../contract/ownership.ts'
-import { finishChange, resultOf, payloadOf, rollback, type Result, type FinishResult } from '../contract/result.ts'
-import { unpack, type Change as Envelope } from '../contract/change.ts'
+import { resultOf, payloadOf, rollback, type Result, type FinishResult } from '../contract/result.ts'
+import { inspecting, unpack, type Change as Envelope } from '../contract/change.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
 import { ascending, drop, each, empty, get, isMap, type Key, type PMap, put } from './map.ts'
@@ -1566,7 +1566,8 @@ function within<T>(
   }
   let live = true
   const alive = (): void => {
-    if (!live) throw new Error(`${where}: a scope was used after the handler it was given to had returned`)
+    if (!live || inspecting(scope.raise))
+      throw new Error(`${where}: a scope was used after the handler it was given to had returned`)
   }
   /** The first thing the scope refused to do. A handler that was refused has failed, whether or not it caught it. */
   let broke: { readonly error: unknown } | undefined
@@ -1575,7 +1576,7 @@ function within<T>(
       try {
         return does(...args)
       } catch (error) {
-        if (live) broke ??= { error }
+        if (live && !inspecting(scope.raise)) broke ??= { error }
         throw error
       }
     }
@@ -1773,15 +1774,12 @@ function within<T>(
     }),
   })
   try {
-    const raw = body(scope, answering, (run, field) => {
+    const made = body(scope, answering, (run, field) => {
       // Reading the result cannot use a saved scope. Only the declared edit
       // beside a tagged answer or preparation is still handler code.
       return resultOf(w.history, scope.raise, run, field, (active) => {
         live = active
       })
-    })
-    const made = finishChange(scope.raise, raw, (active) => {
-      live = active
     })
     if (broke !== undefined) throw broke.error
     return made

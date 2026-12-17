@@ -8,8 +8,8 @@
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
-import { deferChange, withEdits, type Editing } from '../contract/result.ts'
-import { unpack } from '../contract/change.ts'
+import { withEdits, type Editing } from '../contract/result.ts'
+import { inspectChange, unpack } from '../contract/change.ts'
 import { returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
@@ -197,17 +197,17 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
  * edited before it is left, so it is left out. What is no change with an edit is handed on as it is, for the kernel
  * to judge.
  */
-const settleNext = (gave: unknown, data: Data, root: Def, editing: Editing): unknown => {
+const settleNext = (gave: unknown, data: Data, root: Def, editing?: Editing, scopeKey?: object): unknown => {
   if (typeof gave !== 'object' || gave === null) return gave
-  const change = unpack(gave)
+  const change = scopeKey ? inspectChange(scopeKey, gave) : unpack(gave)
   if (
     typeof change.data !== 'function' ||
     (change.envelope.proto !== Object.prototype && change.envelope.proto !== null)
   )
     return change
   const edit = change.data as (draft: unknown) => unknown
-  const changed = edited(data, (draft) => editing(() => edit(draft)))
-  const target: unknown = change.destination?.value
+  const changed = edited(data, editing ? (draft) => editing(() => edit(draft)) : edit)
+  const target: unknown = Object.getOwnPropertyDescriptor(change, 'at')?.value
   if (typeof target === 'string') {
     const kept = fieldsAlong(root, target)
     for (const field of Object.keys(changed)) if (!kept.has(field)) delete changed[field]
@@ -230,8 +230,8 @@ const answerStep = (fn: unknown, root: Def): unknown => {
 const step = (fn: unknown, at: number, root: Def): unknown => {
   if (typeof fn !== 'function') return fn
   return (...given: unknown[]): unknown => {
-    const scope = given[at] as { readonly data: Data }
-    return deferChange((fn as Fn)(...given), (next, editing) => settleNext(next, scope.data, root, editing) as Next)
+    const { data, raise } = given[at] as { readonly data: Data; readonly raise: object }
+    return settleNext((fn as Fn)(...given), data, root, undefined, raise)
   }
 }
 

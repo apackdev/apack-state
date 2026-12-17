@@ -19,35 +19,51 @@ export function draftsOf(data: unknown): Adapter | undefined {
 // The typed door looks for drafts before the kernel sees the change. Keep the
 // observation with its result, never on the caller's source. Rebuilding a
 // definition or passing it to another installed copy can wrap it again.
-class Inspected extends Handover {
-  // oxlint-disable-next-line no-unused-private-class-members -- brand check only
-  #read = true
-  declare readonly envelope: Header
-  readonly destination: PropertyDescriptor | undefined
+class Inspected {
+  readonly #header: Header
+  readonly at: unknown
   data: unknown
   constructor(header: Header, at: PropertyDescriptor | undefined, data: unknown) {
-    super(undefined, header)
-    this.destination = at
+    this.#header = header
+    this.at = at?.value
     this.data = data
+    // A composed handler can spread this result. Keep the same two public
+    // fields and defer a computed destination until somebody reads it.
+    if (at?.get) {
+      const get = at.get
+      Object.defineProperty(this, 'at', { get: () => Reflect.apply(get, header.source, []) })
+    }
   }
   static known(value: object): value is Inspected {
-    return #read in value
+    return #header in value
   }
-  // Only a computed destination is executable. Run it on the original receiver
-  // after the handler scope closes and the kernel has captured the data.
-  get at(): unknown {
-    const at = this.destination
-    return at?.get ? Reflect.apply(at.get, this.envelope.source, []) : at?.value
+  get envelope(): Header {
+    return this.#header
   }
   access(payload?: Handover): Handover {
-    const drafts = draftsOf(this.data)
-    return payload || drafts ? new Handover(payload?.result, this.envelope, drafts) : this
+    return new Handover(payload?.result, this.#header, draftsOf(this.data))
   }
 }
 const CHANGE = Symbol.for('@apackdev/state/inspected-change/v1')
 const registry = globalThis as { [CHANGE]?: typeof Inspected }
 const Change = (registry[CHANGE] ??= Inspected)
 export type Change = Inspected
+
+// A typed handler may call and spread another handler. Suspend its own
+// scope only while inspecting the returned envelope, then let the explicit
+// draft run normally. A trap can run another system before it returns.
+const READING = Symbol.for('@apackdev/state/inspecting-change/v1')
+const scopes = globalThis as { [READING]?: object[] }
+const reading = (scopes[READING] ??= [])
+export const inspecting = (key: object): boolean => reading.includes(key)
+export function inspectChange(key: object, value: object): Change {
+  reading.push(key)
+  try {
+    return unpack(value)
+  } finally {
+    reading.pop()
+  }
+}
 
 // A change can also be a node in the payload. Save every descriptor by
 // position, including symbols, hidden fields and keys that disappeared.

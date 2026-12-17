@@ -73,7 +73,7 @@ function inspect(history: History, raw: unknown, field: string, inner = false, c
   // Inspect the same source the graph walk will use. A direct mirror may
   // represent a user projection whose descriptors are observable.
   const value = mirrors.direct?.resolve(raw) ?? raw
-  if (change?.header(value)) return { value }
+  if (change?.envelope.source === value || change?.envelope.inherited?.has(value)) return { value }
   if (history.has(value)) return inner || Array.isArray(value) ? { value } : (control(value) ?? { value })
   if (isBuiltRefusal(value)) return { value, refusal: value }
   if (!inner && (isAnswered(value) || isPrepared(value))) return { value }
@@ -103,54 +103,6 @@ function inspect(history: History, raw: unknown, field: string, inner = false, c
 
 export type FinishResult = (run: () => unknown, field: 'answer' | 'prepared') => Result
 
-// Typed changes are opened after their handler returns. Carry the normalizer
-// on a private wrapper, so the common case needs no scope registry entry.
-class Deferred {
-  // oxlint-disable-next-line no-unused-private-class-members -- brand check only
-  #pending = true
-  readonly value: object
-  readonly settle: Settle
-  constructor(value: object, settle: Settle) {
-    this.value = value
-    this.settle = settle
-  }
-  static known(value: unknown): value is Deferred {
-    return typeof value === 'object' && value !== null && #pending in value
-  }
-}
-const DEFER = Symbol.for('@apackdev/state/deferred-change/v1')
-const registry = globalThis as { [DEFER]?: typeof Deferred }
-const DeferredChange = (registry[DEFER] ??= Deferred)
-
-export function deferChange(raw: unknown, settle: Settle): unknown {
-  if (typeof raw !== 'object' || raw === null || DeferredChange.known(raw)) return raw
-  return new DeferredChange(raw, settle)
-}
-
-export function finishChange<T>(key: object, raw: T, active: (live: boolean) => void): T {
-  if (!DeferredChange.known(raw)) return raw
-  active(false)
-  return editedChange(key, {}, raw.settle, raw.value, active) as T
-}
-
-function editedChange(key: object, call: Pending, settle: Settle, raw: unknown, active: (live: boolean) => void): Next {
-  return settle(raw, (edit) => {
-    edits.set(key, call)
-    active(true)
-    let changed: unknown
-    try {
-      changed = edit()
-    } catch (error) {
-      call.refused ??= { error }
-    } finally {
-      edits.delete(key)
-      active(false)
-    }
-    if (call.refused) throw call.refused.error
-    return changed
-  })
-}
-
 export function resultOf(
   history: History,
   key: object,
@@ -171,7 +123,21 @@ export function resultOf(
   const { value } = result
   if (!isAnswered(value) && !isPrepared(value)) return result
   if (call.settle && value.next !== undefined) {
-    const next = editedChange(key, call, call.settle, value.next, active)
+    const next = call.settle(value.next, (edit) => {
+      edits.set(key, call)
+      active(true)
+      let changed: unknown
+      try {
+        changed = edit()
+      } catch (error) {
+        call.refused ??= { error }
+      } finally {
+        edits.delete(key)
+        active(false)
+      }
+      if (call.refused) throw call.refused.error
+      return changed
+    })
     result.value = isAnswered(value) ? answered(value.answer, next) : prepared(value.input, next)
   }
   return result

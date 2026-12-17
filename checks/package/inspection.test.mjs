@@ -85,6 +85,26 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
     assert.equal(sys.read(h)?.data.n, 1)
   })
 
+  for (const kind of ['fields', 'draft'])
+    run('a composed ' + kind + ' handler can spread a returned change', async (sys) => {
+      const base = state()({
+        data: { n: 0 },
+        on: {
+          SET: () =>
+            kind === 'draft'
+              ? {
+                  data(d) {
+                    d.n++
+                  },
+                }
+              : { data: { n: 1 } },
+        },
+      })
+      const h = sys.start('s', state()({ data: { n: 0 }, on: { SET: (e, s) => ({ ...base.on.SET(e, s) }) } }))
+      await sys.send(h, { type: 'SET' })
+      assert.equal(sys.read(h).data.n, 1)
+    })
+
   run('a completed change inspection survives revocation', async (sys) => {
     const { proxy, revoke } = Proxy.revocable(
       { data: { n: 1 } },
