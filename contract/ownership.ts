@@ -385,7 +385,26 @@ type Validate = (fields: Readonly<Record<string, unknown>>) => string | undefine
 const kernels = new WeakMap<Kernel['step'], Run>()
 const readers = new WeakMap<Kernel['step'] | Kernel['create'], Reader>()
 const validators = new WeakMap<Kernel['step'] | Kernel['create'], Validate>()
-const versions = new WeakMap<Input, History>()
+// Only a synchronous instrumented call needs to find its execution again. A decorator
+// can copy the envelope, so match the kernel and configuration. Only the original
+// envelope, if already checked by the host, may take the validation shortcut.
+interface Delegation {
+  readonly create: Kernel['create']
+  readonly config: Config
+  readonly history: History
+  readonly checked: Input | undefined
+}
+let delegation: Delegation | undefined
+
+function scoped(frame: Delegation | undefined, invoke: () => Stepped): Stepped {
+  const before = delegation
+  delegation = frame
+  try {
+    return invoke()
+  } finally {
+    delegation = before
+  }
+}
 
 // A raw host input must pass the selected kernel's envelope check before its payload
 // contributes to history. The fields here have already been collected by the host.
@@ -395,11 +414,26 @@ export function validateEnvelope(kernel: Kernel, fields: Readonly<Record<string,
   return validate(fields)
 }
 
-// The wrapper keeps the private input off the public Kernel interface and off logs and receipts.
-// Instrumented kernels can wrap the call without having to know about the history.
 export function stepping(reader: Reader, run: Run, create: Kernel['create'], validate: Validate): Kernel['step'] {
-  const step: Kernel['step'] = (config, input, unit) =>
-    run(versions.get(input) ?? new History(reader), config, input, unit)
+  // Only bare step callers use configurations as replay checkpoints. An executing
+  // host owns its history separately, even when a gate holds many configurations.
+  const checkpoints = new WeakMap<Config, History>()
+  const bare: Kernel['step'] = (config, input, unit) => {
+    const branch = checkpoints.get(config)?.fork() ?? new History(reader)
+    const next = run(branch, config, input, unit)
+    if (next.config !== config) checkpoints.set(next.config, branch)
+    return next
+  }
+  const step: Kernel['step'] = (config, input, unit) => {
+    const frame = delegation
+    if (!frame) return bare(config, input, unit)
+    // Code inside a step can run another step from this very configuration.
+    return scoped(undefined, () =>
+      frame.create === create && frame.config === config
+        ? run(frame.history, config, input, unit, frame.checked === input)
+        : bare(config, input, unit),
+    )
+  }
   readers.set(step, reader)
   readers.set(create, reader)
   validators.set(step, validate)
@@ -417,15 +451,13 @@ export function execute(
   handed = false,
 ): Stepped {
   const run = kernels.get(kernel.step)
-  if (run) return run(history, config, input, unit, handed)
-  const before = versions.get(input)
-  versions.set(input, history)
-  try {
-    return kernel.step(config, input, unit)
-  } finally {
-    if (before) versions.set(input, before)
-    else versions.delete(input)
+  if (run) {
+    if (!delegation) return run(history, config, input, unit, handed)
+    return scoped(undefined, () => run(history, config, input, unit, handed))
   }
+  return scoped({ create: kernel.create, config, history, checked: handed ? input : undefined }, () =>
+    kernel.step(config, input, unit),
+  )
 }
 
 type Resolve<T> = (history: History) => T
