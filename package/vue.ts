@@ -45,7 +45,7 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { mirrorRaw, mirrorKey, unwrapMirrors } from './vue-mirrors.ts'
+import { mirrorRaw, mirrorKey, eventCapture } from './vue-mirrors.ts'
 import { takeDelivery } from '../host/delivery.ts'
 import {
   address,
@@ -690,11 +690,10 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     send: (event) => {
       const delivery = takeDelivery(state)
       const { ref, run } = target()
-      const unwrapped = unwrapMirrors(event) as never
-      if (!system.ops) return system.send<AnyEvent>({ ref }, unwrapped)
+      if (!system.ops) return system.send<AnyEvent>({ ref }, event as never)
       const { views } = system
-      if (!views || !delivery) return sendRun(system, { ref }, unwrapped, run, delivery)
-      return sendRun(system, { ref }, unwrapped, run, delivery).then(() => {
+      if (!views || !delivery) return sendRun(system, { ref }, event as never, run, delivery, eventCapture)
+      return sendRun(system, { ref }, event as never, run, delivery, eventCapture).then(() => {
         const receipt = delivery.published
         if (!receipt?.value) return
         if (delivery.batchEnd) delivery.batchEnd = views.get(delivery.batchEnd)

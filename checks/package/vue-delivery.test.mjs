@@ -509,7 +509,7 @@ for (const [name, make] of [
 ]) {
   for (const trap of ['ownKeys', 'getPrototypeOf', 'getOwnPropertyDescriptor']) {
     // holds: package.binding-per-field
-    test(`${name}: a previously accepted payload refusing ${trap} preserves its identity beside a live mirror`, async (t) => {
+    test(`${name}: a source refusing ${trap} is checked again but its snapshot is reused beside a live mirror`, async (t) => {
       const defects = [],
         received = []
       const sys = make({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
@@ -541,8 +541,11 @@ for (const [name, make] of [
           },
         },
       )
-      // The kernel has already inspected and frozen this subtree, so it can accept it again by identity.
       await sys.send(h, { type: 'SAVE', payload })
+      const first = received[0].payload
+      assert.notEqual(first, payload)
+      await bound.send({ type: 'SAVE', payload, snapshot })
+      assert.equal(received[1].payload, first)
       locked = true
       await sys.send(h, { type: 'SAVE', payload })
       const sends = []
@@ -554,9 +557,16 @@ for (const [name, make] of [
       await sends[0]
       incidental.value++
       assert.equal(sends.length, 1)
-      assert.deepEqual(defects, [])
+      assert.equal(received.length, 2)
+      assert.equal(defects.length, 2)
+      for (const message of defects)
+        assert.match(
+          message,
+          trap === 'getPrototypeOf' ? /event\.payload.*non-plain object/ : /event\.payload.*cannot inspect again/,
+        )
+      await bound.send({ type: 'SAVE', payload: first, snapshot })
       assert.equal(received.length, 3)
-      assert.equal(received[2].payload, payload)
+      assert.equal(received[2].payload, first)
       assert.equal(received[2].snapshot, sys.read(h).data)
     })
   }
@@ -750,7 +760,8 @@ test('event unwrapping preserves shared plain values', async (t) => {
   assert.equal(received.branches[0], received.branches[1])
   assert.equal(received.branches[0].snapshot, received.snapshot)
   assert.equal(received.branches[0].obj, obj)
-  assert.equal(received.untouched, untouched)
+  assert.notEqual(received.untouched, untouched)
+  assert.equal(received.untouched.obj, obj)
   assert.equal(shared.snapshot, snapshot)
 })
 

@@ -1,6 +1,7 @@
 // The runtime: a system, which is the host on the store, the clock and the transport it is given, with the states
 // it runs reached by a handle that carries what they take and what they show. It adds nothing a step could tell:
 // what it does beyond the host is name things, peers, ports and handles, and hand each to the host's ports.
+import type { Adapter } from '../contract/ownership.ts'
 import type { AnyEvent, Data, Kernel, Limits, Outcome, StepLog, Unit, Value } from '../contract/index.ts'
 import {
   peersOf,
@@ -413,7 +414,7 @@ type Table = Readonly<Record<string, unknown>>
 const typeOf = (event: unknown): string => {
   try {
     if (typeof event !== 'object' || event === null) return 'an event'
-    const type: unknown = (event as { type?: unknown }).type
+    const type: unknown = Object.getOwnPropertyDescriptor(event, 'type')?.value
     return typeof type === 'string' ? type : 'an event'
   } catch {
     return 'an event'
@@ -594,6 +595,7 @@ interface Target {
   readonly owner: symbol
   readonly run: number | undefined
   readonly delivery: Delivery | undefined
+  readonly adapter: Adapter | undefined
 }
 
 // The mark may be an own key behind a proxy that refuses symbol reads, or inherited
@@ -621,13 +623,14 @@ export const sendRun = (
   event: AnyEvent,
   run: number | undefined,
   delivery?: Delivery,
+  adapter?: Adapter,
 ): Promise<void> => {
   const ops = runOps.get(system)
   if (!ops) throw new Error('sendRun requires a system made by runtime()')
   // Keep the handle plain and safe to proxy or include in an event. A frozen key survives
   // both a shallow copy and Vue reactive queues without exposing host functions.
   const key = Object.freeze({})
-  targets.set(key, { ref, owner: ops.key, run, delivery })
+  targets.set(key, { ref, owner: ops.key, run, delivery, adapter })
   const to = { ref, [targeted]: key }
   return system.send<AnyEvent>(to, event)
 }
@@ -949,9 +952,10 @@ export const runtime =
         const target = key && targets.get(key)
         if (key && (target?.owner !== ops.key || target.ref !== ref))
           throw new Error('A Vue binding must forward a send to its original system and address')
-        return unnamed(ref, () => `sent ${typeOf(event)}`)
+        const adapter = target?.adapter
+        return unnamed(ref, () => `sent ${adapter ? adapter.untracked(() => typeOf(event)) : typeOf(event)}`)
           ? Promise.resolve()
-          : h.send(ref, event, undefined, target?.run, target?.delivery)
+          : h.send(ref, event, undefined, target?.run, target?.delivery, adapter)
       },
       ask: (of, name, ...given) =>
         asking(
