@@ -237,6 +237,11 @@ is isolated from tracking. A synchronous subscriber can still add a dependency t
 A decorator that waits before forwarding the event owns that wait. Capture begins when it calls the runtime.
 A stand-in implementing its own `send` decides how to handle its argument.
 
+A directly registered mirror resolves in constant time. For a proxy around a mirror the visible fields
+decide what is sent. A filtered or changed field stays filtered or changed. Only a matching prototype,
+key list, enumerability and resolved values allow reuse of the underlying snapshot. Compatible package
+installations in the same realm share the binding protocol, including target checks and route receipts.
+
 Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and
 `subscribe` identifies the system. Forward the original handle when decorating `send` so a click stays with
 the run the reader saw. A decorated `read` can project a snapshot, for example to format its data.
@@ -540,6 +545,11 @@ Two things follow from the rows being the store's.
   Replay takes that same version. A speculative branch cannot change its parent. A committed attempt keeps
   successful captures even if one handler rolled back. A store abort, unknown result or loss discards the
   attempted successor. Neither the gate nor a published configuration keeps a history checkpoint.
+  Internal callers use `execute` with an explicit history when replaying or instrumenting steps.
+  A decorator may copy the input and try several branches. Return the chosen step result so its history
+  is the one kept. Bare `kernel.step` remembers a checkpoint for each new configuration. A stale input
+  returns the identical configuration and cannot advance that checkpoint. Use `execute` to keep all
+  handovers including ones that take no step.
 - **The kernel cannot hold a handler to it.** A handler that reads a clock or draws a random number of its own is
   outside what the kernel can see. A step's scope gives it the time so that it has no need to.
 
@@ -685,6 +695,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   returns a change or uses its scope to pass data. The source stays with its caller and remains editable.
   The snapshot is frozen through before any handler sees it, even if the change is later discarded.
   A start uses the defaults detached by `define`, even if their original source has since been revoked.
+  Only the defaults used on entry are resolved. Shared subtrees are visited once in that history.
+  Sending a detached definition field as an ordinary event does not resolve the original source's default.
+  The built-in scheduler captures a synchronous work result before a queued progress listener can
+  edit it. Delivery still follows progress in the usual microtask. A promise or an injected scheduler
+  hands a value over when it delivers it. Acquisition handles remain opaque.
   Table builders run before this handover. A computed destination (`get at()`) is executable too. It
   runs once after the handler scope closes and the change data has been captured. A getter on `data`
   or inside it is refused without being called.
@@ -701,7 +716,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   collection. While a source or such a definition lives, each live system can keep one latest snapshot,
   even if that snapshot differs from the default.
   A handler returning `answered(x, { data: { value: x } })` shares one snapshot in the answer and the
-  change. So does `prepared` for work and its change.
+  change. So does `prepared` for work and its change. A draft may put that same value into a field
+  or embed another draft node inside it. Capture resolves those references in the same traversal.
+  Spreading `answered` or `prepared` preserves the meaning of the result. Forwarding proxies can wrap
+  either helper or a declared refusal. Control fields must be own data properties. A malformed helper
+  fails the ask before any change is applied.
 - **Every successful capture counts.** A handler filtering by `!==` in `REMOVE(x)` removes an unchanged
   item added by `ADD(x)`. Edit `x`, send `INSPECT(x)`, then restore it before `REMOVE(x)` and the item stays,
   even when `INSPECT` stored nothing. If only another system saw the edit, removal succeeds. A refusal
