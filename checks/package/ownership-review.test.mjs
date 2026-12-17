@@ -80,6 +80,116 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
     assert.equal((await sys.ask(h, 'A')).failure?.kind, 'denied')
   })
 
+  check('spread and wrapped controls keep executable edits and declared refusals', async (create) => {
+    const sys = create()
+    const edit = {
+      data: (d) => {
+        d.n++
+      },
+    }
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        answers: (answer) => ({
+          A: () => ({ ...answered(7, edit) }),
+          B: answer({
+            prepare: () =>
+              new Proxy(prepared(12, edit), {
+                get() {
+                  throw Error('no get')
+                },
+              }),
+            work: (n) => n,
+            done: (o) => ({ ...answered(o.value, edit) }),
+          }),
+          NO: (_, { refuse }) => ({ ...answered(new Proxy(refuse('denied', 'no'), {}), edit) }),
+          THROW: (_, { refuse }) => {
+            throw new Proxy(refuse('denied', 'no'), {})
+          },
+        }),
+      }),
+    )
+    assert.equal((await sys.ask(h, 'A')).value, 7)
+    assert.equal((await sys.ask(h, 'B')).value, 12)
+    assert.equal((await sys.ask(h, 'NO')).failure.kind, 'denied')
+    assert.equal((await sys.ask(h, 'THROW')).failure.kind, 'denied')
+    assert.equal(sys.read(h).data.n, 4)
+  })
+
+  check('a malformed envelope cannot run a getter or apply a change', async (create) => {
+    let reads = 0
+    const example = answered(1, { data: { n: 1 } })
+    const bad = (field) =>
+      Object.defineProperty({ ...example }, field, {
+        get() {
+          reads++
+          return undefined
+        },
+      })
+    const sys = create({ onDefect() {} })
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        answers: {
+          A: () => bad('answer'),
+          B: () => bad('next'),
+          C: () => bad(Symbol.for('@apackdev/state/answered')),
+          D: () => ({ ...example, ...prepared(12) }),
+          E: () => {
+            const { answer, ...rest } = example
+            void answer
+            return rest
+          },
+        },
+      }),
+    )
+    for (const k of ['A', 'B', 'C', 'D', 'E']) assert.equal((await sys.ask(h, k)).failure?.kind, 'failed', k)
+    assert.equal(sys.read(h).data.n, 0)
+    assert.equal(reads, 0)
+  })
+
+  check('result inspection runs with a closed scope, and an executable change can still use it', async (create) => {
+    const calls = []
+    const sys = create()
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        answers: {
+          A: (_, { refuse }) =>
+            new Proxy(
+              { n: 1 },
+              {
+                ownKeys(target) {
+                  try {
+                    refuse('denied', 'no')
+                    calls.push('live')
+                  } catch {
+                    calls.push('closed')
+                  }
+                  return Reflect.ownKeys(target)
+                },
+              },
+            ),
+          B: (_, { refuse }) => ({
+            ...answered(5, {
+              data: (d) => {
+                calls.push(refuse('edited', 'ok').kind)
+                d.n++
+              },
+            }),
+          }),
+        },
+      }),
+    )
+    assert.deepEqual((await sys.ask(h, 'A')).value, { n: 1 })
+    assert.equal((await sys.ask(h, 'B')).value, 5)
+    assert.deepEqual(calls, ['closed', 'edited'])
+    assert.equal(sys.read(h).data.n, 1)
+  })
+
   for (const variant of ['local', 'detached', 'source first', 'detached first', 'nested'])
     check('default identity / ' + variant, async (create) => {
       const sys = create()

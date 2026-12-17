@@ -3,6 +3,7 @@ import type { Config, Input, Kernel, Stepped, Unit, Value } from './index.ts'
 
 type Keys = (string | symbol)[]
 export interface Adapter {
+  head?: { source: object; proto: object | null; keys: Keys | undefined }
   keys?(value: object): Keys | { via: object; keys: Keys }
   resolve(value: object): object
   untracked<T>(run: () => T): T
@@ -71,7 +72,10 @@ export class Sample {
 // Resolving a wrapper never lets an adapter declare an arbitrary object to be owned.
 // A different kernel still inspects the fields. This reader can reuse its own snapshot.
 export function inspect(reader: Reader, value: object, prototype: object | null, adapter?: Adapter): Sample {
-  const found = adapter?.keys?.(value) ?? Reflect.ownKeys(value)
+  const found =
+    (adapter?.head?.source === value ? adapter.head.keys : undefined) ??
+    adapter?.keys?.(value) ??
+    Reflect.ownKeys(value)
   if (Array.isArray(found)) return new Sample(value, prototype, found)
   // An outer proxy can filter keys or project different values while still forwarding
   // the mirror descriptor. Its own observations must agree before reusing the snapshot.
@@ -486,6 +490,10 @@ export class History {
     this.version = version ?? { table: new Entries() }
   }
 
+  has(value: object): boolean {
+    return this.ours.has(value)
+  }
+
   fork(): History {
     // A first checkpoint inside an attempt makes its provisional changes replayable too.
     // Move them onto the edge from the parent so abort can rewind without changing the fork.
@@ -554,6 +562,7 @@ export class History {
     }
   }
 
+  defaults<T>(data: T): T & Checked
   defaults<T>(data: T): T {
     if (typeof data !== 'object' || data === null || this.ours.has(data)) return data
     const table = current(this.version)
@@ -562,7 +571,6 @@ export class History {
     return this.resolve(this.reader(data, '', table), true) as T
   }
 
-  defaults<T>(data: T): T & Checked
   private resolve(graph: Sample[], defaults = false): object {
     const table = current(this.version)
     const undo: Undo[] | undefined = this.version.branched ? [] : undefined

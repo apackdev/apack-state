@@ -7,19 +7,8 @@
 //   `entered: (scope) => ...`    a `setup`, whose change may be a draft's edit
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
-import {
-  answered,
-  define,
-  type Data,
-  type Def,
-  isAnswered,
-  isPrepared,
-  type Next,
-  noArgs,
-  prepared,
-  type Signal,
-  type WorkScope,
-} from '../contract/index.ts'
+import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
+import { withEdits } from '../contract/result.ts'
 import { Change } from '../contract/change.ts'
 import { CaptureError } from '../contract/ownership.ts'
 import { edited } from './draft.ts'
@@ -239,23 +228,18 @@ const settleNext = (gave: unknown, data: Data, root: Def): unknown => {
   return new Change(target, changed)
 }
 
-/** What an answerer or a `prepare` gives, with the change beside an answer or an input made plain. */
-const settleAnswer = (gave: unknown, data: Data, root: Def): unknown => {
-  if (isAnswered(gave) && gave.next !== undefined) {
-    return answered(gave.answer, settleNext(gave.next, data, root) as Next)
-  }
-  if (isPrepared(gave) && gave.next !== undefined) {
-    return prepared(gave.input, settleNext(gave.next, data, root) as Next)
-  }
-  return gave
+const answerStep = (fn: unknown, root: Def): unknown => {
+  if (typeof fn !== 'function') return fn
+  return (value: unknown, scope: { data: Data }) =>
+    withEdits((fn as Fn)(value, scope), (next) => settleNext(next, scope.data, root) as Next)
 }
 
 /** A handler whose scope is the argument at `at`, whose change may be a draft's edit. */
-const step = (fn: unknown, at: number, root: Def, settle = settleNext): unknown => {
+const step = (fn: unknown, at: number, root: Def): unknown => {
   if (typeof fn !== 'function') return fn
   return (...given: unknown[]): unknown => {
     const scope = given[at] as { readonly data: Data }
-    return settle((fn as Fn)(...given), scope.data, root)
+    return settleNext((fn as Fn)(...given), scope.data, root)
   }
 }
 
@@ -724,15 +708,15 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
   if (answers !== null && typeof answers === 'object') {
     made['answers'] = Object.fromEntries(
       Object.entries(answers as Table).map(([name, entry]) => {
-        if (typeof entry === 'function') return [name, step(entry, 1, root, settleAnswer)]
+        if (typeof entry === 'function') return [name, answerStep(entry, root)]
         if (entry === null || typeof entry !== 'object') return [name, entry]
         const phases = entry as Table
         return [
           name,
           {
             ...phases,
-            ...('prepare' in phases ? { prepare: step(phases['prepare'], 1, root, settleAnswer) } : {}),
-            ...('done' in phases ? { done: step(phases['done'], 1, root, settleAnswer) } : {}),
+            ...('prepare' in phases ? { prepare: answerStep(phases['prepare'], root) } : {}),
+            ...('done' in phases ? { done: answerStep(phases['done'], root) } : {}),
             ...('work' in phases ? { work: deferring(phases['work']) } : {}),
           },
         ]

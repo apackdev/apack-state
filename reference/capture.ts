@@ -26,7 +26,7 @@ export const reader: Reader = (source, root, adapter) => {
     if (prior) return prior
     let prototype: object | null
     try {
-      prototype = Object.getPrototypeOf(item)
+      prototype = adapter?.head?.source === item ? adapter.head.proto : Object.getPrototypeOf(item)
     } catch {
       throw invalid(root, stack, 'is not plain data (non-plain object)')
     }

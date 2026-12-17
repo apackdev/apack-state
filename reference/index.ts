@@ -17,6 +17,7 @@ import {
   type Owned,
   type OwnedValue,
 } from '../contract/ownership.ts'
+import { resultOf, payloadOf, type Result, type FinishResult } from '../contract/result.ts'
 import { Change as Inspected, draftsOf } from '../contract/change.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
@@ -1595,7 +1596,7 @@ function within<T>(
   w: Working,
   ref: string,
   depth: number,
-  body: (scope: StepScope, answering: AnswerScope) => T,
+  body: (scope: StepScope, answering: AnswerScope, finish: FinishResult) => T,
   purpose: Purpose = {},
 ): T {
   const r = current(w, ref)
@@ -1799,7 +1800,14 @@ function within<T>(
     }),
   }
   try {
-    const made = body(scope, answering)
+    const made = body(scope, answering, (raw, field) => {
+      // Reading the result cannot use a saved scope. Only the declared edit
+      // beside a tagged answer or preparation is still handler code.
+      live = false
+      return resultOf(w.history, raw, field, () => {
+        live = true
+      })
+    })
     if (broke !== undefined) throw broke.error
     return made
   } finally {
@@ -1952,14 +1960,22 @@ const reportFailure = (w: Working, record: Omit<Handled, 'outcome'>, error: unkn
 
 // A compound result is one graph. Do not commit the first half when an invalid value is
 // found in the other half, and do not ask a common child for its descriptors twice.
-const beside = (w: Working, name: 'answer' | 'prepared' | 'refusal', value: unknown, next?: Next) => {
+const beside = (
+  w: Working,
+  name: 'answer' | 'prepared' | 'refusal',
+  value: unknown,
+  next?: Next,
+  adapter?: Adapter,
+) => {
   const message =
     name === 'prepared'
       ? 'a handler is synchronous, and so is what it prepares'
       : 'a handler is synchronous, and so is what it answers with'
-  if (next === undefined) return { value: capture(w, value, name, name, message), change: undefined }
+  if (next === undefined) return { value: capture(w, value, name, name, message, adapter), change: undefined }
   const change = unpack(next)
-  const pair = capture(w, { [name]: value, data: change.data }, undefined, name, message, draftsOf(change.data))
+  const drafts = draftsOf(change.data)
+  const access = drafts && adapter ? { ...adapter, resolve: drafts.resolve } : (drafts ?? adapter)
+  const pair = capture(w, { [name]: value, data: change.data }, undefined, name, message, access)
   return { value: pair[name], change: readChange(change.at, pair.data) }
 }
 
@@ -2075,12 +2091,14 @@ const forwardTarget = (forwarded: Forwarded & Checked): ForwardTarget => {
  * What a handler of an ask returned, as the outcome it means, with any change beside it made, or `undefined` where
  * the answer forwards to another state or peer, which is launched.
  */
-const conclude = (w: Working, ref: string, value: unknown, asked: Asked): Outcome | undefined => {
-  if (isRefusal(value)) throw value
-  if (isAnswered(value) && isRefusal(value.answer)) return refusalOutcome(w, value.answer, ref, value.next)
+const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcome | undefined => {
+  const { value, refusal, adapter } = result
+  if (refusal) throw refusal
+  const payload = isAnswered(value) ? payloadOf(w.history, value.answer) : undefined
+  if (payload?.refusal && isAnswered(value)) return refusalOutcome(w, payload.refusal, ref, value.next)
   const { value: answer, change } = isAnswered(value)
-    ? beside(w, 'answer', value.answer, value.next)
-    : { value: capture(w, value, 'answer', 'answer', 'a handler is synchronous'), change: undefined }
+    ? beside(w, 'answer', value.answer, value.next, payload?.adapter)
+    : { value: capture(w, value, 'answer', 'answer', 'a handler is synchronous', adapter), change: undefined }
   const target = isForwarded(answer) ? forwardTarget(answer) : undefined
   if (change !== undefined) make(w, ref, change)
   if (target !== undefined) {
@@ -2197,7 +2215,13 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
           ended.outcome = conclude(
             w,
             r.ref,
-            within(w, r.ref, depth, (_scope, answering) => answerer(item.args, answering), purpose),
+            within(
+              w,
+              r.ref,
+              depth,
+              (_scope, answering, finish) => finish(answerer(item.args, answering), 'answer'),
+              purpose,
+            ),
             asked,
           )
           return
@@ -2205,9 +2229,16 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
         let input = item.args
         const prepare = answerer.prepare
         if (prepare !== undefined) {
-          const made = within(w, r.ref, depth, (_scope, answering) => prepare(item.args, answering), purpose)
-          if (isRefusal(made) || isAnswered(made)) {
-            ended.outcome = conclude(w, r.ref, made, asked)
+          const result = within(
+            w,
+            r.ref,
+            depth,
+            (_scope, answering, finish) => finish(prepare(item.args, answering), 'prepared'),
+            purpose,
+          )
+          const made = result.value
+          if (result.refusal || isAnswered(made)) {
+            ended.outcome = conclude(w, r.ref, result, asked)
             return
           }
           if (isPrepared(made)) {
@@ -2215,9 +2246,9 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
             if (result.change !== undefined) make(w, r.ref, result.change)
             input = result.value
           } else {
-            input = capture(w, made, 'prepared', 'prepared', 'a handler is synchronous')
+            input = capture(w, made, 'prepared', 'prepared', 'a handler is synchronous', result.adapter)
             if (isForwarded(input)) {
-              ended.outcome = conclude(w, r.ref, input, asked)
+              ended.outcome = conclude(w, r.ref, { value: input }, asked)
               return
             }
           }
@@ -2366,7 +2397,7 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
           void (ended.outcome = conclude(
             w,
             r.ref,
-            within(w, r.ref, depth, (_scope, answering) => then(answering), { asked }),
+            within(w, r.ref, depth, (_scope, answering, finish) => finish(then(answering), 'answer'), { asked }),
             asked,
           )),
         (error) => {

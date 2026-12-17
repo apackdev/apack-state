@@ -204,8 +204,21 @@ export class Refusal extends Error {
   }
 }
 
-export const isRefusal = (value: unknown): value is Refusal =>
-  typeof value === 'object' && value !== null && refusals.has(value)
+export const isBuiltRefusal = (value: object): value is Refusal => refusals.has(value)
+
+export const markedRefusal = (value: object, proto: object): value is Refusal =>
+  (proto === Error.prototype || Object.prototype.isPrototypeOf.call(Error.prototype, proto)) &&
+  Object.getOwnPropertyDescriptor(value, REFUSAL)?.value === true
+
+export const isRefusal = (value: unknown): value is Refusal => {
+  if (typeof value !== 'object' || value === null) return false
+  if (isBuiltRefusal(value)) return true
+  try {
+    return value instanceof Error && Object.getOwnPropertyDescriptor(value, REFUSAL)?.value === true
+  } catch {
+    return false
+  }
+}
 
 /** An answer with the change to make beside it. */
 export interface Answered {
