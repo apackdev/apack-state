@@ -1,14 +1,14 @@
 // Each observation finishes where the value enters the host. The only part that may wait is which
 // existing copy to use. A trap can submit another input before the first observation returns.
 import type { Config, Input, Kernel, Stepped, Unit } from '../contract/index.ts'
-import { type Adapter, execute, History, invalidEnvelope, refused } from '../contract/ownership.ts'
+import { type Adapter, execute, History, invalidEnvelope, refused, validateEnvelope } from '../contract/ownership.ts'
 import type { Body, Landed } from './index.ts'
 
 type Resolve = (history: History) => void
 
 /** Copy the envelope itself before a busy turn can let the caller change its destination
  * or replace a field. Keep only the diagnostic if any inspection fails. */
-export const envelope = (raw: Body, reason: (error: unknown) => string): Body => {
+export const envelope = (kernel: Kernel, raw: Body, reason: (error: unknown) => string): Body => {
   if (!raw || typeof raw !== 'object') return invalidEnvelope('it is not a plain object')
   try {
     const proto: unknown = Object.getPrototypeOf(raw)
@@ -22,7 +22,8 @@ export const envelope = (raw: Body, reason: (error: unknown) => string): Body =>
       if (!('value' in held)) return invalidEnvelope(`it reads ${key} through a getter, so it is not one input`)
       fields[key] = held.value
     }
-    return fields as unknown as Body
+    const issue = validateEnvelope(kernel, fields)
+    return issue === undefined ? (fields as unknown as Body) : invalidEnvelope(issue)
   } catch (error) {
     return invalidEnvelope(`it could not be read: ${reason(error)}`)
   }

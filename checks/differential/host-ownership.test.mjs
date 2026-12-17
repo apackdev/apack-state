@@ -152,6 +152,48 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     match(defects[1], /whose to is 0/)
   })
 
+  test(name + ': refusing a raw envelope leaves the payload unread and its last snapshot current', () => {
+    const defects = [],
+      seen = []
+    const h = make(kernel, { outside: { defect: (d) => defects.push(d.message) } })
+    let observations = 0
+    const item = new Proxy(
+      { n: 0 },
+      {
+        ownKeys(target) {
+          observations++
+          return Reflect.ownKeys(target)
+        },
+      },
+    )
+    const event = { type: 'SEE', item }
+    const outcome = { ok: true, value: item }
+    h.start('s', define({ on: { SEE: (e) => void seen.push(e.item) } }))
+    const malformed = [
+      { kind: 'event', to: 0, event },
+      { kind: 'ask', to: 's', from: 'me', name: 'SAVE', root: false, args: item },
+      { kind: 'start', ref: 's', owner: 0, given: { item } },
+      { kind: 'progress', work: 'bad', updates: [item] },
+      { kind: 'progress', work: 2, updates: item },
+      { kind: 'view', follow: 'bad', rows: item },
+      { kind: 'reported', hold: 'bad', event },
+      { kind: 'settled', work: 'bad', outcome },
+      { kind: 'acquired', hold: 'bad', outcome },
+      { kind: 'released', hold: 'bad', outcome },
+    ]
+    duringPublication(h, () => {
+      h.input({ kind: 'event', to: 's', event })
+      item.n++
+      for (const bad of malformed) h.input(bad)
+      item.n--
+      h.input({ kind: 'event', to: 's', event })
+    })
+    equal(defects.length, malformed.length)
+    equal(observations, 2)
+    equal(seen.length, 2)
+    same(seen[0], seen[1])
+  })
+
   for (const action of ['deliver', 'reject', 'close', 'stop']) {
     test(name + ': a nested send inside capture reserves its own turn, outer ' + action, async () => {
       const seen = []

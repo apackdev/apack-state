@@ -1987,14 +1987,8 @@ export const host = (ports: Ports): Host => {
       if (closed !== undefined) return
       let duplicate: Error | undefined
       reserve(() => {
-        const input = envelope(raw, safeReason)
-        if (
-          input.kind === 'ask' &&
-          typeof input.from === 'string' &&
-          typeof input.to === 'string' &&
-          typeof input.name === 'string' &&
-          (input.root === undefined || input.root === true)
-        ) {
+        const input = envelope(kernel, raw, safeReason)
+        if (input.kind === 'ask') {
           if (open.has(input.from)) {
             duplicate = new Error(
               `${input.from} has an ask, and a name is one ask's until its answer can no longer leave`,

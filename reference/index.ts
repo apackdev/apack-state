@@ -3273,6 +3273,16 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
   released: { hold: count },
 }
 
+const checkEnvelope = (fields: Readonly<Record<string, unknown>>): string | undefined => {
+  const kind = fields['kind']
+  const says = typeof kind === 'string' ? own(SAYS, kind) : undefined
+  if (says === undefined) return `its kind is ${describe(kind)}, which is no kind of input`
+  for (const [field, right] of Object.entries(says)) {
+    if (!right(fields[field])) return `it is a ${String(kind)} whose ${field} is ${describe(fields[field])}`
+  }
+  return undefined
+}
+
 /**
  * How something ended, as an outcome made here from what the input said, each field read once. What cannot be
  * read is `wrong`. Work that ended in what cannot be read failed. An acquire or a release gives nothing but
@@ -3328,12 +3338,9 @@ const arrived = (history: History, input: unknown): { input: Input; wrong?: stri
     if (!('value' in held)) return `it reads ${key} through a getter, so it is not one input`
     fields[key] = held.value
   }
+  const issue = checkEnvelope(fields)
+  if (issue !== undefined) return envelopeFailure(input) ?? issue
   const kind = fields['kind']
-  const says = typeof kind === 'string' ? own(SAYS, kind) : undefined
-  if (says === undefined) return envelopeFailure(input) ?? `its kind is ${describe(kind)}, which is no kind of input`
-  for (const [field, right] of Object.entries(says)) {
-    if (!right(fields[field])) return `it is a ${String(kind)} whose ${field} is ${describe(fields[field])}`
-  }
   if (kind !== 'settled' && kind !== 'acquired' && kind !== 'released') return { input: fields as unknown as Input }
   const { outcome, wrong } = ended(history, kind, fields['outcome'])
   fields['outcome'] = outcome
@@ -3511,7 +3518,7 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
   return finish(w, config)
 }
 
-const step = stepping(reader, advance, create)
+const step = stepping(reader, advance, create, checkEnvelope)
 
 const snapshot = (config: Config): Readonly<Record<string, Value>> => {
   const all: Record<string, Value> = Object.create(null)
