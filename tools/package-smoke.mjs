@@ -2,7 +2,8 @@
 // none of the optional peers, imports `@apackdev/state` and `@apackdev/state/testing`, runs a state on a system and
 // compiles a consumer against the packed declarations with `skipLibCheck: false`, writing its own. The second
 // (`explore`) installs `@apackdev/orderings` without `vue` and checks `@apackdev/state/explore`. The third (`full`)
-// installs both `vue` and `@apackdev/orderings` and checks every export together. What it made is removed either way.
+// installs `vue`, `@apackdev/orderings` and a second copy of the tarball, and checks every export together.
+// What it made is removed either way.
 //
 //   node tools/package-smoke.mjs [tarball]   (without one, packs this checkout: `prepack` builds dist/ first)
 import { execFileSync } from 'node:child_process'
@@ -94,6 +95,33 @@ export const parentOf = <A extends Asks>(kid: State<{}, never, A>) =>
 export const checked = (store: Store): Promise<readonly StoreCaseResult[]> =>
   checkStore({ create: () => ({ store, put: () => {}, get: () => undefined, sync: () => {} }) })
 `
+// Compile and run the same typed program so a tagged object cannot pass as a numeric reply.
+const ANSWERS = `
+import { answered, prepared, state, system } from '@apackdev/state'
+import { manualClock } from '@apackdev/state/testing'
+export const counter = state<{ data: { n: number } }, never, {
+  GET: { answer: number }
+  SAVE: { answer: number }
+  DENY: { answer: number; refuses: 'denied' }
+}>()({
+  data: { n: 0 },
+  answers: (answer) => ({
+    GET: () => ({ ...answered(7, { data: { n: 1 } }) }),
+    SAVE: answer({ prepare: () => ({ ...prepared(12, { data: { n: 2 } }) }), work: (n) => n }),
+    DENY: (_, { refuse }) => new Proxy(refuse('denied', 'no'), {}),
+  }),
+})
+const sys = system({ clock: manualClock() })
+const h = sys.start('counter', counter)
+for (const [name, expected, n] of [['GET', 7, 1], ['SAVE', 12, 2]] as const) {
+  const reply = await sys.ask(h, name)
+  if (!reply.ok || reply.value !== expected || sys.read(h)?.data.n !== n)
+    throw new Error(name + ' lost its numeric answer or state change')
+}
+const denied = await sys.ask(h, 'DENY')
+if (denied.ok || denied.failure.kind !== 'denied') throw new Error('wrapped refusal lost its declared kind')
+sys.close()
+`
 const VUE = `
 import { createApp, effectScope, nextTick, ref } from 'vue'
 import { state, system } from '@apackdev/state'
@@ -135,6 +163,78 @@ if (saved.tags.join() !== 'x,y' || !Object.isFrozen(saved.tags) || form.value.ta
   throw new Error('sending a Vue form must keep the source editable and the snapshot independent')
 scope.stop()
 sys.close()
+`
+const TWO_INSTALLS = `
+import assert from 'node:assert/strict'
+import { createApp, effectScope, reactive, watchSyncEffect } from 'vue'
+import * as first from '@apackdev/state'
+import * as second from 'state-other'
+import { manualClock } from '@apackdev/state/testing'
+import { vueBinding as firstBinding } from '@apackdev/state/vue'
+import { vueBinding as secondBinding } from 'state-other/vue'
+assert.notEqual(first.system, second.system)
+assert.notEqual(firstBinding, secondBinding)
+for (const [runtime, author, binding] of [[first, second, secondBinding], [second, first, firstBinding]]) {
+  const sys = runtime.system({ clock: manualClock() })
+  const item = { n: 1 }
+  const received = []
+  const def = author.state()({
+    data: { item, items: [item] },
+    on: {
+      RESET: () => ({ data: { item } }),
+      REMOVE: (e, { data }) => ({ data: { items: data.items.filter((i) => i !== e.item) } }),
+      SAVE: (e) => void received.push(e),
+    },
+  })
+  const h = sys.start('doc', def)
+  const initial = sys.read(h).data.item
+  assert.equal(sys.read(h).data.items[0], initial)
+  await sys.send(h, { type: 'RESET' })
+  assert.equal(sys.read(h).data.item, initial)
+  await sys.send(h, { type: 'REMOVE', item })
+  assert.deepEqual(sys.read(h).data.items, [])
+
+  const scope = effectScope()
+  const mount = (source) => {
+    const app = createApp({})
+    const { provide, useState } = binding()
+    provide(app, source)
+    return scope.run(() => app.runWithContext(() => useState('doc')))
+  }
+  const bound = mount(sys)
+  const form = reactive({ n: 1 })
+  const view = bound.state.value
+  const data = view.data
+  const sends = []
+  const stop = scope.run(() => watchSyncEffect(() => {
+    sends.push(bound.send({ type: 'SAVE', view, data, form }))
+  }))
+  await sends[0]
+  assert.equal(received[0].view, sys.read(h))
+  assert.equal(received[0].data, sys.read(h).data)
+  form.extra = true
+  assert.equal(sends.length, 1)
+  stop()
+
+  const other = author.system({ clock: manualClock() })
+  const wrong = mount({ ...sys, send: (to, e) => sys.send({ ...to, ref: 'other' }, e) })
+  const crossed = mount({ ...sys, send: (to, e) => other.send({ ...to }, e) })
+  assert.throws(() => wrong.send({ type: 'SAVE' }), /original system and address/)
+  assert.throws(() => crossed.send({ type: 'SAVE' }), /original system and address/)
+  let forward
+  const delayed = mount({ ...sys, send: (to, e) => {
+    forward = () => sys.send({ ...to }, e)
+    return Promise.resolve()
+  } })
+  await delayed.send({ type: 'SAVE' })
+  await sys.stop(h)
+  sys.start('doc', def)
+  await forward()
+  assert.equal(received.length, 1)
+  scope.stop()
+  other.close()
+  sys.close()
+}
 `
 const VUE_TYPES = `
 import { vueBinding } from '@apackdev/state/vue'
@@ -285,7 +385,7 @@ try {
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify(TSCONFIG))
     npm(['install', '--no-audit', '--no-fund', '--no-package-lock', ...installs], dir)
     for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), text)
-    for (const file of Object.keys(files)) if (file.endsWith('.mjs')) node([file], dir)
+    for (const file of Object.keys(files)) if (file.endsWith('.mjs') || file.endsWith('.run.ts')) node([file], dir)
     // Check literal inference and declaration emit on each supported compiler.
     for (const compiler of ['typescript-5.7', 'typescript-6', 'typescript']) {
       node([path.join(root, 'node_modules', compiler, 'bin', 'tsc'), '-p', '.'], dir)
@@ -297,11 +397,17 @@ try {
     }
     return dir
   }
-  const bare = consumer('bare', ['--omit=peer', tarball], {
-    'runs.mjs': RUNS,
-    'no-orderings.mjs': BARE_NO_ORDERINGS,
-    'types.ts': TYPES,
-  })
+  const bare = consumer(
+    'bare',
+    ['--omit=peer', tarball],
+    {
+      'runs.mjs': RUNS,
+      'no-orderings.mjs': BARE_NO_ORDERINGS,
+      'types.ts': TYPES,
+      'answers.run.ts': ANSWERS,
+    },
+    ['types.d.ts', 'answers.run.d.ts'],
+  )
   if (fs.existsSync(path.join(bare, 'node_modules', 'vue'))) throw new Error('the bare consumer was given vue')
   if (fs.existsSync(path.join(bare, 'node_modules', '@apackdev', 'orderings')))
     throw new Error('the bare consumer was given @apackdev/orderings')
@@ -325,10 +431,11 @@ try {
     throw new Error('the explore consumer was given vue')
   consumer(
     'full',
-    [tarball, `vue@${manifest.devDependencies.vue}`, orderingsTarball],
+    [tarball, `state-other@file:${tarball}`, `vue@${manifest.devDependencies.vue}`, orderingsTarball],
     {
       'runs.mjs': RUNS,
       'vue.mjs': VUE,
+      'two-installs.mjs': TWO_INSTALLS,
       'explore.mjs': EXPLORE,
       'types.ts': TYPES,
       'vue-types.ts': VUE_TYPES,
