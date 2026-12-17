@@ -273,12 +273,16 @@ decide whether to traverse a container. When a value would stop traversal, the b
 container for that read so deep watchers still see sibling changes. An explicit read of the same
 flag can also subscribe to those changes. Other keys retain their individual dependencies.
 
-In a keyed `pending` or `armed` table every string is an application ID, including `__v_raw`,
-`__v_isReadonly` and `__v_isShallow`. A lookup returns `true` for an active ID and `undefined` for an
-absent one. The table rejects writes and tracks reads, but Vue's proxy helpers also read those names.
-Watch a key with a getter such as `() => bound.state.value.armed.byKey[id]`. To get a frozen table,
-take the snapshot first, for example `toRaw(bound.state.value).armed.byKey`. Calling `toRaw` on the
-table itself can return the live view or the value of the ID named `__v_raw`.
+In a keyed `pending` or `armed` table, use `Object.hasOwn(table, id)` or `id in table` to test any
+application ID. Both track activation and removal. For example, `watch(() => id in table, callback)`
+works even when the ID is a Vue flag. A direct lookup returns `true` for an active ID. Absent IDs
+return `undefined` except for `__v_raw`, `__v_isReadonly` and `__v_isShallow`, which expose Vue's own
+values. The last two read as `true` whether or not the ID is active.
+
+These tables reject writes. Normally `isReadonly(table)` and `isReactive(table)` both return `true`,
+and `structuredClone(toRaw(table))` copies the frozen snapshot. While an ID named `__v_raw` is active,
+`toRaw(table)` returns `true` and `isReactive(table)` returns `false`. You can always get the frozen
+table through the parent snapshot, for example `toRaw(bound.state.value).armed.byKey`.
 
 A reader that switches addresses remembers the last run shown at each address until its scope ends. This costs
 one map entry per distinct address seen. Forgetting a previously displayed run could send a stale click to its
@@ -470,6 +474,14 @@ guard. An independent move to a different projected state takes precedence, whet
 in the same batch or later. For example, after a click to `/d` starts saving, a guard can start waiting
 on `/guard`. If the save finishes and the user opens `x`, sync navigates to `/x` without waiting for
 the older guard. Editing an unrelated field leaves the guard in control.
+
+If the save fails while the guard is waiting, a later state move supersedes the rollback. Sync reports
+the failure once before navigating. This includes a rejection observed before the state watcher runs
+in the same tick. For example, if the save for `/d` fails and state moves to `x`, `onError` runs before
+the push to `/x`. Calling `takeOver()` cancels automatic rollback and still lets the new move proceed.
+If the handler selects a page synchronously, that page wins. Selecting `d` again keeps `/d` and cancels
+the older guard. Stopping sync inside the handler cancels the move. A send superseded before it
+rejects stays quiet.
 
 If the new page is blocked, sync reapplies the visible route and lets the state normalize it.
 If a synchronous subscriber keeps moving state away from the route and each move is blocked, sync stops
