@@ -7,7 +7,7 @@
 //
 // This is the untyped door. The typed one, where a state's events, asks and data are checked, is built over it.
 
-import { kindOf, original } from './ownership.ts'
+import { kindOf, remember } from './ownership.ts'
 
 // ---- Values ----
 
@@ -703,7 +703,7 @@ function detach<D extends Def>(def: D): D {
       throw new TypeError(location() + ' is not plain data (' + kindOf(value, proto) + ')')
     const copy = array ? [] : Object.create(proto)
     copies.set(value, copy)
-    original.set(copy, original.get(value) ?? new WeakRef(value))
+    remember(copy, value)
     let keys: PropertyKey[]
     try {
       keys = Reflect.ownKeys(value)

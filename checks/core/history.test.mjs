@@ -1,9 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { setImmediate as tick } from 'node:timers/promises'
+import v8 from 'node:v8'
+import vm from 'node:vm'
 import { History, execute } from '../../contract/ownership.ts'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
+
+const collect = async () => {
+  v8.setFlagsFromString('--expose-gc')
+  const gc = vm.runInNewContext('gc')
+  for (let n = 0; n < 3; n++) {
+    await tick()
+    gc()
+  }
+}
 
 for (const kernel of [reference, core]) {
   const name = kernel === core ? 'core' : 'reference'
@@ -85,6 +97,83 @@ for (const kernel of [reference, core]) {
     assert.equal(late.defaults(a.data.x).v, 0)
     assert.equal(late.take(x), seen)
   })
+  test(name + ' replay of a second definition keeps a shared default even after the source dies', async () => {
+    const make = () => {
+      const x = { child: { v: 0 } }
+      const first = define({ data: { x } })
+      const next = define({ data: { x, child: x.child } })
+      const separate = define({ data: { x: { child: { v: 0 } } } })
+      const shared = define({ data: { x: first.data.x } })
+      const history = new History(kernel)
+      const cfg = execute(history, kernel, kernel.create(), { kind: 'start', at: 1, ref: 'a', state: first }).config
+      const edited = history.fork()
+      x.child.v++
+      const changed = edited.take(x)
+      x.child.v--
+      return { cfg, history, first, next, shared, separate, edited, changed, ref: new WeakRef(x) }
+    }
+    const { cfg, history, first, next, shared, separate, edited, changed, ref } = make()
+    const a = kernel.read(cfg, 'a').data.x
+    const input = { kind: 'start', at: 2, ref: 'b', state: next }
+    const replay = (h) => kernel.read(execute(h.fork(), kernel, cfg, input).config, 'b').data
+    const check = () => {
+      const b = replay(history)
+      assert.equal(b.x, a)
+      assert.equal(b.child, a.child)
+      assert.equal(history.defaults(shared.data.x), a)
+      assert.equal(history.defaults(first.data.x), a)
+      assert.notEqual(history.defaults(separate.data.x), a)
+      assert.notEqual(replay(edited).x, a)
+      assert.equal(changed.child.v, 1)
+    }
+    check()
+    await collect()
+    assert.equal(ref.deref(), undefined)
+    check()
+    const fresh = new History(kernel)
+    assert.equal(fresh.defaults(first.data.x), fresh.defaults(next.data.x))
+  })
+
+  for (const eventFirst of [false, true]) {
+    test(name + ' collection preserves default and event identity, event first=' + eventFirst, async () => {
+      const h = new History(kernel)
+      const make = () => {
+        const x = { n: 1 }
+        const first = eventFirst ? h.take({ type: 'ADD', x }).x : undefined
+        const def = define({ data: { x } })
+        return { def, snapshot: first ?? h.take({ type: 'ADD', x }).x, ref: new WeakRef(x) }
+      }
+      const { def, snapshot, ref } = make()
+      await collect()
+      assert.equal(ref.deref(), undefined)
+      assert.equal(snapshot, h.defaults(def.data.x))
+    })
+  }
+
+  test(name + ' neither a retained definition nor a live system alone keeps old versions', async () => {
+    const h = new History(kernel)
+    const observe = () => {
+      const x = { n: 0 }
+      const def = define({ data: { x } })
+      const initial = new WeakRef(h.defaults(def.data.x))
+      const other = new WeakRef(new History(kernel).take(x))
+      x.n++
+      const edited = new WeakRef(h.take(x))
+      x.n++
+      const latest = new WeakRef(h.take(x))
+      return { def, initial, other, edited, latest }
+    }
+    const seen = observe()
+    await collect()
+    assert.equal(seen.other.deref(), undefined)
+    assert.equal(seen.edited.deref(), undefined)
+    assert.equal(h.defaults(seen.def.data.x), seen.initial.deref())
+    seen.def = undefined
+    await collect()
+    assert.equal(seen.initial.deref(), undefined)
+    assert.equal(seen.latest.deref(), undefined)
+    assert.equal(h.take({ n: 3 }).n, 3)
+  })
   test(name + ' a checkpoint taken in a speculative attempt survives a later abort', () => {
     const h = new History(kernel)
     const x = { n: 0 }
@@ -124,8 +213,8 @@ for (const kernel of [reference, core]) {
     child.n++
     h.take(parent)
     // Force the miss a weak last-snapshot cache could see without relying on a particular GC schedule.
-    h.version.table.delete(parent)
-    h.version.table.delete(child)
+    h.version.table.get(parent).value = undefined
+    h.version.table.get(child).value = undefined
     child.n--
     const restored = h.take(parent)
     assert.notEqual(first, restored)

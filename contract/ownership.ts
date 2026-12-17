@@ -108,8 +108,12 @@ export const own = <T extends object>(reader: Reader, value: T): Owned<T> => {
   return Object.freeze(value) as Owned<T>
 }
 
-// A default was detached before any kernel existed. Keep only a weak way to recognise its source later.
-export const original = new WeakMap<object, WeakRef<object>>()
+// A default may outlive its source. Remember the source's identity without keeping
+// it alive. The weak reference is needed only to recognise a live owned snapshot.
+const original = new WeakMap<object, { token: Token; source: WeakRef<object> }>()
+export function remember(copy: object, value: object): void {
+  original.set(copy, original.get(value) ?? { token: identity(value), source: new WeakRef(value) })
+}
 
 export function pathOf(root: string, open: readonly Sample[], limit = open.length): string {
   let path = root
@@ -189,7 +193,21 @@ type Snapshot = object
 interface Cell {
   value: Snapshot | undefined
 }
-type Entries = WeakMap<object, Cell>
+// A source can participate in several independent systems. Retain a cell only while
+// both the system and the source (or a definition made from it) are reachable.
+// Keying in this order also handles a definition made after the first ordinary send.
+type Token = WeakMap<Entries, Cell>
+const identities = new WeakMap<object, Token>()
+function identity(source: object): Token {
+  let token = identities.get(source)
+  if (!token) identities.set(source, (token = new WeakMap()))
+  return token
+}
+class Entries {
+  get(source: object): Cell | undefined {
+    return identities.get(source)?.get(this)
+  }
+}
 interface Undo {
   cell: Cell
   prior: Snapshot | undefined
@@ -235,11 +253,11 @@ function turn(from: Version, to: Version, undo: Undo[]) {
   from.undo = undo
 }
 
-function put(table: Entries, key: object, entry: Cell | undefined, value: object, log: Undo[] | undefined) {
+function put(table: Entries, token: Token, entry: Cell | undefined, value: object, log: Undo[] | undefined) {
   const cell = entry ?? { value }
   log?.push({ cell, prior: entry?.value })
   if (entry) entry.value = value
-  else table.set(key, cell)
+  else token.set(table, cell)
 }
 
 // A proxy may interleave symbols and strings or return integer keys out of order. The copy obeys
@@ -368,7 +386,7 @@ export class History {
     if (!reader) throw new Error('the kernel has no capture operation')
     this.reader = reader
     this.ours = owned(reader)
-    this.version = version ?? { table: new WeakMap() }
+    this.version = version ?? { table: new Entries() }
   }
 
   fork(): History {
@@ -451,22 +469,24 @@ export class History {
     const log = undo ?? this.attempt
     for (const node of graph) {
       if (node.value) continue
-      const source = defaults ? (original.get(node.source)?.deref() ?? node.source) : node.source
-      const entry = table.get(source)
+      const origin = defaults ? original.get(node.source) : undefined
+      const token = origin?.token ?? identity(node.source)
+      const entry = token.get(table)
       const before = entry?.value
-      const detached = defaults && source !== node.source ? table.get(node.source) : undefined
+      const detached = origin && table.get(node.source)
       const cached = detached?.value
       // A definition built from a read already has a snapshot for this kernel. Its detached
       // data remains usable when the original is gone or belongs to another kernel.
-      const copy = cached ?? (defaults && this.ours.has(source) ? source : materialize(node, before))
+      const source = origin?.source.deref()
+      const copy = cached ?? (source && this.ours.has(source) ? source : materialize(node, before))
       node.value = copy
       if (copy !== before && !cached) {
         this.ours.add(copy)
         Object.freeze(copy)
         // Starting a state never replaces a more recent observation with an old default.
-        if (!defaults || !entry?.value) put(table, source, entry, copy, log)
+        if (!defaults || !entry?.value) put(table, token, entry, copy, log)
       }
-      if (defaults && source !== node.source && !cached) put(table, node.source, detached, copy, log)
+      if (origin && !cached) put(table, identity(node.source), detached, copy, log)
     }
     if (undo?.length) {
       const next = { table, branched: true }
