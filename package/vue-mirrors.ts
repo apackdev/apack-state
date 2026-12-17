@@ -1,21 +1,7 @@
 import { effectScope, isRef, ReactiveEffect } from 'vue'
 import type { Adapter } from '../contract/ownership.ts'
 
-// A component can hand its mirror to a binding from another installation. Share
-// discovery, without retaining mirrors or exposing a marker on ordinary data.
-interface Mirrors {
-  readonly mirrorRaw: WeakMap<object, (track: boolean) => object>
-  readonly mirrorKey: symbol
-  enumeration: number
-}
-const protocol = Symbol.for('@apackdev/state/vue/mirrors/1')
-const shared = globalThis as { [protocol]?: Mirrors }
-const mirrors: Mirrors = (shared[protocol] ??= {
-  mirrorRaw: new WeakMap(),
-  mirrorKey: Symbol('mirror'),
-  enumeration: 0,
-})
-export const { mirrorRaw, mirrorKey } = mirrors
+import { directCapture, rawOf } from '../host/mirrors.ts'
 
 // Even enumerating the keys of a reactive array subscribes the surrounding effect.
 // Isolate that bookkeeping, then release its dependencies even if a proxy throws.
@@ -26,22 +12,6 @@ const untracked = <T>(read: () => T): T => {
   } finally {
     scope.stop()
   }
-}
-
-// Vue wrappers forward property descriptors, even with a user field called __v_raw. A private
-// descriptor lets us find our own mirrors without asking an arbitrary event proxy for Vue metadata.
-const rawOf = (value: unknown, track: boolean): object | undefined => {
-  if (value === null || typeof value !== 'object') return undefined
-  const direct = mirrorRaw.get(value)
-  if (direct) return direct(track)
-  let key: unknown
-  try {
-    key = Object.getOwnPropertyDescriptor(value, mirrorKey)?.value
-  } catch {
-    // Proxies may refuse unknown symbols. Their own event fields are still checked below.
-    return undefined
-  }
-  return key !== null && typeof key === 'object' ? mirrorRaw.get(key)?.(track) : undefined
 }
 
 /**
@@ -103,21 +73,5 @@ export const routeProjection = <V, S>(value: V, select: (value: V) => S): S => {
   return Object.defineProperties(copy, fields) as S
 }
 
-// Direct mirrors resolve in one lookup. Only look for a wrapper when a mirror was
-// enumerated. Its raw value is a candidate: the reader must check the wrapper's own
-// fields first, since a proxy can hide, replace or refuse any of them.
-export function mirrorKeys(keys: (string | symbol)[]) {
-  mirrors.enumeration++
-  return keys
-}
-export const eventCapture: Adapter = {
-  keys(value) {
-    const before = mirrors.enumeration
-    const keys = Reflect.ownKeys(value)
-    if (before === mirrors.enumeration) return keys
-    const via = rawOf(value, false)
-    return via ? { via, keys } : keys
-  },
-  untracked,
-  resolve: (value) => mirrorRaw.get(value)?.(false) ?? value,
-}
+// The binding also isolates the capture walk from the sender's dependencies.
+export const eventCapture: Adapter = { ...directCapture, untracked }

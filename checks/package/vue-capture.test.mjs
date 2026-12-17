@@ -1,7 +1,7 @@
 // A different URL loads the runtime or mirror module twice, even from a clean source checkout.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createApp, effectScope, reactive, ref, watchSyncEffect } from 'vue'
+import { createApp, effectScope, reactive, readonly, ref, watchSyncEffect } from 'vue'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { state } from '../../package/index.ts'
@@ -13,24 +13,28 @@ import { runtime as secondRuntime } from '../../runtime/index.ts?second'
 import { History } from '../../contract/ownership.ts'
 import { observeDelivery } from '../../host/delivery.ts?second'
 
-function mount(t, sys) {
+function mount(t, sys, ref = 'doc') {
   const app = createApp({})
   const scope = effectScope()
   const { provide, useState } = vueBinding()
   provide(app, sys)
   t.after(() => scope.stop())
-  return scope.run(() => app.runWithContext(() => useState('doc')))
+  return scope.run(() => app.runWithContext(() => useState(ref)))
 }
 
 for (const [name, kernel] of Object.entries({ core, reference })) {
-  const setup = (t, using = runtime) => {
+  const setup = (t, using = runtime, fields = {}) => {
     const defects = [],
       received = []
     const sys = using(kernel)({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
     t.after(() => sys.close())
     const def = state()({
-      data: { title: 'one', omitted: 'two' },
-      on: { SAVE: (e) => void received.push(e) },
+      data: { title: 'one', omitted: 'two', ...fields },
+      answers: { QUERY: ({ item }) => item },
+      on: {
+        SAVE: (e) => void received.push(e),
+        RENAME: ({ title }) => ({ data: { title } }),
+      },
     })
     const h = sys.start('doc', def)
     return { sys, h, def, received, defects }
@@ -162,6 +166,254 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.deepEqual(Object.keys(e.reversed), ['omitted', 'title'])
     assert.equal(Object.getPrototypeOf(e.bare), null)
     assert.equal(e.original, sys.read(h).data)
+  })
+
+  test(name + ': extra fields and reordered equal fields prevent mirror reuse', async (t) => {
+    const { sys, received } = setup(t)
+    const b = mount(t, sys)
+    await b.send({ type: 'RENAME', title: 'two' })
+    const data = b.state.value.data
+    const extra = new Proxy(data, {
+      ownKeys: (target) => [...Reflect.ownKeys(target), 'added'],
+      getOwnPropertyDescriptor: (target, key) =>
+        key === 'added'
+          ? { value: 3, configurable: true, enumerable: true }
+          : Reflect.getOwnPropertyDescriptor(target, key),
+    })
+    const reversed = new Proxy(data, { ownKeys: (target) => Reflect.ownKeys(target).reverse() })
+    await b.send({ type: 'SAVE', extra, reversed })
+    assert.deepEqual(received[0].extra, { title: 'two', omitted: 'two', added: 3 })
+    assert.deepEqual(Object.keys(received[0].reversed), ['omitted', 'title'])
+  })
+
+  const project = (data, readTitle) =>
+    new Proxy(data, {
+      getOwnPropertyDescriptor(target, key) {
+        const desc = Reflect.getOwnPropertyDescriptor(target, key)
+        return key === 'title' ? { ...desc, value: readTitle() } : desc
+      },
+    })
+
+  // holds: data.owned
+  // holds: package.binding-per-field
+  for (const path of ['bound', 'direct'])
+    test(name + ': restoring a wrapper after ' + path + ' inspection keeps the earlier item', async (t) => {
+      const { sys, h } = setup(t)
+      const data = mount(t, sys).state.value.data
+      let title = 'one'
+      const item = project(data, () => title)
+      const list = sys.start(
+        'list',
+        state()({
+          data: { items: [] },
+          on: {
+            ADD: ({ item }) => ({ data: { items: [item] } }),
+            INSPECT: () => {},
+            REMOVE: ({ item }, { data }) => ({ data: { items: data.items.filter((v) => v !== item) } }),
+          },
+        }),
+      )
+      const b = mount(t, sys, 'list')
+      await b.send({ type: 'ADD', item })
+      const first = sys.read(h).data
+      assert.equal(sys.read(list).data.items[0], first)
+      title = 'projected'
+      const inspect = { type: 'INSPECT', item }
+      await (path === 'bound' ? b.send(inspect) : sys.send(list, inspect))
+      title = 'one'
+      await b.send({ type: 'REMOVE', item })
+      assert.equal(sys.read(list).data.items[0], first)
+    })
+
+  test(name + ': a constant projection stays identical when the mirror moves away and back', async (t) => {
+    const { sys, h, received } = setup(t)
+    const b = mount(t, sys)
+    const item = project(b.state.value.data, () => 'one')
+    const initial = sys.read(h).data
+    const history = new History(kernel)
+    const send = (branch) => branch.observe({ item }, 'event', eventCapture)(branch).item
+    assert.equal(send(history), initial)
+    const fork = history.fork()
+    for (const title of ['one', 'two', 'one']) {
+      if (received.length) await b.send({ type: 'RENAME', title })
+      await b.send({ type: 'SAVE', item })
+      assert.equal(received.at(-1).item, initial)
+      assert.equal(send(fork), initial)
+    }
+    assert.notEqual(sys.read(h).data, initial)
+    assert.equal(send(history), sys.read(h).data)
+    assert.equal(send(fork), initial)
+  })
+
+  test(name + ': a direct send preserves unchanged wrapper identity and allows later mirror updates', async (t) => {
+    const { sys, h, received } = setup(t, runtime, { __v_raw: '' })
+    const b = mount(t, sys)
+    const data = b.state.value.data
+    const pass = new Proxy(data, {})
+    const ro = readonly(data)
+    assert.notEqual(ro, data)
+    await sys.send(h, { type: 'SAVE', pass, ro })
+    await b.send({ type: 'SAVE', pass, ro })
+    assert.equal(received[0].pass, received[1].pass)
+    assert.equal(received[0].ro, received[1].ro)
+    await b.send({ type: 'RENAME', title: 'next' })
+    await b.send({ type: 'SAVE', pass, ro })
+    assert.equal(received[2].pass, sys.read(h).data)
+    assert.equal(received[2].ro, sys.read(h).data)
+    await b.send({ type: 'RENAME', title: 'direct' })
+    await sys.send(h, { type: 'SAVE', pass, ro })
+    await b.send({ type: 'RENAME', title: 'bound' })
+    await b.send({ type: 'SAVE', pass, ro })
+    assert.equal(received[4].pass, sys.read(h).data)
+    assert.equal(received[4].ro, sys.read(h).data)
+  })
+
+  test(name + ': a transparent wrapper still follows the mirror after passing through an ask', async (t) => {
+    const { sys, h, received } = setup(t)
+    const b = mount(t, sys)
+    const item = new Proxy(b.state.value.data, {})
+    await b.send({ type: 'SAVE', item })
+    await b.send({ type: 'RENAME', title: 'second' })
+    const reply = await sys.ask(h, 'QUERY', { item })
+    assert.equal(reply.value.title, 'second')
+    await b.send({ type: 'RENAME', title: 'third' })
+    await b.send({ type: 'SAVE', item })
+    assert.equal(received[1].item, sys.read(h).data)
+  })
+
+  test(name + ': filtering a mirror can hide the private descriptor too', async (t) => {
+    const { sys, h, received } = setup(t)
+    const b = mount(t, sys)
+    let filtered = true
+    const item = new Proxy(b.state.value.data, {
+      getOwnPropertyDescriptor(target, key) {
+        if (filtered && key !== 'title') return undefined
+        return Reflect.getOwnPropertyDescriptor(target, key)
+      },
+    })
+    await b.send({ type: 'SAVE', item })
+    filtered = false
+    await b.send({ type: 'SAVE', item })
+    assert.deepEqual(received[0].item, { title: 'one' })
+    assert.deepEqual(received[1].item, sys.read(h).data)
+    assert.notEqual(received[1].item, sys.read(h).data)
+  })
+
+  test(name + ': returning an unchanged wrapper as an answer preserves its forwarding history', async (t) => {
+    const { sys, h, received } = setup(t)
+    const b = mount(t, sys)
+    const item = new Proxy(b.state.value.data, {})
+    const reader = sys.start('reader', state()({ answers: { SHOW: () => item } }))
+    await b.send({ type: 'SAVE', item })
+    assert.equal((await sys.ask(reader, 'SHOW')).value, received[0].item)
+    await b.send({ type: 'RENAME', title: 'second' })
+    await b.send({ type: 'SAVE', item })
+    assert.equal(received[1].item, sys.read(h).data)
+  })
+
+  test(name + ': batched progress and a synchronous work result keep the same displayed item', async (t) => {
+    const sys = runtime(kernel)({ clock: manualClock(), frame: () => {} })
+    t.after(() => sys.close())
+    let item
+    const h = sys.start(
+      'doc',
+      state()({
+        data: { title: 'one' },
+        answers: (answer) => ({
+          LOAD: answer({
+            work: (_, { progress }) => {
+              progress(item)
+              return item
+            },
+          }),
+        }),
+      }),
+    )
+    item = new Proxy(mount(t, sys).state.value.data, {})
+    const updates = []
+    const reply = await sys.ask(h, 'LOAD', {}, (batch) => updates.push(...batch))
+    assert.equal(updates[0], sys.read(h).data)
+    assert.equal(reply.value, sys.read(h).data)
+  })
+
+  for (const hide of [true, false])
+    test(name + ': an integer key reorder breaks mirror identity, hide symbols ' + hide, async (t) => {
+      const { sys, h, received } = setup(t, runtime, { 0: 'a', 1: 'a' })
+      const b = mount(t, sys)
+      let reverse = false
+      const item = new Proxy(b.state.value.data, {
+        getOwnPropertyDescriptor(target, key) {
+          if (reverse && hide && typeof key === 'symbol') return undefined
+          return Reflect.getOwnPropertyDescriptor(target, key)
+        },
+        ownKeys(target) {
+          const keys = Reflect.ownKeys(target)
+          if (reverse) [keys[0], keys[1]] = [keys[1], keys[0]]
+          return keys
+        },
+      })
+      for (reverse of [false, true, false]) await b.send({ type: 'SAVE', item })
+      assert.equal(received[0].item, sys.read(h).data)
+      assert.notEqual(received[1].item, received[0].item)
+      assert.notEqual(received[2].item, received[0].item)
+    })
+
+  test(
+    name + ': transparent wrappers track the mirror but an unchanged projection keeps its own identity',
+    async (t) => {
+      const { sys, h, received } = setup(t, runtime, { __v_raw: '' })
+      const b = mount(t, sys)
+      const data = b.state.value.data
+      const pass = new Proxy(data, {})
+      const ro = readonly(data)
+      assert.notEqual(ro, data)
+      const projected = project(data, () => 'next')
+      for (const title of ['one', 'next', 'last']) {
+        if (title !== 'one') await b.send({ type: 'RENAME', title })
+        await b.send({ type: 'SAVE', pass, ro, projected })
+        const event = received.at(-1)
+        assert.equal(event.pass, sys.read(h).data)
+        assert.equal(event.ro, sys.read(h).data)
+        assert.equal(event.projected, received[0].projected)
+        assert.notEqual(event.projected, event.pass)
+      }
+    },
+  )
+
+  test(name + ': projection history belongs to the selected system and version only', async (t) => {
+    const { sys, h, received, defects } = setup(t)
+    const b = mount(t, sys)
+    let title = 'one'
+    const item = project(b.state.value.data, () => title)
+    const original = sys.read(h).data
+    const history = new History(kernel)
+    const send = (branch) => branch.observe({ item }, 'event', eventCapture)(branch).item
+    assert.equal(send(history), original)
+    title = 'changed'
+    await b.send({ type: 'SAVE', item, bad: new Map() })
+    assert.equal(defects.length, 1)
+    history.begin()
+    assert.equal(send(history).title, 'changed')
+    history.finish(false)
+    title = 'one'
+    assert.equal(send(history), original)
+    await b.send({ type: 'SAVE', item })
+    assert.equal(received[0].item, original)
+    const other = setup(t)
+    const otherBinding = mount(t, other.sys)
+    const fork = history.fork()
+    title = 'changed'
+    await otherBinding.send({ type: 'SAVE', item })
+    assert.equal(send(fork).title, 'changed')
+    title = 'one'
+    await b.send({ type: 'SAVE', item })
+    await otherBinding.send({ type: 'SAVE', item })
+    assert.equal(received[1].item, original)
+    assert.notEqual(other.received[1].item, original)
+    const restored = send(fork)
+    assert.notEqual(restored, original)
+    assert.equal(send(history), original)
+    assert.equal(send(fork), restored)
   })
 
   test(name + ': a forwarded mirror descriptor can refuse capture without retrying or invoking getters', async (t) => {

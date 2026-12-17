@@ -3,6 +3,7 @@
 import type { Config, Input, Kernel, Stepped, Unit } from '../contract/index.ts'
 import { type Adapter, execute, History, invalidEnvelope, refused, validateEnvelope } from '../contract/ownership.ts'
 import type { Body, Landed } from './index.ts'
+import { mirrors } from './mirrors.ts'
 
 type Resolve = (history: History) => void
 
@@ -49,7 +50,11 @@ export const landingOf = (raw: Landed): Landed => {
 
 // Fill the host's private body in place to preserve the identity used for receipts and starts.
 // A compound input shares one traversal and either advances both fields' histories or neither.
-export const observeBody = (history: History, input: Body, adapter?: Adapter): Resolve | undefined => {
+export const observeBody = (
+  history: History,
+  input: Body,
+  adapter: Adapter | undefined = mirrors.direct,
+): Resolve | undefined => {
   const field = (key: string, value: unknown, root = key): Resolve => {
     const read = history.observe(value, root, adapter)
     return (h) => {
@@ -96,7 +101,7 @@ export class Handovers {
     this.current = new History(kernel)
   }
 
-  body(input: Body, adapter?: Adapter): void {
+  body(input: Body, adapter: Adapter | undefined = mirrors.direct): void {
     // Ordinary sends need no delayed assignment or compound root. Keep the private envelope as the
     // reservation key even if a trap entered a second send.
     if (!this.active && input.kind === 'event' && input.origin === undefined) {

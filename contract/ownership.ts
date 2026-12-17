@@ -229,6 +229,7 @@ export function failedRead(root: string, open: readonly Sample[], cause: unknown
 type Snapshot = object
 interface Cell {
   value: Snapshot | undefined
+  mirrored: boolean
 }
 // A source can participate in several independent systems. Retain a cell only while
 // both the system and the source (or a definition made from it) are reachable.
@@ -253,10 +254,18 @@ class Entries implements Adapter {
     return identities.get(source)?.get(this)
   }
 }
-interface Undo {
+interface Undo extends Cell {
   cell: Cell
-  prior: Snapshot | undefined
 }
+
+function restore(change: Undo): void {
+  const { cell, value, mirrored } = change
+  change.value = cell.value
+  change.mirrored = cell.mirrored
+  cell.value = value
+  cell.mirrored = mirrored
+}
+
 interface Version {
   branched?: boolean
   table: Entries | undefined
@@ -276,12 +285,7 @@ function current(version: Version): Entries {
   for (let i = path.length - 1; i >= 0; i--) {
     const older = path[i]!
     const undo = older.undo!
-    for (let j = undo.length - 1; j >= 0; j--) {
-      const change = undo[j]!
-      const prior = change.prior
-      change.prior = change.cell.value
-      change.cell.value = prior
-    }
+    for (let j = undo.length - 1; j >= 0; j--) restore(undo[j]!)
     undo.reverse()
     turn(here, older, undo)
     older.next = undefined
@@ -304,11 +308,13 @@ function put<K extends object>(
   entry: Cell | undefined,
   value: object,
   log: Undo[] | undefined,
+  mirrored = false,
 ) {
-  const cell = entry ?? { value }
-  log?.push({ cell, prior: entry?.value })
-  if (entry) entry.value = value
-  else index.set(key, cell)
+  const cell = entry ?? { value: undefined, mirrored: false }
+  log?.push({ cell, value: cell.value, mirrored: cell.mirrored })
+  cell.value = value
+  cell.mirrored = mirrored
+  if (!entry) index.set(key, cell)
 }
 
 // A proxy may interleave symbols and strings or return integer keys out of order. The copy obeys
@@ -552,10 +558,7 @@ export class History {
     if (!committed && this.start && changes) {
       this.version = this.start
       current(this.version)
-      for (let i = changes.length - 1; i >= 0; i--) {
-        const { cell, prior } = changes[i]!
-        cell.value = prior
-      }
+      for (let i = changes.length - 1; i >= 0; i--) restore(changes[i]!)
     }
     this.attempt = undefined
     this.start = undefined
@@ -615,20 +618,31 @@ export class History {
       // A definition built from a read already has a snapshot for this kernel. Its detached
       // data remains usable when the original is gone or belongs to another kernel.
       const source = origin?.source.deref()
-      const mirror = node.candidate
-      const copy =
-        source && this.ours.has(source)
-          ? source
-          : mirror && matchesMirror(node, mirror)
-            ? mirror
-            : materialize(node, before)
+      // Only a wrapper that has always forwarded its mirror can still follow
+      // it. Losing the private descriptor must not erase a previous projection.
+      const candidate = node.candidate
+      const following = !before || entry.mirrored
+      const matches = !!candidate && following && matchesMirror(node, candidate)
+      let copy: Snapshot
+      if (source && this.ours.has(source)) copy = source
+      else if (matches) copy = candidate
+      else if (entry?.mirrored && before) {
+        // The projection may have stayed constant while the mirror moved. Require
+        // exact key order here, before ordinary copying normalises integer keys.
+        copy = matchesMirror(node, before) ? before : materialize(node, undefined)
+      } else copy = materialize(node, before)
       node.value = copy
       if (copy !== before) {
         this.ours.add(copy)
         Object.freeze(copy)
-        // Starting a state never replaces a more recent observation with an old default.
-        if (!defaults || !entry?.value) put(table, token, entry, copy, log)
       }
+      // Only an observed mismatch breaks forwarding. A plain handler can return
+      // the same fields without any binding metadata. A different live mirror
+      // with those fields, on the other hand, proves a constant projection.
+      const mirrored = matches || (!candidate && copy === before && !!entry?.mirrored)
+      // Starting a state never replaces a more recent observation with an old default.
+      if ((!defaults || !before) && (copy !== before || mirrored !== entry?.mirrored))
+        put(table, token, entry, copy, log, mirrored)
       if (origin) put(node.source, table.defaults, table.defaults.get(node.source), copy, log)
     }
     if (undo?.length) {

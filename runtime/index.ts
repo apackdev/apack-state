@@ -805,13 +805,21 @@ export const runtime =
       }
     })
 
-    // The Vue binding shares one subscription per system. Publish after bookkeeping and before
-    // earlier ordinary subscribers, including callers that only read an already-cached computed.
+    // Each installation shares one subscription per system. A projection or synchronous effect can
+    // throw. Finish publishing to the others before reporting the first failure to the host.
     const bindings = new Set<Subscriber>()
     let publication = 0
     h.subscribe((refs) => {
       publication++
-      for (const publish of bindings) publish(refs)
+      let failure: { error: unknown } | undefined
+      for (const publish of bindings) {
+        try {
+          publish(refs)
+        } catch (error) {
+          failure ??= { error }
+        }
+      }
+      if (failure) throw failure.error
     })
 
     /**

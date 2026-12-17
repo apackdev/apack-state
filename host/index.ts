@@ -25,6 +25,7 @@ import { targetOf } from '../contract/index.ts'
 import type { Adapter } from '../contract/ownership.ts'
 import { returning } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
+import { mirrors } from './mirrors.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
 
 /** An input without its time, which the host reads from its clock. */
@@ -603,7 +604,7 @@ const direct =
         // A pending progress callback can edit the result as soon as this turn drains.
         // Observe it now, leaving delivery in the same microtask as a resolved promise.
         handovers.observe((history) => {
-          const read = history.observe(gave, 'outcome.value')
+          const read = history.observe(gave, 'outcome.value', mirrors.direct)
           return (version) => {
             const copy = read(version)
             void Promise.resolve().then(() => success(copy))
@@ -1077,7 +1078,7 @@ export const host = (ports: Ports): Host => {
     if (index === 0) batches.set(work, batch)
     admit(() =>
       handovers.observe((history) => {
-        const read = history.observe(update, `progress[${index}]`)
+        const read = history.observe(update, `progress[${index}]`, mirrors.direct)
         return (h) => {
           batch[index] = read(h)
         }
