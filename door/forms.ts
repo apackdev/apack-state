@@ -9,6 +9,7 @@
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import {
   answered,
+  define,
   type Data,
   type Def,
   isAnswered,
@@ -19,6 +20,8 @@ import {
   type Signal,
   type WorkScope,
 } from '../contract/index.ts'
+import { Change } from '../contract/change.ts'
+import { CaptureError } from '../contract/ownership.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
@@ -207,14 +210,22 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
  */
 const settleNext = (gave: unknown, data: Data, root: Def): unknown => {
   if (typeof gave !== 'object' || gave === null || Object.getPrototypeOf(gave) !== Object.prototype) return gave
-  const held = Object.getOwnPropertyDescriptor(gave, 'data')
-  if (held === undefined || !('value' in held) || typeof held.value !== 'function') return gave
-  const changed = edited(data, held.value as (draft: unknown) => unknown)
-  const at = Object.getOwnPropertyDescriptor(gave, 'at')
-  const target = at !== undefined && 'value' in at && typeof at.value === 'string' ? at.value : undefined
-  if (target === undefined) return { ...gave, data: changed }
+  let target: unknown
+  let fields: unknown
+  for (const key of Reflect.ownKeys(gave)) {
+    const held = Object.getOwnPropertyDescriptor(gave, key)
+    if (!held || typeof key !== 'string') continue
+    if (!('value' in held) || (key === 'then' && typeof held.value === 'function'))
+      throw new CaptureError('a handler returns a change or nothing, and is synchronous')
+    if (key === 'data') fields = held.value
+    else if (key === 'at') target = held.value
+    else if (held.enumerable) throw new CaptureError('a change has no ' + key)
+  }
+  if (typeof fields !== 'function') return new Change(target, fields)
+  const changed = edited(data, fields as (draft: unknown) => unknown)
+  if (typeof target !== 'string') return new Change(target, changed)
   const kept = fieldsAlong(root, target)
-  return { ...gave, data: Object.fromEntries(Object.entries(changed).filter(([field]) => kept.has(field))) }
+  return new Change(target, Object.fromEntries(Object.entries(changed).filter(([field]) => kept.has(field))))
 }
 
 /** What an answerer or a `prepare` gives, with the change beside an answer or an input made plain. */
@@ -758,7 +769,12 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
 }
 
 /** A definition with every form the door takes written as the contract's. */
-export const forms = (def: Def): Def => formsOf(def as Table, '', def) as Def
+export const forms = (def: Def): Def => {
+  // Draft filtering may need the declared fields long after a start. Its closure must
+  // never need to enumerate the caller's (possibly revoked) default data again.
+  const declarations = define(def)
+  return formsOf(declarations as Table, '', declarations) as Def
+}
 
 /**
  * A load whose work asks `name` of `to`, given what `args` makes, and whose `done` is handed how the ask ended. Work

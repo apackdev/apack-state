@@ -4,6 +4,16 @@
 // A configuration is a value that is never written to. A step works on a copy of its bindings, and a handler that
 // fails is undone by putting back the configuration it began with and cutting off what it added to the step's
 // outputs and queue.
+import {
+  CaptureError as Refused,
+  stepping,
+  envelopeFailure,
+  own as freezeOwned,
+  type History,
+  type Owned,
+} from '../contract/ownership.ts'
+import { Change as Inspected } from '../contract/change.ts'
+import { reader } from './capture.ts'
 import { gate } from './gate.ts'
 import {
   type AnswerScope,
@@ -62,13 +72,15 @@ import {
 
 /** One state running at an address. `entered[depth]` names this entry of the state at that depth; 0 is the root. */
 interface Running {
+  /** A state with no calls, loads or arms owns two distinct empty tables throughout this run. */
+  readonly empty: Pick<Value, 'pending' | 'armed'> | undefined
   readonly ref: string
   /** Which run of the address this is. */
   readonly run: number
   readonly def: Def
   readonly path: readonly string[]
   readonly entered: readonly number[]
-  readonly data: Data
+  readonly data: Owned<Data>
   /** How many times its path has changed. */
   readonly moves: number
   /** The address of the state that started it, where a state did. */
@@ -310,6 +322,7 @@ interface Change {
 }
 
 interface Working {
+  readonly history: History
   cfg: Cfg
   readonly input: Input
   readonly unit: Unit
@@ -364,9 +377,6 @@ interface Working {
 }
 
 type Wanted = readonly { readonly key: string | undefined; readonly args: unknown }[]
-
-/** A change a handler returned that cannot be made. */
-class Refused extends Error {}
 
 const must = <T>(value: T | undefined): T => {
   if (value === undefined) throw new Error('the reference lost track of something it holds')
@@ -766,175 +776,19 @@ const table = (value: unknown): value is Readonly<Record<string, unknown>> =>
 /** Whether a table has a field of its own that is listed: the only fields of a change or of what is given. */
 const lists = (fields: object, field: string): boolean => Object.prototype.propertyIsEnumerable.call(fields, field)
 
-const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/
-
-const kindOf = (value: object, proto: unknown): string => {
-  if (proto === Object.prototype || proto === null) {
-    if (ArrayBuffer.isView(value)) return 'ArrayBufferView'
-    if (Array.isArray(value)) return 'Array'
-  }
-  if (typeof proto === 'object' && proto !== null) {
-    try {
-      const ctor = Object.getOwnPropertyDescriptor(proto, 'constructor')
-      if (ctor !== undefined && 'value' in ctor && typeof ctor.value === 'function') {
-        const named = Object.getOwnPropertyDescriptor(ctor.value, 'name')
-        if (named !== undefined && 'value' in named && typeof named.value === 'string' && named.value.length > 0) {
-          return named.value
-        }
-      }
-    } catch {
-      return 'non-plain object'
-    }
-  }
-  return 'non-plain object'
-}
-
-const pathOf = (
-  open: readonly { readonly value: object; readonly keys: readonly PropertyKey[]; readonly next: number }[],
-  root: string,
-): string => {
-  let out = root
-  for (let i = 0; i < open.length; i++) {
-    const frame = open[i] as { readonly value: object; readonly keys: readonly PropertyKey[]; readonly next: number }
-    const key = frame.keys[frame.next - 1] as PropertyKey
-    if (Array.isArray(frame.value) && typeof key === 'string' && /^\d+$/.test(key)) {
-      out += `[${key}]`
-    } else if (typeof key === 'string' && IDENT.test(key)) {
-      out += `.${key}`
-    } else if (typeof key === 'symbol') {
-      out += `[${String(key)}]`
-    } else {
-      out += `[${JSON.stringify(String(key))}]`
-    }
-  }
-  return out
-}
-
-const safePlain = (
-  value: object,
-  open: readonly { readonly value: object; readonly keys: readonly PropertyKey[]; readonly next: number }[] | undefined,
-  root: string,
-): void => {
-  let ok: boolean
-  let proto: unknown
-  try {
-    proto = Object.getPrototypeOf(value)
-    ok =
-      !ArrayBuffer.isView(value) &&
-      (Array.isArray(value) ? proto === Array.prototype : proto === null || proto === Object.prototype)
-  } catch {
-    const at = open !== undefined ? pathOf(open, root) : root
-    throw new Refused(`a value at ${at} is not plain data (non-plain object)`)
-  }
-  if (!ok) {
-    const at = open !== undefined ? pathOf(open, root) : root
-    throw new Refused(`a value at ${at} is not plain data (${kindOf(value, proto)})`)
-  }
-}
-
-const nothing = (): void => {}
-
-/**
- * Plain objects and arrays this kernel has already checked and frozen: once frozen here, a value is plain, acyclic,
- * and cannot gain a getter or another prototype, so it is not read again when it re-enters.
- */
-const alreadyFrozen = new WeakSet<object>()
-
-/**
- * Walks a value's plain objects and arrays, each once, in the order a walk that went into each field as it met it
- * would: `enter` for an object as it is come to, then each of its fields in turn. Every own key is walked, whatever
- * it is and whether or not it is listed, and no getter is called to look: one is `Refused`. Any non-plain object,
- * function, or cycle at any depth is `Refused`, naming its path. A shared acyclic value reached twice is walked once
- * and kept. What this kernel has already frozen is skipped without reading its traps again. What is still to walk is
- * kept here and not on the stack, so how deep a value goes is no limit on it.
- */
-const walk = (value: unknown, enter: (value: object) => void, root: string, kept?: object[]): void => {
-  if (typeof value === 'function') throw new Refused(`a value at ${root} is not plain data (function)`)
-  if (typeof value !== 'object' || value === null || alreadyFrozen.has(value)) return
-  safePlain(value, undefined, root)
-  const seen = new Set<object>([value])
-  const onStack = new Set<object>([value])
-  enter(value)
-  // Re-check prototype after freezing so a Proxy over a non-plain target that lied before freeze is refused
-  if (enter !== nothing) safePlain(value, undefined, root)
-  kept?.push(value)
-  const todo: { readonly value: object; readonly keys: readonly PropertyKey[]; next: number }[] = [
-    { value, keys: Reflect.ownKeys(value), next: 0 },
-  ]
-  for (let top = todo.at(-1); top !== undefined; top = todo.at(-1)) {
-    if (top.next === top.keys.length) {
-      todo.pop()
-      onStack.delete(top.value)
-      continue
-    }
-    const key = top.keys[top.next] as PropertyKey
-    top.next += 1
-    const held = Object.getOwnPropertyDescriptor(top.value, key)
-    if (held === undefined) continue
-    // A getter may answer differently each time it is read, which freezing does not end
-    if (!('value' in held))
-      throw new Refused(
-        `a value at ${pathOf(todo, root)} reads ${String(key)} through a getter, so it is not one value`,
-      )
-    // A Proxy that posed an own key as an accessor during Object.freeze leaves that data property writable
-    if (enter !== nothing && held.writable)
-      throw new Refused(`a value at ${pathOf(todo, root)} could not be frozen, so it is not one value`)
-    const under: unknown = held.value
-    if (typeof under === 'function') throw new Refused(`a value at ${pathOf(todo, root)} is not plain data (function)`)
-    if (typeof under !== 'object' || under === null || alreadyFrozen.has(under)) continue
-    if (onStack.has(under)) throw new Refused(`a value at ${pathOf(todo, root)} holds itself, so it is not plain data`)
-    if (seen.has(under)) continue
-    safePlain(under, todo, root)
-    seen.add(under)
-    onStack.add(under)
-    enter(under)
-    if (enter !== nothing) safePlain(under, todo, root)
-    kept?.push(under)
-    todo.push({ value: under, keys: Reflect.ownKeys(under), next: 0 })
-  }
-}
-
-/** Throws `Refused` for a getter, non-plain value, or cycle anywhere in a value, having changed nothing. */
-const single = (value: unknown, root: string): void => walk(value, nothing, root)
-
-/**
- * Freezes a value through its plain objects and arrays, or throws `Refused` for one that is not plain data, reads a
- * key through a getter, or holds itself in a cycle, leaving it as it was. A value frozen from outside is still walked
- * through, since what is frozen at its top may hold what is not; a value already frozen by this kernel is not walked
- * again.
- */
-const freeze = (value: unknown, root: string): void => {
-  single(value, root)
-  // Once it is frozen a value cannot say of a key or prototype what is not so, so a liar is found here
-  const kept: object[] = []
-  walk(value, Object.freeze, root, kept)
-  for (const item of kept) alreadyFrozen.add(item)
-}
-
-/**
- * Freezes what is handed over as an event, and throws for what is none: a table whose `type` is a field that
- * holds text. Its `type` is read once here, once frozen, so a late-throwing Proxy is never re-read outside `try`.
- */
 const eventOf = (value: unknown): { readonly event: AnyEvent; readonly type: string } => {
-  freeze(value, 'event')
-  if (!table(value) || !Object.hasOwn(value, 'type'))
+  if (!table(value) || !Object.hasOwn(value, 'type') || typeof value['type'] !== 'string')
     throw new Refused('it is not an event, which is a table whose type is text')
-  const type = value['type']
-  if (typeof type !== 'string') throw new Refused('it is not an event, which is a table whose type is text')
-  return { event: value as unknown as AnyEvent, type }
+  return { event: value as unknown as AnyEvent, type: value['type'] }
 }
-
-/** Whether a value is what `await` would wait for: an object or a function whose `then` is a function. */
-const thenable = (value: unknown): boolean =>
-  ((typeof value === 'object' && value !== null) || typeof value === 'function') &&
-  typeof (value as { then?: unknown }).then === 'function'
 
 /** The fields a state at `depth` may read: its own and those of the states above it. */
 const visible = (r: Running, depth: number): Data => {
+  if (depth === r.path.length) return r.data
   const defs = defsOn(r.def, r.path)
   const data: Record<string, unknown> = {}
   for (let d = 0; d <= depth; d++) for (const field of fieldsOf(must(defs[d]))) data[field] = r.data[field]
-  return Object.freeze(data)
+  return freezeOwned(reader, data)
 }
 
 /** Every state of a definition, the root first and each before the states inside it. */
@@ -952,7 +806,7 @@ const keysOf = (
 ): Readonly<Record<string, true>> => {
   const table: Record<string, true> = Object.create(null)
   for (const { key } of [...held].sort((a, b) => a.id - b.id)) table[must(key)] = true
-  return Object.freeze(table)
+  return freezeOwned(reader, table)
 }
 
 /**
@@ -961,6 +815,8 @@ const keysOf = (
  * that was dropped is only waited for, and is not, and nor is a read waiting to be asked again.
  */
 const valueOf = (cfg: Cfg, r: Running): Value => {
+  if (r.empty)
+    return freezeOwned(reader, { at: r.path.join('.'), data: r.data, pending: r.empty.pending, armed: r.empty.armed })
   const pending: Record<string, Pending> = Object.create(null)
   const armed: Record<string, Armed> = Object.create(null)
   const held = (kind: 'call' | 'load', name: string): { readonly id: number; readonly key: string | undefined }[] => [
@@ -985,11 +841,11 @@ const valueOf = (cfg: Cfg, r: Running): Value => {
       else if (!(name in pending)) pending[name] = load.each === undefined ? false : keysOf([])
     }
   }
-  return Object.freeze({
+  return freezeOwned(reader, {
     at: r.path.join('.'),
     data: r.data,
-    pending: Object.freeze(pending),
-    armed: Object.freeze(armed),
+    pending: freezeOwned(reader, pending),
+    armed: freezeOwned(reader, armed),
   })
 }
 
@@ -1151,31 +1007,23 @@ const leave = (w: Working, ref: string, leaving: readonly number[], stopping: bo
   return gaveUp
 }
 
-// Only inspect rejected inputs. Native promises inherit then, and neither a getter nor a proxy
-// manufacturing an endless prototype chain should be able to replace the validation error.
-const hasThenMethod = (input: unknown): boolean => {
-  if ((typeof input !== 'object' || input === null) && typeof input !== 'function') return false
+// An awaitable is identified during capture. Probing a caller's `then` could run a getter or observe
+// a different value on a second inspection.
+const capture = <T>(w: Working, input: T, root: string | undefined, field: string, message: string): T => {
+  if (typeof input === 'function' && typeof Object.getOwnPropertyDescriptor(input, 'then')?.value === 'function')
+    throw new Refused(message)
   try {
-    let target: object | null = input
-    for (let depth = 0; target !== null && depth < 32; depth++) {
-      const then = Object.getOwnPropertyDescriptor(target, 'then')
-      if (then !== undefined) return typeof then.value === 'function'
-      target = Object.getPrototypeOf(target) as object | null
-    }
-  } catch {
-    return false
-  }
-  return false
-}
-
-const freezeArgs = (input: unknown, subject: string, starts = false): void => {
-  try {
-    if (starts && !table(input)) throw new Error('its args gives what is not the fields of a state')
-    freeze(input, 'args')
+    return w.history.take(input, root)
   } catch (error) {
-    if (hasThenMethod(input)) throw new Refused(`${subject} is synchronous, and gives what could be awaited`)
+    if (isRefused(error) && error.asyncAt === field) throw new Refused(message)
     throw error
   }
+}
+
+const captureArgs = (w: Working, input: unknown, subject: string, starts = false): unknown => {
+  const args = capture(w, input, 'args', 'args', `${subject} is synchronous, and gives what could be awaited`)
+  if (starts && !table(args)) throw new Error('its args gives what is not the fields of a state')
+  return args
 }
 
 /** What `args` makes of a state's data, or that it threw: a defect, and the declaration asks for nothing. */
@@ -1189,8 +1037,7 @@ const argsOf = (
   if (args === undefined) return { input: undefined }
   try {
     const input = args(visible(r, depth))
-    freezeArgs(input, `the args of ${what}`)
-    return { input }
+    return { input: captureArgs(w, input, `the args of ${what}`) }
   } catch (error) {
     defect(
       w,
@@ -1305,7 +1152,10 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
 
   const setup = decl(def, 'setup')
   if (setup === undefined) return undefined
-  const change = changeOf(within(w, ref, depth, (scope) => setup(scope)))
+  const change = changeOf(
+    w,
+    within(w, ref, depth, (scope) => setup(scope)),
+  )
   if (change === undefined) return undefined
   if (change.at === undefined) return void make(w, ref, change)
   return { entry, path: r.path.slice(0, depth).join('.'), where, change }
@@ -1337,7 +1187,11 @@ const place = (
     for (const field of fieldsOf(def)) {
       declared.add(field)
       if (depth > keep) touched.add(field)
-      const value = lists(give, field) ? give[field] : depth <= keep ? r.data[field] : must(decl(def, 'data'))[field]
+      const value = lists(give, field)
+        ? give[field]
+        : depth <= keep
+          ? r.data[field]
+          : w.history.defaults(must(decl(def, 'data'))[field])
       if (value === given) throw new Refused(`${whereOf(r.ref, path)} is entered without its field ${field}`)
       data[field] = value
     }
@@ -1366,7 +1220,7 @@ const place = (
 
   // What is left is taken down while the state is still on the path it leaves, so that its exits see it there
   leave(w, r.ref, leaving, false)
-  setRunning(w, { ...r, path, entered, data: Object.freeze(data), moves: starting ? 0 : r.moves + 1 }, r.ref)
+  setRunning(w, { ...r, path, entered, data: freezeOwned(reader, data), moves: starting ? 0 : r.moves + 1 }, r.ref)
   if (!starting) dirtyDecls(w, r.ref, Object.keys(give))
   const moved: SetupMove[] = []
   for (let depth = keep + 1; depth < defs.length; depth++) {
@@ -1387,12 +1241,16 @@ const place = (
     const fields: Record<string, unknown> = { ...now.data }
     for (const field of fieldsOf(def)) {
       declared.add(field)
-      const value = lists(give, field) ? give[field] : must(decl(def, 'data'))[field]
+      const value = lists(give, field) ? give[field] : w.history.defaults(must(decl(def, 'data'))[field])
       if (value === given) throw new Refused(`${whereOf(r.ref, into)} is entered without its field ${field}`)
       fields[field] = value
     }
     w.changes.push({ ref: r.ref, fields: fieldsOf(def), moved: true })
-    setRunning(w, { ...now, path: into, entered: [...now.entered, nextId(w)], data: Object.freeze(fields) }, r.ref)
+    setRunning(
+      w,
+      { ...now, path: into, entered: [...now.entered, nextId(w)], data: freezeOwned(reader, fields) },
+      r.ref,
+    )
     const move = enter(w, r.ref, into.length)
     if (move !== undefined) moved.push(move)
   }
@@ -1448,33 +1306,51 @@ interface Taken {
   readonly give: Data
 }
 
-/** Reads the change a handler returned and makes it the kernel's, or throws `Refused`: nothing is made of it yet. */
-const changeOf = (next: Next | void): Taken | undefined => {
+// A change is a control envelope. A class may provide an inherited destination or data field. Read
+// descriptors even for that case, so neither a getter nor a proxy's `get` trap supplies the change.
+const unpack = (next: Next): { at: unknown; data: unknown } => {
+  const invalid = 'a handler returns a change or nothing, and is synchronous'
+  if (typeof next !== 'object' || next === null || Array.isArray(next)) throw new Refused(invalid)
+  const proto: object | null = Object.getPrototypeOf(next)
+  if (proto === Inspected.prototype && Inspected.known(next)) return next
+  let at: PropertyDescriptor | undefined
+  let data: PropertyDescriptor | undefined
+  for (const key of Reflect.ownKeys(next)) {
+    const field = Object.getOwnPropertyDescriptor(next, key)
+    if (field === undefined) continue
+    if (key === 'at') at = field
+    else if (key === 'data') data = field
+    else if (key === 'then' && typeof field.value === 'function') throw new Refused(invalid)
+    else if (typeof key === 'string' && field.enumerable) throw new Refused(`a change has no ${key}`)
+  }
+  if (proto !== null && proto !== Object.prototype) {
+    let base: object | null = proto
+    for (let depth = 0; base !== null && base !== Object.prototype && (!at || !data); depth++) {
+      if (depth === 32) throw new Refused(invalid)
+      at ??= Object.getOwnPropertyDescriptor(base, 'at')
+      data ??= Object.getOwnPropertyDescriptor(base, 'data')
+      base = Object.getPrototypeOf(base)
+    }
+    if (!at && !data) throw new Refused(invalid)
+  }
+  if ((at && !('value' in at)) || (data && !('value' in data))) throw new Refused(invalid)
+  return { at: at?.value, data: data?.value }
+}
+
+const readChange = (at: unknown, data: unknown): Taken => {
+  if (data !== undefined && !table(data)) throw new Refused('the data of a change is its fields')
+  return { at, give: data === undefined ? DECLARED_NO_ARGS : data }
+}
+
+const changeOf = (w: Working, next: Next | void): Taken | undefined => {
   if (next === undefined) return undefined
-  // A class or inherited change may supply at or data. Only a plain record can be an empty
-  // change, so an opaque value such as a Map cannot keep effects from an invalid handler.
-  if (
-    typeof next !== 'object' ||
-    next === null ||
-    Array.isArray(next) ||
-    thenable(next) ||
-    (!table(next) && !('at' in next) && !('data' in next))
-  ) {
-    throw new Refused('a handler returns a change or nothing, and is synchronous')
-  }
-  for (const key of Object.keys(next)) {
-    if (key !== 'at' && key !== 'data') throw new Refused(`a change has no ${key}`)
-  }
-  const give: unknown = next.data === undefined ? {} : next.data
-  if (!table(give)) throw new Refused('the data of a change is its fields')
-  // What a handler returns is the kernel's from here, whether or not the change is made
-  freeze(give, 'data')
-  return { at: next.at, give: give as Data }
+  const { at, data } = unpack(next)
+  return readChange(at, w.history.take(data, 'data'))
 }
 
 /** Makes the change a handler returned, or throws `Refused` having made none of it. */
 const apply = (w: Working, ref: string, next: Next | void): void => {
-  const change = changeOf(next)
+  const change = changeOf(w, next)
   if (change !== undefined) make(w, ref, change)
 }
 
@@ -1494,7 +1370,7 @@ const make = (w: Working, ref: string, { at, give }: Taken): void => {
       if (value === given) throw new Refused(`the field ${field} is set to the mark for a field that must be given`)
       data[field] = value
     }
-    setRunning(w, { ...r, data: Object.freeze(data) }, ref)
+    setRunning(w, { ...r, data: freezeOwned(reader, data) }, ref)
     dirtyDecls(w, ref, fields)
     w.changes.push({ ref, fields, moved: false })
     return
@@ -1650,8 +1526,8 @@ const dispatch = (w: Working, from: number): void => {
         continue
       }
       const { args } = declared
-      const given = args === undefined ? calling.input : args(calling.input, visible(r, depth), key)
-      freezeArgs(given, `the args of ${name}`)
+      const made = args === undefined ? calling.input : args(calling.input, visible(r, depth), key)
+      const given = captureArgs(w, made, `the args of ${name}`)
       if (held) {
         takeBack(w, flying)
         w.cfg = { ...w.cfg, waiting: w.cfg.waiting.filter((one) => !waiting.includes(one)) }
@@ -1770,9 +1646,9 @@ function within<T>(
     for (const timer of set) untimer(w, timer.id)
   }
   /** What a handler says is an event, or the handler has failed. */
-  const said = (event: unknown): string => {
+  const said = (event: unknown) => {
     try {
-      return eventOf(event).type
+      return eventOf(w.history.take(event, 'event'))
     } catch (error) {
       throw new Error(`${where}: what it said was not taken: ${textOf(error)}`)
     }
@@ -1800,26 +1676,26 @@ function within<T>(
     }),
     raise: held((event) => {
       alive()
-      const type = said(event)
-      w.queue.push({ ref, item: saying(event, type, true) })
+      const { event: captured, type } = said(event)
+      w.queue.push({ ref, item: saying(captured, type, true) })
     }),
     tell: held((to: string | Peer | Root, event) => {
       alive()
-      const type = said(event)
+      const { event: captured, type } = said(event)
       if (typeof to === 'string') {
-        w.queue.push({ ref: to, item: saying(event, type, false) })
+        w.queue.push({ ref: to, item: saying(captured, type, false) })
         return
       }
       // Read once: what is told is a state by its address or as a root, or a peer by its name, and each is text
       const target = targetOf(to)
       if (target === undefined) throw new Error(`${where}: what it told is neither an address, a peer nor a root`)
       if ('peer' in target) {
-        const out: Output = { kind: 'send', peer: target.peer, event }
+        const out: Output = { kind: 'send', peer: target.peer, event: captured }
         w.sendNames.set(out, type)
         w.out.push(out)
         return
       }
-      w.queue.push({ ref: target.root, item: { ...saying(event, type, false), root: true } })
+      w.queue.push({ ref: target.root, item: { ...saying(captured, type, false), root: true } })
     }),
     arm: held((name, ms, key) => {
       alive()
@@ -1851,8 +1727,7 @@ function within<T>(
       const { call, entry } = callAt(name)
       keyed(`the call ${name}`, call.kind === 'each', key, false)
       // What it is called with is the kernel's from here, as what a handler returns is
-      freeze(input, 'input')
-      w.calling.push({ kind: 'call', ref, entry, name, input, key })
+      w.calling.push({ kind: 'call', ref, entry, name, input: w.history.take(input, 'input'), key })
     }),
     cancel: held((name, key) => {
       alive()
@@ -1862,9 +1737,9 @@ function within<T>(
     }),
     report: held((event) => {
       alive()
-      const type = said(event)
+      const { event: captured, type } = said(event)
       const starter = current(w, ref).starter
-      if (starter !== undefined) w.queue.push({ ref: starter, item: saying(event, type, true) })
+      if (starter !== undefined) w.queue.push({ ref: starter, item: saying(captured, type, true) })
       else {
         w.out.push({
           kind: 'trace',
@@ -1926,10 +1801,10 @@ const told = (w: Working, item: Item): { cause?: number; origin?: unknown } => (
 const targetOf = (to: unknown): Peer | Root | undefined => {
   if (to === null || typeof to !== 'object') return undefined
   const peer: unknown = (to as { peer?: unknown }).peer
-  if (typeof peer === 'string') return Object.freeze({ peer })
+  if (typeof peer === 'string') return freezeOwned(reader, { peer })
   if (peer !== undefined) return undefined
   const root: unknown = (to as { root?: unknown }).root
-  return typeof root === 'string' ? Object.freeze({ root }) : undefined
+  return typeof root === 'string' ? freezeOwned(reader, { root }) : undefined
 }
 
 const originOf = (input: { readonly origin?: unknown }): { origin?: unknown } =>
@@ -2054,20 +1929,46 @@ const reportFailure = (w: Working, record: Omit<Handled, 'outcome'>, error: unkn
   })
 }
 
-/** Freezes a refusal's data, kind, and message and assembles its failure outcome. */
-const refusalOutcome = (r: Refusal): Outcome => {
-  const { data, kind, message } = r
-  freeze(data, 'refusal')
-  freeze(kind, 'refusal.kind')
-  freeze(message, 'refusal.message')
-  return { ok: false, failure: { ...data, kind, message } }
+// A compound result is one graph. Do not commit the first half when an invalid value is
+// found in the other half, and do not ask a common child for its descriptors twice.
+const beside = (w: Working, name: 'answer' | 'prepared' | 'refusal', value: unknown, next?: Next) => {
+  const message =
+    name === 'prepared'
+      ? 'a handler is synchronous, and so is what it prepares'
+      : 'a handler is synchronous, and so is what it answers with'
+  if (next === undefined) return { value: capture(w, value, name, name, message), change: undefined }
+  const { at, data } = unpack(next)
+  const pair = capture(w, { [name]: value, data }, undefined, name, message)
+  return { value: pair[name], change: readChange(at, pair.data) }
+}
+
+// The exception itself is a control object. A user can still have replaced any of its fields.
+const refusalOutcome = (w: Working, r: Refusal, ref?: string, next?: Next): Outcome => {
+  const read = (key: string): unknown => {
+    const field = Object.getOwnPropertyDescriptor(r, key)
+    if (field !== undefined && !('value' in field)) throw new Refused(`a refusal reads ${key} through a getter`)
+    return field?.value
+  }
+  const textField = (key: string): string => {
+    const value = read(key)
+    if (typeof value !== 'string') {
+      w.history.fork().take(value, `refusal.${key}`)
+      throw new Refused(`refusal.${key} is not text`)
+    }
+    return value
+  }
+  const kind = textField('kind')
+  const message = textField('message')
+  const { value, change } = beside(w, 'refusal', read('data'), next)
+  if (change !== undefined) make(w, must(ref), change)
+  return { ok: false, failure: w.history.own({ ...(value as Data), kind, message }) }
 }
 
 /** What an ask ends with when its handler failed: the refusal it threw, or `failed` and a defect. */
 const failedAsk = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown): Outcome => {
   if (isRefusal(error)) {
     try {
-      return refusalOutcome(error)
+      return refusalOutcome(w, error)
     } catch (refused) {
       error = refused
     }
@@ -2139,7 +2040,6 @@ const ownData = (value: object, key: string): unknown => {
 }
 
 const forwardTarget = (forwarded: Forwarded): ForwardTarget => {
-  freeze(forwarded, 'forward')
   const rawTo = ownData(forwarded, 'to')
   const to = typeof rawTo === 'string' ? rawTo : targetOf(rawTo)
   if (to === undefined) throw new Refused('what it forwards to is neither an address, a peer nor a root')
@@ -2147,8 +2047,7 @@ const forwardTarget = (forwarded: Forwarded): ForwardTarget => {
   if (typeof ask !== 'string') throw new Refused('a forwarded answer’s ask is not text')
   const args = ownData(forwarded, 'args')
   const target: ForwardTarget = { to, ask, args }
-  freeze(target, 'forward')
-  return target
+  return freezeOwned(reader, target)
 }
 
 /**
@@ -2157,31 +2056,18 @@ const forwardTarget = (forwarded: Forwarded): ForwardTarget => {
  */
 const conclude = (w: Working, ref: string, value: unknown, asked: Asked): Outcome | undefined => {
   if (isRefusal(value)) throw value
-  if (thenable(value)) throw new Refused('a handler is synchronous')
-  if (isForwarded(value)) {
-    const target = forwardTarget(value)
+  if (isAnswered(value) && isRefusal(value.answer)) return refusalOutcome(w, value.answer, ref, value.next)
+  const { value: answer, change } = isAnswered(value)
+    ? beside(w, 'answer', value.answer, value.next)
+    : { value: capture(w, value, 'answer', 'answer', 'a handler is synchronous'), change: undefined }
+  const target = isForwarded(answer) ? forwardTarget(answer) : undefined
+  if (change !== undefined) make(w, ref, change)
+  if (target !== undefined) {
+    if (!current(w, ref).entered.includes(asked.entry))
+      throw new Refused(`the change beside the forwarded answer to ${asked.name} left the state that answers it`)
     return void launchAnswer(w, ref, asked, FORWARD_WORK, target, target)
   }
-  if (isAnswered(value)) {
-    const told = value.answer
-    if (thenable(told)) throw new Refused('a handler is synchronous, and so is what it answers with')
-    if (isRefusal(told)) {
-      const outcome = refusalOutcome(told)
-      apply(w, ref, value.next)
-      return outcome
-    }
-    const target = isForwarded(told) ? forwardTarget(told) : undefined
-    if (target === undefined) freeze(told, 'answer')
-    apply(w, ref, value.next)
-    if (target !== undefined) {
-      if (!current(w, ref).entered.includes(asked.entry))
-        throw new Refused(`the change beside the forwarded answer to ${asked.name} left the state that answers it`)
-      return void launchAnswer(w, ref, asked, FORWARD_WORK, target, target)
-    }
-    return { ok: true, value: told }
-  }
-  freeze(value, 'answer')
-  return { ok: true, value }
+  return { ok: true, value: answer }
 }
 
 // ---- Events and asks ----
@@ -2299,20 +2185,20 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
         const prepare = answerer.prepare
         if (prepare !== undefined) {
           const made = within(w, r.ref, depth, (_scope, answering) => prepare(item.args, answering), purpose)
-          if (isRefusal(made) || isAnswered(made) || isForwarded(made)) {
+          if (isRefusal(made) || isAnswered(made)) {
             ended.outcome = conclude(w, r.ref, made, asked)
             return
           }
           if (isPrepared(made)) {
-            if (thenable(made.input)) throw new Refused('a handler is synchronous, and so is what it prepares')
-            freeze(made.input, 'prepared')
-            apply(w, r.ref, made.next)
-            input = made.input
-          } else if (thenable(made)) {
-            throw new Refused('a handler is synchronous')
+            const result = beside(w, 'prepared', made.input, made.next)
+            if (result.change !== undefined) make(w, r.ref, result.change)
+            input = result.value
           } else {
-            freeze(made, 'prepared')
-            input = made
+            input = capture(w, made, 'prepared', 'prepared', 'a handler is synchronous')
+            if (isForwarded(input)) {
+              ended.outcome = conclude(w, r.ref, input, asked)
+              return
+            }
           }
           if (!current(w, r.ref).entered.includes(entry)) {
             throw new Refused(`the prepare of ${item.name} left the state that answers it`)
@@ -2702,12 +2588,15 @@ const start = (w: Working, ref: string, state: Def, give: Data, by: Starter, giv
   handle(w, { ref, kind: 'start', name: 'start' }, () => {
     const run = nextId(w)
     const starting: Running = {
+      empty: statesOf(resolved).every((one) => !decl(one, 'calls') && !decl(one, 'loads') && !decl(one, 'arms'))
+        ? { pending: w.history.own(Object.create(null)), armed: w.history.own(Object.create(null)) }
+        : undefined,
       ref,
       run,
       def: resolved,
       path: [],
       entered: [],
-      data: Object.freeze({}),
+      data: w.history.own({}),
       moves: 0,
       starter: 'starter' in by ? by.starter : undefined,
       line: 'starter' in by ? [...by.line, run] : [run],
@@ -2830,16 +2719,21 @@ const declarationOf = (w: Working, d: Decl): { declared: Declared; data: Data; w
  * leaves its arguments out hands one. A read with none is its own work's, and is given nothing. What an ask is given
  * is the asker's to say, `undefined` included, and is handed on as it was given.
  */
-const DECLARED_NO_ARGS = Object.freeze({})
+const DECLARED_NO_ARGS = freezeOwned(reader, {})
 
 /** What a declaration asks for under one key, or `undefined` where its args asks for nothing. It throws what args does. */
-const askFor = (d: Decl, declared: Declared, data: Data, key: string | undefined): Wanted[number] | undefined => {
+const askFor = (
+  w: Working,
+  d: Decl,
+  declared: Declared,
+  data: Data,
+  key: string | undefined,
+): Wanted[number] | undefined => {
   const given = declared.args
   const none = noArgs(given)
   const args = none ? (d.kind === 'loads' ? undefined : DECLARED_NO_ARGS) : given(data, key)
   if (!none && (args === undefined || args === null || args === false)) return undefined
-  freezeArgs(args, 'its args', d.kind === 'starts')
-  return { key, args }
+  return { key, args: captureArgs(w, args, 'its args', d.kind === 'starts') }
 }
 
 /** A declaration that could not be asked is a defect, and what it has live goes on. */
@@ -2857,8 +2751,8 @@ const unasked = (w: Working, d: Decl, where: string, error: unknown): void =>
  */
 /** Validate the entire list before running args. An array supplied by each can override methods or
  * change between reads, so consume only the indexed values captured here. */
-const keysOfEach = (input: readonly string[]): string[] => {
-  if (thenable(input)) throw new Error('its each is synchronous, and gives what could be awaited')
+const keysOfEach = (w: Working, source: readonly string[]): string[] => {
+  const input = capture(w, source, 'each', 'each', 'its each is synchronous, and gives what could be awaited')
   if (!Array.isArray(input)) throw new Error('its each gives what is not a list of keys')
   const length = input.length
   if (!Number.isSafeInteger(length) || length < 0) throw new Error('its each gives what is not a list of keys')
@@ -2889,8 +2783,8 @@ const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl 
   if (!again && d.values !== undefined && values.every((value, at) => Object.is(value, d.values?.[at]))) return d
   try {
     const { each } = declared
-    const keys = each === undefined ? [undefined] : keysOfEach(each(data))
-    const wanted = keys.flatMap((key) => askFor(d, declared, data, key) ?? [])
+    const keys = each === undefined ? [undefined] : keysOfEach(w, each(data))
+    const wanted = keys.flatMap((key) => askFor(w, d, declared, data, key) ?? [])
     return setDecl(w, d, { values, wanted, dirty: true })
   } catch (error) {
     unasked(w, d, where, error)
@@ -2904,7 +2798,7 @@ const askAgain = (w: Working, d: Decl, key: string, threw: () => void): Decl => 
   if (!d.wanted.some((item) => item.key === key)) return d
   const { declared, data, where } = declarationOf(w, d)
   try {
-    const item = askFor(d, declared, data, key)
+    const item = askFor(w, d, declared, data, key)
     const dirty =
       d.dirty === true ? true : d.dirty === undefined ? [key] : d.dirty.includes(key) ? d.dirty : [...d.dirty, key]
     return setDecl(w, d, { wanted: d.wanted.flatMap((one) => (one.key === key ? (item ?? []) : one)), dirty })
@@ -3232,6 +3126,9 @@ const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
  * in `changes` first, in the order they changed, then the rest by address.
  */
 const flown = (w: Working, before: Cfg): Map<string, { pending: boolean; armed: boolean }> => {
+  // No name can have changed what it has in flight if neither side has work, waiting calls or timers.
+  const quiet = (cfg: Cfg) => cfg.work.length === 0 && cfg.waiting.length === 0 && cfg.timers.length === 0
+  if (quiet(before) && quiet(w.cfg)) return new Map()
   const refs = [...new Set([...Object.keys(before.running), ...Object.keys(w.cfg.running)])].sort()
   const order = [...new Set(w.changes.map((change) => change.ref))]
   const flight = new Map<string, { pending: boolean; armed: boolean }>()
@@ -3344,6 +3241,11 @@ const create = (setup: Setup = {}): Config =>
     reloads: [],
   })
 
+// An invalid envelope can still contain a getter on its diagnostic string conversion.
+const describe = (value: unknown): string => {
+  if (typeof value === 'object' && value !== null) return 'an object'
+  return typeof value === 'function' ? 'a function' : String(value)
+}
 const text = (value: unknown): boolean => typeof value === 'string'
 const count = (value: unknown): boolean => typeof value === 'number'
 
@@ -3370,52 +3272,38 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
  * whether it went well, so one that does not say it failed is taken to have gone well: that reading leaks
  * nothing, since what may be held is then released.
  */
-const ended = (kind: string, outcome: unknown): { outcome: WorkOutcome | Settled; wrong?: string } => {
-  const read = (field: string): unknown => {
-    try {
-      const held = table(outcome) ? Object.getOwnPropertyDescriptor(outcome, field) : undefined
-      return held !== undefined && 'value' in held ? held.value : undefined
-    } catch {
-      return undefined
-    }
-  }
+const ended = (history: History, kind: string, source: unknown): { outcome: WorkOutcome | Settled; wrong?: string } => {
+  let outcome: unknown
   let wrong: string | undefined
   try {
-    // Frozen here, so that what hides a getter from one look is found now, while how it ended can still be said
-    freeze(outcome, 'outcome')
+    outcome = history.take(source, 'outcome')
   } catch (error) {
     wrong = textOf(error)
+    // A refused acquisition may still have said it failed. Inspect only the partial observation,
+    // never the caller's value. Otherwise we owe a release for what might have been acquired.
+    if (isRefused(error)) outcome = error.partial
   }
   const failed = (message: string): { outcome: WorkOutcome; wrong: string } => ({
-    outcome: { ok: false, failure: { kind: 'failed', message } },
+    outcome: history.own({ ok: false as const, failure: history.own({ kind: 'failed' as const, message }) }),
     wrong: message,
   })
+  const read = (field: string): unknown =>
+    table(outcome) && Object.hasOwn(outcome, field) ? outcome[field] : undefined
   const ok = read('ok')
   if (typeof ok !== 'boolean') wrong ??= 'it does not say whether it went well'
   if (kind !== 'settled' && ok !== false) return { outcome: { ok: true }, ...(wrong === undefined ? {} : { wrong }) }
   if (wrong !== undefined) return failed(wrong)
-  if (ok === true) {
-    try {
-      const held = Object.getOwnPropertyDescriptor(outcome as object, 'value')
-      return { outcome: { ok: true, value: held === undefined ? undefined : held.value } }
-    } catch (error) {
-      return failed(textOf(error))
-    }
-  }
+  if (ok === true) return { outcome: history.own({ ok: true as const, value: read('value') }) }
   const failure = read('failure')
-  try {
-    if (!table(failure)) return failed('it failed, and does not say how')
-    const fields: Record<string, unknown> = {}
-    for (const key of Object.keys(failure)) {
-      const held = Object.getOwnPropertyDescriptor(failure, key)
-      if (held === undefined) continue
-      Object.defineProperty(fields, key, { value: held.value, enumerable: true, writable: true, configurable: true })
-    }
-    if (!text(fields['kind']) || !text(fields['message'])) return failed('it failed, and does not say how')
-    return { outcome: { ok: false, failure: Object.freeze(fields) as unknown as WorkFailure } }
-  } catch {
+  if (
+    !table(failure) ||
+    !lists(failure, 'kind') ||
+    !text(failure['kind']) ||
+    !lists(failure, 'message') ||
+    !text(failure['message'])
+  )
     return failed('it failed, and does not say how')
-  }
+  return { outcome: history.own({ ok: false as const, failure: failure as unknown as WorkFailure }) }
 }
 
 /**
@@ -3423,38 +3311,40 @@ const ended = (kind: string, outcome: unknown): { outcome: WorkOutcome | Settled
  * What is no input is not taken, and what is wrong with it is given instead: one that is not a plain object, one
  * that reads a field through a getter, one of no kind, and one that does not say what its kind must.
  */
-const arrived = (input: unknown): { input: Input; wrong?: string } | string => {
+const arrived = (history: History, input: unknown): { input: Input; wrong?: string } | string => {
   if (!table(input)) return 'it is not a plain object'
   const fields: Record<string, unknown> = Object.create(null)
-  for (const key of Object.keys(input)) {
+  for (const key of Reflect.ownKeys(input)) {
+    if (typeof key !== 'string') continue
     const held = Object.getOwnPropertyDescriptor(input, key)
-    if (held === undefined) continue
+    if (!held?.enumerable) continue
     if (!('value' in held)) return `it reads ${key} through a getter, so it is not one input`
     fields[key] = held.value
   }
   const kind = fields['kind']
   const says = typeof kind === 'string' ? own(SAYS, kind) : undefined
-  if (says === undefined) return `its kind is ${String(kind)}, which is no kind of input`
+  if (says === undefined) return envelopeFailure(input) ?? `its kind is ${describe(kind)}, which is no kind of input`
   for (const [field, right] of Object.entries(says)) {
-    if (!right(fields[field])) return `it is a ${String(kind)} whose ${field} is ${String(fields[field])}`
+    if (!right(fields[field])) return `it is a ${String(kind)} whose ${field} is ${describe(fields[field])}`
   }
   if (kind !== 'settled' && kind !== 'acquired' && kind !== 'released') return { input: fields as unknown as Input }
-  const { outcome, wrong } = ended(kind, fields['outcome'])
+  const { outcome, wrong } = ended(history, kind, fields['outcome'])
   fields['outcome'] = outcome
   return { input: fields as unknown as Input, ...(wrong === undefined ? {} : { wrong }) }
 }
 
-const step = (config: Config, given: Input, unit: Unit = (run) => run()): Stepped => {
+const advance = (history: History, config: Config, given: Input, unit: Unit = (run) => run()): Stepped => {
   const cfg = open(config)
   let read: ReturnType<typeof arrived>
   try {
-    read = arrived(given)
+    read = arrived(history, given)
   } catch (error) {
     // Looking at what was handed over threw, which no value does
     read = `it could not be read: ${textOf(error)}`
   }
   const input = typeof read === 'string' ? ({ at: cfg.now, kind: 'stop' } satisfies Input) : read.input
   const w: Working = {
+    history,
     cfg,
     input,
     unit,
@@ -3499,44 +3389,27 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
     return finish(w, config)
   }
 
-  // What an input hands a handler is frozen through, so that a handler cannot make the input another input
+  // The envelope was copied by arrived. Replace all outside values on that copy before dispatch.
+  // An origin may share parts with the payload. Treat the pair as a single observation.
   let eventType: string | undefined
   let givenIsTable = true
-  let progressUpdates: readonly unknown[] | undefined
   try {
-    if (input.kind === 'event' || input.kind === 'reported') eventType = eventOf(input.event).type
-    if (input.kind === 'event' || input.kind === 'ask') freeze(input.origin, 'origin')
-    if (input.kind === 'ask') freeze(input.args, 'args')
-    if (input.kind === 'start') {
-      freeze(input.given, 'given')
-      givenIsTable = input.given === undefined ? true : table(input.given)
+    if (input.kind === 'event' || input.kind === 'reported') {
+      if (input.kind === 'event' && input.origin !== undefined)
+        Object.assign(input, history.take({ event: input.event, origin: input.origin }))
+      else Object.assign(input, { event: history.take(input.event, 'event') })
+      eventType = eventOf(input.event).type
     }
-    if (input.kind === 'progress') {
-      freeze(input.updates, 'progress')
-      const length = input.updates.length
-      if (input.updates.entries !== Array.prototype.entries) {
-        const copy: unknown[] = []
-        for (const [, update] of input.updates.entries()) {
-          if (copy.length >= length) throw new Refused('progress updates yielded more items than its length')
-          freeze(update, 'progress')
-          copy.push(update)
-        }
-        progressUpdates = Object.freeze(copy)
-      } else {
-        if (input.updates[Symbol.iterator] !== Array.prototype[Symbol.iterator]) {
-          throw new Refused('progress updates could not be iterated as a list')
-        }
-        const copy: unknown[] = []
-        for (let i = 0; i < length; i++) {
-          const update = input.updates[i]
-          if (typeof update === 'function' || (typeof update === 'object' && update !== null))
-            freeze(update, 'progress')
-          copy.push(update)
-        }
-        progressUpdates = Object.freeze(copy)
-      }
+    if (input.kind === 'ask') {
+      if (input.origin !== undefined) Object.assign(input, history.take({ args: input.args, origin: input.origin }))
+      else Object.assign(input, { args: history.take(input.args, 'args') })
     }
-    if (input.kind === 'view') freeze(input.rows, 'rows')
+    if (input.kind === 'start' && input.given !== undefined) {
+      Object.assign(input, { given: history.take(input.given, 'given') })
+      givenIsTable = table(input.given)
+    }
+    if (input.kind === 'progress') Object.assign(input, { updates: history.take(input.updates, 'progress') })
+    if (input.kind === 'view') Object.assign(input, { rows: history.take(input.rows, 'rows') })
   } catch (error) {
     // An input that is not one value is not taken: no handler sees it
     const why = textOf(error)
@@ -3582,7 +3455,7 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
       ask(w, input)
       break
     case 'progress':
-      progress(w, input.work, must(progressUpdates))
+      progress(w, input.work, input.updates)
       break
     case 'asker-gone':
       gone(w, (from) => from === input.from)
@@ -3631,11 +3504,13 @@ const step = (config: Config, given: Input, unit: Unit = (run) => run()): Steppe
   return finish(w, config)
 }
 
+const step = stepping(reader, advance, create)
+
 const snapshot = (config: Config): Readonly<Record<string, Value>> => {
   const all: Record<string, Value> = Object.create(null)
   const cfg = open(config)
   for (const r of Object.values(cfg.running)) all[r.ref] = valueOf(cfg, r)
-  return Object.freeze(all)
+  return freezeOwned(reader, all)
 }
 
 /** How much a value keeps: each field of each plain object and each place of each list it reaches, once. */

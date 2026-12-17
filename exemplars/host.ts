@@ -14,6 +14,8 @@ import {
   type Value,
 } from '../contract/index.ts'
 
+import { History, execute } from '../contract/ownership.ts'
+
 type Body = Input extends infer I ? (I extends unknown ? Omit<I, 'at'> : never) : never
 
 export interface Host {
@@ -42,6 +44,7 @@ export type Peers = Readonly<Record<string, (name: string, args: unknown) => unk
 export type Views = (feature: string, view: string, args: unknown, push: (rows: unknown) => void) => (() => void) | void
 
 export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Views): Host => {
+  const history = new History(kernel)
   let config: Config = kernel.create()
   let now = 0
   let asked = 0
@@ -402,7 +405,7 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
   }
 
   const step = (input: Body): void => {
-    const stepped = kernel.step(config, { ...input, at: now } as Input, unit)
+    const stepped = execute(history, kernel, config, { ...input, at: now } as Input, unit)
     config = stepped.config
     outputs.push(...stepped.outputs)
     for (const output of stepped.outputs) act(output)

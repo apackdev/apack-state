@@ -1,0 +1,409 @@
+// Private protocol between the host and a kernel. No mark, version or lookup table is part of a public value.
+import type { Config, Input, Kernel, Stepped, Unit } from './index.ts'
+
+export interface Adapter {
+  resolve(value: object): object
+  untracked<T>(run: () => T): T
+}
+
+export class CaptureError extends Error {
+  partial?: unknown
+  asyncAt?: string
+}
+
+// Refusals are carried in the input position they replace. No source or throwing trap crosses the wait.
+const failures = new WeakMap<object, CaptureError>()
+export const refused = (value: unknown): boolean => typeof value === 'object' && value !== null && failures.has(value)
+export function check(value: object): void {
+  const failure = failures.get(value)
+  if (failure) throw failure
+}
+
+// An observation holds only descriptors already visited, in order. Children precede parents in a completed walk.
+export class Sample {
+  readonly source: object
+  readonly prototype: object | null
+  readonly keys: (string | symbol)[]
+  readonly fields: unknown[] = []
+  hidden: Set<number> | undefined = undefined
+  value?: object
+  next = 0
+  length = -1
+  lastIndex = -1
+
+  constructor(source: object, prototype: object | null, keys: (string | symbol)[]) {
+    this.source = source
+    this.prototype = prototype
+    this.keys = keys
+  }
+  add(key: string | symbol, value: unknown, enumerable: boolean): void {
+    if (!enumerable) (this.hidden ??= new Set()).add(this.fields.length)
+    if (this.prototype === Array.prototype && typeof key === 'string') {
+      if (key === 'length') {
+        if (typeof value !== 'number' || value >>> 0 !== value || enumerable)
+          throw new CaptureError('invalid array length')
+        this.length = value
+      } else {
+        const i = Number(key) >>> 0
+        if (i < 4294967295 && String(i) === key && i > this.lastIndex) this.lastIndex = i
+      }
+    }
+    this.fields.push(value)
+  }
+  finish(): void {
+    if (this.prototype === Array.prototype && this.length <= this.lastIndex)
+      throw new CaptureError('array length does not cover its own indices')
+  }
+}
+
+export type Reader = (value: object, root: string, adapter?: Adapter) => Sample[]
+const owners = new WeakMap<Reader, WeakSet<object>>()
+export const owned = (reader: Reader): WeakSet<object> => {
+  let set = owners.get(reader)
+  if (!set) owners.set(reader, (set = new WeakSet()))
+  return set
+}
+declare const OWNER: unique symbol
+/** A kernel-created container with checked children. No symbol is inserted into user data. */
+export type Owned<T> = T & { readonly [OWNER]: true }
+export const own = <T extends object>(reader: Reader, value: T): Owned<T> => {
+  owned(reader).add(value)
+  return Object.freeze(value) as Owned<T>
+}
+
+// A default was detached before any kernel existed. Keep only a weak way to recognise its source later.
+export const original = new WeakMap<object, WeakRef<object>>()
+
+export function pathOf(root: string, open: readonly Sample[], limit = open.length): string {
+  let path = root
+  for (let i = 0; i < limit; i++) {
+    const frame = open[i]!
+    const key = frame.keys[frame.next - 1]!
+    if (typeof key === 'symbol') path += '[' + String(key) + ']'
+    else if (frame.prototype === Array.prototype && /^\d+$/.test(key)) path += '[' + key + ']'
+    else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)) path += (path ? '.' : '') + key
+    else path += '[' + JSON.stringify(key) + ']'
+  }
+  return path
+}
+
+export const kindOf = (value: object, proto: unknown): string => {
+  if (proto === Object.prototype || proto === null) {
+    if (ArrayBuffer.isView(value)) return 'ArrayBufferView'
+    if (Array.isArray(value)) return 'Array'
+  }
+  if (typeof proto === 'object' && proto !== null) {
+    try {
+      const ctor = Object.getOwnPropertyDescriptor(proto, 'constructor')?.value
+      if (typeof ctor === 'function') {
+        const name = Object.getOwnPropertyDescriptor(ctor, 'name')?.value
+        if (typeof name === 'string' && name) return name
+      }
+    } catch {
+      /* The prototype cannot say what it is. */
+    }
+  }
+  return 'non-plain object'
+}
+
+export function asynchronous(proto: object | null): boolean {
+  try {
+    return proto !== null && typeof Object.getOwnPropertyDescriptor(proto, 'then')?.value === 'function'
+  } catch {
+    return false
+  }
+}
+
+export const invalid = (root: string, open: readonly Sample[], reason: string, async = false): CaptureError => {
+  const path = pathOf(root, open)
+  const error = new CaptureError('a value' + (path ? ' at ' + path : '') + ' ' + reason)
+  if (async) error.asyncAt = !reason.endsWith('(function)') ? path : pathOf(root, open, open.length - 1)
+  return error
+}
+
+export function failedRead(root: string, open: readonly Sample[], cause: unknown): never {
+  let error: CaptureError
+  try {
+    if (cause instanceof CaptureError) error = cause
+    else throw cause
+  } catch {
+    let why = '[unprintable]'
+    try {
+      why = cause instanceof Error ? cause.message : String(cause)
+    } catch {
+      /* No printable cause. */
+    }
+    error = invalid(root, open, 'could not be read: ' + why)
+  }
+  const top = open[0]
+  if (top) {
+    const i = top.keys.indexOf('ok')
+    if (i >= 0 && typeof top.fields[i] === 'boolean') error.partial = Object.freeze({ ok: top.fields[i] })
+  }
+  throw error
+}
+// Baker's rerooting. Only one version holds the table. To switch to a checkpoint, walk its
+// outgoing edges, then apply the saved changes backwards, reversing each edge in place.
+// No current version holds a previous one. Even a pinned checkpoint cannot pin a source.
+// Each weak source key points to one cell. Undo stores the cell, never the source.
+// No WeakRef is created per capture. A turn can contain millions of distinct sources,
+// which some engines would have to keep alive until the turn ends.
+type Snapshot = object
+interface Cell {
+  value: Snapshot | undefined
+}
+type Entries = WeakMap<object, Cell>
+interface Undo {
+  cell: Cell
+  prior: Snapshot | undefined
+}
+interface Version {
+  branched?: boolean
+  table: Entries | undefined
+  next?: Version | undefined
+  undo?: Undo[] | undefined
+}
+
+function current(version: Version): Entries {
+  if (version.table) return version.table
+  const path: Version[] = []
+  let here: Version = version
+  while (!here.table) {
+    path.push(here)
+    here = here.next!
+  }
+  const table = here.table
+  for (let i = path.length - 1; i >= 0; i--) {
+    const older = path[i]!
+    const undo = older.undo!
+    for (let j = undo.length - 1; j >= 0; j--) {
+      const change = undo[j]!
+      const prior = change.prior
+      change.prior = change.cell.value
+      change.cell.value = prior
+    }
+    undo.reverse()
+    turn(here, older, undo)
+    older.next = undefined
+    older.undo = undefined
+    older.table = table
+    here = older
+  }
+  return table
+}
+
+function turn(from: Version, to: Version, undo: Undo[]) {
+  from.table = undefined
+  from.next = to
+  from.undo = undo
+}
+
+function put(table: Entries, key: object, entry: Cell | undefined, value: object, log: Undo[] | undefined) {
+  let cell = entry
+  if (!cell) {
+    cell = { value: undefined }
+    table.set(key, cell)
+  }
+  log?.push({ cell, prior: cell.value })
+  cell.value = value
+}
+
+// Only captured, frozen fields are read here. Assignment through __proto__ would change the prototype.
+function materialize(node: Sample, previous: object | undefined): object {
+  const { fields, keys, hidden, prototype } = node
+  const old = previous && Object.getPrototypeOf(previous) === prototype ? Reflect.ownKeys(previous) : undefined
+  // For a dense, ordinary array, fields is already a detached array in index order
+  // with one extra entry for length. Sparse or unusual arrays take the descriptor path.
+  let dense =
+    prototype === Array.prototype &&
+    hidden?.size === 1 &&
+    keys.length === node.length + 1 &&
+    keys[node.length] === 'length'
+  let same = old !== undefined && old.length === keys.length
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i]
+    const value = field instanceof Sample ? field.value : field
+    fields[i] = value
+    const key = keys[i]!
+    if (dense && i < node.length && key !== String(i)) dense = false
+    if (
+      same &&
+      (old![i] !== key ||
+        !Object.is((previous as Record<PropertyKey, unknown>)[key], value) ||
+        Object.prototype.propertyIsEnumerable.call(previous, key) === !!hidden?.has(i))
+    )
+      same = false
+  }
+  if (same) return previous!
+  if (dense) {
+    fields.length = node.length
+    return Object.freeze(fields)
+  }
+  if (prototype === Object.prototype && !hidden) {
+    if (keys.length === 1) return Object.freeze({ [keys[0]!]: fields[0] })
+    if (keys.length === 2) return Object.freeze({ [keys[0]!]: fields[0], [keys[1]!]: fields[1] })
+  }
+  const copy = prototype === Array.prototype ? [] : Object.create(prototype)
+  for (let i = 0; i < fields.length; i++) {
+    const key = keys[i]!
+    if (prototype === Array.prototype && key === 'length') copy.length = node.length
+    else Object.defineProperty(copy, key, { enumerable: !hidden?.has(i), value: fields[i] })
+  }
+  return Object.freeze(copy)
+}
+
+type Run = (history: History, config: Config, input: Input, unit?: Unit, handed?: boolean) => Stepped
+const kernels = new WeakMap<Kernel['step'], Run>()
+const readers = new WeakMap<Kernel['step'] | Kernel['create'], Reader>()
+const versions = new WeakMap<Input, History>()
+
+// The wrapper keeps the private input off the public Kernel interface and off logs and receipts.
+// Instrumented kernels can wrap the call without having to know about the history.
+export function stepping(reader: Reader, run: Run, create: Kernel['create']): Kernel['step'] {
+  const step: Kernel['step'] = (config, input, unit) =>
+    run(versions.get(input) ?? new History(reader), config, input, unit)
+  readers.set(step, reader)
+  readers.set(create, reader)
+  kernels.set(step, run)
+  return step
+}
+
+export function execute(
+  history: History,
+  kernel: Kernel,
+  config: Config,
+  input: Input,
+  unit?: Unit,
+  handed = false,
+): Stepped {
+  const run = kernels.get(kernel.step)
+  if (run) return run(history, config, input, unit, handed)
+  const before = versions.get(input)
+  versions.set(input, history)
+  try {
+    return kernel.step(config, input, unit)
+  } finally {
+    if (before) versions.set(input, before)
+    else versions.delete(input)
+  }
+}
+
+type Resolve<T> = (history: History) => T
+export class History {
+  private version: Version
+  private readonly reader: Reader
+  private readonly ours: WeakSet<object>
+
+  constructor(kernel: Kernel | Reader, version?: Version) {
+    const reader = typeof kernel === 'function' ? kernel : (readers.get(kernel.step) ?? readers.get(kernel.create))
+    if (!reader) throw new Error('the kernel has no capture operation')
+    this.reader = reader
+    this.ours = owned(reader)
+    this.version = version ?? { table: new WeakMap() }
+  }
+
+  fork(): History {
+    this.version.branched = true
+    return new History(this.reader, this.version)
+  }
+
+  // A live host has only one writer and cannot replay an earlier call. Keep an undo list just
+  // until the store decides. No rollback record survives the store verdict.
+  private attempt: Undo[] | undefined
+  private start: Version | undefined
+  begin(): void {
+    this.attempt = []
+    this.start = this.version
+  }
+  finish(committed: boolean): void {
+    const changes = this.attempt
+    if (!committed && this.start && changes) {
+      this.version = this.start
+      current(this.version)
+      for (let i = changes.length - 1; i >= 0; i--) {
+        const { cell, prior } = changes[i]!
+        cell.value = prior
+      }
+    }
+    this.attempt = undefined
+    this.start = undefined
+  }
+  adopt(next: History): void {
+    this.version = next.version
+  }
+  own<T extends object>(value: T): Owned<T> {
+    return own(this.reader, value)
+  }
+
+  take<T extends object>(value: T, root?: string): Owned<T>
+  take<T>(value: T, root?: string): T
+  take<T>(value: T, root = ''): T {
+    if (typeof value === 'function') throw invalid(root, [], 'is not plain data (function)')
+    if (typeof value !== 'object' || value === null || this.ours.has(value)) return value
+    return this.resolve(this.reader(value, root)) as T
+  }
+
+  // Read before returning, including when called from a trap in another capture. Only the
+  // lookup of a previous identity can wait. No part of a failed walk is entered in history.
+  observe<T>(value: T, root: string, adapter?: Adapter): Resolve<T> {
+    try {
+      if (typeof value === 'function') throw invalid(root, [], 'is not plain data (function)')
+      if (typeof value !== 'object' || value === null || this.ours.has(value)) return () => value
+      const read = () => {
+        const source = adapter ? adapter.resolve(value) : value
+        return this.ours.has(source) ? source : this.reader(source, root, adapter)
+      }
+      const observed = adapter ? adapter.untracked(read) : read()
+      if (this.ours.has(observed)) return () => observed as T
+      return (history) => history.resolve(observed as Sample[]) as T
+    } catch (error) {
+      const token = Object.freeze(Object.create(null))
+      failures.set(token, error instanceof CaptureError ? error : invalid(root, [], 'could not be read'))
+      return () => token as T
+    }
+  }
+
+  defaults<T>(data: T): T {
+    if (typeof data !== 'object' || data === null || this.ours.has(data)) return data
+    const previous = current(this.version).get(data)?.value
+    if (previous) return previous as T
+    return this.resolve(this.reader(data, ''), true) as T
+  }
+
+  private resolve(graph: Sample[], defaults = false): object {
+    const table = current(this.version)
+    const undo: Undo[] | undefined = this.version.branched ? [] : undefined
+    const log = undo ?? this.attempt
+    for (const node of graph) {
+      const source = defaults ? (original.get(node.source)?.deref() ?? node.source) : node.source
+      const entry = table.get(source)
+      const before = entry?.value
+      const detached = defaults && source !== node.source ? table.get(node.source) : undefined
+      const cached = detached?.value
+      const copy = cached ?? materialize(node, before)
+      node.value = copy
+      if (copy !== before && !cached) {
+        this.ours.add(copy)
+        // Starting a state never replaces a more recent observation with an old default.
+        if (!defaults || !entry?.value) put(table, source, entry, copy, log)
+      }
+      if (defaults && source !== node.source && !cached) put(table, node.source, detached, copy, log)
+    }
+    if (undo?.length) {
+      const next = { table, branched: true }
+      turn(this.version, next, undo)
+      this.version = next
+    }
+    return graph[graph.length - 1]!.value!
+  }
+}
+
+// A raw host envelope can fail before a payload field exists. The absent kind lets each kernel
+// report the original reason through its normal bad-input path without reopening the envelope.
+export function invalidEnvelope(reason: string): Input {
+  const token = Object.freeze(Object.create(null)) as Input
+  failures.set(token, new CaptureError(reason))
+  return token
+}
+
+export const envelopeFailure = (input: object): string | undefined => failures.get(input)?.message
