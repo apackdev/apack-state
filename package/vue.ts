@@ -20,7 +20,9 @@
 //   `armed`, and per-key `pending`/`armed` tables) whose field values are handed out as the kernel froze them, never
 //   copied and never deep-proxied; `Bound.send` unwraps mirror proxies automatically, `toRaw(bound.state.value)`
 //   always returns the frozen kernel snapshot (and its `.data`, `.pending`, `.armed` objects) for raw `System.send`
-//   or `structuredClone`. Read raw per-key tables through their parent since every Vue flag is a legal key.
+//   or `structuredClone`. In a per-key table, use `Object.hasOwn(table, id)` or `id in table` for arbitrary IDs.
+//   Absent `__v_isReadonly`, `__v_isShallow` and `__v_raw` read as Vue flags. An active `__v_raw` ID makes
+//   `toRaw(table)` return true. In that case read the table through `toRaw(bound.state.value)`.
 //   Whole-state or whole-data watches use `{ deep: true }` or a field getter (shallow `watch(bound.state, cb)` fires only on start,
 //   stop, target change, or when an outer watcher observes scope disposal snapping to the frozen kernel snapshot).
 import {
@@ -243,14 +245,14 @@ const makeTracked = (
 
   const view: Record<string, unknown> = new Proxy(Object.create(proto) as Record<string, unknown>, {
     get: (_, prop, receiver) => {
-      // In a per-key table, absent IDs must read as undefined and track future activation.
-      if (kind !== 'keys') {
-        if (prop === '__v_isReadonly' && !Object.hasOwn(getObj(), prop)) return true
-        if (prop === '__v_isShallow' && !Object.hasOwn(getObj(), prop)) return kind !== 'group'
-        if (prop === '__v_raw' && !Object.hasOwn(getObj(), prop)) return rawCarrier
-      }
+      // Track the key even while absent. An application key takes precedence over Vue's flag.
       const v = valOf(prop)
-      if (v === MISSING) return proto !== null ? Reflect.get(proto, prop, receiver) : undefined
+      if (v === MISSING) {
+        if (prop === '__v_isReadonly') return true
+        if (prop === '__v_isShallow') return kind !== 'group'
+        if (prop === '__v_raw') return rawCarrier
+        return proto !== null ? Reflect.get(proto, prop, receiver) : undefined
+      }
       // Vue's deep traversal stops at its skip and ref flags. If an application
       // owns one, collect the dependencies Vue would otherwise miss. A per-key
       // table has only true entries, so its key revision covers every change.

@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { computed, createApp, effect, effectScope, readonly, ref, toRaw, watch, watchEffect } from 'vue'
+import {
+  computed,
+  createApp,
+  effect,
+  effectScope,
+  isReactive,
+  isReadonly,
+  isShallow,
+  readonly,
+  ref,
+  toRaw,
+  watch,
+  watchEffect,
+} from 'vue'
 import { state, system, given } from '../../package/index.ts'
 import { seeded } from '../../package/random.ts'
 import { vueBinding } from '../../package/vue.ts'
@@ -233,23 +246,14 @@ const keyed = state()({
   },
 })
 
+const vueFlags = ['__v_raw', '__v_isReadonly', '__v_isShallow']
 for (const [group, type, clear] of [
   ['armed', 'ARM', 'DISARM'],
   ['pending', 'CALL', 'CANCEL'],
 ]) {
   // holds: package.binding-per-field
   test(`seeded ${group} key changes match the kernel even for Vue metadata names`, async (t) => {
-    const keys = [
-      'one',
-      '__proto__',
-      'constructor',
-      '__v_isReadonly',
-      '__v_isShallow',
-      '__v_raw',
-      '__v_isReactive',
-      '__v_skip',
-      '__v_isRef',
-    ]
+    const keys = ['one', '__proto__', 'constructor', ...vueFlags, '__v_isReactive', '__v_skip', '__v_isRef']
     for (const make of [system, runtime(reference)]) {
       const sys = make({ clock: manualClock() })
       const h = sys.start('s', keyed)
@@ -259,21 +263,30 @@ for (const [group, type, clear] of [
       const seen = new Map()
       scope.run(() => {
         for (const key of keys) {
-          watchEffect(
-            () => {
-              seen.set(key, [table[key], Boolean(table[key]), Object.hasOwn(table, key), key in table])
-            },
-            { flush: 'sync' },
-          )
+          const entry = {}
+          seen.set(key, entry)
+          watchEffect(() => void (entry.own = Object.hasOwn(table, key)), { flush: 'sync' })
+          watchEffect(() => void (entry.present = key in table), { flush: 'sync' })
+          watchEffect(() => void (entry.value = table[key]), { flush: 'sync' })
         }
       })
       const check = (step) => {
         assert.equal(bound.state.value[group].byKey, table)
         const raw = sys.read(h)[group].byKey
         assert.deepEqual(Object.keys(table), Object.keys(raw))
+        assert.equal(toRaw(bound.state.value)[group].byKey, raw, step)
+        assert.equal(isReadonly(table), true, step)
+        assert.equal(isShallow(table), true, step)
+        if (!active.has('__v_raw')) {
+          assert.equal(isReactive(table), true, step)
+          assert.equal(toRaw(table), raw, step)
+          assert.deepEqual(structuredClone(toRaw(table)), { ...raw }, step)
+        }
         for (const key of keys) {
           const has = active.has(key)
-          assert.deepEqual(seen.get(key), [has ? true : undefined, has, has, has], step + ' ' + key)
+          const { own, present, value } = seen.get(key)
+          assert.deepEqual([own, present], [has, has], step + ' ' + key)
+          if (has || !vueFlags.includes(key)) assert.equal(value, raw[key], step + ' ' + key)
         }
       }
       check('initial')
@@ -299,10 +312,19 @@ for (const [group, type, clear] of [
       const h = sys.start('s', keyed)
       const { bound, scope } = mountReader(t, sys, h)
       const table = bound.state.value[group].byKey
-      for (const key of ['__v_raw', '__v_isReadonly', '__v_isShallow']) {
-        const values = []
-        scope.run(() => watchEffect(() => void values.push(table[key] === true), { flush: 'sync' }))
+      for (const key of vueFlags) {
+        // Each lookup must track the ID on its own, without another read waking it.
+        const own = [],
+          present = [],
+          values = []
+        scope.run(() => {
+          watchEffect(() => void own.push(Object.hasOwn(table, key)), { flush: 'sync' })
+          watchEffect(() => void present.push(key in table), { flush: 'sync' })
+          if (key === '__v_raw') watchEffect(() => void values.push(table[key] === true), { flush: 'sync' })
+        })
         await bound.send({ type, key })
+        assert.equal(table[key], true)
+        if (key === '__v_raw') assert.equal(toRaw(table), true)
         const sends = []
         for (const value of [table, readonly(table)]) {
           const expected = sys.read(h)[group].byKey
@@ -313,7 +335,11 @@ for (const [group, type, clear] of [
           assert.equal(sys.read(h).data.saved, expected)
         }
         await bound.send({ type: clear, key })
-        assert.deepEqual(values, [false, true, false])
+        assert.deepEqual(own, [false, true, false])
+        assert.deepEqual(present, [false, true, false])
+        if (key === '__v_raw') assert.deepEqual(values, [false, true, false])
+        assert.equal(toRaw(table), sys.read(h)[group].byKey)
+        assert.equal(isReactive(table), true)
         assert.equal(sends.length, 2)
         assert.equal(sys.read(h).data.saved[key], true)
         assert.deepEqual(Object.keys(table), [])
