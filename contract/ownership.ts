@@ -187,19 +187,37 @@ export const own = <T extends Record<PropertyKey, Checked>>(reader: Reader, valu
   return Object.freeze(value) as Owned<T & Readonly<Fields>>
 }
 
+// Single-object captures (often events and handler results) turn over rapidly.
+// Keep their insertions from repeatedly resizing a table full of long-lived rows.
+// The first encounter selects storage only. A later capture can put the same
+// source anywhere, so always look in both tables before allocating a token.
+class SourceIndex {
+  private readonly single = new WeakMap<object, Token>()
+  private readonly graph = new WeakMap<object, Token>()
+
+  get(source: object): Token | undefined {
+    return this.single.get(source) ?? this.graph.get(source)
+  }
+
+  set(source: object, token: Token, single = false): void {
+    const index = single ? this.single : this.graph
+    index.set(source, token)
+  }
+}
+
 // A default may outlive its source. Remember the source's identity without keeping
 // it alive. The weak reference is needed only to recognise a live owned snapshot.
 // A definition can cross compatible installations. Share the weak origin links only.
 // The table used to dereference each token belongs to a single execution history.
 interface Sources {
   original: WeakMap<object, { token: Token; source: WeakRef<object> }>
-  identities: WeakMap<object, Token>
+  identities: SourceIndex
 }
 const SOURCES = Symbol.for('@apackdev/state/sources/v1')
 const shared = globalThis as { [SOURCES]?: Sources }
 const { original, identities } = (shared[SOURCES] ??= {
   original: new WeakMap(),
-  identities: new WeakMap(),
+  identities: new SourceIndex(),
 } as Sources)
 export function remember(copy: object, value: object): void {
   original.set(copy, original.get(value) ?? { token: identity(value), source: new WeakRef(value) })
@@ -288,9 +306,9 @@ interface Cell {
 // both the system and the source (or a definition made from it) are reachable.
 // Keying in this order also handles a definition made after the first ordinary send.
 type Token = WeakMap<Entries, Cell>
-function identity(source: object): Token {
+function identity(source: object, single = false): Token {
   let token = identities.get(source)
-  if (!token) identities.set(source, (token = new WeakMap()))
+  if (!token) identities.set(source, (token = new WeakMap()), single)
   return token
 }
 class Entries implements Adapter {
@@ -665,7 +683,7 @@ export class History {
     for (const node of graph) {
       if (node.value) continue
       const origin = defaults ? original.get(node.source) : undefined
-      const token = origin?.token ?? identity(node.source)
+      const token = origin?.token ?? identity(node.source, graph.length === 1)
       const entry = token.get(table)
       const before = entry?.value
       // A definition built from a read already has a snapshot for this kernel. Its detached

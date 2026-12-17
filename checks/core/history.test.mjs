@@ -20,6 +20,43 @@ const collect = async () => {
 for (const kernel of [reference, core]) {
   const name = kernel === core ? 'core' : 'reference'
 
+  for (const first of ['alone', 'nested', 'default']) {
+    test(name + ' keeps one identity across capture shapes, first seen ' + first, async () => {
+      const h = new History(kernel)
+      const observe = () => {
+        const x = { n: 1 }
+        const alone = () => h.take(x)
+        const nested = () => h.take({ left: x, right: x })
+        const snapshot =
+          first === 'alone' ? alone() : first === 'nested' ? nested().left : h.defaults(define({ data: { x } }).data.x)
+        const def = define({ data: { x } })
+        assert.equal(alone(), snapshot)
+        const pair = nested()
+        assert.equal(pair.left, snapshot)
+        assert.equal(pair.right, snapshot)
+        assert.notEqual(new History(kernel).take(x), snapshot)
+        const checkpoint = h.fork()
+        h.begin()
+        x.n++
+        const changed = nested().left
+        assert.notEqual(changed, snapshot)
+        assert.equal(alone(), changed)
+        h.finish(false)
+        x.n--
+        assert.equal(alone(), snapshot)
+        x.n++
+        const later = alone()
+        assert.equal(nested().right, later)
+        return { def, snapshot, checkpoint, source: new WeakRef(x) }
+      }
+      const { def, snapshot, checkpoint, source } = observe()
+      await collect()
+      assert.equal(source.deref(), undefined)
+      assert.equal(checkpoint.defaults(def.data.x), snapshot)
+      assert.notEqual(h.defaults(def.data.x), snapshot)
+    })
+  }
+
   test(name + ' replay keeps the history at execution even if the original source is restored', () => {
     const x = { n: 0 }
     const def = define({
