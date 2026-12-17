@@ -1,7 +1,8 @@
-// The package as a consumer gets it: the tarball installed into two projects of their own. The first has none of
-// the optional peers, imports `@apackdev/state` and `@apackdev/state/testing`, runs a state on a system and compiles
-// a consumer against the packed declarations with `skipLibCheck: false`, writing its own. The second has `vue`, and
-// does the same for `@apackdev/state/vue`. What it made is removed either way.
+// The package as a consumer gets it: the tarball installed into three projects of their own. The first (`bare`) has
+// none of the optional peers, imports `@apackdev/state` and `@apackdev/state/testing`, runs a state on a system and
+// compiles a consumer against the packed declarations with `skipLibCheck: false`, writing its own. The second
+// (`explore`) installs `@apackdev/orderings` without `vue` and checks `@apackdev/state/explore`. The third (`full`)
+// installs both `vue` and `@apackdev/orderings` and checks every export together. What it made is removed either way.
 //
 //   node tools/package-smoke.mjs [tarball]   (without one, packs this checkout: `prepack` builds dist/ first)
 import { execFileSync } from 'node:child_process'
@@ -15,7 +16,6 @@ const npmCli = process.env.npm_execpath?.endsWith('.js')
   : path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
 const root = path.resolve(import.meta.dirname, '..')
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
-const tsc = path.join(root, 'node_modules', 'typescript', 'bin', 'tsc')
 const node = (args, cwd) =>
   execFileSync(process.execPath, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
 const npm = (args, cwd) => node([npmCli, ...args], cwd)
@@ -40,18 +40,48 @@ guard.check()
 sys.close()
 `
 const TYPES = `
-import { state, stateIn, system, type Asks, type Handle, type Started, type State } from '@apackdev/state'
-import { manualClock, waitFor } from '@apackdev/state/testing'
-type Net = { here: { log: { events: { type: 'LINE'; line: string } } }; peers: {}; views: {} }
+import {
+  defineNet,
+  givenOf,
+  state,
+  system,
+  type Asks,
+  type Handle,
+  type InferShape,
+  type Started,
+  type State,
+  type Store,
+} from '@apackdev/state'
+import { checkStore, manualClock, waitFor, type StoreCaseResult } from '@apackdev/state/testing'
+export type Net = { here: { log: { events: { type: 'LINE'; line: string } } }; peers: {}; views: {} }
+export const net = defineNet<Net>()
+export const ext = { ...net, name: 'app' }
+export const { state: netState, define: netDefine } = net
+export const logNamed = net.define('log')
+export const logDefiner = net.define('log')<{ data: { n: number } }>()
+export const stateDefiner = net.state<{ data: { n: number } }>()
 const counter = state<{ data: { n: number } }, { type: 'ADD' }>()({
   data: { n: 0 },
   on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }) },
 })
-export const told = stateIn<Net>()<{ data: { kid: Started | null } }, { type: 'GO' }>()({
+export const literalAnswers = state<{}, never, {
+  CLOSE: { answer: 'closed' }
+  LOAD: { args: { id: number }; answer: { kind: 'ok' | 'empty'; items: number[] } }
+}>()({
+  answers: (answer) => ({
+    CLOSE: answer({ work: () => 'closed' }),
+    LOAD: answer({ prepare: ({ id }) => id, work: async (id) => ({ kind: 'ok', items: [id] }) }),
+  }),
+})
+export const inferredData = { id: givenOf<string>(), count: 0 }
+type Inferred = InferShape<{ data: typeof inferredData }>
+export const inferred = state<Inferred>()({ data: inferredData })
+export const told = net.state<{ data: { kid: Started | null } }, { type: 'GO' }>()({
   data: { kid: null },
   on: { GO: (_event, { tell }) => tell('log', { type: 'LINE', line: '' }) },
 })
 const sys = system({ clock: manualClock() })
+export const netSys = system<Net>({ clock: manualClock() })
 const handle: Handle<{ data: { n: number } }, { type: 'ADD' }> = sys.start('counter', counter)
 sys.send(handle, { type: 'ADD' })
 // @ts-expect-error an event the state does not take
@@ -61,37 +91,161 @@ export const n: Promise<number> = waitFor(sys, handle, (shown) => shown.data.n =
 export const made = <A extends Asks>() => state<{}, never, A>()({})
 export const parentOf = <A extends Asks>(kid: State<{}, never, A>) =>
   state()({ starts: (start) => ({ kid: start({ state: kid }) }) })
+export const checked = (store: Store): Promise<readonly StoreCaseResult[]> =>
+  checkStore({ create: () => ({ store, put: () => {}, get: () => undefined, sync: () => {} }) })
 `
 const VUE = `
-import { createApp, effectScope } from 'vue'
+import { createApp, effectScope, nextTick, ref } from 'vue'
 import { state, system } from '@apackdev/state'
 import { manualClock } from '@apackdev/state/testing'
 import { vueBinding } from '@apackdev/state/vue'
+import { useRouteSync } from '@apackdev/state/vue-router'
 const sys = system({ clock: manualClock() })
-const counter = state()({ data: { n: 0 }, on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }) } })
+const counter = state()({ data: { n: 0 }, on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }), SET: (event) => ({ data: { n: event.n } }) } })
 sys.start('counter', counter)
 const app = createApp({ render: () => null })
 const binding = vueBinding()
 binding.provide(app, sys)
 const scope = effectScope()
 const bound = scope.run(() => app.runWithContext(() => binding.useState('counter')))
-bound.send({ type: 'ADD' })
+const currentRoute = ref({ n: 0 })
+const router = {
+  currentRoute,
+  push: async (n) => { currentRoute.value = { n } },
+  replace: async (n) => { currentRoute.value = { n } },
+}
+scope.run(() => useRouteSync(router, bound, {
+  readRoute: (r) => r.n,
+  readState: (v) => v.data.n,
+  toEvent: (n) => ({ type: 'SET', n }),
+  toLocation: (n) => n,
+}))
+await bound.send({ type: 'ADD' })
+await nextTick()
 await sys.settled()
-if (bound.state.value.data.n !== 1) throw new Error('a component did not read what it sent')
+if (bound.state.value.data.n !== 1 || currentRoute.value.n !== 1) throw new Error('a component did not read or sync what it sent')
 scope.stop()
 sys.close()
 `
 const VUE_TYPES = `
 import { vueBinding } from '@apackdev/state/vue'
+import { useRouteSync, type RouteSyncBound, type RouteSyncRouter, type RouteSyncSpec } from '@apackdev/state/vue-router'
 import { state } from '@apackdev/state'
-const counter = state<{ data: { n: number } }, { type: 'ADD' }>()({
+const counter = state<{ data: { n: number } }, { type: 'ADD' } | { type: 'SET'; n: number }>()({
   data: { n: 0 },
-  on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }) },
+  on: {
+    ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }),
+    SET: (event) => ({ data: { n: event.n } }),
+  },
 })
-const { useState } = vueBinding<{ counter: typeof counter }>()
+export const binding = vueBinding<{ counter: typeof counter }>()
+export const { provide, useState } = binding
 export const read = (): number => useState('counter').state.value.data.n
 // @ts-expect-error a name the window does not run
 export const none = () => useState('nobody')
+export const sync = (router: RouteSyncRouter<{ readonly n: number }, { n: number }>) =>
+  useRouteSync(router, useState('counter'), {
+    readRoute: (r) => r.n,
+    readState: (v) => v.data.n,
+    toEvent: (n) => ({ type: 'SET', n }),
+    toLocation: (n) => ({ n }),
+  })
+export const checkTypes = (
+  b: RouteSyncBound<{ readonly n: number }, number>,
+  s: RouteSyncSpec<{ readonly n: number }, number, number, { readonly n: number }, number>,
+) => [b, s] as const
+`
+const BARE_NO_ORDERINGS = `
+let code
+try {
+  await import('@apackdev/state/explore')
+} catch (error) {
+  code = error?.code
+}
+if (code !== 'ERR_MODULE_NOT_FOUND') throw new Error(\`expected ERR_MODULE_NOT_FOUND without @apackdev/orderings, got \${code}\`)
+`
+const EXPLORE = `
+import { state } from '@apackdev/state'
+import { everyOrder, explore, formatExplored, replay } from '@apackdev/state/explore'
+const racy = state()({
+  data: { n: 0 },
+  calls: ({ single }) => ({
+    a: single({ args: (d) => d.n, work: (n) => n + 1, done: (o, { data }) => ({ data: { n: o.ok ? o.value : data.n } }) }),
+    b: single({ args: (d) => d.n, work: (n) => n + 10, done: (o, { data }) => ({ data: { n: o.ok ? o.value : data.n } }) }),
+  }),
+  on: { A: (_e, { call }) => void call('a'), B: (_e, { call }) => void call('b') },
+})
+const scenario = ({ system, schedule }) => {
+  const h = system.start('racy', racy)
+  schedule.does('uA', ['A', () => { void system.send(h, { type: 'A' }) }])
+  schedule.does('uB', ['B', () => { void system.send(h, { type: 'B' }) }])
+  return () => {
+    if (system.read(h)?.data.n !== 11) throw new Error(\`lost update: \${system.read(h)?.data.n}\`)
+  }
+}
+const failed = await explore(scenario)
+if (failed.complete || failed.reduced !== false || failed.scope !== 'one-system' || !failed.failure) {
+  throw new Error(\`expected race failure: \${formatExplored(failed)}\`)
+}
+const replayed = await replay(scenario, failed.failure.choices)
+if (!(replayed.error instanceof Error) || !replayed.error.message.includes('lost update')) {
+  throw new Error('replay did not reproduce failure')
+}
+const fixed = state()({
+  data: { n: 0 },
+  calls: ({ single }) => ({
+    a: single({ work: () => 1, done: (o, { data }) => ({ data: { n: data.n + (o.ok ? o.value : 0) } }) }),
+    b: single({ work: () => 10, done: (o, { data }) => ({ data: { n: data.n + (o.ok ? o.value : 0) } }) }),
+  }),
+  on: { A: (_e, { call }) => void call('a'), B: (_e, { call }) => void call('b') },
+})
+const passed = await everyOrder(({ system, schedule }) => {
+  const h = system.start('fixed', fixed)
+  schedule.does('uA', ['A', () => { void system.send(h, { type: 'A' }) }])
+  schedule.does('uB', ['B', () => { void system.send(h, { type: 'B' }) }])
+  return () => {
+    if (system.read(h)?.data.n !== 11) throw new Error(\`bad total: \${system.read(h)?.data.n}\`)
+  }
+})
+if (!passed.complete || passed.orderings <= 1 || passed.reduced !== false || passed.scope !== 'one-system') {
+  throw new Error(\`expected complete explore pass: \${formatExplored(passed)}\`)
+}
+`
+const EXPLORE_TYPES = `
+import { defineNet, state } from '@apackdev/state'
+import {
+  everyOrder,
+  explore,
+  formatExplored,
+  replay,
+  sample,
+  type CompleteExplored,
+  type Explored,
+  type Replayed,
+  type Run,
+  type SimStore,
+} from '@apackdev/state/explore'
+export type Net = { here: {}; peers: { audit: { events: { type: 'LOG'; line: string } } }; views: {} }
+const net = defineNet<Net>({ peers: { audit: true } })
+const counter = net.state<{ data: { n: number } }, { type: 'INC' }>()({
+  data: { n: 0 },
+  on: { INC: (_e, { data, tell }) => (tell('audit', { type: 'LOG', line: 'ok' }), { data: { n: data.n + 1 } }) },
+})
+export const runScenario = (run: Run<Net>) => {
+  run.system.peer('audit', () => {})
+  const h = run.system.start('counter', counter)
+  run.schedule.does('u', ['inc', () => { void run.system.send(h, { type: 'INC' }) }])
+}
+export const e: Promise<Explored> = explore<Net>(runScenario, { faults: { store: ['aborted'] } })
+export const all: Promise<CompleteExplored> = everyOrder<Net>(runScenario)
+export const s: Promise<Explored> = sample<Net>(runScenario, { seed: 1, runs: 5 })
+export const r: Promise<Replayed> = replay<Net>(runScenario, [0])
+export const text = (x: Explored): string => formatExplored(x)
+export const flag = (x: Explored): false => x.reduced
+export const scope = (x: Explored): 'one-system' => x.scope
+export const getStoreStep = (run: Run) => run.store.step
+export const getStoreWatch = (run: Run) => run.store.watch
+export const getStore = (store: SimStore) => store.step
 `
 const TSCONFIG = {
   compilerOptions: {
@@ -115,7 +269,7 @@ try {
     tarball = path.join(work, packed.filename)
   }
   if (!fs.existsSync(tarball)) throw new Error(`No tarball at ${tarball}`)
-  const consumer = (name, installs, files) => {
+  const consumer = (name, installs, files, checkDeclared = ['types.d.ts']) => {
     const dir = path.join(work, name)
     fs.mkdirSync(dir)
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, private: true, type: 'module' }))
@@ -123,18 +277,59 @@ try {
     npm(['install', '--no-audit', '--no-fund', '--no-package-lock', ...installs], dir)
     for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), text)
     for (const file of Object.keys(files)) if (file.endsWith('.mjs')) node([file], dir)
-    node([tsc, '-p', '.'], dir)
+    // Check literal inference and declaration emit on each supported compiler.
+    for (const compiler of ['typescript-5.7', 'typescript-6', 'typescript']) {
+      node([path.join(root, 'node_modules', compiler, 'bin', 'tsc'), '-p', '.'], dir)
+      for (const decl of checkDeclared) {
+        const emitted = fs.readFileSync(path.join(dir, 'declared', decl), 'utf8')
+        if (emitted.includes('/dist/'))
+          throw new Error(`non-portable internal path in ${compiler} ${decl}:\n${emitted}`)
+      }
+    }
     return dir
   }
-  const bare = consumer('bare', ['--omit=peer', tarball], { 'runs.mjs': RUNS, 'types.ts': TYPES })
-  if (fs.existsSync(path.join(bare, 'node_modules', 'vue'))) throw new Error('the bare consumer was given vue')
-  consumer('full', [tarball, `vue@${manifest.devDependencies.vue}`], {
+  const bare = consumer('bare', ['--omit=peer', tarball], {
     'runs.mjs': RUNS,
-    'vue.mjs': VUE,
+    'no-orderings.mjs': BARE_NO_ORDERINGS,
     'types.ts': TYPES,
-    'vue-types.ts': VUE_TYPES,
   })
-  console.log(`${path.basename(tarball)}: installed, imported and compiled against, with vue and without`)
+  if (fs.existsSync(path.join(bare, 'node_modules', 'vue'))) throw new Error('the bare consumer was given vue')
+  if (fs.existsSync(path.join(bare, 'node_modules', '@apackdev', 'orderings')))
+    throw new Error('the bare consumer was given @apackdev/orderings')
+  const orderingsDir = path.join(root, 'node_modules', '@apackdev', 'orderings')
+  const [packedOrderings] = JSON.parse(
+    npm(['pack', '--ignore-scripts', '--json', '--pack-destination', work], orderingsDir),
+  )
+  const orderingsTarball = path.join(work, packedOrderings.filename)
+  const withOrderings = consumer(
+    'explore',
+    ['--omit=peer', tarball, orderingsTarball],
+    {
+      'runs.mjs': RUNS,
+      'explore.mjs': EXPLORE,
+      'types.ts': TYPES,
+      'explore-types.ts': EXPLORE_TYPES,
+    },
+    ['types.d.ts', 'explore-types.d.ts'],
+  )
+  if (fs.existsSync(path.join(withOrderings, 'node_modules', 'vue')))
+    throw new Error('the explore consumer was given vue')
+  consumer(
+    'full',
+    [tarball, `vue@${manifest.devDependencies.vue}`, orderingsTarball],
+    {
+      'runs.mjs': RUNS,
+      'vue.mjs': VUE,
+      'explore.mjs': EXPLORE,
+      'types.ts': TYPES,
+      'vue-types.ts': VUE_TYPES,
+      'explore-types.ts': EXPLORE_TYPES,
+    },
+    ['types.d.ts', 'vue-types.d.ts', 'explore-types.d.ts'],
+  )
+  console.log(
+    `${path.basename(tarball)}: installed, imported and compiled against, with vue, with orderings, and without either`,
+  )
 } finally {
   fs.rmSync(work, { recursive: true, force: true })
 }

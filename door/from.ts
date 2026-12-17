@@ -9,7 +9,7 @@
 //
 // This is written as the contract has it: `each` a function of the data, `from` the fields that ask it again, and
 // `args` given the data and the key. `standing` makes one of the other.
-import { type Declared, noArgs } from '../contract/index.ts'
+import { copyNames, type Declared, noArgs } from '../contract/index.ts'
 import type { Read } from './read.ts'
 
 /** A field whose value says which there are: a list of text, or a table by its keys. */
@@ -139,7 +139,8 @@ const picked = (data: Table, from: readonly string[]): Table =>
 export const standing = (entry: Table, reads: 'named' | 'whole'): Declared & Table => {
   const { each, from, args, ...rest } = entry
   const made: Record<string, unknown> = { ...rest }
-  const named = Array.isArray(from) ? (from as readonly string[]) : undefined
+  // Select arguments and track dependencies from the same snapshot, even when each adds another field.
+  const named = copyNames(from, 'from')
   if (typeof each === 'string') {
     made['each'] = (data: Table): unknown => keysOf(data[each])
     // A `from` that is no list is handed on as it is, for the kernel to refuse
@@ -147,7 +148,7 @@ export const standing = (entry: Table, reads: 'named' | 'whole'): Declared & Tab
   } else {
     // What is no field's name is handed on as it is, for the kernel to refuse
     if (each !== undefined) made['each'] = each
-    if (from !== undefined) made['from'] = from
+    if (from !== undefined) made['from'] = named ?? from
   }
   if (typeof args === 'function') {
     const given = args as (...given: unknown[]) => unknown

@@ -81,7 +81,7 @@ export const synchronous = [
   }),
   loose({
     ...base,
-    // A field named `then` is data: nothing awaits a value whose `then` is not a function
+    // A field named `then` is data: nothing treats a value whose `then` is not a function as a promise
     answers: {
       GET: () => answered({ first: 'a', ['then' as const]: 'b' }),
       SAVE: () => ({ ['then' as const]: { after: 1 } }),

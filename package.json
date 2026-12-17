@@ -18,12 +18,16 @@
     "dist/runtime/**/*.js",
     "dist/core/**/*.js",
     "dist/package/**/*.js",
+    "dist/sim/**/*.js",
+    "dist/explore/**/*.js",
     "dist/contract/**/*.d.ts",
     "dist/door/**/*.d.ts",
     "dist/host/**/*.d.ts",
     "dist/runtime/**/*.d.ts",
     "dist/core/**/*.d.ts",
     "dist/package/**/*.d.ts",
+    "dist/sim/**/*.d.ts",
+    "dist/explore/**/*.d.ts",
     "dist/graph/**/*.js",
     "dist/graph/**/*.d.ts",
     "bin/apack-state-graph.mjs",
@@ -40,9 +44,17 @@
       "types": "./dist/package/vue.d.ts",
       "import": "./dist/package/vue.js"
     },
+    "./vue-router": {
+      "types": "./dist/package/vue-router.d.ts",
+      "import": "./dist/package/vue-router.js"
+    },
     "./testing": {
       "types": "./dist/package/testing.d.ts",
       "import": "./dist/package/testing.js"
+    },
+    "./explore": {
+      "types": "./dist/explore/index.d.ts",
+      "import": "./dist/explore/index.js"
     },
     "./graph": {
       "types": "./dist/graph/index.d.ts",
@@ -73,13 +85,18 @@
     "typescript-5.7": "npm:typescript@5.7.3",
     "typescript-6": "npm:typescript@6.0.3",
     "vue": "3.5.13",
+    "vue-router": "4.6.5",
     "vue-tsc": "3.4.1"
   },
   "peerDependencies": {
+    "@apackdev/orderings": "^0.1.0",
     "typescript": ">=5.7.0 <7",
     "vue": "^3.5.0"
   },
   "peerDependenciesMeta": {
+    "@apackdev/orderings": {
+      "optional": true
+    },
     "vue": {
       "optional": true
     },

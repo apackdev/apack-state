@@ -76,9 +76,10 @@ Stop, and report the question with what was found, when:
 The last column names the layers whose source changes. Every row also adds its cases under `checks/`, and a row
 that adds a claim also changes `tools/claims.mjs`.
 
-0a, 1, 3 and 5 are merged (pull requests 252, 247, 249 and 250). Whatever merges after 0a keeps its feature passing. 9
-is written now that 1 is merged, and 17 after 9. 15 and 16 are taken straight after 1. 12, 13, 15, 16 and 17 land
-before apack moves.
+0a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 and 17 are merged (pull requests 252, 247, 256, 249, 260,
+250, 267, 268, 272, 257, 274, 275, 258, 281, 282, 259, 283 and 273, with follow-up fixes 261, 262, 263, 264, 266, 269,
+270, 271, 276, 277, 278, 279 and 280). Whatever merges after 0a keeps its feature passing. 15 and 16 are taken straight
+after 1. 12, 13, 15, 16 and 17 land before apack moves.
 
 **Not in this plan**, each needing a plan of its own once 1 to 8 are merged: the workspace, the manual, the rest of
 section 8, the paper, and apack's move. Three more are owed before apack moves and have no row here:
@@ -521,7 +522,11 @@ door's definition type on a copy: the check fails.
   is launched again when what it is given changes, when a handler reloads it, and on its interval where it has one.
 - **`follows`, `exit` and `invariants` get exemplars**, each transcribing a real use in apack at `1b6afd4107` and
   naming it. A form with no real use there is removed in this row, from every layer it is in, which is what the
-  check is for.
+  check is for. `invariants` has 0 uses in apack and is removed. `exit` stays: `exemplars/entity-opening.ts`
+  transcribes `packages/apack-host/src/features/application/fe/entity-opening.ts:137-307` in full (including
+  `UNLOADED`, `RUNTIMES_UPDATED`, `CHANGED`, `READY`, and both `DELIVER` refusals) under a compound `opening` state
+  whose single `exit` replaces all 15 `ENTITY_OPEN_FINISHED` leave-reports (lines `144`, `148`, `153`, `162`, `177`,
+  `183`, `189`, `196`, `204`, `217`, `224`, `247`, `255`, `277`, `301`).
 
 ## 9. The binding, a field at a time
 
@@ -533,9 +538,16 @@ re-run what read only `data.a`. `Bound.send` returns the promise `System.send` g
 **Not in scope.** The router binding. Row 0 merges pull request 245, which takes it off `master`, and row 14
 builds it again. If `package/vue-router.ts` is still on the tree, row 0 is not done: stop.
 
-**Must stay true.** `useState`'s surface is unchanged. Fields are compared by identity, which the kernel's
-sharing makes exact. A field read for the first time after a publication sees the current value. Nothing is
-leaked when a component is unmounted.
+**Must stay true.** `useState`'s call signature and return shape are unchanged. Tracking fields apart keeps the outer
+snapshot containers (`state.value`, `data`, `pending`, `armed`, and per-key tables) as identity-stable read-only mirror
+proxies while field values stay frozen kernel values: a shallow `watch(bound.state, cb)` or
+`watch(() => bound.state.value.data, cb)` no longer fires on per-field steps (use a field getter or `{ deep: true }`),
+`Bound.send` unwraps mirror proxies automatically, and `toRaw(bound.state.value)` always returns the frozen kernel
+snapshot (and its `.data`, `.pending`, `.armed` objects) for raw `System.send` or `structuredClone` while `toRaw` on a
+child container yields to an own `__v_raw` key (0 shallow whole-state watches and 0 whole-container `structuredClone` /
+raw `System.send` uses across 144 `useState` sites in apack). Fields are compared by identity, which the kernel's
+sharing makes exact. A field read for the first time after a publication sees the current value. Nothing is leaked when
+a component is unmounted.
 
 **Pitfalls.** Deep reactivity: only the top-level fields of `data` are tracked apart, unless measurement says
 otherwise. Tracking `at`, pending work and armed timers must still work. `legacy`'s `src/mirror.ts` did this and

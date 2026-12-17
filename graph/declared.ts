@@ -215,7 +215,7 @@ const leavesOf = (
 // ── Under `strict`: what a value is made from ──────────────────────────────────────────────────────────────────────
 
 const libraries = new WeakMap<TS.Program, TS.SourceFile | null>()
-/** The file the package's `State` is declared in: `library`, or the one that declares `answered` and `stateIn`. */
+/** The file the package's `State` is declared in: `library`, or the one that declares `answered` and `defineNet`. */
 const libraryOf = (env: GraphEnv, given: TS.SourceFile | undefined): TS.SourceFile | undefined => {
   if (given) return given
   let found = libraries.get(env.program)
@@ -233,7 +233,7 @@ const libraryOf = (env: GraphEnv, given: TS.SourceFile | undefined): TS.SourceFi
         .getSourceFiles()
         .find(
           (file) =>
-            !env.program.isSourceFileDefaultLibrary(file) && declares(file, 'answered') && declares(file, 'stateIn'),
+            !env.program.isSourceFileDefaultLibrary(file) && declares(file, 'answered') && declares(file, 'defineNet'),
         ) ?? null
     libraries.set(env.program, found)
   }
@@ -754,15 +754,9 @@ const movesOfType = (
     if (m.flags & ts.TypeFlags.Void)
       return { why: `${shown(expr)} is void, which may be any value; ${resultFix(r, expr)}`, node: expr }
     if (asAnswer) {
-      // An answer that awaits work moves where what runs once it settles moves, which only `awaits(...)` written
-      // where it is returned says.
-      if (isAwaitsType(r, m))
-        return {
-          why: `${shown(expr)} is ${text}, an answer that awaits work whose then and failed are not written where it is returned; return awaits(...) or forward(...) written out`,
-          node: expr,
-        }
       // A value of a type an answer is assignable to may be answered(...), with whatever move it comes with: its
-      // `next`. One whose type requires what an answer lacks is the answer it is typed as.
+      // `next`. One whose type requires what an answer lacks (including `Forwarded`, which moves nowhere) is the
+      // answer it is typed as.
       if (cannotBeAnswered(r, m)) continue
       // The answer a merge holds is read whole, by the change the door typed it with: its brand and its type are
       // parts of one intersection. Each other part may set `next` over it.
@@ -826,76 +820,6 @@ const isBrandedAnswered = (r: Reading, m: TS.Type): boolean => {
         (prop.name.startsWith('__@ANSWERED@') || prop.name.startsWith('__@PREPARED@')) &&
         inLibrary(prop.valueDeclaration!.getSourceFile(), library),
     )
-}
-
-/** Whether a type is what `awaits(...)` and `forward(...)` give: an answer that waits for work (`Awaits`). */
-const isAwaitsType = (r: Reading, m: TS.Type): boolean => {
-  const library = libraryOf(r.env, r.library)
-  return m
-    .getProperties()
-    .some((prop) => prop.name.startsWith('__@AWAITS@') && inLibrary(prop.valueDeclaration?.getSourceFile(), library))
-}
-/** Whether a value of a type may be what `awaits(...)` and `forward(...)` give. */
-const mayAwait = (r: Reading, type: TS.Type): boolean =>
-  kept(r.env, type, PRESENT | AWAITED).some((m) => isAwaitsType(r, m))
-
-/**
- * What a call of the package's that answers once work settles is: `awaits`, by the work it is given and what runs
- * once it settles (`then` and `failed`), or `forward`, which answers with another's answer and moves nowhere.
- * Undefined for any other call.
- */
-const awaitsCallOf = (r: Reading, e: TS.CallExpression): 'awaits' | 'forward' | undefined => {
-  const { ts, checker } = r.env
-  if (!mayAwait(r, checker.getTypeAtLocation(e))) return undefined
-  const decl = checker.getResolvedSignature(e)?.declaration
-  if (!decl || ts.isJSDocSignature(decl) || !inLibrary(decl.getSourceFile(), libraryOf(r.env, r.library)))
-    return undefined
-  const names = decl.parameters.map((each) => (ts.isIdentifier(each.name) ? each.name.text : ''))
-  if (names[0] === 'work' && names[1] === 'then' && names[2] === 'failed') return 'awaits'
-  return names.length === 1 && names[0] === 'to' ? 'forward' : undefined
-}
-
-/**
- * Where what runs once awaited work settles goes: each value a run of an inline `then` or `failed` returns
- * (`endsOf`), read as an answer's is, and of one given by name the same where its code is read (`followedName`), and
- * otherwise what its type says it returns. Nothing where none is given.
- */
-const movesOfSettled = (r: Reading, given: TS.Expression | undefined): Names => {
-  const { ts } = r.env
-  if (!given || ts.isSpreadElement(given))
-    return given ? { why: `${shown(given)} is spread into awaits; write then and failed out`, node: given } : NONE
-  const fn = unwrapParens(ts, given)!
-  if (fn.kind === ts.SyntaxKind.UndefinedKeyword || (ts.isIdentifier(fn) && fn.text === 'undefined')) return NONE
-  const byCode = (code: TS.FunctionLikeDeclaration): Names => {
-    const ends = endsOf(r.env, code)
-    if (!ends) return { why: `${shown(code)} ends in a way not settled as written`, node: code }
-    let moves: Names = NONE
-    for (const returned of ends.values) {
-      moves = union(moves, movesOf(deeper(r), returned, 'answer', 0))
-      if (isUnread(moves)) return moves
-    }
-    return moves
-  }
-  if (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) return byCode(fn)
-  const named = followedName(r, fn as TS.Expression)
-  if (named) return either(byTypeOfSettled(r, fn), byCode(named))
-  return byTypeOfSettled(r, fn)
-}
-
-/** Where what runs once awaited work settles goes by its type: what each function it may be returns. */
-const byTypeOfSettled = (r: Reading, fn: TS.Node): Names => {
-  const { checker } = r.env
-  let moves: Names = NONE
-  for (const m of kept(r.env, checker.getTypeAtLocation(fn), PRESENT)) {
-    const signatures = m.getCallSignatures()
-    if (!signatures.length)
-      return { why: `${shown(fn)} is ${checker.typeToString(m)}, no function awaits can run; write it out`, node: fn }
-    for (const signature of signatures) {
-      moves = union(moves, movesOfChecked(r, signature.getReturnType(), 'answer', 0, fn))
-      if (isUnread(moves)) return moves
-    }
-  }
-  return moves
 }
 
 /** Whether a result of `type` is read for a move at all: an answer only where it may be `answered(...)`. */
@@ -1143,21 +1067,13 @@ const leafMoves = (r: Reading, e: TS.Expression, mode: Mode, mask: number): Name
     if (isAnswered(r.env, e.expression, r.library, true) && mode === 'answer') {
       const [first, next] = e.arguments
       if (first && !ts.isSpreadElement(first)) {
-        // An answer that awaits work, given with a change, moves where that change does and then where it settles.
-        const settled = mayAwait(r, checker.getTypeAtLocation(first)) ? movesOf(deeper(r), first, 'answer', 0) : NONE
-        if (!next || isUnread(settled)) return settled
-        if (!ts.isSpreadElement(next)) return union(settled, movesOf(deeper(r), next, 'next', 0))
+        if (!next) return NONE
+        if (!ts.isSpreadElement(next)) return movesOf(deeper(r), next, 'next', 0)
       }
       return {
         why: `${shown(e)} is ${checker.typeToString(checker.getTypeAtLocation(e))}, given no change to read; write answered(answer) or answered(answer, next)`,
         node: e,
       }
-    }
-    const awaited = mode === 'answer' ? awaitsCallOf(r, e) : undefined
-    if (awaited === 'forward') return NONE
-    if (awaited === 'awaits') {
-      const settled = movesOfSettled(r, e.arguments[1])
-      return isUnread(settled) ? settled : union(settled, movesOfSettled(r, e.arguments[2]))
     }
     // What `Object.assign` makes takes its `at` (or `next` in `answers`) from whichever source sets it last.
     if (isObjectAssign(r.env, e)) {

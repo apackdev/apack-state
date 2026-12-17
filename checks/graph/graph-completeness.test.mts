@@ -66,7 +66,7 @@ export const entry = state<Shape, { type: 'GO' } | { type: 'NEXT' }>()({
 const placed = (at: string, what: string, name: string): string => {
   const put = (path: string): string => (at === path ? `${what},` : '')
   return `
-export const ${name} = stateIn<PlacedNet>()<Placed, PlacedEvent, { GET: { args: {}; answer: number } }, { type: 'GO' }>()({
+export const ${name} = defineNet<PlacedNet>().state<Placed, PlacedEvent, { GET: { args: {}; answer: number } }, { type: 'GO' }>()({
   initial: 'start',
   arms: ({ single }) => ({ top: single(${timer()}) }),
   ${put('')}
@@ -192,13 +192,13 @@ run([
         writeFileSync(
           file,
           `
-import { stateIn, state } from '${door}'
+import { defineNet, state } from '${door}'
 type Net = {
   here: Record<string, { events: { type: 'PING' }; asks: { GET: { args: {}; answer: string } } }>
   peers: Record<string, { events: { type: 'LOG' } }>
   views: { docs: { all: { rows: string } } }
 }
-const netState = stateIn<Net>()
+const netState = defineNet<Net>().state
 
 type DynShape = { states: { a: {}; b: {}; c: {} } }
 const nextTarget = (): string => 'b'
@@ -471,11 +471,11 @@ export const held = state<Shape, { type: 'P' } | { type: 'C' } | { type: 'D' } |
           findingsIn(`
 type Net = { here: { svc: { events: never; asks: { X: { args: {}; answer: void } } } }; peers: {}; views: {} }
 type Two = { states: { live: {}; far: {} } }
-export const build = (handed: any) => stateIn<Net>()<Two, never>()({
+export const build = (handed: any) => defineNet<Net>().state<Two, never>()({
   initial: 'live',
   states: { live: { loads: () => ({ got: handed({ work: async () => {}, done: () => {} }) }) }, far: {} },
 })
-export const read = stateIn<Net>()<Two, never>()({
+export const read = defineNet<Net>().state<Two, never>()({
   initial: 'live',
   states: { live: { loads: (load) => ({ got: load({ work: async () => {}, done: () => {} }) }) }, far: {} },
 })
@@ -677,7 +677,7 @@ export const begins = state<Shape, { type: 'GO' }>()({
           findingsIn(`
 type Net = { here: { svc: { events: never; asks: { X: { args: {}; answer: void; progress: number } } } }; peers: {}; views: { docs: { all: { rows: string } } } }
 type Shape = { data: { n: number }; states: { live: {}; dead: {} } }
-export const half = stateIn<Net>()<Shape, { type: 'GO' }, { GET: { args: {}; answer: number } }>()({
+export const half = defineNet<Net>().state<Shape, { type: 'GO' }, { GET: { args: {}; answer: number } }>()({
   data: { n: 0 }, initial: 'live', ${top}
   states: { live: { ${inLive} }, dead: {} },
 })
@@ -778,7 +778,7 @@ const quiet = (): void => {}
 const absent = undefined
 type Net = { here: { svc: { events: never; asks: { X: { args: {}; answer: void; progress: number } } } }; peers: {}; views: { docs: { all: { rows: string } } } }
 type Shape = { arms: { t: 'single'; u: 'single' }; data: { n: number }; states: { live: { arms: { v: 'single' } }; dead: {} } }
-export const nothing = stateIn<Net>()<Shape, { type: 'GO' } | { type: 'ARM' }, { GET: { args: {}; answer: number } }>()({
+export const nothing = defineNet<Net>().state<Shape, { type: 'GO' } | { type: 'ARM' }, { GET: { args: {}; answer: number } }>()({
   data: { n: 0 }, initial: 'live',
   arms: ({ single }) => ({ t: single({ after: 100${expired} }), u: single(${timer()}) }),
   ${top}
@@ -896,7 +896,7 @@ const goes = () => ({ at: 'dead' as const })
 const stays = () => ({ at: 'live' as const })
 type Net = { here: { svc: { events: never; asks: { X: { args: {}; answer: void; progress: number } } } }; peers: {}; views: { docs: { all: { rows: string } } } }
 type Shape = { data: { n: number }; states: { live: {}; dead: {} } }
-export const listed = stateIn<Net>()<Shape, { type: 'GO' } | { type: 'B' }, {}, { type: 'IN' }>()({
+export const listed = defineNet<Net>().state<Shape, { type: 'GO' } | { type: 'B' }, {}, { type: 'IN' }>()({
   data: { n: 0 }, initial: 'live',
   ${top},
   states: { live: {}, dead: {} },
@@ -1247,12 +1247,12 @@ export const armDyn = state<Shape, { type: 'GO' }>()({
   on: { GO: (_, { arm }) => { arm('t') } },
   states: { a: {}, b: {} },
 })
-export const loadDyn = stateIn<Net>()<{ states: { a: {}; b: {} } }, never>()({
+export const loadDyn = defineNet<Net>().state<{ states: { a: {}; b: {} } }, never>()({
   initial: 'a',
   loads: (load) => ({ got: load({ work: async () => {}, done: (): { at?: string } => ({}) as never }) }),
   states: { a: {}, b: {} },
 })
-export const computed = stateIn<Net>()<Shape, { type: 'GO' }>()({
+export const computed = defineNet<Net>().state<Shape, { type: 'GO' }>()({
   initial: 'a',
   arms: ({ single }) => ({ t: single({ after: 50, [k]: 1 }) }),
   loads: (load) => ({ got: load({ work: async () => {}, done: () => {}, [k]: 1 }) }),
@@ -1965,7 +1965,7 @@ export const spreadOtherProp = state<Shape, never, { GET: { args: {}; answer: un
     () => {
       const [g] = graphsIn(`
 type Net = { here: { other: { events: { type: 'PING' }; asks: {} } }; peers: {}; views: {} }
-const netState = stateIn<Net>()
+const netState = defineNet<Net>().state
 type Shape = { arms: { t: 'single' }; data: { n: number }; states: { idle: {}; done: {}; dead: {} } }
 type Asks = {
   GO: { args: { x: number }; answer: { id: number }; refuses: 'bad' }
@@ -2016,7 +2016,7 @@ export const twoPhase = netState<Shape, never, Asks>()({
       const all = graphsIn(`
 import type { Scope } from '${door}'
 type Net = { here: { s1: { events: { type: 'A' }; asks: {} }; s2: { events: { type: 'B' }; asks: {} } }; peers: {}; views: {} }
-const netState = stateIn<Net>()
+const netState = defineNet<Net>().state
 type Shape = { states: { idle: {}; done: {}; dead: {} } }
 type Asks = { GO: { args: {}; answer: number } }
 declare const extOpts: { work: () => Promise<number>; done: () => number }
@@ -2315,7 +2315,7 @@ type RefusalAsks = { GO: { args: {}; answer: number; refuses: { busy: {} } } }
 declare function runTeardown(scope: unknown): Promise<void>
 declare const fakeAsker: { ask(to: string, name: string, args: {}): void }
 declare const fakeWithSignal: { signal: AbortSignal; tell(to: string, ev: {}): void }
-export const settledWriteGraph = stateIn<BusNet>()<PrepWorkShape, never, RefusalAsks>()({
+export const settledWriteGraph = defineNet<BusNet>().state<PrepWorkShape, never, RefusalAsks>()({
   initial: 'idle',
   arms: ({ single }) => ({ t: single(${timer(10)}), u: single(${timer(10)}) }),
   states: {
@@ -2342,7 +2342,7 @@ export const settledWriteGraph = stateIn<BusNet>()<PrepWorkShape, never, Refusal
     dead: {},
   },
 })
-export const workDestructuredAsk = stateIn<BusNet>()<PrepWorkShape, never, RefusalAsks>()({
+export const workDestructuredAsk = defineNet<BusNet>().state<PrepWorkShape, never, RefusalAsks>()({
   initial: 'idle',
   arms: ({ single }) => ({ t: single(${timer(10)}), u: single(${timer(10)}) }),
   states: {
@@ -2771,7 +2771,7 @@ const followBase = { from: ['filter'] as const, args: (d: PageData) => ({ filter
 if (typeof followBase.from === 'object') {
   void followBase.from
 }
-export const s = stateIn<Net>()<Shape, { type: 'SAVE' }>()({
+export const s = defineNet<Net>().state<Shape, { type: 'SAVE' }>()({
   data: { filter: '', items: [] },
   initial: 'loading',
   arms: ({ single }) => ({
@@ -2837,7 +2837,7 @@ const sharedInternal = { TICK: () => ({ at: 'b' as const }) }
 const sharedAnswers = { GET: () => 42 }
 const sharedSub = { on: { ...sharedOn } }
 const sharedStates = { b: {} }
-export const s = stateIn<SharedNet>()<SharedShape, { type: 'PING' } | { type: 'GO' }, { GET: { args: {}; answer: number } }, { type: 'TICK' }>()({
+export const s = defineNet<SharedNet>().state<SharedShape, { type: 'PING' } | { type: 'GO' }, { GET: { args: {}; answer: number } }, { type: 'TICK' }>()({
   initial: 'a',
   arms: ({ single }) => ({ t: single(${timer()}) }),
   internal: { ...sharedInternal },
@@ -3002,7 +3002,7 @@ const sharedScopeOn = {
     return { at: 'b' as const }
   },
 }
-export const gScope = stateIn<Net>()<TimedShape, { type: 'GO' }>()({
+export const gScope = defineNet<Net>().state<TimedShape, { type: 'GO' }>()({
   initial: 'a',
   arms: ({ single }) => ({ t: single(${timer()}) }),
   on: { ...sharedScopeOn },

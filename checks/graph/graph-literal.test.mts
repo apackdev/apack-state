@@ -303,7 +303,7 @@ ${keepOrDrop('arm(T.k)').replace('export const g = state<', 'export const g = ke
     },
   ],
   [
-    'a function in data hands back a const it closes over to whoever reads the data, which writes it',
+    'a function in data is refused by the door and the graph stays conservative',
     async () => {
       const other = `const other = make<{ data: { leak: () => Table }; states: { x: {} } }>()({
   initial: (data) => {
@@ -315,11 +315,25 @@ ${keepOrDrop('arm(T.k)').replace('export const g = state<', 'export const g = ke
 })
 reference.step(reference.create(), { kind: 'start', ref: 'o', state: other, at: 0 })
 `
-      armsUAsSaid(await seen(ARMING + other + ARMING_G, { steps: ['GO'] }))
+      const work = realpathSync(mkdtempSync(join(tmpdir(), 'apack-graph-literal-')))
+      try {
+        const file = join(work, 'states.ts')
+        writeFileSync(file, ARMING + other + ARMING_G)
+        const errs = typeErrors([file])
+        ok(
+          errs.some((e) => e.includes('data holds a function, which is not plain data')),
+          `door refuses function in data: ${errs.join('; ')}`,
+        )
+        const graph = analyseGraphs([file], { tsconfig: fixtures, strict: true }).get(file)?.at(-1)
+        ok(graph, 'g is read')
+        ok(!messages(graph).some((m) => m.startsWith('nothing arms u')), messages(graph).join('; '))
+      } finally {
+        rmSync(work, { recursive: true, force: true })
+      }
     },
   ],
   [
-    'what an answer returns goes to the asker, which writes it',
+    'a function inside an answer type is refused by the door and the graph stays conservative',
     async () => {
       const other = `const other = make<{ states: { x: {} } }, never, { GET: { args: {}; answer: Table } }>()({
   initial: 'x',
@@ -330,7 +344,21 @@ const started = reference.step(reference.create(), { kind: 'start', ref: 'o', st
 for (const output of reference.step(started, { kind: 'ask', to: 'o', name: 'GET', args: {}, from: 'here', at: 0 }).outputs)
   if (output.kind === 'answer' && output.outcome.ok) (output.outcome.value as Table).on.GO = armsU
 `
-      armsUAsSaid(await seen(ARMING + other + ARMING_G, { steps: ['GO'] }))
+      const work = realpathSync(mkdtempSync(join(tmpdir(), 'apack-graph-literal-')))
+      try {
+        const file = join(work, 'states.ts')
+        writeFileSync(file, ARMING + other + ARMING_G)
+        const errs = typeErrors([file])
+        ok(
+          errs.some((e) => e.includes('asks hold a function, which is not plain data')),
+          `door refuses function in answer: ${errs.join('; ')}`,
+        )
+        const graph = analyseGraphs([file], { tsconfig: fixtures, strict: true }).get(file)?.at(-1)
+        ok(graph, 'g is read')
+        ok(!messages(graph).some((m) => m.startsWith('nothing arms u')), messages(graph).join('; '))
+      } finally {
+        rmSync(work, { recursive: true, force: true })
+      }
     },
   ],
   [

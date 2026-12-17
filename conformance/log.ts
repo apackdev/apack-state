@@ -1,5 +1,5 @@
 // What a step's log says of where what it handled came from, and of what it sent.
-import { awaits, define, Refusal, type Handled } from '../contract/index.ts'
+import { define, Refusal, type Handled } from '../contract/index.ts'
 import { bench, logOf, of, only, type Case } from './bench.ts'
 import { equal } from './expect.ts'
 
@@ -97,22 +97,31 @@ export const log: readonly Case[] = [
         [true, true, true],
         'a plain one frozen through, as the input is',
       )
-      // Anything else is opaque: carried as it was given, and never read, so a getter that throws is never called
+      // Non-plain origins are refused as defects without invoking getters and left unfrozen
       class Tie {
         get secret(): never {
           throw new Error('an origin was read')
         }
       }
-      const opaque = [new Map([['k', 1]]), new Tie(), () => {}, Symbol('tie'), 10n]
-      const carried = opaque.map(
+      const nonPlain = [new Map([['k', 1]]), new Tie(), () => {}]
+      for (const one of nonPlain) {
+        const badOut = b.step({ kind: 'event', to: 's', event: { type: 'NEXT' }, origin: one })
+        equal(
+          [of(badOut, 'defect').length, logOf(badOut)],
+          [1, undefined],
+          'a non-plain origin is refused with a defect and takes no step',
+        )
+      }
+      equal(Object.isFrozen(nonPlain[0]), false, 'and left as it was')
+      const primitiveOrigins = [Symbol('tie'), 10n]
+      const carried = primitiveOrigins.map(
         (one) => logOf(b.step({ kind: 'event', to: 's', event: { type: 'NEXT' }, origin: one }))?.handled[0],
       )
       equal(
-        carried.map((one, at) => [one?.outcome, one?.origin === opaque[at]]),
-        opaque.map(() => ['ok', true]),
-        'and any other value is carried as given, the same value',
+        carried.map((one, at) => [one?.outcome, one?.origin === primitiveOrigins[at]]),
+        primitiveOrigins.map(() => ['ok', true]),
+        'primitive origins are carried as given',
       )
-      equal(Object.isFrozen(opaque[0]), false, 'and left as it was')
       const asked = logOf(b.step({ kind: 'ask', to: 's', name: 'Q', args: 1, from: 'x', origin: 'tie' }))?.handled
       equal(asked?.[0]?.origin, 'tie', 'an ask’s')
       b.step({ kind: 'event', to: 's', event: { type: 'LATE' }, origin: 'kept' })
@@ -169,7 +178,7 @@ export const log: readonly Case[] = [
           OK: () => 'yes',
           NO: () => new Refusal('busy', 'later'),
           SLOW: { work: () => 0, done: () => 0 },
-          LONG: () => awaits(() => 0),
+          LONG: { work: () => 0 },
           TELLS: (_args, { tell }) => {
             tell({ peer: 'window' }, { type: 'SHOWN' })
             return 'told'

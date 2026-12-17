@@ -1,10 +1,11 @@
 // What a component is given of a state, and what it is refused, each refusal under the `@ts-expect-error` that
 // fails the build if it compiles. Nothing here runs.
+import type { Kernel } from '../contract/index.ts'
 import { state, type Each } from '../door/index.ts'
-import { within } from '../package/index.ts'
+import { system, within, type Options as PackageOptions } from '../package/index.ts'
 import { vueBinding } from '../package/vue.ts'
 import { waitFor } from '../package/testing.ts'
-import type { System } from '../runtime/index.ts'
+import { runtime, type Calls, type Clock, type System } from '../runtime/index.ts'
 
 type S = { data: { n: number }; states: { idle: {}; busy: { data: { since: number } } } }
 type E = { type: 'INC' } | { type: 'GO'; id: string }
@@ -16,11 +17,21 @@ const parent = state<P>()({
 })
 const { useState } = vueBinding<{ counter: typeof counter; parent: typeof parent }>()
 
+declare const app: import('vue').App
+// Component tests can supply a structural stand-in without a runtime's branded child handles.
+vueBinding().provide(app, {
+  read: () => ({ data: { n: 0 } }),
+  send: async () => {},
+  subscribe: () => () => {},
+  at: (ref: string) => ({ ref }),
+})
+
 const top = useState('counter')
 // holds: handle.component-reads-and-sends
+// holds: package.binding-per-field
 export const named = [
   top.state.value.data.n satisfies number,
-  top.send({ type: 'GO', id: 'x' }),
+  top.send({ type: 'GO', id: 'x' }) satisfies Promise<void>,
   // @ts-expect-error a name the window does not run
   useState('nobody'),
   // @ts-expect-error an event the state does not take
@@ -37,8 +48,9 @@ declare const anyName: any
 const kid = useState(() => above.child('kid', 'key'))
 // holds: handle.component-reads-and-sends
 // holds: door.children-typed
+// holds: package.binding-per-field
 export const started = [
-  kid.send({ type: 'INC' }),
+  kid.send({ type: 'INC' }) satisfies Promise<void>,
   useState(() => above.child('one')).send({ type: 'INC' }),
   // @ts-expect-error a state started for each key is reached by its key
   above.child('kid'),
@@ -59,6 +71,12 @@ export const started = [
 ]
 
 declare const sys: System
+vueBinding().provide(app, {
+  ...sys,
+  start: sys.start,
+  read: (...args) => sys.read(...args),
+  send: (...args) => sys.send(...args),
+})
 const handle = sys.start('c', counter)
 // holds: handle.typed
 export const waiting = [
@@ -115,3 +133,24 @@ export const nested = [
   // @ts-expect-error nor is a state inside it one it does not have
   within(threads, 'thread.gone'),
 ]
+
+// Runtime options accept optional `calls`; the package's `system` options leave `calls` out
+declare const kernel: Kernel
+declare const clock: Clock
+declare const calls: Calls
+declare const packageHasCalls: 'calls' extends keyof PackageOptions ? true : false
+export const runtimeCalls = [
+  runtime(kernel)({ clock }),
+  runtime(kernel)({ clock, calls }),
+  packageHasCalls satisfies false,
+  system({ clock }),
+  // @ts-expect-error the package's `system` options do not expose `calls`
+  system({ calls }),
+]
+
+// A stand-in for a leaf component need not implement child lookup.
+vueBinding().provide(app, {
+  read: () => ({ data: { n: 0 } }),
+  send: async () => {},
+  subscribe: () => () => {},
+})

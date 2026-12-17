@@ -374,7 +374,7 @@ export const path: readonly Case[] = [
       equal(
         logOf(out)?.handled.map((one) => [one.kind, one.name, one.outcome]),
         [
-          ['setup', 'b.x', 'ok'],
+          ['entered', 'b.x', 'ok'],
           ['event', 'GO', 'ok'],
         ],
         'one handler ran, a setup being part of the move that enters its state, and the move its setup gave is logged',
@@ -405,7 +405,7 @@ export const path: readonly Case[] = [
       equal(b.read('s')?.at, 'c', 'the outer move was made first, and left the inner state')
       equal(
         logOf(out)
-          ?.handled.filter((one) => one.kind === 'setup')
+          ?.handled.filter((one) => one.kind === 'entered')
           .map((one) => one.name),
         ['b'],
         'and only the move made is logged',

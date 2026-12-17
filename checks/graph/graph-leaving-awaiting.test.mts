@@ -1,6 +1,6 @@
-// What a state does as it is left, and where an answer that awaits work goes once that work settles: an `exit`, and
-// what an effect gives `onExit`, reach whom they tell, and an exit arms nothing, since setting a timer there is
-// refused; and an answer's `awaits` moves where its `then` and its `failed` move, however the answer is written.
+// What a state does as it is left, and where forwarded and two-phase answers go: an `exit` reaches whom it tells, and
+// arms nothing, since setting a timer there is refused; a `forward` moves nowhere unless paired with a change via
+// `answered`, and reaches whom it forwards to.
 //
 //   node --test checks/graph/graph-leaving-awaiting.test.mts
 import { deepStrictEqual, ok, strictEqual } from 'node:assert'
@@ -15,18 +15,16 @@ type Net = {
   views: {}
 }
 type Shape = { arms: { late: 'single'; later: 'single' }; states: { a: {}; b: {} } }
-export const left = stateIn<Net>({ peers: { audit: true } })<Shape, { type: 'GO' }>()({
+export const left = defineNet<Net>({ peers: { audit: true } }).state<Shape, { type: 'GO' }>()({
   initial: 'a',
   arms: ({ single }) => ({ late: single({ after: 5, expired: () => {} }), later: single({ after: 5, expired: () => {} }) }),
   states: {
     a: {
       exit: ({ tell, arm }) => {
         tell({ peer: 'audit' }, { type: 'LOG' })
+        tell('svc', { type: 'PING' })
         arm('late')
         return undefined
-      },
-      effect: ({ tell, onExit }) => {
-        onExit(() => tell('svc', { type: 'PING' }))
       },
       on: { GO: () => ({ at: 'b' }) },
     },
@@ -35,12 +33,11 @@ export const left = stateIn<Net>({ peers: { audit: true } })<Shape, { type: 'GO'
 })
 `
 
-const awaitingOf = (answers: string): string => `
+const answeringOf = (answers: string): string => `
 type Asks = { X: { args: {}; answer: string }; L: { args: {}; answer: string } }
 type Net = { here: { svc: { events: never; asks: Asks } }; peers: {}; views: {} }
-const early: boolean = new Date(0).getTime() === 0
 type Shape = { states: { idle: {}; x: {}; y: {}; z: {} } }
-export const asked = stateIn<Net>()<Shape, never, Asks>()({
+export const asked = defineNet<Net>().state<Shape, never, Asks>()({
   initial: 'idle',
   ${answers},
   states: { idle: {}, x: {}, y: {}, z: {} },
@@ -60,7 +57,7 @@ run([
   // holds: graph.reaches
   // holds: graph.dead-is-said
   [
-    'an exit, and what an effect gives onExit, reach whom they tell, and an exit arms nothing',
+    'an exit reaches whom it tells, and arms nothing',
     () => {
       const graph = only(leaving)
       strictEqual(graph.complete, true, messages(graph).join('; '))
@@ -77,85 +74,51 @@ run([
   ],
   // holds: graph.complete-names-every-move
   [
-    'an answer that awaits work moves where what runs once it settles moves, however the answer is written',
+    'a two-phase answer moves where its prepare and done move, and a forward moves nowhere unless paired with a change',
     () => {
       const programs: ReadonlyArray<readonly [string, readonly string[]]> = [
         [
-          `answers: {
-    X: (_, { awaits }) =>
-      awaits(
-        async () => 1,
-        (value) => answered(\`\${value}\`, { at: 'x' }),
-        () => answered('failed', { at: 'y' }),
-      ),
-  }`,
+          `answers: (answer) => ({
+    X: answer({
+      work: async () => 1,
+      done: (outcome) =>
+        outcome.ok ? answered(\`\${outcome.value}\`, { at: 'x' }) : answered('failed', { at: 'y' }),
+    }),
+  })`,
           ['X (answering) → x | y'],
         ],
         [
           `answers: {
-    X: (_, { awaits }) => answered(awaits(async () => 'one', () => answered('two', { at: 'x' } as const)), { at: 'y' }),
+    X: (_, { forward }) => answered(forward('svc'), { at: 'y' }),
   }`,
-          ['X (answering) → x | y'],
-        ],
-        [
-          `answers: {
-    X: (_, { awaits }) =>
-      awaits(
-        async () => 1,
-        (_value, { awaits: more }) => more(async () => 'two', () => answered('three', { at: 'z' } as const)),
-      ),
-  }`,
-          ['X (answering) → z'],
+          ['X (answering) → y'],
         ],
         [
           `answers: (answer) => ({
     L: answer({
       work: async () => 1,
-      done: (_outcome, { awaits }) => awaits(async () => 'more', () => answered('done', { at: 'z' } as const)),
+      done: (_outcome, { forward }) => forward('svc'),
     }),
   })`,
-          ['L (answering) → z'],
+          [],
         ],
         [
-          `answers: {
-    X: (_, { awaits }) => {
-      const settled = (value: number) => answered(\`\${value}\`, { at: 'y' } as const)
-      return awaits(async () => 1, settled)
-    },
-  }`,
-          ['X (answering) → y'],
+          `answers: (answer) => ({
+    L: answer({
+      prepare: (_, { forward }) => forward('svc'),
+      work: async () => 1,
+      done: () => answered('done', { at: 'z' }),
+    }),
+  })`,
+          [],
         ],
         [`answers: { X: (_, { forward }) => forward('svc') }`, []],
       ]
       for (const [answers, moves] of programs) {
-        const graph = only(awaitingOf(answers))
+        const graph = only(answeringOf(answers))
         strictEqual(graph.complete, true, `${answers}: ${messages(graph).join('; ')}`)
         deepStrictEqual(movesOf(graph), moves, answers)
       }
-    },
-  ],
-  // holds: graph.complete-names-every-move
-  // holds: graph.unread-is-said
-  [
-    'an answer that awaits work whose then and failed are not written where it is returned is not read',
-    () => {
-      const graph = only(
-        awaitingOf(`answers: {
-    X: (_, { awaits }) => {
-      let waiting = awaits(async () => 1, () => answered('one', { at: 'x' }))
-      if (early) waiting = awaits(async () => 2, () => answered('two', { at: 'y' }))
-      return waiting
-    },
-  }`),
-      )
-      strictEqual(graph.complete, false)
-      ok(
-        graph.findings.some(
-          (each) =>
-            each.kind === 'uncertain' && each.message.includes('awaits work whose then and failed are not written'),
-        ),
-        messages(graph).join('; '),
-      )
     },
   ],
   // holds: graph.reaches
@@ -169,7 +132,7 @@ type Net = {
   peers: { far: { events: never; asks: { Y: Ask; W: Ask } } }
   views: {}
 }
-const inNet = stateIn<Net>({ peers: { far: true } })
+const inNet = defineNet<Net>({ peers: { far: true } }).state
 const kid = inNet<{}, never, { Z: Ask }>()({ answers: { Z: () => 'kid' } })
 export const asked = inNet<{}, never, { X: Ask; Y: Ask; Z: Ask; W: Ask }>()({
   starts: (start) => ({ kid: start({ state: kid }) }),

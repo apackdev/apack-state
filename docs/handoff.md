@@ -12,7 +12,7 @@ The owner lifted the clean room on 2026-12-07: anyone may read anything. Whoever
 | core-kernel | `core/`, its check against the reference input by input, and parity with `legacy` for state authors |
 | clean-room | Reviews every pull request, to break it |
 
-## Pull requests
+## Pull requests through #229
 
 | | Holds | State |
 |---|---|---|
@@ -57,8 +57,7 @@ Each was merged with CI green and no finding from clean-room left open, with the
   later commit passed the check before it was pushed. The PR merged at f5348ee.
 
 `master` publishes `pkg-<commit>` for each commit from 51a2439 (209), which brought the packages workflow; the merges
-from 191 to 208 have no release. No pull request onto `master` is open; 175 and 188 are onto `legacy`, the old
-kernel's branch.
+from 191 to 208 have no release. The table records the APIs at the time each change landed.
 
 ## Gates
 
@@ -81,29 +80,34 @@ there was placed with a mutant of `core/` or of the host that only its check kil
 apack's move is not a claim of this ledger and nothing here can hold it; it is the pull request left for the owner,
 below, and its evidence is apack's own chain.
 
-## Parity with `legacy` for a state author
+## Current authoring API
+
+The [execution plan](plans/held-at-the-edge-execution.md) tracks the changes through #284.
+For migration, replace `effect` and `onExit` with a named hold and replace `stateIn<N>({ peers })` with
+`defineNet<N>({ peers }).state`. Use `answer({ work, done })` for the former `awaits` helper.
+The [design](design.md) and [claims](claims.md) describe the current contract.
 
 The owner's standard: nothing a state author writes is worse than with `legacy`. Each item is decided in
 `docs/design.md`, held by claims on the reference and `core/` alike, typed by type-tests at legacy's inferences, and
 mutation-tested on a copy.
 
-| Item | On `master` | PR |
+| Item | Current form | PR |
 |---|---|---|
-| The graph analyser | `@apackdev/state/graph` reads builders, `Started`, peers, `calls`, keyed `arms`, `effect`, `entered`, `awaits`, `exit`, draft moves and ask loads (design.md, The graph analyser) | 219, 225, 226, 227 |
+| The graph analyser | `@apackdev/state/graph` reads builders, `Started`, peers, `calls`, keyed `arms`, `holds`, `entered`, `exit`, draft moves and ask loads | 219, 225, 226, 284 |
 | `calls` with a readable `pending` | `calls` are a declaration of the contract: `single`, `each`, `many`, `whenPending`, `concurrency`, `call`, `cancel`; `Value.pending` | 220 |
 | Children typed | `Shape.starts` types `child(name, key)`, and `tell`, `ask` and `read` of one | 216, 225 |
 | Keyed timers | `Arm.each`; `arm(name, key, ms?)`, `disarm(name, key?)`; `expired` is handed the key | 220 |
 | Typed `pending` | `pending` and `armed` typed from `Shape.calls`, `Shape.loads`, `Shape.arms` | 220 |
 | The step log | `sent`, `cause`, `origin`, `since`; `Changed` says `pending` and `armed` | 217, 220 |
 | `Matches`, `AnyState`, `EventsOf`, `Read`, `Cancelled` | In the package, with `AsksOf`, `ShapeOf`, `HandleOf`; `Matches` names the mismatch | 216 |
-| An answer that awaits, as one function, and a one-line forward | `awaits(work, then?)`; `forward(to)` | 217 |
+| An answer with work or forwarding | `answer({ work, done })` or `forward(to)` | 217, 284 |
 | `load(to, ASK, …)` whose `done` gets the outcome | The door's ask load, and the call form `single/each/many(to, ASK, …)` | 216, 220 |
 | Draft updaters | `{ data: (draft) => void }` on every `Next` | 216 |
-| Setup cleanup, `onExit`, `defer` | `effect: (scope) => cleanup`, whose scope tells and reports as a handler's does and gives `onExit`; `exit` in the step that leaves; `defer` on work | 216, 217, 226 |
+| Cleanup | `holds` for external resources, `exit` in the leaving step, `defer` in work | 216, 217, 226, 284 |
 | A sync entry step that may move | `entered`, the contract's `setup`: run inside the move that enters its state, its move made once the states are entered | 216, 226 |
 | A handler reads a state its own started | `read(ref)`, typed by the child's shape | 217 |
 | Every scope member of `legacy` | Restored, or replaced at no cost with the claim that restoring it would break (design.md, Legacy's scope, member by member) | 217 |
-| `tell` the same on both sides of a net | `tell('name', e)` takes a name of `here` or `peers`; `stateIn<N>({ peers })` | 216 |
+| `tell` on both sides of a net | `tell('name', e)` takes a name of `here` or `peers` from `defineNet<N>({ peers })` | 216, 284 |
 | Testing | `await sys.ask(…)`, `await sys.send(…)` then `sys.read`, bounded `waitFor`, a system with no clock | 218 |
 | Progress batched per frame | `Options.frame`, `windowFrame` | 218 |
 | Delivery readable after work ends | `Options.deliver`, wrapping each step an ask's delivery or its work's settling began | 218 |
@@ -135,8 +139,9 @@ Each is in `docs/design.md` with its reason. The ones most worth a second look:
 
 - What a handler returns as data is frozen whether or not the change is made. This replaced a claim that a refused
   change leaves its values unfrozen, which cannot hold without copying every value.
-- Values that are not plain objects or arrays are opaque to a kernel: not frozen, not read. A plain value that
-  reads a key through a getter is taken nowhere.
+- A kernel keeps only plain data with no cycles: primitives, plain arrays, and plain objects (including
+  `Object.create(null)`). Any getter, non-plain object (`Map`, `Set`, `Date`, bytes, `Error`, `RegExp`, `Promise`,
+  function, class instance), or cycle is refused at any depth, naming the path.
 - What is no input is a defect, and `step` does not throw for it. Work that does not say how it ended failed; an
   acquire or a release that does not say it failed is taken to have gone well, so what may be held is released.
 - A handler that raises or tells what is no event has failed.
@@ -203,20 +208,17 @@ Each is in `docs/design.md` with its reason. The ones most worth a second look:
 - Progress is typed by the ask's `progress` as `Required` reads it: `progress?: number` reports `number`, marking it
   optional adding no `undefined`; a type that includes `undefined`, or is `unknown` or `any`, is kept as declared; an
   ask that names no progress, or names only `undefined`, reports nothing.
-- An author writes three lifecycle forms: `entered`, `exit` and `effect`; the door has no `setup`, and a step is given
-  no `onExit`, what its state does as it is left being its `exit`. `effect` is `legacy`'s cleanup-returning `setup`,
-  renamed so a step stays pure: a hold run after the entering step commits, which tells and reports as a handler of
-  its state does. `entered` is the contract's `setup`: it runs inside the move that enters its state, and a move it
-  gives is made once the move has entered everything, outermost first.
+- `entered` and `exit` run in the step that enters or leaves a state. `entered` maps to the contract's `setup`.
+  Its move runs after all entries, outermost first. A named `hold` acquires an external resource once the
+  entering step leaves the durability gate. It can report to an internal handler that tells a peer.
 - A field an `entered` sets chooses its state's initial child: a compound state's `initial` is read once the state is
   entered, from its fields as its `entered` left them, and the states it starts in are entered one at a time. `legacy`
   chose the path first, but its `setup` could change no field, so nothing apack writes depends on the order.
 - The moves `entered`s give are made from a list, not by recursion, so the budget bounds them however deep the kernel is
   called, and never the stack. With a budget of `Infinity` nothing bounds them, as nothing bounds handlers that raise
   each other.
-- What is held is released where it was acquired: what a state holds outside, by its effect's cleanup or what the effect
-  scope's `onExit` or `defer` is given, when the state is left; what work holds, by work's `defer`, when the work ends
-  or is dropped. `flow-system.ts:612` and `git-watcher-actor.ts:107` are the two uses each keeps as short as on master.
+- A short hold returns its cleanup function. A long hold declares `acquire` and `release`. Leaving the state
+  gives the resource back. Work uses `defer` for cleanup when it ends or is dropped.
 - A port is an object, so `peer` and `attach` call its members as methods; a bare function peer is called unbound.
 - `child` gives one value, a `Started`, in a net and outside one, and text is never taken for a child: `StartedText`
   is gone. Outside a net text is still an address held to nothing, and the door adds no refusal at run time.
@@ -240,7 +242,7 @@ Each is in `docs/design.md` with its reason. The ones most worth a second look:
   `starts` built where its shape says nothing of it, too. A definition generic over its asks or its net is held to none
   of it until they are known, and is refused where what it made is started, asked by name, started by a shape and in
   `Matches`. A net is refused where it is named, by `system<N>()` too, and a system held to it wherever it is used, as
-  what each one's `this` must be. What `state` and `stateIn` make carries the names it is refused for, and what each
+  what each one's `this` must be. A state made by `state` or `net.state` carries its refused names and what each
   state it started carries, as one mechanism (`State`'s `R`), so it is refused wherever it is taken as a state refused
   for nothing: as `AnyState`, as one written by hand, in a table of them as apack's registry of pack systems keeps them,
   or by a parameter of one, and in a function generic over its asks, shape, net or what it starts, until they are known.
@@ -287,7 +289,10 @@ Each is in `docs/design.md` with its reason. The ones most worth a second look:
 - clean-room wrote `/tmp/tsconfig.json` during a pass and removed it; whether a file of that name was there before
   is not known.
 
-## Inference parity
+## Historical inference parity
+
+This table records the comparison through #229. Names, line numbers and examples refer to those revisions.
+See [Current authoring API](#current-authoring-api) for the forms to use today.
 
 Every type inference `legacy`'s type-tests hold, one row each, against the type-test on `master` that holds it. 210
 rows are **held**, the same or stronger; 5 are **better**, a form the rewrite decided is better, with the line of

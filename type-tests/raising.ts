@@ -1,6 +1,6 @@
 // What a state takes from others, what it raises for itself, and what each is handled under, each refusal under the
 // `@ts-expect-error` that fails the build if it compiles. Nothing here runs.
-import { state, stateIn } from '../door/index.ts'
+import { state, defineNet } from '../door/index.ts'
 import type { System } from '../runtime/index.ts'
 
 type List = { data: { picked: string | null; ticks: number } }
@@ -120,7 +120,7 @@ type Net = {
   peers: Record<never, never>
   views: Record<never, never>
 }
-const listIn = stateIn<Net>()<List, ListEvent, {}, Tick>()
+const listIn = defineNet<Net>().state<List, ListEvent, {}, Tick>()
 
 // holds: handler.events-apart
 export const entered = [

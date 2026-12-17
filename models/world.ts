@@ -4,8 +4,8 @@
 // file is what a model reads of that host: every step taken, every output that left, and how each ask ended.
 import type { Schedule } from '@apackdev/orderings'
 import type { AnyEvent, Data, Def, Kernel, Limits, Outcome, Output, Value } from '../contract/index.ts'
-import { host, type Body } from '../host/index.ts'
-import { sim } from '../sim/index.ts'
+import { host, type Body, type Ports } from '../host/index.ts'
+import { sim, type CrashRecovery, type Faults, type NextStepFault, type SyncAnswer } from '../sim/index.ts'
 
 export type { Body }
 
@@ -48,20 +48,40 @@ export interface Options {
   readonly limits?: Partial<Limits>
   /** Whether the store says how far it is durable. Without it a step leaves as it commits. */
   readonly watermark?: boolean
+  /** Whether commits wait for a scheduled sync before reaching disk. Defaults to `watermark`. */
+  readonly syncsLater?: boolean
   /** The commit the store loses, with every one after it. */
   readonly loses?: number
   /** Whether a stop finds the store durable up to all it was given, as one that is flushed as it closes is. */
   readonly flushes?: boolean
+  /** Schedule-driven port faults on the simulated store, clock and calls ports. */
+  readonly faults?: Faults
+  /** How the simulated store answers host-asked syncs. */
+  readonly syncAnswer?: SyncAnswer
+  /** Sync pacing and stall bounds passed to the host. */
+  readonly sync?: Ports['sync']
+  /** Whether cancelled timers still fire late (defaults to `true`). */
+  readonly lateTimers?: boolean
+  /** Whether to collect rejected `event()` promises into `sendRejections` instead of letting them fail unhandled. */
+  readonly catchSendRejections?: boolean
 }
 
 export interface World {
   /** Hands the kernel an input: now, or once the outputs that are leaving have left. */
   readonly send: (input: Body) => void
-  readonly start: (ref: string, state: Def, given?: Data, owner?: string) => void
+  readonly start: (ref: string, state: Def, given?: Data, owner?: string, taken?: (started: boolean) => void) => void
   readonly event: (to: string, event: string | AnyEvent) => void
   readonly ask: (to: string, name: string, from: string, args?: unknown) => void
   /** Writes a row. In a handler it is part of the step, and taken back with a handler that fails. */
   readonly put: (key: string, value: unknown) => void
+  /** Reads a row from the simulated store directly. */
+  readonly get: (key: string) => unknown
+  /** Reads a row from the durable disk image of the simulated store. */
+  readonly durableGet: (key: string) => unknown
+  /** Simulates a crash on the store, discarding uncommitted and unsynced commits. */
+  readonly crash: () => CrashRecovery
+  /** Tells the simulated store how its next step ends. */
+  readonly failNext: (how: NextStepFault) => void
   /** Stops the gate, as a runtime does when its system stops. */
   readonly close: (why: string) => void
   /** What a reader sees: the configuration of the last step that left. */
@@ -81,6 +101,7 @@ export interface World {
   /** Every ask the kernel was given, by its asker. */
   readonly asked: ReadonlySet<string>
   readonly defects: readonly string[]
+  readonly traces: readonly { readonly about: string; readonly line: string }[]
   readonly works: ReadonlyMap<number, Flight>
   readonly holds: ReadonlyMap<number, Held>
   /** The commits the gate dropped, each with why. */
@@ -89,6 +110,20 @@ export interface World {
   readonly durable: () => number
   /** Whether the gate halted or was stopped. */
   readonly closed: () => boolean
+  /** The reason passed to `onClose`, or `undefined` while open. */
+  readonly closedWhy: () => string | undefined
+  /** Every fault caught by the host (e.g., throwing timer cancel or callback). */
+  readonly faults: readonly unknown[]
+  /** Every error that rejected an awaited `event()` call (e.g., `CommitFailed`). */
+  readonly sendRejections: readonly unknown[]
+  /** Every store watcher notification delivered to the host, in delivery order. */
+  readonly watchEvents: readonly (readonly ['durable' | 'lost', number])[]
+  /** Number of host-asked `Store.sync(upTo)` calls made on the simulated store. */
+  readonly syncCount: () => number
+  /** Targets passed to host-asked `Store.sync(upTo)` calls, in order. */
+  readonly syncTargets: () => readonly number[]
+  /** Commits a row beside the system without advancing durability. */
+  readonly commitBeside: (key: string, value: unknown) => number
   readonly idle: () => boolean
 }
 
@@ -96,14 +131,18 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
   // A timer that was taken back still expires: its expiry was on its way, and the kernel is to take none of it
   const s = sim(schedule, {
     watermark: options.watermark === true,
-    lateTimers: true,
+    ...(options.syncsLater === undefined ? {} : { syncsLater: options.syncsLater }),
+    lateTimers: options.lateTimers ?? true,
     ...(options.loses === undefined ? {} : { loses: options.loses }),
+    ...(options.syncAnswer === undefined ? {} : { syncAnswer: options.syncAnswer }),
+    ...(options.faults === undefined ? {} : { faults: options.faults }),
   })
   const took: Took[] = []
   const left: Left[] = []
   const ends = new Map<string, Outcome[]>()
   const asked = new Set<string>()
   const defects: string[] = []
+  const traces: { readonly about: string; readonly line: string }[] = []
   const works = new Map<number, Flight>()
   const holds = new Map<number, Held>()
   const dropped: { commit: number; why: string }[] = []
@@ -111,10 +150,28 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
   const watchers: ((left: Left) => void)[] = []
   const still = { aborted: false }
   const signals = new Map<number, { readonly aborted: boolean }>()
+  const sendRejections: unknown[] = []
+  const watchEvents: (readonly ['durable' | 'lost', number])[] = []
+  let closeReason: string | undefined
+
+  const observedStore = {
+    ...s.store,
+    watch: (tell: Parameters<typeof s.store.watch>[0]) =>
+      s.store.watch({
+        durable: (upTo) => {
+          watchEvents.push(['durable', upTo])
+          tell.durable(upTo)
+        },
+        lost: (upTo, why) => {
+          watchEvents.push(['lost', upTo])
+          tell.lost(upTo, why)
+        },
+      }),
+  }
 
   const h = host({
     kernel,
-    store: s.store,
+    store: observedStore,
     clock: s.clock,
     // A signal is the host's to keep only while what it was given to runs, so it is taken as that is called
     calls: (kind, id, run, done) => {
@@ -123,14 +180,18 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
       return s.calls(kind, id, run, done)
     },
     ...(options.limits === undefined ? {} : { limits: options.limits }),
-    outside: { defect: ({ message }) => void defects.push(message) },
+    ...(options.sync === undefined ? {} : { sync: options.sync }),
+    outside: {
+      defect: ({ message }) => void defects.push(message),
+      trace: (about, line) => void traces.push({ about, line }),
+    },
     watch: {
       stepped: (step) => {
         if (step.input.kind === 'ask') asked.add(step.input.from)
         took.push(step)
       },
       leaves: (output, commit) => {
-        const leaves = { output, commit, durable: s.store.durable() }
+        const leaves = { output, commit, durable: s.store.durableCount() }
         left.push(leaves)
         for (const see of watchers) see(leaves)
         if (output.kind === 'launch') {
@@ -176,12 +237,27 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
     },
   })
 
+  h.onClose((why) => {
+    closeReason = why
+  })
+
   return {
     send: h.input,
     start: h.start,
-    event: (to, event) => h.send(to, typeof event === 'string' ? { type: event } : event),
+    event: (to, event) => {
+      const sent = h.send(to, typeof event === 'string' ? { type: event } : event)
+      if (options.catchSendRejections === true) {
+        void sent.catch((error: unknown) => {
+          sendRejections.push(error)
+        })
+      }
+    },
     ask: (to, name, from, args) => void h.ask(to, name, args, { from }),
     put: s.store.put,
+    get: s.store.get,
+    durableGet: s.store.durableGet,
+    crash: s.store.crash,
+    failNext: s.store.failNext,
     close: (why) => {
       if (options.flushes === true) s.store.flush()
       h.close(why)
@@ -198,12 +274,20 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
     ends,
     asked,
     defects,
+    traces,
     works,
     holds,
     dropped,
     commit: s.store.count,
-    durable: s.store.durable,
+    durable: s.store.durableCount,
     closed: h.closed,
+    closedWhy: () => closeReason,
+    faults: h.faults,
+    sendRejections,
+    watchEvents,
+    syncCount: s.store.syncCount,
+    syncTargets: s.store.syncTargets,
+    commitBeside: s.store.commitBeside,
     idle: h.idle,
   }
 }

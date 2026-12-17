@@ -20,6 +20,9 @@
     },
     {
       "path": "../package"
+    },
+    {
+      "path": "../explore"
     }
   ]
 }

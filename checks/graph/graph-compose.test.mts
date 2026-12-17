@@ -25,7 +25,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const alpha = net<{}, never, Net['here']['alpha']['asks']>()({
           answers: (answer) => ({
             SYNC: answer({
@@ -78,7 +78,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         ${asker('a', 'A', 'c', 'C')}
         ${asker('b', 'B', 'c', 'C')}
         ${asker('c', 'C', 'b', 'B')}
@@ -115,7 +115,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const a = net<{}, never, Net['here']['a']['asks']>()({
           answers: (answer) => ({
             X: answer({
@@ -157,7 +157,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const a = net<{}, never, Net['here']['a']['asks']>()({
           answers: (answer) => ({
             TOP: answer({
@@ -207,7 +207,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         type NotesShape = { data: { count: number } }
         export const notesImpl = net<NotesShape, { type: 'PING' }, { READ: { args: {}; answer: string } }>()({
           data: { count: 0 },
@@ -243,7 +243,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const notes = net<
           { states: { viewing: {}; deadEdit: {} } },
           { type: 'SAVE' },
@@ -288,7 +288,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const notes = net<{}, never, NotesAsks>()({
           answers: { WRITE: () => 'ok' },
         })
@@ -448,7 +448,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         const worker = state<{}, { type: 'TICK' }>()({
           on: { TICK: () => {} },
         })
@@ -484,7 +484,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const svc = net<{}, { type: 'MAYBE' }>()({
           on: { MAYBE: () => {} },
         })
@@ -514,7 +514,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const dead = net<{ states: { ok: {}; neverEntered: {} } }, never, Net['here']['dead']['asks']>()({
           initial: 'ok',
           states: {
@@ -555,7 +555,7 @@ await run([
           peers: { ext: { events: { type: 'EXT' } } }
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         type SvcShape = { data: { n: number } }
         export const svc = net<SvcShape, never, { FETCH: SvcAsks['FETCH'] }>()({
           data: { n: 0 },
@@ -605,7 +605,7 @@ await run([
       const graphs = graphsIn(`
         type BackendNet = { here: {}; peers: { notes: { events: { type: 'NOTIFIED' } }; gone: { events: { type: 'X' } } }; views: {} }
         type WindowNet = { here: {}; peers: { notes: { events: { type: 'SAVE' } } }; views: {} }
-        export const backend = stateIn<BackendNet>()<{ data: { n: number } }, { type: 'SAVE' } | { type: 'GO' }>()({
+        export const backend = defineNet<BackendNet>().state<{ data: { n: number } }, { type: 'SAVE' } | { type: 'GO' }>()({
           data: { n: 0 },
           on: {
             SAVE: (_, { data }) => ({ data: { n: data.n + 1 } }),
@@ -615,7 +615,7 @@ await run([
             },
           },
         })
-        export const window = stateIn<WindowNet>()<{ states: { idle: {}; orphan: {} } }, { type: 'NOTIFIED' } | { type: 'CLICK' }>()({
+        export const window = defineNet<WindowNet>().state<{ states: { idle: {}; orphan: {} } }, { type: 'NOTIFIED' } | { type: 'CLICK' }>()({
           initial: 'idle',
           on: { CLICK: (_, { tell }) => { tell({ peer: 'notes' }, { type: 'SAVE' }) } },
           states: { idle: {}, orphan: { on: { NOTIFIED: () => {} } } },
@@ -649,7 +649,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const alpha = net<{ states: { on: {}; dead: {} } }, never, Net['here']['alpha']['asks']>()({
           initial: 'on',
           states: { on: {}, dead: {} },
@@ -707,7 +707,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const svc = net<{}, never, SvcAsks>()({
           answers: { SAVE: () => 'ok', ORPHAN: () => 'never' },
         })
@@ -760,7 +760,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const panel = net<{}, { type: 'GO' }>()({
           on: {
             GO: (_, { tell }) => {
@@ -794,7 +794,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const z = net<{}, never, Net['here']['z']['asks']>()({
           answers: (answer) => ({
             A: answer({
@@ -825,7 +825,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const one = net<{ data: { n: number } }>()({ data: { n: 0 } })
       `)
       const sameTitleGraphs = [dupGraphs[0]!, dupGraphs[0]!]
@@ -843,7 +843,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const svc = net<{}, never, Net['here']['svc']['asks']>()({
           answers: { PING: () => 'pong' },
         })
@@ -874,7 +874,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const svc = net<{}, never, Asks>()({ answers: { DO: () => 'ok' } })
         export const partial = net<{ data: { msg: string } }>()({
           data: { msg: '' },
@@ -915,7 +915,7 @@ await run([
       // 1. `--unused`: skips started child by actual title (not slot key), marks parent `on` via child `report()`, and self `on` via `raise()`.
       const unusedFixGraphs = graphsIn(`
         type Net = { here: {}; peers: {}; views: {} }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const draftEditor = net<
           { data: { n: number }; reports: { type: 'CHILD_DONE' } },
           { type: 'EDIT' }
@@ -959,7 +959,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const svc = net<{}, never, Asks>()({ answers: { DO: () => 'ok' } })
         export const fpPreNested = net<{ data: { flag: boolean } }>()({
           data: { flag: true },
@@ -1058,7 +1058,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const target = net<{}, { type: 'A' } | { type: 'B' }>()({
           on: { A: () => {}, B: () => {} },
         })
@@ -1080,7 +1080,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const host = net<{ states: { live: {}; dead: {} } }, { type: 'PING' }>()({
           initial: 'live',
           states: {
@@ -1109,7 +1109,7 @@ await run([
           peers: {}
           views: {}
         }
-        const net = stateIn<Net>()
+        const net = defineNet<Net>().state
         export const z = net<{}, never, Net['here']['z']['asks']>()({
           answers: (answer) => ({
             A: answer({

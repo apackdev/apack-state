@@ -38,9 +38,11 @@ const lineOf = (source: string, text: string): number => {
  */
 const HANDED = `
 import { makeSave, extra, held, type Held } from './made.ts'
-type Net = { here: {}; peers: {}; views: {} }
+type Net = { here: { box: { events: { type: 'PING' } } }; peers: {}; views: {} }
 type Ev = { type: 'SAVE'; title: string } | { type: 'PING' }
-const state_ = stateIn<Net>()
+const net = defineNet<Net>()
+const state_ = net.state
+const { define } = net
 function makeCounter(n: number) {
   return state<{ data: { n: number } }>()({ data: { n } })
 }
@@ -51,6 +53,8 @@ const local = () => {
 export const injected = state_<{}, Ev>()({
   on: { ...extra, SAVE: makeSave({ persist: (title: string) => title.length }) },
 })
+export const viaDefine = net.define('box')()({ on: { PING: () => {} } })
+export const viaDestructured = define('box')()({ on: { PING: () => {} } })
 export const named = state<Held, { type: 'GO' }>()(held)
 export const parent = state<{ states: { a: {} } }>()({
   initial: 'a',
@@ -97,6 +101,8 @@ run([
         deepStrictEqual(found.map(at), [
           column(lineOf(source, 'return state<'), 'state<'),
           column(lineOf(source, 'export const injected'), 'state_<'),
+          column(lineOf(source, 'export const viaDefine'), 'net.define('),
+          column(lineOf(source, 'export const viaDestructured'), 'define('),
           column(lineOf(source, 'export const named'), 'state<'),
           column(lineOf(source, 'export const parent'), 'state<'),
           column(lineOf(source, 'kid: start'), 'state<'),
@@ -105,7 +111,7 @@ run([
         // What makes each is the call found, handed its definition.
         const handed = found.map((each) => (each.call as TS.CallExpression).arguments.map((arg) => arg.getText()))
         ok(handed[1]![0]!.includes('makeSave({ persist'), handed[1]![0])
-        deepStrictEqual(handed[2], ['held'])
+        deepStrictEqual(handed[4], ['held'])
       })
     },
   ],
@@ -224,8 +230,7 @@ export const second = state<{ data: { m: number } }>()({ data: { m: 2 } })
           return { holds: 'handlers', scope: scopeAt(fn) ?? fail(key, fn), options: groupsOf(options) }
         }
         if (index.getCallSignatures().length) {
-          const at = scopeAt(index)
-          return at === undefined ? { holds: 'checks' } : { holds: 'handlers', scope: at }
+          return { holds: 'handlers', scope: scopeAt(index) ?? fail(key, type) }
         }
         return { holds: 'entries', options: groupsOf(index) }
       }
@@ -239,7 +244,10 @@ export const second = state<{ data: { m: number } }>()({ data: { m: 2 } })
         return { holds: handed[at]!.getProperty('signal') ? 'outside' : 'step', scope: at }
       }
       const typed = declared('Typed', forms)
-      const fromDoor = typed.getProperties().filter((key) => !def.getProperty(key.name))
+      const refusedSymbol = declared('Refused', forms).symbol
+      const isRefused = (type: TS.Type): boolean =>
+        refusedSymbol !== undefined && (type.symbol === refusedSymbol || type.aliasSymbol === refusedSymbol)
+      const fromDoor = typed.getProperties().filter((key) => !def.getProperty(key.name) && !isRefused(typeOf(key)))
       ok(fromDoor.length, 'the door takes keys the contract has not')
       const derived = Object.fromEntries([
         ...def.getProperties().map((key) => [key.name, holdsOf(key.name, typeOf(key))] as const),

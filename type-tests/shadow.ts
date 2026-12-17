@@ -2,7 +2,7 @@
 // refusal names it. Each refusal is under the `@ts-expect-error` that fails the build if it compiles. Nothing here
 // runs.
 import { given } from '../contract/index.ts'
-import { state, stateIn } from '../door/index.ts'
+import { state, defineNet } from '../door/index.ts'
 import type { Refused, Unshadowed } from '../door/shadow.ts'
 
 type Direct = { data: { error: string | null }; states: { a: { data: { error: string } }; b: {} } }
@@ -70,7 +70,7 @@ export const shadowed = [
       b: {},
     },
   }),
-  stateIn<{ here: {}; peers: {}; views: {} }>()<Direct>()({
+  defineNet<{ here: {}; peers: {}; views: {} }>().state<Direct>()({
     data: { error: null },
     initial: 'b',
     states: {

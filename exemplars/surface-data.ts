@@ -7,7 +7,7 @@
 // reports while it is worked out reaches `progress`. The surface tells the brain it opened by its name, as it would
 // tell a state of the window it runs in.
 import type { Kernel } from '../contract/index.ts'
-import { stateIn } from '../door/index.ts'
+import { defineNet } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
 import { host } from './host.ts'
 
@@ -25,10 +25,11 @@ type Brain = {
 }
 type Surface = { events: { type: 'SHOW'; surfaceId: string } }
 type Net = { here: { brain: Brain; notes: Surface }; peers: Record<never, never>; views: Record<never, never> }
+const net = defineNet<Net>()
 
 type BrainShape = { data: { opened: readonly string[] } }
 export const brain = (rows: (surfaceId: string) => Promise<Rows | undefined>) =>
-  stateIn<Net>()<BrainShape, Brain['events'], Brain['asks']>()({
+  net.define('brain')<BrainShape>()({
     data: { opened: [] },
     on: {
       SURFACE_OPENED: ({ surfaceId }) => ({
@@ -54,7 +55,7 @@ export const brain = (rows: (surfaceId: string) => Promise<Rows | undefined>) =>
 type NotesShape = {
   data: { surfaceId: string; rows: Rows; read: number; refused: string | null }
 }
-export const notes = stateIn<Net>()<NotesShape, Surface['events']>()({
+export const notes = net.define('notes')<NotesShape>()({
   data: { surfaceId: 'notes', rows: [], read: 0, refused: null },
   entered: ({ tell, data }) => void tell('brain', { type: 'SURFACE_OPENED', surfaceId: data.surfaceId }),
   on: { SHOW: ({ surfaceId }) => ({ data: { surfaceId } }) },
@@ -72,6 +73,8 @@ export const notes = stateIn<Net>()<NotesShape, Surface['events']>()({
 })
 
 export const run = async (kernel: Kernel): Promise<void> => {
+  ok(Object.isFrozen(net), 'defineNet returns a frozen net')
+  ok(Object.isFrozen(net.peers), 'defineNet returns a frozen peer list')
   const stored = new Map<string, Rows>([
     ['notes', [{ id: 'n1', title: 'first' }]],
     [

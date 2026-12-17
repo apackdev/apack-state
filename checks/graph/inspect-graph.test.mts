@@ -36,7 +36,7 @@ const named = (graph: StateGraph, entry: StepLog['handled'][number], input: Inpu
   switch (entry.kind) {
     case 'event':
       return entry.name
-    case 'setup':
+    case 'entered':
       return 'entered'
     case 'ask':
       return `${entry.name} (answering)`
@@ -96,14 +96,14 @@ const movesOf = (
         let inside: StepLog['handled'][number][] = []
         for (const entry of output.step.handled) {
           if (entry.ref !== ref) continue
-          if (entry.kind === 'setup') inside.push(entry)
+          if (entry.kind === 'entered') inside.push(entry)
           else {
             inOrder.push(...(entry.kind === 'start' ? [] : [entry]), ...inside)
             inside = []
           }
         }
         for (const entry of inOrder) {
-          if (entry.kind === 'setup') {
+          if (entry.kind === 'entered') {
             const to = entry.name
             if (from !== undefined) for (const on of since) made[ref]!.push({ from, on, to })
             from = to
@@ -155,9 +155,9 @@ run([
       system.send('drafting', { type: 'EDIT' })
       await system.ask('shifting', 'SHIFT', {})
       await system.ask('shifting', 'LATER', {})
-      await system.ask('awaiting', 'AWAIT', {})
-      await system.ask('awaiting', 'FAIL', {})
-      await system.ask('awaiting', 'CHAIN', {})
+      await system.ask('settling', 'OK', {})
+      await system.ask('settling', 'FAIL', {})
+      await system.ask('settling', 'EARLY', {})
       await system.settled()
       system.advance(100)
       await system.settled()
@@ -195,10 +195,10 @@ run([
         { from: 'idle', on: 'SHIFT (answering)', to: 'shifted' },
         { from: 'shifted', on: 'LATER (answering)', to: 'later' },
       ])
-      deepStrictEqual(made['awaiting'], [
-        { from: 'idle', on: 'AWAIT (answering)', to: 'got' },
+      deepStrictEqual(made['settling'], [
+        { from: 'idle', on: 'OK (answering)', to: 'got' },
         { from: 'got', on: 'FAIL (answering)', to: 'lost' },
-        { from: 'lost', on: 'CHAIN (answering)', to: 'again' },
+        { from: 'lost', on: 'EARLY (answering)', to: 'early' },
       ])
     },
   ],

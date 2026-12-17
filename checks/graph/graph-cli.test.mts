@@ -928,9 +928,9 @@ export const untrusted = state<Shape, { type: 'GO' }>()({
         const idx = JSON.stringify(door)
         writeFileSync(
           aFile,
-          `import { stateIn } from ${idx}\n` +
+          `import { defineNet } from ${idx}\n` +
             `type Net = { here: { b: { events: { type: 'PING' }; asks: {} } }; peers: {}; views: {} }\n` +
-            `const s = stateIn<Net>((n) => n)\n` +
+            `const s = defineNet<Net>({ resolve: (n) => n }).state\n` +
             `export const a = s<{ states: { on: {} } }, { type: 'GO' }>()({\n` +
             `  initial: 'on', states: { on: { on: { GO: (_, { tell }) => { tell('b', { type: 'PING' }) } } } },\n` +
             `})\n`,

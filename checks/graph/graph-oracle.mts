@@ -907,13 +907,13 @@ export const write = (program: Program, index: string): string => {
   const net = calls?.ask
     ? `\ntype Net = { here: { svc: { events: never; asks: { PING: { args: {}; answer: string } } } }; peers: {}; views: {} }`
     : ''
-  return `import { ${calls?.ask ? 'stateIn' : 'state'} } from '${index}'
+  return `import { ${calls?.ask ? 'defineNet' : 'state'} } from '${index}'
 import type { Scope as Scoped } from '${index}'
 type S = { data: { k: 'x' | 'y'; f: boolean }; arms: { u: 'single'; v: 'single' }${declared}; states: { a: {}; b: {}; c: {} } }
 type E = { type: 'GO' }${net}
 type Scope = Scoped<S, '', E, never> | Scoped<S, 'a', E, never>
 ${w.top.map(statement).join('\n')}
-export const g = ${calls?.ask ? 'stateIn<Net>()' : 'state'}<S, E>()({
+export const g = ${calls?.ask ? 'defineNet<Net>().state' : 'state'}<S, E>()({
   ${first}${fields.join(',\n  ')},
 })
 `

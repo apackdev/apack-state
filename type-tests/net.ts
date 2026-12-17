@@ -1,6 +1,6 @@
 // What a state that says what it can reach may tell, ask and follow, and what it is refused, each refusal under
 // the `@ts-expect-error` that fails the build if it compiles. Nothing here runs.
-import { state, stateIn, type Started, type Work } from '../door/index.ts'
+import { state, defineNet, type Started, type Work } from '../door/index.ts'
 
 type Pack = {
   here: {
@@ -22,7 +22,7 @@ type Pack = {
 type S = { data: { n: number; rows: readonly string[] } }
 type E = { type: 'GO' }
 const peers = { window: true, other: true, backend: true } as const
-const define = stateIn<Pack>({ resolve: (name) => `pack/${name}`, peers })<S, E>()
+const define = defineNet<Pack>({ resolve: (name) => `pack/${name}`, peers }).state<S, E>()
 const data = { n: 0, rows: [] } as const
 
 // holds: handler.net-checked
@@ -182,7 +182,7 @@ type Both = {
 }
 // holds: handler.net-checked
 export const either = [
-  stateIn<Both>()<S, E>()({
+  defineNet<Both>().state<S, E>()({
     data,
     loads: (load) => ({
       count: load({
@@ -212,7 +212,7 @@ export const sized = [
     // @ts-expect-error work of a smaller net is not work of this one
     loads: (load) => ({ count: load({ work: small, done: () => {} }) }),
   }),
-  stateIn<Small>()<S, E>()({
+  defineNet<Small>().state<S, E>()({
     data,
     // @ts-expect-error work of a larger net is not work of this one
     loads: (load) => ({ count: load({ work: whole, done: () => {} }) }),
@@ -223,7 +223,7 @@ export const sized = [
 // An address `child` gave may be kept, and told from a later handler
 type Keeps = { data: { kid: Started | null } }
 export const kept = [
-  stateIn<Pack>({ peers })<Keeps, { type: 'KEEP' } | { type: 'TELL' }>()({
+  defineNet<Pack>({ peers }).state<Keeps, { type: 'KEEP' } | { type: 'TELL' }>()({
     data: { kid: null },
     on: {
       KEEP: (_event, { child }) => ({ data: { kid: child('kid') } }),
@@ -235,7 +235,7 @@ export const kept = [
 ]
 
 // What a started state refuses as is read by its kind, which its address does not say
-export const refusedByAStarted = stateIn<Pack>({ peers })<Keeps, { type: 'KEEP' }>()({
+export const refusedByAStarted = defineNet<Pack>({ peers }).state<Keeps, { type: 'KEEP' }>()({
   data: { kid: null },
   loads: (load) => ({
     read: load({
@@ -283,7 +283,7 @@ type Filed = {
 type FileAsks = Filed['here']['files']['asks']
 // holds: answer.refusals-typed
 export const refusing = [
-  stateIn<Filed>()<{ data: { n: number } }, never, FileAsks>()({
+  defineNet<Filed>().state<{ data: { n: number } }, never, FileAsks>()({
     data: { n: 0 },
     answers: {
       READ: (args, { refuse }) => {
@@ -348,7 +348,7 @@ export const refusing = [
 type Bare = { here: { logs: { events: { type: 'LINE'; line: string } } }; views: {} }
 // holds: handler.net-checked
 export const bare = [
-  stateIn<Bare>()<S, E>()({
+  defineNet<Bare>().state<S, E>()({
     data,
     on: {
       GO: (_event, { tell }) => {
@@ -368,7 +368,7 @@ type Alone = {
 }
 // holds: handler.net-checked
 export const alone = [
-  stateIn<Alone>()<S, E>()({
+  defineNet<Alone>().state<S, E>()({
     data,
     on: {
       GO: (_event, { tell }) => {
@@ -392,7 +392,7 @@ type Optional = {
 }
 // holds: handler.net-checked
 export const optional = [
-  stateIn<Optional>({ peers: { window: true, backend: true } })<S, E>()({
+  defineNet<Optional>({ peers: { window: true, backend: true } }).state<S, E>()({
     data,
     on: {
       GO: (_event, { tell }) => {
@@ -418,9 +418,9 @@ export const optional = [
 // holds: handler.net-checked
 export const listsEachPeer = (): void => {
   // @ts-expect-error what the definition says it can reach lists each peer it declares
-  void stateIn<Optional>({ peers: { window: true } })
+  void defineNet<Optional>({ peers: { window: true } }).state
   // @ts-expect-error and is given wherever the net declares a peer, written optional or not
-  void stateIn<Optional>()
+  void defineNet<Optional>().state
 }
 
 // What an answer's work asks is held to the net as what a read's work asks is
@@ -430,7 +430,7 @@ type Bus = {
   peers: Record<never, never>
   views: Record<never, never>
 }
-const bus = stateIn<Bus>()<S, E, Stops>()
+const bus = defineNet<Bus>().state<S, E, Stops>()
 // holds: handler.net-checked
 export const answering = [
   bus({

@@ -1,9 +1,39 @@
 // What a configuration keeps, held to what is live.
-import { awaits, define, type Output } from '../contract/index.ts'
+import { define, type Output } from '../contract/index.ts'
 import { bench, of, only, type Case } from './bench.ts'
 import { equal, ok } from './expect.ts'
 
 export const kept: readonly Case[] = [
+  // holds: step.keeps-what-is-live
+  {
+    name: 'size skips a revoked proxy and keeps counting the rest of the configuration',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const { proxy, revoke } = Proxy.revocable({ n: 1 }, {})
+      b.start('s', define({ data: { proxy, sibling: { x: 1 } } }))
+      ok(b.read('s') !== undefined, 'the state started with the proxy')
+      const before = kernel.size(b.config)
+      revoke()
+      equal(kernel.size(b.config), before - 1, 'only the unreadable field is lost')
+
+      let skip = false
+      const partial = new Proxy(
+        { blocked: 1, readable: { x: 1, y: 2 } },
+        {
+          getOwnPropertyDescriptor(target, key) {
+            if (skip && key === 'blocked') throw new Error('unreadable')
+            return Reflect.getOwnPropertyDescriptor(target, key)
+          },
+        },
+      )
+      const other = bench(kernel)
+      other.start('other', define({ data: { partial } }))
+      const full = kernel.size(other.config)
+      skip = true
+      equal(kernel.size(other.config), full - 1, 'a throwing descriptor leaves its readable siblings counted')
+    },
+  },
+
   // holds: step.keeps-what-is-live
   {
     name: 'a state entered and left again and again keeps no more, once left, than after it was left once',
@@ -15,8 +45,7 @@ export const kept: readonly Case[] = [
         states: {
           idle: { on: { GO: () => ({ at: 'busy' }) } },
           busy: {
-            setup: ({ onExit, arm }) => {
-              onExit(() => {})
+            setup: ({ arm }) => {
               arm('t')
             },
             arms: { t: { after: 10, expired: () => {} } },
@@ -24,8 +53,11 @@ export const kept: readonly Case[] = [
             run: { work: () => 0 },
             holds: { h: { acquire: () => {}, release: () => {} } },
             postpones: ['LATER'],
-            on: { MORE: (_event, { onExit }) => onExit(() => {}), LEAVE: () => ({ at: 'idle' }) },
-            answers: { Q: () => awaits(() => 1) },
+            on: { LEAVE: () => ({ at: 'idle' }) },
+            answers: {
+              Q: { work: () => 1, done: () => 1 },
+              F: (_args, { forward }) => forward('other'),
+            },
           },
         },
       })
@@ -34,12 +66,11 @@ export const kept: readonly Case[] = [
       const size = (): number => kernel.size(b.config)
       const idle = size()
       let busy = 0
-      /** Enters, gives onExit twice, keeps an event, is asked, holds, and leaves, with what it left settled. */
+      /** Enters, keeps an event, is asked (two-phase and forwarded), holds, and leaves, with what it left settled. */
       const cycle = (): void => {
         const entered = [...b.event('s', 'GO')]
-        b.event('s', 'MORE')
         b.event('s', 'LATER')
-        entered.push(...b.ask('s', 'Q', 'q'))
+        entered.push(...b.ask('s', 'Q', 'q'), ...b.ask('s', 'F', 'f'))
         const hold = only(entered, 'acquire').hold
         b.step({ kind: 'acquired', hold, outcome: { ok: true } })
         busy = size()
@@ -67,20 +98,15 @@ export const kept: readonly Case[] = [
         b.start('s', define({ data }))
         return kernel.size(b.config)
       }
-      class Point {
-        readonly x = 1
-        readonly y = 2
-      }
       const shared = { x: 1, y: 2 }
       equal(
         [
           keeping({ list: [1, 2, 3] }) - keeping({ list: [1, 2] }),
           keeping({ list: [] }) - keeping({ list: {} }),
-          keeping({ point: new Point() }) - keeping({ point: null }),
           keeping({ a: shared, b: shared }) - keeping({ a: shared, b: null }),
         ],
-        [1, 0, 0, 0],
-        'one more place keeps one more, a list keeps nothing but its places, what is not plain counts nothing, and what is held twice is counted once',
+        [1, 0, 0],
+        'one more place keeps one more, a list keeps nothing but its places, and what is held twice is counted once',
       )
     },
   },

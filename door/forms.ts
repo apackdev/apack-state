@@ -1,16 +1,14 @@
 // The forms the door takes that the contract does not have, each written out as the forms it does have. What a
 // kernel is handed is a definition of the contract and nothing else: a kernel never learns that a change was a
-// draft, that a hold was an `effect` or that a read was an ask.
+// draft, that a hold was written as a short function or that a read was an ask.
 //
 //   `{ data: (draft) => ... }`   the fields the edit changed, on every handler's change
-//   `effect: (scope) => ...`     a hold, acquired once the entering step has left and released as the state is left,
-//                                and the handler of what it tells and reports through its state
+//   `hold((data, scope) => ...)` a contract hold whose release runs the cleanup returned by acquire
 //   `entered: (scope) => ...`    a `setup`, whose change may be a draft's edit
-//   `defer(fn)` in work          what runs when the work ends or is dropped
+//   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import {
   answered,
-  type AnyEvent,
   type Data,
   type Def,
   isAnswered,
@@ -26,18 +24,170 @@ import { edited } from './draft.ts'
 type Table = Readonly<Record<string, unknown>>
 type Fn = (...given: unknown[]) => unknown
 
-/** The name of the hold an `effect` is. A hold of that name is the door's to declare. */
-export const EFFECT = '@apackdev/state/effect'
-/**
- * The type of the event an effect of the state at `path` tells or reports with, handled by its state. An event of that
- * type is the door's to handle.
- */
-export const effectSends = (path: string): string => `@apackdev/state/effect ${path}`
+type Inspected =
+  | { readonly kind: 'value'; readonly value: unknown }
+  | { readonly kind: 'then'; readonly target: unknown; readonly fn: Fn }
+  | { readonly kind: 'threw'; readonly error: unknown }
 
-const isThenable = (value: unknown): value is PromiseLike<unknown> =>
-  (typeof value === 'object' || typeof value === 'function') &&
-  value !== null &&
-  typeof (value as { readonly then?: unknown }).then === 'function'
+const inspectThenable = (value: unknown): Inspected => {
+  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+    return { kind: 'value', value }
+  }
+  let fn: unknown
+  try {
+    fn = (value as { readonly then?: unknown }).then
+  } catch (error) {
+    return { kind: 'threw', error }
+  }
+  return typeof fn === 'function' ? { kind: 'then', target: value, fn: fn as Fn } : { kind: 'value', value }
+}
+
+/** Assimilates a Promises/A+ thenable (once-semantics, cycle detection, recursive unwrapping, catching throws from `.then`). */
+const adopt = (
+  target: unknown,
+  thenFn: Fn,
+  onFulfilled: (value: unknown) => void,
+  onRejected: (error: unknown) => void,
+  seen: Set<unknown> = new Set([target]),
+): void => {
+  // Follow synchronous resolutions in this loop. A later resolution resumes on its own stack.
+  let current: Extract<Inspected, { kind: 'then' }> = { kind: 'then', target, fn: thenFn }
+  for (;;) {
+    let calling = true
+    let done = false
+    let pending: typeof current | undefined
+    const resolve = (value: unknown): void => {
+      if (done) return
+      done = true
+      if (seen.has(value)) return onRejected(new TypeError('Chaining cycle detected'))
+      const next = inspectThenable(value)
+      if (next.kind === 'threw') return onRejected(next.error)
+      if (next.kind === 'value') return onFulfilled(next.value)
+      seen.add(next.target)
+      if (calling) pending = next
+      else adopt(next.target, next.fn, onFulfilled, onRejected, seen)
+    }
+    const reject = (error: unknown): void => {
+      if (done) return
+      done = true
+      onRejected(error)
+    }
+    try {
+      current.fn.call(current.target, resolve, reject)
+    } catch (error) {
+      reject(error)
+    }
+    calling = false
+    if (pending === undefined) return
+    current = pending
+  }
+}
+
+interface Chainable<T> extends PromiseLike<T> {
+  then<R1 = T, R2 = never>(
+    onfulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+    onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+  ): Chainable<R1 | R2>
+  catch<R = never>(onrejected?: ((reason: unknown) => R | PromiseLike<R>) | null): Chainable<T | R>
+}
+
+interface DeferredBox<T> {
+  readonly thenable: Chainable<T>
+  readonly resolve: (value: T | PromiseLike<T>) => void
+  readonly reject: (error: unknown) => void
+}
+
+/** A `Promise`-free, chainable Promises/A+ deferred so `door/` stays free of the `Promise` global. */
+const deferredBox = <T>(): DeferredBox<T> => {
+  type State =
+    | { readonly kind: 'pending' }
+    | { readonly kind: 'fulfilled'; readonly value: T }
+    | { readonly kind: 'rejected'; readonly error: unknown }
+  let state: State = { kind: 'pending' }
+  let settled = false
+  const waiters: (() => void)[] = []
+  const flush = (): void => {
+    while (waiters.length > 0) waiters.shift()!()
+  }
+  const fulfill = (value: T): void => {
+    state = { kind: 'fulfilled', value }
+    flush()
+  }
+  const fail = (error: unknown): void => {
+    state = { kind: 'rejected', error }
+    flush()
+  }
+  const resolve = (value: T | PromiseLike<T>): void => {
+    if (settled) return
+    settled = true
+    if (value === thenable) {
+      fail(new TypeError('Chaining cycle detected'))
+      return
+    }
+    const inspected = inspectThenable(value)
+    if (inspected.kind === 'threw') {
+      fail(inspected.error)
+      return
+    }
+    if (inspected.kind === 'then') {
+      adopt(
+        inspected.target,
+        inspected.fn,
+        (inner) => fulfill(inner as T),
+        (error) => fail(error),
+        new Set<unknown>([thenable, inspected.target]),
+      )
+      return
+    }
+    fulfill(inspected.value as T)
+  }
+  const reject = (error: unknown): void => {
+    if (settled) return
+    settled = true
+    fail(error)
+  }
+  const thenable: Chainable<T> = {
+    // oxlint-disable-next-line unicorn/no-thenable -- intentional Promise-free Promises/A+ thenable
+    then<R1 = T, R2 = never>(
+      onfulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+      onrejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+    ): Chainable<R1 | R2> {
+      const next = deferredBox<R1 | R2>()
+      const deliver = (): void => {
+        if (state.kind === 'fulfilled') {
+          if (typeof onfulfilled !== 'function') {
+            next.resolve(state.value as unknown as R1)
+            return
+          }
+          try {
+            next.resolve(onfulfilled(state.value))
+          } catch (error) {
+            next.reject(error)
+          }
+          return
+        }
+        if (state.kind === 'rejected') {
+          if (typeof onrejected !== 'function') {
+            next.reject(state.error)
+            return
+          }
+          try {
+            next.resolve(onrejected(state.error))
+          } catch (error) {
+            next.reject(error)
+          }
+        }
+      }
+      if (state.kind === 'pending') waiters.push(deliver)
+      else deliver()
+      return next.thenable
+    },
+    catch<R = never>(onrejected?: ((reason: unknown) => R | PromiseLike<R>) | null): Chainable<T | R> {
+      return thenable.then(undefined, onrejected)
+    },
+  }
+  return { thenable, resolve, reject }
+}
 
 /** The fields the states on `path` declare, read from the definition at `root`. */
 const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
@@ -87,37 +237,206 @@ const step = (fn: unknown, at: number, root: Def, settle = settleNext): unknown 
   }
 }
 
+interface Threw {
+  readonly threw: true
+  readonly error: unknown
+}
+
+type RunResult =
+  | { readonly kind: 'sync'; readonly threw: Threw | undefined }
+  | { readonly kind: 'async'; readonly thenable: Chainable<Threw | undefined> }
+
 /**
- * A list of cleanups, run last first, once. One that throws does not keep the rest from running, and the first that
- * threw is thrown once all have run.
+ * A list of cleanups, run one after another, last first, once. Each cleanup is awaited before the next begins.
+ * One that throws or rejects does not keep the rest from running, and the first failure is returned once all have
+ * settled (never as an unhandled rejection).
  */
-const cleanups = (): {
+const cleanups = (
+  onLateError: (error: unknown) => void,
+): {
   readonly add: (fn: unknown) => () => void
-  readonly run: () => { readonly threw: true; readonly error: unknown } | undefined
+  readonly run: () => RunResult
+  readonly wait: () => Chainable<void> | undefined
 } => {
   const list: (() => unknown)[] = []
   let ran = false
-  const run = (): { readonly threw: true; readonly error: unknown } | undefined => {
-    if (ran) return undefined
-    ran = true
-    let first: { readonly threw: true; readonly error: unknown } | undefined
-    for (let fn = list.pop(); fn !== undefined; fn = list.pop()) {
-      try {
-        fn()
-      } catch (error) {
-        first ??= { threw: true, error }
+  let draining = false
+  let pending: Chainable<void> | undefined
+
+  const drainAsync = (
+    firstTarget: unknown,
+    firstThen: Fn,
+    initial: Threw | undefined,
+  ): Chainable<Threw | undefined> => {
+    const box = deferredBox<Threw | undefined>()
+    let first = initial
+    draining = true
+    let waiting = false
+    const advance = (): void => {
+      if (waiting) return
+      for (;;) {
+        const fn = list.pop()
+        if (fn === undefined) {
+          draining = false
+          box.resolve(first)
+          return
+        }
+        let result: unknown
+        try {
+          result = fn()
+        } catch (error) {
+          first ??= { threw: true, error }
+          continue
+        }
+        const inspected = inspectThenable(result)
+        if (inspected.kind === 'threw') {
+          first ??= { threw: true, error: inspected.error }
+          continue
+        }
+        if (inspected.kind === 'then') {
+          waiting = true
+          let syncDone = false
+          let syncResumed = false
+          adopt(
+            inspected.target,
+            inspected.fn,
+            () => {
+              waiting = false
+              if (syncDone) advance()
+              else syncResumed = true
+            },
+            (error) => {
+              first ??= { threw: true, error }
+              waiting = false
+              if (syncDone) advance()
+              else syncResumed = true
+            },
+          )
+          syncDone = true
+          if (syncResumed) continue
+          return
+        }
       }
     }
-    return first
+    waiting = true
+    let syncDone = false
+    let syncResumed = false
+    adopt(
+      firstTarget,
+      firstThen,
+      () => {
+        waiting = false
+        if (syncDone) advance()
+        else syncResumed = true
+      },
+      (error) => {
+        first ??= { threw: true, error }
+        waiting = false
+        if (syncDone) advance()
+        else syncResumed = true
+      },
+    )
+    syncDone = true
+    if (syncResumed) advance()
+    return box.thenable
   }
+
+  const run = (): RunResult => {
+    if (ran) return { kind: 'sync', threw: undefined }
+    ran = true
+    if (list.length === 0) return { kind: 'sync', threw: undefined }
+    // Reserve `pending` before running any cleanup so re-entrant work settlement during the initial sync pass
+    // (or during `drainAsync`'s synchronous `adopt`) waits until the entire drain finishes.
+    const gate = deferredBox<void>()
+    pending = gate.thenable
+    let first: Threw | undefined
+    draining = true
+    for (let fn = list.pop(); fn !== undefined; fn = list.pop()) {
+      let result: unknown
+      try {
+        result = fn()
+      } catch (error) {
+        first ??= { threw: true, error }
+        continue
+      }
+      const inspected = inspectThenable(result)
+      if (inspected.kind === 'threw') {
+        first ??= { threw: true, error: inspected.error }
+        continue
+      }
+      if (inspected.kind === 'then') {
+        const p = drainAsync(inspected.target, inspected.fn, first)
+        p.then(
+          () => gate.resolve(undefined),
+          () => gate.resolve(undefined),
+        )
+        return { kind: 'async', thenable: p }
+      }
+    }
+    draining = false
+    if (pending === gate.thenable) pending = undefined
+    gate.resolve(undefined)
+    return { kind: 'sync', threw: first }
+  }
+
   return {
     add: (fn) => {
       if (typeof fn !== 'function') throw new TypeError('what is deferred is a function, to run as it is let go')
       const one = (): unknown => (fn as () => unknown)()
-      // One added once all have run runs at once, as it would have had it been added before
+      // One added while cleanups are draining joins the active LIFO pass
+      if (draining) {
+        list.push(one)
+        return () => {
+          const at = list.indexOf(one)
+          if (at >= 0) list.splice(at, 1)
+        }
+      }
+      // One added once all have run runs at once, chained sequentially after any prior pending cleanup.
+      // Reserve `slot` and update `pending` BEFORE invoking `prev.then` / `runOne` so a nested `defer`
+      // registered synchronously inside `one` chains AFTER `slot` and can never be clobbered.
       if (ran) {
-        one()
-        return () => {}
+        const slot = deferredBox<void>()
+        const prev = pending
+        pending = slot.thenable
+        let cancelled = false
+        const runOne = (): void => {
+          if (cancelled) {
+            slot.resolve(undefined)
+            return
+          }
+          let result: unknown
+          try {
+            result = one()
+          } catch (error) {
+            onLateError(error)
+            slot.resolve(undefined)
+            return
+          }
+          const inspected = inspectThenable(result)
+          if (inspected.kind === 'threw') {
+            onLateError(inspected.error)
+            slot.resolve(undefined)
+            return
+          }
+          if (inspected.kind === 'then') {
+            adopt(
+              inspected.target,
+              inspected.fn,
+              () => slot.resolve(undefined),
+              (error) => {
+                onLateError(error)
+                slot.resolve(undefined)
+              },
+            )
+            return
+          }
+          slot.resolve(undefined)
+        }
+        if (prev !== undefined) prev.then(runOne)
+        else runOne()
+        return () => {
+          cancelled = true
+        }
       }
       list.push(one)
       return () => {
@@ -126,6 +445,7 @@ const cleanups = (): {
       }
     },
     run,
+    wait: () => pending,
   }
 }
 
@@ -136,106 +456,209 @@ const onAbort = (signal: Signal, then: () => void): void => {
 }
 
 /**
- * Work, given `defer`: what it defers runs, last first, when the work ends or is dropped, whichever is first. A
- * cleanup that throws fails the work, once all have run. Nothing hears how dropped work ends, so one that throws as
- * the work is dropped is reported as a defect instead.
+ * Work, given `defer`: what it defers runs one after another, last first, each awaited before the next, when the
+ * work ends or is dropped, whichever is first. A cleanup that throws or rejects fails the work once every other has
+ * settled; one that throws or rejects as the work is dropped is reported as a defect instead, with no unhandled
+ * rejection, and the work settles only once every registered cleanup has settled.
  */
 const deferring = (fn: unknown): unknown => {
   if (typeof fn !== 'function') return fn
   return (input: unknown, scope: WorkScope): unknown => {
-    const deferred = cleanups()
-    onAbort(scope.signal, () => {
-      const threw = deferred.run()
-      if (threw !== undefined) scope.defect(threw.error)
+    const deferred = cleanups((error) => {
+      scope.defect(error)
     })
-    const end = <T>(value: T): T => {
-      const threw = deferred.run()
-      if (threw !== undefined) throw threw.error
-      return value
+    onAbort(scope.signal, () => {
+      const done = deferred.run()
+      if (done.kind === 'async') {
+        done.thenable.then((threw) => {
+          if (threw !== undefined) scope.defect(threw.error)
+        })
+      } else if (done.threw !== undefined) {
+        scope.defect(done.threw.error)
+      }
+    })
+    const settleAll = <T>(then: () => T): T | Chainable<T> => {
+      const p = deferred.wait()
+      if (p === undefined) return then()
+      return p.then(() => (deferred.wait() === p ? then() : settleAll(then)))
+    }
+    const finishOk = <T>(value: T): T | Chainable<T> => {
+      const done = deferred.run()
+      const resolveWith = (threw: Threw | undefined): T => {
+        if (threw !== undefined) {
+          if (scope.signal.aborted) scope.defect(threw.error)
+          throw threw.error
+        }
+        return value
+      }
+      if (done.kind === 'async') {
+        return done.thenable.then((threw) => settleAll(() => resolveWith(threw)))
+      }
+      if (deferred.wait() !== undefined) {
+        return settleAll(() => resolveWith(done.threw))
+      }
+      return resolveWith(done.threw)
+    }
+    const finishErr = (error: unknown): never | Chainable<never> => {
+      const done = deferred.run()
+      const rejectWith = (threw: Threw | undefined): never => {
+        if (threw !== undefined && scope.signal.aborted) scope.defect(threw.error)
+        throw error
+      }
+      if (done.kind === 'async') {
+        return done.thenable.then((threw) => settleAll(() => rejectWith(threw)))
+      }
+      if (deferred.wait() !== undefined) {
+        return settleAll(() => rejectWith(done.threw))
+      }
+      return rejectWith(done.threw)
     }
     let gave: unknown
     try {
       gave = (fn as Fn)(input, { ...scope, defer: deferred.add })
     } catch (error) {
-      deferred.run()
-      throw error
+      return finishErr(error)
     }
-    if (!isThenable(gave)) return end(gave)
-    return gave.then(end, (error: unknown) => {
-      deferred.run()
-      throw error
-    })
+    const inspected = inspectThenable(gave)
+    if (inspected.kind === 'threw') return finishErr(inspected.error)
+    if (inspected.kind === 'value') return finishOk(inspected.value)
+    const box = deferredBox<unknown>()
+    adopt(
+      inspected.target,
+      inspected.fn,
+      (value) => {
+        try {
+          box.resolve(finishOk(value))
+        } catch (error) {
+          box.reject(error)
+        }
+      },
+      (error) => {
+        try {
+          box.resolve(finishErr(error))
+        } catch (err) {
+          box.reject(err)
+        }
+      },
+    )
+    return box.thenable
   }
 }
 
-/** A signal aborted once, by what holds it: an `AbortSignal` wherever there is one. */
-const leaving = (): { readonly signal: Signal; readonly abort: () => void } => {
-  const Controller = (globalThis as { readonly AbortController?: new () => { signal: Signal; abort: () => void } })
-    .AbortController
-  if (Controller !== undefined) {
-    const controller = new Controller()
-    return { signal: controller.signal, abort: () => controller.abort() }
-  }
-  const signal = { aborted: false }
-  return { signal, abort: () => void (signal.aborted = true) }
-}
-
-/** What an effect holds while its state is: the signal it was given, and what undoes what it set up. */
-interface Effecting {
-  readonly left: ReturnType<typeof leaving>
-  readonly held: ReturnType<typeof cleanups>
-}
-
-/** Lets go of an effect: its signal is aborted, then what it set up is undone, last first. */
-const letGo = ({ left, held }: Effecting): { readonly threw: true; readonly error: unknown } | undefined => {
-  left.abort()
-  return held.run()
+type ListenableSignal = Signal & {
+  readonly addEventListener?: (type: 'abort', listener: () => void) => void
+  readonly removeEventListener?: (type: 'abort', listener: () => void) => void
 }
 
 /**
- * An `effect` as the hold it is: acquiring it runs the effect, after the step that enters its state, with the data
- * the state was entered with, ways to raise an event of the state's own and to tell and report through the state, a
- * signal, and two ways to say what to do as it is let go. Releasing it, as the state is left, aborts the signal and runs those, last first, the cleanup the
- * effect gave first of all. An effect that throws is let go at once, and has failed to be acquired.
+ * A short hold's own signal, linked to the host's acquire signal so leaving while acquiring aborts immediately, and
+ * kept alive until `abort()` runs on release, close, or acquire failure — aborting once and never twice.
  */
-const effectHold = (effect: Fn, sends: string): Table => ({
+const holdSignal = (
+  hostSignal: ListenableSignal | undefined,
+): { readonly signal: Signal; readonly abort: () => void } => {
+  const Controller = (globalThis as { readonly AbortController?: new () => { signal: Signal; abort: () => void } })
+    .AbortController
+  let signal: Signal
+  let rawAbort: () => void
+  if (Controller !== undefined) {
+    const controller = new Controller()
+    signal = controller.signal
+    rawAbort = () => controller.abort()
+  } else {
+    const fallback = { aborted: false }
+    signal = fallback
+    rawAbort = () => void (fallback.aborted = true)
+  }
+  let aborted = false
+  let unlisten: (() => void) | undefined
+  const abort = (): void => {
+    if (aborted) return
+    aborted = true
+    const detach = unlisten
+    unlisten = undefined
+    detach?.()
+    rawAbort()
+  }
+  if (hostSignal !== undefined) {
+    if (hostSignal.aborted) {
+      abort()
+    } else if (typeof hostSignal.addEventListener === 'function') {
+      hostSignal.addEventListener('abort', abort)
+      unlisten = () => hostSignal.removeEventListener?.('abort', abort)
+    }
+  }
+  return { signal, abort }
+}
+
+interface ShortHeld {
+  readonly abort: () => void
+  readonly cleanup: (() => unknown) | undefined
+}
+
+/**
+ * A short hold written as a function, turned into the contract `Hold` it is: `args` hands the state's data, `acquire`
+ * runs the function with `(data, { signal, report })` on a signal that lives until the hold is let go and checks that
+ * it gives a cleanup function or nothing, and `release` aborts that signal once before calling the returned cleanup
+ * and returning its result so the host waits on an asynchronous cleanup.
+ */
+const shortHold = (acquire: Fn): Table => ({
   args: (data: Data) => data,
-  acquire: (data: Data, { report }: { readonly report: (e: AnyEvent) => void }): Effecting => {
-    const effecting: Effecting = { left: leaving(), held: cleanups() }
-    const { held } = effecting
-    try {
-      const gave = effect({
-        data,
-        signal: effecting.left.signal,
-        raise: report,
-        tell: (to: unknown, event: AnyEvent) => report({ type: sends, to, event } as AnyEvent),
-        report: (event: AnyEvent) => report({ type: sends, event } as AnyEvent),
-        onExit: (fn: unknown) => void held.add(fn),
-        defer: held.add,
-      })
-      if (gave !== undefined) {
-        if (typeof gave !== 'function') {
-          throw new TypeError('an effect gives what lets go of it, a function, or nothing')
-        }
-        held.add(gave)
+  acquire: (input: unknown, scope: unknown): unknown => {
+    const hostScope = scope as { readonly signal?: ListenableSignal; readonly report: unknown }
+    const own = holdSignal(hostScope.signal)
+    const check = (value: unknown): ShortHeld => {
+      if (value === undefined) return { abort: own.abort, cleanup: undefined }
+      if (typeof value !== 'function') {
+        throw new TypeError('a hold gives what lets go of it, a function, or nothing')
       }
+      return { abort: own.abort, cleanup: value as () => unknown }
+    }
+    let gave: unknown
+    try {
+      gave = acquire(input, { signal: own.signal, report: hostScope.report })
     } catch (error) {
-      letGo(effecting)
+      own.abort()
       throw error
     }
-    return effecting
+    const inspected = inspectThenable(gave)
+    if (inspected.kind === 'threw') {
+      own.abort()
+      throw inspected.error
+    }
+    if (inspected.kind === 'value') {
+      try {
+        return check(inspected.value)
+      } catch (error) {
+        own.abort()
+        throw error
+      }
+    }
+    const box = deferredBox<ShortHeld>()
+    adopt(
+      inspected.target,
+      inspected.fn,
+      (value) => {
+        try {
+          box.resolve(check(value))
+        } catch (error) {
+          own.abort()
+          box.reject(error)
+        }
+      },
+      (error) => {
+        own.abort()
+        box.reject(error)
+      },
+    )
+    return box.thenable
   },
-  release: (effecting: Effecting) => {
-    const threw = letGo(effecting)
-    if (threw !== undefined) throw threw.error
+  release: (held: unknown) => {
+    const { abort, cleanup } = held as ShortHeld
+    abort()
+    return cleanup !== undefined ? cleanup() : undefined
   },
 })
-
-/** What the step that handles what an effect sends is given to send it with. */
-interface EffectSending {
-  readonly tell: (to: unknown, event: AnyEvent) => void
-  readonly report: (event: AnyEvent) => void
-}
 
 /** What the door adds to a state at `path` and the states inside it, under the root `root`. */
 const formsOf = (typed: Table, path: string, root: Def): Table => {
@@ -250,8 +673,14 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
 
   if ('setup' in typed) {
     throw new TypeError(
-      `the state at '${path}' has a setup: what it does as it is entered is its entered, and what it holds outside its effect`,
+      `the state at '${path}' has a setup: what it does as it is entered is its entered, and what it holds outside its holds`,
     )
+  }
+  if ('effect' in typed) {
+    throw new TypeError(`the state at '${path}' has an effect: what it holds outside is its holds`)
+  }
+  if ('invariants' in typed) {
+    throw new TypeError(`the state at '${path}' has invariants: invariants were removed from the door`)
   }
   const entered = typed['entered']
   if (entered !== undefined) {
@@ -261,7 +690,7 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
       const gave = (entered as Fn)(scope)
       if (typeof gave === 'function') {
         throw new TypeError(
-          `the entered of the state at '${path}' gives a function: what is undone as the state is left is given by its effect`,
+          `the entered of the state at '${path}' gives a function: what is undone as the state is left is given by its holds`,
         )
       }
       return gave
@@ -293,7 +722,12 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
   const entries = (key: string, steps: Readonly<Record<string, number>>): void => {
     const table = typed[key]
     if (table === null || typeof table !== 'object') return
-    made[key] = Object.fromEntries(Object.entries(table as Table).map(([name, entry]) => [name, one(entry, steps)]))
+    made[key] = Object.fromEntries(
+      Object.entries(table as Table).map(([name, entry]) => [
+        name,
+        key === 'holds' && typeof entry === 'function' ? shortHold(entry as Fn) : one(entry, steps),
+      ]),
+    )
   }
   const one = (entry: unknown, steps: Readonly<Record<string, number>>): unknown => {
     if (entry === null || typeof entry !== 'object') return entry
@@ -308,31 +742,6 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
   entries('follows', { updated: 1 })
   entries('loads', { progress: 1, done: 1 })
   for (const key of ['write', 'run']) if (key in typed) made[key] = one(typed[key], { progress: 1, done: 1 })
-
-  const effect = typed['effect']
-  if (effect !== undefined) {
-    delete made['effect']
-    if (typeof effect !== 'function') throw new TypeError(`the state at '${path}' has an effect that is no function`)
-    const sends = effectSends(path)
-    const holds = made['holds'] ?? {}
-    const internal = made['internal'] ?? {}
-    // A table of holds or of internal handlers that is no table is handed on as it is, for the kernel to refuse
-    if (holds !== null && typeof holds === 'object' && internal !== null && typeof internal === 'object') {
-      if (Object.hasOwn(holds, EFFECT)) {
-        throw new TypeError(`the state at '${path}' holds ${EFFECT}, which is the name of its effect`)
-      }
-      if (Object.hasOwn(internal, sends)) {
-        throw new TypeError(`the state at '${path}' handles ${sends}, which is what its effect sends with`)
-      }
-      made['holds'] = { ...holds, [EFFECT]: effectHold(effect as Fn, sends) }
-      // What the effect tells or reports, handled in a step of its own: told as a handler tells, or reported to its starter
-      const sent = (event: { readonly to?: unknown; readonly event: AnyEvent }, scope: EffectSending): void => {
-        if ('to' in event) scope.tell(event.to, event.event)
-        else scope.report(event.event)
-      }
-      made['internal'] = { ...internal, [sends]: sent }
-    }
-  }
 
   const states = typed['states']
   if (states !== null && typeof states === 'object') {

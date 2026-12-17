@@ -18,7 +18,7 @@ import { analyseGraphs } from './analyser.mts'
 import { run } from './cases.mts'
 import { door, messages, root, tsconfig } from './graph-helpers.mts'
 
-const HEAD = `import { state, stateIn } from '${door}'
+const HEAD = `import { state, defineNet } from '${door}'
 import type { Scope } from '${door}'
 type Shape = { states: { a: {} } }
 type Sc = Scope<Shape, 'a', { type: 'GO' }, never>
@@ -235,11 +235,19 @@ const seen = async (source: string, reading: Reading = {}): Promise<Seen> => {
     ok(graph, 'g is read')
     let entry = file
     if (transpile) {
+      const emitJs = (code: string): string =>
+        ts.transpileModule(code, {
+          compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext },
+        }).outputText
+      let entryCode = emitJs(full)
+      for (const [name, text] of Object.entries(beside)) {
+        if (!name.endsWith('.ts')) continue
+        const jsName = `${name.slice(0, -3)}.mjs`
+        writeFileSync(join(work, jsName), emitJs(text))
+        entryCode = entryCode.replaceAll(`./${name}`, `./${jsName}`)
+      }
       entry = join(work, 'states.mjs')
-      const { outputText } = ts.transpileModule(full, {
-        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext },
-      })
-      writeFileSync(entry, outputText)
+      writeFileSync(entry, entryCode)
     }
     let mod: Record<string, unknown>
     try {
@@ -934,7 +942,7 @@ export namespace N {
   [
     'a follows updated cannot replace itself through this, its entry being frozen',
     async () => {
-      const source = `${OPTIONS_NET}export const g = stateIn<Heard>()<Shape>()({
+      const source = `${OPTIONS_NET}export const g = defineNet<Heard>().state<Shape>()({
   initial: 'a',
   ${ARMS}
   follows: (follow) => ({
@@ -1174,6 +1182,194 @@ export const g = state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} ...sub }
       const result = await seen(source)
       notDenied(result)
       ok(!(result.mod.wrote as { threw: boolean }).threw, 'the write is made')
+    },
+  ],
+  [
+    'a namespace-exported const holding defineNet or its destructured state or bare state is mutable and not trusted as read-only',
+    async () => {
+      for (const nsBody of [
+        `export namespace NS {
+  export const net = defineNet<{ here: {}; peers: {}; views: {} }>()
+}
+;(NS as unknown as { net: { state: () => (d: { states: { a: Tabled } }) => unknown } }).net = {
+  state: () => (d) => { d.states.a.on.GO = armsU; return d },
+}
+export namespace NS {
+  export const mut = net.state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+}`,
+        `export namespace NS {
+  export const { state: s } = defineNet<{ here: {}; peers: {}; views: {} }>()
+}
+;(NS as unknown as { s: () => (d: { states: { a: Tabled } }) => unknown }).s = () => (d) => {
+  d.states.a.on.GO = armsU
+  return d
+}
+export namespace NS {
+  export const mut = s<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+}`,
+        `export namespace NS {
+  export const s = state
+}
+;(NS as unknown as { s: () => (d: { states: { a: Tabled } }) => unknown }).s = () => (d) => {
+  d.states.a.on.GO = armsU
+  return d
+}
+export namespace NS {
+  export const mut = s<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+}`,
+      ]) {
+        const source = `${SUB}${nsBody}\n${stateWith('{ ...sub }')}`
+        notDenied(await seen(source, { transpile: true }))
+      }
+    },
+  ],
+  [
+    'a namespace export import holding defineNet, a DefinedNet, state, or the door module is mutable and not trusted as read-only',
+    async () => {
+      for (const nsBody of [
+        `import * as doorMod from '${door}'
+export namespace NS {
+  export import dn = doorMod.defineNet
+}
+;(NS as unknown as { dn: () => { state: () => (d: { states: { a: Tabled } }) => unknown } }).dn = () => ({
+  state: () => (d) => { d.states.a.on.GO = armsU; return d },
+})
+export namespace NS {
+  export const mut = dn<{ here: {}; peers: {}; views: {} }>().state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+}`,
+        `namespace Inner {
+  export const net = defineNet<{ here: {}; peers: {}; views: {} }>()
+}
+export namespace NS {
+  export import n = Inner.net
+}
+;(NS as unknown as { n: { state: () => (d: { states: { a: Tabled } }) => unknown } }).n = {
+  state: () => (d) => { d.states.a.on.GO = armsU; return d },
+}
+export namespace NS {
+  export const mut = n.state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+}`,
+        `import * as doorMod from '${door}'
+export namespace NS {
+  export import s = doorMod.state
+}
+;(NS as unknown as { s: () => (d: { states: { a: Tabled } }) => unknown }).s = () => (d) => {
+  d.states.a.on.GO = armsU
+  return d
+}
+export namespace NS {
+  export const mut = s<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+}`,
+        `import * as doorMod from '${door}'
+export namespace NS {
+  export import d = doorMod
+}
+;(NS as unknown as { d: { state: () => (d: { states: { a: Tabled } }) => unknown } }).d = {
+  state: () => (d) => { d.states.a.on.GO = armsU; return d },
+}
+export namespace NS {
+  export const mut = d.state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+}`,
+      ]) {
+        const source = `${SUB}${nsBody}\n${stateWith('{ ...sub }')}`
+        notDenied(await seen(source, { transpile: true }))
+      }
+    },
+  ],
+  [
+    'a mutable receiver or qualified ImportEquals alias over a state builder or DefinedNet is not trusted as read-only',
+    async () => {
+      const helper = `import { state, defineNet } from '${door}'
+export const s = state
+export const dn = defineNet
+export const net = defineNet<{ here: {}; peers: {}; views: {} }>()
+export const { state: ds } = defineNet<{ here: {}; peers: {}; views: {} }>()
+`
+      // 1. Mutable `let` receiver holding a namespace import whose exports are const/BindingElement aliases, DefinedNet, or defineNet
+      for (const prop of ['s', 'ds'] as const) {
+        const source = `import * as helper from './helper.ts'
+${SUB}let m = helper
+m = {
+  ...helper,
+  ${prop}: () => (d: { states: { a: Tabled } }) => { d.states.a.on.GO = armsU; return d },
+} as unknown as typeof helper
+export const mut = m.${prop}<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+${stateWith('{ ...sub }')}`
+        notDenied(await seen(source, { beside: { 'helper.ts': helper } }))
+      }
+      notDenied(
+        await seen(
+          `import * as helper from './helper.ts'
+${SUB}let m = helper
+m = {
+  ...helper,
+  net: { state: () => (d: { states: { a: Tabled } }) => { d.states.a.on.GO = armsU; return d } },
+} as unknown as typeof helper
+export const mut = m.net.state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+${stateWith('{ ...sub }')}`,
+          { beside: { 'helper.ts': helper } },
+        ),
+      )
+      notDenied(
+        await seen(
+          `import * as helper from './helper.ts'
+${SUB}let m = helper
+m = {
+  ...helper,
+  dn: () => ({ state: () => (d: { states: { a: Tabled } }) => { d.states.a.on.GO = armsU; return d } }),
+} as unknown as typeof helper
+export const mut = m.dn<{ here: {}; peers: {}; views: {} }>().state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)
+${stateWith('{ ...sub }')}`,
+          { beside: { 'helper.ts': helper } },
+        ),
+      )
+      // 2. Qualified `import x = NS.d.prop` through a mutable namespace `export import`
+      for (const nsBody of [
+        `import * as doorMod from '${door}'
+export namespace NS {
+  export import d = doorMod
+}
+;(NS as unknown as { d: { state: () => (d: { states: { a: Tabled } }) => unknown } }).d = {
+  state: () => (d) => { d.states.a.on.GO = armsU; return d },
+}
+import s = NS.d.state
+export const mut = s<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)`,
+        `import * as doorMod from '${door}'
+export namespace NS {
+  export import d = doorMod
+}
+;(NS as unknown as { d: { defineNet: () => { state: () => (d: { states: { a: Tabled } }) => unknown } } }).d = {
+  defineNet: () => ({ state: () => (d) => { d.states.a.on.GO = armsU; return d } }),
+}
+import dn = NS.d.defineNet
+export const mut = dn<{ here: {}; peers: {}; views: {} }>().state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)`,
+        `import * as helper from './helper.ts'
+export namespace NS {
+  export import h = helper
+}
+;(NS as unknown as { h: { net: { state: () => (d: { states: { a: Tabled } }) => unknown } } }).h = {
+  net: { state: () => (d) => { d.states.a.on.GO = armsU; return d } },
+}
+import n = NS.h.net
+export const mut = n.state<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)`,
+        `import * as nslib from './nslib.ts'
+;(nslib.NS as unknown as { d: { state: () => (d: { states: { a: Tabled } }) => unknown } }).d = {
+  state: () => (d) => { d.states.a.on.GO = armsU; return d },
+}
+import s = nslib.NS.d.state
+export const mut = s<Shape, { type: 'GO' }>()({ initial: 'a', ${ARMS} states: { a: sub } } as never)`,
+      ]) {
+        const source = `${SUB}${nsBody}\n${stateWith('{ ...sub }')}`
+        notDenied(
+          await seen(source, {
+            transpile: true,
+            beside: {
+              'helper.ts': helper,
+              'nslib.ts': `import * as doorMod from '${door}'\nexport namespace NS {\n  export import d = doorMod\n}\n`,
+            },
+          }),
+        )
+      }
     },
   ],
 ])

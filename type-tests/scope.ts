@@ -1,17 +1,7 @@
-// What a step's scope gives beside what it says, and what an answer may await: each refusal under the
+// What a step's scope gives beside what it says, and how an answer forwards: each refusal under the
 // `@ts-expect-error` that fails the build if it compiles, beside what must compile. Nothing here runs.
-import { awaits as untyped } from '../contract/index.ts'
-import {
-  type Awaiting,
-  answered,
-  type Each,
-  type Started,
-  type Scope,
-  type State,
-  state,
-  stateIn,
-} from '../door/index.ts'
-import type { Refused } from '../door/shadow.ts'
+import { forwarding as untyped } from '../contract/index.ts'
+import { type Forwarding, answered, type Each, type Started, type State, state, defineNet } from '../door/index.ts'
 
 type S = { data: { n: number }; states: { a: {}; b: {} } }
 type E = { type: 'GO' }
@@ -86,7 +76,7 @@ export const reading = [
       },
     },
   }),
-  stateIn<{ here: {}; peers: {}; views: {} }>()<S, E, A>()({
+  defineNet<{ here: {}; peers: {}; views: {} }>().state<S, E, A>()({
     ...base,
     on: {
       GO: (_event, { read, child }) => {
@@ -99,7 +89,7 @@ export const reading = [
     },
   }),
   // What a shape says it starts is read as that state's value: where it is, and what each place holds
-  stateIn<{ here: {}; peers: {}; views: {} }>()<Starting, E, A>()({
+  defineNet<{ here: {}; peers: {}; views: {} }>().state<Starting, E, A>()({
     ...starting,
     starts: (start) => ({
       kid: start({ state: kidState }),
@@ -155,7 +145,7 @@ export const reading = [
   }),
 ]
 
-// holds: handler.on-exit
+// holds: handler.exit-changes-nothing
 export const exiting = [
   define({
     ...base,
@@ -165,17 +155,17 @@ export const exiting = [
     },
     entered: (scope) => {
       // @ts-expect-error a step has no onExit: what its state does as it is left is its exit
-      scope.onExit?.(() => {})
+      void scope.onExit
     },
     on: {
       GO: (_event, scope) => {
         // @ts-expect-error a handler's neither
-        scope.onExit?.(() => {})
+        void scope.onExit
       },
     },
     answers: {
       // @ts-expect-error nor an answer's
-      GET: (_args, { onExit }) => (onExit?.(() => {}), 1),
+      GET: (_args, scope) => (void scope.onExit, 1),
     },
   }),
   define({
@@ -190,11 +180,6 @@ export const exiting = [
   }),
 ]
 
-// The refusal says why, as what the compiler says of it
-type OnExitRefused = NonNullable<Scope<S, '', E, never>['onExit']> extends Refused<infer W> ? W : 'none'
-export const exitingSaid = (): OnExitRefused =>
-  'a step has no onExit: what its state does as it is left is its exit, and what is undone outside is given by its effect'
-
 // holds: handler.no-waiting
 export const notWaiting = [
   define({
@@ -204,7 +189,7 @@ export const notWaiting = [
       void scope.ask
       // @ts-expect-error nor a sleep: a timer is set and its expiry is a step
       void scope.sleep
-      // @ts-expect-error nor outside work to wait for: an answer awaits it, after the step
+      // @ts-expect-error nor outside work to wait for: a two-phase answer's work waits, after the step
       void scope.outside
       // @ts-expect-error nor work to defer to its end
       void scope.defer
@@ -245,9 +230,9 @@ export const notWaiting = [
     },
     answers: {
       GET: (_args, scope) => {
-        // @ts-expect-error an answer is a step: what it waits for, it awaits
+        // @ts-expect-error an answer is a step: work waits in a two-phase answer
         void scope.ask
-        // @ts-expect-error nor a signal: what it awaits is given one
+        // @ts-expect-error nor a signal: work is given one
         void scope.signal
         // @ts-expect-error nor the system's signal
         void scope.rootSignal
@@ -257,74 +242,61 @@ export const notWaiting = [
   }),
 ]
 
-/** What another ask awaits: its answer is not this one's. */
-declare const another: Awaiting<A['SAVE']>
+/** What another ask forwards: its answer is not this one's. */
+declare const another: Forwarding<A['SAVE']>
 
-// holds: answer.awaits
-export const awaiting = [
-  define({
-    ...base,
-    answers: {
-      // What the work gives is the answer
-      GET: (args, { awaits }) => awaits(async () => args.by * 2),
-      // Or what `then` makes of it, in a step with the state's data, and work reports what the ask declares
-      SAVE: (args, { awaits }) =>
-        awaits(
-          async ({ progress, signal }) => {
-            progress({ done: 1 })
-            void signal.aborted
-            return args.text
-          },
-          (text, { data }) => text.length > data.n,
-        ),
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      // A chain: what `then` returns may await more work, and a failure may be refused as the ask declares
-      GET: (_args, { awaits }) =>
-        awaits(
-          async () => 'x',
-          (x, { awaits }) => awaits(async () => x.length),
-          (failure, { refuse }) => refuse('missing', failure.message),
-        ),
-      // Beside a change
-      SAVE: (_args, { awaits }) =>
-        answered(
-          awaits(async () => true),
-          { at: 'b' },
-        ),
-    },
-  }),
+// holds: answer.forward
+export const forwardingUntyped = [
   define({
     ...base,
     answers: (answer) => ({
-      // A two-phase answer's prepare and done may await too
+      // A two-phase answer's prepare and done may forward too
       GET: answer({
-        // What it awaits is no input of the work's, which is what it hands on otherwise
-        prepare: (args, { awaits }) => (args.by > 0 ? awaits(async () => 1) : args.by),
+        prepare: (args, { forward }) => (args.by > 0 ? forward('other') : args.by),
         work: async (input) => input + 1,
-        done: (_outcome, { awaits }) => awaits(async () => 2),
+        done: (_outcome, { forward }) => forward('other'),
       }),
       SAVE: answer({
-        prepare: (args, { awaits }) =>
-          args.text === ''
-            ? answered(
-                awaits(async () => true),
-                { at: 'b' },
-              )
-            : args.text,
+        prepare: (args, { forward }) => (args.text === '' ? answered(forward('other'), { at: 'b' }) : args.text),
         work: async (input) => input.length > 0,
         done: () => true,
       }),
     }),
   }),
+  // Without done, prepare may also return forward(...) or answered(forward(...), next)
   define({
     ...base,
     answers: (answer) => ({
       GET: answer({
-        // @ts-expect-error what another ask awaits answers within that ask's answer
+        prepare: (args, { forward }) => (args.by > 0 ? forward('other') : args.by),
+        work: async (input) => input + 1,
+      }),
+      SAVE: answer({
+        prepare: (args, { forward }) => (args.text === '' ? answered(forward('other'), { data: { n: 1 } }) : args.text),
+        work: async (input) => input.length > 0,
+      }),
+    }),
+  }),
+  // Extracted two-phase answer whose done returns forward(...) or answered(forward(...), next)
+  define({
+    ...base,
+    answers: (answer) => {
+      const getShared = answer({
+        work: async () => 1,
+        done: (outcome, { forward }) => (outcome.ok ? outcome.value : forward('other')),
+      })
+      const saveShared = answer({
+        work: async () => true,
+        done: (outcome, { forward }) => (outcome.ok ? outcome.value : answered(forward('other'), { data: { n: 1 } })),
+      })
+      return { GET: getShared, SAVE: saveShared }
+    },
+  }),
+  define({
+    ...base,
+    answers: (answer) => ({
+      GET: answer({
+        // @ts-expect-error what another ask forwards answers within that ask's answer
         prepare: () => another,
         work: async () => 1,
         done: () => 1,
@@ -334,52 +306,15 @@ export const awaiting = [
   define({
     ...base,
     answers: {
-      // A failure handled where nothing makes the answer of what the work gives
-      GET: (_args, { awaits }) =>
-        awaits(
-          async () => 1,
-          undefined,
-          (failure, { refuse }) => refuse('missing', failure.message),
-        ),
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      // @ts-expect-error the work gives the answer where nothing makes it of what it gives
-      GET: (_args, { awaits }) => awaits(async () => 'one'),
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      GET: (_args, { awaits }) =>
-        awaits(
-          async () => 'x',
-          // @ts-expect-error what `then` makes is the answer
-          (x) => x,
-        ),
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      // @ts-expect-error work reports what the ask declares, and this one declares nothing
-      GET: (_args, { awaits }) => awaits(async ({ progress }) => (progress(1), 1)),
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      // @ts-expect-error what another ask awaits answers within that ask's answer
+      // @ts-expect-error what another ask forwards answers within that ask's answer
       GET: () => another,
     },
   }),
   define({
     ...base,
     answers: {
-      // @ts-expect-error the contract's `awaits` is typed by no ask, so it is no typed answer
-      GET: () => untyped(async () => 1),
+      // @ts-expect-error the contract's `forwarding` is typed by no ask, so it is no typed answer
+      GET: () => untyped('other', 'GET', { by: 1 }),
     },
   }),
 ]
@@ -407,8 +342,8 @@ type Pack = {
   }
   views: {}
 }
-const inNet = stateIn<Pack>({ peers: { far: true, backend: true, wrong: true } })<S, E, A>()
-const startingInNet = stateIn<Pack>({ peers: { far: true, backend: true, wrong: true } })<Starting, E, A>()
+const inNet = defineNet<Pack>({ peers: { far: true, backend: true, wrong: true } }).state<S, E, A>()
+const startingInNet = defineNet<Pack>({ peers: { far: true, backend: true, wrong: true } }).state<Starting, E, A>()
 
 // holds: answer.forward
 export const forwarding = [
@@ -503,15 +438,16 @@ export const passing = [
   inNet({ ...base, answers: { SAVE: (_args, { forward }) => forward('slow') } }),
   inNet({
     ...base,
-    answers: {
-      SAVE: (args, { awaits }) =>
-        awaits(async ({ ask, progress }) => {
+    answers: (answer) => ({
+      SAVE: answer({
+        work: async (args, { ask, progress }) => {
           const ended = await ask('slow', 'SAVE', args, (updates) => {
             for (const update of updates) progress(update)
           })
           return ended.ok ? ended.value : false
-        }),
-    },
+        },
+      }),
+    }),
   }),
   // And so is what a state this one started reports, as the shape that started it says
   startingInNet({
@@ -546,10 +482,10 @@ export const passing = [
       loud: start({ state: loudState }),
       quiet: start({ state: quietState }),
     }),
-    answers: {
-      SAVE: (args, { awaits, child }) => {
-        const kid = child('kid')
-        return awaits(async ({ ask, progress }) => {
+    answers: (answer) => ({
+      SAVE: answer({
+        prepare: (args, { child }) => ({ args, kid: child('kid') }),
+        work: async ({ args, kid }, { ask, progress }) => {
           const ended = await ask(kid, 'SAVE', args, (updates) => {
             for (const update of updates) progress({ done: update.done })
           })
@@ -563,34 +499,36 @@ export const passing = [
           const typed: IsAny<typeof ended> = false
           void [wrong, typed]
           return ended.ok ? ended.value : false
-        })
-      },
-    },
+        },
+      }),
+    }),
   }),
   // And so is what a peer's ask reports, or a state's this one started that its shape says nothing of
   inNet({
     ...base,
-    answers: {
-      SAVE: (args, { awaits }) =>
-        awaits(async ({ ask, progress }) => {
+    answers: (answer) => ({
+      SAVE: answer({
+        work: async (args, { ask, progress }) => {
           const ended = await ask({ peer: 'far' }, 'SAVE', args, (updates) => {
             for (const update of updates) progress({ done: update.done })
           })
           const started = await ask(kid, 'SAVE', args, (updates) => void updates.length)
           return ended.ok && started.ok ? ended.value : false
-        }),
-    },
+        },
+      }),
+    }),
   }),
   inNet({
     ...base,
-    answers: {
-      SAVE: (args, { awaits }) =>
-        awaits(async ({ ask }) => {
+    answers: (answer) => ({
+      SAVE: answer({
+        work: async (args, { ask }) => {
           // @ts-expect-error what is reported is of the type the ask declares
           const ended = await ask('slow', 'SAVE', args, (updates) => updates.map((update) => update.percent))
           return ended.ok ? ended.value : false
-        }),
-    },
+        },
+      }),
+    }),
   }),
   // Outside a net as well
   outside({
@@ -654,7 +592,7 @@ export const childByAny = [
       },
     },
   }),
-  stateIn<{ here: {}; peers: {}; views: {} }>()<Starting, E, A>()({
+  defineNet<{ here: {}; peers: {}; views: {} }>().state<Starting, E, A>()({
     ...starting,
     starts: (start) => ({
       kid: start({ state: kidState }),
@@ -730,11 +668,10 @@ export const reachingOutside = [
         tell(early ? child('kid') : 'x', { type: 'POKE' })
       },
     },
-    answers: {
-      SAVE: (args, { awaits, child }) => {
-        const kid = child('kid')
-        const to = early ? child('quiet') : 'x'
-        return awaits(async ({ ask, progress }) => {
+    answers: (answer) => ({
+      SAVE: answer({
+        prepare: (args, { child }) => ({ args, kid: child('kid'), to: early ? child('quiet') : 'x' }),
+        work: async ({ args, kid, to }, { ask, progress }) => {
           const ended = await ask(kid, 'SAVE', args, (updates) => {
             for (const update of updates) progress({ done: update.done })
           })
@@ -755,9 +692,9 @@ export const reachingOutside = [
           // @ts-expect-error what is reported is of the type the started state's ask declares
           void (await ask(kid, 'SAVE', args, (updates) => updates.map((update) => update.percent)))
           return ended.ok ? ended.value : false
-        })
-      },
-    },
+        },
+      }),
+    }),
   }),
   outside({
     ...starting,
@@ -810,7 +747,7 @@ declare const kidStarted: Started<KidShape, { type: 'POKE' }, KidAsks, 'kid'>
 /** A shape that calls one thing, written as an ask. */
 type Calling = { data: { n: number }; calls: { save: 'single' } }
 const calling = state<Calling, E, A>()
-const callingInNet = stateIn<Pack>({ peers: { far: true, backend: true, wrong: true } })<Calling, E, A>()
+const callingInNet = defineNet<Pack>({ peers: { far: true, backend: true, wrong: true } }).state<Calling, E, A>()
 
 // A call or a load whose `to` is written as a value names whom it asks as it is built, where there is no `child`:
 // neither asks a state another started that way. What `child` gave is no text, so it is refused there, as by every
@@ -937,10 +874,10 @@ type StartsKid = { data: {}; starts: { kid: typeof kidState } }
 // holds: door.children-typed
 export const workAsksAChild = [
   state<{}, never, Runs>()({
-    answers: {
-      RUN: (args, { awaits, child }) => {
-        const kid = child('anything')
-        return awaits(async ({ ask }) => {
+    answers: (answer) => ({
+      RUN: answer({
+        prepare: (args, { child }) => ({ args, kid: child('anything') }),
+        work: async ({ args, kid }, { ask }) => {
           // A child its shape says nothing of answers any ask, and how it ends is no `any`
           const ended = await ask(kid, 'ANY', args)
           const typed: IsAny<typeof ended> = false
@@ -948,22 +885,22 @@ export const workAsksAChild = [
           // @ts-expect-error what `child` gave beside text is held to no one target, here as anywhere
           void (await ask(early ? kid : 'other', 'ANY', args))
           return ended.ok
-        })
-      },
-    },
+        },
+      }),
+    }),
   }),
   state<StartsKid, never, Runs>()({
     starts: (start) => ({ kid: start({ state: kidState }) }),
-    answers: {
-      RUN: (args, { awaits, child }) => {
-        const kid = child('kid')
-        return awaits(async ({ ask }) => {
+    answers: (answer) => ({
+      RUN: answer({
+        prepare: (args, { child }) => ({ args, kid: child('kid') }),
+        work: async ({ args, kid }, { ask }) => {
           const ended = await ask(kid, 'SAVE', args)
           // @ts-expect-error and one its shape says is held to what that state answers
           void (await ask(kid, 'NOPE', args))
           return ended.ok ? ended.value : false
-        })
-      },
-    },
+        },
+      }),
+    }),
   }),
 ]

@@ -24,10 +24,6 @@ export type StateKey =
   | { readonly holds: 'states' }
   /** A function that runs in a step, handed its scope at `scope`. */
   | { readonly holds: 'step'; readonly scope: number }
-  /** A function that runs outside any step, handed its scope at `scope`. */
-  | { readonly holds: 'outside'; readonly scope: number }
-  /** Functions of what a step committed, by name, each run after the step. */
-  | { readonly holds: 'checks' }
   /**
    * Handlers by an event's type or an ask's name, each run in a step and handed its scope at `scope`. Where `options`
    * is given, an entry may be options of that kind instead.
@@ -52,10 +48,9 @@ const OWN_WORK = {
 } as const satisfies StateEntryOptions
 
 /**
- * Every key of a definition the door reads: the contract's, and `entered` and `effect`, which the door writes as keys
- * the contract has (`door/forms.ts`). Where `built` is set, the key's value may instead be a builder: a
- * function the door calls once, with what makes each entry, before the definition is frozen, and whose result is
- * the table or the entry.
+ * Every key of a definition the door reads: the contract's, and `entered`, which the door writes as a key the contract
+ * has (`door/forms.ts`). Where `built` is set, the key's value may instead be a builder: a function the door calls
+ * once, with what makes each entry, before the definition is frozen, and whose result is the table or the entry.
  */
 export const STATE_KEYS = {
   data: { holds: 'value' },
@@ -63,7 +58,6 @@ export const STATE_KEYS = {
   states: { holds: 'states' },
   setup: { holds: 'step', scope: 0 },
   entered: { holds: 'step', scope: 0 },
-  effect: { holds: 'outside', scope: 0 },
   exit: { holds: 'step', scope: 0 },
   on: { holds: 'handlers', scope: 1 },
   internal: { holds: 'handlers', scope: 1 },
@@ -116,5 +110,4 @@ export const STATE_KEYS = {
       values: ['concurrency', 'every', 'from'],
     },
   },
-  invariants: { holds: 'checks' },
 } as const satisfies Readonly<Record<string, StateKey>>

@@ -2,13 +2,13 @@
 // contract says; `// holds:` above a case names the claim it is evidence for. The reference is run against it first,
 // and every kernel after.
 import { asks } from './asks.ts'
-import { awaiting } from './awaits.ts'
 import type { Case } from './bench.ts'
 import { calls } from './calls.ts'
 import { data } from './data.ts'
 import { drain } from './drain.ts'
 import { edges } from './edges.ts'
 import { exits } from './exits.ts'
+import { forwarding } from './forward.ts'
 import { gate } from './gate.ts'
 import { handlers } from './handlers.ts'
 import { held } from './held.ts'
@@ -50,7 +50,7 @@ export const cases: readonly Case[] = [
   ...reconcile,
   ...drain,
   ...exits,
-  ...awaiting,
+  ...forwarding,
   ...kept,
   ...log,
   ...roots,

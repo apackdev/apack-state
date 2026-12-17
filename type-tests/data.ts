@@ -1,7 +1,7 @@
 // What a handler is given and what is read from a state: what cannot be assigned, what is handed on as it is, and what
 // a change and a definition hold each field to. Each refusal is under the `@ts-expect-error` that fails the build if
 // it compiles. Nothing here runs.
-import { state, stateIn } from '../door/index.ts'
+import { state, defineNet } from '../door/index.ts'
 import type { System } from '../runtime/index.ts'
 
 declare const sys: System
@@ -85,7 +85,7 @@ type ShelfNet = {
   peers: Record<never, never>
   views: Record<never, never>
 }
-const shelved = stateIn<ShelfNet>()<Shelved, Shelving, ShelfAsks, Taken>()
+const shelved = defineNet<ShelfNet>().state<Shelved, Shelving, ShelfAsks, Taken>()
 
 // holds: data.read-handed-on
 export const handedOn = [

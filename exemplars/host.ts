@@ -38,7 +38,10 @@ export interface Host {
 /** The peers a host joins: each answers what it is asked with what it gives, and one not here is unavailable. */
 export type Peers = Readonly<Record<string, (name: string, args: unknown) => unknown>>
 
-export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}): Host => {
+/** What a host calls when a state follows a view: returns a cleanup called on unfollow. */
+export type Views = (feature: string, view: string, args: unknown, push: (rows: unknown) => void) => (() => void) | void
+
+export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Views): Host => {
   let config: Config = kernel.create()
   let now = 0
   let asked = 0
@@ -46,16 +49,225 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}): Host => {
   const signals = new Map<number, { aborted: boolean }>()
   const held = new Map<number, unknown>()
   const timers = new Map<number, number>()
+  const follows = new Map<number, () => void>()
   const askers = new Map<string, (outcome: Outcome) => void>()
   /** What each asker is handed of what the work answering it reports, where it asked to be. */
   const hearing = new Map<string, (updates: readonly unknown[]) => void>()
   const flying = new Set<Promise<void>>()
 
-  const failed = (error: unknown) =>
-    ({
+  const makePlainContainer = (value: object): object | undefined => {
+    if (ArrayBuffer.isView(value)) return undefined
+    const proto: unknown = Object.getPrototypeOf(value)
+    if (Array.isArray(value)) {
+      if (proto !== Array.prototype) return undefined
+      const lengthDesc = Object.getOwnPropertyDescriptor(value, 'length')
+      const len: unknown = lengthDesc !== undefined && 'value' in lengthDesc ? lengthDesc.value : undefined
+      if (typeof len !== 'number' || !Number.isInteger(len) || len < 0 || len > 0xffffffff) return undefined
+      const arr: unknown[] = []
+      arr.length = len
+      return arr
+    }
+    if (proto === null) return Object.create(null) as object
+    if (proto === Object.prototype) return {}
+    return undefined
+  }
+
+  const clonePlainAcyclic = (
+    root: unknown,
+  ): { readonly ok: true; readonly value: unknown } | { readonly ok: false } => {
+    if (typeof root === 'function') return { ok: false }
+    if (typeof root !== 'object' || root === null) return { ok: true, value: root }
+    try {
+      const rootClone = makePlainContainer(root)
+      if (rootClone === undefined) return { ok: false }
+      const seen = new Map<object, object>([[root, rootClone]])
+      const onStack = new Set<object>([root])
+      const open: {
+        readonly value: object
+        readonly clone: object
+        readonly keys: readonly PropertyKey[]
+        next: number
+      }[] = [{ value: root, clone: rootClone, keys: Reflect.ownKeys(root), next: 0 }]
+      while (open.length > 0) {
+        const top = open[open.length - 1]!
+        if (top.next === top.keys.length) {
+          open.pop()
+          onStack.delete(top.value)
+          continue
+        }
+        const key = top.keys[top.next++]!
+        const desc = Object.getOwnPropertyDescriptor(top.value, key)
+        if (desc === undefined) continue
+        if (!('value' in desc)) return { ok: false }
+        const inner: unknown = desc.value
+        if (typeof inner === 'function') return { ok: false }
+        let copied: unknown
+        if (typeof inner !== 'object' || inner === null) {
+          copied = inner
+        } else if (onStack.has(inner)) {
+          return { ok: false }
+        } else {
+          const existing = seen.get(inner)
+          if (existing !== undefined) {
+            copied = existing
+          } else {
+            const innerClone = makePlainContainer(inner)
+            if (innerClone === undefined) return { ok: false }
+            seen.set(inner, innerClone)
+            onStack.add(inner)
+            open.push({ value: inner, clone: innerClone, keys: Reflect.ownKeys(inner), next: 0 })
+            copied = innerClone
+          }
+        }
+        if (Array.isArray(top.clone) && key === 'length') continue
+        Object.defineProperty(top.clone, key, {
+          value: copied,
+          writable: true,
+          enumerable: Boolean(desc.enumerable),
+          configurable: true,
+        })
+      }
+      return { ok: true, value: rootClone }
+    } catch {
+      return { ok: false }
+    }
+  }
+
+  const isErrorLike = (value: unknown): value is Error => {
+    if (typeof value !== 'object' || value === null) return false
+    try {
+      let proto: unknown = Object.getPrototypeOf(value)
+      for (let depth = 0; typeof proto === 'object' && proto !== null && depth < 64; depth++) {
+        if (proto === Error.prototype) return true
+        const name = Object.getOwnPropertyDescriptor(proto, 'name')
+        const message = Object.getOwnPropertyDescriptor(proto, 'message')
+        if (
+          name !== undefined &&
+          'value' in name &&
+          name.value === 'Error' &&
+          message !== undefined &&
+          'value' in message &&
+          message.value === ''
+        ) {
+          return true
+        }
+        proto = Object.getPrototypeOf(proto)
+      }
+    } catch {
+      return false
+    }
+    return false
+  }
+
+  const safeText = (value: unknown): string => {
+    try {
+      return String(value)
+    } catch {
+      try {
+        return Object.prototype.toString.call(value)
+      } catch {
+        return '[unprintable]'
+      }
+    }
+  }
+
+  const normaliseError = (
+    thrown: unknown,
+    seen = new Set<object>(),
+    depth = 0,
+  ): { readonly plain: unknown; readonly message: string } => {
+    if (isErrorLike(thrown)) {
+      if (seen.has(thrown)) return { plain: { name: 'Thrown', message: '[Circular]' }, message: '[Circular]' }
+      if (depth >= 16) {
+        const message = safeText(thrown)
+        return { plain: { name: 'Thrown', message }, message }
+      }
+      seen.add(thrown)
+      try {
+        let name = 'Error'
+        let message = ''
+        let hasStringMessage = false
+        let hasRawMessage = false
+        let rawMessage: unknown
+        let code: string | number | undefined
+        let hasCause = false
+        let rawCause: unknown
+        try {
+          const rawName: unknown = thrown.name
+          if (typeof rawName === 'string') name = rawName
+        } catch {
+          // ignore throwing name getter
+        }
+        try {
+          rawMessage = thrown.message
+          if (typeof rawMessage === 'string') {
+            message = rawMessage
+            hasStringMessage = true
+          } else if (rawMessage !== undefined) {
+            hasRawMessage = true
+          }
+        } catch {
+          // ignore throwing message getter
+        }
+        try {
+          const c: unknown = (thrown as { readonly code?: unknown }).code
+          if (typeof c === 'string' || typeof c === 'number') code = c
+        } catch {
+          // ignore throwing code getter
+        }
+        try {
+          rawCause = (thrown as { readonly cause?: unknown }).cause
+          if (rawCause !== undefined) hasCause = true
+        } catch {
+          // ignore throwing cause getter
+        }
+        let summary: string
+        if (hasStringMessage) {
+          summary = message
+        } else if (hasRawMessage) {
+          const text =
+            typeof rawMessage === 'object' && rawMessage !== null && seen.has(rawMessage)
+              ? '[Circular]'
+              : safeText(rawMessage)
+          summary = name === '' ? text : text === '' ? name : `${name}: ${text}`
+        } else {
+          summary = name
+        }
+        const plain = {
+          name,
+          message,
+          ...(code === undefined ? {} : { code }),
+          ...(hasCause ? { cause: normaliseError(rawCause, seen, depth + 1).plain } : {}),
+        }
+        try {
+          // Native stack formatting can run other getters again. Keep the failure as captured above.
+          const stack: unknown = thrown.stack
+          if (typeof stack === 'string') return { plain: { ...plain, stack }, message: summary }
+        } catch {
+          // The rest of the failure is still usable.
+        }
+        return { plain, message: summary }
+      } finally {
+        seen.delete(thrown)
+      }
+    }
+    const cloned = clonePlainAcyclic(thrown)
+    if (cloned.ok) return { plain: cloned.value, message: safeText(cloned.value) }
+    const message = safeText(thrown)
+    return { plain: { name: 'Thrown', message }, message }
+  }
+
+  const failed = (error: unknown) => {
+    const { plain, message } = normaliseError(error)
+    return {
       ok: false,
-      failure: { kind: 'failed', message: error instanceof Error ? error.message : String(error), error },
-    }) as const
+      failure: {
+        kind: 'failed',
+        message,
+        error: plain,
+      },
+    } as const
+  }
 
   /** Runs `job` later, and takes what it gives or throws as an input. */
   const later = (job: () => unknown, then: (value: unknown) => Body, otherwise: (error: unknown) => Body): void => {
@@ -147,6 +359,32 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}): Host => {
       case 'untimer':
         timers.delete(output.timer)
         break
+      case 'follow': {
+        if (views !== undefined) {
+          const id = output.follow
+          let unfollowed = false
+          let stop: (() => void) | undefined
+          follows.set(id, () => {
+            if (unfollowed) return
+            unfollowed = true
+            stop?.()
+          })
+          stop =
+            views(output.feature, output.view, output.args, (rows) => {
+              if (!unfollowed) step({ kind: 'view', follow: id, rows })
+            }) ?? undefined
+          if (unfollowed) {
+            follows.delete(id)
+            stop?.()
+          }
+        }
+        break
+      }
+      case 'unfollow': {
+        follows.get(output.follow)?.()
+        follows.delete(output.follow)
+        break
+      }
       case 'answer':
         askers.get(output.to)?.(output.outcome)
         askers.delete(output.to)

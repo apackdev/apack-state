@@ -1,7 +1,8 @@
 // What an author is handed of data cannot be written, at any depth, and what was read can be handed on as it is. Each
 // refusal is under the `@ts-expect-error` that fails the build if it compiles. Nothing here runs.
 import { given } from '../contract/index.ts'
-import { answered, state, stateIn, type Read } from '../door/index.ts'
+import { answered, state, defineNet, type AskShape, type CallShape, type Read } from '../door/index.ts'
+import type { NonPlain, PlainDeclared } from '../door/plain.ts'
 import type { Handle, System } from '../runtime/index.ts'
 import { vueBinding } from '../package/vue.ts'
 
@@ -19,6 +20,110 @@ type ShelfEvent =
   | { type: 'FURTHER_IN' }
 const shelfData: Shelf['data'] = { items: [], count: 0, byId: {}, books: [] }
 const shelf = { data: shelfData, initial: 'open', states: { open: {}, shut: {} } } as const
+
+// Giving back a field of data keeps the exact row type, even inside a generic state factory.
+export function removeRow<T extends { id: string }>(data: { rows: T[] }) {
+  return state<{ data: { rows: T[] } }, { type: 'REMOVE'; id: string }>()({
+    data,
+    on: { REMOVE: (event, { data }) => ({ data: { rows: data.rows.filter((row) => row.id !== event.id) } }) },
+  })
+}
+
+export function copyRows<T extends { tags: string[] }>(data: { rows: readonly T[] }) {
+  return state<{ data: { rows: readonly T[] } }, { type: 'COPY' }>()({
+    data,
+    on: { COPY: (_, { data }) => ({ data: { rows: [...data.rows] } }) },
+  })
+}
+
+export function keepSelection<T extends { id: string }>(data: { selected: T }) {
+  return state<{ data: { selected: T } }, { type: 'KEEP' }>()({
+    data,
+    on: { KEEP: (_, { data }) => ({ data: { selected: data.selected } }) },
+  })
+}
+
+// A generic row can move between fields, including when the destination wraps it differently.
+export function pickRow<T extends { id: string }>(data: { rows: T[]; selected: T | null }) {
+  return state<{ data: typeof data }, { type: 'PICK'; id: string }>()({
+    data,
+    on: { PICK: ({ id }, { data }) => ({ data: { selected: data.rows.find((row) => row.id === id) ?? null } }) },
+  })
+}
+
+export function keepHistory<T extends { id: string }>(data: { past: T[]; now: T }) {
+  return state<{ data: typeof data }, { type: 'SET'; v: T }>()({
+    data,
+    on: { SET: ({ v }, { data }) => ({ data: { past: [...data.past, data.now], now: v } }) },
+  })
+}
+
+export function filterView<T extends { id: string }>(data: { view: { rows: T[] } }) {
+  return state<{ data: typeof data }, { type: 'DEL'; id: string }>()({
+    data,
+    on: { DEL: ({ id }, { data }) => ({ data: { view: { rows: data.view.rows.filter((row) => row.id !== id) } } }) },
+  })
+}
+
+export function compareRows<T extends { id: string; tags: string[] }>(data: {
+  selected: T
+  rows: Record<string, T>
+  comparison: [T, T]
+}) {
+  return state<{ data: typeof data }, { type: 'COMPARE'; id: string }>()({
+    data,
+    on: { COMPARE: ({ id }, { data }) => ({ data: { comparison: [data.selected, data.rows[id]!] } }) },
+  })
+}
+
+// Beyond a field, arrays retain their declared shape and their elements are still read through.
+declare const brand: unique symbol
+interface Entry extends Array<Entry> {
+  info: { id: number }
+}
+type Branch = string | ([Branch, Branch] & { info: { id: number } })
+type NestedLists = {
+  pair: [number, string]
+  rest: readonly [string, ...number[]]
+  opaque: [string, ...unknown[]]
+  records: [number, ...object[]]
+  tagged: number[] & { readonly [brand]: true }
+  extra: string[] & { source?: string; info: { name: string } }
+  slot: string[] & { readonly 0?: 'first' }
+  mutable: Book[]
+  fixed: readonly Book[]
+  children: Entry[]
+  branches: [Branch, Branch]
+  leaves: (string | (never[] & { info: { id: number } }))[]
+}
+
+// holds: data.read-only-through
+export function nestedLists({ nested }: Read<{ nested: NestedLists }>) {
+  const first: number = nested.pair[0]
+  const name: string = nested.rest[0]
+  const child: Branch = nested.branches[0]
+  // Assignability to an element such as unknown or object does not make a tuple recursive.
+  const opaque: NestedLists['opaque'] = nested.opaque
+  const records: NestedLists['records'] = nested.records
+  const tagged: true = nested.tagged[brand]
+  const source: string | undefined = nested.extra.source
+  const slot: 'first' | undefined = nested.slot[0]
+  // @ts-expect-error A scalar list can carry additional object data.
+  nested.extra.info.name = name
+  // Elements may be assignable to their container while carrying additional fields.
+  // @ts-expect-error A recursive array retains read-only metadata.
+  nested.children[0]!.info.id++
+  // @ts-expect-error A recursive tuple can also carry metadata.
+  if (typeof nested.branches[0] !== 'string') nested.branches[0].info.id++
+  // @ts-expect-error Even an empty list can carry metadata.
+  if (typeof nested.leaves[0] === 'object') nested.leaves[0].info.id++
+  nested.mutable.push({ title: name, tags: [] })
+  // @ts-expect-error A declared readonly list stays readonly.
+  nested.fixed.push({ title: name, tags: [] })
+  // @ts-expect-error An element's fields stay readonly even inside a list declared mutable.
+  if (nested.mutable[0]) nested.mutable[0].title = 'changed'
+  return { first, name, child, opaque, records, tagged, source, slot }
+}
 
 // holds: data.read-only-through
 export const handled = [
@@ -53,7 +158,7 @@ export const handled = [
   }),
 ]
 
-// What an exit, `read`, `snapshot` and what an answer awaits are handed cannot be written either, and what
+// What an exit, `read`, `snapshot` and a two-phase answer's done are handed cannot be written either, and what
 // was read is an answer as it is
 type Lists = { LIST: { args: {}; answer: string[] } }
 
@@ -78,29 +183,27 @@ export const leaving = [
   }),
   state<Shelf, ShelfEvent, Lists>()({
     ...shelf,
-    answers: {
-      LIST: (_args, { awaits }) =>
-        awaits(
-          () => 1,
-          (_value, { data }) => {
-            // @ts-expect-error nor is what makes an answer of what work gave
-            data.items.push('pushed')
-            return data.items
-          },
-        ),
-    },
+    answers: (answer) => ({
+      LIST: answer({
+        work: () => 1,
+        done: (_outcome, { data }) => {
+          // @ts-expect-error nor is a two-phase answer's done
+          data.items.push('pushed')
+          return data.items
+        },
+      }),
+    }),
   }),
   state<Shelf, ShelfEvent, Lists>()({
     ...shelf,
-    answers: {
-      // What was read answers as it is, whether work gives it or a step makes it of what work gave
-      LIST: (_args, { data, awaits }) =>
-        awaits(
-          () => data.items,
-          (items) => items,
-          (_failure, { data }) => data.items,
-        ),
-    },
+    answers: (answer) => ({
+      // What was read answers as it is, whether prepare hands it to work or done returns it
+      LIST: answer({
+        prepare: (_args, { data }) => data.items,
+        work: (items) => items,
+        done: (outcome, { data }) => (outcome.ok ? outcome.value : data.items),
+      }),
+    }),
   }),
 ]
 
@@ -235,89 +338,495 @@ export const starting = [
   sys.start('kid', kid, { ids: shown?.data.items ?? [] }),
 ]
 
-// What a kernel leaves alone keeps its type: a value of a class with private members, a function, a map, a set, a
-// date, a pattern, a promise and an error are neither frozen nor typed as frozen
+// Non-plain kinds (Map, Set, WeakMap, WeakSet, Date, RegExp, Error, Promise, bytes, functions, class instances with
+// private members) are refused at the door in data, given, nested states, events, internal events, and asks.
 class Conn {
   #socket = 1
   send(): number {
     return this.#socket
   }
 }
-type Held = {
-  data: {
-    conn: Conn | null
-    call: () => number
-    byName: Map<string, number>
-    lookup: ReadonlyMap<string, number>
-    names: Set<string>
-    members: ReadonlySet<string>
-    weak: WeakMap<object, number>
-    seen: WeakSet<object>
-    when: Date
-    pattern: RegExp
-    later: Promise<number>
-    failure: Error
-    point: { x: number }
-  }
+type IndexedCalls = { [key: string]: { single: unknown }; save: { single: Date } }
+type Tree = { readonly n: number; readonly children: readonly Tree[] }
+type PlainData = {
+  counts: Record<string, number>
+  tags: string[]
+  whenMs: number
+  bytesHex: string
+  tree: Tree
+  point: { x: number }
 }
-type HeldEvent = { type: 'USE' } | { type: 'WRITE' }
-const use = (_conn: Conn): void => {}
-const heldData: Held['data'] = {
-  conn: null,
-  call: () => 1,
-  byName: new Map(),
-  lookup: new Map(),
-  names: new Set(),
-  members: new Set(),
-  weak: new WeakMap(),
-  seen: new WeakSet(),
-  when: new Date(0),
-  pattern: /x/,
-  later: Promise.resolve(1),
-  failure: new Error('x'),
+const plainData: PlainData = {
+  counts: {},
+  tags: [],
+  whenMs: 0,
+  bytesHex: '',
+  tree: { n: 0, children: [] },
   point: { x: 0 },
 }
 
-// holds: data.read-only-through
-export const opaque = [
-  state<Held, HeldEvent>()({
-    data: heldData,
-    on: {
-      USE: (_event, { data }) => {
-        if (data.conn !== null) use(data.conn)
-        data.byName.set('a', data.call())
-        data.names.add('a')
-        data.weak.set(data.point, 1)
-        data.seen.add(data.point)
-        data.when.setTime(0)
-        data.pattern.lastIndex = 0
-        data.failure.message = 'changed'
-        void data.later.then((n) => n + 1)
+// holds: data.plain-values
+export const plainOnly = [
+  // Plain data, recursive plain types, branded strings, and optional fields compile cleanly
+  state<
+    { data: PlainData; initial: 'a'; states: { a: { given: { id: string } } } },
+    { type: 'PING'; at?: number },
+    { GET: { args: { key: string }; answer: PlainData } }
+  >()({
+    data: plainData,
+    initial: 'a',
+    states: { a: { data: { id: given } } },
+    answers: { GET: () => plainData },
+  }),
+  // Every refused kind in data
+  state<{ data: { byName: Map<string, number> } }>()({
+    // @ts-expect-error Map is refused in data
+    data: { byName: new Map() },
+  }),
+  state<{ data: { names: Set<string> } }>()({
+    // @ts-expect-error Set is refused in data
+    data: { names: new Set() },
+  }),
+  state<{ data: { weak: WeakMap<object, number> } }>()({
+    // @ts-expect-error WeakMap is refused in data
+    data: { weak: new WeakMap() },
+  }),
+  state<{ data: { seen: WeakSet<object> } }>()({
+    // @ts-expect-error WeakSet is refused in data
+    data: { seen: new WeakSet() },
+  }),
+  state<{ data: { when: Date } }>()({
+    // @ts-expect-error Date is refused in data
+    data: { when: new Date(0) },
+  }),
+  state<{ data: { pattern: RegExp } }>()({
+    // @ts-expect-error RegExp is refused in data
+    data: { pattern: /x/ },
+  }),
+  state<{ data: { failure: Error } }>()({
+    // @ts-expect-error Error is refused in data
+    data: { failure: new Error('x') },
+  }),
+  state<{ data: { later: Promise<number> } }>()({
+    // @ts-expect-error Promise is refused in data
+    data: { later: Promise.resolve(1) },
+  }),
+  state<{ data: { bytes: Uint8Array } }>()({
+    // @ts-expect-error Uint8Array is refused in data
+    data: { bytes: new Uint8Array(1) },
+  }),
+  state<{ data: { buf: ArrayBuffer } }>()({
+    // @ts-expect-error ArrayBuffer is refused in data
+    data: { buf: new ArrayBuffer(4) },
+  }),
+  state<{ data: { call: () => number } }>()({
+    // @ts-expect-error function is refused in data
+    data: { call: () => 1 },
+  }),
+  state<{ data: { conn: Conn | null } }>()({
+    // @ts-expect-error class instance with private member is refused in data
+    data: { conn: null },
+  }),
+  state<{ data: { secret: Secret | null } }>()({
+    // @ts-expect-error private-field-only class instance (no methods) is refused in data
+    data: { secret: null },
+  }),
+  // Nested inside objects, arrays, given, and nested states
+  state<{ data: { nested: { items: Date[] } } }>()({
+    // @ts-expect-error nested Date inside array is refused in data
+    data: { nested: { items: [] } },
+  }),
+  state<{ given: { when: Date } }>()({
+    // @ts-expect-error Date in given is refused
+    data: { when: given },
+  }),
+  state<{ initial: 'a'; states: { a: { data: { m: Map<string, number> } } } }>()({
+    initial: 'a',
+    states: {
+      a: {
+        // @ts-expect-error Map in nested state data is refused
+        data: { m: new Map() },
       },
-      // @ts-expect-error what is plain is still frozen beside them
-      WRITE: (_event, { data }) => void (data.point.x = 1),
     },
   }),
-  // Each is the type it was declared, not a table of read-only fields
-  (data: Read<Held['data']>) => {
-    const kept: [
-      Same<typeof data.conn, Conn | null>,
-      Same<typeof data.call, () => number>,
-      Same<typeof data.byName, Map<string, number>>,
-      Same<typeof data.lookup, ReadonlyMap<string, number>>,
-      Same<typeof data.names, Set<string>>,
-      Same<typeof data.members, ReadonlySet<string>>,
-      Same<typeof data.weak, WeakMap<object, number>>,
-      Same<typeof data.seen, WeakSet<object>>,
-      Same<typeof data.when, Date>,
-      Same<typeof data.pattern, RegExp>,
-      Same<typeof data.later, Promise<number>>,
-      Same<typeof data.failure, Error>,
-    ] = [true, true, true, true, true, true, true, true, true, true, true, true]
-    // @ts-expect-error where a plain object is
-    const plain: Same<typeof data.point, { x: number }> = true
-    return [kept, plain]
+  // Refused in events, internal events, ask args, and ask answers
+  // @ts-expect-error function in event is refused
+  state<{}, { type: 'SET'; fn: () => number }>()({}),
+  // @ts-expect-error Date in internal event is refused
+  state<{}, never, Record<never, never>, { type: 'TICK'; when: Date }>()({}),
+  // @ts-expect-error Set in ask args is refused
+  state<{}, never, { SAVE: { args: { tags: Set<string> }; answer: number } }>()({
+    answers: { SAVE: () => 1 },
+  }),
+  // @ts-expect-error Error in ask answer is refused
+  state<{}, never, { CHECK: { args: {}; answer: Error } }>()({
+    answers: { CHECK: () => new Error('no') },
+  }),
+  // @ts-expect-error Date in shape progress is refused
+  state<{ progress: Date }>()({}),
+  // @ts-expect-error Date in shape calls.single input is refused
+  state<{ calls: { save: { single: Date } } }>()({
+    calls: (call) => ({ save: call.single({ work: (d: Date) => d.getTime() }) }),
+  }),
+  // @ts-expect-error Map in shape calls.each input is refused
+  state<{ calls: { sync: { each: Map<string, number> } } }>()({
+    calls: (call) => ({ sync: call.each({ work: () => 1 }) }),
+  }),
+  // @ts-expect-error Set in shape calls.many input is refused
+  state<{ calls: { run: { many: Set<string> } } }>()({
+    calls: (call) => ({ run: call.many({ work: () => 1 }) }),
+  }),
+  // @ts-expect-error Date in ask progress is refused
+  state<{}, never, { STREAM: { args: {}; answer: number; progress: Date } }>()({
+    answers: { STREAM: () => 1 },
+  }),
+  // @ts-expect-error Date in optional ask args is refused
+  state<{}, never, { OPT_ARGS: { args?: Date; answer: number } }>()({
+    answers: { OPT_ARGS: () => 1 },
+  }),
+  // @ts-expect-error Date in optional ask progress is refused
+  state<{}, never, { OPT_PROG: { answer: number; progress?: Date } }>()({
+    answers: { OPT_PROG: () => 1 },
+  }),
+  // @ts-expect-error Date in optional ask refuses is refused
+  state<{}, never, { OPT_REF: { answer: number; refuses?: { no: { when: Date } } } }>()({
+    answers: { OPT_REF: () => 1 },
+  }),
+  // @ts-expect-error Date in one arm of a union AskShape with optional args is refused (pins BadAsk distribution)
+  state<{}, never, { UNION_OPT: { args?: Date; answer: number } | { answer: string } }>()({
+    answers: { UNION_OPT: () => 1 },
+  }),
+  // @ts-expect-error Date in ask refuses payload is refused
+  state<{}, never, { DENY: { args: {}; answer: number; refuses: { no: { when: Date } } } }>()({
+    answers: { DENY: () => 1 },
+  }),
+  defineNet<{ here: {}; peers: {}; views: {} }>().state<{ data: { d: Date } }>()({
+    // @ts-expect-error Date in defineNet data is refused
+    data: { d: new Date() },
+  }),
+  // Strict Error identity (under required `lib: es2022`): Error, TypeError, RangeError, EvalError, SyntaxError,
+  // and mutable { name; message; stack?; cause? } are refused; AggregateError, Error & { code }, Readonly<Error>,
+  // Partial<Error>, and { name; message; stack? } records compile and are checked at run time.
+  state<{ data: { failure: Error | null } }>()({
+    // @ts-expect-error Error | null is refused in data
+    data: { failure: null },
+  }),
+  state<{ data: { failure: TypeError | null } }>()({
+    // @ts-expect-error TypeError is refused in data (identical shape to Error)
+    data: { failure: null },
+  }),
+  state<{ data: { failure: RangeError | null } }>()({
+    // @ts-expect-error RangeError is refused in data
+    data: { failure: null },
+  }),
+  state<{ data: { failure: EvalError | null } }>()({
+    // @ts-expect-error EvalError is refused in data
+    data: { failure: null },
+  }),
+  state<{ data: { failure: SyntaxError | null } }>()({
+    // @ts-expect-error SyntaxError is refused in data
+    data: { failure: null },
+  }),
+  state<{ data: { failure: { name: string; message: string; stack?: string; cause?: unknown } | null } }>()({
+    // @ts-expect-error mutable { name; message; stack?; cause? } is identical to ES2022 Error
+    data: { failure: null },
+  }),
+  // Depth cap boundary: depth 16 (16 nested hops from declared root) is refused; depth 17 is accepted (caught at run time)
+  state<{ data: Depth16Date }>()({
+    // @ts-expect-error Date at depth 16 (just inside cap) is refused
+    data: null as unknown as Depth16Date,
+  }),
+  state<{ data: Depth16Fn }>()({
+    // @ts-expect-error Function at depth 16 (just inside cap) is refused directly by LeafBad
+    data: null as unknown as Depth16Fn,
+  }),
+  // Explicit fields must be checked even when an index signature accepts anything.
+  state<{ data: { [key: string]: unknown; when: Date } }>()({
+    // @ts-expect-error the string index cannot hide when
+    data: { when: new Date() },
+  }),
+  state<{ data: { [key: number]: unknown; 0: Date } }>()({
+    // @ts-expect-error the numeric index cannot hide 0
+    data: { 0: new Date() },
+  }),
+  state<{ data: { [key: `meta${string}`]: unknown; metaWhen?: Date } }>()({
+    // @ts-expect-error the template index cannot hide an optional field
+    data: {},
+  }),
+  // @ts-expect-error the named call has a non-plain input even though the index is wider
+  {} satisfies PlainDeclared<{ calls: IndexedCalls }, never, {}, never>,
+  // @ts-expect-error the named ask has a non-plain answer even though the index is wider
+  state<{}, never, { [key: string]: { answer: unknown }; GET: { answer: Date } }>()({}),
+  // Number-keyed properties and extra non-plain properties on Array subclasses / intersected arrays are refused
+  state<{ data: { byNum: Record<number, Date> } }>()({
+    // @ts-expect-error Date in Record<number, Date> is refused
+    data: { byNum: {} },
+  }),
+  state<{ data: { 0: Date } }>()({
+    // @ts-expect-error Date on literal numeric key 0 is refused
+    data: { 0: new Date() },
+  }),
+  state<{ data: { a: ArrWithDate } }>()({
+    // @ts-expect-error Array subclass holding Date / method is refused
+    data: { a: new ArrWithDate() },
+  }),
+  state<{ data: { a: number[] & { when: Date } } }>()({
+    // @ts-expect-error intersected array holding Date is refused
+    data: { a: Object.assign([1], { when: new Date() }) },
+  }),
+  state<{ data: { a: unknown[] & { 42: Date } } }>()({
+    // @ts-expect-error intersected array holding literal numeric key with Date is refused
+    data: { a: Object.assign([], { 42: new Date() }) },
+  }),
+  state<{ data: { a: ArrNum } }>()({
+    // @ts-expect-error Array subclass holding literal numeric key with Date is refused
+    data: { a: new ArrNum() },
+  }),
+  state<{ data: { a: readonly number[] & { push: Date } } }>()({
+    // @ts-expect-error readonly array with non-plain property named after mutable-only method is refused
+    data: { a: Object.assign([], { push: new Date() }) as readonly number[] & { push: Date } },
+  }),
+  state<{ data: { a: readonly [string, number] & { push: Date } } }>()({
+    // @ts-expect-error readonly tuple with non-plain property named after mutable-only method is refused
+    data: { a: Object.assign(['a', 1], { push: new Date() }) as unknown as readonly [string, number] & { push: Date } },
+  }),
+]
+
+type ExactKind<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never
+class ArrWithDate extends Array<number> {
+  when = new Date()
+  helper() {
+    return 1
+  }
+}
+class ArrNum extends Array<unknown> {
+  0: Date = new Date()
+}
+class Secret {
+  #id = 1
+  readonly label = 'x'
+  readonly tag = this.#id
+}
+// Pin exact refused kind strings for every LeafBad arm (prevents method-bearing built-ins and supertypes from falling through to 'a function')
+export const pinnedNonPlainKinds: readonly [
+  ExactKind<NonPlain<() => number>, 'a function'>,
+  ExactKind<NonPlain<Function>, 'a function'>,
+  ExactKind<NonPlain<new () => { x: number }>, 'a function'>,
+  ExactKind<NonPlain<Map<string, number>>, 'a Map'>,
+  ExactKind<NonPlain<ReadonlyMap<string, number>>, 'a Map'>,
+  ExactKind<NonPlain<Set<string>>, 'a Set'>,
+  ExactKind<NonPlain<ReadonlySet<string>>, 'a Set'>,
+  ExactKind<NonPlain<WeakMap<object, number>>, 'a WeakMap'>,
+  ExactKind<NonPlain<WeakSet<object>>, 'a WeakSet'>,
+  ExactKind<NonPlain<Date>, 'a Date'>,
+  ExactKind<NonPlain<RegExp>, 'a RegExp'>,
+  ExactKind<NonPlain<Error>, 'an Error'>,
+  ExactKind<NonPlain<Promise<number>>, 'a Promise'>,
+  ExactKind<NonPlain<PromiseLike<number>>, 'a Promise'>,
+  ExactKind<NonPlain<Uint8Array>, 'bytes'>,
+  ExactKind<NonPlain<ArrayBuffer>, 'bytes'>,
+  ExactKind<NonPlain<SharedArrayBuffer>, 'bytes'>,
+  ExactKind<NonPlain<Secret>, 'a class instance'>,
+] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+
+export const indexedKinds: readonly [
+  ExactKind<NonPlain<{ [key: string]: unknown; [n: number]: Date }>, 'a Date'>,
+  ExactKind<NonPlain<{ [key: string]: unknown; [tag: `meta${string}`]: Date }>, 'a Date'>,
+  ExactKind<NonPlain<{ [key: symbol]: Date; id: string }>, never>,
+  ExactKind<NonPlain<{ [key: string]: unknown; when: number }>, never>,
+] = [true, true, true, true]
+
+// Plain records that structurally resemble Error (name, message, stack?) and Error variants outside strict identity
+// are NOT refused by the types (runtime prototype checks still refuse real Error instances)
+interface Contact {
+  id: string
+  name: string
+  email: string
+  message: string
+}
+type NamedMessage = { name: string; message: string }
+type MutableErrorRecord = { name: string; message: string; stack?: string }
+type NormalizedWorkError = {
+  readonly name: string
+  readonly message: string
+  readonly stack?: string
+  readonly code?: string | number
+  readonly cause?: unknown
+}
+type PlainTree = { readonly value: number; readonly children: readonly PlainTree[] }
+type PlainJson = null | boolean | number | string | readonly PlainJson[] | { readonly [k: string]: PlainJson }
+type Grow<T> = { readonly v: T; readonly next: Grow<readonly T[]> | null }
+type Nest4<X> = { a: { b: { c: { d: X } } } }
+type Depth16Date = Nest4<Nest4<Nest4<Nest4<Date | null>>>>
+type Depth16Fn = Nest4<Nest4<Nest4<Nest4<Function>>>>
+type Depth17Date = { a: Depth16Date }
+
+// holds: data.plain-values
+export const plainErrorLikeAndRecursive = [
+  state<{ data: { contacts: Contact[] } }>()({ data: { contacts: [] } }),
+  state<{ data: { note: NamedMessage } }, { type: 'LOG'; note: NamedMessage }>()({
+    data: { note: { name: 'a', message: 'b' } },
+  }),
+  state<{ data: { err: MutableErrorRecord | null } }>()({ data: { err: null } }),
+  state<{ data: { lastError: NormalizedWorkError | null } }>()({ data: { lastError: null } }),
+  // Error-shaped plain records are read-only through `Read<T>` (not exempted by `Left<T>`):
+  (errRec: Read<MutableErrorRecord>) => {
+    // @ts-expect-error error-shaped plain record fields are read-only
+    errRec.message = 'mutated'
   },
+  // Plain bigint and symbol primitives compile cleanly:
+  state<{ data: { big: bigint; sym: symbol } }>()({ data: { big: 1n, sym: Symbol('x') } }),
+  // Error variants outside strict identity compile and are checked by prototype at run time:
+  state<{ data: { agg: AggregateError | null } }>()({ data: { agg: null } }),
+  state<{ data: { coded: (Error & { code: number }) | null } }>()({ data: { coded: null } }),
+  state<{ data: { ro: Readonly<Error> | null } }>()({ data: { ro: null } }),
+  state<{ data: { part: Partial<Error> | null } }>()({ data: { part: null } }),
+  // Regular recursive and expanding recursive types compile with no TS2589 and no wrong refusal:
+  state<{ data: { tree: PlainTree; json: PlainJson } }>()({
+    data: { tree: { value: 1, children: [] }, json: { ok: [1, 'two', null] } },
+  }),
+  state<
+    { data: { g: Grow<number> } },
+    { type: 'GROW'; g: Grow<string> },
+    { ECHO: { args: { g: Grow<number> }; answer: Grow<string> } }
+  >()({
+    data: { g: { v: 1, next: null } },
+    answers: { ECHO: () => ({ v: 'ok', next: null }) },
+  }),
+  // Depth 17 (just outside depth cap 16) compiles and is caught at run time:
+  state<{ data: Depth17Date }>()({
+    data: null as unknown as Depth17Date,
+  }),
+]
+
+// Generic state factories: unresolved type parameters compile cleanly (V-10 includes generic event forms),
+// while concrete non-plain siblings beside a generic T are still refused (V-3).
+// holds: data.plain-values
+export const genericStateFactories = [
+  <T extends { id: string }>() => state<{ data: { items: T[] } }>()({ data: { items: [] } }),
+  <T>() => state<{ data: { current: T | null } }>()({ data: { current: null } }),
+  <T>() => state<{ data: { [key: string]: unknown; current: T | null } }>()({ data: { current: null } }),
+  <T>() =>
+    // @ts-expect-error neither a generic sibling nor an index signature may hide a concrete Date
+    state<{ data: { [key: string]: unknown; current: T | null; when: Date | null } }>()({
+      data: { current: null, when: null },
+    }),
+  <T extends string>() => state<{ data: { tags: T[] } }>()({ data: { tags: [] } }),
+  <E extends { type: string }>() => state<{ data: { n: number } }, E>()({ data: { n: 0 } }),
+  <E extends { type: 'PING' } | { type: 'PONG' }>() => state<{ data: { n: number } }, E>()({ data: { n: 0 } }),
+  <T>() =>
+    // @ts-expect-error concrete Date sibling beside generic T is refused
+    state<{ data: { cur: T | null; when: Date | null } }>()({ data: { cur: null, when: null } }),
+  <T>() =>
+    // @ts-expect-error concrete nested Date sibling beside generic T is refused
+    state<{ data: { w: { x: T; d: Date } | null } }>()({ data: { w: null } }),
+  <T>() =>
+    // @ts-expect-error concrete Date in given beside generic T in data is refused
+    state<{ data: { cur: T | null }; given: { when: Date | null } }>()({ data: { cur: null, when: given } }),
+  <T>() =>
+    // @ts-expect-error concrete Date inside nested array union beside generic T[] is refused
+    state<{ data: { x: (T[] | Date)[] } }>()({ data: { x: [] } }),
+  <T>(x: {
+    readonly data: unknown
+  }): PlainDeclared<{ data: { a: number[] & { ok: T; bad: Date } } }, never, Record<never, never>, never> =>
+    // @ts-expect-error concrete Date extra property on intersected array beside generic T extra property is refused
+    x,
+  <D extends object>(x: {
+    readonly data: unknown
+  }): PlainDeclared<{ data: D; given: { when: Date } }, never, Record<never, never>, never> =>
+    // @ts-expect-error concrete Date in given beside bare generic D in data is refused
+    x,
+  <G extends object>(x: {
+    readonly data: unknown
+  }): PlainDeclared<{ data: { when: Date }; given: G }, never, Record<never, never>, never> =>
+    // @ts-expect-error concrete Date in data beside bare generic G in given is refused
+    x,
+  <T>() =>
+    // @ts-expect-error concrete Date in reports beside generic T in progress is refused
+    state<{ reports: { type: 'R'; when: Date }; progress: T }>()({}),
+  <R extends { type: string }>() =>
+    // @ts-expect-error concrete Date in progress beside generic R in reports is refused
+    state<{ reports: R; progress: Date }>()({}),
+  <T>() =>
+    // @ts-expect-error concrete Date in calls.b beside generic T in calls.a is refused
+    state<{ calls: { a: { single: T }; b: { single: Date } } }>()({
+      calls: (call) => ({ a: call.single({ work: () => 1 }), b: call.single({ work: () => 1 }) }),
+    }),
+  <C extends Record<string, CallShape>>(x: {}): PlainDeclared<
+    { calls: C; progress: Date },
+    never,
+    Record<never, never>,
+    never
+  > =>
+    // @ts-expect-error concrete Date in progress beside generic calls map C is refused
+    x,
+  <CallA extends CallShape>(x: {}): PlainDeclared<
+    { calls: { a: CallA; b: { single: Date } } },
+    never,
+    Record<never, never>,
+    never
+  > =>
+    // @ts-expect-error concrete Date in calls.b beside generic CallShape CallA is refused
+    x,
+  <Q extends AskShape>(x: {}): PlainDeclared<{}, never, { A: Q; B: { args: Date; answer: number } }, never> =>
+    // @ts-expect-error concrete Date in ask B beside generic AskShape Q is refused
+    x,
+  // Union CallShape with a generic arm beside a concrete non-plain arm (pins Definite in BadCall single/each/many):
+  <T>(x: {}): PlainDeclared<{ calls: { c: { single: T } | { each: Date } } }, never, Record<never, never>, never> =>
+    // @ts-expect-error concrete Date in each arm beside generic single arm is refused
+    x,
+  <T>(x: {}): PlainDeclared<{ calls: { c: { each: T } | { single: Date } } }, never, Record<never, never>, never> =>
+    // @ts-expect-error concrete Date in single arm beside generic each arm is refused
+    x,
+  <T>(x: {}): PlainDeclared<{ calls: { c: { many: T } | { single: Date } } }, never, Record<never, never>, never> =>
+    // @ts-expect-error concrete Date in single arm beside generic many arm is refused
+    x,
+  // Pure generic calls / CallShape / AskShape with plain siblings still compile:
+  <C extends Record<string, CallShape>>(x: {}): PlainDeclared<
+    { calls: C; progress: number },
+    never,
+    Record<never, never>,
+    never
+  > => x,
+  <Q extends AskShape>(x: {}): PlainDeclared<{}, never, { A: Q; B: { args: number; answer: string } }, never> => x,
+  <T>() =>
+    // @ts-expect-error concrete Date in ask answer beside generic T in ask args is refused
+    state<{}, never, { FETCH: { args: T; answer: Date } }>()({ answers: { FETCH: () => new Date() } }),
+  <T>() =>
+    // @ts-expect-error concrete Date in ask args beside generic T in ask answer is refused
+    state<{}, never, { FETCH: { args: Date; answer: T; refuses: 'no' } }>()({
+      answers: { FETCH: (_a, { refuse }) => refuse('no', 'nope') },
+    }),
+  <T>() =>
+    // @ts-expect-error concrete Date in ask args beside generic T in ask progress is refused
+    state<{}, never, { FETCH: { args: Date; answer: number; progress: T } }>()({
+      answers: { FETCH: () => 1 },
+    }),
+  <F extends Record<string, object>>() =>
+    // @ts-expect-error concrete Date in ask args beside generic F in ask refuses is refused
+    state<{}, never, { FETCH: { args: Date; answer: number; refuses: F } }>()({
+      answers: { FETCH: () => 1 },
+    }),
+  <T>() =>
+    // @ts-expect-error concrete Date in ask B beside generic T in ask A is refused
+    state<{}, never, { A: { args: T; answer: number }; B: { args: Date; answer: number } }>()({
+      answers: { A: () => 1, B: () => 2 },
+    }),
+  <T>() =>
+    // @ts-expect-error concrete Date in event arm beside generic T in sibling event arm is refused
+    state<{}, { type: 'A'; x: T } | { type: 'B'; when: Date }>()({}),
+]
+
+// Known limit (C-8): unions or intersections of an unconstrained type parameter with a non-plain type compile today
+// and are enforced at run time (conformance/data.ts). Kept without @ts-expect-error so a future TypeScript version
+// or type-level improvement that refuses them is noticed immediately.
+// holds: data.plain-values
+export const unconstrainedGenericNonPlainKnownLimits = [
+  <T>() => state<{ data: { cur: T | Date } }>()({ data: { cur: null as unknown as T | Date } }),
+  <T>() => state<{ data: { cur: T | Map<string, number> | null } }>()({ data: { cur: null } }),
+  <T>() => state<{ data: { xs: (T | Date)[] } }>()({ data: { xs: [] } }),
+  <T>() => state<{ data: { x: T & { d: Date } } }>()({ data: { x: null as unknown as T & { d: Date } } }),
+  <T>() => state<{}, never, { F: { args: T | Date; answer: number } }>()({ answers: { F: () => 1 } }),
 ]
 
 // What is declared `unknown` or `any` is read as it was declared: neither is taken to be an object
@@ -343,11 +852,8 @@ export const leftOut = [
   (): object => optional.o,
 ]
 
-/** Whether two types are one, rather than each assignable to the other. */
-type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
-
-// A class whose members are all public has the type of a table of them, so the compiler cannot tell an instance of it
-// from a plain object: it is typed as one, though a kernel leaves it as it is
+// A class whose members are all public has the structural type of a table of them, so the compiler cannot tell an
+// instance of it from a plain object; the kernel refuses it at run time
 class Open {
   x = 0
 }
@@ -383,7 +889,7 @@ type MaybeReaching = {
 }
 type Tagged = { data: { tags: string[] } }
 const tagged: Tagged['data'] = { tags: [] }
-const reaching = stateIn<Reaching>({ peers: { window: true } })<Tagged, { type: 'GO' }>()
+const reaching = defineNet<Reaching>({ peers: { window: true } }).state<Tagged, { type: 'GO' }>()
 declare const finder: Handle<Tagged, never, { FIND: { args: { tags: string[] }; answer: number } }>
 
 // holds: data.read-only-through
@@ -420,7 +926,7 @@ export const reached = [
       by: follow({ feature: 'notes', view: 'by', from: ['tags'], args: ({ tags }) => ({ tags }), updated: () => {} }),
     }),
   }),
-  stateIn<MaybeReaching>()<Tagged>()({
+  defineNet<MaybeReaching>().state<Tagged>()({
     data: tagged,
     follows: (follow) => ({
       by: follow({ feature: 'notes', view: 'by', from: ['tags'], args: ({ tags }) => ({ tags }), updated: () => {} }),
@@ -459,7 +965,7 @@ export const initialRead = [
 ]
 
 // A move gives the state it enters what was read as it is: a list read from data is given to a state that takes it,
-// from a handler, from an answer that moves, and from the step an answer's awaited work ends in
+// from a handler, from an answer that moves, and from a two-phase answer's `done`
 type Moved = { data: { items: string[] }; states: { open: {}; done: { given: { snapshot: string[] } } } }
 type MoveAsks = { FINISH: { args: {}; answer: 'done' }; LATER: { args: {}; answer: 'done' } }
 // holds: data.read-only-through
@@ -470,14 +976,13 @@ export const movedWith = [
     states: {
       open: {
         on: { CLOSE: (_event, { data }) => ({ at: 'done', data: { snapshot: data.items } }) },
-        answers: {
+        answers: (answer) => ({
           FINISH: (_args, { data }) => answered('done' as const, { at: 'done', data: { snapshot: data.items } }),
-          LATER: (_args, { awaits }) =>
-            awaits(
-              async () => 1,
-              (_value, { data }) => answered('done' as const, { at: 'done', data: { snapshot: data.items } }),
-            ),
-        },
+          LATER: answer({
+            work: async () => 1,
+            done: (_outcome, { data }) => answered('done' as const, { at: 'done', data: { snapshot: data.items } }),
+          }),
+        }),
       },
       done: { data: { snapshot: given } },
     },

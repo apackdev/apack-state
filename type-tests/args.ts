@@ -6,7 +6,7 @@
 // `@ts-expect-error` that fails the build if it compiles. Nothing here runs.
 import {
   state,
-  stateIn,
+  defineNet,
   type ArgsDeclared,
   type ArgsOf,
   type AnyState,
@@ -58,8 +58,8 @@ type Calls = {
   data: { ids: string[]; rev: number }
   calls: { bare: 'single'; ping: 'single'; find: 'single'; remote: 'single' }
 }
-const nothing = stateIn<Nothing>({ peers: { remote: true } })<{ data: { ids: string[]; rev: number } }>()
-const calling = stateIn<Nothing>({ peers: { remote: true } })<Calls>()
+const nothing = defineNet<Nothing>({ peers: { remote: true } }).state<{ data: { ids: string[]; rev: number } }>()
+const calling = defineNet<Nothing>({ peers: { remote: true } }).state<Calls>()
 const data = { ids: [], rev: 0 }
 declare const sys: System
 declare const svc: Handle<{}, never, Svc>
@@ -128,7 +128,7 @@ export const leftOut = [
 ]
 
 // An answer to an ask that declares no arguments is handed `{}`, typed `{}`, the value every asker hands it, so it
-// reads no field of it: as a step, and in each phase of one that awaits work
+// reads no field of it: as a step, and in each phase of a two-phase answer
 type Bare = { BARE: { answer: string }; PAGE: { args: { page?: number }; answer: string } }
 // holds: handler.net-checked
 export const answering = [
@@ -312,9 +312,13 @@ export const refused = [
   // @ts-expect-error and `undefined` declared with a `?`
   state<{}, never, Optional>()({ answers: { MAYBE: () => '' } }),
   // @ts-expect-error in a net as well
-  stateIn<{ here: {}; views: {} }>()<{}, never, Unset>()({ answers: { UNSET: () => '' } }),
+  defineNet<{ here: {}; views: {} }>().state<{}, never, Unset>()({ answers: { UNSET: () => '' } }),
   // @ts-expect-error what it does as it is entered, and holds outside, changes none of it
-  state<{}, never, Undef>()({ answers: { VOID: () => '' }, entered: () => undefined, effect: () => undefined }),
+  state<{}, never, Undef>()({
+    answers: { VOID: () => '' },
+    entered: () => undefined,
+    holds: (hold) => ({ h: hold(() => undefined) }),
+  }),
   // The asks of a state its shape says it starts, one or one for each key, however deep in its shape
   // @ts-expect-error
   state<{ starts: { kid: typeof undefKid } }>()({ starts: (start) => ({ kid: start({ state: undefKid }) }) }),
@@ -325,25 +329,25 @@ export const refused = [
     states: { a: { starts: (start) => ({ kid: start({ state: unsetKid }) }) } },
   }),
   // @ts-expect-error
-  stateIn<{ here: {}; views: {} }>()<{ data: { ids: string[] }; starts: { kid: Each<typeof eitherKid> } }>()({
+  defineNet<{ here: {}; views: {} }>().state<{ data: { ids: string[] }; starts: { kid: Each<typeof eitherKid> } }>()({
     data: { ids: [] },
     starts: (start) => ({ kid: start({ each: 'ids', state: eitherKid }) }),
   }),
   // The asks of a state of the net, of a peer of it, and its views
   // @ts-expect-error
-  stateIn<Netted<Undef>>()<{}>()({}),
+  defineNet<Netted<Undef>>().state<{}>()({}),
   // @ts-expect-error
-  stateIn<Netted<Unset>>()<{}>()({}),
+  defineNet<Netted<Unset>>().state<{}>()({}),
   // @ts-expect-error
-  stateIn<Peered<Either>>({ peers: { remote: true } })<{}>()({}),
+  defineNet<Peered<Either>>({ peers: { remote: true } }).state<{}>()({}),
   // @ts-expect-error
-  stateIn<Peered<Optional>>({ peers: { remote: true } })<{}>()({}),
+  defineNet<Peered<Optional>>({ peers: { remote: true } }).state<{}>()({}),
   // @ts-expect-error
-  stateIn<Viewed<{ args: undefined; rows: number }>>()<{}>()({}),
+  defineNet<Viewed<{ args: undefined; rows: number }>>().state<{}>()({}),
   // @ts-expect-error
-  stateIn<Viewed<{ args: void; rows: number }>>()<{}>()({}),
+  defineNet<Viewed<{ args: void; rows: number }>>().state<{}>()({}),
   // @ts-expect-error
-  stateIn<Viewed<{ args: undefined | void; rows: number }>>()<{}>()({}),
+  defineNet<Viewed<{ args: undefined | void; rows: number }>>().state<{}>()({}),
   // A union with anything else, `never` and `any` are declared
   state<{}, never, { A: { args: string | undefined; answer: 1 }; B: { args: never; answer: 1 } }>()({}),
   state<
@@ -351,11 +355,11 @@ export const refused = [
     never,
     { C: { args: string | void; answer: 1 }; D: { args: any; answer: 1 }; E: { args: unknown; answer: 1 } }
   >()({}),
-  stateIn<Viewed<{ args: { id: string } | undefined; rows: number }>>()<{}>()({}),
+  defineNet<Viewed<{ args: { id: string } | undefined; rows: number }>>().state<{}>()({}),
   state<{}, never, { F: { args: string; answer: 1 } }>()({
     answers: { F: () => 1 },
     entered: () => undefined,
-    effect: () => undefined,
+    holds: (hold) => ({ h: hold(() => undefined) }),
   }),
 ]
 
@@ -372,7 +376,7 @@ export const refusedWhereAsked = [
   sys.ask(undefHandle, 'UNSET', undefined),
   // @ts-expect-error either
   sys.ask(undefHandle, 'EITHER'),
-  stateIn<{ here: {}; views: {} }>()<{}>()({
+  defineNet<{ here: {}; views: {} }>().state<{}>()({
     loads: (load) => ({
       asked: load({
         work: async (_input, { ask }) => {
@@ -406,7 +410,7 @@ declare const voidName: 'VOID' & Refused<NoArgs>
 // holds: handler.net-checked
 export const onlyTheName = [
   sys.ask<Undef, 'VOID'>(undefHandle, voidName),
-  stateIn<{ here: {}; views: {} }>()<{ data: { n: number } }>()({
+  defineNet<{ here: {}; views: {} }>().state<{ data: { n: number } }>()({
     data: { n: 0 },
     loads: (load) => ({
       x: load({ work: async (_i, { ask }) => (await ask<Undef, 'VOID'>(undefStarted, voidName)).ok, done: () => {} }),
@@ -440,7 +444,7 @@ export const read = [
 type Forwarded = { here: { store: { events: never; asks: { OPEN: { args: { id: string }; answer: string } } & Bare } } }
 type Forwarding = Marked & { BARE: { answer: string } }
 // holds: answer.forward
-export const forwarded = stateIn<Forwarded & { views: {} }>()<{ data: { n: number } }, never, Forwarding>()({
+export const forwarded = defineNet<Forwarded & { views: {} }>().state<{ data: { n: number } }, never, Forwarding>()({
   data: { n: 0 },
   answers: {
     OPEN: (_args, { forward }) => forward('store'),
@@ -508,7 +512,7 @@ export const members = [
   // @ts-expect-error by a definition
   state<{}, never, Split>()({ answers: { SPLIT: () => 1 as const } }),
   // @ts-expect-error as a view of its net
-  stateIn<Viewed<{ args: undefined; rows: 1 } | { args: { id: string }; rows: 2 }>>()<{}>()({}),
+  defineNet<Viewed<{ args: undefined; rows: 1 } | { args: { id: string }; rows: 2 }>>().state<{}>()({}),
   // @ts-expect-error and by name
   sys.ask(split, 'SPLIT'),
   // and the name is all that is refused, as it is of any other
@@ -522,7 +526,7 @@ export const members = [
   > => true,
   // A union whose every member declares arguments, or none, is declared
   state<{}, never, Whole>()({ answers: { WHOLE: () => 2 as const } }),
-  stateIn<Viewed<{ args: { id: string }; rows: 1 } | { rows: 2 }>>()<{}>()({}),
+  defineNet<Viewed<{ args: { id: string }; rows: 1 } | { rows: 2 }>>().state<{}>()({}),
   (): Check<Matches<State<{}, never, Whole>, { asks: Whole }>> => true,
 ]
 
@@ -532,7 +536,7 @@ export function genericAsks<A extends Asks>() {
   return state<{}, never, A>()({})
 }
 export function genericNet<N extends Net>(options: never) {
-  return stateIn<N>(options)<{}>()({})
+  return defineNet<N>(options).state<{}>()({})
 }
 export function genericAsked<A extends Asks, Q extends keyof A & string>(
   of: Handle<{}, never, A>,
@@ -558,7 +562,7 @@ export const generic = [
   state<{ starts: { kid: typeof madeUndef } }>()({ starts: (start) => ({ kid: start({ state: madeUndef }) }) }),
   (): Check<Same<Matches<typeof madeUndef, { asks: Undef }>, Contracted>> => true,
   // @ts-expect-error a net made with them is refused by each concrete definition of it
-  stateIn<Netted<Undef>>()<{}>()({}),
+  defineNet<Netted<Undef>>().state<{}>()({}),
   // @ts-expect-error and where its system is made, with its options left out
   system<Netted<Undef>>(),
   // @ts-expect-error or given, of a peer and a view as well
@@ -605,9 +609,9 @@ export function quietOf<A extends Asks>(kid: State<{}, never, A>) {
 }
 const quietUndef = quietOf(undefKid)
 export function quietIn<A extends Asks>(kid: State<{}, never, A>) {
-  return stateIn<{ here: {}; views: {} }>()<{}>()({ starts: (start) => ({ kid: start({ state: kid }) }) })
+  return defineNet<{ here: {}; views: {} }>().state<{}>()({ starts: (start) => ({ kid: start({ state: kid }) }) })
 }
-/** The names what `state` or `stateIn` made is refused for, as it carries them. */
+/** The names what `state` or `defineNet` made is refused for, as it carries them. */
 type Carried<T> = T extends { readonly [W in Fix]?: infer R }
   ? R extends { readonly names: infer X }
     ? X
@@ -665,7 +669,7 @@ export const deep = [
   ),
   (): Check<Same<Carried<ReturnType<typeof quietOf<Svc>>>, never>> => true,
   // @ts-expect-error a definition held to a net is read the same
-  stateIn<{ here: {}; views: {} }>()<{}>()({ starts: (start) => ({ kid: start({ state: madeUndef }) }) }),
+  defineNet<{ here: {}; views: {} }>().state<{}>()({ starts: (start) => ({ kid: start({ state: madeUndef }) }) }),
   // @ts-expect-error a grandchild of a definition whose shape says nothing of what it starts
   state()({ starts: (start) => ({ mid: start({ state: midUndef }) }) }),
   // @ts-expect-error what each of its states starts, not only what they all do
@@ -681,7 +685,7 @@ export const deep = [
   (): Check<Same<Named<{ starts: { k: typeof kinUndef } }, {}>, 'k.VOID' | 'k.kin.VOID'>> => true,
 ]
 
-// What `state` or `stateIn` made carries what it is refused for, so taking it as a wider state hides nothing: it is
+// What `state` or `defineNet` made carries what it is refused for, so taking it as a wider state hides nothing: it is
 // refused as any state, as a state written by hand, in a table of states, and as a parameter of any state, as a
 // registry of systems keeps them and takes each
 // @ts-expect-error
@@ -693,7 +697,7 @@ const plainUndef: State<{}, never, {}> = quietUndef
 // @ts-expect-error what a concrete definition made is refused as well as the definition
 const definedUndef = state<{}, never, Undef>()({})
 // @ts-expect-error and what one held to a net made, for the net's
-const nettedUndef = stateIn<Netted<Undef>>()<{}>()({})
+const nettedUndef = defineNet<Netted<Undef>>().state<{}>()({})
 declare const eventedUndef: State<{}, { type: 'GO' }, Undef, { readonly names: 'VOID' }>
 function anyParent(kid: AnyState) {
   return state()({ starts: (start) => ({ kid: start({ state: kid }) }) })
@@ -753,7 +757,7 @@ export function widenShape<S extends Shape>(def: never): AnyState {
 }
 export function widenNet<N extends Net>(options: never): AnyState {
   // @ts-expect-error
-  return stateIn<N>(options)<{}>()({})
+  return defineNet<N>(options).state<{}>()({})
 }
 export function widenQuiet<A extends Asks>(kid: State<{}, never, A>): AnyState {
   // @ts-expect-error

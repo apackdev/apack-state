@@ -63,7 +63,7 @@ export const exits: readonly Case[] = [
 
   // holds: handler.exit-as-left
   {
-    name: 'a state is left with what it started first, then its exit, then what was given onExit, the last first',
+    name: 'a state is left with what it started first, then its exit, innermost first',
     run: (kernel) => {
       const ran: string[] = []
       const note =
@@ -78,14 +78,8 @@ export const exits: readonly Case[] = [
         on: { GO: (): Next => ({ at: 'b', data: { n: 1 } }) },
         states: {
           a: {
-            on: {
-              GO: (_event, { onExit }): Next => {
-                onExit(note('a second onExit'))
-                return { at: 'b', data: { n: 1 } }
-              },
-            },
+            on: { GO: (): Next => ({ at: 'b', data: { n: 1 } }) },
             starts: { kid: { state: kid } },
-            setup: ({ onExit }) => onExit(note('a first onExit')),
             exit: note('a exit'),
           },
           b: { setup: note('b setup'), exit: note('b exit') },
@@ -96,23 +90,17 @@ export const exits: readonly Case[] = [
       const moved = b.event('s', 'GO')
       equal(
         ran,
-        [
-          'kid exit at  n undefined',
-          'a exit at a n 0',
-          'a second onExit at a n 0',
-          'a first onExit at a n 0',
-          'b setup at b n 1',
-        ],
+        ['kid exit at  n undefined', 'a exit at a n 0', 'b setup at b n 1'],
         'a move leaves innermost first, each exit seeing its state as it was, before what it enters is entered',
       )
       equal(
         logOf(moved)?.handled.map((handled) => `${handled.kind} ${handled.ref} ${handled.name}`),
-        ['exit s/kid ', 'stop s/kid stop', 'exit s a', 'exit s a', 'exit s a', 'event s GO'],
+        ['exit s/kid ', 'stop s/kid stop', 'exit s a', 'event s GO'],
         'each exit a handler of its own in the log',
       )
       ran.length = 0
       b.event('s', 'GO')
-      equal(ran, ['b exit at b n 1', 'b setup at b n 1'], 'what onExit was given ran once, and is gone with its entry')
+      equal(ran, ['b exit at b n 1', 'b setup at b n 1'], 're-entering runs its exit and setup once')
       ran.length = 0
       b.stop('s')
       equal(ran, ['b exit at b n 1', 'root exit at b n 1'], 'a stop leaves innermost first, the root last')
@@ -138,7 +126,6 @@ export const exits: readonly Case[] = [
         arms: ({ arm }) => arm('t', 5),
         disarms: ({ disarm }) => disarm('t'),
         reloads: ({ reload }) => reload('r'),
-        gives: ({ onExit }) => onExit(() => {}),
         throws: () => {
           store.put('thrown', true)
           throw new Error('no')
@@ -175,11 +162,10 @@ export const exits: readonly Case[] = [
           'returns ok 0 arms',
           'arms threw 1 disarms',
           'disarms threw 1 reloads',
-          'reloads threw 1 gives',
-          'gives threw 1 throws',
+          'reloads threw 1 throws',
           'throws threw 1 tells',
         ],
-        'a change it returns is not looked at; setting or taking back a timer, reloading and onExit fail it; the leaving goes on each time',
+        'a change it returns is not looked at; setting or taking back a timer and reloading fail it; the leaving goes on each time',
       )
       equal([b.read('s')?.data['n'], of(b.all, 'timer').length], [0, 0], 'and none of it changed the state')
       equal(store.all(), { wrote: true }, 'what one wrote is kept, and what one that failed wrote is taken back alone')
@@ -188,46 +174,7 @@ export const exits: readonly Case[] = [
     },
   },
 
-  // holds: handler.on-exit
-  {
-    name: 'what a handler gives onExit is its state’s until that is left, and is taken back with a handler that fails',
-    run: (kernel) => {
-      const ran: string[] = []
-      const state = define({
-        initial: 'a',
-        on: {
-          KEEP: (_event, { onExit }) => onExit(() => void ran.push('kept')),
-          FAIL: (_event, { onExit }) => {
-            onExit(() => void ran.push('failed'))
-            throw new Error('no')
-          },
-          WRONG: (_event, { onExit }) => onExit(5 as never),
-          INNER: (_event, { onExit }) => onExit(() => void ran.push('root')),
-          LEAVE: () => ({ at: 'b' }),
-          BACK: () => ({ at: 'a' }),
-        },
-        states: { a: { on: { MINE: (_event, { onExit }) => onExit(() => void ran.push('a')) } }, b: {} },
-      })
-      const b = bench(kernel)
-      b.start('s', state)
-      for (const type of ['KEEP', 'FAIL', 'MINE', 'INNER']) b.event('s', type)
-      const wrong = b.event('s', 'WRONG')
-      equal(logOf(wrong)?.handled[0]?.outcome, 'threw', 'what is not a function is refused')
-      b.event('s', 'LEAVE')
-      equal(ran, ['a'], 'leaving a state runs what was given for it, by a handler of its own or one above')
-      b.event('s', 'BACK')
-      b.event('s', 'LEAVE')
-      equal(ran, ['a'], 'once')
-      b.stop()
-      equal(
-        ran,
-        ['a', 'root', 'kept'],
-        'the root’s when the root is left, the last given first; a failed handler’s never',
-      )
-    },
-  },
-
-  // holds: handler.on-exit
+  // holds: handler.exit-as-left
   {
     name: 'what exits did in a move that is taken back is taken back with it, so they run once in what is kept',
     run: (kernel) => {
@@ -237,15 +184,19 @@ export const exits: readonly Case[] = [
         on: { GO: () => ({ at: 'b' }), ELSEWHERE: () => ({ at: 'c' }) },
         states: {
           a: {
+            initial: 'inner',
             exit: ({ tell }) => {
               tell({ peer: 'outside' }, { type: 'EXITED' })
               store.put('exited', true)
             },
-            setup: ({ onExit }) =>
-              onExit(({ tell }) => {
-                tell({ peer: 'outside' }, { type: 'CLEANED' })
-                store.put('cleaned', true)
-              }),
+            states: {
+              inner: {
+                exit: ({ tell }) => {
+                  tell({ peer: 'outside' }, { type: 'CLEANED' })
+                  store.put('cleaned', true)
+                },
+              },
+            },
           },
           b: {
             setup: () => {
@@ -260,17 +211,17 @@ export const exits: readonly Case[] = [
       const refused = b.event('s', 'GO')
       equal(
         [of(refused, 'send'), store.all(), b.read('s')?.at, of(refused, 'defect').length],
-        [[], {}, 'a', 1],
+        [[], {}, 'a.inner', 1],
         'a move whose entering fails sends nothing its exits told and keeps no row they wrote',
       )
       const moved = b.event('s', 'ELSEWHERE')
       equal(
         [of(moved, 'send').map((send) => send.event.type), store.all(), b.read('s')?.at],
-        [['EXITED', 'CLEANED'], { exited: true, cleaned: true }, 'c'],
-        'and the move that is kept runs them once',
+        [['CLEANED', 'EXITED'], { exited: true, cleaned: true }, 'c'],
+        'and the move that is kept runs them once, innermost first',
       )
     },
   },
 ]
 
-const NAMES = ['writes', 'returns', 'arms', 'disarms', 'reloads', 'gives', 'throws', 'tells']
+const NAMES = ['writes', 'returns', 'arms', 'disarms', 'reloads', 'throws', 'tells']

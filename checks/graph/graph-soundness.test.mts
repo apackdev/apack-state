@@ -55,7 +55,7 @@ const GO = function (): Data { return going }
 const namedAnywhere = (): Data => anyValue
 const spreadsGoing = (): Data => ({ data: { n: 2 }, ...going })
 async function later(): Promise<Data> { return going }
-export const hides = stateIn<Net>()<Shape, { type: 'GO' }, Asked, ${raised}>()({
+export const hides = defineNet<Net>().state<Shape, { type: 'GO' }, Asked, ${raised}>()({
   data: { n: 0 }, initial: 'live', arms: ${arms},
   ${top},
   states: { live: {}, dead: { on: { GO: (_, { arm }) => { arm('keep') } } }, gone: {} },
@@ -245,9 +245,9 @@ export const hides = stateIn<Net>()<Shape, { type: 'GO' }, Asked, ${raised}>()({
         `on: { GO: () => { void { made(): { at: string } { return { at: somewhere } } } } }`,
         `run: (run) => run({ work: async () => {}, done: () => { void [1].map((x): { at: number } => ({ at: x })) } })`,
         `entered: () => { void [1].map((x): { at: number } => ({ at: x })) }`,
-        `effect: () => { const stop = [1].map((x): { at: number } => ({ at: x })); return (): void => { void stop } }`,
-        `effect: (): (() => { at: string }) => () => ({ at: somewhere })`,
-        `effect: () => Object.assign(() => {}, { at: somewhere })`,
+        `holds: (hold) => ({ h: hold(() => { const stop = [1].map((x): { at: number } => ({ at: x })); return (): void => { void stop } }) })`,
+        `holds: (hold) => ({ h: hold((): (() => { at: string }) => () => ({ at: somewhere })) })`,
+        `holds: (hold) => ({ h: hold(() => Object.assign(() => {}, { at: somewhere })) })`,
         `loads: (load) => ({ got: load({ from: [], args: (): { at: number } => ({ at: 1 }), work: async () => {}, done: () => {} }) })`,
         `follows: (follow) => ({ docs: follow({ feature: 'docs', view: 'all', from: [], args: (): { at: number } => ({ at: 1 }), updated: () => {} }) })`,
         `run: (run) => run({ args: (): { at: number } => ({ at: 1 }), work: async () => {} })`,

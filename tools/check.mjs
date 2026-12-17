@@ -9,6 +9,7 @@ import ts from 'typescript-6'
 import { changedPaths, onlyDocuments } from './changed.mjs'
 import { CLAIMS } from './claims.mjs'
 import { docsProblems } from './docs-check.mjs'
+import { FORMS, formsProblems } from './forms.mjs'
 import { LAYERS, layersProblems } from './layers.mjs'
 import { ROOT, readTree, renderDoc, writtenDoc } from './tree.mjs'
 
@@ -65,6 +66,11 @@ part(
   layersProblems(ROOT),
   `${Object.keys(LAYERS).length} layers, each a project that references only what it may see`,
 )
+part(
+  'forms',
+  formsProblems(ROOT),
+  `${Object.keys(FORMS).length} forms, each derived from the door, placed on the grid and declared by an exemplar`,
+)
 const runStatus = (args) => {
   const ran = spawnSync(process.execPath, args, { cwd: ROOT, encoding: 'utf8' })
   return ran.status === 0 ? [] : `${ran.stdout}${ran.stderr}`.trim().split('\n')
@@ -87,10 +93,23 @@ const importFeatureOnlyPackage = () => {
 const tsc = path.join('node_modules', 'typescript/bin/tsc')
 const typeProblems = runStatus([tsc, '-b'])
 if (typeProblems.length === 0) {
+  // Run the same type tests against source on both supported compilers. Use the project's file list and
+  // base settings without the build graph or erasableSyntaxOnly, which 5.7 does not recognise.
+  const project = ts.getParsedCommandLineOfConfigFile(path.join(ROOT, 'type-tests/tsconfig.json'), {}, ts.sys)
+  const { compilerOptions } = ts.readConfigFile(path.join(ROOT, 'tsconfig.base.json'), ts.sys.readFile).config
+  using scratch = fs.mkdtempDisposableSync(path.join(ROOT, 'dist', 'type-tests-'))
+  const config = path.join(scratch.path, 'tsconfig.json')
+  const options = { ...compilerOptions, composite: false, noEmit: true, rootDir: ROOT }
+  delete options.erasableSyntaxOnly
+  fs.writeFileSync(config, JSON.stringify({ compilerOptions: options, files: project.fileNames }))
+  for (const compiler of ['typescript-5.7', 'typescript-6']) {
+    const errors = runStatus([path.join('node_modules', compiler, 'bin/tsc'), '-p', config])
+    if (errors.length) typeProblems.push(compiler, ...errors)
+  }
   typeProblems.push(...importFeatureOnlyPackage())
   typeProblems.push(...runStatus([tsc, '-p', path.join('checks', 'real', 'import', 'tsconfig.json'), '--noEmit']))
 }
-part('types', typeProblems, 'every layer compiles, against the language’s own library and nothing else')
+part('types', typeProblems, 'every layer compiles and the type tests pass on TypeScript 5.7, 6 and 7')
 bin('format', 'oxfmt/bin/oxfmt', ['--check', '.'], 'every file is as the formatter leaves it')
 bin('lint', 'oxlint/bin/oxlint', ['--deny-warnings'], 'the linter finds nothing')
 

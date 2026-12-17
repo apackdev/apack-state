@@ -138,7 +138,7 @@ const fail = (): never => {
   throw new Error('failed')
 }
 type Built = { states: { idle: {}; done: {}; far: {} } }
-export const built = stateIn<Net>()<Built, never, Asks>()({
+export const built = defineNet<Net>().state<Built, never, Asks>()({
   initial: 'idle',
   states: {
     idle: {

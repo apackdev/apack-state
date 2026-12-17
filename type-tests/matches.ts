@@ -111,12 +111,12 @@ export type _notAStateHasNoShape = Check<Exact<ShapeOf<{ not: 'state' }>, never>
 type Held = {
   list: string[]
   deep: { inner: { n: number }; items: string[][] }
-  byId: Map<string, { n: number }>
-  tags: Set<string>
+  byId: Record<string, { n: number }>
+  tags: string[]
 }
 export const reading = (read: Read<Held>): unknown[] => [
   read.list.length satisfies number,
-  read.byId.get('a')?.n satisfies number | undefined,
+  read.byId['a']?.n satisfies number | undefined,
   // A list further in than a field is as it was declared, so the value is taken wherever its type is asked for
   read.deep.items[0]?.push('a'),
   // @ts-expect-error no field of it is assigned
@@ -125,9 +125,10 @@ export const reading = (read: Read<Held>): unknown[] => [
   (read.deep.inner.n = 1),
   // @ts-expect-error nor a list that is a field changed in place
   read.list.push('a'),
-  // A map and a set are their owner's, as declared: a kernel reads into neither, and freezes neither
-  read.byId.set('a', { n: 1 }),
-  read.tags.add('a'),
+  // @ts-expect-error nor an entry of a table a field holds assigned
+  (read.byId['a'] = { n: 1 }),
+  // @ts-expect-error nor a list field mutated in place
+  read.tags.push('a'),
 ]
 export const cancelled: Error = new Cancelled('the listing')
 

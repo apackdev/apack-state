@@ -54,7 +54,7 @@ export const g = state<T, { type: 'GO' } | ${events}, {}, ${internal}>()({
 await run([
   // holds: graph.found-by-type
   [
-    'detects states built with hostState, inline stateIn<Net>(), and bare state() by resolved State return type',
+    'detects states built with hostState, inline defineNet<Net>().state, and bare state() by resolved State return type',
     () => {
       const file = join(root, 'checks', 'graph', 'graphs', 'custom-alias.mts')
       const all = analyseGraphs([file], { tsconfig })
@@ -115,7 +115,7 @@ await run([
       try {
         writeFileSync(
           join(work, 'net.ts'),
-          `import { stateIn } from '${door}'\nexport const hostState = stateIn<{ here: { 'host/a': { events: { type: 'PING' } } }; peers: {}; views: {} }>()\n`,
+          `import { defineNet } from '${door}'\nexport const hostState = defineNet<{ here: { 'host/a': { events: { type: 'PING' } } }; peers: {}; views: {} }>().state\n`,
         )
         writeFileSync(
           join(work, 'machine.ts'),
@@ -161,13 +161,13 @@ await run([
         writeFileSync(
           file,
           `
-import { stateIn } from '${door}'
+import { defineNet } from '${door}'
 type Net = {
   here: { svc: { events: { type: 'PING' }; asks: { GET: { args: {}; answer: string } } } }
   peers: { audit: { events: { type: 'LOG' } } }
   views: {}
 }
-const state = stateIn<Net>()
+const state = defineNet<Net>().state
 const kid = state<{}, { type: 'HI' }>()({ on: { HI: () => {} } })
 type PanelShape = { arms: { t: 'single' }; data: { flag: boolean } }
 export const panel = state<PanelShape, { type: 'GO' } | { type: 'STOP' }>()({
@@ -226,13 +226,13 @@ export const panel = state<PanelShape, { type: 'GO' } | { type: 'STOP' }>()({
         writeFileSync(
           file,
           `
-import { stateIn } from '${door}'
+import { defineNet } from '${door}'
 type Net = {
   here: { svc: { events: { type: 'PING' } } }
   peers: { audit: { events: { type: 'LOG' } } }
   views: {}
 }
-const state = stateIn<Net>()
+const state = defineNet<Net>().state
 type WatcherShape = {
   arms: { idle: 'single' }
   states: { active: {}; paused: {} }
@@ -787,7 +787,7 @@ export const mixed = state<MixedShape, { type: 'GO' }>()({
     () => {
       const found = findingsIn(`
 type Net = { here: {}; peers: {}; views: { docs: { all: { rows: string } } } }
-const net = stateIn<Net>()
+const net = defineNet<Net>().state
 type Three = { arms: { t: 'single' }; states: { live: {}; dead: {}; beyond: {} } }
 type Event = { type: 'GO' }
 export const byHandler = state<Three, Event>()({
@@ -879,7 +879,7 @@ export const byFollow = net<Three, never>()({
     () => {
       const found = findingsIn(`
 type Net = { here: {}; peers: {}; views: { docs: { all: { rows: string } } } }
-const net = stateIn<Net>()
+const net = defineNet<Net>().state
 type Two = { arms: { t: 'single' }; states: { live: {}; beyond: {} } }
 type Event = { type: 'GO' }
 export const byHandler = state<Two, Event>()({
@@ -1072,7 +1072,7 @@ export const into = state<Into, Event>()({
     () => {
       const source = `
 type Net = { here: { svc: { events: never; asks: { PING: { args: {}; answer: string } } } }; peers: {}; views: {} }
-const net = stateIn<Net>()
+const net = defineNet<Net>().state
 type Called = {
   calls: { one: 'single'; per: 'each'; all: 'many'; ping: 'single'; next: 'single' }
   states: { idle: {}; got: {}; each: {}; many: {}; pinged: {} }
@@ -2228,7 +2228,7 @@ export const armHanded = state<ArmHanded, { type: 'GO' }>()({
 declare const pick: () => boolean
 type Net = { here: { svc: { events: never; asks: { PING: { args: {}; answer: string } } } }; peers: {}; views: {} }
 type TwoWays = { calls: { a: 'single' } }
-export const twoWays = stateIn<Net>()<TwoWays, { type: 'GO' }>()({
+export const twoWays = defineNet<Net>().state<TwoWays, { type: 'GO' }>()({
   calls: ({ single }) => {
     if (pick()) return { a: single({ work: async () => 1 }) }
     return { a: single('svc', 'PING', { done: () => undefined }) }
@@ -2409,7 +2409,7 @@ type FactoryShape = { data: { n: number }; states: { a: {}; b: {} } }
 type Net = { here: {}; peers: {}; views: {} }
 const makeStored = state<StoredShape, { type: 'GO' }>()
 export const stored = makeStored({ initial: 'a', on: { GO: () => ({ at: 'b' }) }, states: { a: {}, b: {} } })
-const builders = { make: stateIn<Net>()<BoundShape, { type: 'GO' }>() }
+const builders = { make: defineNet<Net>().state<BoundShape, { type: 'GO' }>() }
 export const bound = builders.make({ initial: 'a', on: { GO: () => ({ at: 'b' }) }, states: { a: {}, b: {} } })
 export const facadeDirect = packState<FacadeDirectShape, { type: 'GO' }>()({ initial: 'a', on: { GO: () => ({ at: 'b' }) }, states: { a: {}, b: {} } })
 const makeFromFacade = packState<FacadeCurriedShape, { type: 'GO' }>()
@@ -2494,7 +2494,7 @@ type Net = {
   peers: {}
   views: { docs: { item: { args: { id: string }; rows: string } } }
 }
-const net = stateIn<Net>()
+const net = defineNet<Net>().state
 type Shape = { arms: { pulse: 'single' }; data: { n: number; ids: string[] } }
 export const s = net<Shape, never>()({
   data: { n: 0, ids: [] },
@@ -3187,7 +3187,7 @@ type Net = {
   peers: {}
   views: { svc: { v: { rows: number } } }
 }
-const net = stateIn<Net>()
+const net = defineNet<Net>().state
 type Rich = {
   arms: { drop: 'single'; pulse: 'each' }
   data: { v: number }

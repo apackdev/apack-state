@@ -6,7 +6,7 @@
 // data names. A file no tab holds is asked of a tab that does not run, and the ask is unavailable, as any ask of
 // nothing is.
 import { given, type Kernel } from '../contract/index.ts'
-import { type Each, state, stateIn } from '../door/index.ts'
+import { defineNet, type Each, state } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
 import { host } from './host.ts'
 
@@ -51,7 +51,7 @@ type Events =
   | { type: 'PUSH' }
 
 export const editor = (write: (path: string, text: string) => void) =>
-  stateIn<Net>({ peers: { github: true, gitlab: true } })<EditorShape, Events>()({
+  defineNet<Net>({ peers: { github: true, gitlab: true } }).state<EditorShape, Events>()({
     data: { open: [], drafts: {}, remote: 'github', saved: [], unsaved: [], pushed: null },
     starts: (start) => ({ tab: start({ each: 'open', args: (path) => ({ path }), state: tab(write) }) }),
     calls: ({ single, each }) => ({

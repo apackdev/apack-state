@@ -23,7 +23,7 @@ export const LAYERS = {
   door: { is: 'A definition written against its shape, checked by the compiler', sees: ['contract'], pure: true },
   'type-tests': {
     is: 'Programs the door must refuse, and ones it must take',
-    sees: ['contract', 'door', 'host', 'runtime', 'package'],
+    sees: ['contract', 'door', 'host', 'runtime', 'package', 'explore'],
   },
   exemplars: {
     is: 'What apack needs, written the way apack would write it',
@@ -44,6 +44,10 @@ export const LAYERS = {
   package: {
     is: 'What a program imports: the door, the system, a binding for Vue components and what a test uses',
     sees: ['contract', 'core', 'door', 'host', 'runtime'],
+  },
+  explore: {
+    is: 'Run one system under every ordering its ports can land in, and replay any failure',
+    sees: ['contract', 'core', 'door', 'host', 'runtime', 'sim'],
   },
   models: {
     is: 'Small systems on the simulated host, run under every order their parts can land in',

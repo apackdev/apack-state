@@ -1,5 +1,5 @@
 // Asks: each ends once, and what a write's answer keeps.
-import { answered, awaits, define, prepared, type Outcome } from '../contract/index.ts'
+import { answered, define, prepared, type Outcome } from '../contract/index.ts'
 import { answersTo, bench, logOf, of, only, rows, type Case } from './bench.ts'
 import { equal, ok } from './expect.ts'
 
@@ -207,6 +207,23 @@ export const asks: readonly Case[] = [
             work,
             done: () => 1,
           },
+          BARE_REFUSES: {
+            prepare: (_args, { refuse, tell }) => {
+              store.put('bareRefused', 1)
+              tell({ peer: 'p' }, { type: 'NEVER' })
+              return refuse('busy', 'bare')
+            },
+            work,
+            done: () => 1,
+          },
+          BARE_REFUSES_NO_DONE: {
+            prepare: (_args, { refuse, tell }) => {
+              store.put('bareRefusedNoDone', 1)
+              tell({ peer: 'p' }, { type: 'NEVER' })
+              return refuse('busy', 'bare-no-done')
+            },
+            work,
+          },
           EARLY: {
             prepare: (_args, { refuse }) => {
               store.put('early', 1)
@@ -253,16 +270,27 @@ export const asks: readonly Case[] = [
       )
       equal(only(b.ask('s', 'NONE', 'none', 7), 'launch').input, 7, 'and with no prepare, the ask’s arguments are')
 
-      for (const [name, kind] of [
-        ['THROWS', 'failed'],
-        ['REFUSES', 'busy'],
+      for (const [name, kind, defects, message] of [
+        ['THROWS', 'failed', 1, undefined],
+        ['REFUSES', 'busy', 0, 'no'],
+        ['BARE_REFUSES', 'busy', 0, 'bare'],
+        ['BARE_REFUSES_NO_DONE', 'busy', 0, 'bare-no-done'],
       ] as const) {
         const failed = b.ask('s', name, name)
         equal(of(failed, 'launch'), [], `${name}: a prepare that fails launches nothing`)
         equal(of(failed, 'send'), [], `${name}: says nothing`)
-        equal(answersTo(failed, name).map(kindOf), [kind], `${name}: and ends its ask`)
+        equal(of(failed, 'defect').length, defects, `${name}: defect count matches refusal vs throw`)
+        const [ended] = answersTo(failed, name)
+        equal(kindOf(ended), kind, `${name}: and ends its ask`)
+        if (message !== undefined) {
+          equal(ended && !ended.ok ? ended.failure.message : undefined, message, `${name}: keeps the refusal message`)
+        }
       }
-      equal([store.get('threw'), store.get('refused')], [undefined, undefined], 'and leaves no row')
+      equal(
+        [store.get('threw'), store.get('refused'), store.get('bareRefused'), store.get('bareRefusedNoDone')],
+        [undefined, undefined, undefined, undefined],
+        'and leaves no row',
+      )
 
       const leaves = b.ask('s', 'LEAVES', 'leaves')
       equal(of(leaves, 'launch'), [], 'a prepare whose change leaves the state that answers launches nothing')
@@ -377,13 +405,15 @@ export const asks: readonly Case[] = [
                 work,
                 done: () => void ran.push('done'),
               },
-              AWAITS: (_args, { raise }) => (raise({ type: 'AWAY' }), awaits(work)),
-              THEN: () =>
-                awaits(work, (value, { raise }) => {
-                  given.push(value)
+              FORWARD: (_args, { raise, forward }) => (raise({ type: 'AWAY' }), forward('other')),
+              DONE_FORWARD: {
+                work,
+                done: (outcome, { raise, forward }) => {
+                  given.push(outcome.ok ? outcome.value : null)
                   raise({ type: 'AWAY' })
-                  return awaits(work, () => ran.push('then'))
-                }),
+                  return forward('other')
+                },
+              },
             },
             internal: away,
           },
@@ -392,7 +422,7 @@ export const asks: readonly Case[] = [
       })
       const b = bench(kernel)
       b.start('s', state)
-      for (const name of ['PREPARED', 'AWAITS']) {
+      for (const name of ['PREPARED', 'FORWARD']) {
         const out = b.ask('s', name, 'asker', 1)
         equal(
           [of(out, 'launch').length, of(out, 'abort').length, of(out, 'defect'), answersTo(out, 'asker').map(kindOf)],
@@ -402,16 +432,16 @@ export const asks: readonly Case[] = [
         ok(kernel.idle(b.config) && b.read('s')?.at === 'b', `${name}: and nothing is owed for it`)
         b.event('s', 'BACK')
       }
-      const first = only(b.ask('s', 'THEN', 'asker'), 'launch').work
+      const first = only(b.ask('s', 'DONE_FORWARD', 'asker'), 'launch').work
       const out = b.settle(first, { ok: true, value: 'first' })
-      equal(given, ['first'], 'the work launched a step before ran and settled, and its then, which left, was given it')
+      equal(given, ['first'], 'the work launched a step before ran and settled, and its done, which left, was given it')
       equal(
         [of(out, 'launch').length, of(out, 'abort').length, of(out, 'defect'), answersTo(out, 'asker').map(kindOf)],
         [0, 0, [], ['abandoned']],
-        'what that then awaits next is taken back, so nothing of the answer is left in flight and that is no defect',
+        'what that done forwards next is taken back, so nothing of the answer is left in flight and that is no defect',
       )
       ok(kernel.idle(b.config), 'and is owed nothing')
-      equal(ran, [], 'no done or then of any of it runs')
+      equal(ran, [], 'no done of any of it runs')
     },
   },
 
@@ -651,6 +681,102 @@ export const asks: readonly Case[] = [
       const started = b.start('bad', bad)
       ok(of(started, 'defect').length > 0, 'non-function done is refused at start')
       equal(b.read('bad'), undefined, 'refused definition does not start')
+    },
+  },
+
+  // holds: answer.done-input
+  {
+    name: 'a two-phase answer’s done receives what its work was given as scope.input, frozen, on both ok and failure',
+    run: (kernel) => {
+      const seen: Array<{
+        readonly which: string
+        readonly args: unknown
+        readonly input: unknown
+        readonly frozen: boolean
+      }> = []
+      const work = (): void => {}
+      const state = define({
+        data: { base: 10 },
+        answers: {
+          PREPPED: {
+            prepare: (args, { data }) => ({ doubled: (args as { n: number }).n * 2, base: data['base'] }),
+            work,
+            done: (outcome, { args, input }) => {
+              seen.push({ which: outcome.ok ? 'ok' : 'fail', args, input, frozen: Object.isFrozen(input) })
+              return outcome.ok ? { got: outcome.value, input } : { failed: outcome.failure.message, input }
+            },
+          },
+          WRAPPED: {
+            prepare: (args) => prepared({ unwrapped: args }, { data: { base: 99 } }),
+            work,
+            done: (_outcome, { args, input }) => {
+              seen.push({ which: 'wrapped', args, input, frozen: Object.isFrozen(input) })
+              return input
+            },
+          },
+          DIRECT: {
+            work,
+            done: (outcome, { args, input }) => {
+              seen.push({
+                which: outcome.ok ? 'direct-ok' : 'direct-fail',
+                args,
+                input,
+                frozen: Object.isFrozen(input),
+              })
+              return input
+            },
+          },
+        },
+      })
+      const b = bench(kernel)
+      b.start('s', state)
+
+      const w1 = only(b.ask('s', 'PREPPED', 'a1', { n: 3 }), 'launch').work
+      equal(
+        answersTo(b.settle(w1, { ok: true, value: 'v1' }), 'a1'),
+        [{ ok: true, value: { got: 'v1', input: { doubled: 6, base: 10 } } }],
+        'done receives prepare’s result as scope.input on ok',
+      )
+
+      const w2 = only(b.ask('s', 'PREPPED', 'a2', { n: 5 }), 'launch').work
+      equal(
+        answersTo(b.settle(w2, { ok: false, failure: { kind: 'failed', message: 'err' } }), 'a2'),
+        [{ ok: true, value: { failed: 'err', input: { doubled: 10, base: 10 } } }],
+        'done receives prepare’s result as scope.input on failure',
+      )
+
+      const w3 = only(b.ask('s', 'WRAPPED', 'a3', { k: 1 }), 'launch').work
+      equal(
+        answersTo(b.settle(w3, { ok: true, value: 0 }), 'a3'),
+        [{ ok: true, value: { unwrapped: { k: 1 } } }],
+        'prepared(input, next) unwraps to input in done’s scope.input',
+      )
+
+      const w4 = only(b.ask('s', 'DIRECT', 'a4', { n: 4 }), 'launch').work
+      equal(
+        answersTo(b.settle(w4, { ok: true, value: 0 }), 'a4'),
+        [{ ok: true, value: { n: 4 } }],
+        'without prepare, done receives the ask’s args as scope.input on ok',
+      )
+
+      const w5 = only(b.ask('s', 'DIRECT', 'a5', { n: 8 }), 'launch').work
+      equal(
+        answersTo(b.settle(w5, { ok: false, failure: { kind: 'failed', message: 'no' } }), 'a5'),
+        [{ ok: true, value: { n: 8 } }],
+        'without prepare, done receives the ask’s args as scope.input on failure',
+      )
+
+      equal(
+        seen,
+        [
+          { which: 'ok', args: { n: 3 }, input: { doubled: 6, base: 10 }, frozen: true },
+          { which: 'fail', args: { n: 5 }, input: { doubled: 10, base: 10 }, frozen: true },
+          { which: 'wrapped', args: { k: 1 }, input: { unwrapped: { k: 1 } }, frozen: true },
+          { which: 'direct-ok', args: { n: 4 }, input: { n: 4 }, frozen: true },
+          { which: 'direct-fail', args: { n: 8 }, input: { n: 8 }, frozen: true },
+        ],
+        'scope.input matches work’s input and is frozen across every path',
+      )
     },
   },
 ]
