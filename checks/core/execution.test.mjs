@@ -24,7 +24,7 @@ for (const [name, k] of Object.entries({ core, reference })) {
   test(name + ': a bare event reads every descriptor once, even after its last required field', () => {
     const cfg = k.step(k.create(), start).config
     const x = { n: 1 }
-    const input = { origin: x, ...event('ADD', x, 7) }
+    const input = { origin: x, ...event('ADD', x, 7), run: undefined }
     const inspected = []
     const observe = () =>
       new Proxy(input, {

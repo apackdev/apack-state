@@ -20,6 +20,16 @@ against `634de9ed`. CPU through the host fell by 11.3% and 9.4%. Each run used s
 pairs of 25,000 updates after 125,000 warmups per build and path. Each figure is the median of
 the seven paired changes. See the [CI repeat](https://github.com/spankyed/apack-state/actions/runs/50177049342)
 for the same test on a hosted runner, including the previous build and two baseline controls.
+The paired CI result was within baseline variation (−1.6% CPU), but the separate-process
+diagnostic still took 5.73 µs of CPU per step against 5.24 µs on the baseline.
+
+In `440feb0e`, core stores incoming event fields in a fixed record as it inspects each descriptor.
+It still checks every string key for enumerable getters, including keys after the last event field.
+Other inputs use a dictionary as well. A step without calls, loads or timers to refresh reuses
+an empty read-only map. The two local paired runs now used 12.9% and 12.0% less core CPU than
+the baseline. Across four fresh processes per build the median fell from 3.79 to 3.29 µs.
+The [combined CI run](https://github.com/spankyed/apack-state/actions/runs/50179977425)
+also compares two identical baseline copies in separate processes.
 
 Compare each implementation against `634de9ed` in a fresh process. Compatible copies share the
 identity registry installed by the first copy. Loading `df0ccd80` first preserves identity but
