@@ -409,6 +409,7 @@ interface Delegation {
   readonly config: Config
   readonly history: History
   readonly checked: Input | undefined
+  readonly branches: Map<Stepped, History>
 }
 let delegation: Delegation | undefined
 
@@ -444,11 +445,15 @@ export function stepping(reader: Reader, run: Run, create: Kernel['create'], val
     const frame = delegation
     if (!frame) return bare(config, input, unit)
     // Code inside a step can run another step from this very configuration.
-    return scoped(undefined, () =>
-      frame.create === create && frame.config === config
-        ? run(frame.history, config, input, unit, frame.checked === input)
-        : bare(config, input, unit),
-    )
+    return scoped(undefined, () => {
+      if (frame.create !== create || frame.config !== config) return bare(config, input, unit)
+      // A decorator can run the same input several ways and discard all but one.
+      // Each attempt starts at the caller's checkpoint, never at a sibling's result.
+      const branch = frame.history.fork()
+      const result = run(branch, config, input, unit, frame.checked === input)
+      frame.branches.set(result, branch)
+      return result
+    })
   }
   readers.set(step, reader)
   readers.set(create, reader)
@@ -471,9 +476,28 @@ export function execute(
     if (!delegation) return run(history, config, input, unit, handed)
     return scoped(undefined, () => run(history, config, input, unit, handed))
   }
-  return scoped({ create: kernel.create, config, history, checked: handed ? input : undefined }, () =>
-    kernel.step(config, input, unit),
-  )
+  // Keep candidate histories only for this call. No gate-held configuration
+  // needs a checkpoint, even if the decorator keeps its results for tracing.
+  const branches = new Map<Stepped, History>()
+  const frame = { create: kernel.create, config, history, checked: handed ? input : undefined, branches }
+  let selected: History | undefined
+  try {
+    const result = scoped(frame, () => kernel.step(config, input, unit))
+    selected = branches.get(result)
+    if (!selected && branches.size) {
+      // A spread keeps the configuration. Outputs distinguish no-step results
+      // that all returned the unchanged configuration.
+      const { config: returned, outputs } = result
+      for (const [candidate, branch] of branches) {
+        if (candidate.config !== returned) continue
+        selected = branch
+        if (candidate.outputs === outputs) break
+      }
+    }
+    return result
+  } finally {
+    history.adopt(selected)
+  }
 }
 
 type Resolve<T> = (history: History) => T
@@ -506,6 +530,13 @@ export class History {
     }
     this.version.branched = true
     return new History(this.reader, this.version)
+  }
+
+  // Reroot even when the decorator threw. The caller then retains no path to a
+  // discarded execution, and its own transaction still decides commit or abort.
+  adopt(selected: History | undefined): void {
+    if (selected) this.version = selected.version
+    current(this.version)
   }
 
   // A live host has only one writer and cannot replay an earlier call. Keep an undo list just

@@ -65,6 +65,116 @@ for (const [name, k] of Object.entries({ core, reference })) {
     assert.deepEqual(items(execute(h, wrapped, added, event('REMOVE', x, 3)).config), [])
   })
 
+  for (const copy of [false, true]) {
+    test(name + ': only the returned decorated step advances history, copied=' + copy, () => {
+      const h = new History(k)
+      const x = { n: 1 }
+      const first = execute(h, k, k.create(), start).config
+      const added = execute(h, k, first, event('ADD', x, 2)).config
+      const retained = items(added)[0]
+      const remove = event('REMOVE', x, 4)
+      const inspect = (cfg) => {
+        x.n = 2
+        k.step(cfg, event('INSPECT', x, 3))
+        x.n = 1
+      }
+      for (const before of [true, false]) {
+        const decorator = {
+          ...k,
+          step(cfg, input) {
+            if (before) inspect(cfg)
+            const selected = k.step(cfg, { ...input })
+            if (!before) inspect(cfg)
+            return copy ? { ...selected } : selected
+          },
+        }
+        const replay = h.fork()
+        assert.deepEqual(items(execute(h, decorator, added, remove).config), [])
+        assert.equal(h.take(x), retained)
+        assert.deepEqual(items(execute(replay, k, added, remove).config), [])
+      }
+    })
+
+    test(name + ': a decorator can select the first of two no-step results, copied=' + copy, () => {
+      const h = new History(k)
+      const x = { n: 1 }
+      const retained = h.take(x)
+      const config = k.create()
+      const decorator = {
+        ...k,
+        step(cfg, input) {
+          const chosen = k.step(cfg, input)
+          x.n++
+          const discarded = k.step(cfg, { ...input })
+          x.n--
+          assert.equal(discarded.config, chosen.config)
+          return copy ? { ...chosen } : chosen
+        },
+      }
+      const result = execute(h, decorator, config, { kind: 'progress', work: 99, updates: [x], at: 1 })
+      assert.equal(result.config, config)
+      assert.equal(h.take(x), retained)
+    })
+  }
+
+  test(name + ': a decorator that throws after delegating leaves its caller’s history untouched', () => {
+    const h = new History(k)
+    const x = { n: 1 }
+    const first = execute(h, k, k.create(), start).config
+    const retained = h.take(x)
+    const error = new Error('discard the probe')
+    const decorator = {
+      ...k,
+      step(cfg, input) {
+        k.step(cfg, input)
+        throw error
+      },
+    }
+    x.n++
+    assert.throws(() => execute(h, decorator, first, event('ADD', x, 2)), error)
+    x.n--
+    assert.equal(h.take(x), retained)
+  })
+
+  test(name + ': a returned branch stays provisional until commit and is replayable after abort', () => {
+    const h = new History(k)
+    const x = { n: 1 }
+    const y = { n: 1 }
+    const first = execute(h, k, k.create(), start).config
+    const originalX = h.take(x)
+    const originalY = h.take(y)
+    const decorator = {
+      ...k,
+      step(cfg, input) {
+        const selected = k.step(cfg, input)
+        x.n++
+        k.step(cfg, input)
+        x.n--
+        return { config: selected.config, outputs: [...selected.outputs] }
+      },
+    }
+    x.n++
+    y.n++
+    h.begin()
+    const beforeStep = h.take(y)
+    const added = execute(h, decorator, first, event('ADD', x, 2)).config
+    const inside = h.fork()
+    assert.equal(h.take(x), items(added)[0])
+    h.finish(false)
+    assert.equal(inside.take(y), beforeStep)
+    assert.deepEqual(items(execute(inside, k, added, event('REMOVE', x, 3)).config), [])
+    x.n--
+    y.n--
+    assert.equal(h.take(x), originalX)
+    assert.equal(h.take(y), originalY)
+    x.n++
+    h.begin()
+    const kept = execute(h, decorator, first, event('ADD', x, 2)).config
+    h.finish(true)
+    assert.equal(h.take(x), items(kept)[0])
+    assert.notEqual(items(kept)[0], items(added)[0])
+  })
+
   test(name + ': nested instrumentation restores the outer history even after a throw', () => {
     const h = new History(k)
     const x = { n: 1 }
