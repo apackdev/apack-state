@@ -769,8 +769,8 @@ const listPage = state()({
 })
 
 // The failed save and the state watcher can resume in either order when
-// /guard aborts. The move to x must be a new navigation in both orders.
-async function moveAtGuardExit(make, { timing, outcome, takeOver, end, edit, throws }, label) {
+// /guard aborts. The new move needs its own navigation in both orders.
+async function moveAtGuardExit(make, { timing, outcome, takeOver, end, edit, throws, prior }, label) {
   const router = await real('/a')
   const sys = make({ clock: manualClock() })
   sys.start('page', listPage)
@@ -822,7 +822,8 @@ async function moveAtGuardExit(make, { timing, outcome, takeOver, end, edit, thr
     if (to.path === '/x' && outcome === 'block') return false
     if (to.path === '/x' && outcome === 'redirect') return '/a'
   })
-  const open = () => bound.send({ type: 'OPEN', id: 'x' })
+  const target = prior ? 'a' : 'x'
+  const open = () => bound.send({ type: 'OPEN', id: target })
   const move = async (to) => {
     if (to.path !== '/guard') return
     if (timing === 'nextTick') await nextTick()
@@ -836,6 +837,10 @@ async function moveAtGuardExit(make, { timing, outcome, takeOver, end, edit, thr
     await router.push('/d')
     const pending = router.push('/guard')
     await turn()
+    if (prior) {
+      await bound.send({ type: 'OPEN', id: 'prior' })
+      await nextTick()
+    }
     save.reject(failure)
     await turn()
     if (edit) await bound.send({ type: 'EDIT' })
@@ -855,9 +860,9 @@ async function moveAtGuardExit(make, { timing, outcome, takeOver, end, edit, thr
       assert.deepEqual(trace, ['send d', end], label)
       return
     }
-    const id = outcome === 'block' ? 'd' : outcome === 'redirect' ? 'a' : 'x'
-    const expected = ['send d', 'error', 'push /x']
-    if (id !== 'x') expected.push('send ' + id)
+    const id = outcome === 'block' ? 'd' : outcome === 'redirect' ? 'a' : target
+    const expected = ['send d', 'error', 'push /' + target]
+    if (id !== target) expected.push('send ' + id)
     assert.deepEqual(
       [bound.state.value.data.id, router.currentRoute.value.path, trace],
       [id, '/' + id, expected],
@@ -881,6 +886,14 @@ for (const timing of ['sync', 'nextTick']) {
     })
   }
 }
+// holds: package.vue-router-sync
+test('a return to the original page at guard exit still navigates after a held move', async () => {
+  // Sync last navigated from a, but the watcher already saw prior while /d was saving.
+  for (const make of [system, runtime(reference)]) {
+    await moveAtGuardExit(make, { timing: 'nextTick', prior: true, takeOver: true }, 'prior to a')
+  }
+})
+
 for (const end of ['stop', 'dispose']) {
   // holds: package.vue-router-sync
   test(end + ' inside equal suppresses the deferred save error', async () => {
