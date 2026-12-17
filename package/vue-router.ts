@@ -242,6 +242,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   }
   interface RouteSend {
     guard?: Promise<void>
+    deferred?: { readonly slice: Slice }
     detach?: () => void
   }
   let pendingSend: RouteSend | undefined
@@ -713,37 +714,56 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   }
 
   const finishRouteSend = (
+    token: RouteSend,
     next: Slice,
     beforeRaw: unknown,
     policy: ApplyPolicy,
     sentRaw: unknown,
-    { published: delivery, batchEnd }: Delivery,
+    receipt: Delivery,
   ): void => {
+    if (pendingSend !== token) return
+    const guard = token.guard
+    if (!guard) endSend()
     const afterValue = bound.state.value
     const afterRaw = toRaw(afterValue)
     const after = readState(afterValue)
     if (!active) return
+    // A second step can publish before the send's promise settles, even in
+    // the same watermark flush. Only the route event's own correction waits
+    // for a competing guard. A later state move supersedes it immediately.
+    const { published: delivery, batchEnd } = receipt
+    const committed = delivery ? delivery.value : sentRaw
+    let moved = false
+    if (delivery && committed !== undefined && !Object.is(committed, afterRaw)) {
+      const applied = readState(committed as V)
+      if (!active) return
+      moved = !same(after, applied)
+    }
+    if (guard) {
+      if (!moved) {
+        token.deferred = { slice: after }
+        void guard.then(() => finishRouteSend(token, next, beforeRaw, policy, sentRaw, receipt))
+        return
+      }
+      endSend()
+    }
     const prevStateSlice = lastStateSlice
     // Always sync `lastStateSlice` to the actual committed state slice `after` (never the rejected route slice `next`),
     // so an earlier commit whose `stopState` was deferred during `pendingSend` never leaves `lastStateSlice` stale.
     lastStateSlice = after
-    // - Accepted `next` (`same(after, next)`): nothing to reconcile.
+    if (same(after, next)) {
+      // A user can move from a normalized page back to the URL already
+      // displayed. Replace that URL to cancel the older navigation.
+      if (guard && same(readRoute(router.currentRoute.value), lastRouteSlice)) void syncToRouter(after, true)
+      return
+    }
     // - Ignored/refused/stopped (`Object.is(afterRaw, beforeRaw)`): do not fight the router.
     // - Normalized or superseded by a concurrent state commit: reconcile the URL directly.
-    if (!same(after, next) && !Object.is(afterRaw, beforeRaw)) {
+    if (!Object.is(afterRaw, beforeRaw)) {
       const routeSlice = readRoute(router.currentRoute.value)
       // Do not overwrite `lastRouteSlice` or clobber a newer same-tick external route change waiting for `stopRoute`.
       if (!active || !same(routeSlice, lastRouteSlice)) return
       if (!same(after, routeSlice)) {
-        // More steps can leave before send returns or in the same watermark flush.
-        // Compare with this event's publication. Custom surfaces only have visible snapshots.
-        const committed = delivery ? delivery.value : sentRaw
-        let moved = false
-        if (delivery && committed !== undefined && !Object.is(committed, afterRaw)) {
-          const applied = readState(committed as V)
-          if (!active) return
-          moved = !same(after, applied)
-        }
         if (delivery && !moved && (!delivery.changed || Object.is(committed, beforeRaw))) return
         if (moved && batchEnd !== undefined && Object.is(batchEnd, afterRaw)) {
           // Another move already held behind this event starts a fresh recovery.
@@ -779,18 +799,21 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     }
     if (!active) return
     const token: RouteSend = (pendingSend = {})
-    const settle = (apply: () => void): void => {
+    const fail = (error: unknown): void => {
       if (pendingSend !== token) return
       // A successful external move supersedes this send in the route watcher.
       // If the guard aborted instead, resume the original correction.
-      if (token.guard) {
-        void token.guard.then(() => settle(apply))
+      const guard = token.guard
+      if (guard) {
+        const slice = readState(bound.state.value)
+        if (pendingSend !== token) return
+        token.deferred = { slice }
+        void guard.then(() => fail(error))
         return
       }
-      pendingSend = undefined
-      apply()
+      endSend()
+      handleSendFailure(error, policy !== 'apply-no-normalize')
     }
-    const fail = (error: unknown) => settle(() => handleSendFailure(error, policy !== 'apply-no-normalize'))
     let sent: void | Promise<unknown>
     const delivery: Delivery = {}
     try {
@@ -799,7 +822,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       return fail(error)
     }
     const sentRaw = pendingSend === token && policy === 'apply-no-normalize' ? toRaw(bound.state.value) : undefined
-    const finish = () => settle(() => finishRouteSend(next, beforeRaw, policy, sentRaw, delivery))
+    const finish = () => finishRouteSend(token, next, beforeRaw, policy, sentRaw, delivery)
     if (isPromiseLike(sent)) {
       void sent.then(finish, fail)
       return
@@ -851,8 +874,13 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     stopState = watch(
       () => [readState(bound.state.value)] as const,
       ([next]) => {
-        if (!active || pendingSend !== undefined) return
-        if (same(next, lastStateSlice)) return
+        if (!active) return
+        // Once the route send has settled, its projected result is the
+        // baseline. Only its deferred correction belongs to the old guard.
+        const deferred = pendingSend?.deferred
+        if (pendingSend && !deferred) return
+        if (same(next, deferred ? deferred.slice : lastStateSlice)) return
+        if (deferred) endSend()
         lastStateSlice = next
         const routeSlice = readRoute(router.currentRoute.value)
         if (!active) return
@@ -861,7 +889,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
         // When nothing is pending and the route already matches, skip navigation.
         // When a navigation IS pending (e.g. A -> B (slow) -> A), call `router.replace(A)` so vue-router
         // cancels B immediately via `pendingLocation` with zero ghost B entry and zero duplicate push.
-        if (sameAsRoute && pendingNav === undefined) return
+        if (sameAsRoute && pendingNav === undefined && !deferred) return
         void syncToRouter(next, sameAsRoute || mode?.(next, routeSlice, bound.state.value) === 'replace')
       },
     )

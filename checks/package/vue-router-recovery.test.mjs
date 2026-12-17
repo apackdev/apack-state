@@ -249,7 +249,7 @@ test('a settled replacement still supersedes an earlier guard failure before syn
 // holds: package.vue-router-sync
 test('a delayed route send defers normalization and rollback while a new guard is pending', async (t) => {
   for (const failed of [false, true]) {
-    for (const action of ['accept', 'abort', 'throw', 'stop', 'redirect-abort', 'redirect-throw']) {
+    for (const action of ['accept', 'abort', 'throw', 'stop', 'redirect-abort', 'redirect-throw', 'move']) {
       const router = await real('/a')
       // A redirect may finish in an earlier guard, before sync sees the new target.
       router.beforeEach((to) => {
@@ -302,14 +302,19 @@ test('a delayed route send defers normalization and rollback while a new guard i
         stop()
         assert.equal(hooks.size, 0)
       }
+      if (action === 'move') {
+        current.value = { id: 'independent' }
+        await turn()
+        assert.deepEqual(moves, ['/bad', '/d', '/independent'])
+      }
       if (action === 'throw') guard.reject(new Error('guard failed'))
       else if (action.startsWith('redirect')) guard.resolve(action === 'redirect-throw' ? '/via' : '/c')
-      else guard.resolve(action === 'accept')
+      else guard.resolve(action === 'accept' || action === 'move')
       if (action.endsWith('throw')) await assert.rejects(next, /guard failed/)
       else await next
       await turn()
       const revert = action.endsWith('abort') || action.endsWith('throw')
-      const expected = action === 'accept' ? 'd' : failed ? 'a' : 'fallback'
+      const expected = action === 'move' ? 'independent' : action === 'accept' ? 'd' : failed ? 'a' : 'fallback'
       assert.equal(current.value.id, expected)
       assert.equal(router.currentRoute.value.path, action === 'stop' ? '/bad' : '/' + expected)
       assert.deepEqual(errors, failed && revert ? ['commit failed'] : [])
@@ -633,6 +638,111 @@ const listPage = state()({
     ROUTE: (e) => ({ data: { id: e.id === 'n' ? 'a' : e.id === 'norm' ? 'list' : e.id } }),
     EDIT: (_, { data }) => ({ data: { revision: data.revision + 1 } }),
   },
+})
+
+// The route write is held at the store while /guard reaches beforeEach. A
+// normalization still belongs to the route, but a separate OPEN owns the URL.
+async function overtakingMove(make, { route, id, timing, outcome, early, edit }, label) {
+  const router = await real('/a')
+  const { store, flush } = delayed()
+  const sys = make({ store, clock: manualClock() })
+  sys.start('page', listPage)
+  flush()
+  const { bound, dispose } = mounted(sys)
+  const wait = Promise.withResolvers()
+  const seen = [],
+    sent = [],
+    errors = []
+  const install = () =>
+    router.beforeEach((to) => {
+      seen.push(to.path)
+      if (to.path === '/guard') return outcome === 'invalid' ? { name: 'missing' } : wait.promise
+    })
+  if (early) install()
+  const stop = useRouteSync(router, bound, {
+    ...pages,
+    toEvent(id) {
+      sent.push(id)
+      return pages.toEvent(id)
+    },
+    onError: (error) => errors.push(error),
+  })
+  if (!early) install()
+  try {
+    await router.push('/' + route)
+    const push = router.push('/guard')
+    if (outcome === 'invalid') await assert.rejects(push)
+    await turn()
+    assert.deepEqual(seen, ['/' + route, '/guard'], label)
+    if (timing !== 'together') flush()
+    if (timing === 'later') {
+      await turn()
+      if (edit) {
+        const change = bound.send({ type: 'EDIT' })
+        flush()
+        await change
+        await turn()
+      }
+      // Neither normalization nor a non-URL edit may cancel the guard.
+      assert.deepEqual(seen, ['/' + route, '/guard'], label)
+    }
+    const moved = bound.send({ type: 'OPEN', id })
+    if (edit) void bound.send({ type: 'EDIT' })
+    flush()
+    await moved
+    await turn()
+    if (outcome === 'accept' || outcome === 'block') {
+      wait.resolve(outcome === 'accept')
+      await push
+      flush()
+      await turn()
+    }
+    assert.deepEqual(
+      [bound.state.value.data.id, router.currentRoute.value.path, sent, errors],
+      [id, '/' + id, [route], []],
+      label,
+    )
+    assert.deepEqual(seen, ['/' + route, '/guard', ...(id === route ? [] : ['/' + id])], label)
+  } finally {
+    stop()
+    wait.resolve(false)
+    dispose()
+    sys.close()
+  }
+}
+
+for (const outcome of ['accept', 'block', 'pending', 'invalid']) {
+  // holds: package.vue-router-sync
+  test('a later OPEN supersedes a settled route send waiting on a guard: ' + outcome, async () => {
+    for (const make of [system, runtime(reference)]) {
+      await overtakingMove(
+        make,
+        { route: 'd', id: 'x', timing: 'later', outcome },
+        make === system ? 'core' : 'reference',
+      )
+    }
+  })
+}
+
+// holds: package.vue-router-sync
+test('seeded independent moves supersede deferred route corrections', async () => {
+  for (let seed = 1; seed <= 128; seed++) {
+    const random = seeded(seed)
+    const early = !!random.int(2)
+    const route = early ? 'd' : random.pick(['d', 'norm'])
+    const options = {
+      route,
+      early,
+      // Include moving back to the previous state, or moving from a
+      // normalized state to the URL already shown in the address bar.
+      id: random.pick(route === 'norm' ? ['x', 'a', 'norm'] : ['x', 'a']),
+      timing: random.pick(['together', 'adjacent', 'later']),
+      outcome: random.pick(['accept', 'block', 'pending', 'invalid']),
+      edit: !!random.int(2),
+    }
+    const make = random.pick([system, runtime(reference)])
+    await overtakingMove(make, options, 'seed ' + seed + ' ' + JSON.stringify(options))
+  }
 })
 
 // holds: package.vue-router-sync
