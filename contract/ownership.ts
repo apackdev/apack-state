@@ -29,6 +29,7 @@ export class Sample {
   readonly fields: unknown[]
   count = 0
   hidden: Set<number> | undefined = undefined
+  declare candidate?: object
   value?: object
   next = 0
   length = -1
@@ -72,10 +73,11 @@ export class Sample {
 export function inspect(reader: Reader, value: object, prototype: object | null, adapter?: Adapter): Sample {
   const found = adapter?.keys?.(value) ?? Reflect.ownKeys(value)
   if (Array.isArray(found)) return new Sample(value, prototype, found)
-  if (!owned(reader).has(found.via)) return new Sample(value, prototype, found.keys)
-  const alias = new Sample(value, prototype, [])
-  alias.value = found.via
-  return alias
+  // An outer proxy can filter keys or project different values while still forwarding
+  // the mirror descriptor. Its own observations must agree before reusing the snapshot.
+  const sample = new Sample(value, prototype, found.keys)
+  if (owned(reader).has(found.via)) sample.candidate = found.via
+  return sample
 }
 
 export type Reader = (value: object, root: string, adapter?: Adapter) => Sample[]
@@ -274,6 +276,24 @@ function inCopyOrder(keys: (string | symbol)[], previous: (string | symbol)[], a
   const shape = array ? [] : Object.create(null)
   for (const key of keys) Object.defineProperty(shape, key, {})
   return Reflect.ownKeys(shape).every((key, i) => key === previous[i])
+}
+
+function matchesMirror(node: Sample, candidate: object): boolean {
+  if (Object.getPrototypeOf(candidate) !== node.prototype) return false
+  const keys = Reflect.ownKeys(candidate)
+  if (keys.length !== node.keys.length) return false
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    if (key !== node.keys[i]) return false
+    const held = Object.getOwnPropertyDescriptor(candidate, key)!
+    const field = node.fields[i]
+    if (
+      held.enumerable === !!node.hidden?.has(i) ||
+      !Object.is(held.value, field instanceof Sample ? field.value : field)
+    )
+      return false
+  }
+  return true
 }
 
 // Only captured, frozen fields are read here. Assignment through __proto__ would change the prototype.
@@ -486,7 +506,14 @@ export class History {
       // A definition built from a read already has a snapshot for this kernel. Its detached
       // data remains usable when the original is gone or belongs to another kernel.
       const source = origin?.source.deref()
-      const copy = cached ?? (source && this.ours.has(source) ? source : materialize(node, before))
+      const mirror = node.candidate
+      const copy =
+        cached ??
+        (source && this.ours.has(source)
+          ? source
+          : mirror && matchesMirror(node, mirror)
+            ? mirror
+            : materialize(node, before))
       node.value = copy
       if (copy !== before && !cached) {
         this.ours.add(copy)

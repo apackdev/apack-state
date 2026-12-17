@@ -515,7 +515,21 @@ interface RunOps {
   readonly read: (ref: string) => Value | undefined
 }
 
-const runOps = new WeakMap<object, RunOps>()
+// A binding and its runtime can come from separate installations. Share only the
+// private protocol for this version. The owner, run numbers and views stay local.
+interface BindingRegistry {
+  readonly runOps: WeakMap<object, RunOps>
+  readonly targets: WeakMap<object, Target>
+  reading: ((owner: RunOps, ref: string) => void) | undefined
+}
+const protocol = Symbol.for('@apackdev/state/vue/binding/1')
+const shared = globalThis as { [protocol]?: BindingRegistry }
+const registry: BindingRegistry = (shared[protocol] ??= {
+  runOps: new WeakMap(),
+  targets: new WeakMap(),
+  reading: undefined,
+})
+const { runOps, targets } = registry
 
 type Subscriber = (refs: readonly string[]) => void
 interface BindingSubscription {
@@ -540,12 +554,11 @@ export const subscribeBinding = (system: Binding, listener: Subscriber): Binding
 
 // A decorator may return an entirely new object. Check which runtime it read, even when
 // both addresses are empty. Nested attachments restore the enclosing check on return.
-let reading: ((owner: RunOps, ref: string) => void) | undefined
 export const projectedRead = (system: Binding, ref: string, previous?: Value): Partial<Value> | undefined => {
-  const outer = reading
+  const outer = registry.reading
   let crossed = false
   let read = false
-  reading = (owner, address) => {
+  registry.reading = (owner, address) => {
     read = true
     if (owner !== system.ops || address !== ref) crossed = true
   }
@@ -559,7 +572,7 @@ export const projectedRead = (system: Binding, ref: string, previous?: Value): P
     if (!read && previous && system.views?.get(previous) === previous) return system.ops?.read(ref)
     throw error
   } finally {
-    reading = outer
+    registry.reading = outer
   }
 }
 
@@ -588,8 +601,7 @@ export const shownRun = (system: Binding | System, of: { readonly ref: string })
 
 // A forwarding decorator sees the ordinary send call. Its handle carries the selected run
 // through forwarding (including a spread) without adding fields to the user's event.
-const targeted = Symbol('binding target')
-const targets = new WeakMap<object, Target>()
+const targeted = Symbol.for('@apackdev/state/vue/target/1')
 interface Target {
   readonly ref: string
   readonly owner: symbol
@@ -966,7 +978,7 @@ export const runtime =
           given[2],
         ),
       read: ({ ref }) => {
-        reading?.(ops, ref)
+        registry.reading?.(ops, ref)
         return h.read(ref) as never
       },
       snapshot: h.snapshot,

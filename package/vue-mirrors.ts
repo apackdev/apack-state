@@ -1,9 +1,21 @@
 import { effectScope, isRef, ReactiveEffect } from 'vue'
 import type { Adapter } from '../contract/ownership.ts'
 
-/** Maps any reactive mirror proxy back to its current frozen kernel object for sends and route projections. */
-export const mirrorRaw = new WeakMap<object, (track: boolean) => object>()
-export const mirrorKey = Symbol('mirror')
+// A component can hand its mirror to a binding from another installation. Share
+// discovery, without retaining mirrors or exposing a marker on ordinary data.
+interface Mirrors {
+  readonly mirrorRaw: WeakMap<object, (track: boolean) => object>
+  readonly mirrorKey: symbol
+  enumeration: number
+}
+const protocol = Symbol.for('@apackdev/state/vue/mirrors/1')
+const shared = globalThis as { [protocol]?: Mirrors }
+const mirrors: Mirrors = (shared[protocol] ??= {
+  mirrorRaw: new WeakMap(),
+  mirrorKey: Symbol('mirror'),
+  enumeration: 0,
+})
+export const { mirrorRaw, mirrorKey } = mirrors
 
 // Even enumerating the keys of a reactive array subscribes the surrounding effect.
 // Isolate that bookkeeping, then release its dependencies even if a proxy throws.
@@ -91,19 +103,18 @@ export const routeProjection = <V, S>(value: V, select: (value: V) => S): S => {
   return Object.defineProperties(copy, fields) as S
 }
 
-// Most mirrors are known directly. A transparent wrapper can hide that identity, but
-// enumerating it also enumerates its mirror. Verify the private descriptor only when a
-// mirror participated in this key read. A trap may have enumerated an unrelated mirror.
-let enumeration = 0
+// Direct mirrors resolve in one lookup. Only look for a wrapper when a mirror was
+// enumerated. Its raw value is a candidate: the reader must check the wrapper's own
+// fields first, since a proxy can hide, replace or refuse any of them.
 export function mirrorKeys(keys: (string | symbol)[]) {
-  enumeration++
+  mirrors.enumeration++
   return keys
 }
 export const eventCapture: Adapter = {
   keys(value) {
-    const before = enumeration
+    const before = mirrors.enumeration
     const keys = Reflect.ownKeys(value)
-    if (before === enumeration) return keys
+    if (before === mirrors.enumeration) return keys
     const via = rawOf(value, false)
     return via ? { via, keys } : keys
   },
