@@ -119,10 +119,14 @@ const step = (gate: GateConfig, input: GateInput): { gate: GateConfig; outputs: 
         : { gate: close({ ...cfg, held: [...cfg.held, step] }), outputs: [] }
     }
     case 'durable': {
-      if (!Number.isFinite(input.upTo) || !(input.upTo > cfg.durable)) return { gate, outputs: [] }
-      const [leaving, held] = split(cfg.held, input.upTo, input.interruptedAfter)
+      // A replay names steps already published since the previous interruption.
+      // The watermark need not advance again for that prefix to leave the queue.
+      if (!Number.isFinite(input.upTo) || (input.upTo <= cfg.durable && !input.interruptedAfter))
+        return { gate, outputs: [] }
+      const durable = Math.max(cfg.durable, input.upTo)
+      const [leaving, held] = split(cfg.held, durable, input.interruptedAfter)
       return {
-        gate: close({ ...cfg, durable: input.upTo, left: after(cfg, leaving), held }),
+        gate: close({ ...cfg, durable, left: after(cfg, leaving), held }),
         outputs: leaving.map(go),
       }
     }

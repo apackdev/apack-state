@@ -1157,7 +1157,8 @@ export type GateInput =
     }
   /**
    * The store confirmed this commit. When a loss interrupted publication, replay the confirmation
-   * with the exact number of steps that left, then give the gate the loss. Several steps can share
+   * with the number of steps that left since the previous interruption, then give the gate the
+   * loss. A replay can advance that prefix without raising the watermark. Several steps can share
    * one commit, so the last commit published cannot identify the prefix by itself.
    */
   | { readonly kind: 'durable'; readonly upTo: number; readonly interruptedAfter?: number }

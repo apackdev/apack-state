@@ -5,6 +5,7 @@ import { sample } from '@apackdev/orderings'
 import { answered, define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { host } from '../../host/index.ts'
+import { seeded } from '../../package/random.ts'
 import { reference } from '../../reference/index.ts'
 import { sim } from '../../sim/index.ts'
 
@@ -21,6 +22,89 @@ const counter = (store) =>
       },
     },
   })
+
+const announcing = (store) =>
+  define({
+    data: { n: 0 },
+    answers: {
+      SAVE: (_, { data, tell }) => {
+        const n = data.n + 1
+        store.put('n', n)
+        tell({ peer: 'out' }, { type: 'SAVE', n })
+        return answered(n, { data: { n } })
+      },
+      READ: (_, { data, tell }) => {
+        tell({ peer: 'out' }, { type: 'READ', n: data.n })
+        return answered(data.n, { data: { n: data.n + 1 } })
+      },
+    },
+  })
+
+// close() reads a watermark which the watcher has not yet delivered. While
+// publishing that prefix, a peer reports losing a different writer's tail.
+const checkCloseLoss = async (kernel, { writes, confirmed, first, second, proof, seed }) => {
+  const { store, clock } = fixture()
+  const sent = [],
+    closed = [],
+    defects = [],
+    reads = []
+  let told
+  const h = host({
+    kernel,
+    clock,
+    store: {
+      ...store,
+      sync() {},
+      watch(w) {
+        told = w
+        return store.watch(w)
+      },
+      committed() {
+        if (sent.length < first) return store.committed()
+        reads.push('committed')
+        if (proof === 'throw') throw new Error('store gone')
+        if (proof === 'nonfinite') return Infinity
+        return store.committed()
+      },
+    },
+    outside: {
+      peer(_, event) {
+        sent.push(event.n)
+        if (event.n === first) told.lost(writes + 2, 'first loss')
+        if (event.n === second) told.lost(writes + 1, 'deeper loss')
+      },
+      defect: (d) => defects.push(d.message),
+    },
+  })
+  h.onClose((why) => closed.push(why))
+  h.start('s', announcing(store))
+  const pending = []
+  for (let n = 1; n <= writes; n++) {
+    pending.push(h.ask('s', 'SAVE').outcome)
+    if (n === confirmed) store.flush()
+  }
+  const label = JSON.stringify({ seed, writes, confirmed, first, second, proof })
+  equal(sent, [], label)
+  h.close('done')
+  equal(h.closed(), true, label)
+  const replies = await Promise.all(pending)
+  const kept = Array.from({ length: confirmed }, (_, i) => i + 1)
+  equal(sent, kept, label)
+  equal(h.read('s').data.n, confirmed, label)
+  equal(
+    replies.map((r) => (r.ok ? r.value : r.failure.kind)),
+    [...kept, ...Array(writes - confirmed).fill('unconfirmed')],
+    label,
+  )
+  equal((await h.ask('s', 'SAVE').outcome).failure.kind, 'lost', label)
+  equal(reads, ['committed'], label)
+  equal([closed.length, defects.length], [1, 1], label)
+  match(closed[0], /^lost: /, label)
+  match(defects[0], /retained prefix unconfirmed/, label)
+  if (proof === 'throw') match(closed[0], /store gone/, label)
+  if (proof === 'nonfinite') match(closed[0], /non-finite/, label)
+  if (second === first) match(defects[0], /deeper loss/, label)
+}
 
 for (const [name, kernel] of [
   ['core', core],
@@ -760,6 +844,130 @@ for (const [name, kernel] of [
   }
 
   // holds: gate.watermark-order
+  for (const confirmed of [1, 2]) {
+    test(`${name}: close keeps its confirmation of ${confirmed} when a higher loss cannot be verified`, () =>
+      checkCloseLoss(kernel, { writes: 2, confirmed, first: 1, proof: 'throw' }))
+  }
+
+  test(`${name}: coalescing two unverifiable losses keeps the original verification failure`, () =>
+    checkCloseLoss(kernel, { writes: 2, confirmed: 1, first: 1, second: 1, proof: 'throw' }))
+
+  // holds: gate.watermark-order
+  test(`${name}: seeded peer losses preserve the silently confirmed prefix during close`, async () => {
+    for (let seed = 1; seed <= 128; seed++) {
+      const rng = seeded(seed)
+      const writes = rng.int(8) + 1
+      const confirmed = rng.int(writes) + 1
+      const first = rng.int(confirmed) + 1
+      const second = rng.pick([undefined, first, first + rng.int(confirmed - first + 1)])
+      await checkCloseLoss(kernel, {
+        writes,
+        confirmed,
+        first,
+        second,
+        proof: rng.pick(['throw', 'lower', 'nonfinite']),
+        seed,
+      })
+    }
+  })
+
+  // holds: gate.watermark-order
+  test(`${name}: a second unverifiable loss during publication cannot abandon shutdown`, async () => {
+    const { store, clock } = fixture()
+    const sent = [],
+      defects = [],
+      closed = []
+    let told,
+      confirming = false,
+      failed = false,
+      checks = 0
+    const h = host({
+      kernel,
+      clock,
+      store: {
+        ...store,
+        watch(w) {
+          told = w
+          return store.watch(w)
+        },
+        sync() {
+          store.flush()
+          confirming = true
+          told.durable(1)
+        },
+        committed() {
+          if (failed) {
+            checks++
+            throw new Error('store gone')
+          }
+          if (confirming) {
+            failed = true
+            told.lost(4, 'first loss')
+          }
+          return store.committed()
+        },
+      },
+      outside: {
+        peer(_, event) {
+          sent.push(event.n)
+          told.lost(3, 'second loss')
+        },
+        defect: (d) => defects.push(d.message),
+      },
+    })
+    h.onClose((why) => closed.push(why))
+    h.start('s', announcing(store))
+    const save = h.ask('s', 'SAVE').outcome
+    equal(h.closed(), true)
+    equal([sent, checks, defects.length, closed.length], [[1], 1, 1, 1])
+    equal(await save, { ok: true, value: 1 })
+    equal((await h.ask('s', 'SAVE').outcome).failure.kind, 'lost')
+  })
+
+  // holds: gate.watermark-order
+  for (const snapshot of [0, 1, 2]) {
+    for (const kept of [0, 1]) {
+      test(`${name}: a read at ${snapshot} depends on the published write at 1 when a loss keeps ${kept}`, async () => {
+        const { store, clock } = fixture()
+        const sent = []
+        let told,
+          reading = false
+        const h = host({
+          kernel,
+          clock,
+          store: {
+            ...store,
+            watch(w) {
+              told = w
+              return store.watch(w)
+            },
+            step(run) {
+              const result = store.step(run)
+              if (!reading) return result
+              told.lost(kept, 'disk gone')
+              return { kind: 'committed', commit: snapshot }
+            },
+          },
+          outside: { peer: (_, event) => sent.push(event.n) },
+        })
+        h.start('s', announcing(store))
+        const save = h.ask('s', 'SAVE').outcome
+        // Seeing another writer's commit does not make this host depend on it.
+        store.commitBeside('other', 2)
+        store.sync()
+        equal(await save, { ok: true, value: 1 })
+        reading = true
+        const reply = await h.ask('s', 'READ').outcome
+        const releases = kept >= 1 && kept >= snapshot
+        equal(
+          [reply.ok ? reply.value : reply.failure.kind, sent, h.read('s').data.n],
+          releases ? [1, [1, 1], 2] : ['lost', [1], 1],
+        )
+      })
+    }
+  }
+
+  // holds: gate.watermark-order
   for (const mode of ['close', 'durable']) {
     test(name + ' ' + mode + ' interrupted by loss in the first peer', async () => {
       const { store, clock } = fixture()
@@ -795,20 +1003,7 @@ for (const [name, kernel] of [
         },
       })
       h.onClose((why) => closed.push(why))
-      h.start(
-        's',
-        define({
-          data: { n: 0 },
-          answers: {
-            SAVE: (_, { data, tell }) => {
-              const n = data.n + 1
-              store.put('n', n)
-              tell({ peer: 'out' }, { type: 'SAVE', n })
-              return answered(n, { data: { n } })
-            },
-          },
-        }),
-      )
+      h.start('s', announcing(store))
       const a = h.ask('s', 'SAVE').outcome
       store.flush() // silently make row 1 durable
       const b = h.ask('s', 'SAVE').outcome

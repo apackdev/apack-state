@@ -103,6 +103,40 @@ export const gate: readonly Case[] = [
     },
   },
 
+  // holds: gate.watermark-order
+  // holds: gate.in-commit-order
+  {
+    name: 'each interrupted replay advances the published prefix even at an equal or lower watermark',
+    run: (kernel) => {
+      for (const upTo of [4, 3, 1]) {
+        const b = gateBench(kernel)
+        for (const commit of [1, 2, 3, 4]) b.committed(commit, [publish])
+        equal(went(b.tell({ kind: 'durable', upTo: 4, interruptedAfter: 1 })), [1], 'the first publication')
+        equal(b.tell({ kind: 'durable', upTo }), [], 'ordinary repeat reports do not drain an interrupted batch')
+        equal(b.tell({ kind: 'durable', upTo, interruptedAfter: 0 }), [], 'no step was published')
+        equal(b.tell({ kind: 'durable', upTo: NaN, interruptedAfter: 1 }), [], 'invalid reports cannot release steps')
+        equal(went(b.tell({ kind: 'durable', upTo, interruptedAfter: 1 })), [2], 'the second publication')
+        const end = b.tell({ kind: 'lost', durable: 1, why: 'disk gone' })
+        equal(went(end), [], 'no published step leaves twice')
+        equal(
+          dropped(end).map((step) => step.commit),
+          [3, 4],
+          'only the unpublished suffix is dropped',
+        )
+        ok(
+          end.some(
+            (step) =>
+              step.kind === 'defect' &&
+              step.message.includes('durable up to 4,') &&
+              step.message.includes('steps up to 2 '),
+          ),
+          'the original confirmation and the exact published prefix survive both interruptions',
+        )
+        ok(b.idle(), 'the loss closes an empty gate')
+      }
+    },
+  },
+
   // holds: gate.in-commit-order
   {
     name: 'steps leave in the order they committed, and none ahead of one before it',

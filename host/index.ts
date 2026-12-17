@@ -625,7 +625,7 @@ export const host = (ports: Ports): Host => {
   const open = new Map<string, Open>()
   /** How far the store has said it is durable, which is how far the gate has let go. */
   let durable = Number.NEGATIVE_INFINITY
-  /** Includes valid reports already received but still queued behind the current step. */
+  /** Includes confirmations still queued behind this step and the watermark verified by close(). */
   let received = durable
   /** The highest commit seen here. Another writer can extend the prefix without us seeing it. */
   let lastCommit = Number.NEGATIVE_INFINITY
@@ -667,6 +667,9 @@ export const host = (ports: Ports): Host => {
   const starting = new Map<Body, (started: boolean) => void>()
   /** For each step given to the gate and not yet let go or dropped, in the order given. */
   const leaving: LeavingStep[] = []
+  // What this host's steps depend on, including steps already published. Another
+  // writer can raise lastCommit without any of our steps observing that snapshot.
+  let through = Number.NEGATIVE_INFINITY
   // Once the latest output leaves, received already covers its whole prefix.
   let lastOutputCommit = Number.NEGATIVE_INFINITY
   /** Steps held in the current turn since the last mid-turn sync ask. */
@@ -1526,6 +1529,8 @@ export const host = (ports: Ports): Host => {
   // fold any deeper report made during that single read into its verdict.
   let deepestLoss = Infinity
   let checkingLoss: { durable: number; why: unknown } | undefined
+  let verificationFailure: string | undefined
+  let reportedUnverifiedLoss = false
   const queueLoss = (durable: number, why: unknown): void => {
     if (durable >= deepestLoss) return
     const first = deepestLoss === Infinity
@@ -1539,32 +1544,39 @@ export const host = (ports: Ports): Host => {
 
     const report = { durable, why }
     if (watermark && durable > lastCommit) {
-      if (!first || closed !== undefined) return
-      checkingLoss = report
-      let failure: string | undefined
-      try {
-        const committed = store.committed
-        if (report.durable > lastCommit) {
-          const latest = committed.call(store)
-          if (!Number.isFinite(latest)) throw new Error('the store gave back a non-finite commit number')
-          lastCommit = Math.max(lastCommit, latest)
+      if (closed !== undefined) return
+      if (first) {
+        checkingLoss = report
+        try {
+          const committed = store.committed
+          if (report.durable > lastCommit) {
+            const latest = committed.call(store)
+            if (!Number.isFinite(latest)) throw new Error('the store gave back a non-finite commit number')
+            lastCommit = Math.max(lastCommit, latest)
+          }
+        } catch (error) {
+          verificationFailure = safeReason(error)
+        } finally {
+          checkingLoss = undefined
         }
-      } catch (error) {
-        failure = safeReason(error)
-      } finally {
-        checkingLoss = undefined
       }
       if (report.durable > lastCommit) {
         // The loss itself is known. Only previously confirmed steps may leave.
         // Drop the rest as unconfirmed while closing the system as lost.
         const checkedAt = lastCommit
-        const detail = failure ?? exceeds(report.durable, checkedAt)
+        const detail = verificationFailure ?? exceeds(report.durable, checkedAt)
         turn(() => {
+          // Each deeper loss may interrupt a flush and must have its own turn to
+          // finish shutdown. Only one defect describes an unverifiable prefix,
+          // even if a peer reports another loss while that prefix is leaving.
+          if (deepestLoss < report.durable && deepestLoss > checkedAt) return
           const reason = `${safeReason(report.why)} (retained prefix unconfirmed: ${detail})`
-          safe('defect', () => outside.defect?.({ message: `store loss: ${reason}` }))
-          // A deeper, verifiable loss queued in the meantime takes precedence.
-          // The interrupted step's return cannot retroactively validate this report.
-          if (closed !== undefined || deepestLoss <= checkedAt) return
+          if (!reportedUnverifiedLoss) {
+            reportedUnverifiedLoss = true
+            safe('defect', () => outside.defect?.({ message: `store loss: ${reason}` }))
+          }
+          // A verifiable loss still reaches the gate independently.
+          if (closed !== undefined || deepestLoss < report.durable) return
           if (into({ kind: 'stop', durable: received, why: reason })) {
             halt(`${loss} (${reason})`)
           }
@@ -1729,7 +1741,7 @@ export const host = (ports: Ports): Host => {
     const logged = stepped.outputs.find((one) => one.kind === 'log')
     if (from !== undefined && logged?.kind === 'log') caused.set(logged.step.number, from)
     // A lower read-only snapshot still waits behind all earlier writes in publication order.
-    const through = Math.max(commit, leaving.at(-1)?.through ?? commit)
+    through = Math.max(commit, through)
     if (watermark && hasOutput(stepped.outputs)) lastOutputCommit = through
     leaving.push({ through, waiter })
     into({
@@ -1930,6 +1942,7 @@ export const host = (ports: Ports): Host => {
           upTo = read.call(store)
           if (storeEnding) return
           checkWatermark(upTo)
+          received = Math.max(received, upTo)
         } catch (error) {
           return failCommit('unknown', error, undefined, undefined, undefined)
         }
