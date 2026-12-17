@@ -420,6 +420,24 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     equal(h.faults, [])
   })
 
+  test(name + ': native work promises and subclasses keep Promise.resolve timing', async () => {
+    const h = make(kernel)
+    class Other extends Promise {}
+    const answer = (Type) => ({
+      work: () => {
+        const value = { n: 1 }
+        const result = Type.resolve(value)
+        queueMicrotask(() => queueMicrotask(() => value.n++))
+        return result
+      },
+      done: (outcome) => outcome.value,
+    })
+    h.start('s', define({ answers: { DIRECT: answer(Promise), SUBCLASS: answer(Other) } }))
+    equal(await h.ask('s', 'DIRECT').outcome, { ok: true, value: { n: 1 } })
+    equal(await h.ask('s', 'SUBCLASS').outcome, { ok: true, value: { n: 2 } })
+    equal(h.faults, [])
+  })
+
   test(name + ': work is captured at landing before a pending progress callback can edit it', async () => {
     let land
     const h = make(kernel, {

@@ -23,6 +23,7 @@ import {
   type WorkFailure,
   type WorkScope,
 } from '../contract/index.ts'
+import { returning } from '../contract/work.ts'
 import { askLoad, forms } from './forms.ts'
 import {
   standing,
@@ -2781,9 +2782,10 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
         return gave
       }
       const gave = fn(input, { ...given, ask })
-      const later = gave !== null && typeof gave === 'object' && typeof (gave as Table)['then'] === 'function'
+      if (gave === null || typeof gave !== 'object' || returning.get(given.signal) === gave) return failing(gave)
+      const then = (gave as Table)['then']
       // What work gave to be awaited is handed on with its failure, so that nothing it rejects with is left unheard
-      return later ? (gave as PromiseLike<unknown>).then(failing) : failing(gave)
+      return typeof then === 'function' ? Reflect.apply(then, gave, [failing]) : failing(gave)
     }
 
   return through(def, scoped, {

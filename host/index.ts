@@ -23,6 +23,7 @@ import type {
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
 import type { Adapter } from '../contract/ownership.ts'
+import { returning } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
 
@@ -574,14 +575,20 @@ const failed = (error: unknown): { ok: false; failure: WorkFailure } => {
 }
 
 const direct =
-  (handovers: Handovers): Calls =>
-  (what, _id, job, landed) => {
+  (handovers: Handovers, signals: ReadonlyMap<number, Aborts>): Calls =>
+  (what, id, job, landed) => {
+    const signal = what === 'work' ? signals.get(id)?.signal : undefined
+    if (signal) returning.set(signal, undefined)
+    let inspected = false
     let gave: unknown
     try {
       gave = job()
+      inspected = signal !== undefined && returning.get(signal) === gave
     } catch (error) {
       landed({ ok: false, error })
       return
+    } finally {
+      if (signal) returning.delete(signal)
     }
     const success = (value: unknown) => landed({ ok: true, value })
     const failure = (error: unknown) => landed({ ok: false, error })
@@ -591,7 +598,7 @@ const direct =
       return
     }
     try {
-      const then = (gave as { readonly then?: unknown }).then
+      const then = inspected ? undefined : (gave as { readonly then?: unknown }).then
       if (typeof then !== 'function') {
         // A pending progress callback can edit the result as soon as this turn drains.
         // Observe it now, leaving delivery in the same microtask as a resolved promise.
@@ -602,7 +609,7 @@ const direct =
             void Promise.resolve().then(() => success(copy))
           }
         })
-      } else if (then === Promise.prototype.then) {
+      } else if (then === Promise.prototype.then && gave.constructor === Promise) {
         Reflect.apply(then, gave, [success, failure])
       } else {
         // Let promises assimilate a custom thenable with its original receiver and
@@ -648,7 +655,6 @@ export const host = (ports: Ports): Host => {
   const { kernel, store, clock } = ports
   const { watermark } = store
   const handovers = new Handovers(kernel)
-  const dispatch = ports.calls ?? direct(handovers)
   const outside = ports.outside ?? {}
   const watch = ports.watch ?? {}
   const name = ports.name ?? 'system'
@@ -673,6 +679,7 @@ export const host = (ports: Ports): Host => {
   let storeEnding: 'beforeNextStep' | 'inOrder' | 'loss' | undefined
   let inStep = false
   const signals = new Map<number, Aborts>()
+  const dispatch = ports.calls ?? direct(handovers, signals)
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
   const live = new Set<number>()

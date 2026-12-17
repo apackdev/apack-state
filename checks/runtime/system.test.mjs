@@ -723,6 +723,42 @@ for (const [name, kernel] of kernels) {
     })
   }
 
+  test(`${name}: the door and default scheduler share one then check only for this work return`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    let reads = 0
+    const value = new Proxy(
+      { n: 1 },
+      {
+        get(target, key) {
+          if (key !== 'then') return Reflect.get(target, key)
+          if (++reads === 1) return undefined
+          if (reads > 2) throw new Error('re-read then')
+          return function (resolve) {
+            resolve(this === value ? 'resolved' : 'wrong receiver')
+          }
+        },
+      },
+    )
+    const h = sys.start(
+      's',
+      state()({
+        answers: (answer) => ({
+          GET: answer({
+            work: (_, { defer }) => {
+              defer(() => {})
+              return value
+            },
+          }),
+        }),
+      }),
+    )
+    equal(await sys.ask(h, 'GET'), { ok: true, value: { n: 1 } })
+    equal(reads, 1)
+    equal(await sys.ask(h, 'GET'), { ok: true, value: 'resolved' })
+    equal(reads, 2)
+    equal(defects, [])
+  })
+
   test(`${name}: runtime passes calls to the host so work and holds land only when the schedule says`, async (t) => {
     const queued = []
     const schedule = {

@@ -11,6 +11,7 @@ import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkS
 import { withEdits, type Editing } from '../contract/result.ts'
 import { Change } from '../contract/change.ts'
 import { CaptureError } from '../contract/ownership.ts'
+import { returning } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
@@ -530,7 +531,12 @@ const deferring = (fn: unknown): unknown => {
     }
     const inspected = inspectThenable(gave)
     if (inspected.kind === 'threw') return finishErr(inspected.error)
-    if (inspected.kind === 'value') return finishOk(inspected.value)
+    if (inspected.kind === 'value') {
+      const result = finishOk(inspected.value)
+      // A deferred cleanup can turn a synchronous return into a pending one.
+      if (result === inspected.value && returning.has(scope.signal)) returning.set(scope.signal, result)
+      return result
+    }
     const box = deferredBox<unknown>()
     adopt(
       inspected.target,
