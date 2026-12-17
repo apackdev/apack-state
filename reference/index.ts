@@ -1307,7 +1307,7 @@ interface Taken {
 }
 
 // A change is a control envelope. A class may provide an inherited destination or data field. Read
-// descriptors even for that case, so neither a getter nor a proxy's `get` trap supplies the change.
+// descriptors even for that case. Only a computed destination is executable.
 const unpack = (next: Next): { at: unknown; data: unknown } => {
   const invalid = 'a handler returns a change or nothing, and is synchronous'
   if (typeof next !== 'object' || next === null || Array.isArray(next)) throw new Refused(invalid)
@@ -1340,7 +1340,8 @@ const unpack = (next: Next): { at: unknown; data: unknown } => {
     if (!at && !data) throw new Refused(invalid)
   }
   if (then && (!('value' in then) || typeof then.value === 'function')) throw new Refused(invalid)
-  if ((at && !('value' in at)) || (data && !('value' in data))) throw new Refused(invalid)
+  if ((data && !('value' in data)) || (at && !('value' in at) && !at.get)) throw new Refused(invalid)
+  if (at?.get) return Inspected.computed(next, at.get, data?.value)
   return { at: at?.value, data: data?.value }
 }
 
@@ -1351,8 +1352,9 @@ const readChange = (at: unknown, data: unknown): Taken => {
 
 const changeOf = (w: Working, next: Next | void): Taken | undefined => {
   if (next === undefined) return undefined
-  const { at, data } = unpack(next)
-  return readChange(at, w.history.take(data, 'data'))
+  const change = unpack(next)
+  const data = w.history.take(change.data, 'data')
+  return readChange(change.at, data)
 }
 
 /** Makes the change a handler returned, or throws `Refused` having made none of it. */
@@ -1944,9 +1946,9 @@ const beside = (w: Working, name: 'answer' | 'prepared' | 'refusal', value: unkn
       ? 'a handler is synchronous, and so is what it prepares'
       : 'a handler is synchronous, and so is what it answers with'
   if (next === undefined) return { value: capture(w, value, name, name, message), change: undefined }
-  const { at, data } = unpack(next)
-  const pair = capture(w, { [name]: value, data }, undefined, name, message)
-  return { value: pair[name], change: readChange(at, pair.data) }
+  const change = unpack(next)
+  const pair = capture(w, { [name]: value, data: change.data }, undefined, name, message)
+  return { value: pair[name], change: readChange(change.at, pair.data) }
 }
 
 // The exception itself is a control object. A user can still have replaced any of its fields.

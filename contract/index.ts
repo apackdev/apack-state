@@ -662,8 +662,8 @@ interface Declaration extends PlainFrame {
   length?: number
 }
 
-// The typed door validates the written definition, the builders' declarations and the
-// wrapped handlers in sequence. Each can use exactly the same detached defaults.
+// The typed door validates the completed declarations, then the wrapped definition.
+// Both can use exactly the same detached defaults.
 const detachedDefaults = new WeakSet<object>()
 
 function detach<D extends Def>(def: D): D {

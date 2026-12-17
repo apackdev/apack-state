@@ -211,15 +211,24 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
 const settleNext = (gave: unknown, data: Data, root: Def): unknown => {
   if (typeof gave !== 'object' || gave === null || Object.getPrototypeOf(gave) !== Object.prototype) return gave
   let target: unknown
+  let destination: (() => unknown) | undefined
   let fields: unknown
   for (const key of Reflect.ownKeys(gave)) {
     const held = Object.getOwnPropertyDescriptor(gave, key)
     if (!held || typeof key !== 'string') continue
+    if (key === 'at' && held.get) {
+      destination = held.get
+      continue
+    }
     if (!('value' in held) || (key === 'then' && typeof held.value === 'function'))
       throw new CaptureError('a handler returns a change or nothing, and is synchronous')
     if (key === 'data') fields = held.value
     else if (key === 'at') target = held.value
     else if (held.enumerable) throw new CaptureError('a change has no ' + key)
+  }
+  if (destination) {
+    const give = typeof fields === 'function' ? edited(data, fields as (draft: unknown) => unknown) : fields
+    return Change.computed(gave, destination, give)
   }
   if (typeof fields !== 'function') return new Change(target, fields)
   const changed = edited(data, fields as (draft: unknown) => unknown)

@@ -2517,26 +2517,32 @@ const BUILDERS: Readonly<Record<string, (...given: readonly never[]) => unknown>
  * names the children the states above it start.
  */
 const plain = (typed: Table, along: readonly string[] = []): Def => {
-  const def: Record<string, unknown> = { ...typed }
-  for (const [key, build] of Object.entries(BUILDERS)) {
-    if (typeof typed[key] === 'function') def[key] = (typed[key] as (build: unknown) => unknown)(build)
+  // A builder or a declaration getter can change a table shared by several substates.
+  // Give it the author's receiver. Only the completed declaration goes to define.
+  const def: Record<string, unknown> = Object.create(null)
+  for (const key of Reflect.ownKeys(typed)) {
+    if (typeof key !== 'string') continue
+    const field = Object.getOwnPropertyDescriptor(typed, key)
+    if (!field?.enumerable) continue
+    if ('value' in field) def[key] = field.value
+    else if (key === 'data') throw new TypeError('the definition reads data through a getter')
+    else def[key] = field.get?.call(typed)
   }
+  const build = (key: string, argument: unknown): void => {
+    const builder = def[key]
+    if (typeof builder === 'function') def[key] = Reflect.apply(builder, typed, [argument])
+  }
+  for (const [key, argument] of Object.entries(BUILDERS)) build(key, argument)
   const starts = def['starts']
   const here = starts !== null && typeof starts === 'object' ? [...along, ...Object.keys(starts)] : along
-  if (typeof typed['calls'] === 'function') {
-    def['calls'] = (typed['calls'] as (build: unknown) => unknown)(callsAlong(here))
-  }
-  if (typeof typed['arms'] === 'function') def['arms'] = (typed['arms'] as (build: unknown) => unknown)(ARMS)
-  const states = typed['states'] as Readonly<Record<string, Table>> | undefined
+  if (typeof def['calls'] === 'function') build('calls', callsAlong(here))
+  build('arms', ARMS)
+  const states = def['states'] as Readonly<Record<string, Table>> | undefined
   if (states !== undefined) {
     def['states'] = Object.fromEntries(Object.keys(states).map((name) => [name, plain(states[name] ?? {}, here)]))
   }
   return def as Def
 }
-
-// Inspect the author's definition before looking up a builder or spreading any fields.
-// The builders can then add declarations, which forms validates before wrapping them.
-const builtForms = (source: Table): Def => forms(plain(define(source as Def) as Table))
 
 /**
  * The same definition, with each handler wrapped once by `scoped` (receiving its scope index `at`), each work made by
@@ -2613,7 +2619,7 @@ export const state =
       ArgsDeclared<S, A, never, D> &
       EnteredUndoesNothing<D>,
   ): State<S, E, A, ArgsRefused<S, A, never, DefinedStarts<D>>> =>
-    define(handedOn(builtForms(def as Table), undefined, NO_PEERS)) as State<
+    define(handedOn(forms(plain(def as Table)), undefined, NO_PEERS)) as State<
       S,
       E,
       A,
@@ -2832,7 +2838,7 @@ const buildInNet = <N extends Net>(
     peers: resolvedPeers,
     resolve,
     build: (def: Table) => {
-      const made = builtForms(def)
+      const made = forms(plain(def))
       const built = define(handedOn(made, resolve, peerSet))
       peersListed.set(built, resolvedPeers)
       return built

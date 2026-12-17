@@ -8,6 +8,38 @@ const carrying = (type: string, item: unknown): AnyEvent => Object.assign({ type
 const itemOf = (event: AnyEvent): unknown => (event as AnyEvent & { item: unknown }).item
 
 export const owned: readonly Case[] = [
+  // holds: data.owned
+  {
+    name: 'a computed destination runs once after the change data has been taken',
+    run: (kernel) => {
+      const b = bench(kernel)
+      let reads = 0
+      const item = { n: 1 }
+      b.start(
+        's',
+        define({
+          data: { item: null },
+          initial: 'a',
+          states: { a: {}, b: {} },
+          on: {
+            GO: () => ({
+              get at() {
+                reads++
+                item.n = 2
+                return 'b'
+              },
+              data: { item },
+            }),
+          },
+        }),
+      )
+      equal(of(b.event('s', 'GO'), 'defect').length, 0, 'a destination is executable')
+      equal(b.read('s')?.at, 'b', 'the handler moved')
+      equal(reads, 1, 'one destination read')
+      equal(item.n, 2, 'the original is writable')
+      equal(b.read('s')?.data['item'], { n: 1 }, 'the change kept its earlier data')
+    },
+  },
   // holds: data.definition-frozen
   {
     name: 'a default with an impossible array length names the array, regardless of descriptor order',

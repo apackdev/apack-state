@@ -9,6 +9,13 @@ export class Change {
     this.at = at
     this.data = data
   }
+  // A computed destination is executable control flow. Preserve its receiver, but
+  // defer it until the handler scope is closed and the plain data has been captured.
+  static computed(source: object, get: () => unknown, data: unknown): Change {
+    const result = new Change(undefined, data)
+    Object.defineProperty(result, 'at', { get: () => Reflect.apply(get, source, []) })
+    return result
+  }
   static known(value: object): value is Change {
     return #read in value
   }
