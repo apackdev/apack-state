@@ -377,6 +377,9 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   const readState = (value: V) =>
     equal === undefined ? project(projectState(value), 'readState') : routeProjection(value, projectState)
   let lastStateSlice = readState(bound.state.value)
+  // The watcher can see a change while a route send holds back navigation.
+  // Keep that observation across sends, separately from the last page we acted on.
+  let lastObserved = lastStateSlice
   let lastRouteSlice = readRoute(router.currentRoute.value)
   if (scope !== undefined && !scope.active) return () => {}
 
@@ -677,9 +680,39 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     }
   }
 
-  const handleSendFailure = (error: unknown, allowRevert: boolean): void => {
+  const moveFromState = (next: Slice, deferred?: RouteSend['deferred']): void => {
+    if (!active) return
+    if (deferred && 'notify' in deferred) {
+      reportPrevious(deferred.notify)
+      if (!active) return
+      // If the handler selects the displayed URL, the replace below
+      // still needs to cancel the older guard.
+      next = readState(bound.state.value)
+      if (!active) return
+    }
+    lastStateSlice = next
+    const routeSlice = readRoute(router.currentRoute.value)
+    if (!active) return
+    lastRouteSlice = routeSlice
+    const sameAsRoute = same(next, routeSlice)
+    if (!active) return
+    // When nothing is pending and the route already matches, skip navigation.
+    // When a navigation IS pending (e.g. A -> B (slow) -> A), call `router.replace(A)` so vue-router
+    // cancels B immediately via `pendingLocation` with zero ghost B entry and zero duplicate push.
+    if (sameAsRoute && pendingNav === undefined && !deferred) return
+    void syncToRouter(next, sameAsRoute || mode?.(next, routeSlice, bound.state.value) === 'replace')
+  }
+
+  const handleSendFailure = (error: unknown, allowRevert: boolean, deferred?: RouteSend['deferred']): void => {
     const beforeErrorSlice = readState(bound.state.value)
     if (!active) return
+    if (deferred) {
+      // A guard can finish after the state changed but before Vue calls
+      // the watcher. This move owns navigation, including its history entry.
+      const moved = !same(beforeErrorSlice, lastObserved)
+      if (!active) return
+      if (moved) return moveFromState(beforeErrorSlice, deferred)
+    }
     try {
       if (notify(error)) {
         lastStateSlice = beforeErrorSlice
@@ -813,7 +846,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
         return
       }
       endSend()
-      handleSendFailure(error, policy !== 'apply-no-normalize')
+      handleSendFailure(error, policy !== 'apply-no-normalize', token.deferred)
     }
     let sent: void | Promise<unknown>
     const delivery: Delivery = {}
@@ -876,32 +909,15 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       () => [readState(bound.state.value)] as const,
       ([next], [previous]) => {
         if (!active) return
+        lastObserved = next
         const deferred = pendingSend?.deferred
         if (deferred) {
-          // A successful send has a result to compare against. A failed one
-          // has only the last observed page. Reading state at rejection can
-          // already see a newer move queued for this watcher in the same tick.
-          if (same(next, 'slice' in deferred ? deferred.slice : previous)) return
+          // A successful send has a result to compare against. For a failure,
+          // compare with the projection observed before this watcher ran.
+          if (same(next, 'slice' in deferred ? deferred.slice : previous) || !active) return
           endSend()
-          if ('notify' in deferred) {
-            reportPrevious(deferred.notify)
-            if (!active) return
-            // If the handler selects the displayed URL, the replace below
-            // still needs to cancel the older guard.
-            next = readState(bound.state.value)
-            if (!active) return
-          }
         } else if (pendingSend || same(next, lastStateSlice)) return
-        lastStateSlice = next
-        const routeSlice = readRoute(router.currentRoute.value)
-        if (!active) return
-        lastRouteSlice = routeSlice
-        const sameAsRoute = same(next, routeSlice)
-        // When nothing is pending and the route already matches, skip navigation.
-        // When a navigation IS pending (e.g. A -> B (slow) -> A), call `router.replace(A)` so vue-router
-        // cancels B immediately via `pendingLocation` with zero ghost B entry and zero duplicate push.
-        if (sameAsRoute && pendingNav === undefined && !deferred) return
-        void syncToRouter(next, sameAsRoute || mode?.(next, routeSlice, bound.state.value) === 'replace')
+        moveFromState(next, deferred)
       },
     )
 

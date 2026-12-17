@@ -768,6 +768,145 @@ const listPage = state()({
   },
 })
 
+// The failed save and the state watcher can resume in either order when
+// /guard aborts. The move to x must be a new navigation in both orders.
+async function moveAtGuardExit(make, { timing, outcome, takeOver, end, edit, throws }, label) {
+  const router = await real('/a')
+  const sys = make({ clock: manualClock() })
+  sys.start('page', listPage)
+  const { bound, dispose } = mounted(sys)
+  const scope = effectScope()
+  const guard = Promise.withResolvers()
+  const save = Promise.withResolvers()
+  const failure = Error('commit failed')
+  const trace = []
+  const stop = scope.run(() =>
+    useRouteSync(
+      {
+        ...router,
+        push(to) {
+          trace.push('push ' + to)
+          return router.push(to)
+        },
+        replace(to) {
+          trace.push('replace ' + to)
+          return router.replace(to)
+        },
+      },
+      {
+        state: bound.state,
+        send(event) {
+          trace.push('send ' + event.id)
+          return trace.length === 1 ? save.promise : bound.send(event)
+        },
+      },
+      {
+        ...pages,
+        equal(a, b) {
+          if (end && a === 'x' && b === 'a') {
+            trace.push(end)
+            if (end === 'stop') stop()
+            else scope.stop()
+          }
+          return a === b
+        },
+        onError(error, take) {
+          trace.push(error === failure ? 'error' : 'wrong error')
+          if (takeOver) take()
+        },
+      },
+    ),
+  )
+  router.beforeEach((to) => {
+    if (to.path === '/guard') return guard.promise
+    if (to.path === '/x' && outcome === 'block') return false
+    if (to.path === '/x' && outcome === 'redirect') return '/a'
+  })
+  const open = () => bound.send({ type: 'OPEN', id: 'x' })
+  const move = async (to) => {
+    if (to.path !== '/guard') return
+    if (timing === 'nextTick') await nextTick()
+    await open()
+  }
+  const install = () =>
+    throws ? router.onError((_error, to) => move(to)) : router.afterEach((to, _from, failed) => failed && move(to))
+  try {
+    if (throws && timing === 'waiting') router.onError(() => {})
+    if (timing === 'sync' || timing === 'nextTick') install()
+    await router.push('/d')
+    const pending = router.push('/guard')
+    await turn()
+    save.reject(failure)
+    await turn()
+    if (edit) await bound.send({ type: 'EDIT' })
+    assert.deepEqual(trace, ['send d'], label)
+    if (timing === 'waiting') await open()
+    if (timing === 'late hook') install()
+    if (throws) {
+      guard.reject(Error('guard failed'))
+      await assert.rejects(pending, /guard failed/)
+    } else {
+      guard.resolve(false)
+      await pending
+    }
+    await turn()
+    await turn()
+    if (end) {
+      assert.deepEqual(trace, ['send d', end], label)
+      return
+    }
+    const id = outcome === 'block' ? 'd' : outcome === 'redirect' ? 'a' : 'x'
+    const expected = ['send d', 'error', 'push /x']
+    if (id !== 'x') expected.push('send ' + id)
+    assert.deepEqual(
+      [bound.state.value.data.id, router.currentRoute.value.path, trace],
+      [id, '/' + id, expected],
+      label,
+    )
+  } finally {
+    guard.resolve(false)
+    scope.stop()
+    dispose()
+    sys.close()
+  }
+}
+
+for (const timing of ['sync', 'nextTick']) {
+  for (const outcome of ['takeOver', 'block', 'redirect']) {
+    // holds: package.vue-router-sync
+    test('a move at guard exit keeps its own recovery: ' + timing + ' ' + outcome, async () => {
+      for (const make of [system, runtime(reference)]) {
+        await moveAtGuardExit(make, { timing, outcome, takeOver: outcome === 'takeOver' }, outcome)
+      }
+    })
+  }
+}
+for (const end of ['stop', 'dispose']) {
+  // holds: package.vue-router-sync
+  test(end + ' inside equal suppresses the deferred save error', async () => {
+    for (const timing of ['waiting', 'nextTick']) await moveAtGuardExit(system, { timing, end }, timing)
+  })
+}
+
+// holds: package.vue-router-sync
+test('seeded guard exits reconcile failed saves regardless of watcher order', async () => {
+  for (let seed = 1; seed <= 128; seed++) {
+    const random = seeded(seed)
+    const options = {
+      timing: random.pick(['waiting', 'sync', 'nextTick', 'late hook']),
+      outcome: random.pick(['allow', 'block', 'redirect']),
+      takeOver: !!random.int(2),
+      edit: !!random.int(2),
+      throws: !!random.int(2),
+    }
+    await moveAtGuardExit(
+      random.pick([system, runtime(reference)]),
+      options,
+      'seed ' + seed + ' ' + JSON.stringify(options),
+    )
+  }
+})
+
 // The route write is held at the store while /guard reaches beforeEach. A
 // normalization still belongs to the route, but a separate OPEN owns the URL.
 async function overtakingMove(make, { route, id, timing, outcome, early, edit }, label) {
