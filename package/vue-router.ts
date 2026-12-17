@@ -65,7 +65,10 @@ export interface RouteSyncSpec<V, E, Slice, Route, To> {
    * can delay recovery until it settles, but cannot hide that error. If state moves again first,
    * the new move owns recovery and sync reports the previous error before dispatching that move.
    * A later successful click also releases a waiting error, including when the click redirects.
+   * A state move that supersedes a failed send's deferred rollback also reports that error once.
+   * A synchronous state change in this callback selects the destination. Stopping sync cancels it.
    * Call `takeOver()` synchronously to handle recovery (e.g. navigate to an error page) without automatic rollback.
+   * Taking over the earlier rollback does not cancel a newer state move.
    * Without a handler, errors go to `console.error`. Disposed and superseded operations stay quiet.
    */
   readonly onError?: (this: void, error: unknown, takeOver: () => void) => void
@@ -242,7 +245,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
   }
   interface RouteSend {
     guard?: Promise<void>
-    deferred?: { readonly slice: Slice }
+    deferred?: { readonly slice: Slice } | { readonly notify: () => boolean }
     detach?: () => void
   }
   let pendingSend: RouteSend | undefined
@@ -406,9 +409,9 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
 
   // A new move owns recovery. A callback for the previous move must not
   // prevent the new one from reaching its destination, even if it throws.
-  const reportPrevious = (error: PendingError) => {
+  const reportPrevious = (notifyPrevious: () => boolean) => {
     try {
-      error.notify()
+      notifyPrevious()
     } catch (failure) {
       report(failure)
     }
@@ -442,7 +445,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       navigating: guards.size > 0,
     }
     pendingNav = token
-    if (previous) reportPrevious(previous)
+    if (previous) reportPrevious(previous.notify)
     if (!active || token !== pendingNav) return
     let displacement: Displacement = 'none'
     let finished: unknown
@@ -805,9 +808,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
       // If the guard aborted instead, resume the original correction.
       const guard = token.guard
       if (guard) {
-        const slice = readState(bound.state.value)
-        if (pendingSend !== token) return
-        token.deferred = { slice }
+        token.deferred = { notify: () => notify(error) }
         void guard.then(() => fail(error))
         return
       }
@@ -873,14 +874,24 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
     // behind `lastStateSlice`'s back; `same(next, lastStateSlice)` below performs the exact deduplication.
     stopState = watch(
       () => [readState(bound.state.value)] as const,
-      ([next]) => {
+      ([next], [previous]) => {
         if (!active) return
-        // Once the route send has settled, its projected result is the
-        // baseline. Only its deferred correction belongs to the old guard.
         const deferred = pendingSend?.deferred
-        if (pendingSend && !deferred) return
-        if (same(next, deferred ? deferred.slice : lastStateSlice)) return
-        if (deferred) endSend()
+        if (deferred) {
+          // A successful send has a result to compare against. A failed one
+          // has only the last observed page. Reading state at rejection can
+          // already see a newer move queued for this watcher in the same tick.
+          if (same(next, 'slice' in deferred ? deferred.slice : previous)) return
+          endSend()
+          if ('notify' in deferred) {
+            reportPrevious(deferred.notify)
+            if (!active) return
+            // If the handler selects the displayed URL, the replace below
+            // still needs to cancel the older guard.
+            next = readState(bound.state.value)
+            if (!active) return
+          }
+        } else if (pendingSend || same(next, lastStateSlice)) return
         lastStateSlice = next
         const routeSlice = readRoute(router.currentRoute.value)
         if (!active) return
@@ -911,7 +922,7 @@ export function useRouteSync<V, const E, const Slice, Route, To>(
           // that started later wins, even when the click itself redirects.
           if (position(origin(route)) <= waiting.at) return
           endNavigation()
-          reportPrevious(waiting)
+          reportPrevious(waiting.notify)
           if (!active) return
         }
         // Skip no-op unmanaged query/hash updates when idle (or still on the route `pendingNav` started from);

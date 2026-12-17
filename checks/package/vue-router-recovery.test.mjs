@@ -317,7 +317,7 @@ test('a delayed route send defers normalization and rollback while a new guard i
       const expected = action === 'move' ? 'independent' : action === 'accept' ? 'd' : failed ? 'a' : 'fallback'
       assert.equal(current.value.id, expected)
       assert.equal(router.currentRoute.value.path, action === 'stop' ? '/bad' : '/' + expected)
-      assert.deepEqual(errors, failed && revert ? ['commit failed'] : [])
+      assert.deepEqual(errors, failed && (revert || action === 'move') ? ['commit failed'] : [])
       assert.equal(hooks.size, 0)
       if (action.startsWith('redirect')) {
         current.value = { id: 'independent' }
@@ -325,6 +325,134 @@ test('a delayed route send defers normalization and rollback while a new guard i
         assert.equal(router.currentRoute.value.path, '/independent')
       }
     }
+  }
+})
+
+// Once the send rejects, the next independent state move owns recovery. Check
+// the notification and its order before we let the older guard settle.
+async function failedSave({ allow, action, timing, reason, earlier }, label) {
+  const router = await real('/a')
+  const current = shallowRef({ id: 'a' })
+  const first = Promise.withResolvers()
+  const save = Promise.withResolvers()
+  const guard = Promise.withResolvers()
+  const trace = []
+  const handlerError = Error('handler failed')
+  const stop = useRouteSync(
+    router,
+    {
+      state: current,
+      send(id) {
+        if (id === 'first') return first.promise
+        trace.push('send ' + id)
+        if (id === 'd') return save.promise
+        current.value = { id }
+      },
+    },
+    {
+      ...byId,
+      readState: (value) => value.id,
+      toLocation(id) {
+        trace.push('navigate ' + id)
+        return '/' + id
+      },
+      onError(error, takeOver) {
+        trace.push(error === reason ? 'reported' : 'wrong error')
+        if (action === 'stop') stop()
+        if (action === 'takeOver') takeOver()
+        if (action === 'throw') throw handlerError
+        if (['a', 'd', 'y'].includes(action)) current.value = { id: action }
+      },
+    },
+  )
+  router.beforeEach((to) => {
+    if (to.path === '/guard') {
+      trace.push('guard')
+      return guard.promise
+    }
+  })
+  try {
+    if (earlier === 'superseded') {
+      await router.push('/first')
+      current.value = { id: 'prior' }
+      await nextTick()
+    }
+    await router.push('/d')
+    const pending = router.push('/guard')
+    await turn()
+    first.resolve()
+    if (earlier === 'pending') {
+      current.value = { id: 'prior' }
+      await nextTick()
+    }
+    save.reject(reason)
+    if (timing === 'microtask') await Promise.resolve()
+    if (timing === 'later') {
+      await turn()
+      current.value = { ...current.value, unrelated: true }
+      await nextTick()
+    }
+    assert.deepEqual(trace, ['send d', 'guard'], label)
+    const move = earlier ? 'a' : 'x'
+    current.value = { id: move }
+    await turn()
+    const id = ['a', 'd', 'y'].includes(action) ? action : move
+    const expected = ['send d', 'guard', 'reported']
+    if (action !== 'stop') expected.push('navigate ' + id)
+    assert.deepEqual(trace, expected, label)
+    assert.equal(router.currentRoute.value.path, action === 'stop' ? '/d' : '/' + id, label)
+    guard.resolve(allow)
+    await pending
+    await turn()
+    assert.deepEqual(trace, expected, label)
+    assert.equal(current.value.id, id, label)
+    assert.equal(router.currentRoute.value.path, action === 'stop' ? (allow ? '/guard' : '/d') : '/' + id, label)
+  } finally {
+    stop()
+    guard.resolve(false)
+  }
+  return handlerError
+}
+
+for (const action of ['move', 'takeOver', 'stop', 'throw', 'y', 'a', 'd']) {
+  // holds: package.vue-router-sync
+  test('a state move reports a deferred save failure once before navigation: ' + action, async (t) => {
+    const logged = []
+    t.mock.method(console, 'error', (error) => logged.push(error))
+    for (const allow of [true, false]) {
+      for (const timing of ['later', 'together']) {
+        const reason = timing === 'later' ? Error('commit failed') : undefined
+        const error = await failedSave({ allow, action, timing, reason }, timing + ' allow=' + allow)
+        if (action === 'throw') assert.equal(logged.shift(), error)
+        assert.deepEqual(logged, [])
+      }
+    }
+  })
+}
+
+// holds: package.vue-router-sync
+test('a replaced save preserves the last observed page across a later failure', async () => {
+  for (const timing of ['together', 'later']) {
+    // Both saves held back the state watcher. A return from prior to a must
+    // navigate, while a change to an unrelated field on prior must not.
+    await failedSave({ allow: true, action: 'move', timing, reason: Error('failed'), earlier: 'superseded' }, timing)
+  }
+})
+
+// holds: package.vue-router-sync
+test('seeded moves during failed saves preserve the error and the newest destination', async () => {
+  for (let seed = 1; seed <= 128; seed++) {
+    const random = seeded(seed)
+    await failedSave(
+      {
+        allow: !!random.int(2),
+        action: random.pick(['move', 'takeOver', 'stop', 'a', 'd', 'y']),
+        timing: random.pick(['together', 'microtask', 'later']),
+        reason: random.pick([Error('save ' + seed), undefined, null, 0]),
+        earlier: random.pick([undefined, 'pending', 'superseded']),
+      },
+      'seed ' + seed,
+    )
   }
 })
 
