@@ -102,18 +102,20 @@ import { manualClock } from '@apackdev/state/testing'
 export const counter = state<{ data: { n: number } }, never, {
   GET: { answer: number }
   SAVE: { answer: number }
+  FROM_WORK: { answer: number }
   DENY: { answer: number; refuses: 'denied' }
 }>()({
   data: { n: 0 },
   answers: (answer) => ({
     GET: () => ({ ...answered(7, { data: { n: 1 } }) }),
     SAVE: answer({ prepare: () => ({ ...prepared(12, { data: { n: 2 } }) }), work: (n) => n }),
+    FROM_WORK: answer({ work: () => answered(9, { data: { n: 3 } }), done: (o) => o.ok ? o.value : 0 }),
     DENY: (_, { refuse }) => new Proxy(refuse('denied', 'no'), {}),
   }),
 })
 const sys = system({ clock: manualClock() })
 const h = sys.start('counter', counter)
-for (const [name, expected, n] of [['GET', 7, 1], ['SAVE', 12, 2]] as const) {
+for (const [name, expected, n] of [['GET', 7, 1], ['SAVE', 12, 2], ['FROM_WORK', 9, 3]] as const) {
   const reply = await sys.ask(h, name)
   if (!reply.ok || reply.value !== expected || sys.read(h)?.data.n !== n)
     throw new Error(name + ' lost its numeric answer or state change')
@@ -174,8 +176,20 @@ import { vueBinding as firstBinding } from '@apackdev/state/vue'
 import { vueBinding as secondBinding } from 'state-other/vue'
 assert.notEqual(first.system, second.system)
 assert.notEqual(firstBinding, secondBinding)
-for (const [runtime, author, binding] of [[first, second, secondBinding], [second, first, firstBinding]]) {
-  const sys = runtime.system({ clock: manualClock() })
+for (const [runtime, author, binding, local] of [[first, second, secondBinding, firstBinding], [second, first, firstBinding, secondBinding]]) {
+  const faults = []
+  const sys = runtime.system({ clock: manualClock(), onFault: (error) => faults.push(error) })
+  let reads = 0
+  const result = new Proxy({ ok: true }, {
+    get(target, key) {
+      if (key === 'then' && ++reads > 1) throw Error('work return inspected twice across installations')
+      return Reflect.get(target, key)
+    },
+  })
+  const original = author.state()({ answers: (a) => ({ GET: a({ work: () => result }) }) })
+  const rebuilt = sys.start('rebuilt', runtime.state()({ ...original }))
+  assert.deepEqual(await sys.ask(rebuilt, 'GET'), { ok: true, value: { ok: true } })
+  assert.equal(reads, 1)
   const item = { n: 1 }
   const received = []
   const def = author.state()({
@@ -195,13 +209,26 @@ for (const [runtime, author, binding] of [[first, second, secondBinding], [secon
   assert.deepEqual(sys.read(h).data.items, [])
 
   const scope = effectScope()
-  const mount = (source) => {
+  const mount = (source, install = binding) => {
     const app = createApp({})
-    const { provide, useState } = binding()
+    const { provide, useState } = install()
     provide(app, source)
     return scope.run(() => app.runWithContext(() => useState('doc')))
   }
+  const failure = new Error('cannot project the edited item')
+  const projected = mount({ ...sys, read(handle) {
+    const value = sys.read(handle)
+    if (value?.data.item.n === 2) throw failure
+    return value
+  } }, local)
   const bound = mount(sys)
+  item.n = 2
+  await sys.send(h, { type: 'RESET' })
+  assert.equal(projected.state.value.data.item.n, 1)
+  assert.equal(bound.state.value.data.item.n, 2)
+  assert.deepEqual(faults, [failure])
+  item.n = 1
+  await sys.send(h, { type: 'RESET' })
   const form = reactive({ n: 1 })
   const view = bound.state.value
   const data = view.data

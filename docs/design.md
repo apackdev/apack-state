@@ -237,10 +237,20 @@ is isolated from tracking. A synchronous subscriber can still add a dependency t
 A decorator that waits before forwarding the event owns that wait. Capture begins when it calls the runtime.
 A stand-in implementing its own `send` decides how to handle its argument.
 
-A directly registered mirror resolves in constant time. For a proxy around a mirror the visible fields
+Both send methods resolve a registered mirror in constant time. For a proxy around a mirror the visible fields
 decide what is sent. A filtered or changed field stays filtered or changed. Only a matching prototype,
-key list, enumerability and resolved values allow reuse of the underlying snapshot. Compatible package
-installations in the same realm share the binding protocol, including target checks and route receipts.
+key list in the same order, enumerability and resolved values allow reuse of the underlying snapshot.
+A transparent proxy and Vue's `readonly()` can follow the mirror as it changes. Once a wrapper supplies
+a different view, that system tracks the wrapper as an ordinary source, even if the two views later
+agree. A constant projection keeps its identity when only the displayed data changes. Direct sends,
+bound sends, ask arguments, progress and work results use the same history. A wrapper that hides the
+mirror descriptor starts its own history, since the host cannot verify that it forwards the mirror.
+Aborting a step or replaying another branch restores both the snapshot and how the wrapper was treated.
+
+Compatible package installations in the same realm share target checks and route receipts. Each
+installation publishes its own readers together. A synchronous watcher spanning two installations can
+see one update before the other. If a projection or synchronous effect throws, publication continues
+in the other installations before the host reports the first failure.
 
 Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and
 `subscribe` identifies the system. Forward the original handle when decorating `send` so a click stays with
@@ -652,8 +662,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   first, and no definition is refused for it: what a `done` will do cannot be read from a definition. A state that
   must not depend on the order postpones the ask while its write is in flight.
 - **A promise is no value a handler gives.** `answered(promise)` and `prepared(promise)` are refused as an `async`
-  handler is. A promise is what `await` would wait for, an object whose `then` is a function: a field named `then`
-  is data.
+  handler is. A callable `then` makes an object awaitable. A tagged result with a callable `then` or a
+  `then` accessor is refused before the edit runs. The accessor is never invoked. A non-callable data
+  field named `then` is allowed.
 - **An outside value with a frozen top is still checked through.** Only a kernel’s own snapshots pass straight in.
 - **What a handler is handed is frozen through**: an event, an ask's arguments, what work gave.
 - **A definition is checked for what it is called by** before it is started: work with no `work`, a hold with no
@@ -698,7 +709,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   Only the defaults used on entry are resolved. Shared subtrees are visited once in that history.
   Sending a detached definition field as an ordinary event does not resolve the original source's default.
   The built-in scheduler captures a synchronous work result before a queued progress listener can
-  edit it. Delivery still follows progress in the usual microtask. A promise or an injected scheduler
+  edit it. Rebuilding a state from another definition reuses its work wrapper. A synchronous result
+  with synchronous cleanup gets one `then` check per call. A user callback that calls other work checks
+  its own return. Delivery still follows progress in the usual microtask. A promise or an injected scheduler
   hands a value over when it delivers it. Acquisition handles remain opaque.
   Table builders run before this handover. A computed destination (`get at()`) is executable too. It
   runs once after the handler scope closes and the change data has been captured. A getter on `data`
@@ -718,8 +731,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   A handler returning `answered(x, { data: { value: x } })` shares one snapshot in the answer and the
   change. So does `prepared` for work and its change. A draft may put that same value into a field
   or embed another draft node inside it. Capture resolves those references in the same traversal.
-  Spreading `answered` or `prepared` preserves the meaning of the result. Forwarding proxies can wrap
-  either helper or a declared refusal. Control fields must be own data properties. A malformed helper
+  Spreading `answered` or `prepared` preserves the meaning of the result. A helper returned directly from
+  ask arguments, work or stored data still supplies its payload and change. A helper nested inside an
+  answer payload remains data. Forwarding proxies can wrap either helper or a declared refusal.
+  Control fields must be own data properties. A malformed helper
   fails the ask before any change is applied.
 - **Every successful capture counts.** A handler filtering by `!==` in `REMOVE(x)` removes an unchanged
   item added by `ADD(x)`. Edit `x`, send `INSPECT(x)`, then restore it before `REMOVE(x)` and the item stays,
@@ -1065,8 +1080,9 @@ contract's definition back, having checked it. The shape says the fields of each
 - **`resolve` makes the name a definition writes the name its system knows**, as where a pack writes its own
   features bare. It is given each name a handler tells, each name its work asks and each feature it follows.
   A name `resolve` refuses by throwing has failed its handler, whether or not the handler caught it, as what a
-  scope refuses does, and the defect says what `resolve` said of the first it refused. In work it is the same: the
-  ask throws, and the work has failed with what `resolve` said of the first, though it caught it and went on. The kernel
+  scope refuses does, and the defect says what `resolve` said of the first it refused. This includes a draft
+  edit in an answer, `prepare` or `done`. The edit rolls back and a failed `prepare` starts no work.
+  In work the ask throws, and the first lookup failure fails the work even if it caught the error. The kernel
   knows nothing of it: the door hands each handler a copy of its scope that resolves, which costs one object for
   each handler run.
 - **A name is resolved once, wherever it is handed on and whatever its state declares.** `resolve` is given a name as
