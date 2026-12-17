@@ -573,19 +573,49 @@ const failed = (error: unknown): { ok: false; failure: WorkFailure } => {
   return { ok: false, failure: { kind: 'failed', message, error: plain } }
 }
 
-const direct: Calls = (_what, _id, job, landed) => {
-  let gave: unknown
-  try {
-    gave = job()
-  } catch (error) {
-    landed({ ok: false, error })
-    return
+const direct =
+  (handovers: Handovers): Calls =>
+  (what, _id, job, landed) => {
+    let gave: unknown
+    try {
+      gave = job()
+    } catch (error) {
+      landed({ ok: false, error })
+      return
+    }
+    const success = (value: unknown) => landed({ ok: true, value })
+    const failure = (error: unknown) => landed({ ok: false, error })
+    // Resource handles stay opaque. Only a work result can hand over editable data.
+    if (what !== 'work' || gave === null || typeof gave !== 'object') {
+      void Promise.resolve(gave).then(success, failure)
+      return
+    }
+    try {
+      const then = (gave as { readonly then?: unknown }).then
+      if (typeof then !== 'function') {
+        // A pending progress callback can edit the result as soon as this turn drains.
+        // Observe it now, leaving delivery in the same microtask as a resolved promise.
+        handovers.observe((history) => {
+          const read = history.observe(gave, 'outcome.value')
+          return (version) => {
+            const copy = read(version)
+            void Promise.resolve().then(() => success(copy))
+          }
+        })
+      } else if (then === Promise.prototype.then) {
+        Reflect.apply(then, gave, [success, failure])
+      } else {
+        // Let promises assimilate a custom thenable with its original receiver and
+        // timing. Hand them the method already read so a getter runs only once.
+        void Promise.resolve({
+          // oxlint-disable-next-line unicorn/no-thenable -- this adapter is a thenable
+          then: (ok: unknown, bad: unknown) => Reflect.apply(then, gave, [ok, bad]),
+        }).then(success, failure)
+      }
+    } catch (error) {
+      void Promise.resolve().then(() => failure(error))
+    }
   }
-  void Promise.resolve(gave).then(
-    (value) => landed({ ok: true, value }),
-    (error: unknown) => landed({ ok: false, error }),
-  )
-}
 
 interface Open {
   readonly resolve?: (outcome: Outcome) => void
@@ -618,7 +648,7 @@ export const host = (ports: Ports): Host => {
   const { kernel, store, clock } = ports
   const { watermark } = store
   const handovers = new Handovers(kernel)
-  const dispatch = ports.calls ?? direct
+  const dispatch = ports.calls ?? direct(handovers)
   const outside = ports.outside ?? {}
   const watch = ports.watch ?? {}
   const name = ports.name ?? 'system'

@@ -686,6 +686,43 @@ for (const [name, kernel] of kernels) {
     equal([sys.read(s)?.at, defects], ['b', []], 'with nothing else to say')
   })
 
+  for (const batch of [false, true]) {
+    test(`${name}: the default scheduler captures a sync return before progress runs, batch=${batch}`, async (t) => {
+      const { sys, defects } = make(t, kernel, batch ? { frame: () => {} } : {})
+      const item = { n: 1 }
+      const trace = []
+      const ref = sys.start(
+        's',
+        state()({
+          answers: (answer) => ({
+            SAVE: answer({
+              work: (_, { progress }) => {
+                progress(1)
+                trace.push('return ' + item.n)
+                return item
+              },
+              done: (o) => {
+                trace.push('done')
+                return o.value
+              },
+            }),
+          }),
+        }),
+      )
+      const answer = sys.ask(ref, 'SAVE', {}, () => {
+        trace.push('progress')
+        item.n++
+      })
+      trace.push('caller')
+      const result = await answer
+      equal(trace, batch ? ['return 1', 'caller', 'progress', 'done'] : ['return 1', 'progress', 'caller', 'done'])
+      equal(result, { ok: true, value: { n: 1 } })
+      ok(Object.isFrozen(result.value))
+      equal(item.n, 2)
+      equal(defects, [])
+    })
+  }
+
   test(`${name}: runtime passes calls to the host so work and holds land only when the schedule says`, async (t) => {
     const queued = []
     const schedule = {
