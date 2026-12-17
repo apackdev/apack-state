@@ -21,6 +21,48 @@ const instrument = (k) => ({ ...k, step: (config, input, unit) => k.step(config,
 for (const [name, k] of Object.entries({ core, reference })) {
   const items = (config) => k.read(config, 's').data.xs
   const wrapped = instrument(k)
+  test(name + ': a bare event reads every descriptor once, even after its last required field', () => {
+    const cfg = k.step(k.create(), start).config
+    const x = { n: 1 }
+    const input = { origin: x, ...event('ADD', x, 7) }
+    const inspected = []
+    const observe = () =>
+      new Proxy(input, {
+        ownKeys: (target) => Reflect.ownKeys(target).reverse(),
+        getOwnPropertyDescriptor(target, key) {
+          inspected.push(key)
+          return Reflect.getOwnPropertyDescriptor(target, key)
+        },
+        get: () => assert.fail('read through property access'),
+      })
+    const result = k.step(cfg, observe())
+    assert.deepEqual(inspected, Object.keys(input).reverse())
+    const log = result.outputs.find((o) => o.kind === 'log').step
+    assert.equal(log.now, 7)
+    assert.equal(log.handled[0].origin, items(result.config)[0])
+    assert.notEqual(log.handled[0].origin, x)
+    const stale = k.step(cfg, { ...input, run: -1 })
+    assert.equal(stale.config, cfg)
+    assert.equal(stale.outputs[0].about, 'ignored')
+    let reads = 0
+    for (const bad of [
+      { ...input, to: 1 },
+      {
+        ...input,
+        get extra() {
+          return ++reads
+        },
+      },
+      Object.defineProperty({ ...input }, 'to', { enumerable: false }),
+      Object.defineProperty({ ...input }, 'event', { enumerable: false }),
+    ]) {
+      const rejected = k.step(cfg, bad)
+      assert.equal(rejected.config, cfg)
+      assert.equal(rejected.outputs[0].kind, 'defect')
+    }
+    assert.equal(reads, 0)
+  })
+
   for (const mode of ['bare', 'explicit', 'wrapped']) {
     test(name + ': ' + mode + ' steps share unchanged sources and isolate discarded branches', () => {
       const x = { n: 1 }

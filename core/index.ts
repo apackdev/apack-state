@@ -3444,14 +3444,17 @@ const valueNow = (w: Working, r: Running): Value => {
   return names === undefined ? r.value : shown(r, names)
 }
 
+type FlightChanges = ReadonlyMap<string, { readonly pending: boolean; readonly armed: boolean }>
+const NO_FLIGHT_CHANGES: FlightChanges = new Map()
+
 /**
  * Makes anew what a reader is given of each state whose calls, loads or timers may show other than they did, and
  * says which show other than before the step, and in which of `pending` and `armed`. It costs by the names that
  * may, and the keys each is for.
  */
-const refresh = (w: Working, before: Cfg): Map<string, { readonly pending: boolean; readonly armed: boolean }> => {
+const refresh = (w: Working, before: Cfg): FlightChanges => {
+  if (!w.flight) return NO_FLIGHT_CHANGES
   const flown = new Map<string, { readonly pending: boolean; readonly armed: boolean }>()
-  if (!w.flight) return flown
   for (const [ref, names] of w.flight) {
     const r = get(w.s.running, ref)
     let value = r?.value
@@ -3694,14 +3697,28 @@ const arrived = (history: History, input: Input, handed?: boolean): { input: Inp
     return { input: fields as Input }
   }
   if (!table(input)) return 'it is not a plain object'
-  const fields: Record<string, unknown> = Object.create(null)
+  // Collect the common event envelope directly in the shape the host supplies.
+  // Only other fields need a dictionary. Inspect every descriptor before accepting
+  // the event, even if all six fields have already appeared.
+  const event: Record<string, unknown> = {
+    kind: undefined,
+    to: undefined,
+    at: undefined,
+    event: undefined,
+    origin: undefined,
+    run: undefined,
+  } satisfies Record<keyof Extract<Input, { kind: 'event' }>, unknown>
+  let extra: Record<string, unknown> | undefined
   for (const key of Reflect.ownKeys(input)) {
     if (typeof key !== 'string') continue
     const held = Object.getOwnPropertyDescriptor(input, key)
     if (!held?.enumerable) continue
     if (!('value' in held)) return `it reads ${key} through a getter, so it is not one input`
-    fields[key] = held.value
+    if (Object.hasOwn(event, key)) event[key] = held.value
+    else (extra ??= Object.create(null))[key] = held.value
   }
+  if (event['kind'] === 'event' && typeof event['to'] === 'string') return { input: event as unknown as Input }
+  const fields: Record<string, unknown> = Object.assign(extra ?? Object.create(null), event)
   const issue = checkEnvelope(fields)
   if (issue !== undefined) return envelopeFailure(input) ?? issue
   const kind = fields['kind']
