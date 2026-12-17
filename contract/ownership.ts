@@ -1,7 +1,9 @@
 // Private protocol between the host and a kernel. No mark, version or lookup table is part of a public value.
 import type { Config, Input, Kernel, Stepped, Unit } from './index.ts'
 
+type Keys = (string | symbol)[]
 export interface Adapter {
+  keys?(value: object): Keys | { via: object; keys: Keys }
   resolve(value: object): object
   untracked<T>(run: () => T): T
 }
@@ -55,6 +57,17 @@ export class Sample {
       this.length < 0 ? 'has an invalid array length' : 'has an array length that does not cover its own indices'
     throw invalid(root, open.slice(0, -1), reason)
   }
+}
+
+// Resolving a wrapper never lets an adapter declare an arbitrary object to be owned.
+// A different kernel still inspects the fields. This reader can reuse its own snapshot.
+export function inspect(reader: Reader, value: object, prototype: object | null, adapter?: Adapter): Sample {
+  const found = adapter?.keys?.(value) ?? Reflect.ownKeys(value)
+  if (Array.isArray(found)) return new Sample(value, prototype, found)
+  if (!owned(reader).has(found.via)) return new Sample(value, prototype, found.keys)
+  const alias = new Sample(value, prototype, [])
+  alias.value = found.via
+  return alias
 }
 
 export type Reader = (value: object, root: string, adapter?: Adapter) => Sample[]
@@ -437,6 +450,7 @@ export class History {
     const undo: Undo[] | undefined = this.version.branched ? [] : undefined
     const log = undo ?? this.attempt
     for (const node of graph) {
+      if (node.value) continue
       const source = defaults ? (original.get(node.source)?.deref() ?? node.source) : node.source
       const entry = table.get(source)
       const before = entry?.value

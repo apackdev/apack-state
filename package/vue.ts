@@ -18,7 +18,8 @@
 // - exact kernel key order (`Reflect.ownKeys`) on `data`, `pending`, `armed`, and their per-key tables,
 // - identity-stable read-only mirror proxies for the outer snapshot containers (`state.value`, `data`, `pending`,
 //   `armed`, and per-key `pending`/`armed` tables) whose field values are handed out as the kernel froze them, never
-//   copied and never deep-proxied; `Bound.send` unwraps mirror proxies automatically, `toRaw(bound.state.value)`
+//   copied and never deep-proxied; `Bound.send` resolves mirrors as the host captures the event,
+//   leaving editable form values with the sender. `toRaw(bound.state.value)`
 //   always returns the frozen kernel snapshot (and its `.data`, `.pending`, `.armed` objects) for raw `System.send`
 //   or `structuredClone`. In a per-key table, use `Object.hasOwn(table, id)` or `id in table` for arbitrary IDs.
 //   Absent `__v_isReadonly`, `__v_isShallow` and `__v_raw` read as Vue flags. An active `__v_raw` ID makes
@@ -45,7 +46,7 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { mirrorRaw, mirrorKey, eventCapture } from './vue-mirrors.ts'
+import { mirrorRaw, mirrorKey, eventCapture, mirrorKeys } from './vue-mirrors.ts'
 import { takeDelivery } from '../host/delivery.ts'
 import {
   address,
@@ -270,7 +271,7 @@ const makeTracked = (
     has: (_, prop) => hasOf(prop) || (proto !== null && prop in proto),
     ownKeys: () => {
       if (!mirror.stopped) void keysSlot.value
-      return Reflect.ownKeys(getObj())
+      return mirrorKeys(Reflect.ownKeys(getObj()))
     },
     getOwnPropertyDescriptor: (_, prop) => {
       if (prop === mirrorKey) return { configurable: true, value: view }
@@ -403,7 +404,7 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     },
     has: (_, prop) =>
       prop === 'at' || prop === 'data' || prop === 'pending' || prop === 'armed' || prop in Object.prototype,
-    ownKeys: () => ['at', 'data', 'pending', 'armed'],
+    ownKeys: () => mirrorKeys(['at', 'data', 'pending', 'armed']),
     getOwnPropertyDescriptor: (_, prop) => {
       if (prop === mirrorKey) return { configurable: true, value: stateView }
       if (prop === 'at') return { configurable: true, enumerable: true, writable: false, value: mirror.current.at }

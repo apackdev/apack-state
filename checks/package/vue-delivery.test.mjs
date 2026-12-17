@@ -8,7 +8,18 @@ import { reference } from '../../reference/index.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
 import { createRouter, createMemoryHistory } from 'vue-router'
-import { computed, createApp, effectScope, reactive, readonly, shallowReactive, ref, watch, watchSyncEffect } from 'vue'
+import {
+  computed,
+  createApp,
+  effectScope,
+  reactive,
+  readonly,
+  shallowReactive,
+  shallowReadonly,
+  ref,
+  watch,
+  watchSyncEffect,
+} from 'vue'
 
 function mount(t, sys, source) {
   const app = createApp({ render: () => null })
@@ -507,6 +518,46 @@ for (const [name, make] of [
   ['core', system],
   ['reference', runtime(reference)],
 ]) {
+  test(`${name}: forwarding proxies and Vue wrappers keep the displayed snapshot's identity`, async (t) => {
+    const sys = make({ clock: manualClock() })
+    t.after(() => sys.close())
+    const received = []
+    const h = sys.start(
+      's',
+      state()({
+        data: { __v_raw: '', n: 1 },
+        on: { SAVE: (event) => void received.push(event) },
+      }),
+    )
+    const bound = mount(t, sys, h)
+    const shown = bound.state.value
+    const before = sys.read(h)
+    for (const wrap of [readonly, shallowReadonly, shallowReactive, (v) => new Proxy(v, {})]) {
+      const data = wrap(shown.data)
+      const calls = []
+      const plain = new Proxy(
+        { n: 2 },
+        {
+          ownKeys(target) {
+            Reflect.ownKeys(shown.data)
+            return Reflect.ownKeys(target)
+          },
+          getOwnPropertyDescriptor(target, key) {
+            if (typeof key === 'string') calls.push(key)
+            return Reflect.getOwnPropertyDescriptor(target, key)
+          },
+        },
+      )
+      await bound.send({ type: 'SAVE', view: wrap(shown), data, alias: [data, shown.data], plain })
+      const event = received.at(-1)
+      assert.equal(event.view, before)
+      assert.equal(event.data, before.data)
+      assert.equal(event.alias[0], event.alias[1])
+      assert.deepEqual(event.plain, { n: 2 })
+      assert.deepEqual(calls, ['n'])
+    }
+  })
+
   for (const trap of ['ownKeys', 'getPrototypeOf', 'getOwnPropertyDescriptor']) {
     // holds: package.binding-per-field
     test(`${name}: a source refusing ${trap} is checked again but its snapshot is reused beside a live mirror`, async (t) => {

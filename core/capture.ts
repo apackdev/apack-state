@@ -1,8 +1,19 @@
 // Open ancestors use a null entry. An object already completed contributes the same sample
 // on every later edge. Flat inputs and inputs whose children are owned need no lookup table.
-import { Sample, check, invalid, kindOf, asynchronous, failedRead, owned, type Reader } from '../contract/ownership.ts'
+import {
+  Sample,
+  inspect,
+  type Adapter,
+  check,
+  invalid,
+  kindOf,
+  asynchronous,
+  failedRead,
+  owned,
+  type Reader,
+} from '../contract/ownership.ts'
 
-function enter(value: object, root: string, open: Sample[]): Sample {
+function enter(value: object, root: string, open: Sample[], adapter?: Adapter): Sample {
   check(value)
   let proto: object | null
   try {
@@ -17,7 +28,7 @@ function enter(value: object, root: string, open: Sample[]): Sample {
     const kind = kindOf(value, proto)
     throw invalid(root, open, 'is not plain data (' + kind + ')', kind === 'Promise' || asynchronous(proto))
   }
-  return new Sample(value, proto, Reflect.ownKeys(value))
+  return inspect(reader, value, proto, adapter)
 }
 
 export const reader: Reader = (source, root, adapter) => {
@@ -25,7 +36,7 @@ export const reader: Reader = (source, root, adapter) => {
   let visited: Map<object, Sample | null> | undefined
   let done: Sample[] | undefined
   try {
-    open.push(enter(source, root, open))
+    open.push(enter(source, root, open, adapter))
     while (true) {
       const node = open[open.length - 1]!
       if (node.next === node.keys.length) {
@@ -55,7 +66,7 @@ export const reader: Reader = (source, root, adapter) => {
           if (known === null) throw invalid(root, open, 'holds itself, so it is not plain data')
           if (known) child = known
           else {
-            const next = enter(object, root, open)
+            const next = enter(object, root, open, adapter)
             visited.set(object, null)
             open.push(next)
             child = next

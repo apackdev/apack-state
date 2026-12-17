@@ -91,9 +91,22 @@ export const routeProjection = <V, S>(value: V, select: (value: V) => S): S => {
   return Object.defineProperties(copy, fields) as S
 }
 
-// Let the host reserve the send before entering a proxy. A direct lookup costs no extra
-// descriptor read on a caller's object. The kernel captures the surrounding event once.
+// Most mirrors are known directly. A transparent wrapper can hide that identity, but
+// enumerating it also enumerates its mirror. Verify the private descriptor only when a
+// mirror participated in this key read. A trap may have enumerated an unrelated mirror.
+let enumeration = 0
+export function mirrorKeys(keys: (string | symbol)[]) {
+  enumeration++
+  return keys
+}
 export const eventCapture: Adapter = {
+  keys(value) {
+    const before = enumeration
+    const keys = Reflect.ownKeys(value)
+    if (before === enumeration) return keys
+    const via = rawOf(value, false)
+    return via ? { via, keys } : keys
+  },
   untracked,
   resolve: (value) => mirrorRaw.get(value)?.(false) ?? value,
 }

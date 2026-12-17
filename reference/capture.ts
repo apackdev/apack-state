@@ -1,6 +1,16 @@
 // Read a graph in depth-first order without using the call stack. An entry in seen is
 // either an active ancestor or a finished observation. Only finished entries can be shared.
-import { Sample, check, failedRead, invalid, kindOf, asynchronous, owned, type Reader } from '../contract/ownership.ts'
+import {
+  Sample,
+  inspect,
+  check,
+  failedRead,
+  invalid,
+  kindOf,
+  asynchronous,
+  owned,
+  type Reader,
+} from '../contract/ownership.ts'
 
 export const reader: Reader = (source, root, adapter) => {
   const seen = new Map<object, Sample>()
@@ -27,7 +37,7 @@ export const reader: Reader = (source, root, adapter) => {
       const kind = kindOf(item, prototype)
       throw invalid(root, stack, 'is not plain data (' + kind + ')', kind === 'Promise' || asynchronous(prototype))
     }
-    const entry = new Sample(item, prototype, Reflect.ownKeys(item))
+    const entry = inspect(reader, item, prototype, adapter)
     seen.set(item, entry)
     visiting.add(item)
     stack.push(entry)
