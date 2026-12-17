@@ -46,7 +46,8 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { mirrorRaw, mirrorKey, eventCapture, mirrorKeys } from './vue-mirrors.ts'
+import { mirrorRaw, mirrorKey, mirrorKeys, registerMirror } from '../host/mirrors.ts'
+import { eventCapture } from './vue-mirrors.ts'
 import { takeDelivery } from '../host/delivery.ts'
 import {
   address,
@@ -285,7 +286,7 @@ const makeTracked = (
     setPrototypeOf: deny,
     preventExtensions: deny,
   })
-  mirrorRaw.set(view, (track) => {
+  registerMirror(view, (track) => {
     if (track && !mirror.stopped) void mirror.version.value
     return getObj()
   })
@@ -419,7 +420,7 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     setPrototypeOf: deny,
     preventExtensions: deny,
   })
-  mirrorRaw.set(stateView, (track) => {
+  registerMirror(stateView, (track) => {
     if (track && !mirror.stopped) void mirror.version.value
     return mirror.current
   })
@@ -630,7 +631,11 @@ const reading = (
             failure ??= { error }
           }
         }
-        publish(mine, changed)
+        try {
+          publish(mine, changed)
+        } catch (error) {
+          failure ??= { error }
+        }
         if (failure) throw failure.error
       })
       // Install cleanup first. If a wrapper throws, a nested mount can still own this subscription.

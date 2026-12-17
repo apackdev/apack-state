@@ -501,3 +501,43 @@ The counts were identical in both pairs.
 |---|---:|---:|---:|---:|
 | Exemplars | 276,031 | 0.211 / 0.566 | 276,031 | 0.946 / 0.174 |
 | Type tests | 2,288,597 | 0.757 / 3.665 | 2,291,456 | 4.417 / 0.808 |
+
+## Shared defaults after the review of #291
+
+The review found repeated traversal at startup when different default fields included the same list.
+The new `defaults` mode measures `start` on fresh systems after building one definition per shape.
+Each field has a distinct wrapper around the same list. The timed columns give the median of five
+starts after one warmup. A separate start counts enumerations of the detached row objects. Every run
+checks that all fields keep the same list. Both kernels gave the same counts.
+
+| Fields | Rows | Row visits before → after | Core ms before → after | Reference ms before → after |
+|---:|---:|---:|---:|---:|
+| 1 | 1,000 | 1,000 → 1,000 | 1.24 → 0.90 | 1.11 → 1.14 |
+| 10 | 1,000 | 10,000 → 1,000 | 6.03 → 0.98 | 5.50 → 1.03 |
+| 20 | 1,000 | 20,000 → 1,000 | 9.91 → 0.87 | 10.81 → 1.05 |
+| 40 | 1,000 | 40,000 → 1,000 | 19.22 → 0.87 | 21.18 → 1.14 |
+| 20 | 2,000 | 40,000 → 2,000 | 20.39 → 1.67 | 23.13 → 2.04 |
+| 20 | 4,000 | 80,000 → 4,000 | 45.02 → 3.40 | 49.60 → 4.41 |
+| 40 | 4,000 | 160,000 → 4,000 | 86.96 → 3.35 | 120.23 → 4.57 |
+
+The number of row visits now follows the number of distinct rows. Each wrapper and its edge to the
+shared list still cost work. A successful default resolution is cached separately from an ordinary
+capture of the detached field. The cache follows the same undo log as the source identities.
+
+On the same machine the `steady` one-field test gave these medians over seven alternating batches
+of 25,000 steps. The small reference differences are within the variation between batches.
+
+| Path | Wall µs before → after | CPU µs before → after |
+|---|---:|---:|
+| Core kernel | 3.501 → 3.456 | 3.919 → 3.723 |
+| Core host | 4.198 → 3.911 | 4.514 → 4.207 |
+| Reference kernel | 5.098 → 5.104 | 5.363 → 5.352 |
+| Reference host | 6.447 → 6.470 | 6.839 → 6.849 |
+
+I compared `7e8749a8` with the review fixes using Node 24.16.0 and Vue 3.5.13. For a local repeat,
+prepare `parent` as in the baseline instructions above with `git archive 7e8749a8` and run
+
+```sh
+node --expose-gc tools/ownership-bench.mjs defaults "$parent" .
+node --expose-gc tools/ownership-bench.mjs steady "$parent" .
+```

@@ -1,5 +1,6 @@
 // Row 18. Point this file at one or more source checkouts, all sharing the installed dependencies.
 // node --expose-gc tools/ownership-bench.mjs time /path/to/baseline .
+// node --expose-gc tools/ownership-bench.mjs defaults /path/to/baseline .
 // node --expose-gc tools/ownership-bench.mjs field /path/to/baseline .
 // node --expose-gc tools/ownership-bench.mjs steady /path/to/baseline .
 // node --expose-gc tools/ownership-bench.mjs space .
@@ -17,7 +18,9 @@ import { createApp, effectScope, version, watch } from 'vue'
 
 const [mode, ...roots] = process.argv.slice(2)
 const field = mode === 'field' || mode === 'steady'
-assert.ok(global.gc && roots.length && (field || ['time', 'space', 'live', 'counts', 'history'].includes(mode)))
+assert.ok(
+  global.gc && roots.length && (field || ['time', 'space', 'live', 'counts', 'history', 'defaults'].includes(mode)),
+)
 const emit = (result) => console.log(JSON.stringify(result))
 emit({ node: process.version, vue: version, mode, roots })
 
@@ -589,8 +592,55 @@ const history = async (build, kernel) => {
   for (const fork of [false, true]) emit({ root, kernel, fork, ...(await newest(make, fork)) })
 }
 
+// Hold one dimension fixed at a time. Count source enumerations in a separate
+// system so instrumentation does not contribute to the timing samples.
+const defaults = (build, kernel) => {
+  const create = build.runtime(build[kernel])
+  for (const [fields, size] of [
+    [1, 1000],
+    [10, 1000],
+    [20, 1000],
+    [40, 1000],
+    [20, 2000],
+    [20, 4000],
+    [40, 4000],
+  ]) {
+    const list = rows(size)
+    const state = build.state()({
+      data: Object.fromEntries(Array.from({ length: fields }, (_, i) => ['f' + i, { list }])),
+    })
+    const start = () => {
+      const sys = create({ clock: build.manualClock() })
+      const begin = performance.now()
+      const handle = sys.start('s', state)
+      const elapsed = performance.now() - begin
+      const data = sys.read(handle).data
+      for (const item of Object.values(data)) assert.equal(item.list, data.f0.list)
+      sys.close()
+      return elapsed
+    }
+    start()
+    const ms = Array.from({ length: 5 }, start)
+    const seen = new Set(state.data.f0.list)
+    let visits = 0
+    const keys = Reflect.ownKeys
+    try {
+      Reflect.ownKeys = (node) => {
+        if (seen.has(node)) visits++
+        return keys(node)
+      }
+      start()
+    } finally {
+      Reflect.ownKeys = keys
+    }
+    emit({ root: build.root, kernel, fields, size, visits, ms })
+  }
+}
+
 for (const kernel of ['core', 'reference']) {
-  if (mode === 'live') {
+  if (mode === 'defaults') {
+    for (const build of builds) defaults(build, kernel)
+  } else if (mode === 'live') {
     for (const build of builds) {
       for (const path of ['host', 'direct', 'bound']) await live(build, kernel, path)
     }

@@ -369,6 +369,75 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     })
   }
 
+  test(name + ': a sync work result cannot be revoked or repaired before delivery', async () => {
+    const h = make(kernel)
+    let walks = 0
+    const gets = []
+    const { proxy, revoke } = Proxy.revocable(
+      { n: 1 },
+      {
+        ownKeys: (target) => (++walks, Reflect.ownKeys(target)),
+        get: (target, key) => (gets.push(key), Reflect.get(target, key)),
+      },
+    )
+    const broken = { bad: new Map() }
+    const done = (o) => (o.ok ? o.value : o.failure.message)
+    h.start('s', define({ answers: { GOOD: { work: () => proxy, done }, BAD: { work: () => broken, done } } }))
+    const good = h.ask('s', 'GOOD').outcome
+    revoke()
+    const bad = h.ask('s', 'BAD').outcome
+    broken.bad = 1
+    equal(await good, { ok: true, value: { n: 1 } })
+    equal(walks, 1)
+    equal(gets, ['then'])
+    match((await bad).value, /outcome\.value\.bad.*Map/)
+    equal(h.faults, [])
+  })
+
+  test(name + ': the default scheduler still awaits work and reads a thenable method once', async () => {
+    const h = make(kernel)
+    const pending = Promise.withResolvers()
+    let reads = 0
+    // oxlint-disable-next-line unicorn/no-thenable -- detect a second read during assimilation
+    const thenable = Object.defineProperty({}, 'then', {
+      get() {
+        if (++reads !== 1) throw Error('second read')
+        return function (resolve) {
+          resolve(this === thenable ? pending.promise : 'wrong receiver')
+        }
+      },
+    })
+    const done = (o) => (o.ok ? o.value : o.failure.message)
+    h.start('s', define({ answers: { P: { work: () => pending.promise, done }, T: { work: () => thenable, done } } }))
+    const p = h.ask('s', 'P').outcome
+    const q = h.ask('s', 'T').outcome
+    const result = { n: 1 }
+    await Promise.resolve()
+    result.n++
+    pending.resolve(result)
+    for (const answer of [p, q]) equal(await answer, { ok: true, value: { n: 2 } })
+    equal(reads, 1)
+    equal(h.faults, [])
+  })
+
+  test(name + ': native work promises and subclasses keep Promise.resolve timing', async () => {
+    const h = make(kernel)
+    class Other extends Promise {}
+    const answer = (Type) => ({
+      work: () => {
+        const value = { n: 1 }
+        const result = Type.resolve(value)
+        queueMicrotask(() => queueMicrotask(() => value.n++))
+        return result
+      },
+      done: (outcome) => outcome.value,
+    })
+    h.start('s', define({ answers: { DIRECT: answer(Promise), SUBCLASS: answer(Other) } }))
+    equal(await h.ask('s', 'DIRECT').outcome, { ok: true, value: { n: 1 } })
+    equal(await h.ask('s', 'SUBCLASS').outcome, { ok: true, value: { n: 2 } })
+    equal(h.faults, [])
+  })
+
   test(name + ': work is captured at landing before a pending progress callback can edit it', async () => {
     let land
     const h = make(kernel, {

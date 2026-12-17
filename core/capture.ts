@@ -17,7 +17,7 @@ function enter(value: object, root: string, open: Sample[], adapter?: Adapter): 
   check(value)
   let proto: object | null
   try {
-    proto = Object.getPrototypeOf(value)
+    proto = adapter?.head?.source === value ? adapter.head.proto : Object.getPrototypeOf(value)
   } catch {
     throw invalid(root, open, 'is not plain data (non-plain object)')
   }

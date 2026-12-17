@@ -7,21 +7,11 @@
 //   `entered: (scope) => ...`    a `setup`, whose change may be a draft's edit
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
-import {
-  answered,
-  define,
-  type Data,
-  type Def,
-  isAnswered,
-  isPrepared,
-  type Next,
-  noArgs,
-  prepared,
-  type Signal,
-  type WorkScope,
-} from '../contract/index.ts'
+import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
+import { withEdits, type Editing } from '../contract/result.ts'
 import { Change } from '../contract/change.ts'
 import { CaptureError } from '../contract/ownership.ts'
+import { returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
@@ -208,7 +198,7 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
  * edited before it is left, so it is left out. What is no change with an edit is handed on as it is, for the kernel
  * to judge.
  */
-const settleNext = (gave: unknown, data: Data, root: Def): unknown => {
+const settleNext = (gave: unknown, data: Data, root: Def, editing?: Editing): unknown => {
   if (typeof gave !== 'object' || gave === null || Object.getPrototypeOf(gave) !== Object.prototype) return gave
   let target: unknown
   let destination: (() => unknown) | undefined
@@ -226,34 +216,34 @@ const settleNext = (gave: unknown, data: Data, root: Def): unknown => {
     else if (key === 'at') target = held.value
     else if (held.enumerable) throw new CaptureError('a change has no ' + key)
   }
-  if (destination) {
-    const give = typeof fields === 'function' ? edited(data, fields as (draft: unknown) => unknown) : fields
-    return Change.computed(gave, destination, give)
-  }
-  if (typeof fields !== 'function') return new Change(target, fields)
-  const changed = edited(data, fields as (draft: unknown) => unknown)
+  if (typeof fields !== 'function')
+    return destination ? Change.computed(gave, destination, fields) : new Change(target, fields)
+  const edit = fields as (draft: unknown) => unknown
+  const changed = edited(data, editing ? (draft) => editing(() => edit(draft)) : edit)
+  if (destination) return Change.computed(gave, destination, changed)
   if (typeof target !== 'string') return new Change(target, changed)
   const kept = fieldsAlong(root, target)
-  return new Change(target, Object.fromEntries(Object.entries(changed).filter(([field]) => kept.has(field))))
+  // Keep the edit's fresh table and its draft resolver together through capture.
+  for (const field of Object.keys(changed)) if (!kept.has(field)) delete changed[field]
+  return new Change(target, changed)
 }
 
-/** What an answerer or a `prepare` gives, with the change beside an answer or an input made plain. */
-const settleAnswer = (gave: unknown, data: Data, root: Def): unknown => {
-  if (isAnswered(gave) && gave.next !== undefined) {
-    return answered(gave.answer, settleNext(gave.next, data, root) as Next)
-  }
-  if (isPrepared(gave) && gave.next !== undefined) {
-    return prepared(gave.input, settleNext(gave.next, data, root) as Next)
-  }
-  return gave
+const answerStep = (fn: unknown, root: Def): unknown => {
+  if (typeof fn !== 'function') return fn
+  return (value: unknown, scope: { data: Data; raise: object }) =>
+    withEdits(
+      scope.raise,
+      (fn as Fn)(value, scope),
+      (next, editing) => settleNext(next, scope.data, root, editing) as Next,
+    )
 }
 
 /** A handler whose scope is the argument at `at`, whose change may be a draft's edit. */
-const step = (fn: unknown, at: number, root: Def, settle = settleNext): unknown => {
+const step = (fn: unknown, at: number, root: Def): unknown => {
   if (typeof fn !== 'function') return fn
   return (...given: unknown[]): unknown => {
     const scope = given[at] as { readonly data: Data }
-    return settle((fn as Fn)(...given), scope.data, root)
+    return settleNext((fn as Fn)(...given), scope.data, root)
   }
 }
 
@@ -482,7 +472,7 @@ const onAbort = (signal: Signal, then: () => void): void => {
  * rejection, and the work settles only once every registered cleanup has settled.
  */
 const deferring = (fn: unknown): unknown => {
-  if (typeof fn !== 'function') return fn
+  if (typeof fn !== 'function' || wrappedWork.has(fn)) return fn
   return (input: unknown, scope: WorkScope): unknown => {
     const deferred = cleanups((error) => {
       scope.defect(error)
@@ -541,7 +531,12 @@ const deferring = (fn: unknown): unknown => {
     }
     const inspected = inspectThenable(gave)
     if (inspected.kind === 'threw') return finishErr(inspected.error)
-    if (inspected.kind === 'value') return finishOk(inspected.value)
+    if (inspected.kind === 'value') {
+      const result = finishOk(inspected.value)
+      // A deferred cleanup can turn a synchronous return into a pending one.
+      if (result === inspected.value && returning.has(scope.signal)) returning.set(scope.signal, result)
+      return result
+    }
     const box = deferredBox<unknown>()
     adopt(
       inspected.target,
@@ -722,15 +717,15 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
   if (answers !== null && typeof answers === 'object') {
     made['answers'] = Object.fromEntries(
       Object.entries(answers as Table).map(([name, entry]) => {
-        if (typeof entry === 'function') return [name, step(entry, 1, root, settleAnswer)]
+        if (typeof entry === 'function') return [name, answerStep(entry, root)]
         if (entry === null || typeof entry !== 'object') return [name, entry]
         const phases = entry as Table
         return [
           name,
           {
             ...phases,
-            ...('prepare' in phases ? { prepare: step(phases['prepare'], 1, root, settleAnswer) } : {}),
-            ...('done' in phases ? { done: step(phases['done'], 1, root, settleAnswer) } : {}),
+            ...('prepare' in phases ? { prepare: answerStep(phases['prepare'], root) } : {}),
+            ...('done' in phases ? { done: answerStep(phases['done'], root) } : {}),
             ...('work' in phases ? { work: deferring(phases['work']) } : {}),
           },
         ]

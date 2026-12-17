@@ -1,15 +1,16 @@
 // Private protocol between the host and a kernel. No mark, version or lookup table is part of a public value.
-import type { Config, Input, Kernel, Stepped, Unit } from './index.ts'
+import type { Config, Input, Kernel, Stepped, Unit, Value } from './index.ts'
 
 type Keys = (string | symbol)[]
 export interface Adapter {
+  head?: { source: object; proto: object | null; keys: Keys | undefined }
   keys?(value: object): Keys | { via: object; keys: Keys }
   resolve(value: object): object
   untracked<T>(run: () => T): T
 }
 
 export class CaptureError extends Error {
-  partial?: unknown
+  partial?: Readonly<Fields>
   asyncAt?: string
 }
 
@@ -29,6 +30,7 @@ export class Sample {
   readonly fields: unknown[]
   count = 0
   hidden: Set<number> | undefined = undefined
+  declare candidate?: object
   value?: object
   next = 0
   length = -1
@@ -70,12 +72,16 @@ export class Sample {
 // Resolving a wrapper never lets an adapter declare an arbitrary object to be owned.
 // A different kernel still inspects the fields. This reader can reuse its own snapshot.
 export function inspect(reader: Reader, value: object, prototype: object | null, adapter?: Adapter): Sample {
-  const found = adapter?.keys?.(value) ?? Reflect.ownKeys(value)
+  const found =
+    (adapter?.head?.source === value ? adapter.head.keys : undefined) ??
+    adapter?.keys?.(value) ??
+    Reflect.ownKeys(value)
   if (Array.isArray(found)) return new Sample(value, prototype, found)
-  if (!owned(reader).has(found.via)) return new Sample(value, prototype, found.keys)
-  const alias = new Sample(value, prototype, [])
-  alias.value = found.via
-  return alias
+  // An outer proxy can filter keys or project different values while still forwarding
+  // the mirror descriptor. Its own observations must agree before reusing the snapshot.
+  const sample = new Sample(value, prototype, found.keys)
+  if (owned(reader).has(found.via)) sample.candidate = found.via
+  return sample
 }
 
 export type Reader = (value: object, root: string, adapter?: Adapter) => Sample[]
@@ -108,17 +114,40 @@ export const owned = (reader: Reader): Marks => {
   if (!set) owners.set(reader, (set = brand()))
   return set
 }
-declare const OWNER: unique symbol
-/** A kernel-created container with checked children. No symbol is inserted into user data. */
-export type Owned<T> = T & { readonly [OWNER]: true }
-export const own = <T extends object>(reader: Reader, value: T): Owned<T> => {
+// Private evidence, like the runtime mark above, does not survive a spread.
+declare class Ownership {
+  // oxlint-disable-next-line no-unused-private-class-members -- nominal evidence only, erased on emit
+  #checked
+}
+export type Owned<T> = T & Ownership
+type Primitive = string | number | boolean | null | undefined | symbol | bigint
+export type Checked = Primitive | Ownership
+export type Captured<T = unknown> = T extends object
+  ? Owned<T & { readonly [K in keyof T]: Checked }>
+  : T & (Primitive | Owned<Readonly<Fields>>)
+export type OwnedValue = Owned<{ [K in keyof Value]: Captured<Value[K]> }>
+export type Fields = Record<string, Checked>
+
+/** Assemble a new kernel record. Every object it keeps must have crossed capture already. */
+export const own = <T extends Record<PropertyKey, Checked>>(reader: Reader, value: T): Owned<T & Readonly<Fields>> => {
   owned(reader).add(value)
-  return Object.freeze(value) as Owned<T>
+  return Object.freeze(value) as Owned<T & Readonly<Fields>>
 }
 
 // A default may outlive its source. Remember the source's identity without keeping
 // it alive. The weak reference is needed only to recognise a live owned snapshot.
-const original = new WeakMap<object, { token: Token; source: WeakRef<object> }>()
+// A definition can cross compatible installations. Share the weak origin links only.
+// The table used to dereference each token belongs to a single execution history.
+interface Sources {
+  original: WeakMap<object, { token: Token; source: WeakRef<object> }>
+  identities: WeakMap<object, Token>
+}
+const SOURCES = Symbol.for('@apackdev/state/sources/v1')
+const shared = globalThis as { [SOURCES]?: Sources }
+const { original, identities } = (shared[SOURCES] ??= {
+  original: new WeakMap(),
+  identities: new WeakMap(),
+} as Sources)
 export function remember(copy: object, value: object): void {
   original.set(copy, original.get(value) ?? { token: identity(value), source: new WeakRef(value) })
 }
@@ -200,26 +229,43 @@ export function failedRead(root: string, open: readonly Sample[], cause: unknown
 type Snapshot = object
 interface Cell {
   value: Snapshot | undefined
+  mirrored: boolean
 }
 // A source can participate in several independent systems. Retain a cell only while
 // both the system and the source (or a definition made from it) are reachable.
 // Keying in this order also handles a definition made after the first ordinary send.
 type Token = WeakMap<Entries, Cell>
-const identities = new WeakMap<object, Token>()
 function identity(source: object): Token {
   let token = identities.get(source)
   if (!token) identities.set(source, (token = new WeakMap()))
   return token
 }
-class Entries {
+class Entries implements Adapter {
+  // A detached field sent in an ordinary event has its own identity. Only a
+  // successful default resolution can skip the same field on a later descent.
+  readonly defaults = new WeakMap<object, Cell>()
+  resolve(source: object): object {
+    return this.defaults.get(source)?.value ?? source
+  }
+  untracked<T>(run: () => T): T {
+    return run()
+  }
   get(source: object): Cell | undefined {
     return identities.get(source)?.get(this)
   }
 }
-interface Undo {
+interface Undo extends Cell {
   cell: Cell
-  prior: Snapshot | undefined
 }
+
+function restore(change: Undo): void {
+  const { cell, value, mirrored } = change
+  change.value = cell.value
+  change.mirrored = cell.mirrored
+  cell.value = value
+  cell.mirrored = mirrored
+}
+
 interface Version {
   branched?: boolean
   table: Entries | undefined
@@ -239,12 +285,7 @@ function current(version: Version): Entries {
   for (let i = path.length - 1; i >= 0; i--) {
     const older = path[i]!
     const undo = older.undo!
-    for (let j = undo.length - 1; j >= 0; j--) {
-      const change = undo[j]!
-      const prior = change.prior
-      change.prior = change.cell.value
-      change.cell.value = prior
-    }
+    for (let j = undo.length - 1; j >= 0; j--) restore(undo[j]!)
     undo.reverse()
     turn(here, older, undo)
     older.next = undefined
@@ -261,11 +302,19 @@ function turn(from: Version, to: Version, undo: Undo[]) {
   from.undo = undo
 }
 
-function put(table: Entries, token: Token, entry: Cell | undefined, value: object, log: Undo[] | undefined) {
-  const cell = entry ?? { value }
-  log?.push({ cell, prior: entry?.value })
-  if (entry) entry.value = value
-  else token.set(table, cell)
+function put<K extends object>(
+  key: K,
+  index: WeakMap<K, Cell>,
+  entry: Cell | undefined,
+  value: object,
+  log: Undo[] | undefined,
+  mirrored = false,
+) {
+  const cell = entry ?? { value: undefined, mirrored: false }
+  log?.push({ cell, value: cell.value, mirrored: cell.mirrored })
+  cell.value = value
+  cell.mirrored = mirrored
+  if (!entry) index.set(key, cell)
 }
 
 // A proxy may interleave symbols and strings or return integer keys out of order. The copy obeys
@@ -274,6 +323,24 @@ function inCopyOrder(keys: (string | symbol)[], previous: (string | symbol)[], a
   const shape = array ? [] : Object.create(null)
   for (const key of keys) Object.defineProperty(shape, key, {})
   return Reflect.ownKeys(shape).every((key, i) => key === previous[i])
+}
+
+function matchesMirror(node: Sample, candidate: object): boolean {
+  if (Object.getPrototypeOf(candidate) !== node.prototype) return false
+  const keys = Reflect.ownKeys(candidate)
+  if (keys.length !== node.keys.length) return false
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    if (key !== node.keys[i]) return false
+    const held = Object.getOwnPropertyDescriptor(candidate, key)!
+    const field = node.fields[i]
+    if (
+      held.enumerable === !!node.hidden?.has(i) ||
+      !Object.is(held.value, field instanceof Sample ? field.value : field)
+    )
+      return false
+  }
+  return true
 }
 
 // Only captured, frozen fields are read here. Assignment through __proto__ would change the prototype.
@@ -340,7 +407,27 @@ type Validate = (fields: Readonly<Record<string, unknown>>) => string | undefine
 const kernels = new WeakMap<Kernel['step'], Run>()
 const readers = new WeakMap<Kernel['step'] | Kernel['create'], Reader>()
 const validators = new WeakMap<Kernel['step'] | Kernel['create'], Validate>()
-const versions = new WeakMap<Input, History>()
+// Only a synchronous instrumented call needs to find its execution again. A decorator
+// can copy the envelope, so match the kernel and configuration. Only the original
+// envelope, if already checked by the host, may take the validation shortcut.
+interface Delegation {
+  readonly create: Kernel['create']
+  readonly config: Config
+  readonly history: History
+  readonly checked: Input | undefined
+  readonly branches: Map<Stepped, History>
+}
+let delegation: Delegation | undefined
+
+function scoped(frame: Delegation | undefined, invoke: () => Stepped): Stepped {
+  const before = delegation
+  delegation = frame
+  try {
+    return invoke()
+  } finally {
+    delegation = before
+  }
+}
 
 // A raw host input must pass the selected kernel's envelope check before its payload
 // contributes to history. The fields here have already been collected by the host.
@@ -350,11 +437,30 @@ export function validateEnvelope(kernel: Kernel, fields: Readonly<Record<string,
   return validate(fields)
 }
 
-// The wrapper keeps the private input off the public Kernel interface and off logs and receipts.
-// Instrumented kernels can wrap the call without having to know about the history.
 export function stepping(reader: Reader, run: Run, create: Kernel['create'], validate: Validate): Kernel['step'] {
-  const step: Kernel['step'] = (config, input, unit) =>
-    run(versions.get(input) ?? new History(reader), config, input, unit)
+  // Only bare step callers use configurations as replay checkpoints. An executing
+  // host owns its history separately, even when a gate holds many configurations.
+  const checkpoints = new WeakMap<Config, History>()
+  const bare: Kernel['step'] = (config, input, unit) => {
+    const branch = checkpoints.get(config)?.fork() ?? new History(reader)
+    const next = run(branch, config, input, unit)
+    if (next.config !== config) checkpoints.set(next.config, branch)
+    return next
+  }
+  const step: Kernel['step'] = (config, input, unit) => {
+    const frame = delegation
+    if (!frame) return bare(config, input, unit)
+    // Code inside a step can run another step from this very configuration.
+    return scoped(undefined, () => {
+      if (frame.create !== create || frame.config !== config) return bare(config, input, unit)
+      // A decorator can run the same input several ways and discard all but one.
+      // Each attempt starts at the caller's checkpoint, never at a sibling's result.
+      const branch = frame.history.fork()
+      const result = run(branch, config, input, unit, frame.checked === input)
+      frame.branches.set(result, branch)
+      return result
+    })
+  }
   readers.set(step, reader)
   readers.set(create, reader)
   validators.set(step, validate)
@@ -372,14 +478,31 @@ export function execute(
   handed = false,
 ): Stepped {
   const run = kernels.get(kernel.step)
-  if (run) return run(history, config, input, unit, handed)
-  const before = versions.get(input)
-  versions.set(input, history)
+  if (run) {
+    if (!delegation) return run(history, config, input, unit, handed)
+    return scoped(undefined, () => run(history, config, input, unit, handed))
+  }
+  // Keep candidate histories only for this call. No gate-held configuration
+  // needs a checkpoint, even if the decorator keeps its results for tracing.
+  const branches = new Map<Stepped, History>()
+  const frame = { create: kernel.create, config, history, checked: handed ? input : undefined, branches }
+  let selected: History | undefined
   try {
-    return kernel.step(config, input, unit)
+    const result = scoped(frame, () => kernel.step(config, input, unit))
+    selected = branches.get(result)
+    if (!selected && branches.size) {
+      // A spread keeps the configuration. Outputs distinguish no-step results
+      // that all returned the unchanged configuration.
+      const { config: returned, outputs } = result
+      for (const [candidate, branch] of branches) {
+        if (candidate.config !== returned) continue
+        selected = branch
+        if (candidate.outputs === outputs) break
+      }
+    }
+    return result
   } finally {
-    if (before) versions.set(input, before)
-    else versions.delete(input)
+    history.adopt(selected)
   }
 }
 
@@ -397,6 +520,10 @@ export class History {
     this.version = version ?? { table: new Entries() }
   }
 
+  has(value: object): boolean {
+    return this.ours.has(value)
+  }
+
   fork(): History {
     // A first checkpoint inside an attempt makes its provisional changes replayable too.
     // Move them onto the edge from the parent so abort can rewind without changing the fork.
@@ -409,6 +536,13 @@ export class History {
     }
     this.version.branched = true
     return new History(this.reader, this.version)
+  }
+
+  // Reroot even when the decorator threw. The caller then retains no path to a
+  // discarded execution, and its own transaction still decides commit or abort.
+  adopt(selected: History | undefined): void {
+    if (selected) this.version = selected.version
+    current(this.version)
   }
 
   // A live host has only one writer and cannot replay an earlier call. Keep an undo list just
@@ -424,24 +558,22 @@ export class History {
     if (!committed && this.start && changes) {
       this.version = this.start
       current(this.version)
-      for (let i = changes.length - 1; i >= 0; i--) {
-        const { cell, prior } = changes[i]!
-        cell.value = prior
-      }
+      for (let i = changes.length - 1; i >= 0; i--) restore(changes[i]!)
     }
     this.attempt = undefined
     this.start = undefined
   }
-  own<T extends object>(value: T): Owned<T> {
+  own<T extends Record<PropertyKey, Checked>>(value: T): Owned<T & Readonly<Fields>> {
     return own(this.reader, value)
   }
 
-  take<T extends object>(value: T, root?: string): Owned<T>
-  take<T>(value: T, root?: string): T
-  take<T>(value: T, root = ''): T {
+  take<T>(value: T, root?: string, adapter?: Adapter): Captured<T>
+  take<T>(value: T, root = '', adapter?: Adapter): T {
     if (typeof value === 'function') throw invalid(root, [], 'is not plain data (function)')
     if (typeof value !== 'object' || value === null || this.ours.has(value)) return value
-    return this.resolve(this.reader(value, root)) as T
+    const source = adapter ? adapter.resolve(value) : value
+    if (source !== value && this.ours.has(source)) return source as T
+    return this.resolve(this.reader(source, root, adapter)) as T
   }
 
   // Read before returning, including when called from a trap in another capture. Only the
@@ -464,11 +596,13 @@ export class History {
     }
   }
 
+  defaults<T>(data: T): T & Checked
   defaults<T>(data: T): T {
     if (typeof data !== 'object' || data === null || this.ours.has(data)) return data
-    const previous = current(this.version).get(data)?.value
+    const table = current(this.version)
+    const previous = table.defaults.get(data)?.value
     if (previous) return previous as T
-    return this.resolve(this.reader(data, ''), true) as T
+    return this.resolve(this.reader(data, '', table), true) as T
   }
 
   private resolve(graph: Sample[], defaults = false): object {
@@ -481,20 +615,35 @@ export class History {
       const token = origin?.token ?? identity(node.source)
       const entry = token.get(table)
       const before = entry?.value
-      const detached = origin && table.get(node.source)
-      const cached = detached?.value
       // A definition built from a read already has a snapshot for this kernel. Its detached
       // data remains usable when the original is gone or belongs to another kernel.
       const source = origin?.source.deref()
-      const copy = cached ?? (source && this.ours.has(source) ? source : materialize(node, before))
+      // Only a wrapper that has always forwarded its mirror can still follow
+      // it. Losing the private descriptor must not erase a previous projection.
+      const candidate = node.candidate
+      const following = !before || entry.mirrored
+      const matches = !!candidate && following && matchesMirror(node, candidate)
+      let copy: Snapshot
+      if (source && this.ours.has(source)) copy = source
+      else if (matches) copy = candidate
+      else if (entry?.mirrored && before) {
+        // The projection may have stayed constant while the mirror moved. Require
+        // exact key order here, before ordinary copying normalises integer keys.
+        copy = matchesMirror(node, before) ? before : materialize(node, undefined)
+      } else copy = materialize(node, before)
       node.value = copy
-      if (copy !== before && !cached) {
+      if (copy !== before) {
         this.ours.add(copy)
         Object.freeze(copy)
-        // Starting a state never replaces a more recent observation with an old default.
-        if (!defaults || !entry?.value) put(table, token, entry, copy, log)
       }
-      if (origin && !cached) put(table, identity(node.source), detached, copy, log)
+      // Only an observed mismatch breaks forwarding. A plain handler can return
+      // the same fields without any binding metadata. A different live mirror
+      // with those fields, on the other hand, proves a constant projection.
+      const mirrored = matches || (!candidate && copy === before && !!entry?.mirrored)
+      // Starting a state never replaces a more recent observation with an old default.
+      if ((!defaults || !before) && (copy !== before || mirrored !== entry?.mirrored))
+        put(table, token, entry, copy, log, mirrored)
+      if (origin) put(node.source, table.defaults, table.defaults.get(node.source), copy, log)
     }
     if (undo?.length) {
       const next = { table, branched: true }

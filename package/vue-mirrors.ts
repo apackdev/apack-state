@@ -1,9 +1,7 @@
 import { effectScope, isRef, ReactiveEffect } from 'vue'
 import type { Adapter } from '../contract/ownership.ts'
 
-/** Maps any reactive mirror proxy back to its current frozen kernel object for sends and route projections. */
-export const mirrorRaw = new WeakMap<object, (track: boolean) => object>()
-export const mirrorKey = Symbol('mirror')
+import { directCapture, rawOf } from '../host/mirrors.ts'
 
 // Even enumerating the keys of a reactive array subscribes the surrounding effect.
 // Isolate that bookkeeping, then release its dependencies even if a proxy throws.
@@ -14,22 +12,6 @@ const untracked = <T>(read: () => T): T => {
   } finally {
     scope.stop()
   }
-}
-
-// Vue wrappers forward property descriptors, even with a user field called __v_raw. A private
-// descriptor lets us find our own mirrors without asking an arbitrary event proxy for Vue metadata.
-const rawOf = (value: unknown, track: boolean): object | undefined => {
-  if (value === null || typeof value !== 'object') return undefined
-  const direct = mirrorRaw.get(value)
-  if (direct) return direct(track)
-  let key: unknown
-  try {
-    key = Object.getOwnPropertyDescriptor(value, mirrorKey)?.value
-  } catch {
-    // Proxies may refuse unknown symbols. Their own event fields are still checked below.
-    return undefined
-  }
-  return key !== null && typeof key === 'object' ? mirrorRaw.get(key)?.(track) : undefined
 }
 
 /**
@@ -91,22 +73,5 @@ export const routeProjection = <V, S>(value: V, select: (value: V) => S): S => {
   return Object.defineProperties(copy, fields) as S
 }
 
-// Most mirrors are known directly. A transparent wrapper can hide that identity, but
-// enumerating it also enumerates its mirror. Verify the private descriptor only when a
-// mirror participated in this key read. A trap may have enumerated an unrelated mirror.
-let enumeration = 0
-export function mirrorKeys(keys: (string | symbol)[]) {
-  enumeration++
-  return keys
-}
-export const eventCapture: Adapter = {
-  keys(value) {
-    const before = enumeration
-    const keys = Reflect.ownKeys(value)
-    if (before === enumeration) return keys
-    const via = rawOf(value, false)
-    return via ? { via, keys } : keys
-  },
-  untracked,
-  resolve: (value) => mirrorRaw.get(value)?.(false) ?? value,
-}
+// The binding also isolates the capture walk from the sender's dependencies.
+export const eventCapture: Adapter = { ...directCapture, untracked }

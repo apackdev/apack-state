@@ -23,7 +23,9 @@ import type {
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
 import type { Adapter } from '../contract/ownership.ts'
+import { returning } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
+import { mirrors } from './mirrors.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
 
 /** An input without its time, which the host reads from its clock. */
@@ -573,19 +575,55 @@ const failed = (error: unknown): { ok: false; failure: WorkFailure } => {
   return { ok: false, failure: { kind: 'failed', message, error: plain } }
 }
 
-const direct: Calls = (_what, _id, job, landed) => {
-  let gave: unknown
-  try {
-    gave = job()
-  } catch (error) {
-    landed({ ok: false, error })
-    return
+const direct =
+  (handovers: Handovers, signals: ReadonlyMap<number, Aborts>): Calls =>
+  (what, id, job, landed) => {
+    const signal = what === 'work' ? signals.get(id)?.signal : undefined
+    if (signal) returning.set(signal, undefined)
+    let inspected = false
+    let gave: unknown
+    try {
+      gave = job()
+      inspected = signal !== undefined && returning.get(signal) === gave
+    } catch (error) {
+      landed({ ok: false, error })
+      return
+    } finally {
+      if (signal) returning.delete(signal)
+    }
+    const success = (value: unknown) => landed({ ok: true, value })
+    const failure = (error: unknown) => landed({ ok: false, error })
+    // Resource handles stay opaque. Only a work result can hand over editable data.
+    if (what !== 'work' || gave === null || typeof gave !== 'object') {
+      void Promise.resolve(gave).then(success, failure)
+      return
+    }
+    try {
+      const then = inspected ? undefined : (gave as { readonly then?: unknown }).then
+      if (typeof then !== 'function') {
+        // A pending progress callback can edit the result as soon as this turn drains.
+        // Observe it now, leaving delivery in the same microtask as a resolved promise.
+        handovers.observe((history) => {
+          const read = history.observe(gave, 'outcome.value', mirrors.direct)
+          return (version) => {
+            const copy = read(version)
+            void Promise.resolve().then(() => success(copy))
+          }
+        })
+      } else if (then === Promise.prototype.then && gave.constructor === Promise) {
+        Reflect.apply(then, gave, [success, failure])
+      } else {
+        // Let promises assimilate a custom thenable with its original receiver and
+        // timing. Hand them the method already read so a getter runs only once.
+        void Promise.resolve({
+          // oxlint-disable-next-line unicorn/no-thenable -- this adapter is a thenable
+          then: (ok: unknown, bad: unknown) => Reflect.apply(then, gave, [ok, bad]),
+        }).then(success, failure)
+      }
+    } catch (error) {
+      void Promise.resolve().then(() => failure(error))
+    }
   }
-  void Promise.resolve(gave).then(
-    (value) => landed({ ok: true, value }),
-    (error: unknown) => landed({ ok: false, error }),
-  )
-}
 
 interface Open {
   readonly resolve?: (outcome: Outcome) => void
@@ -618,7 +656,6 @@ export const host = (ports: Ports): Host => {
   const { kernel, store, clock } = ports
   const { watermark } = store
   const handovers = new Handovers(kernel)
-  const dispatch = ports.calls ?? direct
   const outside = ports.outside ?? {}
   const watch = ports.watch ?? {}
   const name = ports.name ?? 'system'
@@ -643,6 +680,7 @@ export const host = (ports: Ports): Host => {
   let storeEnding: 'beforeNextStep' | 'inOrder' | 'loss' | undefined
   let inStep = false
   const signals = new Map<number, Aborts>()
+  const dispatch = ports.calls ?? direct(handovers, signals)
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
   const live = new Set<number>()
@@ -1040,7 +1078,7 @@ export const host = (ports: Ports): Host => {
     if (index === 0) batches.set(work, batch)
     admit(() =>
       handovers.observe((history) => {
-        const read = history.observe(update, `progress[${index}]`)
+        const read = history.observe(update, `progress[${index}]`, mirrors.direct)
         return (h) => {
           batch[index] = read(h)
         }
