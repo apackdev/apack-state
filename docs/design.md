@@ -477,11 +477,18 @@ the older guard. Editing an unrelated field leaves the guard in control.
 
 If the save fails while the guard is waiting, a later state move supersedes the rollback. Sync reports
 the failure once before navigating. This includes a rejection observed before the state watcher runs
-in the same tick. For example, if the save for `/d` fails and state moves to `x`, `onError` runs before
-the push to `/x`. Calling `takeOver()` cancels automatic rollback and still lets the new move proceed.
-If the handler selects a page synchronously, that page wins. Selecting `d` again keeps `/d` and cancels
-the older guard. Stopping sync inside the handler cancels the move. A send superseded before it
-rejects stays quiet.
+in the same tick. A send superseded before it rejects stays quiet.
+
+Suppose the save for `/d` fails, `/guard` aborts and an `afterEach` hook moves state to `x`. The hook
+can move state immediately or after `nextTick()`. If the failure resumes before Vue runs the state
+watcher, sync compares the visible page with the page the watcher last observed. In either order,
+`onError` runs once and the new move pushes `/x` by default, preserving the history entry for `/d`.
+If a guard blocks `/x`, sync reapplies `/d`. If it redirects to `/a`, sync applies `/a`.
+
+Calling `takeOver()` cancels automatic rollback and still lets the new move proceed. If the handler
+selects a page synchronously, that page wins. Selecting `d` again keeps `/d` and cancels the older guard.
+Stopping sync inside the handler cancels the move. Calling `stop()` or disposing the scope inside
+`equal` discards the pending notification and navigation.
 
 If the new page is blocked, sync reapplies the visible route and lets the state normalize it.
 If a synchronous subscriber keeps moving state away from the route and each move is blocked, sync stops
