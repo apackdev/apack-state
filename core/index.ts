@@ -56,8 +56,15 @@ import {
   type WorkOutcome,
 } from '../contract/index.ts'
 import { compile, type Declaration, isCompiledDef, type Node, nothingOf, type Sort } from './definition.ts'
-import { stepping, envelopeFailure, own as freezeOwned, type History, type Owned } from '../contract/ownership.ts'
-import { Change as Inspected } from '../contract/change.ts'
+import {
+  stepping,
+  envelopeFailure,
+  own as freezeOwned,
+  type Adapter,
+  type History,
+  type Owned,
+} from '../contract/ownership.ts'
+import { Change as Inspected, draftsOf } from '../contract/change.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
 import { ascending, drop, each, empty, get, isMap, type Key, type PMap, put } from './map.ts'
@@ -829,11 +836,18 @@ function leave(w: Working, ref: string, depth: number, stopping: boolean, gaveUp
 
 // An awaitable is identified during capture. Probing a caller's `then` could run a getter or observe
 // a different value on a second inspection.
-const capture = <T>(w: Working, input: T, root: string | undefined, field: string, message: string): T => {
+const capture = <T>(
+  w: Working,
+  input: T,
+  root: string | undefined,
+  field: string,
+  message: string,
+  adapter?: Adapter,
+): T => {
   if (typeof input === 'function' && typeof Object.getOwnPropertyDescriptor(input, 'then')?.value === 'function')
     throw new Refused(message)
   try {
-    return w.history.take(input, root)
+    return w.history.take(input, root, adapter)
   } catch (error) {
     if (isRefused(error) && error.asyncAt === field) throw new Refused(message)
     throw error
@@ -1220,7 +1234,7 @@ const readChange = (at: unknown, data: unknown): Taken => {
 const changeOf = (w: Working, next: Next | void): Taken | undefined => {
   if (next === undefined) return undefined
   const change = unpack(next)
-  const data = w.history.take(change.data, 'data')
+  const data = w.history.take(change.data, 'data', draftsOf(change.data))
   return readChange(change.at, data)
 }
 
@@ -1972,7 +1986,7 @@ const beside = (w: Working, name: 'answer' | 'prepared' | 'refusal', value: unkn
       : 'a handler is synchronous, and so is what it answers with'
   if (next === undefined) return { value: capture(w, value, name, name, message), change: undefined }
   const change = unpack(next)
-  const pair = capture(w, { [name]: value, data: change.data }, undefined, name, message)
+  const pair = capture(w, { [name]: value, data: change.data }, undefined, name, message, draftsOf(change.data))
   return { value: pair[name], change: readChange(change.at, pair.data) }
 }
 

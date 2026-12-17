@@ -456,12 +456,14 @@ export class History {
     return own(this.reader, value)
   }
 
-  take<T extends object>(value: T, root?: string): Owned<T>
-  take<T>(value: T, root?: string): T
-  take<T>(value: T, root = ''): T {
+  take<T extends object>(value: T, root?: string, adapter?: Adapter): Owned<T>
+  take<T>(value: T, root?: string, adapter?: Adapter): T
+  take<T>(value: T, root = '', adapter?: Adapter): T {
     if (typeof value === 'function') throw invalid(root, [], 'is not plain data (function)')
     if (typeof value !== 'object' || value === null || this.ours.has(value)) return value
-    return this.resolve(this.reader(value, root)) as T
+    const source = adapter ? adapter.resolve(value) : value
+    if (source !== value && this.ours.has(source)) return source as T
+    return this.resolve(this.reader(source, root, adapter)) as T
   }
 
   // Read before returning, including when called from a trap in another capture. Only the

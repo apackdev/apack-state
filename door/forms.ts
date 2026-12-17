@@ -234,7 +234,9 @@ const settleNext = (gave: unknown, data: Data, root: Def): unknown => {
   const changed = edited(data, fields as (draft: unknown) => unknown)
   if (typeof target !== 'string') return new Change(target, changed)
   const kept = fieldsAlong(root, target)
-  return new Change(target, Object.fromEntries(Object.entries(changed).filter(([field]) => kept.has(field))))
+  // Keep the edit's fresh table and its draft resolver together through capture.
+  for (const field of Object.keys(changed)) if (!kept.has(field)) delete changed[field]
+  return new Change(target, changed)
 }
 
 /** What an answerer or a `prepare` gives, with the change beside an answer or an input made plain. */

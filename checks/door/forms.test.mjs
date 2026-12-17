@@ -5,7 +5,9 @@
 //   node --test 'checks/**/*.test.mjs'
 import { deepStrictEqual as equal, ok, throws } from 'node:assert'
 import { test } from 'node:test'
+import { draftsOf } from '../../contract/change.ts'
 import { given } from '../../contract/index.ts'
+import { History } from '../../contract/ownership.ts'
 import { answered, givenOf, prepared, state, defineNet } from '../../door/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
@@ -256,6 +258,12 @@ test('a draft is lazy copy-on-write: untouched subtrees are not copied, reverted
 })
 
 test('a draft unwraps proxies in frozen containers, handles non-configurable/frozen/detached/reordered edits, and keeps shared paths independent', () => {
+  // Only the kernel opens fresh containers, including those that hold a draft.
+  const history = new History(core)
+  const captured = (input, edit) => {
+    const delta = edited(history.take(input), edit)
+    return history.take(delta, 'data', draftsOf(delta))
+  }
   // Diamond shared DAG: editing through a.b.d changes only a, leaving x untouched and uncopied
   const d = { v: 1 }
   const b = { d }
@@ -296,7 +304,7 @@ test('a draft unwraps proxies in frozen containers, handles non-configurable/fro
   }
 
   // Frozen user container holding a draft proxy unwraps cleanly and does not leak a Proxy
-  const boxed = edited({ a: { n: 1 }, b: null }, (draft) => {
+  const boxed = captured({ a: { n: 1 }, b: null }, (draft) => {
     draft.b = Object.freeze({ box: draft.a })
     draft.a.n = 99
   })
@@ -376,8 +384,8 @@ test('a draft unwraps proxies in frozen containers, handles non-configurable/fro
     })
     equal(dropRes, { o: { b: 99 } }, 'setter write through this is tracked in written and not dropped')
 
-    const leakInput = { o: { a: { n: 1 }, flag: 0 } }
-    const leakRes = edited(leakInput, (draft) => {
+    const leakInput = history.take({ o: { a: { n: 1 }, flag: 0 } })
+    const leakRes = captured(leakInput, (draft) => {
       Object.defineProperty(draft.o, 'x', {
         set(v) {
           this.target = v
@@ -485,23 +493,25 @@ test('a draft unwraps proxies in frozen containers, handles non-configurable/fro
       Object.freeze(d.r0)
     })
     equal('r0' in r, false, 'untouched shared sibling r0 is omitted from delta')
-    ok(r.r1.z.box.r1 === r.r1 && r.r1.z.box.r0 === A, 'frozen box holding root unwraps both edited r1 and untouched r0')
+    // The kernel would reject this cycle. Inspect its resolved edge before capture.
+    const root = draftsOf(r).resolve(r.r1.z.box)
+    ok(root.r1 === r.r1 && root.r0 === A, 'frozen box holding root unwraps both edited r1 and untouched r0')
   }
 
   // Frozen box holding an untouched draft inside an unfrozen array or object resolves to the original input object
   {
-    const input = { r1: { n: 1 } }
-    const inArr = edited(input, (d) => {
+    const input = history.take({ r1: { n: 1 } })
+    const inArr = captured(input, (d) => {
       d.z = [Object.freeze({ box: d.r1 })]
     })
     ok(inArr.z[0].box === input.r1 && Object.isFrozen(inArr.z[0]), 'frozen box inside new array reuses original')
 
-    const inObj = edited(input, (d) => {
+    const inObj = captured(input, (d) => {
       d.z = { w: Object.freeze({ box: d.r1 }) }
     })
     ok(inObj.z.w.box === input.r1 && Object.isFrozen(inObj.z.w), 'frozen box inside new object reuses original')
 
-    const assigned = edited(input, (d) => {
+    const assigned = captured(input, (d) => {
       d.z = {}
       d.z.w = Object.freeze({ box: d.r1 })
     })
@@ -510,7 +520,7 @@ test('a draft unwraps proxies in frozen containers, handles non-configurable/fro
       'frozen box assigned onto new object reuses original',
     )
 
-    const nested = edited(input, (d) => {
+    const nested = captured(input, (d) => {
       d.z = [Object.freeze({ w: { box: d.r1 } })]
     })
     ok(
@@ -555,19 +565,23 @@ test('differential fuzz: per-path draft matches tree-copied plain model across 1
     }
     return out
   }
-  const freezeAll = (value, seen = new Set()) => {
+  // Some operations introduce cycles. Compare even those edits before kernel validation,
+  // following a draft through the same resolver the kernel uses for an object field.
+  const resolve = (value, drafts) =>
+    drafts && typeof value === 'object' && value !== null ? drafts.resolve(value) : value
+  const freezeAll = (value, drafts, seen = new Set()) => {
     if (!isPlainObj(value) || seen.has(value)) return
     seen.add(value)
     Object.freeze(value)
     for (const k of Reflect.ownKeys(value)) {
       if (Array.isArray(value) && k === 'length') continue
       const d = Reflect.getOwnPropertyDescriptor(value, k)
-      if (d && 'value' in d) freezeAll(d.value, seen)
+      if (d && 'value' in d) freezeAll(resolve(d.value, drafts), drafts, seen)
     }
   }
   // Compare two values strictly by value (prototype, array length & holes, own keys, enumerability, nested values),
   // supporting intra-edit cycles via pair memoization so self-referencing edits never overflow the stack.
-  const sameByValue = (a, b, seen = new Map()) => {
+  const sameByValue = (a, b, drafts, seen = new Map()) => {
     if (Object.is(a, b)) return true
     if (!isPlainObj(a) || !isPlainObj(b)) return false
     if (Array.isArray(a) !== Array.isArray(b)) return false
@@ -587,7 +601,7 @@ test('differential fuzz: per-path draft matches tree-copied plain model across 1
       const da = Reflect.getOwnPropertyDescriptor(a, k)
       const db = Reflect.getOwnPropertyDescriptor(b, k)
       if (!da || !db || 'value' in da !== 'value' in db || da.enumerable !== db.enumerable) return false
-      if ('value' in da && !sameByValue(da.value, db.value, seen)) return false
+      if ('value' in da && !sameByValue(resolve(da.value, drafts), db.value, drafts, seen)) return false
     }
     return true
   }
@@ -729,13 +743,14 @@ test('differential fuzz: per-path draft matches tree-copied plain model across 1
     freezeAll(model)
 
     // 1. Every returned value freezes cleanly (no leaked draft Proxy anywhere)
-    freezeAll(delta)
+    const drafts = draftsOf(delta)
+    freezeAll(delta, drafts)
     // 2. Untouched top-level field is omitted from delta and keeps original identity
     equal('untouched' in delta, false, `seed ${seed}: untouched top-level field omitted from delta`)
     const combined = { ...input, ...delta }
     ok(combined.untouched === untouchedSibling, `seed ${seed}: untouched top-level field shares original object`)
     // 3. Exact value equality against tree-copied plain model
-    ok(sameByValue(combined, model), `seed ${seed}: draft matches tree-copied plain model by value`)
+    ok(sameByValue(combined, model, drafts), `seed ${seed}: draft matches tree-copied plain model by value`)
   }
 })
 
