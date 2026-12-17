@@ -723,39 +723,75 @@ for (const [name, kernel] of kernels) {
     })
   }
 
-  test(`${name}: the door and default scheduler share one then check only for this work return`, async (t) => {
-    const { sys, defects } = make(t, kernel)
-    let reads = 0
-    const value = new Proxy(
-      { n: 1 },
-      {
-        get(target, key) {
-          if (key !== 'then') return Reflect.get(target, key)
-          if (++reads === 1) return undefined
-          if (reads > 2) throw new Error('re-read then')
-          return function (resolve) {
-            resolve(this === value ? 'resolved' : 'wrong receiver')
-          }
+  for (const rebuilds of [0, 1, 2]) {
+    test(`${name}: the door and default scheduler share one then check per work return (depth ${rebuilds + 1})`, async (t) => {
+      const { sys, defects } = make(t, kernel)
+      let reads = 0
+      const cleanups = []
+      const value = new Proxy(
+        { n: 1 },
+        {
+          get(target, key) {
+            if (key !== 'then') return Reflect.get(target, key)
+            if (++reads === 1) return undefined
+            if (reads > 2) throw new Error('re-read then')
+            return function (resolve) {
+              resolve(this === value ? 'resolved' : 'wrong receiver')
+            }
+          },
         },
-      },
-    )
-    const h = sys.start(
-      's',
-      state()({
+      )
+      let def = state()({
         answers: (answer) => ({
           GET: answer({
             work: (_, { defer }) => {
-              defer(() => {})
+              defer(() => cleanups.push(reads))
               return value
             },
           }),
         }),
+      })
+      for (let i = 0; i < rebuilds; i++) def = state()({ ...def })
+      const h = sys.start('s', def)
+      equal(await sys.ask(h, 'GET'), { ok: true, value: { n: 1 } })
+      equal(reads, 1)
+      equal(cleanups, [1])
+      equal(await sys.ask(h, 'GET'), { ok: true, value: 'resolved' })
+      equal(reads, 2)
+      equal(cleanups, [1, 2])
+      equal(defects, [])
+    })
+  }
+
+  test(`${name}: work calling another definition can turn its return into a thenable`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    const cleanups = []
+    const inner = state()({
+      answers: (answer) => ({
+        GET: answer({
+          work: (_, { defer }) => {
+            defer(() => cleanups.push('inner'))
+            return { n: 1 }
+          },
+        }),
       }),
-    )
-    equal(await sys.ask(h, 'GET'), { ok: true, value: { n: 1 } })
-    equal(reads, 1)
-    equal(await sys.ask(h, 'GET'), { ok: true, value: 'resolved' })
-    equal(reads, 2)
+    })
+    const outer = state()({
+      answers: (answer) => ({
+        GET: answer({
+          work(input, scope) {
+            scope.defer(() => cleanups.push('outer'))
+            const value = inner.answers.GET.work(input, scope)
+            // oxlint-disable-next-line unicorn/no-thenable
+            value.then = (resolve) => resolve('converted')
+            return value
+          },
+        }),
+      }),
+    })
+    const h = sys.start('s', outer)
+    equal(await sys.ask(h, 'GET'), { ok: true, value: 'converted' })
+    equal(cleanups, ['inner', 'outer'])
     equal(defects, [])
   })
 

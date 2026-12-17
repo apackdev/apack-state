@@ -23,7 +23,8 @@ import {
   type WorkFailure,
   type WorkScope,
 } from '../contract/index.ts'
-import { returning } from '../contract/work.ts'
+import { refusedName } from '../contract/result.ts'
+import { returning, wrappedWork } from '../contract/work.ts'
 import { askLoad, forms } from './forms.ts'
 import {
   standing,
@@ -2715,6 +2716,7 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
           return resolving(name)
         } catch (error) {
           refused ??= { error }
+          refusedName(scope.raise, error)
           throw error
         }
       }
@@ -2789,7 +2791,11 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
     }
 
   return through(def, scoped, {
-    worked: work,
+    worked: (fn) => {
+      const wrapped = work(fn)
+      wrappedWork.add(wrapped)
+      return wrapped
+    },
     ...(resolve === undefined
       ? {}
       : {

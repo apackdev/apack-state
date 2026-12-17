@@ -11,7 +11,7 @@ import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkS
 import { withEdits, type Editing } from '../contract/result.ts'
 import { Change } from '../contract/change.ts'
 import { CaptureError } from '../contract/ownership.ts'
-import { returning } from '../contract/work.ts'
+import { returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
@@ -472,7 +472,7 @@ const onAbort = (signal: Signal, then: () => void): void => {
  * rejection, and the work settles only once every registered cleanup has settled.
  */
 const deferring = (fn: unknown): unknown => {
-  if (typeof fn !== 'function') return fn
+  if (typeof fn !== 'function' || wrappedWork.has(fn)) return fn
   return (input: unknown, scope: WorkScope): unknown => {
     const deferred = cleanups((error) => {
       scope.defect(error)

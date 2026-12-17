@@ -18,6 +18,7 @@ export type Editing = (run: () => unknown) => unknown
 type Settle = (next: unknown, editing: Editing) => Next
 interface Pending {
   settle?: Settle
+  refused?: { error: unknown }
 }
 const EDITS = Symbol.for('@apackdev/state/answer-edits/v1')
 const shared = globalThis as { [EDITS]?: WeakMap<object, Pending> }
@@ -29,6 +30,13 @@ export function withEdits(key: object, raw: unknown, settle: Settle): unknown {
   return raw
 }
 
+// The door's scope wrapper has already returned when a draft calls tell or
+// forward. Keep its first failed name lookup on the live invocation instead.
+export function refusedName(key: object, error: unknown): void {
+  const call = edits.get(key)
+  if (call) call.refused ??= { error }
+}
+
 export interface Result {
   value: unknown
   refusal?: Refusal
@@ -37,14 +45,30 @@ export interface Result {
 const ANSWERED = Symbol.for('@apackdev/state/answered')
 const PREPARED = Symbol.for('@apackdev/state/prepared')
 
-function read(source: object, keys: PropertyKey[], key: PropertyKey): unknown {
-  const d = keys.includes(key) && Object.getOwnPropertyDescriptor(source, key)
+function read(source: object, keys: PropertyKey[] | undefined, key: PropertyKey): unknown {
+  const d = (!keys || keys.includes(key)) && Object.getOwnPropertyDescriptor(source, key)
   if (!d || !('value' in d)) throw new CaptureError('a result must give ' + String(key) + ' as an own value')
   return d.value
 }
 
+// A stored helper still means a control at the result root. Owned snapshots
+// need only direct lookups. For outside values use the keys already observed.
+function control(value: object, keys?: PropertyKey[]): Result | undefined {
+  const a = keys ? keys.includes(ANSWERED) : Object.hasOwn(value, ANSWERED)
+  const p = keys ? keys.includes(PREPARED) : Object.hasOwn(value, PREPARED)
+  if (!a && !p) return
+  if ((a && p) || read(value, keys, a ? ANSWERED : PREPARED) !== true)
+    throw new CaptureError('a result must have exactly one valid control tag')
+  if (keys?.includes('then') && typeof read(value, keys, 'then') === 'function')
+    throw new CaptureError('a handler is synchronous')
+  const payload = read(value, keys, a ? 'answer' : 'input')
+  const next = read(value, keys, 'next') as Next | undefined
+  return { value: a ? answered(payload, next) : prepared(payload, next) }
+}
+
 function inspect(history: History, value: unknown, field: string, inner = false): Result {
-  if (typeof value !== 'object' || value === null || history.has(value)) return { value }
+  if (typeof value !== 'object' || value === null) return { value }
+  if (history.has(value)) return inner || Array.isArray(value) ? { value } : (control(value) ?? { value })
   if (isBuiltRefusal(value)) return { value, refusal: value }
   if (!inner && (isAnswered(value) || isPrepared(value))) return { value }
   let proto: object | null
@@ -59,15 +83,8 @@ function inspect(history: History, value: unknown, field: string, inner = false)
       if (markedRefusal(value, proto)) return { value, refusal: value }
     } else if (!inner && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
       keys = Reflect.ownKeys(value)
-      const a = keys.includes(ANSWERED)
-      const p = keys.includes(PREPARED)
-      if (a || p) {
-        if ((a && p) || read(value, keys, a ? ANSWERED : PREPARED) !== true)
-          throw new CaptureError('a result must have exactly one valid control tag')
-        const payload = read(value, keys, a ? 'answer' : 'input')
-        const next = read(value, keys, 'next') as Next | undefined
-        return { value: a ? answered(payload, next) : prepared(payload, next) }
-      }
+      const tagged = control(value, keys)
+      if (tagged) return tagged
     }
     return {
       value,
@@ -105,12 +122,19 @@ export function resultOf(
   if (!isAnswered(value) && !isPrepared(value)) return result
   if (call.settle && value.next !== undefined) {
     const next = call.settle(value.next, (edit) => {
+      edits.set(key, call)
       active(true)
+      let changed: unknown
       try {
-        return edit()
+        changed = edit()
+      } catch (error) {
+        call.refused ??= { error }
       } finally {
+        edits.delete(key)
         active(false)
       }
+      if (call.refused) throw call.refused.error
+      return changed
     })
     result.value = isAnswered(value) ? answered(value.answer, next) : prepared(value.input, next)
   }

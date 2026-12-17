@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { state, answered, prepared, system } from '../../package/index.ts'
+import { state, answered, prepared, defineNet, system } from '../../package/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
 import { manualClock } from '../../package/testing.ts'
@@ -72,6 +72,129 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
         [7, 1],
         [12, 2],
       ])
+    })
+
+  for (const phase of ['ONE', 'PREPARE', 'DONE'])
+    check('a draft cannot catch a refused name and commit / ' + phase, async (create) => {
+      const defects = []
+      let started = 0
+      let rethrow = false
+      const sys = create({ onDefect: (d) => defects.push(d.message) })
+      const define = defineNet({
+        resolve(name) {
+          if (name === 'first' || name === 'second') throw Error('missing ' + name)
+          return name
+        },
+      }).state()
+      const change = ({ tell }) => ({
+        data(d) {
+          d.n++
+          for (const name of ['first', 'second']) {
+            try {
+              tell(name, { type: 'X' })
+            } catch (error) {
+              // The first failure counts even when the second escapes.
+              if (rethrow && name === 'second') throw error
+            }
+          }
+        },
+      })
+      const h = sys.start(
+        's',
+        define({
+          data: { n: 0 },
+          answers: (answer) => ({
+            ONE: (_, ctx) => answered(7, change(ctx)),
+            PREPARE: answer({ prepare: (_, ctx) => prepared(7, change(ctx)), work: () => ++started }),
+            DONE: answer({ work: () => 7, done: (o, ctx) => answered(o.value, change(ctx)) }),
+          }),
+        }),
+      )
+      for (rethrow of [false, true]) {
+        const result = await sys.ask(h, phase)
+        assert.deepEqual([result.failure?.kind, sys.read(h).data.n, started, defects.length], ['failed', 0, 0, 1])
+        assert.match(defects.pop(), /missing first/)
+      }
+    })
+
+  check('captured controls returned from arguments, work and stored data', async (create) => {
+    const sys = create()
+    const saved = () => answered(7, { data: { n: 1 } })
+    const plan = () => prepared(12, { data: { n: 2 } })
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0, saved: saved(), plan: plan() },
+        answers: (answer) => ({
+          ARG: (args) => args,
+          PREPARE_ARG: answer({ prepare: (args) => args, work: (n) => n }),
+          WORK: answer({ work: saved, done: (o) => o.value }),
+          PREPARE_DATA: answer({ prepare: (_, { data }) => data.plan, work: (n) => n }),
+          DATA: (_, { data }) => data.saved,
+          PAYLOAD: (_, { data }) => answered(data.plan),
+        }),
+      }),
+    )
+    const { saved: held, plan: input } = sys.read(h).data
+    const results = []
+    const visits = await countVisits(new Set([held, input]), async () => {
+      for (const [name, args] of [['ARG', saved()], ['PREPARE_ARG', plan()], ['WORK'], ['PREPARE_DATA'], ['DATA']]) {
+        const result = await sys.ask(h, name, args)
+        results.push([result.value, sys.read(h).data.n])
+      }
+      assert.equal((await sys.ask(h, 'PAYLOAD')).value, input)
+    })
+    assert.deepEqual(results, [
+      [7, 1],
+      [12, 2],
+      [7, 1],
+      [12, 2],
+      [7, 1],
+    ])
+    assert.equal(visits, 0, 'decoding owned controls must not enumerate the result')
+  })
+
+  for (const then of ['method', 'getter', 'data'])
+    check('then on a tagged control / ' + then, async (create) => {
+      const sys = create({ onDefect() {} })
+      let reads = 0,
+        edits = 0,
+        starts = 0
+      const change = {
+        data(d) {
+          edits++
+          d.n++
+        },
+      }
+      const wrap = (control) =>
+        Object.defineProperty(
+          { ...control },
+          // oxlint-disable-next-line unicorn/no-thenable -- exercise tagged synchronous results
+          'then',
+          then === 'getter'
+            ? {
+                get() {
+                  reads++
+                },
+              }
+            : { value: then === 'method' ? () => reads++ : 42 },
+        )
+      const h = sys.start(
+        's',
+        state()({
+          data: { n: 0 },
+          answers: (answer) => ({
+            ONE: () => wrap(answered(7, change)),
+            PREPARE: answer({ prepare: () => wrap(prepared(7, change)), work: () => ++starts }),
+            DONE: answer({ work: () => 7, done: (o) => wrap(answered(o.value, change)) }),
+          }),
+        }),
+      )
+      const replies = []
+      for (const k of ['ONE', 'PREPARE', 'DONE']) replies.push((await sys.ask(h, k)).ok)
+      const good = then === 'data'
+      assert.deepEqual(replies, [good, good, good])
+      assert.deepEqual([reads, edits, starts, sys.read(h).data.n], good ? [0, 3, 1, 3] : [0, 0, 0, 0])
     })
 
   check('refusal through transparent wrapper', async (create) => {
