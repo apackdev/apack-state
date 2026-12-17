@@ -653,11 +653,21 @@ export const copyNames = (value: unknown, what: string): readonly string[] | und
 
 // Executable declarations can be recursive and contain functions. Detach all of their plain
 // containers together so an extra route to a default can never freeze or retain its source.
-// Validate the data-only positions on the detached graph below.
+// Only a state's own data enters a plain-data graph. A handler, answer or child
+// can itself be named "data". Follow nested definitions through states and starts.
+type Position = 'state' | 'states' | 'starts' | 'start' | 'declaration' | 'data'
+function positionOf(parent: Position, key: PropertyKey): Position {
+  if (parent === 'states' || (parent === 'start' && key === 'state')) return 'state'
+  if (parent === 'starts') return 'start'
+  if (parent === 'state' && (key === 'states' || key === 'starts' || key === 'data')) return key
+  return 'declaration'
+}
+
 interface Declaration extends PlainFrame {
-  readonly data: boolean
+  readonly position: Position
   readonly copy: Record<PropertyKey, unknown>
   readonly fields?: (PropertyDescriptor | undefined)[]
+  also?: Set<Position>
   finished?: boolean
   length?: number
 }
@@ -680,18 +690,30 @@ function detach<D extends Def>(def: D): D {
     if (path.startsWith('data.')) return "the definition's data at " + path.slice(5)
     return path ? 'the definition at ' + path : 'the definition'
   }
-  function visit(value: unknown, data = false): unknown {
+  function visit(value: unknown, position: Position): unknown {
+    const data = position === 'data'
     if (data && typeof value === 'function') throw new TypeError(location() + ' is not plain data (function)')
     if (typeof value !== 'object' || value === null || defined(value) || detachedDefaults.has(value)) return value
     if (data && activeData.has(value)) throw new TypeError(location() + ' holds itself, so it is not plain data')
     const prior = copies.get(value)
     if (prior) {
-      const table = data ? declarations.get(value) : undefined
-      if (table) {
+      const table = declarations.get(value)
+      if (table && data) {
         if (!table.finished) throw new TypeError(location() + ' holds itself, so it is not plain data')
         declarations.delete(value)
         activeData.add(value)
-        stack.push({ ...table, next: 0, data: true })
+        stack.push({ ...table, next: 0, position })
+      } else if (
+        table?.finished &&
+        position !== 'declaration' &&
+        table.position !== position &&
+        !table.also?.has(position)
+      ) {
+        // An alias can precede its use as a state. Replay the saved fields once
+        // per distinct position, without asking the source for a second read.
+        table.also ??= new Set()
+        table.also.add(position)
+        stack.push({ ...table, next: 0, position })
       }
       return prior
     }
@@ -720,15 +742,15 @@ function detach<D extends Def>(def: D): D {
       array,
       keys,
       next: 0,
-      data: data || array,
-      ...(data || array ? {} : { fields: [] }),
+      position,
+      ...(data ? {} : { fields: [] }),
     }
-    if (frame.data) activeData.add(value)
+    if (data) activeData.add(value)
     else declarations.set(value, frame)
     stack.push(frame)
     return copy
   }
-  const result = visit(def) as D
+  const result = visit(def, 'state') as D
   while (stack.length) {
     const frame = stack[stack.length - 1]!
     if (frame.next === frame.keys.length) {
@@ -739,7 +761,7 @@ function detach<D extends Def>(def: D): D {
           throw new TypeError(location() + ' has an array length that does not cover its own indices')
         frame.copy['length'] = frame.length
       }
-      if (frame.data) {
+      if (frame.position === 'data') {
         activeData.delete(frame.value)
         Object.freeze(frame.copy)
       } else frame.finished = true
@@ -747,7 +769,7 @@ function detach<D extends Def>(def: D): D {
     }
     const key = frame.keys[frame.next++]!
     let held: PropertyDescriptor | undefined
-    if (frame.data && frame.fields) held = frame.fields[frame.next - 1]
+    if (frame.fields && frame.next <= frame.fields.length) held = frame.fields[frame.next - 1]
     else {
       try {
         held = Reflect.getOwnPropertyDescriptor(frame.value, key)
@@ -758,21 +780,23 @@ function detach<D extends Def>(def: D): D {
     }
     if (!held) continue
     if (!('value' in held)) throw new TypeError(location() + ' reads ' + String(key) + ' through a getter')
-    if (!frame.data) {
-      if (held.enumerable && typeof key === 'string') visit(held.value, key === 'data')
-      continue
-    }
     if (frame.array && key === 'length') {
       const length: unknown = held.value
       if (typeof length === 'number' && Object.is(length >>> 0, length) && !held.enumerable) frame.length = length
-    } else {
+    } else if (frame.position === 'data' || frame.array) {
+      // Materialize array indices now so the length check sees them, including
+      // on a malformed declaration array the kernel will diagnose at startup.
       Object.defineProperty(frame.copy, key, {
-        value: visit(held.value, true),
+        value: visit(held.value, frame.position === 'data' ? 'data' : positionOf(frame.position, key)),
         enumerable: !!held.enumerable,
       })
-    }
+    } else if (held.enumerable && typeof key === 'string') visit(held.value, positionOf(frame.position, key))
   }
   for (const frame of declarations.values()) {
+    if (frame.array) {
+      Object.freeze(frame.copy)
+      continue
+    }
     for (const [i, key] of frame.keys.entries()) {
       const held = frame.fields![i]
       if (held?.enumerable && typeof key === 'string')
