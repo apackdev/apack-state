@@ -1412,7 +1412,7 @@ export const data: readonly Case[] = [
           },
         )
 
-      const makeGivenThrowsAfterFreeze = (atCall: number) => {
+      const makeGivenThrowsAt = (atCall: number) => {
         let protoReads = 0
         return new Proxy(
           { n: 1 },
@@ -1577,16 +1577,15 @@ export const data: readonly Case[] = [
       // Only the first prototype read can refuse a given value.
       const startOut = b.step({
         kind: 'start',
-
         ref: 'bad-given',
         state,
-        given: makeGivenThrowsAfterFreeze(4) as never,
+        given: makeGivenThrowsAt(4) as never,
       })
       equal(of(startOut, 'defect'), [], 'no fourth prototype read')
       equal(b.read('bad-given')?.data['n'], 1, 'the accepted value starts the state')
       b.stop('bad-given')
       ok(
-        only(b.start('invalid-given', state, makeGivenThrowsAfterFreeze(1)), 'defect').message.includes(
+        only(b.start('invalid-given', state, makeGivenThrowsAt(1)), 'defect').message.includes(
           'an input was not taken',
         ),
         'the first prototype read is required',
@@ -1596,10 +1595,10 @@ export const data: readonly Case[] = [
         kind: 'start',
         ref: 'ok-given-5',
         state,
-        given: makeGivenThrowsAfterFreeze(5) as never,
+        given: makeGivenThrowsAt(5) as never,
       })
       equal(of(startFifthOut, 'defect'), [], 'start does not re-check table(give) outside try after step checked it')
-      equal(b.read('ok-given-5')?.data['n'], 1, 'state starts cleanly when given passes freeze and table check')
+      equal(b.read('ok-given-5')?.data['n'], 1, 'the detached table starts the state')
       b.stop('ok-given-5')
 
       // 5. progress updates Array Proxy throwing on entries/iterator and on index read
@@ -1939,7 +1938,7 @@ export const data: readonly Case[] = [
         )
       }
 
-      // 11c. R2-2: late getOwnPropertyDescriptor('value') throw on { ok: true, value } refuses with defect instead of silently turning value into undefined
+      // 11c. A successful outcome requires only one value descriptor read.
       {
         let valueDescReads = 0
         const lateValueOutcome = new Proxy(
@@ -2427,7 +2426,7 @@ export const data: readonly Case[] = [
         }
       }
 
-      // 23. R4-3 (C-1): define() refuses Proxies throwing on getOwnPropertyDescriptor and 2nd getPrototypeOf (readThrough) with TypeError
+      // 23. A throwing initial descriptor or prototype is refused, with no second check.
       {
         const descProxy = new Proxy(
           { x: 1 },

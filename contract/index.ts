@@ -657,11 +657,20 @@ export const copyNames = (value: unknown, what: string): readonly string[] | und
 interface Declaration extends PlainFrame {
   readonly data: boolean
   readonly copy: Record<PropertyKey, unknown>
+  readonly fields?: (PropertyDescriptor | undefined)[]
+  finished?: boolean
   length?: number
 }
 
+// The typed door validates the written definition, the builders' declarations and the
+// wrapped handlers in sequence. Each can use exactly the same detached defaults.
+const detachedDefaults = new WeakSet<object>()
+
 function detach<D extends Def>(def: D): D {
   const copies = new Map<object, object>()
+  // A table may appear under a declaration before it appears as a default. Save its
+  // descriptors until we know whether the hidden and symbol keys belong to data too.
+  const declarations = new Map<object, Declaration>()
   const stack: Declaration[] = []
   function location(): string {
     const path = pathOf(stack)
@@ -671,16 +680,25 @@ function detach<D extends Def>(def: D): D {
     return path ? 'the definition at ' + path : 'the definition'
   }
   function visit(value: unknown, data = false): unknown {
-    if (typeof value !== 'object' || value === null || defined(value)) return value
+    if (typeof value !== 'object' || value === null || defined(value) || detachedDefaults.has(value)) return value
     const prior = copies.get(value)
-    if (prior) return prior
+    if (prior) {
+      const table = data ? declarations.get(value) : undefined
+      if (table) {
+        if (!table.finished) throw new TypeError(location() + ' holds itself, so it is not plain data')
+        declarations.delete(value)
+        stack.push({ ...table, next: 0, data: true })
+      }
+      return prior
+    }
     let proto: object | null
+    let array: boolean
     try {
       proto = Object.getPrototypeOf(value)
+      array = Array.isArray(value)
     } catch {
       throw new TypeError(location() + ' is not plain data (non-plain object)')
     }
-    const array = Array.isArray(value)
     if (ArrayBuffer.isView(value) || (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null))
       throw new TypeError(location() + ' is not plain data (' + kindOf(value, proto) + ')')
     const copy = array ? [] : Object.create(proto)
@@ -692,43 +710,68 @@ function detach<D extends Def>(def: D): D {
     } catch (error) {
       throw new TypeError(location() + ' could not be read: ' + errorText(error) + ', so it is not plain data')
     }
-    stack.push({ value, copy, array, keys, next: 0, data })
+    const frame: Declaration = {
+      value,
+      copy,
+      array,
+      keys,
+      next: 0,
+      data: data || array,
+      ...(data || array ? {} : { fields: [] }),
+    }
+    if (!frame.data) declarations.set(value, frame)
+    stack.push(frame)
     return copy
   }
   const result = visit(def) as D
   while (stack.length) {
     const frame = stack[stack.length - 1]!
     if (frame.next === frame.keys.length) {
+      stack.pop()
       if (frame.array) {
-        if (frame.length === undefined || (frame.copy['length'] as number) > frame.length)
-          throw new TypeError('invalid array length in a definition')
+        if (frame.length === undefined) throw new TypeError(location() + ' has an invalid array length')
+        if ((frame.copy['length'] as number) > frame.length)
+          throw new TypeError(location() + ' has an array length that does not cover its own indices')
         frame.copy['length'] = frame.length
       }
-      Object.freeze(frame.copy)
-      stack.pop()
+      if (frame.data) Object.freeze(frame.copy)
+      else frame.finished = true
       continue
     }
     const key = frame.keys[frame.next++]!
     let held: PropertyDescriptor | undefined
-    try {
-      held = Reflect.getOwnPropertyDescriptor(frame.value, key)
-    } catch (error) {
-      throw new TypeError(location() + ' could not be read: ' + errorText(error) + ', so it is not plain data')
+    if (frame.data && frame.fields) held = frame.fields[frame.next - 1]
+    else {
+      try {
+        held = Reflect.getOwnPropertyDescriptor(frame.value, key)
+      } catch (error) {
+        throw new TypeError(location() + ' could not be read: ' + errorText(error) + ', so it is not plain data')
+      }
+      frame.fields?.push(held)
     }
     if (!held) continue
     if (!('value' in held)) throw new TypeError(location() + ' reads ' + String(key) + ' through a getter')
-    if (!frame.data && !frame.array && (!held.enumerable || typeof key !== 'string')) continue
+    if (!frame.data) {
+      if (held.enumerable && typeof key === 'string') visit(held.value, key === 'data')
+      continue
+    }
     if (frame.array && key === 'length') {
       const length: unknown = held.value
-      if (typeof length !== 'number' || length >>> 0 !== length || held.enumerable)
-        throw new TypeError(location() + ' is not an array length')
-      frame.length = length
+      if (typeof length === 'number' && Object.is(length >>> 0, length) && !held.enumerable) frame.length = length
     } else {
       Object.defineProperty(frame.copy, key, {
-        value: visit(held.value, frame.data || key === 'data'),
+        value: visit(held.value, true),
         enumerable: !!held.enumerable,
       })
     }
+  }
+  for (const frame of declarations.values()) {
+    for (const [i, key] of frame.keys.entries()) {
+      const held = frame.fields![i]
+      if (held?.enumerable && typeof key === 'string')
+        Object.defineProperty(frame.copy, key, { value: copies.get(held.value) ?? held.value, enumerable: true })
+    }
+    Object.freeze(frame.copy)
   }
   return result
 }
@@ -738,6 +781,7 @@ const checkPlainData = (value: unknown, what: string, names = false): void => {
   if (typeof value === 'function') throw new TypeError(what + ' is not plain data (function)')
   if (typeof value !== 'object' || value === null) return
   if (Array.isArray(value) && names) readNames(value, what)
+  if (detachedDefaults.has(value)) return
   const active = new Set<object>([value])
   const done = new Set<object>()
   const open: PlainFrame[] = [{ value, array: Array.isArray(value), keys: Reflect.ownKeys(value), next: 0 }]
@@ -756,6 +800,7 @@ const checkPlainData = (value: unknown, what: string, names = false): void => {
     active.add(child)
     open.push({ value: child, array: Array.isArray(child), keys: Reflect.ownKeys(child), next: 0 })
   }
+  detachedDefaults.add(value)
 }
 
 /** The tables of a definition whose entries are tables themselves. */

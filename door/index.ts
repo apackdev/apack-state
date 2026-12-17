@@ -2534,6 +2534,10 @@ const plain = (typed: Table, along: readonly string[] = []): Def => {
   return def as Def
 }
 
+// Inspect the author's definition before looking up a builder or spreading any fields.
+// The builders can then add declarations, which forms validates before wrapping them.
+const builtForms = (source: Table): Def => forms(plain(define(source as Def) as Table))
+
 /**
  * The same definition, with each handler wrapped once by `scoped` (receiving its scope index `at`), each work made by
  * `worked`, and each follow by `followed`.
@@ -2609,7 +2613,7 @@ export const state =
       ArgsDeclared<S, A, never, D> &
       EnteredUndoesNothing<D>,
   ): State<S, E, A, ArgsRefused<S, A, never, DefinedStarts<D>>> =>
-    define(handedOn(forms(plain(def as Table)), undefined, NO_PEERS)) as State<
+    define(handedOn(builtForms(def as Table), undefined, NO_PEERS)) as State<
       S,
       E,
       A,
@@ -2828,7 +2832,7 @@ const buildInNet = <N extends Net>(
     peers: resolvedPeers,
     resolve,
     build: (def: Table) => {
-      const made = forms(plain(def))
+      const made = builtForms(def)
       const built = define(handedOn(made, resolve, peerSet))
       peersListed.set(built, resolvedPeers)
       return built

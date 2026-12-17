@@ -202,6 +202,7 @@ export const handlers: readonly Case[] = [
         'a Map': new Map(),
         'a Set': new Set(),
         'a promise': Promise.resolve({ at: 'b' }),
+        'a change with an inherited then method': Object.assign(Object.create(then(() => {})), { at: 'b', data: {} }),
         'a key that is neither at nor data': { at: 'b', to: 'b' },
         'a path that is not text': { at: 7 },
         'data that is a list': { data: [] },
@@ -250,7 +251,9 @@ export const handlers: readonly Case[] = [
       class Move {
         readonly at = 'b'
       }
-      for (const change of [new Move(), Object.create({ at: 'b' }) as Next]) {
+      let inherited: Next = { at: 'b' }
+      for (let n = 0; n < 40; n++) inherited = Object.create(inherited) as Next
+      for (const change of [new Move(), Object.create({ at: 'b' }) as Next, inherited]) {
         const other = bench(kernel)
         other.start('page', define({ initial: 'a', states: { a: {}, b: {} }, on: { GO: () => change } }))
         other.event('page', 'GO')

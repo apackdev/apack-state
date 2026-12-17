@@ -8,32 +8,140 @@ const carrying = (type: string, item: unknown): AnyEvent => Object.assign({ type
 const itemOf = (event: AnyEvent): unknown => (event as AnyEvent & { item: unknown }).item
 
 export const owned: readonly Case[] = [
+  // holds: data.definition-frozen
+  {
+    name: 'a default with an impossible array length names the array, regardless of descriptor order',
+    run: () => {
+      for (const length of [0, -0]) {
+        const rows = new Proxy(Object.is(length, -0) ? [] : [1], {
+          ownKeys: (target) => Reflect.ownKeys(target).reverse(),
+          getOwnPropertyDescriptor(target, key) {
+            const descriptor = Reflect.getOwnPropertyDescriptor(target, key)
+            if (key === 'length' && descriptor) descriptor.value = length
+            return descriptor
+          },
+        })
+        let problem: unknown
+        try {
+          define({ data: { doc: { rows } } })
+        } catch (error) {
+          problem = error
+        }
+        ok(
+          problem instanceof TypeError &&
+            problem.message.includes('at doc.rows ') &&
+            problem.message.includes('array length'),
+          'the shape of doc.rows is impossible',
+        )
+      }
+    },
+  },
+  // holds: data.definition-frozen
+  {
+    name: 'a default shared with an earlier declaration preserves every data key without rereading the source',
+    run: (kernel) => {
+      const key = Symbol('metadata')
+      for (const first of [true, false]) {
+        const source = { v: 1 }
+        const child = Object.defineProperty({ ms: 1, [key]: source }, 'hidden', { value: source })
+        Object.assign(child, { first: 'after' })
+        let reads = 0
+        const item = {
+          nested: new Proxy(child, {
+            getOwnPropertyDescriptor(target, k) {
+              reads++
+              return Reflect.getOwnPropertyDescriptor(target, k)
+            },
+          }),
+        }
+        const loads = { tick: { every: item.nested, work: () => {}, done: () => {} } }
+        const data = { item }
+        const def = define(first ? { loads, data } : { data, loads })
+        ok(def.loads.tick.every === def.data.item.nested, 'the two paths share one copy')
+        equal(reads, 4, 'each own descriptor read once')
+        source.v = 3
+        const b = bench(kernel)
+        b.start('s', def)
+        const stored = b.read('s')?.data['item'] as typeof item
+        for (const snapshot of [def.data.item.nested, stored.nested]) {
+          equal(Reflect.ownKeys(snapshot), ['ms', 'hidden', 'first', key], 'all keys in order')
+          const hidden = Object.getOwnPropertyDescriptor(snapshot, 'hidden')
+          ok(
+            hidden?.value === snapshot[key] &&
+              !hidden?.enumerable &&
+              snapshot[key].v === 1 &&
+              Object.isFrozen(snapshot[key]),
+            'the two keys share a detached value',
+          )
+        }
+      }
+    },
+  },
+  // holds: data.owned
+  {
+    name: 'source reuse requires the observed keys in order, descriptors, array holes and exact primitive values',
+    run: (kernel) => {
+      const b = bench(kernel)
+      b.start(
+        's',
+        define({
+          data: { item: null },
+          on: { PUT: (event) => ({ data: { item: itemOf(event) } }) },
+        }),
+      )
+      const put = (source: object) => {
+        equal(of(b.event('s', carrying('PUT', source)), 'defect'), [], 'plain data')
+        return b.read('s')?.data['item']
+      }
+      const source: { n?: number; v: number } = { n: NaN, v: 0 }
+      const original = put(source)
+      ok(put(source) === original, 'NaN is unchanged')
+      source.v = -0
+      const signed = put(source)
+      ok(signed !== original, 'signed zero changed')
+      delete source.n
+      source.n = NaN
+      const ordered = put(source)
+      ok(ordered !== signed, 'key order changed')
+      Object.defineProperty(source, 'n', { enumerable: false })
+      const hidden = put(source)
+      ok(hidden !== ordered && put(source) === hidden, 'enumerability changed')
+      const rows: unknown[] = [undefined]
+      const explicit = put(rows)
+      delete rows[0]
+      const hole = put(rows)
+      ok(hole !== explicit && put(rows) === hole, 'an explicit undefined differs from a hole')
+    },
+  },
   // holds: data.owned
   {
     name: 'a bad change beside an answer, refusal or prepared input advances no source',
     run: (kernel) => {
-      const source={ child:{ n:1 } }
-      const bad={ data:{ item:new Map() }}
-      const b=bench(kernel)
-      b.start('s',define({
-        data:{item:source},
-        on:{ PUT:()=>({data:{item:source}}) },
-        answers:{
-          ANSWER:()=>answered(source,bad),
-          REFUSE:(_args,{refuse})=>answered(refuse('no','no',source),bad),
-          PLAN:{prepare:()=>prepared(source,bad), work:()=>{}, done:()=>{}}
-        },
-      }))
-      const original=b.read('s')?.data['item']
-      for (const name of ['ANSWER','REFUSE','PLAN']) {
-        source.child.n=2
-        const out=b.ask('s',name,'me')
-        ok(only(out,'defect').message.includes('data.item'),name)
-        equal(only(out,'answer').outcome.ok,false,name)
-        equal(of(out,'launch').length,0,name)
-        source.child.n=1
-        b.event('s','PUT')
-        ok(b.read('s')?.data['item']===original,name)
+      const source = { child: { n: 1 } }
+      const bad = { data: { item: new Map() } }
+      const b = bench(kernel)
+      b.start(
+        's',
+        define({
+          data: { item: source },
+          on: { PUT: () => ({ data: { item: source } }) },
+          answers: {
+            ANSWER: () => answered(source, bad),
+            REFUSE: (_args, { refuse }) => answered(refuse('no', 'no', source), bad),
+            PLAN: { prepare: () => prepared(source, bad), work: () => {}, done: () => {} },
+          },
+        }),
+      )
+      const original = b.read('s')?.data['item']
+      for (const name of ['ANSWER', 'REFUSE', 'PLAN']) {
+        source.child.n = 2
+        const out = b.ask('s', name, 'me')
+        ok(only(out, 'defect').message.includes('data.item'), name)
+        equal(only(out, 'answer').outcome.ok, false, name)
+        equal(of(out, 'launch').length, 0, name)
+        source.child.n = 1
+        b.event('s', 'PUT')
+        ok(b.read('s')?.data['item'] === original, name)
       }
     },
   },
@@ -41,21 +149,28 @@ export const owned: readonly Case[] = [
   {
     name: 'includes acknowledges only the selected failure even when the other failure has identical text',
     run: (kernel) => {
-      const first={ message:'lost' }
-      const second={ message:'lost' }
-      const b=bench(kernel)
-      b.start('s',define({
-        data:{failures:[first,second]},
-        on:{
-          ACK:(event,{ data })=>({
-            data:{ failures:(data['failures'] as unknown[]).filter(failure=>!(itemOf(event) as unknown[]).includes(failure)) }
-          }),
-        },
-      }))
-      const failures=()=>b.read('s')?.data['failures'] as unknown[]
-      const other=failures()[1]
-      b.event('s',carrying('ACK',[first]))
-      ok(failures().length===1&&failures()[0]===other,'only the second failure remains')
+      const first = { message: 'lost' }
+      const second = { message: 'lost' }
+      const b = bench(kernel)
+      b.start(
+        's',
+        define({
+          data: { failures: [first, second] },
+          on: {
+            ACK: (event, { data }) => ({
+              data: {
+                failures: (data['failures'] as unknown[]).filter(
+                  (failure) => !(itemOf(event) as unknown[]).includes(failure),
+                ),
+              },
+            }),
+          },
+        }),
+      )
+      const failures = () => b.read('s')?.data['failures'] as unknown[]
+      const other = failures()[1]
+      b.event('s', carrying('ACK', [first]))
+      ok(failures().length === 1 && failures()[0] === other, 'only the second failure remains')
     },
   },
   // holds: data.owned

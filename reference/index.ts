@@ -1315,24 +1315,31 @@ const unpack = (next: Next): { at: unknown; data: unknown } => {
   if (proto === Inspected.prototype && Inspected.known(next)) return next
   let at: PropertyDescriptor | undefined
   let data: PropertyDescriptor | undefined
+  let then: PropertyDescriptor | undefined
   for (const key of Reflect.ownKeys(next)) {
     const field = Object.getOwnPropertyDescriptor(next, key)
     if (field === undefined) continue
     if (key === 'at') at = field
     else if (key === 'data') data = field
-    else if (key === 'then' && typeof field.value === 'function') throw new Refused(invalid)
-    else if (typeof key === 'string' && field.enumerable) throw new Refused(`a change has no ${key}`)
+    else if (key === 'then') {
+      then = field
+      if (field.enumerable) throw new Refused(invalid)
+    } else if (typeof key === 'string' && field.enumerable) throw new Refused(`a change has no ${key}`)
   }
   if (proto !== null && proto !== Object.prototype) {
     let base: object | null = proto
-    for (let depth = 0; base !== null && base !== Object.prototype && (!at || !data); depth++) {
-      if (depth === 32) throw new Refused(invalid)
+    const seen = new Set<object>([next])
+    while (base !== null && base !== Object.prototype && (!at || !data || !then)) {
+      if (seen.has(base)) throw new Refused(invalid)
+      seen.add(base)
+      then ??= Object.getOwnPropertyDescriptor(base, 'then')
       at ??= Object.getOwnPropertyDescriptor(base, 'at')
       data ??= Object.getOwnPropertyDescriptor(base, 'data')
       base = Object.getPrototypeOf(base)
     }
     if (!at && !data) throw new Refused(invalid)
   }
+  if (then && (!('value' in then) || typeof then.value === 'function')) throw new Refused(invalid)
   if ((at && !('value' in at)) || (data && !('value' in data))) throw new Refused(invalid)
   return { at: at?.value, data: data?.value }
 }

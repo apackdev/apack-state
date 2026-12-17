@@ -41,6 +41,36 @@ class Opaque {
   }
 }
 
+test('typed definitions inspect data through its own descriptor, including nested and named states', () => {
+  const net = defineNet()
+  for (const build of [state(), net.define('root')()]) {
+    for (const wrap of [(s) => s, (s) => ({ initial: 'active', states: { active: s } })]) {
+      let reads = 0
+      const inner = {
+        get data() {
+          reads++
+          return { item: 1 }
+        },
+      }
+      throws(() => build(wrap(inner)), { name: 'TypeError', message: /getter/ })
+      equal(reads, 0)
+      const def = build(
+        wrap(
+          new Proxy(
+            { data: { item: 1 } },
+            {
+              get() {
+                throw new Error('ordinary property read')
+              },
+            },
+          ),
+        ),
+      )
+      equal((def.states?.active ?? def).data.item, 1)
+    }
+  }
+})
+
 test('from reports a declaration error when an array trap throws', () => {
   const build = (from) =>
     state()({
