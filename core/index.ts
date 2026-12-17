@@ -68,7 +68,7 @@ import {
   type Owned,
   type OwnedValue,
 } from '../contract/ownership.ts'
-import { resultOf, payloadOf, type Result, type FinishResult } from '../contract/result.ts'
+import { resultOf, payloadOf, rollback, type Result, type FinishResult } from '../contract/result.ts'
 import { Change as Inspected, draftsOf } from '../contract/change.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
@@ -1811,12 +1811,11 @@ function within<T>(
     }),
   })
   try {
-    const made = body(scope, answering, (raw, field) => {
+    const made = body(scope, answering, (run, field) => {
       // Reading the result cannot use a saved scope. Only the declared edit
       // beside a tagged answer or preparation is still handler code.
-      live = false
-      return resultOf(w.history, raw, field, () => {
-        live = true
+      return resultOf(w.history, scope.raise, run, field, (active) => {
+        live = active
       })
     })
     if (broke !== undefined) throw broke.error
@@ -1885,7 +1884,7 @@ const handle = (
   w: Working,
   record: Omit<Handled, 'outcome'>,
   body: () => void,
-  failed?: (error: unknown) => void,
+  failed?: (error: unknown, declared?: Refusal) => void,
 ): void => {
   w.count++
   const outer = { doing: w.doing, moved: w.moved, setupMoves: w.setupMoves, setupMoving: w.setupMoving }
@@ -1909,7 +1908,7 @@ const run = (
   w: Working,
   record: Omit<Handled, 'outcome'>,
   body: () => void,
-  failed: ((error: unknown) => void) | undefined,
+  failed: ((error: unknown, declared?: Refusal) => void) | undefined,
 ): void => {
   const saved = {
     s: { ...w.s },
@@ -1969,9 +1968,10 @@ const run = (
     w.reloads.length = saved.reloads
     w.finished.length = saved.finished
     w.calling.length = saved.calling
-    const refused = isRefused(error) || isRefusal(error)
+    const declared = isRefusal(error) ? error : undefined
+    const refused = isRefused(error) || declared !== undefined
     w.handled.push({ ...record, outcome: refused ? 'refused' : 'threw' })
-    if (failed !== undefined) failed(error)
+    if (failed !== undefined) failed(error, declared)
     else reportFailure(w, record, error)
     return
   }
@@ -2033,10 +2033,10 @@ const refusalOutcome = (w: Working, r: Refusal, ref?: string, next?: Next): Outc
 }
 
 /** What an ask ends with when its handler failed: the refusal it threw, or `failed` and a defect. */
-const failedAsk = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown): Outcome => {
-  if (isRefusal(error)) {
+const failedAsk = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown, declared?: Refusal): Outcome => {
+  if (declared) {
     try {
-      return refusalOutcome(w, error)
+      return refusalOutcome(w, declared)
     } catch (refused) {
       error = refused
     }
@@ -2130,7 +2130,7 @@ const forwardTarget = (forwarded: Forwarded & Checked): ForwardTarget => {
  */
 const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcome | undefined => {
   const { value, refusal, adapter } = result
-  if (refusal) throw refusal
+  if (refusal) throw rollback(refusal)
   const payload = isAnswered(value) ? payloadOf(w.history, value.answer) : undefined
   if (payload?.refusal && isAnswered(value)) return refusalOutcome(w, payload.refusal, ref, value.next)
   const { value: answer, change } = isAnswered(value)
@@ -2271,7 +2271,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
             w,
             r.ref,
             depth,
-            (_scope, answering, finish) => finish(answerer(item.args, answering()), 'answer'),
+            (_scope, answering, finish) => finish(() => answerer(item.args, answering()), 'answer'),
             purpose,
           ),
           asked,
@@ -2285,7 +2285,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
           w,
           r.ref,
           depth,
-          (_scope, answering, finish) => finish(prepare(item.args, answering()), 'prepared'),
+          (_scope, answering, finish) => finish(() => prepare(item.args, answering()), 'prepared'),
           purpose,
         )
         const made = result.value
@@ -2310,8 +2310,8 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
       }
       launchAnswer(w, r.ref, asked, answerer.work, input, answerer, undefined)
     },
-    (error) => {
-      ended.outcome = failedAsk(w, record, error)
+    (error, declared) => {
+      ended.outcome = failedAsk(w, record, error, declared)
     },
   )
   if (ended.outcome !== undefined) answer(w, item.from, ended.outcome)
@@ -2440,13 +2440,13 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
           void (ended.outcome = conclude(
             w,
             r.ref,
-            within(w, r.ref, work.depth, (_scope, answering, finish) => finish(then(answering()), 'answer'), {
+            within(w, r.ref, work.depth, (_scope, answering, finish) => finish(() => then(answering()), 'answer'), {
               asked,
             }),
             asked,
           )),
-        (error) => {
-          ended.outcome = failedAsk(w, record, error)
+        (error, declared) => {
+          ended.outcome = failedAsk(w, record, error, declared)
         },
       )
     }

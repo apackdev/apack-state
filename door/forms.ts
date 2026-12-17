@@ -8,7 +8,7 @@
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
-import { withEdits } from '../contract/result.ts'
+import { withEdits, type Editing } from '../contract/result.ts'
 import { Change } from '../contract/change.ts'
 import { CaptureError } from '../contract/ownership.ts'
 import { edited } from './draft.ts'
@@ -197,7 +197,7 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
  * edited before it is left, so it is left out. What is no change with an edit is handed on as it is, for the kernel
  * to judge.
  */
-const settleNext = (gave: unknown, data: Data, root: Def): unknown => {
+const settleNext = (gave: unknown, data: Data, root: Def, editing?: Editing): unknown => {
   if (typeof gave !== 'object' || gave === null || Object.getPrototypeOf(gave) !== Object.prototype) return gave
   let target: unknown
   let destination: (() => unknown) | undefined
@@ -215,12 +215,11 @@ const settleNext = (gave: unknown, data: Data, root: Def): unknown => {
     else if (key === 'at') target = held.value
     else if (held.enumerable) throw new CaptureError('a change has no ' + key)
   }
-  if (destination) {
-    const give = typeof fields === 'function' ? edited(data, fields as (draft: unknown) => unknown) : fields
-    return Change.computed(gave, destination, give)
-  }
-  if (typeof fields !== 'function') return new Change(target, fields)
-  const changed = edited(data, fields as (draft: unknown) => unknown)
+  if (typeof fields !== 'function')
+    return destination ? Change.computed(gave, destination, fields) : new Change(target, fields)
+  const edit = fields as (draft: unknown) => unknown
+  const changed = edited(data, editing ? (draft) => editing(() => edit(draft)) : edit)
+  if (destination) return Change.computed(gave, destination, changed)
   if (typeof target !== 'string') return new Change(target, changed)
   const kept = fieldsAlong(root, target)
   // Keep the edit's fresh table and its draft resolver together through capture.
@@ -230,8 +229,12 @@ const settleNext = (gave: unknown, data: Data, root: Def): unknown => {
 
 const answerStep = (fn: unknown, root: Def): unknown => {
   if (typeof fn !== 'function') return fn
-  return (value: unknown, scope: { data: Data }) =>
-    withEdits((fn as Fn)(value, scope), (next) => settleNext(next, scope.data, root) as Next)
+  return (value: unknown, scope: { data: Data; raise: object }) =>
+    withEdits(
+      scope.raise,
+      (fn as Fn)(value, scope),
+      (next, editing) => settleNext(next, scope.data, root, editing) as Next,
+    )
 }
 
 /** A handler whose scope is the argument at `at`, whose change may be a draft's edit. */

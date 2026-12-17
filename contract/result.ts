@@ -8,25 +8,25 @@ import {
   isBuiltRefusal,
   markedRefusal,
   type Next,
-  type Refusal,
+  Refusal,
 } from './index.ts'
 import { CaptureError, failedRead, invalid, type Adapter, type History } from './ownership.ts'
 
+// Each handler invocation has its own raise function, preserved by typed scope
+// adapters. Keep the change normalizer on this call, never on returned data.
+export type Editing = (run: () => unknown) => unknown
+type Settle = (next: unknown, editing: Editing) => Next
 interface Pending {
-  raw: object
-  settle: (next: unknown) => Next
+  settle?: Settle
 }
 const EDITS = Symbol.for('@apackdev/state/answer-edits/v1')
 const shared = globalThis as { [EDITS]?: WeakMap<object, Pending> }
 const edits = (shared[EDITS] ??= new WeakMap<object, Pending>())
 
-// A one-call token passes through scope decorators. Never mark caller data or
-// use a handler's identity to infer which definition supplied the edit.
-export function withEdits(raw: unknown, settle: Pending['settle']): unknown {
-  if (typeof raw !== 'object' || raw === null) return raw
-  const token = {}
-  edits.set(token, { raw, settle })
-  return token
+export function withEdits(key: object, raw: unknown, settle: Settle): unknown {
+  const call = edits.get(key)
+  if (call) call.settle ??= settle
+  return raw
 }
 
 export interface Result {
@@ -82,20 +82,52 @@ function inspect(history: History, value: unknown, field: string, inner = false)
   }
 }
 
-export type FinishResult = (raw: unknown, field: 'answer' | 'prepared') => Result
+export type FinishResult = (run: () => unknown, field: 'answer' | 'prepared') => Result
 
-export function resultOf(history: History, raw: unknown, field: 'answer' | 'prepared', editing: () => void): Result {
-  const pending = typeof raw === 'object' && raw !== null ? edits.get(raw) : undefined
-  const result = inspect(history, pending?.raw ?? raw, field)
+export function resultOf(
+  history: History,
+  key: object,
+  run: () => unknown,
+  field: 'answer' | 'prepared',
+  active: (live: boolean) => void,
+): Result {
+  const call: Pending = {}
+  edits.set(key, call)
+  let raw: unknown
+  try {
+    raw = run()
+  } finally {
+    edits.delete(key)
+    active(false)
+  }
+  const result = inspect(history, raw, field)
   const { value } = result
   if (!isAnswered(value) && !isPrepared(value)) return result
-  const settle = pending?.settle
-  if (settle && value.next !== undefined) {
-    editing()
-    const next = settle(value.next)
+  if (call.settle && value.next !== undefined) {
+    const next = call.settle(value.next, (edit) => {
+      active(true)
+      try {
+        return edit()
+      } finally {
+        active(false)
+      }
+    })
     result.value = isAnswered(value) ? answered(value.answer, next) : prepared(value.input, next)
   }
   return result
+}
+
+// A returned refusal rolls back by throwing. Preserve the observed tag for the
+// catch path without permanently branding a caller's proxy or invoking a getter.
+export function rollback(refusal: Refusal): Refusal {
+  if (isBuiltRefusal(refusal)) return refusal
+  const copy = new Refusal('', '')
+  for (const name of ['kind', 'message', 'data']) {
+    const field = Object.getOwnPropertyDescriptor(refusal, name)
+    if (field) Object.defineProperty(copy, name, field)
+    else Reflect.deleteProperty(copy, name)
+  }
+  return copy
 }
 
 // Inside answered(), only a refusal is special. Otherwise the answer is data.

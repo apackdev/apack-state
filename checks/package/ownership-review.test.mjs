@@ -190,6 +190,80 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
     assert.equal(sys.read(h).data.n, 1)
   })
 
+  check('reusing a definition keeps ordinary answers and applies an edit once', async (create) => {
+    const sys = create()
+    const first = state()({
+      data: { n: 0 },
+      answers: {
+        A: () => ({ a: 1 }),
+        B: () =>
+          answered(7, {
+            data: (d) => {
+              d.n++
+            },
+          }),
+      },
+    })
+    const h = sys.start('s', state()({ ...first }))
+    assert.deepEqual((await sys.ask(h, 'A')).value, { a: 1 })
+    assert.equal((await sys.ask(h, 'B')).value, 7)
+    assert.equal(sys.read(h).data.n, 1)
+  })
+
+  for (const thrown of [true, false])
+    check('wrapped refusal reads the tag once, thrown=' + thrown, async (create) => {
+      const sys = create({ onDefect() {} })
+      let reads = 0
+      const h = sys.start(
+        's',
+        state()({
+          answers: {
+            A: (_, { refuse }) => {
+              const r = new Proxy(refuse('denied', 'no'), {
+                getOwnPropertyDescriptor(t, k) {
+                  if (typeof k === 'symbol' && ++reads > 1) throw Error('twice')
+                  return Reflect.getOwnPropertyDescriptor(t, k)
+                },
+              })
+              if (thrown) throw r
+              return r
+            },
+          },
+        }),
+      )
+      assert.equal((await sys.ask(h, 'A')).failure?.kind, 'denied')
+      assert.equal(reads, 1)
+    })
+
+  check('a trap on a wrapped change cannot raise through a saved scope', async (create) => {
+    const sys = create({ onDefect() {} })
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        on: { UP: () => ({ data: { n: 42 } }) },
+        answers: {
+          A: (_, ctx) => ({
+            ...answered(
+              7,
+              new Proxy(
+                { data: { n: 1 } },
+                {
+                  getOwnPropertyDescriptor(t, k) {
+                    ctx.raise({ type: 'UP' })
+                    return Reflect.getOwnPropertyDescriptor(t, k)
+                  },
+                },
+              ),
+            ),
+          }),
+        },
+      }),
+    )
+    assert.equal((await sys.ask(h, 'A')).failure?.kind, 'failed')
+    assert.equal(sys.read(h).data.n, 0)
+  })
+
   for (const variant of ['local', 'detached', 'source first', 'detached first', 'nested'])
     check('default identity / ' + variant, async (create) => {
       const sys = create()
