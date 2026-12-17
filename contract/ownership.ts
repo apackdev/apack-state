@@ -40,9 +40,7 @@ export class Sample {
     if (!enumerable) (this.hidden ??= new Set()).add(this.fields.length)
     if (this.prototype === Array.prototype && typeof key === 'string') {
       if (key === 'length') {
-        if (typeof value !== 'number' || value >>> 0 !== value || enumerable)
-          throw new CaptureError('invalid array length')
-        this.length = value
+        if (typeof value === 'number' && Object.is(value >>> 0, value) && !enumerable) this.length = value
       } else {
         const i = Number(key) >>> 0
         if (i < 4294967295 && String(i) === key && i > this.lastIndex) this.lastIndex = i
@@ -50,9 +48,12 @@ export class Sample {
     }
     this.fields.push(value)
   }
-  finish(): void {
-    if (this.prototype === Array.prototype && this.length <= this.lastIndex)
-      throw new CaptureError('array length does not cover its own indices')
+  finish(root: string, open: readonly Sample[]): void {
+    if (this.prototype !== Array.prototype || this.length > this.lastIndex) return
+    // It is the array itself that is malformed, regardless of which field was visited last.
+    const reason =
+      this.length < 0 ? 'has an invalid array length' : 'has an array length that does not cover its own indices'
+    throw invalid(root, open.slice(0, -1), reason)
   }
 }
 
@@ -129,7 +130,7 @@ export function failedRead(root: string, open: readonly Sample[], cause: unknown
   } catch {
     let why = '[unprintable]'
     try {
-      why = cause instanceof Error ? cause.message : String(cause)
+      why = String(cause instanceof Error ? cause.message : cause)
     } catch {
       /* No printable cause. */
     }
@@ -199,19 +200,38 @@ function turn(from: Version, to: Version, undo: Undo[]) {
 }
 
 function put(table: Entries, key: object, entry: Cell | undefined, value: object, log: Undo[] | undefined) {
-  let cell = entry
-  if (!cell) {
-    cell = { value: undefined }
-    table.set(key, cell)
-  }
-  log?.push({ cell, prior: cell.value })
-  cell.value = value
+  const cell = entry ?? { value }
+  log?.push({ cell, prior: entry?.value })
+  if (entry) entry.value = value
+  else table.set(key, cell)
+}
+
+// A proxy may interleave symbols and strings or return integer keys out of order. The copy obeys
+// ordinary own-key ordering. Ask the same kind of container for that order only on a mismatch.
+function inCopyOrder(keys: (string | symbol)[], previous: (string | symbol)[], array: boolean): boolean {
+  const shape = array ? [] : Object.create(null)
+  for (const key of keys) Object.defineProperty(shape, key, {})
+  return Reflect.ownKeys(shape).every((key, i) => key === previous[i])
 }
 
 // Only captured, frozen fields are read here. Assignment through __proto__ would change the prototype.
 function materialize(node: Sample, previous: object | undefined): object {
   const { fields, keys, hidden, prototype } = node
-  const old = previous && Object.getPrototypeOf(previous) === prototype ? Reflect.ownKeys(previous) : undefined
+  let old = previous && Object.getPrototypeOf(previous) === prototype ? Reflect.ownKeys(previous) : undefined
+  // A tag-only event, a single changed field or a row with just an id. No container walk remains.
+  if (prototype === Object.prototype && keys.length === 1 && !hidden) {
+    const key = keys[0]!
+    const field = fields[0]
+    const value = field instanceof Sample ? field.value : field
+    if (
+      old?.length === 1 &&
+      old[0] === key &&
+      Object.prototype.propertyIsEnumerable.call(previous, key) &&
+      Object.is((previous as Record<PropertyKey, unknown>)[key], value)
+    )
+      return previous!
+    return Object.freeze({ [key]: value })
+  }
   // For a dense, ordinary array, fields is already a detached array in index order
   // with one extra entry for length. Sparse or unusual arrays take the descriptor path.
   let dense =
@@ -226,10 +246,13 @@ function materialize(node: Sample, previous: object | undefined): object {
     fields[i] = value
     const key = keys[i]!
     if (dense && i < node.length && key !== String(i)) dense = false
+    if (same && old![i] !== key) {
+      same = Object.hasOwn(previous!, key) && inCopyOrder(keys, old!, prototype === Array.prototype)
+      old = keys
+    }
     if (
       same &&
-      (old![i] !== key ||
-        !Object.is((previous as Record<PropertyKey, unknown>)[key], value) ||
+      (!Object.is((previous as Record<PropertyKey, unknown>)[key], value) ||
         Object.prototype.propertyIsEnumerable.call(previous, key) === !!hidden?.has(i))
     )
       same = false
@@ -239,10 +262,8 @@ function materialize(node: Sample, previous: object | undefined): object {
     fields.length = node.length
     return Object.freeze(fields)
   }
-  if (prototype === Object.prototype && !hidden) {
-    if (keys.length === 1) return Object.freeze({ [keys[0]!]: fields[0] })
-    if (keys.length === 2) return Object.freeze({ [keys[0]!]: fields[0], [keys[1]!]: fields[1] })
-  }
+  if (prototype === Object.prototype && !hidden && keys.length === 2)
+    return Object.freeze({ [keys[0]!]: fields[0], [keys[1]!]: fields[1] })
   const copy = prototype === Array.prototype ? [] : Object.create(prototype)
   for (let i = 0; i < fields.length; i++) {
     const key = keys[i]!

@@ -2,7 +2,7 @@
 // existing copy to use. A trap can submit another input before the first observation returns.
 import type { Config, Input, Kernel, Stepped, Unit } from '../contract/index.ts'
 import { type Adapter, execute, History, invalidEnvelope, refused } from '../contract/ownership.ts'
-import type { Body } from './index.ts'
+import type { Body, Landed } from './index.ts'
 
 type Resolve = (history: History) => void
 
@@ -25,6 +25,24 @@ export const envelope = (raw: Body, reason: (error: unknown) => string): Body =>
     return fields as unknown as Body
   } catch (error) {
     return invalidEnvelope(`it could not be read: ${reason(error)}`)
+  }
+}
+
+/** A scheduler supplies the outcome envelope. Inspect just its protocol fields, leaving an
+ * acquired resource opaque and thrown errors to the host's specialised conversion. */
+export const landingOf = (raw: Landed): Landed => {
+  const field = (name: string): unknown => {
+    const held = Object.getOwnPropertyDescriptor(raw, name)
+    if (held && !('value' in held)) throw new TypeError(`the result reads ${name} through a getter`)
+    return held?.value
+  }
+  try {
+    const ok = field('ok')
+    if (ok === true) return { ok, value: field('value') }
+    if (ok === false) return { ok, error: field('error') }
+    throw new TypeError('the result does not say whether it went well')
+  } catch (error) {
+    return { ok: false, error }
   }
 }
 

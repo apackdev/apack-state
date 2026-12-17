@@ -360,6 +360,103 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     equal(h.faults, [])
   })
 
+  test(name + ': a work port cannot run a landing accessor or lose the first result', async () => {
+    let reads = 0
+    const h = make(kernel, {
+      calls: (_what, _id, job, landed) => {
+        const item = job()
+        landed(
+          item.pass
+            ? new Proxy({ ok: true, value: item }, { get: () => ++reads })
+            : {
+                get ok() {
+                  reads++
+                  throw Error('this must not run')
+                },
+                value: item,
+              },
+        )
+        landed({ ok: true, value: 'extra' })
+      },
+    })
+    h.start(
+      's',
+      define({ answers: { SAVE: { work: (item) => item, done: (o) => (o.ok ? o.value : o.failure.message) } } }),
+    )
+    equal(await h.ask('s', 'SAVE', { pass: true }).outcome, { ok: true, value: { pass: true } })
+    const bad = h.ask('s', 'SAVE', { pass: false })
+    equal(reads, 0)
+    match((await bad.outcome).value, /ok.*getter/)
+    equal(h.faults, [])
+  })
+
+  test(name + ': a work settlement reserves its turn before converting an error', async () => {
+    const seen = []
+    let entered = false
+    const h = make(kernel, {
+      calls: (_what, _id, job, landed) => {
+        job()
+        const error = Object.defineProperty(new Error(), 'message', {
+          get() {
+            if (!entered) h.send('s', { type: 'SEE' })
+            entered = true
+            return 'failure'
+          },
+        })
+        landed({ ok: false, error })
+      },
+    })
+    h.start(
+      's',
+      define({
+        on: { SEE: () => void seen.push('event') },
+        answers: { SAVE: { work: () => {}, done: (o) => void seen.push(o.failure.message) } },
+      }),
+    )
+    await h.ask('s', 'SAVE').outcome
+    equal(seen, ['failure', 'event'])
+    equal(h.faults, [])
+  })
+
+  test(name + ': a scheduler gives back an opaque resource without reading through either landing proxy', async () => {
+    const resource = new Map()
+    const calls = []
+    let released
+    const h = make(kernel, {
+      calls: (what, _id, job, landed) => {
+        calls.push(what)
+        landed(
+          new Proxy(
+            { ok: true, value: job() },
+            {
+              get() {
+                throw Error('read the envelope')
+              },
+            },
+          ),
+        )
+      },
+    })
+    h.start(
+      's',
+      define({
+        holds: {
+          file: {
+            acquire: () => resource,
+            release: (item) => {
+              released = item
+            },
+          },
+        },
+      }),
+    )
+    equal(h.faults, [])
+    await h.stop()
+    equal(calls, ['acquire', 'release'])
+    same(released, resource)
+    equal(h.faults, [])
+  })
+
   test(name + ': views and hold reports can reuse rows and events before their first callback returns', async () => {
     const seen = []
     const resource = new Map()

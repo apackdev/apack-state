@@ -8,8 +8,7 @@ export const reader: Reader = (source, root, adapter) => {
   const stack: Sample[] = []
   const result: Sample[] = []
   const ours = owned(reader)
-  function visit(value: object): object {
-    const item = adapter?.resolve(value) ?? value
+  function visit(item: object): object {
     if (ours.has(item)) return item
     check(item)
     if (visiting.has(item)) throw invalid(root, stack, 'holds itself, so it is not plain data')
@@ -39,7 +38,8 @@ export const reader: Reader = (source, root, adapter) => {
     while (stack.length > 0) {
       const entry = stack[stack.length - 1]!
       if (entry.next === entry.keys.length) {
-        entry.finish()
+        entry.keys.length = entry.fields.length
+        entry.finish(root, stack)
         visiting.delete(entry.source)
         stack.pop()
         result.push(entry)
@@ -47,15 +47,15 @@ export const reader: Reader = (source, root, adapter) => {
       }
       const key = entry.keys[entry.next++]!
       const field = Object.getOwnPropertyDescriptor(entry.source, key)
-      if (!field) {
-        entry.keys.splice(--entry.next, 1)
-        continue
-      }
+      if (!field) continue
       if (!('value' in field))
         throw invalid(root, stack, 'reads ' + String(key) + ' through a getter, so it is not one value')
       const child: unknown = field.value
       if (typeof child === 'function') throw invalid(root, stack, 'is not plain data (function)', key === 'then')
-      entry.add(key, child !== null && typeof child === 'object' ? visit(child) : child, !!field.enumerable)
+      // Compact missing descriptors as we go. Moving the whole tail after each gap would be quadratic.
+      entry.keys[entry.fields.length] = key
+      const value = child !== null && typeof child === 'object' ? visit(adapter?.resolve(child) ?? child) : child
+      entry.add(key, value, !!field.enumerable)
     }
     return result
   } catch (error) {

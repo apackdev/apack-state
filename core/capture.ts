@@ -31,7 +31,7 @@ export const reader: Reader = (source, root, adapter) => {
       if (node.next === node.keys.length) {
         // A trap can report a key with no descriptor. Compact once, even for a long run of missing fields.
         if (node.fields.length < node.keys.length) node.keys.length = node.fields.length
-        node.finish()
+        node.finish(root, open)
         if (!visited) return open
         open.pop()
         visited.set(node.source, node)

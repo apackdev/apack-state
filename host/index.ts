@@ -24,7 +24,7 @@ import type {
 import { targetOf } from '../contract/index.ts'
 import type { Adapter } from '../contract/ownership.ts'
 import type { Delivery } from './delivery.ts'
-import { envelope, Handovers, observeBody } from './handover.ts'
+import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
 
 /** An input without its time, which the host reads from its clock. */
 export type Body = Input extends infer I ? (I extends unknown ? Omit<I, 'at'> : never) : never
@@ -1199,6 +1199,20 @@ export const host = (ports: Ports): Host => {
     }
   }
 
+  // An injected scheduler or raw input can reenter even before the body exists. Reserve both
+  // the FIFO position and the observation before reading a descriptor or formatting an error.
+  const reserve = (read: () => Body | undefined): void =>
+    admit(() => {
+      let next: Body | undefined
+      waiting.push(() => {
+        if (next !== undefined) take(next)
+      })
+      handovers.observe((history) => {
+        next = read()
+        return next && closed === undefined ? observeBody(history, next) : undefined
+      })
+    })
+
   const act = (output: Output, step: number): void => {
     switch (output.kind) {
       case 'publish':
@@ -1258,14 +1272,17 @@ export const host = (ports: Ports): Host => {
                 })
               },
             }),
-          (how) =>
+          (raw) =>
             land(() =>
               admit(() => {
                 // Put any previous progress ahead of the outcome. Neither the progress handlers nor
                 // abandonment callbacks can run until the outcome itself has been captured.
                 if (live.delete(work)) flushed(work)
                 signals.delete(work)
-                send({ kind: 'settled', work, outcome: how.ok ? how : failed(how.error) })
+                reserve(() => {
+                  const how = landingOf(raw)
+                  return { kind: 'settled', work, outcome: how.ok ? how : failed(how.error) }
+                })
                 abandon(work, ended('the work that asked has ended'))
               }),
             ),
@@ -1291,15 +1308,18 @@ export const host = (ports: Ports): Host => {
                 if (live.has(hold)) send({ kind: 'reported', hold, event })
               },
             }),
-          (how) =>
-            land(() => {
-              signals.delete(hold)
-              holding.state = how.ok ? 'held' : 'failed'
-              if (how.ok) holding.kept = how.value
-              // A gate that closed while this was being acquired asked for nothing, so it is given back here
-              if (closed !== undefined) giveBack(hold, holding)
-              send({ kind: 'acquired', hold, outcome: how.ok ? { ok: true } : failed(how.error) })
-            }),
+          (raw) =>
+            land(() =>
+              reserve(() => {
+                const how = landingOf(raw)
+                signals.delete(hold)
+                holding.state = how.ok ? 'held' : 'failed'
+                if (how.ok) holding.kept = how.value
+                // A gate that closed while this was being acquired asked for nothing, so it is given back here
+                if (closed !== undefined) giveBack(hold, holding)
+                return { kind: 'acquired', hold, outcome: how.ok ? { ok: true } : failed(how.error) }
+              }),
+            ),
         )
         break
       }
@@ -1316,11 +1336,14 @@ export const host = (ports: Ports): Host => {
             const { fn } = output
             return fn(holding?.kept)
           },
-          (how) =>
-            land(() => {
-              holdings.delete(hold)
-              send({ kind: 'released', hold, outcome: how.ok ? { ok: true } : failed(how.error) })
-            }),
+          (raw) =>
+            land(() =>
+              reserve(() => {
+                const how = landingOf(raw)
+                holdings.delete(hold)
+                return { kind: 'released', hold, outcome: how.ok ? { ok: true } : failed(how.error) }
+              }),
+            ),
         )
         break
       }
@@ -1963,32 +1986,25 @@ export const host = (ports: Ports): Host => {
     input: (raw) => {
       if (closed !== undefined) return
       let duplicate: Error | undefined
-      admit(() => {
-        let next: Body | undefined
-        waiting.push(() => {
-          if (next !== undefined) take(next)
-        })
-        handovers.observe((history) => {
-          const input = envelope(raw, safeReason)
-          if (
-            input.kind === 'ask' &&
-            typeof input.from === 'string' &&
-            typeof input.to === 'string' &&
-            typeof input.name === 'string' &&
-            (input.root === undefined || input.root === true)
-          ) {
-            if (open.has(input.from)) {
-              duplicate = new Error(
-                `${input.from} has an ask, and a name is one ask's until its answer can no longer leave`,
-              )
-              return
-            }
-            open.set(input.from, {})
+      reserve(() => {
+        const input = envelope(raw, safeReason)
+        if (
+          input.kind === 'ask' &&
+          typeof input.from === 'string' &&
+          typeof input.to === 'string' &&
+          typeof input.name === 'string' &&
+          (input.root === undefined || input.root === true)
+        ) {
+          if (open.has(input.from)) {
+            duplicate = new Error(
+              `${input.from} has an ask, and a name is one ask's until its answer can no longer leave`,
+            )
+            return
           }
-          gone(input)
-          next = input
-          return observeBody(history, input)
-        })
+          open.set(input.from, {})
+        }
+        gone(input)
+        return input
       })
       if (duplicate !== undefined) throw duplicate
     },

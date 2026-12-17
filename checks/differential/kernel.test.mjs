@@ -6,7 +6,7 @@
 //   node --test 'checks/differential/kernel.test.mjs'
 //
 // A failure names its seed. `SEED=<n> SEQUENCES=1 node --test checks/differential/kernel.test.mjs` runs that one again.
-import { deepStrictEqual, ok } from 'node:assert'
+import { deepStrictEqual, ok, throws } from 'node:assert'
 import { test } from 'node:test'
 import { answered, define, defined, FORWARD_WORK, given, prepared } from '../../contract/index.ts'
 import { History, execute } from '../../contract/ownership.ts'
@@ -16,6 +16,88 @@ import { reference } from '../../reference/index.ts'
 const SEQUENCES = Number(process.env.SEQUENCES ?? 12000)
 const FIRST = Number(process.env.SEED ?? 1)
 const LENGTH = 48
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ': an unchanged proxy keeps its identity in ordinary own-key order', () => {
+    const history = new History(kernel)
+    const a = Symbol('a')
+    const b = Symbol('b')
+    for (const source of [{}, []]) {
+      Object.assign(source, { 0: 'zero', 2: 'two', x: 1, y: 2, [a]: 3, [b]: 4 })
+      const length = Array.isArray(source) ? ['length'] : []
+      const keys = [a, '2', 'x', 'missing', b, '0', 'y', ...length]
+      const proxy = new Proxy(source, { ownKeys: () => keys })
+      const first = history.take(proxy)
+      deepStrictEqual(Reflect.ownKeys(first), ['0', '2', ...length, 'x', 'y', a, b])
+      ok(history.take(proxy) === first)
+      keys[2] = 'y'
+      keys[6] = 'x'
+      const next = history.take(proxy)
+      ok(next !== first)
+      deepStrictEqual(Reflect.ownKeys(next), ['0', '2', ...length, 'y', 'x', a, b])
+      ok(history.take(proxy) === next)
+      keys[0] = b
+      keys[4] = a
+      ok(history.take(proxy) !== next)
+    }
+  })
+
+  test(name + ': resolve the root and each child once, within the adapter', () => {
+    const history = new History(kernel)
+    const source = {}
+    const resolved = { item: { n: 1 } }
+    const seen = []
+    let inside = false
+    const read = history.observe(source, 'event', {
+      resolve(value) {
+        seen.push([inside, value])
+        return value === source ? resolved : value
+      },
+      untracked(run) {
+        inside = true
+        try {
+          return run()
+        } finally {
+          inside = false
+        }
+      },
+    })
+    deepStrictEqual(read(history), resolved)
+    deepStrictEqual(seen, [
+      [true, source],
+      [true, resolved.item],
+    ])
+  })
+
+  test(name + ': malformed array lengths and unprintable failures retain the original path', () => {
+    const history = new History(kernel)
+    const fail = (item, expected) => {
+      const observed = history.observe({ rows: [item] }, 'event')(history)
+      throws(() => history.take(observed, 'later'), expected)
+    }
+    for (const length of [0, -1, -0]) {
+      const item = new Proxy(Object.is(length, -0) ? [] : [1], {
+        getOwnPropertyDescriptor(target, key) {
+          const field = Reflect.getOwnPropertyDescriptor(target, key)
+          return key === 'length' ? { ...field, value: length } : field
+        },
+      })
+      fail(item, /event\.rows\[0\].*array length/)
+    }
+    const error = Object.assign(new Error(), { message: Object.create(null) })
+    fail(
+      new Proxy(
+        {},
+        {
+          ownKeys() {
+            throw error
+          },
+        },
+      ),
+      /event\.rows\[0\].*unprintable/,
+    )
+  })
+}
 
 // ---- A seed ----
 
