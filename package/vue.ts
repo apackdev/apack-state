@@ -29,8 +29,10 @@
 import {
   ReactiveEffect,
   computed,
+  customRef,
   effectScope,
   getCurrentScope,
+  getCurrentWatcher,
   inject,
   onScopeDispose,
   shallowRef,
@@ -46,7 +48,17 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { mirrors, mirrorField, mirrorRaw, mirrorKey, mirrorKeys, registerMirror } from '../contract/mirrors.ts'
+import {
+  mirrors,
+  mirrorKeys,
+  mirrorField,
+  mirrorRaw,
+  mirrorKey,
+  projectedField,
+  projectedKeys,
+  projectedParent,
+  registerMirror,
+} from '../contract/mirrors.ts'
 import { eventCapture } from './vue-mirrors.ts'
 import { takeDelivery } from '../host/delivery.ts'
 import {
@@ -102,15 +114,20 @@ const slotCleanup = new FinalizationRegistry<{
 
 const asValue = (raw: Partial<Value> | undefined): Value | undefined => {
   if (raw === undefined) return undefined
-  if (raw.at !== undefined && raw.data !== undefined && raw.pending !== undefined && raw.armed !== undefined) {
-    return raw as Value
-  }
-  return {
-    at: raw.at ?? '',
-    data: raw.data ?? EMPTY_RECORD,
-    pending: raw.pending ?? EMPTY_RECORD,
-    armed: raw.armed ?? EMPTY_RECORD,
-  }
+  const { at, data, pending, armed } = raw
+  const value =
+    at !== undefined && data !== undefined && pending !== undefined && armed !== undefined
+      ? (raw as Value)
+      : {
+          at: at ?? '',
+          data: data ?? EMPTY_RECORD,
+          pending: pending ?? EMPTY_RECORD,
+          armed: armed ?? EMPTY_RECORD,
+        }
+  projectedParent(value, value === raw ? 'root' : raw)
+  if (pending && typeof pending === 'object') projectedParent(pending, 'group')
+  if (armed && typeof armed === 'object') projectedParent(armed, 'group')
+  return value
 }
 
 // A provider owns its projection. The same raw snapshot can have different views in
@@ -227,7 +244,7 @@ const trackKeys = (mirror: Mirror, getObj: () => object) => {
     mirror.stopped ? Object.hasOwn(getObj(), prop) : keySlot(prop).visibility.value !== undefined
 
   const descriptorOf = (prop: PropertyKey): PropertyDescriptor | undefined => {
-    const field = mirrorField(getObj(), prop)
+    const field = Reflect.getOwnPropertyDescriptor(getObj(), prop)
     // Bound.send isolates its own effect. A proxy trap can also trigger
     // a synchronous watcher here, and that watcher still needs its keys.
     if (mirror.stopped) return field
@@ -248,15 +265,32 @@ const trackKeys = (mirror: Mirror, getObj: () => object) => {
 // descriptors during inspection, even when the projection is a proxy.
 type Container = Record<PropertyKey, unknown>
 type ReadMode = 'read' | 'inspect'
-const containerAt = (parent: object, key: string, mode: ReadMode): Container => {
+const containerAt = (parent: object, key: string, mode: ReadMode, optional = false): Container => {
   let value: unknown
   if (mode === 'read') value = Reflect.get(parent, key)
   else {
-    const field = mirrorField(parent, key)
+    const field = projectedField(parent, key)
+    if (!field && !optional) throw new Error('the projection has no descriptor for ' + key)
     if (field && !('value' in field)) throw new Error('the projection reads ' + key + ' through a getter')
     value = field?.value
   }
   return value !== null && typeof value === 'object' ? (value as Container) : EMPTY_RECORD
+}
+
+// A wrapper trap can wake a synchronous watcher of this very view. Vue
+// exposes the watcher while running its callback, but not while running a
+// watch source getter. In Vue 3.5 the tracking link also identifies the
+// current subscriber. Use it only when present. This probe belongs to one
+// wrapper observation, is never triggered and never lives on the mirror.
+function inspectWrapper(view: object): void {
+  if (mirrors.probing === undefined) return
+  const watcher = getCurrentWatcher()
+  const probe = customRef<unknown>((track) => ({
+    get: () => (track() as unknown as { sub?: unknown } | undefined)?.sub,
+    set: deny,
+  }))
+  const owner = probe.value
+  mirrors.probing = () => (getCurrentWatcher() === watcher && probe.value === owner ? view : undefined)
 }
 
 const makeTracked = (
@@ -267,8 +301,7 @@ const makeTracked = (
   transform?: Transform,
 ): Readonly<Record<string, unknown>> => {
   const proto = kind === 'data' ? Object.prototype : null
-  const visible = () => getObj(mirrors.fields === undefined ? 'read' : 'inspect')
-  const { hasOf, descriptorOf } = trackKeys(mirror, visible)
+  const { hasOf, descriptorOf } = trackKeys(mirror, () => getObj('read'))
   const valSlots = new Map<PropertyKey, WeakRef<ComputedRef<unknown>>>()
   const keysSlot = computed(() => {
     void mirror.version.value
@@ -330,14 +363,24 @@ const makeTracked = (
       }
       return v
     },
+    getPrototypeOf: () => {
+      inspectWrapper(view)
+      return proto
+    },
+    isExtensible: () => {
+      inspectWrapper(view)
+      return true
+    },
     has: (_, prop) => hasOf(prop) || (proto !== null && prop in proto),
     ownKeys: () => {
+      if (mirrors.inspecting?.() === view) return mirrorKeys(projectedKeys(getObj('inspect')))
       if (!mirror.stopped) void keysSlot.value
-      return mirrorKeys(Reflect.ownKeys(visible()))
+      return mirrorKeys(Reflect.ownKeys(getObj('read')))
     },
     getOwnPropertyDescriptor: (_, prop) => {
       if (prop === mirrorKey) return { configurable: true, value: view }
-      return mirrorDescriptor(prop, descriptorOf(prop), transform)
+      const field = mirrors.inspecting?.() === view ? mirrorField(getObj('inspect'), prop) : descriptorOf(prop)
+      return mirrorDescriptor(prop, field, transform)
     },
     set: deny,
     deleteProperty: deny,
@@ -372,7 +415,7 @@ const makeGroupView = (
       }
       const view = makeTracked(
         mirror,
-        (mode) => containerAt(getGroup(mode), name, mode),
+        (mode) => containerAt(getGroup(mode), name, mode, true),
         () => created.keysVer,
         'keys',
       ) as Readonly<Record<string, true>>
@@ -452,13 +495,22 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
       if (v !== MISSING) return v
       return Reflect.get(Object.prototype, prop, receiver)
     },
+    getPrototypeOf: () => {
+      inspectWrapper(stateView)
+      return Object.prototype
+    },
+    isExtensible: () => {
+      inspectWrapper(stateView)
+      return true
+    },
     has: (_, prop) =>
       prop === 'at' || prop === 'data' || prop === 'pending' || prop === 'armed' || prop in Object.prototype,
     ownKeys: () => mirrorKeys(['at', 'data', 'pending', 'armed']),
     getOwnPropertyDescriptor: (_, prop) => {
       if (prop === mirrorKey) return { configurable: true, value: stateView }
       if (prop !== 'at' && prop !== 'data' && prop !== 'pending' && prop !== 'armed') return undefined
-      return mirrorDescriptor(prop, descriptorOf(prop), display)
+      const field = mirrors.inspecting?.() === stateView ? projectedField(mirror.current, prop) : descriptorOf(prop)
+      return mirrorDescriptor(prop, field, display)
     },
     set: deny,
     deleteProperty: deny,

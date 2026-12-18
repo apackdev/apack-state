@@ -1,7 +1,7 @@
 // A different URL loads the runtime or mirror module twice, even from a clean source checkout.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createApp, effectScope, reactive, readonly, ref, watchSyncEffect } from 'vue'
+import { createApp, effectScope, reactive, readonly, ref, toRaw, watch, watchSyncEffect } from 'vue'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { state, answered, prepared } from '../../package/index.ts'
@@ -626,6 +626,279 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       assert.equal(data.title, 'one')
       assert.deepEqual(Object.keys(data), ['title', 'omitted'])
     })
+
+  for (const partial of [false, true])
+    for (const accessor of [false, true])
+      for (const wrapped of [false, true, 'hidden mark'])
+        test(`${name}: an inherited projection field, partial=${partial}, getter=${accessor}, wrapped=${wrapped}`, async (t) => {
+          const { sys, received, defects } = setup(t)
+          let reads = 0
+          const b = mount(t, {
+            ...sys,
+            read(h) {
+              const snapshot = sys.read(h)
+              const current = partial ? { data: snapshot.data } : snapshot
+              const parent = accessor
+                ? {
+                    ...current,
+                    get data() {
+                      reads++
+                      return current.data
+                    },
+                  }
+                : current
+              return Object.create(parent)
+            },
+          })
+          const data = b.state.value.data
+          assert.equal(data.title, 'one')
+          reads = 0
+          const wrap =
+            wrapped === 'hidden mark'
+              ? {
+                  getPrototypeOf: () => null,
+                  getOwnPropertyDescriptor(target, key) {
+                    if (typeof key === 'symbol') throw Error('no private mark')
+                    return Reflect.getOwnPropertyDescriptor(target, key)
+                  },
+                }
+              : {}
+          await b.send({ type: 'SAVE', part: wrapped ? new Proxy(data, wrap) : data })
+          assert.equal(reads, 0)
+          if (accessor) {
+            assert.deepEqual(received, [])
+            assert.equal(defects.length, 1)
+            assert.match(defects[0], /event\.part.*data.*getter/)
+          } else {
+            assert.deepEqual(defects, [])
+            assert.equal(received[0].part.title, 'one')
+          }
+        })
+
+  test(name + ': a wrapped state preserves inherited projection fields', async (t) => {
+    const { sys, received, defects } = setup(t)
+    const b = mount(t, { ...sys, read: (h) => Object.create(sys.read(h)) })
+    await b.send({ type: 'SAVE', view: new Proxy(b.state.value, {}) })
+    assert.deepEqual(defects, [])
+    assert.equal(received[0].view.data.title, 'one')
+  })
+
+  test(name + ': a virtual data field cannot silently become empty', async (t) => {
+    const { sys, received, defects } = setup(t)
+    const b = mount(t, {
+      ...sys,
+      read(h) {
+        const { data, ...value } = sys.read(h)
+        return new Proxy(value, { get: (target, k) => (k === 'data' ? data : Reflect.get(target, k)) })
+      },
+    })
+    const part = b.state.value.data
+    assert.equal(part.title, 'one')
+    await b.send({ type: 'SAVE', part })
+    assert.deepEqual(received, [])
+    assert.match(defects[0], /event\.part.*data/)
+  })
+
+  test(name + ': capture does not switch an unrelated synchronous watcher to descriptor inspection', async (t) => {
+    const { sys, h, received, defects } = setup(t)
+    const b = mount(t, {
+      ...sys,
+      read(h) {
+        const current = sys.read(h)
+        return {
+          ...current,
+          get data() {
+            return current.data
+          },
+        }
+      },
+    })
+    const tick = ref(0)
+    const keys = []
+    t.after(
+      watchSyncEffect(() => {
+        const data = b.state.value.data
+        void Object.isFrozen(data)
+        keys.push([tick.value, ...Object.keys(data)])
+      }),
+    )
+    const fromGetter = []
+    t.after(
+      watch(
+        () => [tick.value, ...Object.keys(b.state.value.data)],
+        (v) => fromGetter.push(v),
+        { flush: 'sync' },
+      ),
+    )
+    await sys.send(h, {
+      type: 'SAVE',
+      item: new Proxy(
+        {},
+        {
+          ownKeys() {
+            tick.value++
+            return []
+          },
+        },
+      ),
+    })
+    assert.deepEqual(defects, [])
+    assert.equal(received.length, 1)
+    assert.deepEqual(fromGetter, [[1, 'title', 'omitted']])
+    assert.deepEqual(keys, [
+      [0, 'title', 'omitted'],
+      [1, 'title', 'omitted'],
+    ])
+  })
+
+  for (const trap of ['after', 'getPrototypeOf', 'ownKeys', 'getOwnPropertyDescriptor'])
+    test(name + ': synchronous watcher reads the same mirror normally at ' + trap, async (t) => {
+      const { sys, received, defects } = setup(t)
+      const b = mount(t, {
+        ...sys,
+        read: (h) =>
+          new Proxy(
+            { ...sys.read(h), data: { captured: true } },
+            {
+              get: (target, k) => (k === 'data' ? { normal: true } : Reflect.get(target, k)),
+            },
+          ),
+      })
+      const part = b.state.value.data
+      const tick = ref(0)
+      const seen = [],
+        fromGetter = []
+      const read = () => [tick.value, ...Object.keys(part)]
+      t.after(watchSyncEffect(() => seen.push(read())))
+      t.after(watch(read, (value) => fromGetter.push(value), { flush: 'sync', immediate: true }))
+      const wrapper = new Proxy(
+        part,
+        trap === 'after'
+          ? {}
+          : {
+              [trap](...args) {
+                if (typeof args[1] !== 'symbol' && tick.value === 0) tick.value++
+                return Reflect[trap](...args)
+              },
+            },
+      )
+      const trigger = new Proxy(
+        {},
+        {
+          ownKeys() {
+            if (trap === 'after') tick.value++
+            return []
+          },
+        },
+      )
+      await b.send({ type: 'SAVE', wrapper, trigger })
+      assert.deepEqual(defects, [])
+      assert.deepEqual(received[0].wrapper, { captured: true })
+      tick.value++
+      assert.deepEqual(seen, [
+        [0, 'normal'],
+        [1, 'normal'],
+        [2, 'normal'],
+      ])
+      assert.deepEqual(fromGetter, seen)
+    })
+
+  for (const first of ['view', 'part'])
+    for (const group of ['pending', 'armed', 'raw', 'forwarded'])
+      test(`${name}: a projected ${group} parent and child are read once, ${first} first`, async (t) => {
+        const { sys, received, defects } = setup(t)
+        let reads = 0
+        const parent = (target, field) =>
+          new Proxy(target, {
+            getOwnPropertyDescriptor(t, key) {
+              if (key === field) reads++
+              return Reflect.getOwnPropertyDescriptor(t, key)
+            },
+          })
+        const b = mount(t, {
+          ...sys,
+          read(h) {
+            const current = sys.read(h)
+            if (group === 'forwarded')
+              return new Proxy(
+                { ...current },
+                {
+                  getOwnPropertyDescriptor(target, key) {
+                    const d = Reflect.getOwnPropertyDescriptor(target, key)
+                    return key === 'pending' ? { ...d, value: parent({ uploads: { id: true } }, 'uploads') } : d
+                  },
+                  get(target, key) {
+                    return key === 'pending' ? { uploads: { id: true } } : Reflect.get(target, key)
+                  },
+                },
+              )
+            return group === 'raw'
+              ? parent({ ...current }, 'data')
+              : { ...current, [group]: parent({ uploads: { id: true } }, 'uploads') }
+          },
+        })
+        const view = group === 'raw' ? toRaw(b.state.value) : b.state.value
+        const key = group === 'forwarded' ? 'pending' : group
+        const part = group === 'raw' ? b.state.value.data : b.state.value[key].uploads
+        reads = 0
+        await b.send(first === 'view' ? { type: 'SAVE', view, part } : { type: 'SAVE', part, view })
+        assert.deepEqual([reads, defects], [1, []])
+        const got = received[0]
+        assert.equal(group === 'raw' ? got.view.data : got.view[key].uploads, got.part)
+      })
+
+  for (const first of ['view', 'part'])
+    for (const group of ['data', 'pending', 'armed'])
+      test(`${name}: a wrapped ${group} child and its parent share fields and keys, ${first} first`, async (t) => {
+        const { sys, received, defects } = setup(t)
+        let reads = 0,
+          lists = 0
+        const child = new Proxy(
+          { id: true },
+          {
+            ownKeys(target) {
+              lists++
+              return Reflect.ownKeys(target)
+            },
+            getOwnPropertyDescriptor(target, key) {
+              if (key === 'id') reads++
+              return Reflect.getOwnPropertyDescriptor(target, key)
+            },
+          },
+        )
+        const b = mount(t, {
+          ...sys,
+          read: (h) => ({ ...sys.read(h), [group]: group === 'data' ? child : { uploads: child } }),
+        })
+        const view = b.state.value
+        const part = new Proxy(group === 'data' ? view.data : view[group].uploads, {})
+        reads = lists = 0
+        await b.send(first === 'view' ? { type: 'SAVE', view, part } : { type: 'SAVE', part, view })
+        assert.deepEqual([reads, lists, defects], [1, 1, []])
+        const got = received[0]
+        assert.equal(got.part.id, true)
+        assert.equal((group === 'data' ? got.view.data : got.view[group].uploads).id, true)
+      })
+
+  test(name + ': an inherited child and the parent share their prototype check', async (t) => {
+    const { sys, defects } = setup(t)
+    let reads = 0
+    const b = mount(t, {
+      ...sys,
+      read: (h) =>
+        new Proxy(Object.create(sys.read(h)), {
+          getPrototypeOf(target) {
+            reads++
+            return Reflect.getPrototypeOf(target)
+          },
+        }),
+    })
+    const view = b.state.value
+    reads = 0
+    await b.send({ type: 'SAVE', data: view.data, armed: view.armed, view })
+    assert.equal(reads, 1)
+    assert.match(defects[0], /event\.view.*not plain/)
+  })
 
   test(name + ': another installation and a nested send each observe the projected parent once', async (t) => {
     const { sys, defects, received } = setup(t, secondRuntime)

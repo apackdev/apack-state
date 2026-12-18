@@ -1,5 +1,6 @@
 // Open ancestors use a null entry. An object already completed contributes the same sample
 // on every later edge. Flat inputs and inputs whose children are owned need no lookup table.
+import { capturePrototype } from '../contract/mirrors.ts'
 import {
   Sample,
   inspect,
@@ -25,7 +26,7 @@ function enter(
   const header = adapter?.header?.(value)
   let proto: object | null
   try {
-    proto = header ? header.proto : Object.getPrototypeOf(value)
+    proto = header ? header.proto : capturePrototype(value)
   } catch {
     throw invalid(root, open, 'is not plain data (non-plain object)')
   }

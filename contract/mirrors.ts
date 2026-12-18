@@ -2,8 +2,13 @@
 // identify the same mirror and compare the same fields at handover.
 import type { Adapter } from './ownership.ts'
 
+type Inspection = () => object | undefined
+
 export interface MirrorFields {
   readonly bySource: WeakMap<object, Map<PropertyKey, PropertyDescriptor | undefined>>
+  keys?: WeakMap<object, (string | symbol)[]>
+  wrappers?: WeakMap<object, Inspection>
+  parents?: WeakMap<object, object | null>
   earlier?: MirrorFields[]
 }
 
@@ -13,6 +18,9 @@ interface Mirrors {
   readonly mirrorRaw: WeakMap<object, (track: boolean) => object>
   readonly mirrorKey: symbol
   enumeration: number
+  probing?: Inspection | null | undefined
+  inspecting?: Inspection | undefined
+  projections?: WeakMap<object, 'root' | 'group' | object>
   // Undefined outside capture. Allocate only if a mirror needs a descriptor.
   fields?: MirrorFields | null | undefined
   direct?: Adapter
@@ -30,12 +38,16 @@ export const { mirrorRaw, mirrorKey } = mirrors
 // observations even when it reads a mirror that the outer send is still using.
 export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: MirrorFields): T {
   const outer = mirrors.fields
+  const { probing, inspecting } = mirrors
+  mirrors.probing = mirrors.inspecting = undefined
   if (mirrors.direct) mirrors.fields = null
   try {
     if (earlier) resumeMirrors(earlier)
     adapter?.resume?.()
     return adapter ? adapter.untracked(read) : read()
   } finally {
+    mirrors.probing = probing
+    mirrors.inspecting = inspecting
     if (mirrors.direct) mirrors.fields = outer
   }
 }
@@ -63,14 +75,137 @@ function fieldsOf(source: object) {
 export function mirrorField(source: object, key: PropertyKey): PropertyDescriptor | undefined {
   if (mirrors.fields === undefined) return Reflect.getOwnPropertyDescriptor(source, key)
   const fields = fieldsOf(source)
-  if (!fields.has(key)) fields.set(key, Reflect.getOwnPropertyDescriptor(source, key))
+  if (!fields.has(key)) {
+    const projection = mirrors.projections?.get(source)
+    // A partial reader is padded for display. Its defaults must not turn
+    // an accessor on the original projection into a permitted data field.
+    const supplied =
+      typeof projection === 'object' && typeof key === 'string' ? projectedField(projection, key) : undefined
+    const field = supplied && !('value' in supplied) ? supplied : captureField(source, key)
+    fields.set(key, field)
+    // A proxy's descriptor can project a different group from the one observed
+    // when mounted. Open it once even if the child's mirror comes later.
+    const child: unknown = field?.value
+    if (child && typeof child === 'object') {
+      if (key === 'pending' || key === 'armed') projectedParent(child, 'group')
+      if (projection === 'group' || key === 'data' || key === 'pending' || key === 'armed') fieldsOf(child)
+    }
+  }
   return fields.get(key)
+}
+
+// A projection can be supplied as a raw parent before the mirror pointing
+// into it. Recognise that parent before reading any of its descriptors.
+export function projectedParent(source: object, origin: 'root' | 'group' | object = 'root'): void {
+  const parents = (mirrors.projections ??= new WeakMap())
+  if (typeof origin === 'object') parents.set(origin, 'root')
+  parents.set(source, origin)
+}
+
+// A wrapper can enumerate a table before or after its parent. The walker
+// compacts missing fields in place, so it receives a fresh list below.
+export function projectedKeys(source: object): (string | symbol)[] {
+  const store = observations()
+  let keys = store.keys?.get(source)
+  if (keys) return keys
+  fieldsOf(source)
+  if (store.earlier)
+    for (const prior of store.earlier) {
+      keys = prior.keys?.get(source)
+      if (keys) return keys
+    }
+  keys = Reflect.ownKeys(source)
+  ;(store.keys ??= new WeakMap()).set(source, keys)
+  return keys
+}
+
+// Reading a field through a mirror uses normal prototype lookup, except
+// that an accessor must be returned without ever calling it.
+export function projectedField(source: object, key: string): PropertyDescriptor | undefined {
+  const own = mirrorField(source, key)
+  if (own) return own
+  const seen = new Set<object>()
+  let at: object | null = source
+  while (at !== null) {
+    if (seen.has(at)) throw new TypeError('the projection has a cyclic prototype chain')
+    seen.add(at)
+    at = capturePrototype(at, true)
+    if (at) {
+      const field = mirrorField(at, key)
+      if (field) return field
+    }
+  }
+  return undefined
 }
 
 // The result or change may have opened a projected parent before the graph
 // walk. Never write this walk's new observations back into that header.
 export function resumeMirrors(earlier: MirrorFields): void {
   if (mirrors.fields !== undefined) (observations().earlier ??= []).push(earlier)
+}
+
+// A proxy around a mirror forwards the prototype check. If it substitutes a
+// prototype instead, the engine checks the target's extensibility. Either
+// way, the corresponding key and descriptor reads can be scoped to this
+// mirror, even for wrappers that hide the private symbol.
+export function capturePrototype(source: object, inherit = false): object | null {
+  if (mirrors.fields === undefined || !mirrors.projections) return Object.getPrototypeOf(source) as object | null
+  const parent = inherit || mirrors.projections.has(source)
+  if (parent) {
+    const saved = mirrors.fields?.parents?.get(source)
+    if (saved !== undefined) return saved
+    if (mirrors.fields?.earlier)
+      for (const earlier of mirrors.fields.earlier) {
+        const proto = earlier.parents?.get(source)
+        if (proto !== undefined) {
+          fieldsOf(source)
+          return proto
+        }
+      }
+  }
+  const before = mirrors.probing
+  mirrors.probing = null
+  try {
+    const proto = Reflect.getPrototypeOf(source)
+    if (mirrors.probing) {
+      fieldsOf(source)
+      ;(observations().wrappers ??= new WeakMap()).set(source, mirrors.probing)
+    }
+    if (parent) {
+      fieldsOf(source)
+      ;(observations().parents ??= new WeakMap()).set(source, proto)
+    }
+    return proto
+  } finally {
+    mirrors.probing = before
+  }
+}
+
+function wrapper(source: object): Inspection | undefined {
+  const current = mirrors.fields?.wrappers?.get(source)
+  if (current || !mirrors.fields?.earlier) return current
+  for (const prior of mirrors.fields.earlier) {
+    const view = prior.wrappers?.get(source)
+    if (view) return view
+  }
+}
+
+// A watcher woken by an unrelated trap still reads its own projection normally.
+function through<T>(view: Inspection, read: () => T): T {
+  const before = mirrors.inspecting
+  mirrors.inspecting = view
+  try {
+    return read()
+  } finally {
+    mirrors.inspecting = before
+  }
+}
+
+export function captureField(source: object, key: PropertyKey): PropertyDescriptor | undefined {
+  const view = mirrors.fields && wrapper(source)
+  return view
+    ? through(view, () => Reflect.getOwnPropertyDescriptor(source, key))
+    : Reflect.getOwnPropertyDescriptor(source, key)
 }
 
 // Use the ordinary capture path until the first binding creates a mirror.
@@ -116,7 +251,12 @@ export function mirrorKeys(keys: (string | symbol)[]) {
 export const directCapture: Adapter = {
   keys(value) {
     const before = mirrors.enumeration
-    const keys = Reflect.ownKeys(value)
+    const view = mirrors.fields && wrapper(value)
+    const keys = view
+      ? through(view, () => Reflect.ownKeys(value))
+      : mirrors.fields?.bySource.has(value)
+        ? projectedKeys(value).slice()
+        : Reflect.ownKeys(value)
     if (before === mirrors.enumeration) return keys
     const via = rawOf(value, false)
     return via ? { via, keys } : keys

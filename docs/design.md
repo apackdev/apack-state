@@ -237,10 +237,16 @@ is isolated from tracking. A synchronous subscriber can still add a dependency t
 A decorator that waits before forwarding the event owns that wait. Capture begins when it calls the runtime.
 A stand-in implementing its own `send` decides how to handle its argument.
 
-When a projection supplies a getter, capture refuses it at the field's path without calling it.
-This includes a getter on the parent of a displayed field, even through a transparent wrapper.
-Normal component reads can still evaluate getters. Capturing both a view and its data uses the same
-parent descriptor in either order. A nested send makes its own observations.
+Capture follows inherited data fields in a projection. It refuses an own or inherited getter without
+invoking it, including on a partial projection and through a transparent wrapper. Sending an entire
+outside object still requires a plain prototype. A parent and its displayed child share one observation
+in either order, including a keyed table in `pending` or `armed`. A nested send makes its own observations.
+
+Ordinary component reads may still evaluate getters. A synchronous watcher triggered by a proxy trap
+keeps its usual view, even when it reads the same fields being captured. Vue exposes the current watcher
+during callbacks. To tell a watch source getter apart from the enclosing capture, the binding also
+checks the subscriber on Vue 3.5's tracking link when available. That link is an implementation detail.
+Run the synchronous watcher cases in `vue-capture.test.mjs` when upgrading Vue.
 
 Both send methods resolve a registered mirror in constant time. For a proxy around a mirror the visible fields
 decide what is sent. A filtered or changed field stays filtered or changed. Only a matching prototype,

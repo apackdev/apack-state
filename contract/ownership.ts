@@ -139,7 +139,7 @@ export function inspect(
   const keys = Array.isArray(found) ? found : found.keys
   // The reader compacts missing fields in place. Leave any earlier inspection intact.
   const sample = new Sample(value, prototype, header?.fields ? keys.slice() : keys)
-  if (mirrors.fields?.bySource.has(value)) sample.parentMirror = true
+  if (mirrors.fields?.bySource.has(value) || header?.observed?.bySource.has(value)) sample.parentMirror = true
   if (header?.fields) sample.saved = header.fields
   else if (header?.partial) sample.partial = header.partial
   if (!Array.isArray(found) && owned(reader).has(found.via)) sample.candidate = found.via

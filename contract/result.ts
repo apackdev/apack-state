@@ -10,7 +10,7 @@ import {
   type Next,
   Refusal,
 } from './index.ts'
-import { captureMirrors, mirrors } from './mirrors.ts'
+import { captureField, captureMirrors, capturePrototype, mirrors } from './mirrors.ts'
 import { draftsOf, inspectingResult, inspectChange, rememberOriginal, unpack, type Change } from './change.ts'
 import { CaptureError, failedRead, invalid, enumerate, type Header, Handover, type History } from './ownership.ts'
 
@@ -54,7 +54,7 @@ const ANSWERED = Symbol.for('@apackdev/state/answered')
 const PREPARED = Symbol.for('@apackdev/state/prepared')
 
 function read(source: object, keys: PropertyKey[] | undefined, key: PropertyKey, header?: Header): unknown {
-  const d = (!keys || keys.includes(key)) && Object.getOwnPropertyDescriptor(source, key)
+  const d = (!keys || keys.includes(key)) && captureField(source, key)
   if (!d || !('value' in d)) throw new CaptureError('a result must give ' + String(key) + ' as an own value')
   header?.partial?.set(key, d)
   return d.value
@@ -66,7 +66,7 @@ function control(value: object, field: string, keys?: PropertyKey[], header?: He
   const a = keys ? keys.includes(ANSWERED) : Object.hasOwn(value, ANSWERED)
   const p = keys ? keys.includes(PREPARED) : Object.hasOwn(value, PREPARED)
   if (!a && !p) return
-  const tag = Object.getOwnPropertyDescriptor(value, a ? ANSWERED : PREPARED)
+  const tag = captureField(value, a ? ANSWERED : PREPARED)
   if ((a && p) || tag?.value !== true) throw new CaptureError('a result must have exactly one valid control tag')
   // A final preparation is ordinary data, including extra fields. Save the
   // tag descriptor for the data walk so even a spread proxy is opened once.
@@ -108,7 +108,7 @@ function readResult(
   if (!parent && isPrepared(value)) return field === 'prepared' ? { value, control: value } : { value }
   let proto: object | null
   try {
-    proto = Object.getPrototypeOf(value)
+    proto = capturePrototype(value)
   } catch {
     throw invalid(field, [], 'is not plain data (non-plain object)')
   }

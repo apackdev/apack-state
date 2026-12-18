@@ -1,4 +1,4 @@
-import { captureMirrors, mirrors } from './mirrors.ts'
+import { captureField, captureMirrors, capturePrototype, mirrors } from './mirrors.ts'
 import { CaptureError, enumerate, Handover, invalid, type Adapter, type Header } from './ownership.ts'
 
 // Only a call from a kernel may carry a private inspection straight to capture.
@@ -203,7 +203,7 @@ function inspect(raw: unknown, parent?: object): Change {
 function readChange(next: object, parent?: object): Change {
   if (next === parent) throw invalid('next', [], 'holds itself, so it is not plain data')
   if (Array.isArray(next)) throw new CaptureError(badChange)
-  const proto: object | null = Object.getPrototypeOf(next)
+  const proto: object | null = capturePrototype(next)
   const enumeration = enumerate(next)
   const keys = Array.isArray(enumeration) ? enumeration : enumeration.keys
   // oxlint-disable-next-line unicorn/no-new-array -- exactly one observation per key, including absences
@@ -213,7 +213,7 @@ function readChange(next: object, parent?: object): Change {
   let then: PropertyDescriptor | undefined
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i]!
-    const field = Object.getOwnPropertyDescriptor(next, key)
+    const field = captureField(next, key)
     fields[i] = field
     if (field === undefined) continue
     if (key === 'at') at = field

@@ -1,5 +1,6 @@
 // Read a graph in depth-first order without using the call stack. An entry in seen is
 // either an active ancestor or a finished observation. Only finished entries can be shared.
+import { capturePrototype } from '../contract/mirrors.ts'
 import { Sample, inspect, check, failedRead, invalid, nonPlain, owned, type Reader } from '../contract/ownership.ts'
 
 export const reader: Reader = (source, root, adapter, parent) => {
@@ -17,7 +18,7 @@ export const reader: Reader = (source, root, adapter, parent) => {
     const header = adapter?.header?.(item)
     let prototype: object | null
     try {
-      prototype = header ? header.proto : Object.getPrototypeOf(item)
+      prototype = header ? header.proto : capturePrototype(item)
     } catch {
       throw invalid(root, stack, 'is not plain data (non-plain object)')
     }
