@@ -41,7 +41,7 @@ export class Handover implements Adapter {
   header(value: object): Header | undefined {
     if (this.envelope?.source === value) return this.envelope
     if (this.result?.source === value) return this.result
-    return this.envelope?.inherited?.get(value) ?? this.result?.inherited?.get(value)
+    return this.envelope?.inherited?.get(value) ?? this.result?.inherited?.get(value) ?? this.drafts?.header?.(value)
   }
   resolve(value: object): object {
     const resolved = this.drafts?.resolve(value) ?? value

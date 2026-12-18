@@ -759,8 +759,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   and its change never runs. Forwarding proxies can wrap either helper or a declared refusal.
   A helper's control fields must be own data properties. A malformed helper fails the ask before any
   change is applied. The change itself can supply inherited fields. Inspection runs with the handler
-  scope closed. Only the draft body can use that scope again. A handler can spread the change
-  returned by another handler. Only its own enumerable fields spread. An absent field leaves
+  scope closed. Only the draft body can use that scope again. When one handler calls another
+  directly, it gets a fresh ordinary change with the draft applied, including in `next.data`.
+  The caller may edit or spread it. The kernel validates the final change, retaining the original
+  observations for any shared sources. Calling a typed handler does not enable drafts in a raw handler.
+  Only the change's own enumerable fields spread. An absent field leaves
   an earlier field alone, while an explicit `undefined` replaces it. The outer answer, `prepare`
   or `done` decides which draft fields survive a move. The same applies when a handler spreads
   another handler's change and changes the destination. Spreading the fields of `data` itself

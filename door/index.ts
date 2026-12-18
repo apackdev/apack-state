@@ -23,7 +23,7 @@ import {
   type WorkFailure,
   type WorkScope,
 } from '../contract/index.ts'
-import { inspecting } from '../contract/change.ts'
+import { inspecting, decorate } from '../contract/change.ts'
 import { refusedName } from '../contract/result.ts'
 import { returning, wrappedWork } from '../contract/work.ts'
 import { askLoad, forms } from './forms.ts'
@@ -2561,7 +2561,10 @@ const through = (
 ): Def => {
   const { worked = same, followed = same } = options
   /** A handler whose scope is the argument at `at`. */
-  const step = (fn: unknown, at: number): unknown => (typeof fn === 'function' ? scoped(fn as Fn, at) : fn)
+  const step = (fn: unknown, at: number): unknown => {
+    if (typeof fn !== 'function') return fn
+    return decorate(fn as Fn, (original) => scoped(original, at))
+  }
   const work = (fn: unknown): unknown => (typeof fn === 'function' ? worked(fn as Fn) : fn)
   /** Each entry of a table, with the handlers under `steps` given their scope at the place each names. */
   const each = (table: unknown, steps: Readonly<Record<string, number>>, more?: (entry: Table) => Table): unknown => {

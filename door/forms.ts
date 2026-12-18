@@ -8,8 +8,8 @@
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
-import { withEdits, type Editing } from '../contract/result.ts'
-import { draftTable, inspectChange } from '../contract/change.ts'
+import { composedResult, withEdits, type Editing } from '../contract/result.ts'
+import { handler, forStep, draftTable, inspectChange } from '../contract/change.ts'
 import { returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
@@ -197,9 +197,8 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
  * edited before it is left, so it is left out. What is no change with an edit is handed on as it is, for the kernel
  * to judge.
  */
-const settleNext = (gave: unknown, data: Data, root: Def, scopeKey: object, editing?: Editing): unknown => {
-  if (typeof gave !== 'object' || gave === null) return gave
-  const change = inspectChange(scopeKey, gave)
+const settleNext = (gave: unknown, data: Data, root: Def, scopeKey: object, editing?: Editing, parent?: object) => {
+  const change = inspectChange(scopeKey, gave, parent)
   if (typeof change.data === 'function') {
     if (change.envelope.proto !== Object.prototype && change.envelope.proto !== null) return change
     const edit = change.data as (draft: unknown) => unknown
@@ -210,23 +209,43 @@ const settleNext = (gave: unknown, data: Data, root: Def, scopeKey: object, edit
   return change
 }
 
-const answerStep = (fn: unknown, root: Def): unknown => {
+type EditScope = { data: Data; raise: object }
+const answerStep = (fn: unknown, root: Def, field: 'answer' | 'prepared' = 'answer'): unknown => {
   if (typeof fn !== 'function') return fn
-  return (value: unknown, scope: { data: Data; raise: object }) =>
-    withEdits(
-      scope.raise,
-      (fn as Fn)(value, scope),
-      (next, editing) => settleNext(next, scope.data, root, scope.raise, editing) as Next,
-    )
+  const run = forStep(fn as Fn, field)
+  return handler(
+    (value: unknown, scope: EditScope) =>
+      composedResult(
+        scope.raise,
+        (fn as Fn)(value, scope),
+        field,
+        (next, parent) => settleNext(next, scope.data, root, scope.raise, undefined, parent).plain(scope.raise) as Next,
+      ),
+    (value: unknown, scope: EditScope) =>
+      withEdits(
+        scope.raise,
+        run(value, scope),
+        (next, editing) => settleNext(next, scope.data, root, scope.raise, editing) as Next,
+      ),
+    field,
+  )
 }
 
 /** A handler whose scope is the argument at `at`, whose change may be a draft's edit. */
 const step = (fn: unknown, at: number, root: Def): unknown => {
   if (typeof fn !== 'function') return fn
-  return (...given: unknown[]): unknown => {
-    const { data, raise } = given[at] as { readonly data: Data; readonly raise: object }
-    return settleNext((fn as Fn)(...given), data, root, raise)
+  const run = forStep(fn as Fn)
+  const invoke = (given: unknown[], direct: boolean) => {
+    const { data, raise } = given[at] as EditScope
+    const gave = (direct ? (fn as Fn) : run)(...given)
+    if (typeof gave !== 'object' || gave === null) return gave
+    const change = settleNext(gave, data, root, raise)
+    return direct ? change.plain(raise) : change
   }
+  return handler(
+    (...given: unknown[]) => invoke(given, true),
+    (...given: unknown[]) => invoke(given, false),
+  )
 }
 
 interface Threw {
@@ -706,7 +725,7 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
           name,
           {
             ...phases,
-            ...('prepare' in phases ? { prepare: answerStep(phases['prepare'], root) } : {}),
+            ...('prepare' in phases ? { prepare: answerStep(phases['prepare'], root, 'prepared') } : {}),
             ...('done' in phases ? { done: answerStep(phases['done'], root) } : {}),
             ...('work' in phases ? { work: deferring(phases['work']) } : {}),
           },

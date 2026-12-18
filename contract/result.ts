@@ -11,7 +11,7 @@ import {
   Refusal,
 } from './index.ts'
 import { captureMirrors, mirrors } from './mirrors.ts'
-import { inspectChange, unpack, type Change } from './change.ts'
+import { draftsOf, inspectingResult, inspectChange, rememberOriginal, unpack, type Change } from './change.ts'
 import { CaptureError, failedRead, invalid, enumerate, type Header, Handover, type History } from './ownership.ts'
 
 // Each handler invocation has its own raise function, preserved by typed scope
@@ -19,6 +19,8 @@ import { CaptureError, failedRead, invalid, enumerate, type Header, Handover, ty
 export type Editing = (run: () => unknown) => unknown
 type Settle = (next: unknown, editing: Editing) => Next
 interface Pending {
+  // Only for a helper rebuilt by direct composition in this invocation.
+  controls?: WeakMap<object, { value: object; control: object }>
   settle?: Settle
   refused?: { error: unknown }
 }
@@ -51,28 +53,33 @@ export interface Result {
 const ANSWERED = Symbol.for('@apackdev/state/answered')
 const PREPARED = Symbol.for('@apackdev/state/prepared')
 
-function read(source: object, keys: PropertyKey[] | undefined, key: PropertyKey): unknown {
+function read(source: object, keys: PropertyKey[] | undefined, key: PropertyKey, header?: Header): unknown {
   const d = (!keys || keys.includes(key)) && Object.getOwnPropertyDescriptor(source, key)
   if (!d || !('value' in d)) throw new CaptureError('a result must give ' + String(key) + ' as an own value')
+  header?.partial?.set(key, d)
   return d.value
 }
 
 // A stored helper still means a control at the result root. Owned snapshots
 // need only direct lookups. For outside values use the keys already observed.
-function control(value: object, keys?: PropertyKey[]): Result | undefined {
+function control(value: object, field: string, keys?: PropertyKey[], header?: Header): Result | undefined {
   const a = keys ? keys.includes(ANSWERED) : Object.hasOwn(value, ANSWERED)
   const p = keys ? keys.includes(PREPARED) : Object.hasOwn(value, PREPARED)
   if (!a && !p) return
-  if ((a && p) || read(value, keys, a ? ANSWERED : PREPARED) !== true)
-    throw new CaptureError('a result must have exactly one valid control tag')
-  if (keys?.includes('then') && typeof read(value, keys, 'then') === 'function')
+  const tag = Object.getOwnPropertyDescriptor(value, a ? ANSWERED : PREPARED)
+  if ((a && p) || tag?.value !== true) throw new CaptureError('a result must have exactly one valid control tag')
+  // A final preparation is ordinary data, including extra fields. Save the
+  // tag descriptor for the data walk so even a spread proxy is opened once.
+  if (header) header.partial = new Map([[a ? ANSWERED : PREPARED, tag]])
+  if (p && field === 'answer') return
+  if (keys?.includes('then') && typeof read(value, keys, 'then', header) === 'function')
     throw new CaptureError('a handler is synchronous')
-  const payload = read(value, keys, a ? 'answer' : 'input')
-  const next = read(value, keys, 'next') as Next | undefined
+  const payload = read(value, keys, a ? 'answer' : 'input', header)
+  const next = read(value, keys, 'next', header) as Next | undefined
   return { value: a ? answered(payload, next) : prepared(payload, next), control: value }
 }
 
-function inspect(history: History, raw: unknown, field: string, parent?: object, change?: Change): Result {
+function inspect(history: History | undefined, raw: unknown, field: string, parent?: object, change?: Change): Result {
   if (typeof raw !== 'object' || raw === null) return { value: raw }
   const direct = mirrors.direct
   return direct
@@ -84,12 +91,18 @@ function inspect(history: History, raw: unknown, field: string, parent?: object,
     : readResult(history, raw, field, parent, change)
 }
 
-function readResult(history: History, value: object, field: string, parent?: object, change?: Change): Result {
+function readResult(
+  history: History | undefined,
+  value: object,
+  field: string,
+  parent?: object,
+  change?: Change,
+): Result {
   // Inspect the same source the graph walk will use. A direct mirror may
   // represent a user projection whose descriptors are observable.
   if (value === parent) throw invalid(field, [], 'holds itself, so it is not plain data')
   if (change?.envelope.source === value || change?.envelope.inherited?.has(value)) return { value }
-  if (history.has(value)) return parent || Array.isArray(value) ? { value } : (control(value) ?? { value })
+  if (history?.has(value)) return parent || Array.isArray(value) ? { value } : (control(value, field) ?? { value })
   if (isBuiltRefusal(value)) return { value, refusal: value }
   if (!parent && isAnswered(value)) return { value, control: value }
   if (!parent && isPrepared(value)) return field === 'prepared' ? { value, control: value } : { value }
@@ -107,14 +120,57 @@ function readResult(history: History, value: object, field: string, parent?: obj
       if (refusal) return { value, refusal, adapter: new Handover(header) }
     } else if (!parent && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
       const enumeration = (header.enumeration = enumerate(value))
-      const tagged = control(value, Array.isArray(enumeration) ? enumeration : enumeration.keys)
-      if (tagged) return tagged
+      const tagged = control(value, field, Array.isArray(enumeration) ? enumeration : enumeration.keys, header)
+      if (tagged) {
+        if (mirrors.fields) header.observed = mirrors.fields
+        tagged.adapter = new Handover(header)
+        return tagged
+      }
     }
     if (mirrors.fields) header.observed = mirrors.fields
     return { value, adapter: new Handover(header) }
   } catch (error) {
     return failedRead(field, [], error)
   }
+}
+
+// A typed answer called by another handler must finish its own draft before
+// that caller can read next.data. An unrelated raw answer acquires no editor.
+export function composedResult(
+  key: object,
+  raw: unknown,
+  field: 'answer' | 'prepared',
+  settle: (next: unknown, parent: object) => Next,
+): unknown {
+  if (typeof raw !== 'object' || raw === null) return raw
+  const tagged = inspectingResult(key, () => {
+    // A plain payload can still be edited by the caller. Do not open it
+    // until capture. Only helpers have a change to finish before returning.
+    if (!(ANSWERED in raw) && (field !== 'prepared' || !(PREPARED in raw))) return
+    return inspect(undefined, raw, field)
+  })
+  if (!tagged?.control) return raw
+  // A caller can spread or rebuild the helper, losing the copy's identity.
+  // If its original occurs inside the new payload, reuse the fields just read.
+  if (key && tagged.adapter?.result) rememberOriginal(key, tagged.adapter.result)
+  const { value } = tagged
+  if (!isAnswered(value) && !isPrepared(value)) return raw
+  const call = edits.get(key)
+  const control = call?.controls?.get(tagged.control)?.control ?? tagged.control
+  const next = value.next === undefined ? undefined : settle(value.next, control)
+  const copy = isAnswered(value) ? answered(value.answer, next) : prepared(value.input, next)
+  // The helper is fresh, but its payload and change still descend from
+  // the original. A back edge must fail before observing the source again.
+  if (call) {
+    // The caller can also return the original, even by selecting it from
+    // the payload. Both names stand for the same observed control. The
+    // editable change beside the payload still goes through inspectChange.
+    const seen = (call.controls ??= new WeakMap())
+    const result = { value: copy, control }
+    seen.set(copy, result)
+    seen.set(tagged.control, result)
+  }
+  return copy
 }
 
 export type FinishResult = (run: () => unknown, field: 'answer' | 'prepared') => Result
@@ -135,8 +191,19 @@ export function resultOf(
     edits.delete(key)
     active(false)
   }
-  const result = inspect(history, raw, field)
+  const drafts = draftsOf(key)
+  const original = typeof raw === 'object' && raw !== null ? drafts?.header?.(raw) : undefined
+  const observed = typeof raw === 'object' && raw !== null ? call.controls?.get(raw) : undefined
+  const result: Result =
+    observed && (field === 'prepared' || !isPrepared(observed.value))
+      ? observed
+      : original?.fields
+        ? { value: raw }
+        : inspect(history, raw, field)
   const { value } = result
+  // A nested edit may survive only in the payload. Resolve its aliases
+  // even when there is no accompanying change to carry the draft table.
+  if (drafts) result.adapter = new Handover(result.adapter?.result, undefined, drafts)
   if (!isAnswered(value) && !isPrepared(value)) return result
   // A preparation returned as the final answer is data. Its next is inspected
   // by the plain walk, never executed as a change.
@@ -204,5 +271,16 @@ export function caught(error: unknown): { error: unknown; declared?: CaughtRefus
 }
 
 // Inside answered(), only a refusal is special. Otherwise the answer is data.
-export const payloadOf = (history: History, value: unknown, parent: object, change?: Change): Result =>
-  inspect(history, value, 'answer', parent, change)
+export function payloadOf(
+  history: History,
+  value: unknown,
+  parent: object,
+  change?: Change,
+  adapter?: Handover,
+): Result {
+  if (typeof value === 'object' && value !== null && value !== parent && adapter?.drafts?.header?.(value))
+    return { value, adapter }
+  const payload = inspect(history, value, 'answer', parent, change)
+  if (!change && adapter?.drafts) payload.adapter = new Handover(payload.adapter?.result, undefined, adapter.drafts)
+  return payload
+}

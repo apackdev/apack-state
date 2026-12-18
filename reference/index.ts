@@ -27,7 +27,7 @@ import {
   type Result,
   type FinishResult,
 } from '../contract/result.ts'
-import { inspecting, unpack, type Change as Envelope } from '../contract/change.ts'
+import { composedChange, forStep, inspecting, unpack, type Change as Envelope } from '../contract/change.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
 import {
@@ -1176,7 +1176,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
   if (setup === undefined) return undefined
   const change = changeOf(
     w,
-    within(w, ref, depth, (scope) => setup(scope)),
+    within(w, ref, depth, (scope) => forStep(setup)(scope)),
   )
   if (change === undefined) return undefined
   if (change.at === undefined) return void make(w, ref, change)
@@ -1779,7 +1779,7 @@ function within<T>(
       })
     })
     if (broke !== undefined) throw broke.error
-    return made
+    return purpose.asked ? made : composedChange(scope.raise, made)
   } finally {
     live = false
   }
@@ -2078,7 +2078,9 @@ const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcom
   const { value, refusal, adapter } = result
   if (refusal) throw rollback(refusal, adapter)
   const next = result.change
-  const payload = isAnswered(value) ? payloadOf(w.history, value.answer, result.control ?? value, next) : undefined
+  const payload = isAnswered(value)
+    ? payloadOf(w.history, value.answer, result.control ?? value, next, adapter)
+    : undefined
   if (payload?.refusal && isAnswered(value))
     return refusalOutcome(w, payload.refusal, payload.adapter, ref, next, result.control)
   const { value: answer, change } = isAnswered(value)
@@ -2155,7 +2157,7 @@ const takeEvent = (w: Working, queued: Queued, item: Item & { kind: 'event' }): 
       apply(
         w,
         r.ref,
-        within(w, r.ref, depth, (scope) => handler(item.event, scope)),
+        within(w, r.ref, depth, (scope) => forStep(handler)(item.event, scope)),
       ),
     )
   }
@@ -2207,7 +2209,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
               w,
               r.ref,
               depth,
-              (_scope, answering, finish) => finish(() => answerer(item.args, answering), 'answer'),
+              (_scope, answering, finish) => finish(() => forStep(answerer, 'answer')(item.args, answering), 'answer'),
               purpose,
             ),
             asked,
@@ -2221,7 +2223,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
             w,
             r.ref,
             depth,
-            (_scope, answering, finish) => finish(() => prepare(item.args, answering), 'prepared'),
+            (_scope, answering, finish) => finish(() => forStep(prepare, 'prepared')(item.args, answering), 'prepared'),
             purpose,
           )
           const made = result.value
@@ -2230,7 +2232,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
             return
           }
           if (isPrepared(made)) {
-            const pair = beside(w, 'prepared', made.input, result.change, undefined, result.control)
+            const pair = beside(w, 'prepared', made.input, result.change, result.adapter, result.control)
             if (pair.change !== undefined) make(w, r.ref, pair.change)
             input = pair.value
           } else {
@@ -2325,7 +2327,7 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
     const every = pollOf(declared)
     if (every !== undefined) poll(w, d, work.key, every.ms)
     const { done } = declared
-    deliver(w, d, work.id, 'done', work.step, (scope) => done(outcome, scope))
+    deliver(w, d, work.id, 'done', work.step, (scope) => forStep(done)(outcome, scope))
     return fill(w, work.ref, work.entry, 'load', work.name)
   }
   const unhandled = (): void => {
@@ -2348,7 +2350,7 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
         apply(
           w,
           r.ref,
-          within(w, r.ref, depth, (scope) => done(outcome, { ...scope, key: work.key, input: work.args })),
+          within(w, r.ref, depth, (scope) => forStep(done)(outcome, { ...scope, key: work.key, input: work.args })),
         ),
       )
     }
@@ -2373,7 +2375,8 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
           ? () => forwardAnswer(outcome.value)
           : undefined
         : done !== undefined
-          ? (answering: AnswerScope) => done(outcome, { ...answering, args: work.args, input: work.input })
+          ? (answering: AnswerScope) =>
+              forStep(done, 'answer')(outcome, { ...answering, args: work.args, input: work.input })
           : undefined
     const ended: { outcome?: Outcome | undefined } = {}
     if (then === undefined) ended.outcome = outcome.ok ? outcome : failure('failed', outcome.failure.message)
@@ -2411,7 +2414,7 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
     apply(
       w,
       r.ref,
-      within(w, r.ref, depth, (scope) => done(outcome, scope)),
+      within(w, r.ref, depth, (scope) => forStep(done)(outcome, scope)),
     ),
   )
 }
@@ -2449,7 +2452,7 @@ const progress = (w: Working, id: number, updates: readonly unknown[]): void => 
         apply(
           w,
           r.ref,
-          within(w, r.ref, depth, (scope) => handler(update, { ...scope, key: work.key, input: work.args })),
+          within(w, r.ref, depth, (scope) => forStep(handler)(update, { ...scope, key: work.key, input: work.args })),
         ),
       )
       continue
@@ -2458,7 +2461,7 @@ const progress = (w: Working, id: number, updates: readonly unknown[]): void => 
       const handler = must(own(decl(def, 'loads'), work.name)).progress
       if (handler === undefined) return
       const d = declaredAt(w, work.entry, 'loads', work.name)
-      deliver(w, d, work.id, 'progress', work.step, (scope) => handler(update, scope))
+      deliver(w, d, work.id, 'progress', work.step, (scope) => forStep(handler)(update, scope))
       continue
     }
     const handler = must(decl(def, work.kind)).progress
@@ -2467,7 +2470,7 @@ const progress = (w: Working, id: number, updates: readonly unknown[]): void => 
       apply(
         w,
         r.ref,
-        within(w, r.ref, depth, (scope) => handler(update, scope)),
+        within(w, r.ref, depth, (scope) => forStep(handler)(update, scope)),
       ),
     )
   }
@@ -2503,7 +2506,7 @@ const expired = (w: Working, id: number): void => {
     apply(
       w,
       r.ref,
-      within(w, r.ref, depth, (scope) => expired({ ...scope, key: timer.key })),
+      within(w, r.ref, depth, (scope) => forStep(expired)({ ...scope, key: timer.key })),
     ),
   )
 }
@@ -2539,7 +2542,7 @@ const acquired = (w: Working, id: number, failed: WorkFailure | undefined): void
         apply(
           w,
           r.ref,
-          within(w, r.ref, depth, (scope) => handler(scope)),
+          within(w, r.ref, depth, (scope) => forStep(handler)(scope)),
         ),
       )
     return
@@ -2555,7 +2558,7 @@ const acquired = (w: Working, id: number, failed: WorkFailure | undefined): void
     apply(
       w,
       r.ref,
-      within(w, r.ref, depth, (scope) => handler(failed, scope)),
+      within(w, r.ref, depth, (scope) => forStep(handler)(failed, scope)),
     ),
   )
 }
@@ -3095,7 +3098,7 @@ const view = (w: Working, follow: number, rows: unknown): void => {
   if (d === undefined) return
   const declared = declarationOf(w, d).declared as Follows
   const { updated } = declared
-  deliver(w, d, follow, 'updated', undefined, (scope) => updated(rows, scope))
+  deliver(w, d, follow, 'updated', undefined, (scope) => forStep(updated)(rows, scope))
 }
 
 /**
