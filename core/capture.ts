@@ -6,14 +6,19 @@ import {
   type Adapter,
   check,
   invalid,
-  kindOf,
-  asynchronous,
+  nonPlain,
   failedRead,
   owned,
   type Reader,
 } from '../contract/ownership.ts'
 
-function enter(value: object, root: string, open: Sample[], adapter?: Adapter): Sample {
+function enter(
+  value: object,
+  root: string,
+  open: Sample[],
+  adapter?: Adapter,
+  visited?: Map<object, Sample | null>,
+): Sample {
   check(value)
   const header = adapter?.header?.(value)
   let proto: object | null
@@ -26,8 +31,7 @@ function enter(value: object, root: string, open: Sample[], adapter?: Adapter): 
     ArrayBuffer.isView(value) ||
     (!header?.fields && Array.isArray(value) ? proto !== Array.prototype : proto !== Object.prototype && proto !== null)
   ) {
-    const kind = kindOf(value, proto)
-    throw invalid(root, open, 'is not plain data (' + kind + ')', kind === 'Promise' || asynchronous(proto))
+    throw nonPlain(root, open, value, proto, adapter, visited)
   }
   return inspect(reader, value, proto, adapter, header)
 }
@@ -65,7 +69,7 @@ export const reader: Reader = (source, root, adapter) => {
           if (known === null) throw invalid(root, open, 'holds itself, so it is not plain data')
           if (known) child = known
           else {
-            const next = enter(object, root, open, adapter)
+            const next = enter(object, root, open, adapter, visited)
             visited.set(object, null)
             open.push(next)
             child = next

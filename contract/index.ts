@@ -7,7 +7,7 @@
 //
 // This is the untyped door. The typed one, where a state's events, asks and data are checked, is built over it.
 
-import { kindOf, remember } from './ownership.ts'
+import { type Header, kindOf, remember } from './ownership.ts'
 
 // ---- Values ----
 
@@ -206,9 +206,27 @@ export class Refusal extends Error {
 
 export const isBuiltRefusal = (value: object): value is Refusal => refusals.has(value)
 
-export const markedRefusal = (value: object, proto: object): value is Refusal =>
-  (proto === Error.prototype || Object.prototype.isPrototypeOf.call(Error.prototype, proto)) &&
-  Object.getOwnPropertyDescriptor(value, REFUSAL)?.value === true
+// A wrapped refusal can inherit through a change already inspected by the
+// door. Use its recorded links wherever the two prototype chains meet.
+function inheritsError(result: Header, change?: Header): boolean {
+  let base = result.proto
+  // Ordinary arrays need no record of inherited controls.
+  if (base === Array.prototype && Object.getPrototypeOf(base) === Object.prototype) return false
+  while (base !== null && base !== Object.prototype) {
+    if (base === Error.prototype) return true
+    if (base === result.source || result.inherited?.has(base)) return false
+    const known: Header | undefined = base === change?.source ? change : change?.inherited?.get(base)
+    const link: Header = known ?? { source: base, proto: Object.getPrototypeOf(base), enumeration: undefined }
+    // The wrapper or an ancestor may itself occur in refusal or change data.
+    // Keep new links on this result, never on a reusable change.
+    ;(result.inherited ??= new Map()).set(base, link)
+    base = link.proto
+  }
+  return false
+}
+
+export const markedRefusal = (value: object, result: Header, change?: Header): value is Refusal =>
+  inheritsError(result, change) && Object.getOwnPropertyDescriptor(value, REFUSAL)?.value === true
 
 export const isRefusal = (value: unknown): value is Refusal => {
   if (typeof value !== 'object' || value === null) return false

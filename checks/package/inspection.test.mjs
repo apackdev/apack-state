@@ -357,4 +357,161 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
     assert.equal(sys.read(h).data.n, 1)
     check()
   })
+
+  run('a wrapped refusal can inherit through its change without revisiting it', async (sys) => {
+    const { wrap, check } = counter(Error.prototype)
+    const change = wrap('change', { data: { n: 1 } })
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        answers: {
+          A: (_, { refuse }) => {
+            const refusal = Object.setPrototypeOf(refuse('denied', 'no'), Object.create(change))
+            return answered(new Proxy(refusal, {}), change)
+          },
+        },
+      }),
+    )
+    assert.equal((await sys.ask(h, 'A')).failure?.kind, 'denied')
+    assert.equal(sys.read(h).data.n, 1)
+    check()
+  })
+
+  for (const alias of ['self', 'wrapper', 'prototype'])
+    for (const where of ['change', 'refusal', 'rollback'])
+      test(`${name} / wrapped refusal reuses the first prototype / ${alias} / ${where}`, async (t) => {
+        let reads = 0
+        const sys = make({ clock: manualClock(), onDefect() {} })
+        t.after(() => sys.close())
+        const h = sys.start(
+          's',
+          state()({
+            data: { n: 0, item: null },
+            answers: {
+              A: (_, { refuse }) => {
+                const data = {}
+                const refusal = refuse('denied', 'no', data)
+                const link = new Proxy(
+                  {},
+                  {
+                    getPrototypeOf: () => (++reads === 1 ? Error.prototype : Object.prototype),
+                  },
+                )
+                const wrapper = new Proxy(refusal, {
+                  getPrototypeOf() {
+                    if (alias === 'prototype') return link
+                    if (alias === 'self') return ++reads === 1 ? wrapper : Error.prototype
+                    return ++reads === 1 ? Error.prototype : Object.prototype
+                  },
+                  ownKeys: () => ['kind', 'message'],
+                })
+                const item = alias === 'prototype' ? link : wrapper
+                const change = { data: { n: 1 } }
+                if (where === 'change') change.data.item = item
+                else data.item = item
+                return where === 'rollback' ? wrapper : answered(wrapper, change)
+              },
+            },
+          }),
+        )
+        const reply = await sys.ask(h, 'A')
+        assert.equal(reads, 1)
+        assert.equal(reply.failure?.kind, 'failed')
+        assert.match(reply.failure.message, /not plain data/)
+        assert.deepEqual(sys.read(h).data, { n: 0, item: null })
+      })
+
+  for (const where of ['earlier field', 'ancestor', 'inherited controls', 'missing fields'])
+    test(`${name} / no second look at a payload prototype from ${where}`, async (t) => {
+      const calls = []
+      // oxlint-disable-next-line unicorn/no-thenable -- count inspections of a non-callable then
+      const fields = where === 'missing fields' ? { data: { n: 1 } } : { constructor: null, then: null }
+      const proto = new Proxy(fields, {
+        getOwnPropertyDescriptor(target, key) {
+          if (key === 'constructor' || key === 'then') calls.push(key)
+          return Reflect.getOwnPropertyDescriptor(target, key)
+        },
+      })
+      const x = Object.create(proto)
+      const give = () => {
+        if (where === 'missing fields') return answered(x, proto)
+        if (where === 'inherited controls') return answered({ proto, x }, Object.assign(x, { data: { n: 1 } }))
+        if (where === 'earlier field') return { proto, x }
+        fields.x = x
+        return proto
+      }
+      const sys = make({ clock: manualClock(), onDefect() {} })
+      t.after(() => sys.close())
+      const h = sys.start('s', state()({ data: { n: 0 }, answers: { A: give } }))
+      const reply = await sys.ask(h, 'A')
+      assert.match(reply.failure?.message, /not plain data \(non-plain object\)/)
+      assert.deepEqual(calls.sort(), where === 'missing fields' ? [] : ['constructor', 'then'])
+    })
+
+  for (const phase of ['answer', 'prepare', 'done'])
+    for (const nested of [false, true])
+      for (const shape of ['class change', 'change as prototype']) {
+        const field = phase === 'prepare' ? 'prepared' : 'answer'
+        const path = nested ? field + '.x' : field
+        test(`${name} / ${phase} refuses ${shape} at ${path} using its first inspection`, async (t) => {
+          class Fields {}
+          const inherited = shape === 'class change'
+          const target = inherited
+            ? Fields.prototype
+            : Object.defineProperties(
+                { data: { n: 1 } },
+                {
+                  constructor: { value: Fields },
+                  // oxlint-disable-next-line unicorn/no-thenable -- only a second read would see a function
+                  then: { configurable: true, value: null },
+                },
+              )
+          let prototypes = 0
+          let constructors = 0
+          let thens = 0
+          const proto = new Proxy(target, {
+            getPrototypeOf(object) {
+              prototypes++
+              return Reflect.getPrototypeOf(object)
+            },
+            getOwnPropertyDescriptor(object, key) {
+              if (key === 'constructor') constructors++
+              // The inherited lookup finds no descriptor. The own lookup finds null.
+              // A second read of either would incorrectly diagnose an async handler.
+              if (key === 'then' && ++thens > 1) return { configurable: true, value() {} }
+              return Reflect.getOwnPropertyDescriptor(object, key)
+            },
+          })
+          const x = Object.create(proto)
+          const change = inherited ? Object.assign(x, { data: { n: 1 } }) : proto
+          const payload = nested ? { x } : x
+          const give = () => answered(payload, change)
+          let starts = 0
+          const work = () => ++starts
+          const defects = []
+          const sys = make({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
+          t.after(() => sys.close())
+          const h = sys.start(
+            's',
+            state()({
+              data: { n: 0 },
+              answers: (answer) => ({
+                answer: give,
+                prepare: answer({ prepare: () => prepared(payload, change), work }),
+                done: answer({ work, done: give }),
+              }),
+            }),
+          )
+          const reply = await sys.ask(h, phase)
+          assert.equal(reply.failure?.kind, 'failed')
+          const reason = 'a value at ' + path + ' is not plain data (Fields)'
+          assert.ok(reply.failure.message.endsWith(reason), reply.failure.message)
+          assert.equal(defects.length, 1)
+          assert.ok(defects[0].endsWith(reason), defects[0])
+          assert.equal(sys.read(h).data.n, 0)
+          assert.equal(starts, phase === 'done' ? 1 : 0)
+          assert.deepEqual({ prototypes, constructors, thens }, { prototypes: 1, constructors: 1, thens: 1 })
+        })
+      }
 }

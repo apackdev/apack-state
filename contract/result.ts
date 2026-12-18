@@ -12,7 +12,7 @@ import {
 } from './index.ts'
 import { mirrors } from './mirrors.ts'
 import type { Change } from './change.ts'
-import { CaptureError, failedRead, invalid, enumerate, type Enumeration, Handover, type History } from './ownership.ts'
+import { CaptureError, failedRead, invalid, enumerate, type Header, Handover, type History } from './ownership.ts'
 
 // Each handler invocation has its own raise function, preserved by typed scope
 // adapters. Keep the change normalizer on this call, never on returned data.
@@ -84,18 +84,16 @@ function inspect(history: History, raw: unknown, field: string, inner = false, c
     throw invalid(field, [], 'is not plain data (non-plain object)')
   }
   try {
-    let enumeration: Enumeration | undefined
+    const header: Header = { source: value, proto, enumeration: undefined }
     if (proto !== Object.prototype && proto !== null) {
-      if (markedRefusal(value, proto)) return { value, refusal: value }
+      if (markedRefusal(value, header, change?.envelope))
+        return { value, refusal: value, adapter: new Handover(header) }
     } else if (!inner && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
-      enumeration = enumerate(value)
+      const enumeration = (header.enumeration = enumerate(value))
       const tagged = control(value, Array.isArray(enumeration) ? enumeration : enumeration.keys)
       if (tagged) return tagged
     }
-    return {
-      value,
-      adapter: new Handover({ source: value, proto, enumeration }),
-    }
+    return { value, adapter: new Handover(header) }
   } catch (error) {
     return failedRead(field, [], error)
   }
@@ -143,9 +141,16 @@ export function resultOf(
   return result
 }
 
-// A returned refusal rolls back by throwing. Preserve the observed tag for the
-// catch path without permanently branding a caller's proxy or invoking a getter.
-export function rollback(refusal: Refusal): Refusal {
+// Carry the inspection across the throw only on the fresh rollback copy.
+// Never associate it with the caller's refusal, which could be used again.
+const rollingBack = new WeakMap<Refusal, Handover>()
+export function rollbackInspection(copy: Refusal): Handover | undefined {
+  const adapter = rollingBack.get(copy)
+  if (adapter) rollingBack.delete(copy)
+  return adapter
+}
+
+export function rollback(refusal: Refusal, adapter?: Handover): Refusal {
   if (isBuiltRefusal(refusal)) return refusal
   const copy = new Refusal('', '')
   for (const name of ['kind', 'message', 'data']) {
@@ -153,6 +158,7 @@ export function rollback(refusal: Refusal): Refusal {
     if (field) Object.defineProperty(copy, name, field)
     else Reflect.deleteProperty(copy, name)
   }
+  if (adapter) rollingBack.set(copy, adapter)
   return copy
 }
 

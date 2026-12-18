@@ -35,7 +35,7 @@ export class Handover implements Adapter {
   header(value: object): Header | undefined {
     if (this.envelope?.source === value) return this.envelope
     if (this.result?.source === value) return this.result
-    return this.envelope?.inherited?.get(value)
+    return this.envelope?.inherited?.get(value) ?? this.result?.inherited?.get(value)
   }
   resolve(value: object): object {
     const resolved = this.drafts?.resolve(value) ?? value
@@ -236,14 +236,19 @@ export function pathOf(root: string, open: readonly Sample[], limit = open.lengt
   return path
 }
 
-export const kindOf = (value: object, proto: unknown): string => {
+type DiagnosticField = (source: object, key: string) => PropertyDescriptor | undefined
+export const kindOf = (
+  value: object,
+  proto: unknown,
+  descriptor: DiagnosticField = Object.getOwnPropertyDescriptor,
+): string => {
   if (proto === Object.prototype || proto === null) {
     if (ArrayBuffer.isView(value)) return 'ArrayBufferView'
     if (Array.isArray(value)) return 'Array'
   }
   if (typeof proto === 'object' && proto !== null) {
     try {
-      const ctor = Object.getOwnPropertyDescriptor(proto, 'constructor')?.value
+      const ctor = descriptor(proto, 'constructor')?.value
       if (typeof ctor === 'function') {
         const name = Object.getOwnPropertyDescriptor(ctor, 'name')?.value
         if (typeof name === 'string' && name) return name
@@ -255,12 +260,39 @@ export const kindOf = (value: object, proto: unknown): string => {
   return 'non-plain object'
 }
 
-export function asynchronous(proto: object | null): boolean {
-  try {
-    return proto !== null && typeof Object.getOwnPropertyDescriptor(proto, 'then')?.value === 'function'
-  } catch {
-    return false
+// A rejected value can inherit from its change, the change's prototype, or
+// another part of this graph. Even explaining the refusal uses the first read.
+export function nonPlain(
+  root: string,
+  open: readonly Sample[],
+  value: object,
+  proto: object | null,
+  adapter?: Adapter,
+  visited?: ReadonlyMap<object, Sample | null>,
+): CaptureError {
+  const descriptor = (source: object, key: string) => {
+    const header = adapter?.header?.(source)
+    if (header?.fields && header.enumeration) {
+      const keys = Array.isArray(header.enumeration) ? header.enumeration : header.enumeration.keys
+      const index = keys.indexOf(key)
+      return index < 0 ? undefined : header.fields[index]
+    }
+    if (header?.partial?.has(key)) return header.partial.get(key)
+    const prior = visited?.get(source)
+    const node = prior === null ? open.find((frame) => frame.source === source) : prior
+    // A field already passed by the reader cannot be callable. A function
+    // there would have ended the walk before it reached this value.
+    if (node && !node.keys.includes(key, node.next)) return undefined
+    return Object.getOwnPropertyDescriptor(source, key)
   }
+  const kind = kindOf(value, proto, descriptor)
+  let async = kind === 'Promise'
+  try {
+    if (proto && !async) async = typeof descriptor(proto, 'then')?.value === 'function'
+  } catch {
+    // An unreadable prototype cannot establish that the handler was async.
+  }
+  return invalid(root, open, 'is not plain data (' + kind + ')', async)
 }
 
 export const invalid = (root: string, open: readonly Sample[], reason: string, async = false): CaptureError => {

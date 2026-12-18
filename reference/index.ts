@@ -18,7 +18,14 @@ import {
   type Owned,
   type OwnedValue,
 } from '../contract/ownership.ts'
-import { resultOf, payloadOf, rollback, type Result, type FinishResult } from '../contract/result.ts'
+import {
+  resultOf,
+  payloadOf,
+  rollback,
+  rollbackInspection,
+  type Result,
+  type FinishResult,
+} from '../contract/result.ts'
 import { inspecting, unpack, type Change as Envelope } from '../contract/change.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
@@ -1940,7 +1947,13 @@ const beside = (
 }
 
 // The exception itself is a control object. A user can still have replaced any of its fields.
-const refusalOutcome = (w: Working, r: Refusal, ref?: string, next?: Envelope): Outcome => {
+const refusalOutcome = (
+  w: Working,
+  r: Refusal,
+  adapter: Handover | undefined,
+  ref?: string,
+  next?: Envelope,
+): Outcome => {
   const read = (key: string): unknown => {
     const field = Object.getOwnPropertyDescriptor(r, key)
     if (field !== undefined && !('value' in field)) throw new Refused(`a refusal reads ${key} through a getter`)
@@ -1949,14 +1962,14 @@ const refusalOutcome = (w: Working, r: Refusal, ref?: string, next?: Envelope): 
   const textField = (key: string): string => {
     const value = read(key)
     if (typeof value !== 'string') {
-      w.history.fork().take(value, `refusal.${key}`)
+      w.history.fork().take(value, `refusal.${key}`, next?.access(adapter) ?? adapter)
       throw new Refused(`refusal.${key} is not text`)
     }
     return value
   }
   const kind = textField('kind')
   const message = textField('message')
-  const { value, change } = beside(w, 'refusal', read('data'), next)
+  const { value, change } = beside(w, 'refusal', read('data'), next, adapter)
   if (change !== undefined) make(w, must(ref), change)
   return { ok: false, failure: w.history.own({ ...(value as Fields | undefined), kind, message }) }
 }
@@ -1965,7 +1978,7 @@ const refusalOutcome = (w: Working, r: Refusal, ref?: string, next?: Envelope): 
 const failedAsk = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown, declared?: Refusal): Outcome => {
   if (declared) {
     try {
-      return refusalOutcome(w, declared)
+      return refusalOutcome(w, declared, rollbackInspection(declared))
     } catch (refused) {
       error = refused
     }
@@ -2053,10 +2066,10 @@ const forwardTarget = (forwarded: Forwarded & Checked): ForwardTarget => {
  */
 const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcome | undefined => {
   const { value, refusal, adapter } = result
-  if (refusal) throw rollback(refusal)
+  if (refusal) throw rollback(refusal, adapter)
   const next = isAnswered(value) && value.next !== undefined ? unpack(value.next) : undefined
   const payload = isAnswered(value) ? payloadOf(w.history, value.answer, next) : undefined
-  if (payload?.refusal && isAnswered(value)) return refusalOutcome(w, payload.refusal, ref, next)
+  if (payload?.refusal && isAnswered(value)) return refusalOutcome(w, payload.refusal, payload.adapter, ref, next)
   const { value: answer, change } = isAnswered(value)
     ? beside(w, 'answer', payload?.value, next, payload?.adapter)
     : { value: capture(w, value, 'answer', 'answer', 'a handler is synchronous', adapter), change: undefined }
