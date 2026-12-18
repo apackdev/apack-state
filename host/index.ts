@@ -680,6 +680,10 @@ export const host = (ports: Ports): Host => {
   let storeEnding: 'beforeNextStep' | 'inOrder' | 'loss' | undefined
   let inStep = false
   const signals = new Map<number, Aborts>()
+  /** A cancellation can commit before the corresponding launch even leaves the gate. */
+  const pendingAborts = new Set<number>()
+  /** Only work, never an acquire, can still need cancellation after landing. */
+  const landedWork = new Map<number, Aborts>()
   const dispatch = ports.calls ?? direct(handovers, signals)
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
@@ -771,6 +775,15 @@ export const host = (ports: Ports): Host => {
       }
     })
   }
+
+  const resourceLanding = (kind: 'acquire' | 'release', hold: number, raw: Landed): Landed =>
+    landingOf(raw, {
+      kind,
+      defect: (error) =>
+        safe('defect', () =>
+          outside.defect?.({ message: `invalid ${kind} result for hold ${hold}: ${safeReason(error)}` }),
+        ),
+    })
 
   const clearSyncTimers = (): void => {
     const timer = syncTimer
@@ -1113,6 +1126,9 @@ export const host = (ports: Ports): Host => {
     // lands, which it does whether or not the system has closed
     live.clear()
     for (const signal of signals.values()) abort(signal)
+    for (const [id, signal] of landedWork) if (pendingAborts.has(id)) abort(signal)
+    landedWork.clear()
+    pendingAborts.clear()
     // Giving one up takes it from the table, so the table is read before any is
     for (const work of Array.from(asking.keys())) abandon(work, { ok: false, failure: { kind, message: why } })
     for (const cancel of timers.values()) safe('timer', cancel)
@@ -1316,7 +1332,13 @@ export const host = (ports: Ports): Host => {
                 // Put any previous progress ahead of the outcome. Neither the progress handlers nor
                 // abandonment callbacks can run until the outcome itself has been captured.
                 if (live.delete(work)) flushed(work)
+                // Hide the signal immediately. Earlier inputs, including that last batch,
+                // can still cancel this work. Only a held cancellation needs it after that.
                 signals.delete(work)
+                landedWork.set(work, controller)
+                waiting.push(() => {
+                  if (!pendingAborts.has(work)) landedWork.delete(work)
+                })
                 reserve(() => {
                   const how = landingOf(raw)
                   return { kind: 'settled', work, outcome: how.ok ? how : failed(how.error) }
@@ -1349,7 +1371,7 @@ export const host = (ports: Ports): Host => {
           (raw) =>
             land(() =>
               reserve(() => {
-                const how = landingOf(raw)
+                const how = resourceLanding('acquire', hold, raw)
                 signals.delete(hold)
                 holding.state = how.ok ? 'held' : 'failed'
                 if (how.ok) holding.kept = how.value
@@ -1377,7 +1399,7 @@ export const host = (ports: Ports): Host => {
           (raw) =>
             land(() =>
               reserve(() => {
-                const how = landingOf(raw)
+                const how = resourceLanding('release', hold, raw)
                 holdings.delete(hold)
                 return { kind: 'released', hold, outcome: how.ok ? { ok: true } : failed(how.error) }
               }),
@@ -1386,7 +1408,9 @@ export const host = (ports: Ports): Host => {
         break
       }
       case 'abort': {
-        const signal = signals.get(output.id)
+        const signal = signals.get(output.id) ?? landedWork.get(output.id)
+        landedWork.delete(output.id)
+        pendingAborts.delete(output.id)
         // What was dropped is no longer live as its listeners run, so one that asks a peer asks nothing
         live.delete(output.id)
         batches.delete(output.id)
@@ -1821,6 +1845,7 @@ export const host = (ports: Ports): Host => {
     lastCommit = Math.max(lastCommit, commit)
     // The work an answer launched is delivered as the ask it answers, whichever input began the step
     for (const output of stepped.outputs) {
+      if (watermark && output.kind === 'abort') pendingAborts.add(output.id)
       if (output.kind !== 'launch' || output.asked === undefined) continue
       const ask = deliveries.get(output.asked)
       if (ask !== undefined) working.set(output.work, ask)

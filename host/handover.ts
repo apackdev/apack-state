@@ -30,22 +30,56 @@ export const envelope = (kernel: Kernel, raw: Body, reason: (error: unknown) => 
   }
 }
 
-/** A scheduler supplies the outcome envelope. Inspect just its protocol fields, leaving an
- * acquired resource opaque and thrown errors to the host's specialised conversion. */
-export const landingOf = (raw: Landed): Landed => {
+/** Scheduler records can inherit their protocol fields. Only inspect the two relevant
+ * descriptors, sharing a walk of the prototype chain and never reading the resource. */
+export const landingOf = (
+  raw: Landed,
+  resource?: { kind: 'acquire' | 'release'; defect: (error: unknown) => void },
+): Landed => {
+  let parents: Map<object, object | null> | undefined
   const field = (name: string): unknown => {
-    const held = Object.getOwnPropertyDescriptor(raw, name)
-    if (held && !('value' in held)) throw new TypeError(`the result reads ${name} through a getter`)
-    return held?.value
+    let source: object | null = raw
+    while (source !== null) {
+      const held = Object.getOwnPropertyDescriptor(source, name)
+      if (held) {
+        if (!('value' in held)) throw new TypeError(`the result reads ${name} through a getter`)
+        return held.value
+      }
+      parents ??= new Map()
+      if (!parents.has(source)) {
+        // A broken prototype trap must not be retried when looking for a resource.
+        parents.set(source, null)
+        const next: object | null = Object.getPrototypeOf(source)
+        if (next && parents.has(next)) throw new TypeError('the result has a cyclic prototype chain')
+        parents.set(source, next)
+      }
+      source = parents.get(source)!
+    }
+    return undefined
   }
+  let ok: unknown
+  let problem: { error: unknown } | undefined
   try {
-    const ok = field('ok')
-    if (ok === true) return { ok, value: field('value') }
+    ok = field('ok')
     if (ok === false) return { ok, error: field('error') }
-    throw new TypeError('the result does not say whether it went well')
+    if (ok !== true) throw new TypeError('the result does not say whether it went well')
+    if (!resource) return { ok, value: field('value') }
   } catch (error) {
-    return { ok: false, error }
+    if (!resource || ok === false) return { ok: false, error }
+    problem = { error }
   }
+  // Only an explicit failure rules out an acquisition. Recover its handle before
+  // notifying anyone, even if the status was unreadable. A release has no payload.
+  let value: unknown
+  if (resource.kind === 'acquire') {
+    try {
+      value = field('value')
+    } catch (error) {
+      problem ??= { error }
+    }
+  }
+  if (problem) resource.defect(problem.error)
+  return { ok: true, value }
 }
 
 // Fill the host's private body in place to preserve the identity used for receipts and starts.

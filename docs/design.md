@@ -676,7 +676,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   `progress(p)` each time. The asker sees 1, 2 and 3, even in one frame. Work can keep editing `p`.
   A batch of what work reported is one input. An answer's goes to its asker as an output and is no
   step; a state's own work's runs the `progress` its `write` or `run` declares, once for each update, in one step.
-  A handler of progress that drops the work ends the batch. Past the limit on steps, or once the work has settled
+  A handler of progress that drops the work ends the batch. A final batch queued before settlement
+  can still cancel the work. Its signal aborts when that cancellation leaves the durability gate,
+  or when the system closes if the cancellation is still held. Past the limit on steps, or once the work has settled
   or was dropped, it is ignored. Each update is a handler run and counts against the step's budget: a batch that
   would pass it halts the step, and the rest of the batch is dropped with what the step had queued.
 - **An ask made by work** says which work made it (`by`). It is given up when that work settles or is dropped: its
@@ -717,7 +719,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   edit it. Rebuilding a state from another definition reuses its work wrapper. A synchronous result
   with synchronous cleanup gets one `then` check per call. A user callback that calls other work checks
   its own return. Delivery still follows progress in the usual microtask. A promise or an injected scheduler
-  hands a value over when it delivers it. Acquisition handles remain opaque.
+  hands a value over when it delivers it. A scheduler can supply `ok`, `value` and `error` as own
+  or inherited data properties. The host never calls their getters. Acquisition handles remain opaque.
+  Only an explicit `ok: false` rules out release. If the status is unreadable, the host reports a
+  defect and still gives back the handle it could read.
   Table builders run before this handover. A computed destination (`get at()`) is executable too. It
   runs once after the handler scope closes and the change data has been captured. A getter on `data`
   or inside it is refused without being called.

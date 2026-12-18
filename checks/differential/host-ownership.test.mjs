@@ -16,6 +16,26 @@ const store = {
 const clock = { now: () => 0, after: () => () => {} }
 const make = (kernel, ports) => host({ kernel, store, clock, ...ports })
 
+const heldSteps = () => {
+  let committed = 0,
+    durable = 0,
+    report
+  return {
+    store: {
+      watermark: true,
+      step: (run) => (run((unit) => unit()), { kind: 'committed', commit: ++committed }),
+      committed: () => committed,
+      durable: () => durable,
+      watch: (told) => {
+        report = told
+        return () => {}
+      },
+    },
+    release: (through = committed) => report.durable((durable = through)),
+    lose: () => report.lost(durable, 'lost pending cancellation'),
+  }
+}
+
 const duringPublication = (h, run) => {
   const off = h.subscribe(() => {
     off()
@@ -471,6 +491,169 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     equal(h.faults, [])
   })
 
+  for (const frame of [true, false])
+    for (const delayed of [false, 'release', 'lost'])
+      test(`${name}: progress can abort landed work (frame=${frame}, delayed=${delayed})`, async () => {
+        const held = delayed && heldSteps()
+        let signal,
+          id,
+          aborts = 0
+        const h = make(kernel, {
+          frame: frame ? () => {} : undefined,
+          store: held ? held.store : store,
+          watch: {
+            leaves: (o) => {
+              if (o.kind === 'launch') id = o.work
+            },
+          },
+        })
+        h.start(
+          's',
+          define({
+            initial: 'a',
+            states: {
+              a: {
+                run: {
+                  work: (_, ctx) => {
+                    signal = ctx.signal
+                    signal.addEventListener('abort', () => aborts++)
+                    ctx.progress(1)
+                    return 42
+                  },
+                  progress: () => ({ at: 'b' }),
+                },
+              },
+              b: {},
+            },
+          }),
+        )
+        if (held) held.release()
+        // Allow the result to land before the step that cancelled the work can leave.
+        await Promise.resolve()
+        if (held) {
+          same(signal.aborted, false)
+          same(h.signal(id), undefined)
+          if (delayed === 'lost') held.lose()
+          else held.release()
+        }
+        await h.settled()
+        if (delayed === 'lost') ok(h.closed())
+        else same(h.read('s').at, 'b')
+        same(signal.aborted, true)
+        same(aborts, 1)
+        same(h.signal(id), undefined)
+        h.close('done')
+        same(aborts, 1)
+      })
+
+  for (const kind of ['work', 'acquire'])
+    for (const early of [false, true])
+      for (const verdict of ['release', 'lose'])
+        test(`${name}: ${kind} lands before EXIT leaves (launched before EXIT=${early}, ${verdict})`, async () => {
+          const held = heldSteps()
+          let aborts = 0,
+            releases = 0
+          const job = (_, { signal }) => {
+            signal.addEventListener('abort', () => aborts++)
+            return 42
+          }
+          const active =
+            kind === 'work'
+              ? { run: { work: job } }
+              : {
+                  holds: {
+                    file: {
+                      acquire: job,
+                      release: () => {
+                        releases++
+                      },
+                    },
+                  },
+                }
+          const h = make(kernel, { store: held.store })
+          h.start(
+            's',
+            define({
+              initial: 'a',
+              states: { a: { ...active, on: { EXIT: () => ({ at: 'b' }) } }, b: {} },
+            }),
+          )
+          if (early) held.release(1)
+          h.send('s', { type: 'EXIT' })
+          if (!early) held.release(1)
+          await Promise.resolve()
+          same(aborts, 0)
+          held[verdict]()
+          if (verdict === 'release') {
+            await Promise.resolve()
+            held.release()
+          }
+          await h.settled()
+          same(aborts, kind === 'work' ? 1 : 0)
+          same(releases, kind === 'acquire' ? 1 : 0)
+          equal(h.faults, [])
+        })
+
+  test(name + ': a normal settlement frees its signal without cancelling it', async () => {
+    let signal, id, visible
+    const h = make(kernel, {
+      frame: () => {},
+      calls: (_what, work, job, landed) => {
+        id = work
+        landed({ ok: true, value: job() })
+        visible = h.signal(work)
+      },
+    })
+    h.start(
+      's',
+      define({
+        answers: {
+          SAVE: {
+            work: (_, ctx) => {
+              signal = ctx.signal
+              ctx.progress(1)
+              return 42
+            },
+            done: (o) => o.value,
+          },
+        },
+      }),
+    )
+    equal(await h.ask('s', 'SAVE').outcome, { ok: true, value: 42 })
+    same(visible, undefined)
+    same(h.signal(id), undefined)
+    h.close('done')
+    same(signal.aborted, false)
+  })
+
+  test(name + ': a scheduler can inherit the status, result and error of work', async () => {
+    let reads = 0
+    const h = make(kernel, {
+      calls: (_what, _id, job, landed) => {
+        const value = job()
+        const fields = value ? { ok: true, value } : { ok: false, error: Error('refused') }
+        landed(
+          new Proxy(Object.create(fields), {
+            getPrototypeOf: () => {
+              reads++
+              return fields
+            },
+            get() {
+              throw Error('read the envelope')
+            },
+          }),
+        )
+      },
+    })
+    h.start(
+      's',
+      define({ answers: { SAVE: { work: (item) => item, done: (o) => (o.ok ? o.value : o.failure.message) } } }),
+    )
+    equal(await h.ask('s', 'SAVE', 'value').outcome, { ok: true, value: 'value' })
+    equal(await h.ask('s', 'SAVE', false).outcome, { ok: true, value: 'refused' })
+    same(reads, 2)
+  })
+
   test(name + ': a work port cannot run a landing accessor or lose the first result', async () => {
     let reads = 0
     const h = make(kernel, {
@@ -528,6 +711,54 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     equal(seen, ['failure', 'event'])
     equal(h.faults, [])
   })
+
+  for (const field of ['ok', 'value', 'unknown', 'failed'])
+    test(`${name}: a scheduler respects an inherited acquisition field (${field})`, async () => {
+      const resource = new Map()
+      const releases = []
+      const defects = []
+      let reads = 0
+      const get = () => {
+        reads++
+        throw Error('read an accessor')
+      }
+      const acquired = (value) => {
+        if (field === 'ok') return Object.assign(Object.create({ ok: true }), { value })
+        if (field === 'value') return Object.assign(Object.create({ value }), { ok: true })
+        if (field === 'unknown') return Object.create(Object.defineProperty({ value }, 'ok', { get }))
+        return Object.create(Object.defineProperty({ ok: false }, 'error', { get }))
+      }
+      const h = make(kernel, {
+        outside: { defect: (d) => defects.push(d.message) },
+        calls: (what, _id, job, landed) => {
+          const value = job()
+          const result = what === 'acquire' ? acquired(value) : Object.create({ ok: true })
+          landed(result)
+          landed(result)
+        },
+      })
+      h.start(
+        's',
+        define({
+          holds: {
+            file: {
+              acquire: () => resource,
+              release: (item) => {
+                releases.push(item)
+              },
+              failed: () => {},
+            },
+          },
+        }),
+      )
+      await h.stop()
+      same(reads, 0)
+      same(releases.length, field === 'failed' ? 0 : 1)
+      if (field !== 'failed') same(releases[0], resource)
+      if (field === 'unknown') match(defects[0], /ok.*getter/)
+      else equal(defects, [])
+      equal(h.faults, [])
+    })
 
   test(name + ': a scheduler gives back an opaque resource without reading through either landing proxy', async () => {
     const resource = new Map()
