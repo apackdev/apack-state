@@ -84,10 +84,12 @@ const hasLockedMappedField = (
  * did not change with the value it had. A value reached twice edits one place alone (Decision 4). An edit changes its
  * draft and gives nothing back. One that gives something, or removes a field, throws: a field is set and never removed.
  */
-export const edited = (data: object, edit: (draft: unknown) => unknown): Table => {
+export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey?: object): Table => {
   const rootOwn = ownValues(data)
   const byProxy = new WeakMap<object, DraftNode>()
   const mutatedNodes = new Set<DraftNode>()
+  const changed: Table = {}
+  const targets = registerDrafts(changed, scopeKey)
 
   const materialize = (node: DraftNode): Table => {
     if (node.copy !== undefined) return node.copy
@@ -276,6 +278,8 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
     })
     node.proxy = proxy
     byProxy.set(proxy, node)
+    // A nested value may retain this proxy even when no edit touches it.
+    targets.set(proxy, orig)
     return node
   }
 
@@ -284,16 +288,6 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
   if (gave !== undefined) {
     throw new TypeError('a draft is changed in place, and what changes it gives nothing back: give the field instead')
   }
-
-  // An answer or prepared input beside this edit can hold a proxy even if the edit changed no fields.
-  // The kernel follows that edge to the same final object as a direct assignment in the draft.
-  const changed: Table = {}
-  let outDraft: Map<DraftNode, Table> | undefined
-  const resolveObject = (value: object): object => {
-    const target = byProxy.get(value)
-    return target === undefined ? value : (outDraft?.get(target) ?? target.orig)
-  }
-  registerDrafts(changed, resolveObject)
 
   // Fast path: nothing was mutated at all -> zero copies allocated, zero walks
   if (mutatedNodes.size === 0) return changed
@@ -404,7 +398,7 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
   if (changedNodes.size === 0) return changed
 
   // Step 4: Allocate at most one output object for every changed DraftNode.
-  outDraft = new Map()
+  const outDraft = new Map<DraftNode, Table>()
   const inPlace = new Set<DraftNode>()
 
   const needsMap = (value: unknown): boolean => {
@@ -432,11 +426,13 @@ export const edited = (data: object, edit: (draft: unknown) => unknown): Table =
     } else {
       outDraft.set(node, emptyLike(node.orig))
     }
+    targets.set(node.proxy, outDraft.get(node)!)
   }
 
-  // Step 5: Populate each output once, touching only changed nodes.
+  // Step 5: Populate each output once. A proxy from an enclosing edit may
+  // still change, so substitute only this edit's own proxies here.
   const resolve = (value: unknown): unknown =>
-    typeof value === 'object' && value !== null ? resolveObject(value) : value
+    typeof value === 'object' && value !== null && byProxy.has(value) ? targets.get(value)! : value
   for (const [node, dst] of outDraft) {
     if (inPlace.has(node)) {
       if (node.dirtyChildren !== undefined) {

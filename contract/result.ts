@@ -28,7 +28,8 @@ const edits = (shared[EDITS] ??= new WeakMap<object, Pending>())
 
 export function withEdits(key: object, raw: unknown, settle: Settle): unknown {
   const call = edits.get(key)
-  if (call) call.settle ??= settle
+  // Wrappers return inside out. The outer definition owns the fields kept on a move.
+  if (call) call.settle = settle
   return raw
 }
 

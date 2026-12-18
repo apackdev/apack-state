@@ -17,6 +17,268 @@ for (const [name, create] of [
       return run(sys, defects)
     })
 
+  for (const [kind, change, keys, expected] of [
+    ['a draft alone', { data: (d) => void d.n++ }, ['data'], ['b', 1]],
+    ['a move alone', { at: 'b' }, ['at'], ['b', 2]],
+    ['explicit undefined', { at: undefined, data: undefined }, ['at', 'data'], ['a', 0]],
+    ['hidden fields', Object.defineProperties({}, { at: { value: 'a' }, data: { value: { n: 3 } } }), [], ['b', 2]],
+    ['inherited fields', Object.create({ at: 'a', data: { n: 3 } }), [], ['b', 2]],
+  ]) {
+    check(`spreading a change with ${kind} preserves the other handler's fields`, async (sys, defects) => {
+      const base = state()({ data: { n: 0 }, on: { SET: () => change } })
+      let seen
+      const h = sys.start(
+        's',
+        state()({
+          data: { n: 0 },
+          initial: 'a',
+          states: { a: {}, b: {} },
+          on: {
+            SET: (e, scope) => {
+              const next = base.on.SET(e, scope)
+              seen = Object.keys(next)
+              return { at: 'b', data: { n: 2 }, ...next }
+            },
+          },
+        }),
+      )
+      await sys.send(h, { type: 'SET' })
+      assert.deepEqual(defects, [])
+      assert.deepEqual([sys.read(h).at, sys.read(h).data.n], expected)
+      assert.deepEqual(seen, keys)
+    })
+  }
+
+  for (const move of ['outer', 'inner', 'computed']) {
+    check(`the ${move} move filters a composed draft at its final destination`, async (sys, defects) => {
+      let visits = 0
+      const dropped = new Proxy({}, { ownKeys: () => (++visits, []) })
+      const paths = { initial: 'a', states: { a: { data: { temp: null } }, b: {} } }
+      const base = state()({
+        ...paths,
+        data: { row: { n: 0 }, alias: null },
+        on: {
+          SET: () => {
+            const data = (d) => {
+              d.row.n++
+              d.alias = { row: d.row }
+              d.extra++
+              d.temp = [dropped, new Map()]
+            }
+            if (move === 'outer') return { data }
+            if (move === 'inner') return { at: 'b', data }
+            return {
+              get at() {
+                return 'b'
+              },
+              data,
+            }
+          },
+        },
+      })
+      let original
+      const h = sys.start(
+        's',
+        state()({
+          ...paths,
+          data: { row: { n: 0 }, alias: null, extra: 0 },
+          on: {
+            SET: (e, scope) => {
+              const next = base.on.SET(e, scope)
+              original = Object.freeze(next.data)
+              return move === 'inner' ? next : { at: 'b', ...next }
+            },
+          },
+        }),
+      )
+      await sys.send(h, { type: 'SET' })
+      const { at, data } = sys.read(h)
+      assert.equal(visits, 0)
+      assert.deepEqual(defects, [])
+      assert.deepEqual([at, data.row.n, data.extra, Object.hasOwn(data, 'temp')], ['b', 1, 1, false])
+      assert.equal(data.alias.row, data.row)
+      assert.equal(original.temp[0], dropped)
+    })
+  }
+
+  check('cancelling the inner move keeps edits to the current state', async (sys, defects) => {
+    const paths = { initial: 'a', states: { a: { data: { temp: null } }, b: {} } }
+    const base = state()({ ...paths, on: { SET: () => ({ at: 'b', data: (d) => void (d.temp = 'ok') }) } })
+    const h = sys.start(
+      's',
+      state()({
+        ...paths,
+        on: {
+          SET: (e, scope) => {
+            const next = base.on.SET(e, scope)
+            next.at = undefined
+            return next
+          },
+        },
+      }),
+    )
+    await sys.send(h, { type: 'SET' })
+    assert.deepEqual(defects, [])
+    assert.deepEqual([sys.read(h).at, sys.read(h).data.temp], ['a', 'ok'])
+  })
+
+  check('a move still checks explicit fields beside a composed draft', async (sys, defects) => {
+    const base = state()({ data: { n: 0 }, on: { SET: () => ({ data: (d) => void d.n++ }) } })
+    const h = sys.start(
+      's',
+      state()({
+        initial: 'a',
+        states: { a: { data: { temp: null } }, b: {} },
+        data: { n: 0 },
+        on: {
+          SET: (e, scope) => ({ at: 'b', data: { ...base.on.SET(e, scope).data, temp: 'explicit' } }),
+        },
+      }),
+    )
+    await sys.send(h, { type: 'SET' })
+    assert.equal(defects.length, 1)
+    assert.match(defects[0], /declares the field temp/)
+    assert.deepEqual([sys.read(h).at, sys.read(h).data.n], ['a', 0])
+  })
+
+  check('a computed destination is read only when a composed handler spreads it', async (sys, defects) => {
+    let reads = 0
+    const base = state()({
+      on: {
+        SET: () => ({
+          get at() {
+            reads++
+            return 'b'
+          },
+        }),
+      },
+    })
+    const h = sys.start(
+      's',
+      state()({
+        initial: 'a',
+        states: { a: {}, b: {} },
+        on: {
+          SET: (e, scope) => {
+            const next = base.on.SET(e, scope)
+            assert.equal(reads, 0)
+            return { ...next }
+          },
+        },
+      }),
+    )
+    await sys.send(h, { type: 'SET' })
+    assert.deepEqual(defects, [])
+    assert.equal(reads, 1)
+    assert.equal(sys.read(h).at, 'b')
+  })
+
+  for (const phase of ['answer', 'prepare', 'done']) {
+    check(`a nested answer leaves the outer ${phase} in charge of draft fields`, async (sys, defects) => {
+      const base = state()({ data: { n: 0 }, answers: { GET: (_, scope) => scope.data.n } })
+      const wrap = phase === 'prepare' ? prepared : answered
+      const move = (_, scope) =>
+        wrap(base.answers.GET({}, scope), {
+          at: 'b',
+          data(d) {
+            d.n = 3
+            d.extra = 1
+            d.temporary = new Map()
+          },
+        })
+      const h = sys.start(
+        's',
+        state()({
+          data: { n: 0, extra: 0 },
+          initial: 'a',
+          states: { a: { data: { temporary: null } }, b: {} },
+          answers: (answer) => ({
+            MOVE: phase === 'answer' ? move : answer({ [phase]: move, work: (input) => input }),
+          }),
+        }),
+      )
+      const reply = await sys.ask(h, 'MOVE')
+      assert.deepEqual(defects, [])
+      assert.deepEqual(reply, { ok: true, value: 0 })
+      assert.deepEqual([sys.read(h).at, sys.read(h).data], ['b', { n: 3, extra: 1 }])
+    })
+  }
+
+  check('merging draft changes preserves aliases without opening discarded fields', async (sys, defects) => {
+    let visits = 0
+    const discarded = new Proxy({}, { ownKeys: () => (++visits, []) })
+    const data = { row: { n: 0 }, other: { n: 1 }, alias: null, back: null, discarded: null }
+    const base = state()({
+      data,
+      on: {
+        FIRST: () => ({
+          data(d) {
+            d.alias = Object.freeze({ list: [d.row] })
+            d.row.n++
+            d.discarded = discarded
+          },
+        }),
+        SECOND: () => ({
+          data(d) {
+            d.back = { other: d.other }
+          },
+        }),
+      },
+    })
+    const h = sys.start(
+      's',
+      state()({
+        data,
+        on: {
+          SET: (e, scope) => ({
+            data: { ...base.on.FIRST(e, scope).data, ...base.on.SECOND(e, scope).data, discarded: null },
+          }),
+        },
+      }),
+    )
+    await sys.send(h, { type: 'SET' })
+    const { alias, row, back, other } = sys.read(h).data
+    assert.deepEqual(defects, [])
+    assert.equal(visits, 0)
+    assert.equal(row.n, 1)
+    assert.equal(alias.list[0], row)
+    assert.equal(back.other, other)
+  })
+
+  check('a nested edit leaves a locked reference to the outer draft for capture', async (sys, defects) => {
+    const data = { row: { n: 0 }, alias: { ref: null } }
+    const base = state()({
+      data,
+      on: {
+        INNER: ({ ref }) => ({
+          data(d) {
+            d.alias.ref = ref
+            Object.freeze(d.alias)
+          },
+        }),
+      },
+    })
+    const h = sys.start(
+      's',
+      state()({
+        data,
+        on: {
+          SET: (_, scope) => ({
+            data(d) {
+              d.alias = base.on.INNER({ ref: d.row }, scope).data.alias
+              d.row.n++
+            },
+          }),
+        },
+      }),
+    )
+    await sys.send(h, { type: 'SET' })
+    const { row, alias } = sys.read(h).data
+    assert.deepEqual(defects, [])
+    assert.equal(row.n, 1)
+    assert.equal(alias.ref, row)
+  })
+
   for (const via of ['SET', 'GET', 'SAVE', 'DENY']) {
     check(`a draft from ${via} shares the first observation of a new value`, async (sys, defects) => {
       let reads = 0

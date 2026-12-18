@@ -9,7 +9,7 @@
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { withEdits, type Editing } from '../contract/result.ts'
-import { inspectChange } from '../contract/change.ts'
+import { draftTable, inspectChange } from '../contract/change.ts'
 import { returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
@@ -200,19 +200,13 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
 const settleNext = (gave: unknown, data: Data, root: Def, scopeKey: object, editing?: Editing): unknown => {
   if (typeof gave !== 'object' || gave === null) return gave
   const change = inspectChange(scopeKey, gave)
-  if (
-    typeof change.data !== 'function' ||
-    (change.envelope.proto !== Object.prototype && change.envelope.proto !== null)
-  )
-    return change
-  const edit = change.data as (draft: unknown) => unknown
-  const changed = edited(data, editing ? (draft) => editing(() => edit(draft)) : edit)
+  if (typeof change.data === 'function') {
+    if (change.envelope.proto !== Object.prototype && change.envelope.proto !== null) return change
+    const edit = change.data as (draft: unknown) => unknown
+    change.data = edited(data, editing ? (draft) => editing(() => edit(draft)) : edit, scopeKey)
+  } else if (!draftTable(change.data)) return change
   const target: unknown = Object.getOwnPropertyDescriptor(change, 'at')?.value
-  if (typeof target === 'string') {
-    const kept = fieldsAlong(root, target)
-    for (const field of Object.keys(changed)) if (!kept.has(field)) delete changed[field]
-  }
-  change.data = changed
+  change.keep(typeof target === 'string' ? fieldsAlong(root, target) : undefined)
   return change
 }
 

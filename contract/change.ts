@@ -1,15 +1,30 @@
 import { mirrors } from './mirrors.ts'
 import { CaptureError, enumerate, Handover, type Adapter, type Header } from './ownership.ts'
 
-// An edit can put draft proxies inside a caller's object. Resolve them during the
-// kernel's capture, even when the state came from a second copy of the package.
-// Only the fresh table of edited fields is a key, never the caller's object.
-const DRAFTS = Symbol.for('@apackdev/state/drafts/v1')
-const shared = globalThis as { [DRAFTS]?: WeakMap<object, Adapter> }
-const drafts = (shared[DRAFTS] ??= new WeakMap<object, Adapter>())
+// Composed handlers can spread several edits into one change. Share the lookup
+// by the invocation's raise function, even across installed copies. Neither a
+// retained change nor a retained scope should keep discarded drafts alive.
+class Drafts implements Adapter {
+  readonly targets = new WeakMap<object, object>()
+  resolve(value: object): object {
+    return this.targets.get(value) ?? value
+  }
+  untracked<T>(run: () => T): T {
+    return run()
+  }
+}
+const DRAFTS = Symbol.for('@apackdev/state/drafts/v2')
+const shared = globalThis as { [DRAFTS]?: WeakMap<object, Drafts> }
+const drafts = (shared[DRAFTS] ??= new WeakMap<object, Drafts>())
 
-export function registerDrafts(data: object, resolve: Adapter['resolve']): void {
-  drafts.set(data, { resolve, untracked: (run) => run() })
+export function registerDrafts(data: object, key?: object): WeakMap<object, object> {
+  let group = key && drafts.get(key)
+  if (!group) {
+    group = new Drafts()
+    if (key) drafts.set(key, group)
+  }
+  drafts.set(data, group)
+  return group.targets
 }
 
 export function draftsOf(data: unknown): Adapter | undefined {
@@ -21,33 +36,63 @@ export function draftsOf(data: unknown): Adapter | undefined {
 // definition or passing it to another installed copy can wrap it again.
 class Inspected {
   readonly #header: Header
-  readonly at: unknown
-  data: unknown
-  constructor(header: Header, at: PropertyDescriptor | undefined, data: unknown) {
+  #kept: ReadonlySet<string> | undefined
+  declare readonly at: unknown
+  declare data: unknown
+  constructor(header: Header, at: PropertyDescriptor | undefined, data: unknown, enumerable?: boolean) {
     this.#header = header
-    this.at = at?.value
-    this.data = data
-    // A composed handler can spread this result. Keep the same two public
-    // fields and defer a computed destination until somebody reads it.
+    // An absent field must not overwrite an earlier field in a spread. Keep
+    // hidden fields hidden and defer a computed destination until it is read.
     if (at?.get) {
       const get = at.get
-      Object.defineProperty(this, 'at', { get: () => Reflect.apply(get, header.source, []) })
-    }
+      Object.defineProperty(this, 'at', {
+        enumerable: at.enumerable === true,
+        get: () => Reflect.apply(get, header.source, []),
+      })
+    } else if (at?.enumerable) this.at = at.value
+    else if (at) Object.defineProperty(this, 'at', { value: at.value })
+    if (enumerable === false) Object.defineProperty(this, 'data', { value: data, writable: true })
+    else if (enumerable || data !== undefined) this.data = data
   }
   static known(value: object): value is Inspected {
     return #header in value
+  }
+  // The last typed wrapper decides which fields survive. Until the kernel
+  // takes the change, a caller may still spread it or select another target.
+  keep(fields: ReadonlySet<string> | undefined): void {
+    this.#kept = fields
+  }
+  static finish(change: Inspected): Inspected {
+    const kept = change.#kept
+    if (!kept) return change
+    const data = change.data
+    if (!draftTable(data)) return change
+    const keys = Reflect.ownKeys(data)
+    if (keys.every((key) => typeof key !== 'string' || kept.has(key))) return change
+    // The table may be reused or frozen. Copy descriptors without opening
+    // values or invoking an accessor, even on a field the move drops.
+    const selected = Object.create(Object.getPrototypeOf(data) as object | null) as object
+    for (const key of keys) {
+      const field = Object.getOwnPropertyDescriptor(data, key)!
+      if (!field.enumerable || typeof key !== 'string' || kept.has(key)) Object.defineProperty(selected, key, field)
+    }
+    drafts.set(selected, drafts.get(data)!)
+    return new Inspected(change.#header, Object.getOwnPropertyDescriptor(change, 'at'), selected)
   }
   get envelope(): Header {
     return this.#header
   }
   access(payload?: Handover): Handover {
-    return new Handover(payload?.result, this.#header, draftsOf(this.data))
+    return new Handover(payload?.result, this.#header, draftsOf(this.data) ?? drafts.get(this))
   }
 }
-const CHANGE = Symbol.for('@apackdev/state/inspected-change/v1')
+const CHANGE = Symbol.for('@apackdev/state/inspected-change/v2')
 const registry = globalThis as { [CHANGE]?: typeof Inspected }
 const Change = (registry[CHANGE] ??= Inspected)
 export type Change = Inspected
+
+export const draftTable = (value: unknown): value is object =>
+  typeof value === 'object' && value !== null && drafts.has(value) && !Change.known(value)
 
 // A typed handler may call and spread another handler. Suspend its own
 // scope only while inspecting the returned envelope, then let the explicit
@@ -59,15 +104,22 @@ export const inspecting = (key: object): boolean => reading.includes(key)
 export function inspectChange(key: object, value: object): Change {
   reading.push(key)
   try {
-    return unpack(value)
+    const change = inspect(value)
+    const group = drafts.get(key)
+    if (group && change !== value) drafts.set(change, group)
+    return change
   } finally {
     reading.pop()
   }
 }
 
+export function unpack(raw: unknown): Change {
+  return Change.finish(inspect(raw))
+}
+
 // A change can also be a node in the payload. Save every descriptor by
 // position, including symbols, hidden fields and keys that disappeared.
-export function unpack(raw: unknown): Change {
+function inspect(raw: unknown): Change {
   const invalid = 'a handler returns a change or nothing, and is synchronous'
   if (typeof raw !== 'object' || raw === null) throw new CaptureError(invalid)
   if (Change.known(raw)) return raw
@@ -106,7 +158,8 @@ export function unpack(raw: unknown): Change {
       const read = (key: string) => {
         const field = Object.getOwnPropertyDescriptor(source, key)
         partial.set(key, field)
-        return field
+        // Inherited controls work on a direct return but never spread.
+        return field?.enumerable ? { ...field, enumerable: false } : field
       }
       then ??= read('then')
       at ??= read('at')
@@ -118,5 +171,5 @@ export function unpack(raw: unknown): Change {
   }
   if (then && (!('value' in then) || typeof then.value === 'function')) throw new CaptureError(invalid)
   if ((data && !('value' in data)) || (at && !('value' in at) && !at.get)) throw new CaptureError(invalid)
-  return new Change(header, at, data?.value)
+  return new Change(header, at, data?.value, data?.enumerable)
 }

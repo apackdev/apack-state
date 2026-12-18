@@ -747,7 +747,13 @@ Settled in it, each a claim in [claims.md](claims.md):
   A helper's control fields must be own data properties. A malformed helper fails the ask before any
   change is applied. The change itself can supply inherited fields. Inspection runs with the handler
   scope closed. Only the draft body can use that scope again. A handler can spread the change
-  returned by another handler without copying private inspection records.
+  returned by another handler. Only its own enumerable fields spread. An absent field leaves
+  an earlier field alone, while an explicit `undefined` replaces it. The outer answer, `prepare`
+  or `done` decides which draft fields survive a move. The same applies when a handler spreads
+  another handler's change and changes the destination. Spreading the fields of `data` itself
+  creates an explicit update, so each field must be valid. Merging several edits from one invocation
+  preserves references to their edited rows, even inside another object. Discarded fields need
+  no inspection.
 - **Every successful capture counts.** A handler filtering by `!==` in `REMOVE(x)` removes an unchanged
   item added by `ADD(x)`. Edit `x`, send `INSPECT(x)`, then restore it before `REMOVE(x)` and the item stays,
   even when `INSPECT` stored nothing. If only another system saw the edit, removal succeeds. A refusal
