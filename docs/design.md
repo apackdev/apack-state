@@ -681,9 +681,13 @@ Settled in it, each a claim in [claims.md](claims.md):
   `progress(p)` each time. The asker sees 1, 2 and 3, even in one frame. Work can keep editing `p`.
   A batch of what work reported is one input. An answer's goes to its asker as an output and is no
   step; a state's own work's runs the `progress` its `write` or `run` declares, once for each update, in one step.
-  A handler of progress that drops the work ends the batch. A final batch queued before settlement
-  can still cancel the work. Its signal aborts when that cancellation leaves the durability gate,
-  or when the system closes if the cancellation is still held. Past the limit on steps, or once the work has settled
+  A handler of progress that drops the work ends the batch. The host captures a result as it lands,
+  then delivers the final batch and any cancellation from its listener before settling the work.
+  This applies to synchronous and asynchronous work, even when the batch waits for durability.
+  Stopping the answering state abandons the ask and skips `done`. Calling `gone()` gives up the
+  answer, and `done` still runs once if the answering state remains active. Both abort the signal
+  when cancellation leaves the durability gate, or at close if cancellation is still held.
+  Past the limit on steps, or once the work has settled
   or was dropped, it is ignored. Each update is a handler run and counts against the step's budget: a batch that
   would pass it halts the step, and the rest of the batch is dropped with what the step had queued.
 - **An ask made by work** says which work made it (`by`). It is given up when that work settles or is dropped: its
@@ -726,8 +730,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   its own return. Delivery still follows progress in the usual microtask. A promise or an injected scheduler
   hands a value over when it delivers it. A scheduler can supply `ok`, `value` and `error` as own
   or inherited data properties. The host never calls their getters. Acquisition handles remain opaque.
-  Only an explicit `ok: false` rules out release. If the status is unreadable, the host reports a
-  defect and still gives back the handle it could read.
+  A scheduler must include a readable `value` on a successful acquisition, even for `undefined`.
+  An explicit `ok: false` rules out release. If the status is unreadable, the host reports a
+  defect and still gives back any readable handle. With no readable handle the host reports a
+  possible leak once, identifying the hold. It acknowledges the release without calling user code.
+  This also applies if the acquisition completes during shutdown or after close.
   Table builders run before this handover. A computed destination (`get at()`) is executable too. It
   runs once after the handler scope closes and the change data has been captured. A getter on `data`
   or inside it is refused without being called.
@@ -781,10 +788,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   flight. The host normalises whatever work threw into plain data before handing it to the kernel: an `Error` becomes
   `{ name, message, stack? }` with its `code` (text or number) and `cause` normalised the same way, an acyclic plain
   value is cloned into fresh plain objects and arrays (so no lying Proxy enters the kernel), and anything else becomes
-  `{ name: 'Thrown', message }`. An acquire or a release gives the kernel
-  nothing but whether it went well, so one that does not say it failed is taken to have gone well, whatever else it
-  says or fails to say: that is the reading that leaks nothing, since what may be held is then released when its state
-  is left. What it could not read is a defect.
+  `{ name: 'Thrown', message }`. The kernel receives the status of each acquisition or release.
+  It treats an ambiguous outcome as success so it requests release for anything that may be held.
+  The host owns the actual handle and reports any scheduler defect as described above.
 - **One observation per outside node per handover.** Inspect its prototype, then its own keys, then each
   own descriptor in order, descending into a child as it is met. A compound result is one handover.
   For example, in `answered({ saved: change }, change)`, the answer and the state use the same reading
@@ -1782,7 +1788,11 @@ Each was the owner's to decide, was needed to go on, and can be reversed:
 - **An ask made of a system that has closed ends at once**, as the kind its close was.
 - **An asker's name is one open ask's.** The kernel answers an ask by the name of whoever asked, so the host
   refuses a second ask under a name that has one open, by throwing. An ask given no name, and one work makes, is
-  given a name no open ask has.
+  given a name no open ask has. Inputs reserve their order before the host reads an ask's options
+  or a raw input's fields. A throwing option releases its place and leaves nested asks intact.
+  A nested departure can cancel the enclosing ask, but an earlier departure cannot give up a later ask.
+  If a nested duplicate is discovered only after its call returns, the host ends that ask as
+  `unavailable` or reports a defect for a raw input. Neither duplicate reaches the kernel.
 - **A name whose asker has gone is that ask's until its answer can no longer leave.** The answer to an ask that
   was given up may be held for the store still, and it leaves by the name. So the host keeps the name until the
   store is durable to the commit by which the kernel was told the asker had gone, and refuses an ask under it

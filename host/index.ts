@@ -646,7 +646,7 @@ interface Open {
    */
   readonly goneBy?: number
   /** Its asker has gone, and the kernel is still to be told: the name is kept, whatever leaves for it meanwhile. */
-  readonly going?: true
+  readonly going?: Body
 }
 
 /** What an ask was delivered as. */
@@ -658,7 +658,7 @@ interface Delivered {
 interface Holding {
   readonly release: (held: unknown) => unknown
   /** Whether its acquire has ended, and gave something to give back. */
-  state: 'acquiring' | 'held' | 'failed'
+  state: 'acquiring' | 'held' | 'failed' | 'missing'
   kept: unknown
   /** Whether a release that left has given it back, or is doing so. */
   released: boolean
@@ -682,6 +682,9 @@ export const host = (ports: Ports): Host => {
   const waiting: (() => void)[] = []
   const faults: unknown[] = []
   const open = new Map<string, Open>()
+  // An envelope can ask or give up a name from a trap before its own name
+  // has been read. Commit those name changes in arrival order, once known.
+  const admissions: (() => void)[] = []
   /** How far the store has said it is durable, which is how far the gate has let go. */
   let durable = Number.NEGATIVE_INFINITY
   /** Includes confirmations still queued behind this step and the watermark verified by close(). */
@@ -696,6 +699,13 @@ export const host = (ports: Ports): Host => {
   const pendingAborts = new Set<number>()
   /** Only work, never an acquire, can still need cancellation after landing. */
   const landedWork = new Map<number, Aborts>()
+  // A progress listener can stop its answering state or give up the ask. Keep
+  // one settlement per work across all its batches and any resulting abort.
+  interface Progress {
+    remaining: number
+    settlement?: Body
+  }
+  const progress = new Map<number, Progress>()
   const dispatch = ports.calls ?? direct(handovers, signals)
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
@@ -725,6 +735,7 @@ export const host = (ports: Ports): Host => {
   interface LeavingStep {
     readonly through: number
     readonly waiter: SendWaiter | undefined
+    readonly progress?: number
   }
   const awaited = new Map<Body, SendWaiter>()
   /** What is told whether a start was taken, by the input, until the step that takes it. */
@@ -788,7 +799,7 @@ export const host = (ports: Ports): Host => {
     })
   }
 
-  const resourceLanding = (kind: 'acquire' | 'release', hold: number, control: Control<Landed>): Landed =>
+  const resourceLanding = (kind: 'acquire' | 'release', hold: number, control: Control<Landed>) =>
     landingOf(control, {
       kind,
       defect: (error) =>
@@ -1138,8 +1149,9 @@ export const host = (ports: Ports): Host => {
     // lands, which it does whether or not the system has closed
     live.clear()
     for (const signal of signals.values()) abort(signal)
-    for (const [id, signal] of landedWork) if (pendingAborts.has(id)) abort(signal)
+    for (const [id, signal] of landedWork) if (pendingAborts.has(id) || progress.has(id)) abort(signal)
     landedWork.clear()
+    progress.clear()
     pendingAborts.clear()
     // Giving one up takes it from the table, so the table is read before any is
     for (const work of Array.from(asking.keys())) abandon(work, { ok: false, failure: { kind, message: why } })
@@ -1240,18 +1252,19 @@ export const host = (ports: Ports): Host => {
     })
   }
 
-  const gone = (input: Body): void => {
+  const markGone = (input: Body): void => {
     // From here the name is of an ask that was given up, though the kernel is told only once it is this input's turn
-    if (input.kind === 'asker-gone' && open.has(input.from)) {
+    if (input.kind === 'asker-gone') {
       const asker = open.get(input.from)
-      open.set(input.from, { going: true })
+      if (!asker || asker.going || asker.goneBy !== undefined) return
+      open.set(input.from, { going: input })
       // Whoever said it, the ask under that name has ended for its asker
-      asker?.resolve?.({ ok: false, failure: { kind: 'gone', message: 'whoever asked has gone' } })
+      asker.resolve?.({ ok: false, failure: { kind: 'gone', message: 'whoever asked has gone' } })
     }
   }
 
   const send = (input: Body, adapter?: Adapter): void => {
-    gone(input)
+    markGone(input)
     if (closed !== undefined) return turn(() => take(input))
     // Reserve the position before any payload trap can submit something else.
     if (busy) {
@@ -1267,18 +1280,88 @@ export const host = (ports: Ports): Host => {
 
   // An injected scheduler or raw input can reenter even before the body exists. Reserve both
   // the FIFO position and the observation before reading a descriptor or formatting an error.
-  const reserve = <T extends object>(read: (control: Control<T>) => Body | undefined, parent: T): void =>
+  const reserve = <T extends object>(
+    read: (control: Control<T>) => Body | undefined,
+    parent: T,
+    deliver = take,
+    accepted?: () => boolean,
+  ): void =>
     admit(() => {
       let next: Body | undefined
       waiting.push(() => {
-        if (next !== undefined) take(next)
+        if (next !== undefined) deliver(next)
       })
       handovers.observe((history) => {
         const control: Control<T> = { parent }
         next = read(control)
-        return next && closed === undefined ? observeBody(history, next, control.adapter, parent) : undefined
+        if (!next || closed !== undefined) return
+        const observed = observeBody(history, next, control.adapter, parent)
+        // A nested duplicate is known only after its enclosing input has
+        // returned. Never take it or let it advance the snapshot history.
+        if (!accepted) return observed
+        return (h) => {
+          if (accepted()) observed?.(h)
+          else next = undefined
+        }
       })
     })
+
+  // An option getter, just like a raw descriptor trap, can submit another
+  // input before we know the first name. Reserve the input and its name
+  // together. A failed read gives up only its own place.
+  interface Admission {
+    input: Body
+    claim: () => boolean
+  }
+  const namedInput = (parent: object, read: () => Admission | undefined): void => {
+    const outer = admissions.length === 0
+    let accepted = false
+    let request: Admission | undefined
+    reserve(
+      () => {
+        admissions.push(() => {
+          accepted = request?.claim() ?? false
+        })
+        try {
+          request = read()
+        } finally {
+          if (outer) {
+            for (const admitName of admissions) admitName()
+            admissions.length = 0
+          }
+        }
+        return outer && !accepted ? undefined : request?.input
+      },
+      parent,
+      take,
+      outer ? undefined : () => accepted,
+    )
+  }
+
+  const nestedAsk = (input: Body, claim: () => boolean): void => namedInput(input, () => ({ input, claim }))
+
+  const settle = (input: Body): void => {
+    if (input.kind === 'settled') {
+      const outstanding = progress.get(input.work)
+      if (outstanding) {
+        outstanding.settlement = input
+        return
+      }
+      if (!pendingAborts.has(input.work)) landedWork.delete(input.work)
+    }
+    take(input)
+  }
+
+  // Run behind the inputs the listener submitted. If one cancelled the work,
+  // its abort must leave the gate before the kernel can run the done handler.
+  const resumeSettlement = (work: number, after: 'progress' | 'abort'): void => {
+    const outstanding = progress.get(work)
+    if (!outstanding) return
+    if (after === 'progress') outstanding.remaining--
+    if (outstanding.remaining || pendingAborts.has(work)) return
+    progress.delete(work)
+    if (outstanding.settlement) settle(outstanding.settlement)
+  }
 
   const act = (output: Output, step: number): void => {
     switch (output.kind) {
@@ -1319,23 +1402,29 @@ export const host = (ports: Ports): Host => {
                 const root = typeof target === 'string' ? undefined : target.root
                 const at = root ?? (target as string)
                 return new Promise((resolve) => {
-                  let from = `work ${work} ask ${++asked}`
-                  // A name the host makes is one no open ask has
-                  while (open.has(from)) from = `work ${work} ask ${++asked}`
                   if (closed !== undefined) {
                     resolve({ ok: false, failure: { kind: closed, message: 'the system has stopped' } })
                     return
                   }
-                  open.set(from, progress === undefined ? { resolve } : { resolve, progress })
-                  send({
-                    kind: 'ask',
+                  const input = {
+                    kind: 'ask' as const,
                     to: at,
                     name: ask,
                     args,
-                    from,
+                    from: `work ${work} ask ${++asked}`,
                     by: work,
-                    ...(root === undefined ? {} : { root: true }),
-                  })
+                    ...(root === undefined ? {} : { root: true as const }),
+                  }
+                  const claim = () => {
+                    while (open.has(input.from)) input.from = `work ${work} ask ${++asked}`
+                    open.set(input.from, progress === undefined ? { resolve } : { resolve, progress })
+                    return true
+                  }
+                  if (admissions.length) nestedAsk(input, claim)
+                  else {
+                    claim()
+                    send(input)
+                  }
                 })
               },
             }),
@@ -1345,17 +1434,18 @@ export const host = (ports: Ports): Host => {
                 // Put any previous progress ahead of the outcome. Neither the progress handlers nor
                 // abandonment callbacks can run until the outcome itself has been captured.
                 if (live.delete(work)) flushed(work)
-                // Hide the signal immediately. Earlier inputs, including that last batch,
-                // can still cancel this work. Only a held cancellation needs it after that.
+                // Hide the signal immediately. A progress listener or a held
+                // cancellation may still need it before the result is taken.
                 signals.delete(work)
                 landedWork.set(work, controller)
-                waiting.push(() => {
-                  if (!pendingAborts.has(work)) landedWork.delete(work)
-                })
-                reserve((control) => {
-                  const how = landingOf(control)
-                  return { kind: 'settled', work, outcome: how.ok ? how : failed(how.error, control) }
-                }, raw)
+                reserve(
+                  (control) => {
+                    const how = landingOf(control)
+                    return { kind: 'settled', work, outcome: how.ok ? how : failed(how.error, control) }
+                  },
+                  raw,
+                  settle,
+                )
                 abandon(work, ended('the work that asked has ended'))
               }),
             ),
@@ -1386,8 +1476,18 @@ export const host = (ports: Ports): Host => {
               reserve((control) => {
                 const how = resourceLanding('acquire', hold, control)
                 signals.delete(hold)
-                holding.state = how.ok ? 'held' : 'failed'
-                if (how.ok) holding.kept = how.value
+                const missing = how.missingHandle
+                if (missing) {
+                  holding.state = 'missing'
+                  safe('defect', () =>
+                    outside.defect?.({
+                      message: `invalid acquire result for hold ${hold}: no handle to release, resource may have leaked (${safeReason(missing.error)})`,
+                    }),
+                  )
+                } else {
+                  holding.state = how.ok ? 'held' : 'failed'
+                  if (how.ok) holding.kept = how.value
+                }
                 // A gate that closed while this was being acquired asked for nothing, so it is given back here
                 if (closed !== undefined) giveBack(hold, holding)
                 return { kind: 'acquired', hold, outcome: how.ok ? { ok: true } : failed(how.error, control) }
@@ -1399,8 +1499,15 @@ export const host = (ports: Ports): Host => {
       case 'release': {
         const hold = output.hold
         const holding = holdings.get(hold)
-        if (holding !== undefined) holding.released = true
         live.delete(hold)
+        if (holding?.state === 'missing') {
+          // Acknowledge the kernel's release so stops and drains can complete.
+          // The scheduler lost the handle, so no user release can safely run.
+          holdings.delete(hold)
+          send({ kind: 'released', hold, outcome: { ok: true } })
+          break
+        }
+        if (holding !== undefined) holding.released = true
         landing += 1
         calls(
           'release',
@@ -1429,6 +1536,7 @@ export const host = (ports: Ports): Host => {
         batches.delete(output.id)
         if (signal !== undefined) abort(signal)
         abandon(output.id, ended('the work that asked was dropped'))
+        if (progress.get(output.id)?.remaining === 0) waiting.push(() => resumeSettlement(output.id, 'abort'))
         break
       }
       case 'follow': {
@@ -1564,6 +1672,8 @@ export const host = (ports: Ports): Host => {
             watch.leaves?.(one, output.commit)
             act(one, step?.number ?? 0)
           }
+          const work = leftStep?.progress
+          if (work !== undefined) waiting.push(() => resumeSettlement(work, 'progress'))
           const receipt = leftStep?.waiter?.receipt
           if (receipt && outputs.length > 1) {
             receipts ??= []
@@ -1864,9 +1974,9 @@ export const host = (ports: Ports): Host => {
       if (ask !== undefined) working.set(output.work, ask)
     }
     if (input.kind === 'settled') working.delete(input.work)
-    if (input.kind === 'asker-gone') deliveries.delete(input.from)
     // The answer to an ask that was given up may be held still, and the name is that ask's until it has left
-    if (input.kind === 'asker-gone' && open.get(input.from)?.going) {
+    if (input.kind === 'asker-gone' && open.get(input.from)?.going === input) {
+      deliveries.delete(input.from)
       if (watermark && commit > durable) open.set(input.from, { goneBy: commit })
       else open.delete(input.from)
     }
@@ -1893,7 +2003,12 @@ export const host = (ports: Ports): Host => {
     // A lower read-only snapshot still waits behind all earlier writes in publication order.
     through = Math.max(commit, through)
     if (watermark && hasOutput(stepped.outputs)) lastOutputCommit = through
-    leaving.push({ through, waiter })
+    if (input.kind === 'progress' && stepped.outputs.some((o) => o.kind === 'progress' && open.get(o.to)?.progress)) {
+      const outstanding = progress.get(input.work)
+      if (outstanding) outstanding.remaining++
+      else progress.set(input.work, { remaining: 1 })
+      leaving.push({ through, waiter, progress: input.work })
+    } else leaving.push({ through, waiter })
     into({
       kind: 'committed',
       commit,
@@ -2018,65 +2133,116 @@ export const host = (ports: Ports): Host => {
         send(input, adapter)
       }),
     ask: (to, ask, args, asker) => {
-      let from = asker?.from ?? `ask ${++asks}`
-      if (asker?.from === undefined) while (open.has(from)) from = `ask ${++asks}`
-      else if (open.has(from)) {
-        throw new Error(
-          open.get(from)?.goneBy === undefined && !open.get(from)?.going
-            ? `${from} has an ask open, and a name is one open ask's`
-            : `${from} gave up an ask whose answer may yet leave, and a name is that ask's until it cannot`,
-        )
-      }
+      const nested = admissions.length !== 0
+      let duplicate: Error | undefined
+      let unreadable: { error: unknown } | undefined
       let gone = (): void => {}
-      const outcome = new Promise<Outcome>((resolve) => {
-        open.set(from, { resolve, ...(asker?.progress === undefined ? {} : { progress: asker.progress }) })
-        if (closed !== undefined) {
-          end(from, { ok: false, failure: { kind: closed, message: 'the system has stopped' } })
-          return
-        }
-        const boundWhy = softBoundReason()
-        if (boundWhy !== undefined) {
-          end(from, { ok: false, failure: { kind: 'unavailable', message: boundWhy } })
-          return
-        }
-        gone = () => {
-          if (open.get(from)?.resolve !== resolve) return
-          send({ kind: 'asker-gone', from })
-        }
-        const caused = asker?.caused
-        const input: Body = {
-          kind: 'ask',
-          to,
-          name: ask,
-          args,
-          from,
-          ...(caused === undefined ? {} : { origin: caused }),
-          ...(asker?.run === undefined ? {} : { run: asker.run }),
-        }
-        if (caused !== undefined) ties.add(input)
-        if (asker?.delivery !== undefined) deliveries.set(from, { delivery: asker.delivery })
-        send(input)
+      const outcome = new Promise<Outcome>((resolve, reject) => {
+        namedInput(resolve, () => {
+          let requested: string | undefined
+          try {
+            requested = asker?.from
+          } catch (error) {
+            unreadable = { error }
+            return
+          }
+          let from = requested ?? `ask ${++asks}`
+          if (requested !== undefined && open.has(from)) {
+            duplicate = new Error(
+              open.get(from)?.goneBy === undefined && !open.get(from)?.going
+                ? `${from} has an ask open, and a name is one open ask's`
+                : `${from} gave up an ask whose answer may yet leave, and a name is that ask's until it cannot`,
+            )
+            return
+          }
+          const boundWhy = softBoundReason()
+          if (closed !== undefined || boundWhy !== undefined) {
+            const result = {
+              ok: false as const,
+              failure: {
+                kind: closed ?? 'unavailable',
+                message: closed !== undefined ? 'the system has stopped' : boundWhy!,
+              },
+            }
+            if (!nested) {
+              while (open.has(from)) from = `ask ${++asks}`
+              open.set(from, { resolve })
+              end(from, result)
+            } else resolve(result)
+            return
+          }
+          try {
+            const { progress, caused, run, delivery } = asker ?? {}
+            const entry = { resolve, ...(progress === undefined ? {} : { progress }) }
+            const input = {
+              kind: 'ask' as const,
+              to,
+              name: ask,
+              args,
+              from,
+              ...(caused === undefined ? {} : { origin: caused }),
+              ...(run === undefined ? {} : { run }),
+            }
+            if (caused !== undefined) ties.add(input)
+            const claim = () => {
+              if (requested === undefined) while (open.has(from)) from = `ask ${++asks}`
+              if (open.has(from)) {
+                resolve({ ok: false, failure: { kind: 'unavailable', message: from + ' has an ask open' } })
+                return false
+              }
+              input.from = from
+              open.set(from, entry)
+              if (delivery !== undefined) deliveries.set(from, { delivery })
+              return true
+            }
+            gone = () => {
+              if (!admissions.length) {
+                if (open.get(from) === entry) send({ kind: 'asker-gone', from })
+                return
+              }
+              // The ask itself may still be awaiting admission.
+              const departure = { kind: 'asker-gone' as const, from }
+              nestedAsk(departure, () => {
+                if (open.get(from) !== entry) return false
+                departure.from = from
+                markGone(departure)
+                return true
+              })
+            }
+            return { input, claim }
+          } catch (error) {
+            reject(error)
+            return
+          }
+        })
       })
+      if (unreadable) throw unreadable.error
+      if (duplicate) throw duplicate
       return { outcome, gone: () => gone() }
     },
     input: (raw) => {
       if (closed !== undefined) return
       let duplicate: Error | undefined
-      reserve(() => {
+      const nested = admissions.length !== 0
+      namedInput(raw, () => {
         const input = envelope(kernel, raw, safeReason)
-        if (input.kind === 'ask') {
-          if (open.has(input.from)) {
-            duplicate = new Error(
-              `${input.from} has an ask, and a name is one ask's until its answer can no longer leave`,
-            )
-            return
+        const claim = () => {
+          if (input.kind !== 'ask') {
+            markGone(input)
+            return true
           }
-          open.set(input.from, {})
+          if (!open.has(input.from)) {
+            open.set(input.from, {})
+            return true
+          }
+          const message = `${input.from} has an ask, and a name is one ask's until its answer can no longer leave`
+          duplicate = new Error(message)
+          if (nested) safe('defect', () => outside.defect?.({ message }))
+          return false
         }
-        gone(input)
-        return input
-      }, raw)
-      if (duplicate !== undefined) throw duplicate
+        return { input, claim }
+      })
+      if (duplicate) throw duplicate
     },
     read: (ref) => same(ref, kernel.read(shown, ref)),
     run: (ref) => kernel.run(shown, ref),

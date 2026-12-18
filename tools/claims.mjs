@@ -104,7 +104,7 @@ export const CLAIMS = [
   // ---- A step ----
   {
     id: 'step.input-frozen',
-    says: 'What an input hands a handler, an event, an ask’s arguments, what a start gives, what work gave or reported and how an acquire or a release ended, what a handler raises or tells, and what an ask answers, is plain data with no cycle and is frozen through before anything sees it, so no handler makes the input it was given another input. Freezing reaches plain objects (including null-prototype objects) and plain arrays through every own key, listed or not, text or symbol, and calls no getter. A value that reads a key through a getter, holds a non-plain object or function (such as a Map, Set, Date, bytes, Error, RegExp, Promise, or class instance), or holds itself in a cycle, at any depth, is taken nowhere and the refusal names the path: a definition holding one in its data is not defined, a change or answer holding one is refused, an event, an ask or a start holding one is a defect that runs no handler, the ask answered that it failed, and work that ended with one has failed, while an acquire or a release that does not say it failed is taken to have gone well, whatever else it says, so that what may be held is released. The first observed descriptors decide what the snapshot holds. The caller keeps the source unchanged on success and failure. An input’s own fields are each read once and through no getter, and an input that reads one through a getter is a defect and nothing else.',
+    says: 'What an input hands a handler, an event, an ask’s arguments, what a start gives, what work gave or reported and how an acquire or a release ended, what a handler raises or tells, and what an ask answers, is plain data with no cycle and is frozen through before anything sees it, so no handler makes the input it was given another input. Freezing reaches plain objects (including null-prototype objects) and plain arrays through every own key, listed or not, text or symbol, and calls no getter. A value that reads a key through a getter, holds a non-plain object or function (such as a Map, Set, Date, bytes, Error, RegExp, Promise, or class instance), or holds itself in a cycle, at any depth, is taken nowhere and the refusal names the path: a definition holding one in its data is not defined, a change or answer holding one is refused, an event, an ask or a start holding one is a defect that runs no handler, the ask answered that it failed, and work that ended with one has failed, while an acquire or a release that does not say it failed is taken to have gone well, so the kernel requests release for what may be held. The first observed descriptors decide what the snapshot holds. The caller keeps the source unchanged on success and failure. An input’s own fields are each read once and through no getter, and an input that reads one through a getter is a defect and nothing else.',
     from: 'review of pull request 192; held-at-the-edge RFC §5.3',
     needs: BEHAVIOUR,
   },
@@ -900,7 +900,7 @@ export const CLAIMS = [
   },
   {
     id: 'gate.closed-gives-back',
-    says: 'When the gate halts or is stopped, the runtime gives back what it has outside with no step: every signal is aborted, everything acquired that no release that left has given back is released once its acquire has ended, and every timer is taken back, whether or not a step that was dropped had asked for it.',
+    says: 'When the gate halts or is stopped, the runtime gives back what it has outside with no step: every signal is aborted, every remaining acquisition with a readable handle is released once it lands, and every timer is taken back, whether or not a step that was dropped had asked for it. A readable handle includes an explicit `undefined`. A missing or unreadable handle after a successful or ambiguous acquisition causes one defect naming the hold and the possible leak. The host skips user release and acknowledges any release requested by the kernel.',
     from: 'review of pull request 194',
     needs: { differential: 4, real: 5 },
   },
@@ -1051,7 +1051,7 @@ export const CLAIMS = [
   },
   {
     id: 'host.progress-once-a-frame',
-    says: 'Given a frame, one is asked for at a time, and what each piece of work reports before it comes is one input, its updates in the order reported, taken when the frame comes; what settles hands over what it reported first, and what is aborted reports nothing more, what it had reported for the frame included. A frame that cannot be asked for is a fault, and what was reported is handed over at once. Without a frame, each update is an input of its own.',
+    says: 'Given a frame, one is asked for at a time, and what each piece of work reports before it comes is one input, its updates in the order reported, taken when the frame comes; what settles hands over what it reported first, and what is aborted reports nothing more, what it had reported for the frame included. A frame that cannot be asked for is a fault, and what was reported is handed over at once. Without a frame, each update is an input of its own. The final batch reaches the asker before settlement, including for asynchronous work. A stop or departure from that callback can still abort the work.',
     from: PARITY,
     needs: HOSTED,
   },

@@ -46,6 +46,66 @@ const duringPublication = (h, run) => {
 }
 
 for (const [name, kernel] of Object.entries({ core, reference })) {
+  for (const key of ['from', 'progress', 'caused', 'run', 'delivery'])
+    for (const sameName of [true, false])
+      test(
+        name + ': reentry while reading ' + key + ' reserves the outer ask first, same name=' + sameName,
+        async (t) => {
+          const held = heldSteps()
+          const h = make(kernel, { store: held.store })
+          t.after(() => h.close('done'))
+          const seen = []
+          h.start(
+            's',
+            define({
+              answers: {
+                GO: (n) => {
+                  seen.push(n)
+                  return n
+                },
+              },
+            }),
+          )
+          held.release()
+          let nested
+          let reads = 0
+          const options = Object.defineProperty({ from: 'u' }, key, {
+            get() {
+              reads++
+              nested ??= h.ask('s', 'GO', 2, { from: sameName ? 'u' : 'v' })
+              return key === 'from' ? 'u' : undefined
+            },
+          })
+          const first = h.ask('s', 'GO', 1, options)
+          held.release()
+          await h.settled()
+          equal([seen, reads], [sameName ? [1] : [1, 2], 1])
+          equal(await first.outcome, { ok: true, value: 1 })
+          if (sameName) equal((await nested.outcome).failure?.kind, 'unavailable')
+          else equal(await nested.outcome, { ok: true, value: 2 })
+          const again = h.ask('s', 'GO', 3, { from: 'u' })
+          held.release()
+          equal(await again.outcome, { ok: true, value: 3 })
+        },
+      )
+
+  test(name + ': a throwing ask option cannot strand the next ask', async (t) => {
+    const h = make(kernel)
+    t.after(() => h.close('done'))
+    h.start('s', define({ answers: { GO: (n) => n } }))
+    let nested
+    const failed = h.ask('s', 'GO', 1, {
+      from: 'u',
+      get run() {
+        nested = h.ask('s', 'GO', 2, { from: 'u' })
+        throw new Error('bad run')
+      },
+    })
+    equal(await failed.outcome.catch((e) => e.message), 'bad run')
+    equal(await nested.outcome, { ok: true, value: 2 })
+    equal(await h.ask('s', 'GO', 3, { from: 'u' }).outcome, { ok: true, value: 3 })
+  })
+
   test(name + ': starts, events, asks, raw inputs and ties are observed before a busy turn returns', async () => {
     const seen = []
     const origins = []
@@ -490,6 +550,118 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     equal(result.n, 2)
     equal(h.faults, [])
   })
+
+  for (const framed of [false, true])
+    for (const cancel of ['stop', 'gone'])
+      test(`${name}: progress behind a watermark can cancel before settlement (${cancel}, framed=${framed})`, async () => {
+        const held = heldSteps()
+        const seen = []
+        const h = make(kernel, {
+          store: held.store,
+          frame: framed ? () => {} : undefined,
+          watch: {
+            stepped: ({ input }) => {
+              if (input.kind === 'settled') seen.push('settled')
+            },
+          },
+        })
+        h.start(
+          's',
+          define({
+            answers: {
+              SAVE: {
+                work: (_, { signal, progress }) => {
+                  signal.addEventListener('abort', () => seen.push('abort'))
+                  progress(1)
+                  return 42
+                },
+                done: (outcome) => {
+                  seen.push('done')
+                  return outcome.value
+                },
+              },
+            },
+          }),
+        )
+        const ask = h.ask(
+          's',
+          'SAVE',
+          {},
+          {
+            progress: () => {
+              seen.push('progress')
+              if (cancel === 'stop') h.stop('s')
+              else ask.gone()
+            },
+          },
+        )
+        held.release() // launch
+        await Promise.resolve()
+        equal(seen, [])
+        held.release() // progress
+        equal(seen, ['progress'])
+        held.release() // cancellation
+        equal(seen, cancel === 'stop' ? ['progress', 'abort', 'settled'] : ['progress', 'abort', 'done', 'settled'])
+        held.release() // any effects from settlement
+        same((await ask.outcome).failure.kind, cancel === 'stop' ? 'abandoned' : 'gone')
+        await h.settled()
+      })
+
+  for (const cancel of [false, true])
+    test(`${name}: a later raw progress input keeps a held settlement (cancel=${cancel})`, async () => {
+      const held = heldSteps()
+      const seen = []
+      let work
+      const h = make(kernel, {
+        store: held.store,
+        watch: {
+          leaves: (o) => {
+            if (o.kind === 'launch') work = o.work
+          },
+        },
+      })
+      h.start(
+        's',
+        define({
+          answers: {
+            SAVE: {
+              work: (_, { progress, signal }) => {
+                signal.addEventListener('abort', () => seen.push('abort'))
+                progress(1)
+                return 42
+              },
+              done: (outcome) => {
+                seen.push('done')
+                return outcome.value
+              },
+            },
+          },
+        }),
+      )
+      const ask = h.ask(
+        's',
+        'SAVE',
+        {},
+        {
+          progress: (updates) => {
+            seen.push(...updates)
+            if (cancel && updates[0] === 2) ask.gone()
+          },
+        },
+      )
+      held.release() // launch
+      await Promise.resolve() // land while the first update is held
+      h.input({ kind: 'progress', work, updates: [2] })
+      held.release()
+      equal(seen, cancel ? [1, 2] : [1, 2, 'done'])
+      held.release()
+      if (cancel) {
+        equal(seen, [1, 2, 'abort', 'done'])
+        same((await ask.outcome).failure.kind, 'gone')
+        held.release()
+      } else equal(await ask.outcome, { ok: true, value: 42 })
+      await h.settled()
+    })
 
   for (const frame of [true, false])
     for (const delayed of [false, 'release', 'lost'])
