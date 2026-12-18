@@ -253,3 +253,97 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       })
     }
 }
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ': a stale gone cannot cancel a newer ask with the same name', async (t) => {
+    const h = host({ kernel, store, clock: manualClock() })
+    t.after(() => h.close('done'))
+    h.start('s', define({ answers: { NOW: () => 1, WAIT: { work: () => 2, done: (o) => o.value } } }))
+    const previous = h.ask('s', 'NOW', {}, { from: 'u' })
+    assert.deepEqual(await previous.outcome, { ok: true, value: 1 })
+    const current = h.ask('s', 'WAIT', {}, { from: 'u' })
+    previous.gone()
+    assert.deepEqual(await current.outcome, { ok: true, value: 2 })
+    await h.settled()
+    assert.deepEqual(h.faults, [])
+  })
+
+  test(name + ': close during final progress aborts the landed work exactly once', async () => {
+    const h = host({ kernel, store, clock: manualClock(), frame: () => {} })
+    const seen = []
+    h.start(
+      's',
+      define({
+        answers: {
+          SAVE: {
+            work: (_, ctx) => {
+              ctx.signal.addEventListener('abort', () => seen.push('abort'))
+              ctx.progress(1)
+              return 42
+            },
+            done: (o) => {
+              seen.push('done')
+              return o.value
+            },
+          },
+        },
+      }),
+    )
+    const request = h.ask(
+      's',
+      'SAVE',
+      {},
+      {
+        progress: () => {
+          seen.push('progress')
+          h.close('done')
+        },
+      },
+    )
+    assert.equal((await request.outcome).failure?.kind, 'unconfirmed')
+    await h.settled()
+    assert.deepEqual(seen, ['progress', 'abort'])
+    assert.equal(h.closed(), true)
+    assert.deepEqual(h.faults, [])
+  })
+}
+
+// Final progress can fail before a committed step ever reaches the gate.
+for (const [name, kernel] of Object.entries({ core, reference }))
+  for (const failure of ['aborted', 'throw', 'lost']) {
+    test(name + ': closing on a failed final progress step aborts landed work, ' + failure, async () => {
+      const seen = []
+      let reporting = false
+      const h = host({
+        kernel,
+        clock: manualClock(),
+        frame: () => {},
+        store: {
+          ...store,
+          step(run) {
+            if (!reporting) return store.step(run)
+            if (failure === 'throw') throw Error('store error')
+            return { kind: failure, durable: 0, why: 'store error' }
+          },
+        },
+      })
+      h.start(
+        's',
+        define({
+          run: {
+            work: (_, ctx) => {
+              ctx.signal.addEventListener('abort', () => seen.push('abort'))
+              reporting = true
+              ctx.progress(1)
+              return 42
+            },
+            progress: () => void seen.push('progress'),
+            done: () => void seen.push('done'),
+          },
+        }),
+      )
+      await h.settled()
+      assert.equal(h.closed(), true)
+      assert.deepEqual(seen, ['abort'])
+    })
+  }

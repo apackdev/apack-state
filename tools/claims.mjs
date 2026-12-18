@@ -505,7 +505,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.progress-in-order',
-    says: 'Progress from work is handed over in the order it was reported and before the work’s `done`, and progress reported after the work settled or was dropped is ignored.',
+    says: 'Progress from work is handed over in the order it was reported. The host waits for every progress step with outputs to leave and for any cancellation from its synchronous listeners to take effect before settling the work. Progress reported after the work settled or was dropped is ignored.',
     from: `${GUARANTEES}, Atomicity and delivery`,
     needs: BEHAVIOUR,
   },

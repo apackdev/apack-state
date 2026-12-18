@@ -1098,6 +1098,8 @@ export const host = (ports: Ports): Host => {
   const flush = (): void => {
     framed = false
     for (const [work, updates] of Array.from(batches)) {
+      // An earlier handler can land or drop another job in this frame.
+      if (batches.get(work) !== updates) continue
       batches.delete(work)
       batchReady(work, updates)
     }
@@ -1149,7 +1151,9 @@ export const host = (ports: Ports): Host => {
     // lands, which it does whether or not the system has closed
     live.clear()
     for (const signal of signals.values()) abort(signal)
-    for (const [id, signal] of landedWork) if (pendingAborts.has(id) || progress.has(id)) abort(signal)
+    // Normal settlement releases its controller. Anything still here was
+    // interrupted, possibly before final progress could even commit.
+    for (const signal of landedWork.values()) abort(signal)
     landedWork.clear()
     progress.clear()
     pendingAborts.clear()
@@ -1342,6 +1346,9 @@ export const host = (ports: Ports): Host => {
 
   const settle = (input: Body): void => {
     if (input.kind === 'settled') {
+      // A loss while committing final progress can queue shutdown behind
+      // this turn. Leave its signal for shutdown, as for a held batch.
+      if (closed === undefined && storeStopped()) return
       const outstanding = progress.get(input.work)
       if (outstanding) {
         outstanding.settlement = input
@@ -2003,7 +2010,9 @@ export const host = (ports: Ports): Host => {
     // A lower read-only snapshot still waits behind all earlier writes in publication order.
     through = Math.max(commit, through)
     if (watermark && hasOutput(stepped.outputs)) lastOutputCommit = through
-    if (input.kind === 'progress' && stepped.outputs.some((o) => o.kind === 'progress' && open.get(o.to)?.progress)) {
+    // Any output can cause cancellation, even a log with no state change. Only
+    // resume after the gate delivers the batch and queues its listeners' inputs.
+    if (input.kind === 'progress' && stepped.outputs.length > 0) {
       const outstanding = progress.get(input.work)
       if (outstanding) outstanding.remaining++
       else progress.set(input.work, { remaining: 1 })

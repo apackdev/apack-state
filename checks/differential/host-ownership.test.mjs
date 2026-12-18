@@ -551,6 +551,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     equal(h.faults, [])
   })
 
+  // holds: work.progress-in-order
   for (const framed of [false, true])
     for (const cancel of ['stop', 'gone'])
       test(`${name}: progress behind a watermark can cancel before settlement (${cancel}, framed=${framed})`, async () => {
@@ -706,7 +707,12 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           same(signal.aborted, false)
           same(h.signal(id), undefined)
           if (delayed === 'lost') held.lose()
-          else held.release()
+          else {
+            held.release() // progress drops the work and the abort leaves
+            same(signal.aborted, true)
+            same(h.idle(), false)
+            held.release() // only now can the settlement commit and leave
+          }
         }
         await h.settled()
         if (delayed === 'lost') ok(h.closed())
@@ -1273,3 +1279,47 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     }
   }
 }
+
+for (const [name, kernel] of Object.entries({ core, reference }))
+  test(name + ': one progress handler can land another job sharing its frame', async (t) => {
+    const held = heldSteps()
+    let flush
+    const seen = [],
+      land = []
+    const h = make(kernel, {
+      store: held.store,
+      frame: (run) => {
+        flush = run
+      },
+      calls: (_what, _id, job, landed) => {
+        const value = job()
+        land.push(() => landed({ ok: true, value }))
+      },
+    })
+    t.after(() => h.close('done'))
+    for (const ref of ['a', 'b'])
+      h.start(
+        ref,
+        define({
+          run: {
+            work: (_, ctx) => {
+              ctx.progress(ref)
+              return 42
+            },
+            progress: (value) => {
+              seen.push(value)
+              if (value === 'a') land[1]()
+            },
+            done: () => void seen.push(ref + ' done'),
+          },
+        }),
+      )
+    held.release() // both launches, one shared frame
+    flush()
+    land[0]()
+    held.release() // the two progress steps
+    held.release() // settlements
+    await h.settled()
+    equal(seen, ['a', 'b', 'a done', 'b done'])
+    equal(h.faults, [])
+  })

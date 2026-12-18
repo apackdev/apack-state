@@ -688,8 +688,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   A batch of what work reported is one input. An answer's goes to its asker as an output and is no
   step; a state's own work's runs the `progress` its `write` or `run` declares, once for each update, in one step.
   A handler of progress that drops the work ends the batch. The host captures a result as it lands,
-  then delivers the final batch and any cancellation from its listener before settling the work.
-  This applies to synchronous and asynchronous work, even when the batch waits for durability.
+  then waits for every progress step with outputs to leave the durability gate before settling the work.
+  A log, subscriber, synchronous Vue watcher or ask progress callback can cancel the work while those
+  outputs leave. The host processes their inputs and delivers any resulting abort before settlement.
+  This covers synchronous and asynchronous work, including a final batch flushed at landing.
+  Watchers scheduled for a later tick have no such ordering guarantee.
   Stopping the answering state abandons the ask and skips `done`. Calling `gone()` gives up the
   answer, and `done` still runs once if the answering state remains active. Both abort the signal
   when cancellation leaves the durability gate, or at close if cancellation is still held.
