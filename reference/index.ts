@@ -22,7 +22,8 @@ import {
   resultOf,
   payloadOf,
   rollback,
-  rollbackInspection,
+  caught,
+  type CaughtRefusal,
   type Result,
   type FinishResult,
 } from '../contract/result.ts'
@@ -55,7 +56,6 @@ import {
   isAnswered,
   isForwarded,
   isPrepared,
-  isRefusal,
   type Kernel,
   type KeyedScope,
   type Limits,
@@ -1826,7 +1826,7 @@ const handle = (
   w: Working,
   record: Omit<Handled, 'outcome'>,
   body: () => void,
-  failed?: (error: unknown, declared?: Refusal) => void,
+  failed?: (error: unknown, declared?: CaughtRefusal) => void,
 ): void => {
   w.count++
   const outer = { doing: w.doing, setupMoves: w.setupMoves, setupMoving: w.setupMoving }
@@ -1849,7 +1849,7 @@ const run = (
   w: Working,
   record: Omit<Handled, 'outcome'>,
   body: () => void,
-  failed: ((error: unknown, declared?: Refusal) => void) | undefined,
+  failed: ((error: unknown, declared?: CaughtRefusal) => void) | undefined,
 ): void => {
   const saved = {
     cfg: w.cfg,
@@ -1897,7 +1897,6 @@ const run = (
     threw = true
   }
   if (threw) {
-    const error = thrown.error
     w.cfg = saved.cfg
     w.out.length = saved.out
     w.withdrawn.length = saved.withdrawn
@@ -1906,8 +1905,8 @@ const run = (
     w.reloads.length = saved.reloads
     w.handled.length = saved.handled
     w.calling.length = saved.calling
-    const declared = isRefusal(error) ? error : undefined
-    const refused = isRefused(error) || declared !== undefined
+    const { error, declared } = caught(thrown.error)
+    const refused = declared !== undefined || isRefused(error)
     w.handled.push({ ...record, outcome: refused ? 'refused' : 'threw' })
     if (failed !== undefined) failed(error, declared)
     else reportFailure(w, record, error)
@@ -1975,10 +1974,10 @@ const refusalOutcome = (
 }
 
 /** What an ask ends with when its handler failed: the refusal it threw, or `failed` and a defect. */
-const failedAsk = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown, declared?: Refusal): Outcome => {
+const failedAsk = (w: Working, record: Omit<Handled, 'outcome'>, error: unknown, declared?: CaughtRefusal): Outcome => {
   if (declared) {
     try {
-      return refusalOutcome(w, declared, rollbackInspection(declared))
+      return refusalOutcome(w, declared.refusal, declared.adapter)
     } catch (refused) {
       error = refused
     }

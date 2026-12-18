@@ -208,13 +208,16 @@ export const isBuiltRefusal = (value: object): value is Refusal => refusals.has(
 
 // A wrapped refusal can inherit through a change already inspected by the
 // door. Use its recorded links wherever the two prototype chains meet.
-function inheritsError(result: Header, change?: Header): boolean {
+export function markedRefusal(result: Header, change?: Header): Refusal | 'cycle' | undefined {
   let base = result.proto
   // Ordinary arrays need no record of inherited controls.
-  if (base === Array.prototype && Object.getPrototypeOf(base) === Object.prototype) return false
+  if (base === Array.prototype && Object.getPrototypeOf(base) === Object.prototype) return
   while (base !== null && base !== Object.prototype) {
-    if (base === Error.prototype) return true
-    if (base === result.source || result.inherited?.has(base)) return false
+    if (base === Error.prototype) {
+      if (Object.getOwnPropertyDescriptor(result.source, REFUSAL)?.value === true) return result.source as Refusal
+      return
+    }
+    if (base === result.source || result.inherited?.has(base)) return 'cycle'
     const known: Header | undefined = base === change?.source ? change : change?.inherited?.get(base)
     const link: Header = known ?? { source: base, proto: Object.getPrototypeOf(base), enumeration: undefined }
     // The wrapper or an ancestor may itself occur in refusal or change data.
@@ -222,11 +225,7 @@ function inheritsError(result: Header, change?: Header): boolean {
     ;(result.inherited ??= new Map()).set(base, link)
     base = link.proto
   }
-  return false
 }
-
-export const markedRefusal = (value: object, result: Header, change?: Header): value is Refusal =>
-  inheritsError(result, change) && Object.getOwnPropertyDescriptor(value, REFUSAL)?.value === true
 
 export const isRefusal = (value: unknown): value is Refusal => {
   if (typeof value !== 'object' || value === null) return false

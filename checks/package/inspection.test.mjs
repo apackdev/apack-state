@@ -379,7 +379,7 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
   })
 
   for (const alias of ['self', 'wrapper', 'prototype'])
-    for (const where of ['change', 'refusal', 'rollback'])
+    for (const where of ['change', 'refusal', 'rollback', 'throw'])
       test(`${name} / wrapped refusal reuses the first prototype / ${alias} / ${where}`, async (t) => {
         let reads = 0
         const sys = make({ clock: manualClock(), onDefect() {} })
@@ -410,6 +410,7 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
                 const change = { data: { n: 1 } }
                 if (where === 'change') change.data.item = item
                 else data.item = item
+                if (where === 'throw') throw wrapper
                 return where === 'rollback' ? wrapper : answered(wrapper, change)
               },
             },

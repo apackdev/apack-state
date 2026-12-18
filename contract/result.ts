@@ -86,8 +86,9 @@ function inspect(history: History, raw: unknown, field: string, inner = false, c
   try {
     const header: Header = { source: value, proto, enumeration: undefined }
     if (proto !== Object.prototype && proto !== null) {
-      if (markedRefusal(value, header, change?.envelope))
-        return { value, refusal: value, adapter: new Handover(header) }
+      const refusal = markedRefusal(header, change?.envelope)
+      if (refusal === 'cycle') throw invalid(field, [], 'is not plain data (cyclic prototype)')
+      if (refusal) return { value, refusal, adapter: new Handover(header) }
     } else if (!inner && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
       const enumeration = (header.enumeration = enumerate(value))
       const tagged = control(value, Array.isArray(enumeration) ? enumeration : enumeration.keys)
@@ -144,12 +145,6 @@ export function resultOf(
 // Carry the inspection across the throw only on the fresh rollback copy.
 // Never associate it with the caller's refusal, which could be used again.
 const rollingBack = new WeakMap<Refusal, Handover>()
-export function rollbackInspection(copy: Refusal): Handover | undefined {
-  const adapter = rollingBack.get(copy)
-  if (adapter) rollingBack.delete(copy)
-  return adapter
-}
-
 export function rollback(refusal: Refusal, adapter?: Handover): Refusal {
   if (isBuiltRefusal(refusal)) return refusal
   const copy = new Refusal('', '')
@@ -160,6 +155,31 @@ export function rollback(refusal: Refusal, adapter?: Handover): Refusal {
   }
   if (adapter) rollingBack.set(copy, adapter)
   return copy
+}
+
+export interface CaughtRefusal {
+  refusal: Refusal
+  adapter: Handover | undefined
+}
+
+// A thrown wrapper bypasses inspect(). Recognise it and retain its prototype
+// chain in the same pass, before examining the fields of its failure.
+export function caught(error: unknown): { error: unknown; declared?: CaughtRefusal } {
+  if (typeof error !== 'object' || error === null) return { error }
+  if (isBuiltRefusal(error)) {
+    const adapter = rollingBack.get(error)
+    if (adapter) rollingBack.delete(error)
+    return { error, declared: { refusal: error, adapter } }
+  }
+  try {
+    const header: Header = { source: error, proto: Object.getPrototypeOf(error), enumeration: undefined }
+    const refusal = markedRefusal(header)
+    if (refusal === 'cycle') return { error: invalid('refusal', [], 'is not plain data (cyclic prototype)') }
+    if (refusal) return { error, declared: { refusal, adapter: new Handover(header) } }
+  } catch {
+    // An unreadable exception is still the original, undeclared error.
+  }
+  return { error }
 }
 
 // Inside answered(), only a refusal is special. Otherwise the answer is data.
