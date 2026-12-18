@@ -520,6 +520,8 @@ interface RunOps {
 interface BindingRegistry {
   readonly runOps: WeakMap<object, RunOps>
   readonly targets: WeakMap<object, Target>
+  captures?: WeakMap<object, Adapter>
+  forwarding?: { readonly event: AnyEvent; readonly adapter: Adapter } | undefined
   reading: ((owner: RunOps, ref: string) => void) | undefined
 }
 const protocol = Symbol.for('@apackdev/state/vue/binding/1')
@@ -598,6 +600,22 @@ export const forBinding = (system: BindingSource): Binding => {
 
 export const shownRun = (system: Binding | System, of: { readonly ref: string }): number | undefined =>
   runOps.get(system)?.run(of.ref)
+
+// A stand-in receives a plain address and chooses what to do with it. If it
+// forwards the handle to a runtime, even later, isolate just the event walk.
+export const sendByAddress = (system: Binding, ref: string, event: AnyEvent, adapter: Adapter): Promise<void> => {
+  const to = { ref }
+  ;(registry.captures ??= new WeakMap()).set(to, adapter)
+  // A synchronous forwarder can copy the address. Recognise the exact
+  // event only for this call, and consume it before subscribers run.
+  const previous = registry.forwarding
+  registry.forwarding = { event, adapter }
+  try {
+    return system.send<AnyEvent>(to, event)
+  } finally {
+    registry.forwarding = previous
+  }
+}
 
 // A forwarding decorator sees the ordinary send call. Its handle carries the selected run
 // through forwarding (including a spread) without adding fields to the user's event.
@@ -967,12 +985,15 @@ export const runtime =
       stop: (of) => (of !== undefined && unnamed(of.ref, () => 'stopped') ? Promise.resolve([]) : h.stop(of?.ref)),
       drain: h.drain,
       send: (to, event) => {
+        const forwarded = registry.forwarding
+        const match = forwarded && forwarded.event === event
+        if (match) registry.forwarding = undefined
         const ref = to.ref
         const key = targetKey(to)
         const target = key && targets.get(key)
         if (key && (target?.owner !== ops.key || target.ref !== ref))
           throw new Error('A Vue binding must forward a send to its original system and address')
-        const adapter = target?.adapter
+        const adapter = target?.adapter ?? registry.captures?.get(to) ?? (match ? forwarded.adapter : undefined)
         return unnamed(ref, () => `sent ${adapter ? adapter.untracked(() => typeOf(event)) : typeOf(event)}`)
           ? Promise.resolve()
           : h.send(ref, event, undefined, target?.run, target?.delivery, adapter)

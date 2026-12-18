@@ -1,6 +1,6 @@
 // A wrapper can reach the same system through either send method. Both must
 // identify the same mirror and compare the same fields at handover.
-import type { Adapter } from './ownership.ts'
+import type { Adapter, Sample } from './ownership.ts'
 
 type Inspection = () => object | undefined
 
@@ -21,6 +21,8 @@ interface Mirrors {
   probing?: Inspection | null | undefined
   inspecting?: Inspection | undefined
   projections?: WeakMap<object, 'root' | 'group' | object>
+  samples?: ReadonlyMap<object, Sample | number> | undefined
+  open?: readonly Sample[] | undefined
   // Undefined outside capture. Allocate only if a mirror needs a descriptor.
   fields?: MirrorFields | null | undefined
   direct?: Adapter
@@ -38,8 +40,9 @@ export const { mirrorRaw, mirrorKey } = mirrors
 // observations even when it reads a mirror that the outer send is still using.
 export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: MirrorFields): T {
   const outer = mirrors.fields
-  const { probing, inspecting } = mirrors
+  const { probing, inspecting, samples, open } = mirrors
   mirrors.probing = mirrors.inspecting = undefined
+  mirrors.samples = mirrors.open = undefined
   if (mirrors.direct) mirrors.fields = null
   try {
     if (earlier) resumeMirrors(earlier)
@@ -48,8 +51,21 @@ export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: Mi
   } finally {
     mirrors.probing = probing
     mirrors.inspecting = inspecting
+    mirrors.samples = samples
+    mirrors.open = open
     if (mirrors.direct) mirrors.fields = outer
   }
+}
+
+// A wrapper can reveal that an ordinary source already visited by the
+// reader backs a projection. Borrow its index for this capture only.
+export function shareSamples(
+  samples: ReadonlyMap<object, Sample | number> | undefined,
+  open?: readonly Sample[],
+): void {
+  if (mirrors.fields === undefined || !mirrors.projections) return
+  mirrors.samples = samples
+  mirrors.open = open
 }
 
 // The descriptor a wrapper exposes also locates its child mirror. Keep the
@@ -61,6 +77,12 @@ function fieldsOf(source: object) {
   let fields = observed.bySource.get(source)
   if (!fields) {
     fields = new Map()
+    const prior = mirrors.samples ? mirrors.samples.get(source) : mirrors.open?.[0]?.source === source ? 0 : undefined
+    const sample = typeof prior === 'number' ? mirrors.open?.[prior] : prior
+    if (sample) {
+      ;(observed.keys ??= new WeakMap()).set(source, sample.describe(fields))
+      ;(observed.parents ??= new WeakMap()).set(source, sample.prototype)
+    }
     if (observed.earlier) {
       for (const prior of observed.earlier) {
         const saved = prior.bySource.get(source)
@@ -106,32 +128,40 @@ export function projectedParent(source: object, origin: 'root' | 'group' | objec
 // compacts missing fields in place, so it receives a fresh list below.
 export function projectedKeys(source: object): (string | symbol)[] {
   const store = observations()
+  fieldsOf(source)
   let keys = store.keys?.get(source)
   if (keys) return keys
-  fieldsOf(source)
   if (store.earlier)
     for (const prior of store.earlier) {
       keys = prior.keys?.get(source)
       if (keys) return keys
     }
-  keys = Reflect.ownKeys(source)
+  const view = projectedWrapper(source)
+  keys = view ? through(view, () => Reflect.ownKeys(source)) : Reflect.ownKeys(source)
   ;(store.keys ??= new WeakMap()).set(source, keys)
   return keys
 }
 
 // Reading a field through a mirror uses normal prototype lookup, except
 // that an accessor must be returned without ever calling it.
-export function projectedField(source: object, key: string): PropertyDescriptor | undefined {
-  const own = mirrorField(source, key)
+export function projectedField(
+  source: object,
+  key: PropertyKey,
+  mode: 'read' | 'inspect' = 'inspect',
+): PropertyDescriptor | undefined {
+  // Display reads can happen in a watcher triggered by another capture.
+  // They must use the current projection, outside that capture's cache.
+  const describe = mode === 'inspect' ? mirrorField : Reflect.getOwnPropertyDescriptor
+  const own = describe(source, key)
   if (own) return own
   const seen = new Set<object>()
   let at: object | null = source
   while (at !== null) {
     if (seen.has(at)) throw new TypeError('the projection has a cyclic prototype chain')
     seen.add(at)
-    at = capturePrototype(at, true)
+    at = mode === 'inspect' ? capturePrototype(at, true) : Reflect.getPrototypeOf(at)
     if (at) {
-      const field = mirrorField(at, key)
+      const field = describe(at, key)
       if (field) return field
     }
   }
@@ -150,7 +180,7 @@ export function resumeMirrors(earlier: MirrorFields): void {
 // mirror, even for wrappers that hide the private symbol.
 export function capturePrototype(source: object, inherit = false): object | null {
   if (mirrors.fields === undefined || !mirrors.projections) return Object.getPrototypeOf(source) as object | null
-  const parent = inherit || mirrors.projections.has(source)
+  const parent = inherit || mirrors.projections.has(source) || mirrors.fields?.bySource.has(source)
   if (parent) {
     const saved = mirrors.fields?.parents?.get(source)
     if (saved !== undefined) return saved
@@ -190,6 +220,16 @@ function wrapper(source: object): Inspection | undefined {
   }
 }
 
+// Another binding's mirror can itself be the projection. The graph reader
+// has not probed that intermediate object. Scope its own descriptor reads
+// to that view too, even when a transparent proxy is between the mirrors.
+function projectedWrapper(source: object): Inspection | undefined {
+  const known = wrapper(source)
+  if (known || !mirrors.fields?.bySource.has(source) || mirrors.fields.parents?.has(source)) return known
+  capturePrototype(source, true)
+  return wrapper(source)
+}
+
 // A watcher woken by an unrelated trap still reads its own projection normally.
 function through<T>(view: Inspection, read: () => T): T {
   const before = mirrors.inspecting
@@ -202,7 +242,7 @@ function through<T>(view: Inspection, read: () => T): T {
 }
 
 export function captureField(source: object, key: PropertyKey): PropertyDescriptor | undefined {
-  const view = mirrors.fields && wrapper(source)
+  const view = mirrors.fields && projectedWrapper(source)
   return view
     ? through(view, () => Reflect.getOwnPropertyDescriptor(source, key))
     : Reflect.getOwnPropertyDescriptor(source, key)

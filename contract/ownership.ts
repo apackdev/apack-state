@@ -82,6 +82,8 @@ export class Sample {
   declare parentMirror?: boolean
   declare partial?: Map<PropertyKey, PropertyDescriptor | undefined>
   declare saved?: (PropertyDescriptor | undefined)[]
+  declare originalKeys?: Keys
+  declare forwarded?: Map<number, object>
   value?: object
   next = 0
   length = -1
@@ -99,6 +101,44 @@ export class Sample {
     if (this.partial?.has(key)) return this.partial.get(key)
     if (this.parentMirror) return mirrorField(this.source, key)
     return Reflect.getOwnPropertyDescriptor(this.source, key)
+  }
+  // Preserve the list before the first gap is compacted. A later wrapper
+  // can supply a field that the raw projection left absent.
+  missing(): void {
+    if (mirrors.projections) this.originalKeys ??= this.keys.slice()
+  }
+  resolve(child: object, field: PropertyDescriptor, adapter?: Adapter, parent?: object): object {
+    if (!adapter || child === parent) return child
+    // While opening this edge a wrapper can ask for the same descriptor.
+    // Use its pending slot until add() replaces it with the resolved value.
+    if (mirrors.projections) this.fields[this.count] = field
+    const resolved = adapter.resolve(child)
+    // A wrapper observes the actual descriptor, before the adapter follows
+    // a mirror or draft. Preserve just those edges that changed identity.
+    if (resolved !== child && mirrors.projections) (this.forwarded ??= new Map()).set(this.count, child)
+    return resolved
+  }
+  // A projected wrapper needs the observed data descriptors, with the
+  // child's source so the reader can reuse its completed sample as usual.
+  describe(fields: Map<PropertyKey, PropertyDescriptor | undefined>): Keys {
+    if (this.originalKeys) for (let i = 0; i < this.next; i++) fields.set(this.originalKeys[i]!, undefined)
+    for (let i = 0; i < this.count; i++) {
+      const value = this.fields[i]
+      fields.set(this.keys[i]!, {
+        enumerable: !this.hidden?.has(i),
+        value: this.forwarded?.get(i) ?? (value instanceof Sample ? value.source : value),
+      })
+    }
+    if (this.count < this.keys.length) {
+      // Reuse the prefix, then share any further observations in either
+      // direction. The regular reader still decides whether a cycle exists.
+      this.parentMirror = true
+      const keys = this.originalKeys ?? this.keys.slice()
+      if (Object.hasOwn(this.fields, this.count))
+        fields.set(keys[this.next - 1]!, this.fields[this.count] as PropertyDescriptor)
+      return keys
+    }
+    return this.originalKeys ?? this.keys
   }
   add(key: string | symbol, value: unknown, enumerable: boolean): void {
     if (!enumerable) (this.hidden ??= new Set()).add(this.count)
@@ -279,7 +319,7 @@ export function nonPlain(
   value: object,
   proto: object | null,
   adapter?: Adapter,
-  visited?: ReadonlyMap<object, Sample | null>,
+  visited?: ReadonlyMap<object, Sample | number>,
   parent?: object,
 ): CaptureError {
   const descriptor = (source: object, key: string) => {
@@ -292,7 +332,7 @@ export function nonPlain(
     }
     if (header?.partial?.has(key)) return header.partial.get(key)
     const prior = visited?.get(source)
-    const node = prior === null ? open.find((frame) => frame.source === source) : prior
+    const node = typeof prior === 'number' ? open[prior] : prior
     // A field already passed by the reader cannot be callable. A function
     // there would have ended the walk before it reached this value.
     if (node && !node.keys.includes(key, node.next)) return undefined

@@ -1,11 +1,12 @@
 // Read a graph in depth-first order without using the call stack. An entry in seen is
 // either an active ancestor or a finished observation. Only finished entries can be shared.
-import { capturePrototype } from '../contract/mirrors.ts'
+import { capturePrototype, shareSamples } from '../contract/mirrors.ts'
 import { Sample, inspect, check, failedRead, invalid, nonPlain, owned, type Reader } from '../contract/ownership.ts'
 
 export const reader: Reader = (source, root, adapter, parent) => {
   const seen = new Map<object, Sample>()
   const visiting = new Set<object>()
+  if (adapter?.keys) shareSamples(seen)
   const stack: Sample[] = []
   const result: Sample[] = []
   const ours = owned(reader)
@@ -48,7 +49,10 @@ export const reader: Reader = (source, root, adapter, parent) => {
       }
       const key = entry.keys[entry.next++]!
       const field = entry.descriptor(key)
-      if (!field) continue
+      if (!field) {
+        entry.missing()
+        continue
+      }
       if (!('value' in field))
         throw invalid(root, stack, 'reads ' + String(key) + ' through a getter, so it is not one value')
       const child: unknown = field.value
@@ -56,9 +60,7 @@ export const reader: Reader = (source, root, adapter, parent) => {
       // Compact missing descriptors as we go. Moving the whole tail after each gap would be quadratic.
       entry.keys[entry.count] = key
       const value =
-        child !== null && typeof child === 'object'
-          ? visit(adapter && child !== parent ? adapter.resolve(child) : child)
-          : child
+        child !== null && typeof child === 'object' ? visit(entry.resolve(child, field, adapter, parent)) : child
       entry.add(key, value, !!field.enumerable)
     }
     return result

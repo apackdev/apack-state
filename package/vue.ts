@@ -67,6 +67,7 @@ import {
   projectedRead,
   bindingKey,
   subscribeBinding,
+  sendByAddress,
   sendRun,
   type ChildOf,
   type Handle,
@@ -212,7 +213,7 @@ const mirrorDescriptor = (prop: PropertyKey, field: PropertyDescriptor | undefin
   }
 }
 
-const trackKeys = (mirror: Mirror, getObj: () => object) => {
+const trackKeys = (mirror: Mirror, describe: (prop: PropertyKey) => PropertyDescriptor | undefined) => {
   interface KeySlot {
     readonly visibility: ComputedRef<boolean | undefined>
     current: boolean | undefined | null
@@ -227,9 +228,7 @@ const trackKeys = (mirror: Mirror, getObj: () => object) => {
         current: null,
         visibility: computed(() => {
           void mirror.version.value
-          return created.current === null
-            ? Reflect.getOwnPropertyDescriptor(getObj(), prop)?.enumerable
-            : created.current
+          return created.current === null ? describe(prop)?.enumerable : created.current
         }),
       }
       slot = created
@@ -241,10 +240,10 @@ const trackKeys = (mirror: Mirror, getObj: () => object) => {
   }
 
   const hasOf = (prop: PropertyKey): boolean =>
-    mirror.stopped ? Object.hasOwn(getObj(), prop) : keySlot(prop).visibility.value !== undefined
+    mirror.stopped ? describe(prop) !== undefined : keySlot(prop).visibility.value !== undefined
 
   const descriptorOf = (prop: PropertyKey): PropertyDescriptor | undefined => {
-    const field = Reflect.getOwnPropertyDescriptor(getObj(), prop)
+    const field = describe(prop)
     // Bound.send isolates its own effect. A proxy trap can also trigger
     // a synchronous watcher here, and that watcher still needs its keys.
     if (mirror.stopped) return field
@@ -301,7 +300,7 @@ const makeTracked = (
   transform?: Transform,
 ): Readonly<Record<string, unknown>> => {
   const proto = kind === 'data' ? Object.prototype : null
-  const { hasOf, descriptorOf } = trackKeys(mirror, () => getObj('read'))
+  const { hasOf, descriptorOf } = trackKeys(mirror, (prop) => Reflect.getOwnPropertyDescriptor(getObj('read'), prop))
   const valSlots = new Map<PropertyKey, WeakRef<ComputedRef<unknown>>>()
   const keysSlot = computed(() => {
     void mirror.version.value
@@ -474,7 +473,7 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     if (prop === 'armed') return armedView
     return MISSING
   }
-  const { descriptorOf } = trackKeys(mirror, () => mirror.current)
+  const { descriptorOf } = trackKeys(mirror, (prop) => projectedField(mirror.current, prop, 'read'))
   const display: Transform = (prop, value) => (prop === 'at' ? value : readField(prop))
 
   const stateRawCarrier = {
@@ -798,7 +797,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     send: (event) => {
       const delivery = takeDelivery(state)
       const { ref, run } = target()
-      if (!system.ops) return system.send<AnyEvent>({ ref }, event as never)
+      if (!system.ops) return sendByAddress(system, ref, event as never, eventCapture)
       const { views } = system
       if (!views || !delivery) return sendRun(system, { ref }, event as never, run, delivery, eventCapture)
       return sendRun(system, { ref }, event as never, run, delivery, eventCapture).then(() => {

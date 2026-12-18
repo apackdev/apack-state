@@ -237,10 +237,12 @@ is isolated from tracking. A synchronous subscriber can still add a dependency t
 A decorator that waits before forwarding the event owns that wait. Capture begins when it calls the runtime.
 A stand-in implementing its own `send` decides how to handle its argument.
 
-Capture follows inherited data fields in a projection. It refuses an own or inherited getter without
+A projected snapshot can inherit its root fields. Enumerable ones appear in `Object.keys` on the
+displayed view and participate in deep watches. Capture refuses an own or inherited getter without
 invoking it, including on a partial projection and through a transparent wrapper. Sending an entire
 outside object still requires a plain prototype. A parent and its displayed child share one observation
-in either order, including a keyed table in `pending` or `armed`. A nested send makes its own observations.
+in either order, including a keyed table in `pending` or `armed`. The same applies to a raw projected
+object sent alongside a transparent wrapper of its view. A nested send makes its own observations.
 
 Ordinary component reads may still evaluate getters. A synchronous watcher triggered by a proxy trap
 keeps its usual view, even when it reads the same fields being captured. Vue exposes the current watcher
@@ -280,7 +282,10 @@ runtime cannot verify the original target.
 A component test can provide just `read`, `send` and `subscribe`. Add `at` if the component calls
 `child`. When all three identifying methods
 are wrapped or supplied by a stand-in, Vue reads through the wrapper and updates on its notifications.
-Sends go by address. A replacement run can receive a delayed click, and route synchronization has no
+Sends go by address. Forward the handle unchanged to keep capture isolated from Vue tracking, including
+when forwarding later. A synchronous forwarder may also copy the address if it passes the original event.
+The binding does not suppress tracking in the provider's own code or in subscribers.
+A replacement run can receive a delayed click, and route synchronization has no
 host receipt for the exact step that handled a send.
 
 With a known runtime, a click names the run staged with the displayed snapshot. A step's `log` callback can

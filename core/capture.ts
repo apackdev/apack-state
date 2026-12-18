@@ -1,6 +1,6 @@
-// Open ancestors use a null entry. An object already completed contributes the same sample
+// Open ancestors store their stack index. An object already completed contributes the same sample
 // on every later edge. Flat inputs and inputs whose children are owned need no lookup table.
-import { capturePrototype } from '../contract/mirrors.ts'
+import { capturePrototype, shareSamples } from '../contract/mirrors.ts'
 import {
   Sample,
   inspect,
@@ -19,7 +19,7 @@ function enter(
   open: Sample[],
   parent?: object,
   adapter?: Adapter,
-  visited?: Map<object, Sample | null>,
+  visited?: Map<object, Sample | number>,
 ): Sample {
   if (value === parent) throw invalid(root, open, 'holds itself, so it is not plain data')
   check(value)
@@ -41,10 +41,13 @@ function enter(
 
 export const reader: Reader = (source, root, adapter, parent) => {
   let open: Sample[] = []
-  let visited: Map<object, Sample | null> | undefined
+  let visited: Map<object, Sample | number> | undefined
   let done: Sample[] | undefined
   try {
     open = [enter(source, root, open, parent, adapter)]
+    // Resolving the very first edge may read a projection of the root
+    // itself, before a second outside node warrants a visited index.
+    if (adapter?.keys) shareSamples(undefined, open)
     while (true) {
       const node = open[open.length - 1]!
       if (node.next === node.keys.length) {
@@ -58,22 +61,28 @@ export const reader: Reader = (source, root, adapter, parent) => {
       }
       const key = node.keys[node.next++]!
       const field = node.descriptor(key)
-      if (!field) continue
+      if (!field) {
+        node.missing()
+        continue
+      }
       if (!('value' in field))
         throw invalid(root, open, 'reads ' + String(key) + ' through a getter, so it is not one value')
       let child: unknown = field.value
       if (typeof child === 'function') throw invalid(root, open, 'is not plain data (function)', key === 'then')
       if (typeof child === 'object' && child !== null) {
-        const object = adapter && child !== parent ? adapter.resolve(child) : child
+        const object = node.resolve(child, field, adapter, parent)
         if (ours.has(object)) child = object
         else {
-          visited ??= new Map([[source, null]])
+          if (!visited) {
+            visited = new Map([[source, 0]])
+            if (adapter?.keys) shareSamples(visited, open)
+          }
           const known = visited.get(object)
-          if (known === null) throw invalid(root, open, 'holds itself, so it is not plain data')
+          if (typeof known === 'number') throw invalid(root, open, 'holds itself, so it is not plain data')
           if (known) child = known
           else {
             const next = enter(object, root, open, parent, adapter, visited)
-            visited.set(object, null)
+            visited.set(object, open.length)
             open.push(next)
             child = next
           }
