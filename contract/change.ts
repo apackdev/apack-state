@@ -36,13 +36,16 @@ export function decorate<T extends object>(fn: T, wrap: (fn: T) => T): T {
 // retained change nor a retained scope should keep discarded drafts alive.
 class Drafts implements Adapter {
   readonly targets = new WeakMap<object, object>()
+  parent?: Drafts
   // Keep only the original sources. Public copies can be freely changed.
   originals?: WeakMap<object, Header>
+  // A null entry identifies a public change that may still be edited.
+  changes?: WeakMap<object, { change: Change; draft: boolean } | null>
   header(source: object): Header | undefined {
-    return this.originals?.get(source)
+    return this.originals?.get(source) ?? this.parent?.header(source)
   }
   resolve(value: object): object {
-    return this.targets.get(value) ?? value
+    return this.targets.get(value) ?? this.parent?.resolve(value) ?? value
   }
   untracked<T>(run: () => T): T {
     return run()
@@ -67,6 +70,16 @@ export function registerDrafts(data: object, key?: object): WeakMap<object, obje
     if (key) drafts.set(key, group)
   }
   drafts.set(data, group)
+  return group.targets
+}
+
+// If the caller returns the original helper instead of the editable copy,
+// use the rows as this draft left them. Other edits in the same invocation
+// (including an enclosing draft still in progress) keep their usual lookup.
+export function retainDraft(data: object, original: object): WeakMap<object, object> {
+  const group = new Drafts()
+  group.parent = drafts.get(data)!
+  drafts.set(original, group)
   return group.targets
 }
 
@@ -102,14 +115,27 @@ class Inspected {
   }
   // Keep hidden and inherited fields out of spreads. A computed destination
   // stays deferred, and the caller can still replace either field.
-  plain(key: object): object {
+  plain(key: object, saved?: object): object {
     // A composing handler may use the original envelope as answer data.
     // Its descriptors have already been observed in this invocation.
-    if (key) rememberOriginal(key, this.#header)
+    // A public copy can pass through a second handler and still be
+    // edited before its final return, even when returned as payload.
+    if (key && !drafts.get(key)?.changes?.has(this.#header.source)) rememberOriginal(key, this.#header)
     const out = {}
     for (const key of ['at', 'data']) {
       const descriptor = Object.getOwnPropertyDescriptor(this, key)
       if (descriptor) Object.defineProperty(out, key, { ...descriptor, configurable: true })
+    }
+    if (key) {
+      const changes = (drafts.get(key)!.changes ??= new WeakMap())
+      changes.set(out, null)
+      // A spread can lose the helper while keeping the original change.
+      // Never associate its caller's edits with that original identity.
+      if (!changes.has(this.#header.source)) {
+        const draft = draftTable(saved)
+        if (draft) this.data = saved
+        changes.set(this.#header.source, { change: this, draft })
+      }
     }
     return out
   }
@@ -178,11 +204,28 @@ export function inspectChange(key: object, value: unknown, parent?: object): Cha
   }
 }
 
+// Returning a scope or a different composed change can keep the group
+// alive. No consumer needs its discarded alternatives past this invocation.
+export function endComposition(key: object): void {
+  const group = drafts.get(key)
+  if (group?.changes) delete group.changes
+}
+
+// Only the final return may reuse a completed edit. Direct calls still
+// produce independent copies, and raw handlers cannot return a draft.
+export function finalChange(key: object, value: unknown, typed: boolean, parent?: object): Change {
+  const entry = typeof value === 'object' && value !== null ? drafts.get(key)?.changes?.get(value) : undefined
+  if (!entry) return inspectChange(key, value, parent)
+  if (value === parent) throw invalid('next', [], 'holds itself, so it is not plain data')
+  if (!typed && entry.draft) throw invalid('data', [], 'is not plain data (function)')
+  return entry.change
+}
+
 // A raw event can spread a typed edit into a new data table. Hand over
 // that invocation's draft aliases without granting permission to run edits.
 export function composedChange<T>(key: object, next: T): T {
   if (typeof next !== 'object' || !next || Change.known(next) || !drafts.has(key)) return next
-  return inspectChange(key, next) as T
+  return finalChange(key, next, false) as T
 }
 
 export function unpack(raw: unknown): Change {

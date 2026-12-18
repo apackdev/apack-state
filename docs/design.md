@@ -770,8 +770,15 @@ Settled in it, each a claim in [claims.md](claims.md):
   change is applied. The change itself can supply inherited fields. Inspection runs with the handler
   scope closed. Only the draft body can use that scope again. When one handler calls another
   directly, it gets a fresh ordinary change with the draft applied, including in `next.data`.
-  The caller may edit or spread it. The kernel validates the final change, retaining the original
-  observations for any shared sources. Calling a typed handler does not enable drafts in a raw handler.
+  If the draft sets `d.alias = { row: d.row }` and edits the row, the caller already sees
+  `alias.row === row`. Edits through either reference reach the same row, including later edits
+  to its children. Unchanged branches still share the stored snapshot after capture.
+  A caller can edit or spread the change. Returning the original helper or its original change
+  reuses the original inspection and draft result. Edits to the discarded copy stay with that copy.
+  An outside value assigned into a draft remains the caller's own object until capture. Mutating
+  that object affects every place still referring to it. Discarding a field never requires walking it.
+  The kernel checks the change it actually receives. Calling a typed handler does not enable drafts
+  in a raw handler.
   Only the change's own enumerable fields spread. An absent field leaves
   an earlier field alone, while an explicit `undefined` replaces it. The outer answer, `prepare`
   or `done` decides which draft fields survive a move. The same applies when a handler spreads

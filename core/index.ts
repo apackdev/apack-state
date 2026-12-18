@@ -77,7 +77,14 @@ import {
   type Result,
   type FinishResult,
 } from '../contract/result.ts'
-import { composedChange, forStep, inspecting, unpack, type Change as Envelope } from '../contract/change.ts'
+import {
+  composedChange,
+  endComposition,
+  forStep,
+  inspecting,
+  unpack,
+  type Change as Envelope,
+} from '../contract/change.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
 import { ascending, drop, each, empty, get, isMap, type Key, type PMap, put } from './map.ts'
@@ -1793,6 +1800,7 @@ function within<T>(
     return purpose.asked ? made : composedChange(scope.raise, made)
   } finally {
     live = false
+    endComposition(scope.raise)
   }
 }
 

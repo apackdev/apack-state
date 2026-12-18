@@ -11,7 +11,7 @@ import {
   Refusal,
 } from './index.ts'
 import { captureField, captureMirrors, capturePrototype, mirrors } from './mirrors.ts'
-import { draftsOf, inspectingResult, inspectChange, rememberOriginal, unpack, type Change } from './change.ts'
+import { draftsOf, inspectingResult, finalChange, rememberOriginal, unpack, type Change } from './change.ts'
 import { CaptureError, failedRead, invalid, enumerate, type Header, Handover, type History } from './ownership.ts'
 
 // Each handler invocation has its own raise function, preserved by typed scope
@@ -140,7 +140,7 @@ export function composedResult(
   key: object,
   raw: unknown,
   field: 'answer' | 'prepared',
-  settle: (next: unknown, parent: object) => Next,
+  settle: (next: unknown, parent: object, saved: object) => Change,
 ): unknown {
   if (typeof raw !== 'object' || raw === null) return raw
   const tagged = inspectingResult(key, () => {
@@ -157,18 +157,19 @@ export function composedResult(
   if (!isAnswered(value) && !isPrepared(value)) return raw
   const call = edits.get(key)
   const control = call?.controls?.get(tagged.control)?.control ?? tagged.control
-  const next = value.next === undefined ? undefined : settle(value.next, control)
+  const saved = {}
+  const original = value.next === undefined ? undefined : settle(value.next, control, saved)
+  const next = original?.plain(key, saved) as Next | undefined
   const copy = isAnswered(value) ? answered(value.answer, next) : prepared(value.input, next)
   // The helper is fresh, but its payload and change still descend from
   // the original. A back edge must fail before observing the source again.
   if (call) {
-    // The caller can also return the original, even by selecting it from
-    // the payload. Both names stand for the same observed control. The
-    // editable change beside the payload still goes through inspectChange.
+    // Returning the original reuses its own inspection. Returning the
+    // editable copy inspects its change anew. Both share the same ancestor.
     const seen = (call.controls ??= new WeakMap())
-    const result = { value: copy, control }
-    seen.set(copy, result)
-    seen.set(tagged.control, result)
+    seen.set(copy, { value: copy, control })
+    // A copy passed through another direct handler remains editable.
+    if (!seen.has(tagged.control)) seen.set(tagged.control, { value, control })
   }
   return copy
 }
@@ -208,7 +209,7 @@ export function resultOf(
   // A preparation returned as the final answer is data. Its next is inspected
   // by the plain walk, never executed as a change.
   if (value.next === undefined || (field === 'answer' && isPrepared(value))) return result
-  const change = inspectChange(key, value.next, result.control)
+  const change = finalChange(key, value.next, !!call.settle, result.control)
   if (call.settle) {
     const next = call.settle(change, (edit) => {
       edits.set(key, call)

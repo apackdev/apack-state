@@ -7,7 +7,7 @@
 // mutated nodes and their attached ancestor chains to the root. The kernel alone opens newly assigned values.
 // Every traversal uses explicit loops and work lists, never the call stack, so data is as deep as it is.
 
-import { registerDrafts } from '../contract/change.ts'
+import { registerDrafts, retainDraft } from '../contract/change.ts'
 
 type Table = Record<PropertyKey, unknown>
 
@@ -84,12 +84,20 @@ const hasLockedMappedField = (
  * did not change with the value it had. A value reached twice edits one place alone (Decision 4). An edit changes its
  * draft and gives nothing back. One that gives something, or removes a field, throws: a field is set and never removed.
  */
-export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey?: object): Table => {
+export const edited = (
+  data: object,
+  edit: (draft: unknown) => unknown,
+  scopeKey?: object,
+  compose?: { saved?: object },
+): Table => {
   const rootOwn = ownValues(data)
   const byProxy = new WeakMap<object, DraftNode>()
   const mutatedNodes = new Set<DraftNode>()
   const changed: Table = {}
   const targets = registerDrafts(changed, scopeKey)
+  const saved = compose?.saved
+  const original = saved && retainDraft(changed, saved)
+  let returned = false
 
   const materialize = (node: DraftNode): Table => {
     if (node.copy !== undefined) return node.copy
@@ -99,6 +107,23 @@ export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey
     node.copy = copy
     node.written = new Set()
     mutatedNodes.add(node)
+    return copy
+  }
+
+  // An alias can point at a row the inner edit only read. Keep its original
+  // identity until the caller actually writes, then attach that one path.
+  const writable = (node: DraftNode): Table => {
+    const copy = materialize(node)
+    if (!returned) return copy
+    let child = node
+    while (targets.get(child.proxy) === child.orig) {
+      targets.set(child.proxy, materialize(child))
+      if (!isAttached(child)) break
+      const parent = child.parent!
+      Object.defineProperty(materialize(parent), child.keyInParent!, { value: child.proxy })
+      parent.written!.add(child.keyInParent!)
+      child = parent
+    }
     return copy
   }
 
@@ -218,7 +243,7 @@ export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey
             configurable: true,
           })
         }
-        const copy = materialize(node)
+        const copy = writable(node)
         const own = Reflect.getOwnPropertyDescriptor(copy, prop)
         if (own !== undefined && 'value' in own) {
           if (!own.writable) return false
@@ -231,12 +256,12 @@ export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey
         return Reflect.set(copy, prop, value, proxy)
       },
       deleteProperty(_target, prop) {
-        const copy = materialize(node)
+        const copy = writable(node)
         node.written?.add(prop)
         return Reflect.deleteProperty(copy, prop)
       },
       defineProperty(_target, prop, descriptor) {
-        const copy = materialize(node)
+        const copy = writable(node)
         const existed = Object.hasOwn(copy, prop)
         // If locking an existing unwrapped plain child without replacing its value, wrap it first while still
         // configurable (even if already marked non-writable) so reads keep yielding a draft node.
@@ -268,11 +293,11 @@ export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey
         return Reflect.getPrototypeOf(node.copy ?? node.orig)
       },
       setPrototypeOf(_target, proto) {
-        const copy = materialize(node)
+        const copy = writable(node)
         return Reflect.setPrototypeOf(copy, proto)
       },
       preventExtensions(target) {
-        materialize(node)
+        writable(node)
         return Reflect.preventExtensions(target)
       },
     })
@@ -280,11 +305,13 @@ export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey
     byProxy.set(proxy, node)
     // A nested value may retain this proxy even when no edit touches it.
     targets.set(proxy, orig)
+    original?.set(proxy, orig)
     return node
   }
 
   const rootNode = wrap(data, undefined, undefined)
   const gave = edit(rootNode.proxy)
+  returned = compose !== undefined
   if (gave !== undefined) {
     throw new TypeError('a draft is changed in place, and what changes it gives nothing back: give the field instead')
   }
@@ -407,6 +434,27 @@ export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey
   }
 
   for (const node of changedNodes) {
+    if (compose) {
+      // An assigned (even frozen) container can hold node.proxy anywhere.
+      // Finish the row behind that identity instead of opening the container
+      // to find and replace it. Later writes can still reach untouched paths.
+      const row = materialize(node)
+      if (node.children)
+        for (const [key, child] of node.children)
+          if (isAttached(child) && (node !== rootNode || changedNodes.has(child))) {
+            Object.defineProperty(row, key, { value: child.proxy })
+            node.written!.add(key)
+          }
+      targets.set(node.proxy, row)
+      // A discarded copy cannot change the original helper. Only the
+      // draft's own rows need saving; never inspect a newly assigned value.
+      if (original) {
+        const savedRow = emptyLike(row)
+        if (Array.isArray(row)) Object.setPrototypeOf(savedRow, Object.getPrototypeOf(row))
+        original.set(node.proxy, Object.defineProperties(savedRow, Object.getOwnPropertyDescriptors(row)))
+      }
+      continue
+    }
     if (node.copy !== undefined) {
       let changedAttached: Map<PropertyKey, DraftNode> | undefined
       if (node.dirtyChildren !== undefined) {
@@ -487,7 +535,7 @@ export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey
   }
 
   // Step 6: Extract top-level changed fields from `finalRoot`
-  const finalRoot = outDraft.get(rootNode) ?? data
+  const finalRoot = (compose ? rootNode.copy : outDraft.get(rootNode)) ?? data
   const before = new Map(rootOwn.map(([key, value]) => [key, value]))
   for (const key of before.keys()) {
     if (!Object.hasOwn(finalRoot, key)) {
@@ -498,7 +546,8 @@ export const edited = (data: object, edit: (draft: unknown) => unknown, scopeKey
     const desc = Reflect.getOwnPropertyDescriptor(finalRoot, key)!
     // Leave an accessor for the kernel to reject in field order. A move may yet drop this field.
     if (!('value' in desc)) Object.defineProperty(changed, key, { ...desc, configurable: true })
-    else if (!before.has(key) || !Object.is(before.get(key), desc.value)) put(changed, key, desc.value, true)
+    else if (!before.has(key) || !Object.is(before.get(key), resolve(desc.value))) put(changed, key, desc.value, true)
   }
+  if (saved) Object.defineProperties(saved, Object.getOwnPropertyDescriptors(changed))
   return changed
 }

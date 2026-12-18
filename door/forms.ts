@@ -9,7 +9,7 @@
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { composedResult, withEdits, type Editing } from '../contract/result.ts'
-import { handler, forStep, draftTable, inspectChange } from '../contract/change.ts'
+import { handler, forStep, draftTable, finalChange, inspectChange } from '../contract/change.ts'
 import { returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
@@ -197,12 +197,24 @@ const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
  * edited before it is left, so it is left out. What is no change with an edit is handed on as it is, for the kernel
  * to judge.
  */
-const settleNext = (gave: unknown, data: Data, root: Def, scopeKey: object, editing?: Editing, parent?: object) => {
-  const change = inspectChange(scopeKey, gave, parent)
+const settleNext = (
+  gave: unknown,
+  data: Data,
+  root: Def,
+  scopeKey: object,
+  editing?: Editing | { parent?: object; saved?: object },
+) => {
+  const composition = typeof editing === 'object' ? editing : undefined
+  const change = composition ? inspectChange(scopeKey, gave, composition.parent) : finalChange(scopeKey, gave, true)
   if (typeof change.data === 'function') {
     if (change.envelope.proto !== Object.prototype && change.envelope.proto !== null) return change
     const edit = change.data as (draft: unknown) => unknown
-    change.data = edited(data, editing ? (draft) => editing(() => edit(draft)) : edit, scopeKey)
+    change.data = edited(
+      data,
+      typeof editing === 'function' ? (draft) => editing(() => edit(draft)) : edit,
+      scopeKey,
+      composition,
+    )
   } else if (!draftTable(change.data)) return change
   const target: unknown = Object.getOwnPropertyDescriptor(change, 'at')?.value
   change.keep(typeof target === 'string' ? fieldsAlong(root, target) : undefined)
@@ -215,11 +227,8 @@ const answerStep = (fn: unknown, root: Def, field: 'answer' | 'prepared' = 'answ
   const run = forStep(fn as Fn, field)
   return handler(
     (value: unknown, scope: EditScope) =>
-      composedResult(
-        scope.raise,
-        (fn as Fn)(value, scope),
-        field,
-        (next, parent) => settleNext(next, scope.data, root, scope.raise, undefined, parent).plain(scope.raise) as Next,
+      composedResult(scope.raise, (fn as Fn)(value, scope), field, (next, parent, saved) =>
+        settleNext(next, scope.data, root, scope.raise, { parent, saved }),
       ),
     (value: unknown, scope: EditScope) =>
       withEdits(
@@ -239,8 +248,9 @@ const step = (fn: unknown, at: number, root: Def): unknown => {
     const { data, raise } = given[at] as EditScope
     const gave = (direct ? (fn as Fn) : run)(...given)
     if (typeof gave !== 'object' || gave === null) return gave
-    const change = settleNext(gave, data, root, raise)
-    return direct ? change.plain(raise) : change
+    if (!direct) return settleNext(gave, data, root, raise)
+    const saved = {}
+    return settleNext(gave, data, root, raise, { saved }).plain(raise, saved)
   }
   return handler(
     (...given: unknown[]) => invoke(given, true),

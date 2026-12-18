@@ -1,4 +1,7 @@
 import { test } from 'node:test'
+import { setImmediate as turn } from 'node:timers/promises'
+import v8 from 'node:v8'
+import vm from 'node:vm'
 import assert from 'node:assert/strict'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
@@ -192,6 +195,404 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       assert.deepEqual({ ...next.data }, { n: 1 })
     }
     assert.equal(typeof edit.data, 'function')
+  })
+
+  // holds: door.draft-edits
+  for (const phase of ['event', 'answer', 'prepare', 'done'])
+    for (const order of ['alias first', 'edit first'])
+      check('editing a composed draft alias in ' + phase + ', ' + order, async (sys, defects) => {
+        const data = { row: { child: { n: 1 }, after: 0, kept: {} }, alias: null }
+        const change = () => ({
+          data(d) {
+            if (order === 'edit first') d.row.child.n++
+            d.alias = Object.freeze({ row: d.row })
+            if (order === 'alias first') d.row.child.n++
+          },
+        })
+        const inner = state()({ data, on: { GO: change }, answers: { GO: () => answered(1, change()) } })
+        let shared, observed
+        const edit = (next) => {
+          shared = next.data.alias.row === next.data.row
+          next.data.alias.row.after = 42
+          observed = next.data.row.after
+          return next
+        }
+        const compose = (x, s) => {
+          const next = edit(inner.answers.GO(x, s).next)
+          return (phase === 'prepare' ? prepared : answered)(next.data.alias.row.after, next)
+        }
+        const h = sys.start(
+          's',
+          state()({
+            data,
+            on: { GO: (e, s) => edit(inner.on.GO(e, s)) },
+            answers: (a) => ({ GO: phase === 'answer' ? compose : a({ [phase]: compose, work: (x) => x }) }),
+          }),
+        )
+        const { kept } = sys.read(h).data.row
+        if (phase === 'event') await sys.send(h, { type: 'GO' })
+        else assert.deepEqual(await sys.ask(h, 'GO'), { ok: true, value: 42 })
+        const { row, alias } = sys.read(h).data
+        assert.deepEqual(defects, [])
+        assert.deepEqual([shared, observed, row.after, alias.row.after, row.child.n], [true, 42, 42, 42, 2])
+        assert.equal(alias.row, row)
+        assert.equal(row.kept, kept)
+      })
+
+  check('a self assignment alongside an edit does not add an unchanged field', async (sys, defects) => {
+    const data = { row: { n: 1 }, n: 0 }
+    const inner = state()({
+      data,
+      on: {
+        GO: () => ({
+          data(d) {
+            const row = d.row
+            d.row = row
+            d.n++
+          },
+        }),
+      },
+    })
+    let fields
+    const h = sys.start(
+      's',
+      state()({
+        data,
+        on: {
+          GO: (e, s) => {
+            const change = inner.on.GO(e, s)
+            fields = Object.keys(change.data)
+            return change
+          },
+        },
+      }),
+    )
+    await sys.send(h, { type: 'GO' })
+    assert.deepEqual(defects, [])
+    assert.deepEqual(fields, ['n'])
+  })
+
+  check('returning the original cannot repair an invalid array prototype', async (sys, defects) => {
+    const plan = answered(1, {
+      data(d) {
+        Object.setPrototypeOf(d.list, null)
+      },
+    })
+    const inner = state()({ answers: { GET: () => plan } })
+    const h = sys.start(
+      's',
+      state()({
+        data: { list: [1] },
+        answers: {
+          GET: (x, s) => {
+            inner.answers.GET(x, s)
+            return plan
+          },
+        },
+      }),
+    )
+    assert.equal((await sys.ask(h, 'GET')).ok, false)
+    assert.equal(defects.length, 1)
+  })
+
+  check('returning the same draft helper from a raw handler still refuses the draft', async (sys, defects) => {
+    let edits = 0
+    const plan = answered(1, {
+      data(d) {
+        edits++
+        d.n++
+      },
+    })
+    const inner = state()({ answers: { GET: () => plan } })
+    const h = sys.start(
+      's',
+      define({
+        data: { n: 0 },
+        answers: {
+          GET: (x, s) => {
+            inner.answers.GET(x, s)
+            return plan
+          },
+        },
+      }),
+    )
+    const r = await sys.ask(h, 'GET')
+    assert.deepEqual([r.ok, edits, sys.read(h).data.n, defects.length], [false, 1, 0, 1])
+  })
+
+  for (const kind of ['event', 'spread helper'])
+    check('returning the original change reuses its inspection and draft, ' + kind, async (sys, defects) => {
+      let edits = 0,
+        keys = 0
+      const change = new Proxy(
+        {
+          data(d) {
+            edits++
+            d.n++
+          },
+        },
+        {
+          ownKeys(t) {
+            keys++
+            return Reflect.ownKeys(t)
+          },
+        },
+      )
+      const plan = answered(1, change)
+      const data = { n: 0 }
+      const inner = state()({ data, on: { GO: () => change }, answers: { GET: () => plan } })
+      const h = sys.start(
+        's',
+        state()({
+          data,
+          on: {
+            GO: (e, s) => {
+              inner.on.GO(e, s).data.n = 42
+              return change
+            },
+          },
+          answers: {
+            GET: (x, s) => {
+              inner.answers.GET(x, s).next.data.n = 42
+              return { ...plan }
+            },
+          },
+        }),
+      )
+      if (kind === 'event') await sys.send(h, { type: 'GO' })
+      else assert.equal((await sys.ask(h, 'GET')).ok, true)
+      assert.deepEqual(defects, [])
+      assert.deepEqual([edits, keys, sys.read(h).data.n], [1, 1, 1])
+    })
+
+  for (const changed of [true, false])
+    check('several writes through one composed alias, row changed=' + changed, async (sys, defects) => {
+      const data = { row: { a: 0, child: { n: 0 }, other: { n: 0 }, kept: {} }, alias: null }
+      const inner = state()({
+        data,
+        on: {
+          GO: () => ({
+            data(d) {
+              d.alias = { row: d.row }
+              if (changed) d.row.a++
+            },
+          }),
+        },
+      })
+      const h = sys.start(
+        's',
+        state()({
+          data,
+          on: {
+            GO: (e, s) => {
+              const next = inner.on.GO(e, s)
+              const { row } = next.data.alias
+              row.a = 42
+              row.child.n = 43
+              row.other.n = 44
+              return next
+            },
+          },
+        }),
+      )
+      const { kept } = sys.read(h).data.row
+      await sys.send(h, { type: 'GO' })
+      assert.deepEqual(defects, [])
+      const { row, alias } = sys.read(h).data
+      assert.deepEqual([alias.row.a, alias.row.child.n, alias.row.other.n], [42, 43, 44])
+      assert.equal(alias.row.kept, kept)
+      if (changed) assert.equal(alias.row, row)
+      else assert.equal(row.a, 0)
+    })
+
+  for (const changed of [true, false])
+    check('editing an initially unchanged child through an alias, parent changed=' + changed, async (sys, defects) => {
+      const data = { row: { n: 0, child: { item: { v: 0 } } }, alias: null }
+      const inner = state()({
+        data,
+        on: {
+          GO: () => ({
+            data(d) {
+              d.alias = { child: d.row.child }
+              if (changed) d.row.n++
+            },
+          }),
+        },
+      })
+      const h = sys.start(
+        's',
+        state()({
+          data,
+          on: {
+            GO: (e, s) => {
+              const next = inner.on.GO(e, s)
+              next.data.alias.child.item.v = 42
+              return next
+            },
+          },
+        }),
+      )
+      await sys.send(h, { type: 'GO' })
+      assert.deepEqual(defects, [])
+      const { row, alias } = sys.read(h).data
+      assert.equal(alias.child.item.v, 42)
+      // When the inner update only supplies alias, row is not in the change.
+      if (changed) assert.equal(row.child, alias.child)
+      else assert.equal(row.child.item.v, 0)
+    })
+
+  check(
+    'discarding edits to a composed draft leaves the original draft intact and runs it once',
+    async (sys, defects) => {
+      let edits = 0
+      const plan = answered(1, {
+        data(d) {
+          edits++
+          d.n++
+          d.alias = Object.freeze({ row: d.row })
+          d.row.child.n++
+        },
+      })
+      const inner = state()({ answers: { GO: () => plan } })
+      const h = sys.start(
+        's',
+        state()({
+          data: { n: 0, row: { child: { n: 0 } }, alias: null },
+          answers: {
+            GO: (x, s) => {
+              const copy = inner.answers.GO(x, s)
+              copy.next.data.n = 42
+              copy.next.data.alias.row.child.n = 42
+              return plan
+            },
+          },
+        }),
+      )
+      assert.deepEqual(await sys.ask(h, 'GO'), { ok: true, value: 1 })
+      assert.deepEqual(defects, [])
+      const { n, row, alias } = sys.read(h).data
+      assert.deepEqual([n, row.child.n, alias.row.child.n, edits], [1, 1, 1, 1])
+      assert.equal(alias.row, row)
+    },
+  )
+
+  for (const phase of ['answer', 'prepare', 'done'])
+    check('discarding an edited copy and returning the original helper in ' + phase, async (sys, defects) => {
+      const make = phase === 'prepare' ? prepared : answered
+      const plan = make(1, Object.freeze({ data: Object.freeze({ n: 1 }) }))
+      const original = (_, s) => s.data.plan
+      const inner = state()({
+        answers: (a) => ({ A: phase === 'answer' ? original : a({ [phase]: original, work: (x) => x }) }),
+      })
+      const compose = (x, s) => {
+        const fn = phase === 'answer' ? inner.answers.A : inner.answers.A[phase]
+        const copy = fn(x, s)
+        copy.next.data = { n: 42 }
+        return s.data.plan
+      }
+      const h = sys.start(
+        's',
+        state()({
+          data: { n: 0, plan },
+          answers: (a) => ({ A: phase === 'answer' ? compose : a({ [phase]: compose, work: (x) => x }) }),
+        }),
+      )
+      assert.deepEqual(await sys.ask(h, 'A'), { ok: true, value: 1 })
+      assert.deepEqual(defects, [])
+      const data = sys.read(h).data
+      assert.deepEqual([data.n, data.plan.next.data.n], [1, 1])
+    })
+
+  for (const via of ['bare', 'answered', 'nested'])
+    check('an editable event change passed through a second handler as ' + via + ' data', async (sys, defects) => {
+      const first = state()({ on: { GO: () => ({ data: { n: 1 } }) } })
+      const second = state()({ on: { GO: (change) => change } })
+      const h = sys.start(
+        's',
+        state()({
+          answers: {
+            GO: (x, s) => {
+              const copy = first.on.GO(x, s)
+              second.on.GO(copy, s)
+              copy.data = { n: 42 }
+              if (via === 'nested') return { copy }
+              return via === 'bare' ? copy : answered(copy)
+            },
+          },
+        }),
+      )
+      const result = await sys.ask(h, 'GO')
+      assert.deepEqual(defects, [])
+      assert.deepEqual(via === 'nested' ? result.value.copy : result.value, { data: { n: 42 } })
+    })
+
+  check('retaining a scope or another change does not retain discarded draft results', async (sys, defects) => {
+    let kept, discarded
+    const plan = {
+      data(d) {
+        const item = {}
+        discarded = new WeakRef(item)
+        d.item = item
+      },
+    }
+    const data = { item: null, n: 0 }
+    const inner = state()({
+      data,
+      on: {
+        FIRST: () => plan,
+        SECOND: () => ({
+          data(d) {
+            d.n++
+          },
+        }),
+      },
+    })
+    const h = sys.start(
+      's',
+      state()({
+        data,
+        on: {
+          GO: (e, s) => {
+            inner.on.FIRST(e, s)
+            kept = [s, inner.on.SECOND(e, s)]
+          },
+        },
+      }),
+    )
+    await sys.send(h, { type: 'GO' })
+    assert.deepEqual(defects, [])
+    v8.setFlagsFromString('--expose-gc')
+    const gc = vm.runInNewContext('gc')
+    for (let i = 0; i < 4; i++) {
+      await turn()
+      gc()
+    }
+    assert.equal(discarded.deref(), undefined)
+    assert.equal(kept[1].data.n, 1)
+    assert.equal(kept[0].data.item, null)
+    assert.equal(typeof plan.data, 'function')
+  })
+
+  check('a helper passed through another direct call remains editable', async (sys, defects) => {
+    const first = state()({ answers: { GO: () => answered(1, { data: { n: 1 } }) } })
+    const second = state()({ answers: { GO: (copy) => copy } })
+    const h = sys.start(
+      's',
+      state()({
+        data: { n: 0 },
+        answers: {
+          GO: (x, s) => {
+            const copy = first.answers.GO(x, s)
+            second.answers.GO(copy, s)
+            copy.next.data = { n: 42 }
+            return copy
+          },
+        },
+      }),
+    )
+    assert.deepEqual(await sys.ask(h, 'GO'), { ok: true, value: 1 })
+    assert.deepEqual(defects, [])
+    assert.equal(sys.read(h).data.n, 42)
   })
 
   for (const kind of ['bare', 'nested', 'same change', 'bare shared', 'nested change', 'event change'])
