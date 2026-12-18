@@ -1030,11 +1030,12 @@ const capture = <T>(
   field: string,
   message: string,
   adapter?: Adapter,
+  parent?: object,
 ): Captured<T> => {
   if (typeof input === 'function' && typeof Object.getOwnPropertyDescriptor(input, 'then')?.value === 'function')
     throw new Refused(message)
   try {
-    return w.history.take(input, root, adapter)
+    return w.history.take(input, root, adapter, parent)
   } catch (error) {
     if (isRefused(error) && error.asyncAt === field) throw new Refused(message)
     throw error
@@ -1935,13 +1936,22 @@ const beside = (
   value: unknown,
   change?: Envelope,
   adapter?: Handover,
+  parent?: object,
 ) => {
   const message =
     name === 'prepared'
       ? 'a handler is synchronous, and so is what it prepares'
       : 'a handler is synchronous, and so is what it answers with'
-  if (change === undefined) return { value: capture(w, value, name, name, message, adapter), change: undefined }
-  const pair = capture(w, { [name]: value, data: change.data }, undefined, name, message, change.access(adapter))
+  if (change === undefined) return { value: capture(w, value, name, name, message, adapter, parent), change: undefined }
+  const pair = capture(
+    w,
+    { [name]: value, data: change.data },
+    undefined,
+    name,
+    message,
+    change.access(adapter),
+    parent,
+  )
   return { value: pair[name], change: readChange(change.at, pair.data) }
 }
 
@@ -1952,6 +1962,7 @@ const refusalOutcome = (
   adapter: Handover | undefined,
   ref?: string,
   next?: Envelope,
+  parent?: object,
 ): Outcome => {
   const read = (key: string): unknown => {
     const field = Object.getOwnPropertyDescriptor(r, key)
@@ -1961,14 +1972,14 @@ const refusalOutcome = (
   const textField = (key: string): string => {
     const value = read(key)
     if (typeof value !== 'string') {
-      w.history.fork().take(value, `refusal.${key}`, next?.access(adapter) ?? adapter)
+      w.history.fork().take(value, `refusal.${key}`, next?.access(adapter) ?? adapter, parent)
       throw new Refused(`refusal.${key} is not text`)
     }
     return value
   }
   const kind = textField('kind')
   const message = textField('message')
-  const { value, change } = beside(w, 'refusal', read('data'), next, adapter)
+  const { value, change } = beside(w, 'refusal', read('data'), next, adapter, parent)
   if (change !== undefined) make(w, must(ref), change)
   return { ok: false, failure: w.history.own({ ...(value as Fields | undefined), kind, message }) }
 }
@@ -2066,12 +2077,16 @@ const forwardTarget = (forwarded: Forwarded & Checked): ForwardTarget => {
 const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcome | undefined => {
   const { value, refusal, adapter } = result
   if (refusal) throw rollback(refusal, adapter)
-  const next = isAnswered(value) && value.next !== undefined ? unpack(value.next) : undefined
-  const payload = isAnswered(value) ? payloadOf(w.history, value.answer, next) : undefined
-  if (payload?.refusal && isAnswered(value)) return refusalOutcome(w, payload.refusal, payload.adapter, ref, next)
+  const next = result.change
+  const payload = isAnswered(value) ? payloadOf(w.history, value.answer, result.control ?? value, next) : undefined
+  if (payload?.refusal && isAnswered(value))
+    return refusalOutcome(w, payload.refusal, payload.adapter, ref, next, result.control)
   const { value: answer, change } = isAnswered(value)
-    ? beside(w, 'answer', payload?.value, next, payload?.adapter)
-    : { value: capture(w, value, 'answer', 'answer', 'a handler is synchronous', adapter), change: undefined }
+    ? beside(w, 'answer', payload?.value, next, payload?.adapter, result.control)
+    : {
+        value: capture(w, value, 'answer', 'answer', 'a handler is synchronous', adapter, result.control),
+        change: undefined,
+      }
   const target = isForwarded(answer) ? forwardTarget(answer) : undefined
   if (change !== undefined) make(w, ref, change)
   if (target !== undefined) {
@@ -2215,9 +2230,9 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
             return
           }
           if (isPrepared(made)) {
-            const result = beside(w, 'prepared', made.input, made.next === undefined ? undefined : unpack(made.next))
-            if (result.change !== undefined) make(w, r.ref, result.change)
-            input = result.value
+            const pair = beside(w, 'prepared', made.input, result.change, undefined, result.control)
+            if (pair.change !== undefined) make(w, r.ref, pair.change)
+            input = pair.value
           } else {
             input = capture(w, made, 'prepared', 'prepared', 'a handler is synchronous', result.adapter)
             if (isForwarded(input)) {
@@ -3314,11 +3329,16 @@ const checkEnvelope = (fields: Readonly<Record<string, unknown>>): string | unde
  * whether it went well, so one that does not say it failed is taken to have gone well: that reading leaks
  * nothing, since what may be held is then released.
  */
-const ended = (history: History, kind: string, source: unknown): { outcome: WorkOutcome | Settled; wrong?: string } => {
+const ended = (
+  history: History,
+  parent: object,
+  kind: string,
+  source: unknown,
+): { outcome: WorkOutcome | Settled; wrong?: string } => {
   let outcome: Captured | Readonly<Fields>
   let wrong: string | undefined
   try {
-    outcome = history.take(source, 'outcome')
+    outcome = history.input(parent, source, 'outcome')
   } catch (error) {
     wrong = textOf(error)
     // A refused acquisition may still have said it failed. Inspect only the partial observation,
@@ -3367,7 +3387,7 @@ const arrived = (history: History, input: unknown): { input: Input; wrong?: stri
   if (issue !== undefined) return envelopeFailure(input) ?? issue
   const kind = fields['kind']
   if (kind !== 'settled' && kind !== 'acquired' && kind !== 'released') return { input: fields as unknown as Input }
-  const { outcome, wrong } = ended(history, kind, fields['outcome'])
+  const { outcome, wrong } = ended(history, input, kind, fields['outcome'])
   fields['outcome'] = outcome
   return { input: fields as unknown as Input, ...(wrong === undefined ? {} : { wrong }) }
 }
@@ -3435,20 +3455,21 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
   try {
     if (input.kind === 'event' || input.kind === 'reported') {
       if (input.kind === 'event' && input.origin !== undefined)
-        Object.assign(input, history.take({ event: input.event, origin: input.origin }))
-      else Object.assign(input, { event: history.take(input.event, 'event') })
+        Object.assign(input, history.input(given, { event: input.event, origin: input.origin }))
+      else Object.assign(input, { event: history.input(given, input.event, 'event') })
       eventType = eventOf(input.event).type
     }
     if (input.kind === 'ask') {
-      if (input.origin !== undefined) Object.assign(input, history.take({ args: input.args, origin: input.origin }))
-      else Object.assign(input, { args: history.take(input.args, 'args') })
+      if (input.origin !== undefined)
+        Object.assign(input, history.input(given, { args: input.args, origin: input.origin }))
+      else Object.assign(input, { args: history.input(given, input.args, 'args') })
     }
     if (input.kind === 'start' && input.given !== undefined) {
-      Object.assign(input, { given: history.take(input.given, 'given') })
+      Object.assign(input, { given: history.input(given, input.given, 'given') })
       givenIsTable = table(input.given)
     }
-    if (input.kind === 'progress') Object.assign(input, { updates: history.take(input.updates, 'progress') })
-    if (input.kind === 'view') Object.assign(input, { rows: history.take(input.rows, 'rows') })
+    if (input.kind === 'progress') Object.assign(input, { updates: history.input(given, input.updates, 'progress') })
+    if (input.kind === 'view') Object.assign(input, { rows: history.input(given, input.rows, 'rows') })
   } catch (error) {
     // An input that is not one value is not taken: no handler sees it
     const why = textOf(error)

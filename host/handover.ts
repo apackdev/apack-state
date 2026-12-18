@@ -1,7 +1,16 @@
 // Each observation finishes where the value enters the host. The only part that may wait is which
 // existing copy to use. A trap can submit another input before the first observation returns.
 import type { Config, Input, Kernel, Stepped, Unit } from '../contract/index.ts'
-import { type Adapter, execute, History, invalidEnvelope, refused, validateEnvelope } from '../contract/ownership.ts'
+import {
+  type Adapter,
+  execute,
+  Handover,
+  type Header,
+  History,
+  invalidEnvelope,
+  refused,
+  validateEnvelope,
+} from '../contract/ownership.ts'
 import type { Body, Landed } from './index.ts'
 import { mirrors } from '../contract/mirrors.ts'
 
@@ -33,27 +42,53 @@ export const envelope = (kernel: Kernel, raw: Body, reason: (error: unknown) => 
 /** Scheduler records can inherit their protocol fields. Only inspect the two relevant
  * descriptors, sharing a walk of the prototype chain and never reading the resource. */
 export const landingOf = (
-  raw: Landed,
+  control: { parent: Landed; adapter?: Adapter },
   resource?: { kind: 'acquire' | 'release'; defect: (error: unknown) => void },
 ): Landed => {
+  const raw = control.parent
   let parents: Map<object, object | null> | undefined
+  let inherited: Map<object, Header> | undefined
+  const parentOf = (source: object): object | null => {
+    parents ??= new Map()
+    if (parents.has(source)) return parents.get(source)!
+    // A broken prototype trap must not be retried when looking for a resource.
+    parents.set(source, null)
+    const next: object | null = Object.getPrototypeOf(source)
+    if (next && parents.has(next)) throw new TypeError('the result has a cyclic prototype chain')
+    parents.set(source, next)
+    return next
+  }
   const field = (name: string): unknown => {
     let source: object | null = raw
     while (source !== null) {
       const held = Object.getOwnPropertyDescriptor(source, name)
+      // The envelope itself is an ancestor. Its prototypes can also appear as
+      // ordinary data, so carry their observations into either success or failure.
+      if (source !== raw) {
+        if (!inherited) {
+          inherited = new Map()
+          control.adapter = new Handover({ source: raw, proto: parentOf(raw), enumeration: undefined, inherited })
+        }
+        let header = inherited.get(source)
+        if (!header) {
+          const owner = source
+          header = {
+            source,
+            get proto() {
+              return parentOf(owner)
+            },
+            enumeration: undefined,
+            partial: new Map(),
+          }
+          inherited.set(source, header)
+        }
+        header.partial!.set(name, held)
+      }
       if (held) {
         if (!('value' in held)) throw new TypeError(`the result reads ${name} through a getter`)
         return held.value
       }
-      parents ??= new Map()
-      if (!parents.has(source)) {
-        // A broken prototype trap must not be retried when looking for a resource.
-        parents.set(source, null)
-        const next: object | null = Object.getPrototypeOf(source)
-        if (next && parents.has(next)) throw new TypeError('the result has a cyclic prototype chain')
-        parents.set(source, next)
-      }
-      source = parents.get(source)!
+      source = parentOf(source)
     }
     return undefined
   }
@@ -88,9 +123,10 @@ export const observeBody = (
   history: History,
   input: Body,
   adapter: Adapter | undefined = mirrors.direct,
+  parent?: object,
 ): Resolve | undefined => {
   const field = (key: string, value: unknown, root = key): Resolve => {
-    const read = history.observe(value, root, adapter)
+    const read = history.observe(value, root, adapter, parent)
     return (h) => {
       const copy = read(h)
       Object.assign(input, { [key]: key === 'updates' && refused(copy) ? [copy] : copy })
@@ -102,7 +138,7 @@ export const observeBody = (
       const key = input.kind === 'event' ? 'event' : 'args'
       const value = input.kind === 'event' ? input.event : input.args
       if (input.origin === undefined) return field(key, value)
-      const read = history.observe({ [key]: value, origin: input.origin }, '', adapter)
+      const read = history.observe({ [key]: value, origin: input.origin }, '', adapter, parent)
       return (h) => {
         const pair = read(h)
         Object.assign(input, refused(pair) ? { [key]: pair, origin: undefined } : pair)

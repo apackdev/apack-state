@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { define } from '../../contract/index.ts'
+import { registerMirror } from '../../contract/mirrors.ts'
 import { execute, History } from '../../contract/ownership.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
@@ -21,6 +22,24 @@ const instrument = (k) => ({ ...k, step: (config, input, unit) => k.step(config,
 for (const [name, k] of Object.entries({ core, reference })) {
   const items = (config) => k.read(config, 's').data.xs
   const wrapped = instrument(k)
+  for (const nested of [false, true]) {
+    test(name + ': an input cannot resolve its own mirror to hide a cycle, nested=' + nested, () => {
+      const cfg = k.step(k.create(), start).config
+      const raw = event('ADD', 1, 7)
+      const input = new Proxy(raw, {})
+      let resolved = 0
+      registerMirror(input, () => {
+        resolved++
+        return { type: 'ADD', x: 2 }
+      })
+      if (nested) raw.event.x = input
+      else raw.event = input
+      const result = k.step(cfg, input)
+      assert.equal(resolved, 0)
+      assert.deepEqual(items(result.config), [])
+      assert.match(result.outputs.find((o) => o.kind === 'defect').message, /event(\.x)? holds itself/)
+    })
+  }
   test(name + ': a bare event reads every descriptor once, even after its last required field', () => {
     const cfg = k.step(k.create(), start).config
     const x = { n: 1 }

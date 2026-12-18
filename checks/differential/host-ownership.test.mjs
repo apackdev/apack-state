@@ -993,3 +993,111 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     ok(h.closed())
   })
 }
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ': work cannot supply the scheduler envelope as part of its own result', async () => {
+    let reads = 0
+    const h = make(kernel, {
+      calls: (_what, _id, job, landed) => {
+        const value = job()
+        const control = new Proxy(
+          { ok: true, value },
+          {
+            getOwnPropertyDescriptor(target, key) {
+              const d = Reflect.getOwnPropertyDescriptor(target, key)
+              return key === 'value' && ++reads > 1 ? { ...d, value: 17 } : d
+            },
+          },
+        )
+        value.item = control
+        landed(control)
+      },
+    })
+    h.start('s', define({ answers: { SAVE: { work: () => ({}), done: (outcome) => outcome } } }))
+    const reply = await h.ask('s', 'SAVE').outcome
+    same(reads, 1)
+    match(reply.value.failure.message, /outcome\.value\.item holds itself/)
+    await h.stop()
+  })
+
+  for (const failed of [false, true])
+    for (const alias of failed ? ['own', 'inherited', 'status'] : ['inherited', 'status'])
+      test(`${name}: a scheduler ${failed ? 'error' : 'value'} reuses its ${alias} field observation`, async () => {
+        let reads = 0
+        const h = make(kernel, {
+          calls: (_what, _id, job, landed) => {
+            const value = job()
+            const payload = failed ? { error: value } : { value }
+            const status = { ok: !failed }
+            const field = alias === 'status' ? 'ok' : failed ? 'error' : 'value'
+            const control = new Proxy(
+              alias === 'own' ? { ...status, ...payload } : alias === 'status' ? status : payload,
+              {
+                getOwnPropertyDescriptor(target, key) {
+                  const d = Reflect.getOwnPropertyDescriptor(target, key)
+                  return key === field && ++reads > 1 ? { ...d, value: 17 } : d
+                },
+              },
+            )
+            value.item = control
+            landed(
+              alias === 'own' ? control : Object.assign(Object.create(control), alias === 'status' ? payload : status),
+            )
+          },
+        })
+        h.start('s', define({ answers: { SAVE: { work: () => ({}), done: (outcome) => outcome } } }))
+        const { value: result } = await h.ask('s', 'SAVE').outcome
+        same(reads, 1)
+        if (alias === 'status') equal(failed ? result.failure.error : result.value, { item: { ok: !failed } })
+        else if (failed) equal(result.failure.error, { name: 'Thrown', message: '[object Object]' })
+        else match(result.failure.message, /outcome\.value\.item\.value holds itself/)
+        await h.stop()
+      })
+
+  for (const api of ['step', 'host.input']) {
+    for (const field of ['event', 'args', 'origin', 'given', 'updates', 'rows', 'outcome']) {
+      test(`${name} / ${api} refuses a cycle back to its own input through ${field}`, async () => {
+        const def = define({ data: { item: null }, on: { SAVE: (e) => ({ data: { item: e.item } }) } })
+        const event = { kind: 'event', to: 's', event: { type: 'SAVE' } }
+        const inputs = {
+          event,
+          args: { kind: 'ask', name: 'GET', to: 's', from: 'a' },
+          origin: event,
+          given: { kind: 'start', ref: 'other', state: def },
+          updates: { kind: 'progress', work: 42 },
+          rows: { kind: 'view', follow: 42 },
+          outcome: { kind: 'settled', work: 42 },
+        }
+        let reads = 0
+        const raw = { ...inputs[field], [field]: undefined, at: 2 }
+        const envelope = new Proxy(raw, {
+          getOwnPropertyDescriptor(target, key) {
+            const d = Reflect.getOwnPropertyDescriptor(target, key)
+            return key === field && ++reads > 1 ? { ...d, value: 17 } : d
+          },
+        })
+        const payload = { type: 'SAVE', item: envelope }
+        raw[field] = field === 'updates' ? [payload] : field === 'outcome' ? { ok: true, value: payload } : payload
+        const defects = []
+        if (api === 'host.input') {
+          const h = make(kernel, { outside: { defect: (d) => defects.push(d.message) } })
+          h.start('s', def)
+          h.input(envelope)
+          equal(h.read('s').data.item, null)
+          await h.stop()
+        } else {
+          const start = kernel.step(kernel.create(), { kind: 'start', ref: 's', state: def, at: 1 })
+          const result = kernel.step(start.config, envelope)
+          equal(kernel.read(result.config, 's').data.item, null)
+          for (const output of result.outputs) if (output.kind === 'defect') defects.push(output.message)
+        }
+        equal(reads, 1)
+        const root = field === 'updates' ? 'progress[0]' : field === 'outcome' ? 'outcome.value' : field
+        ok(
+          defects.some((d) => d.includes(root + '.item holds itself')),
+          JSON.stringify(defects),
+        )
+      })
+    }
+  }
+}

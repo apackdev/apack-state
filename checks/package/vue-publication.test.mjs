@@ -13,6 +13,7 @@ import {
   toRaw,
   watch,
   watchEffect,
+  watchSyncEffect,
 } from 'vue'
 import { state, system, given } from '../../package/index.ts'
 import { seeded } from '../../package/random.ts'
@@ -42,6 +43,66 @@ const mountReader = (t, sys, source) => {
   })
   return { bound: scope.run(() => app.runWithContext(() => useState(source))), scope }
 }
+
+// holds: package.binding-per-field
+test('a synchronous watcher triggered during event capture keeps its key subscriptions', async (t) => {
+  for (const make of [system, runtime(reference)]) {
+    const sys = make({ clock: manualClock() })
+    sys.start(
+      'doc',
+      state()({
+        data: { title: 'one' },
+        on: { SAVE() {}, RENAME: ({ title }) => ({ data: { title } }) },
+      }),
+    )
+    const { bound, scope } = mountReader(
+      t,
+      {
+        ...sys,
+        read(h) {
+          const value = sys.read(h)
+          const first = value.data.title === 'one'
+          return Object.defineProperty(
+            { ...value, data: first ? { first: true } : { next: true }, armed: first ? {} : { selected: true } },
+            'pending',
+            {
+              enumerable: first,
+            },
+          )
+        },
+      },
+      'doc',
+    )
+    const trigger = ref(0)
+    const data = [],
+      root = [],
+      armed = []
+    scope.run(() => {
+      watchSyncEffect(() => void data.push([trigger.value, ...Object.keys(bound.state.value.data)]))
+      watchSyncEffect(() => void armed.push([trigger.value, ...Object.keys(bound.state.value.armed)]))
+      watchSyncEffect(() => void root.push([trigger.value, ...Object.keys(bound.state.value)]))
+    })
+    const item = new Proxy(
+      {},
+      {
+        ownKeys() {
+          trigger.value++
+          return []
+        },
+      },
+    )
+    await bound.send({ type: 'SAVE', item })
+    await bound.send({ type: 'RENAME', title: 'two' })
+    assert.deepEqual(data, [
+      [0, 'first'],
+      [1, 'first'],
+      [1, 'next'],
+    ])
+    assert.deepEqual(armed, [[0], [1], [1, 'selected']])
+    assert.equal(root.length, 3)
+    assert.deepEqual(root.at(-1), [1, ...Object.keys(bound.state.value)])
+  }
+})
 
 // holds: step.named-run
 test('a first projected read that keeps changing the same run is refused and releases its subscription', async (t) => {

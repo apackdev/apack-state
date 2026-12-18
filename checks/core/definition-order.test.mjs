@@ -88,3 +88,29 @@ test('a declaration list must cover its own indices even outside state data', ()
   })
   assert.throws(() => define({ postpones }), /postpones.*length.*indices/)
 })
+
+for (const site of ['default', 'declaration', 'ancestor']) {
+  test('a bad prototype reuses the constructor descriptor from an earlier ' + site, () => {
+    class Misleading {}
+    let reads = 0
+    const target = { constructor: 0 }
+    const proto = new Proxy(target, {
+      getOwnPropertyDescriptor(object, key) {
+        const d = Reflect.getOwnPropertyDescriptor(object, key)
+        return key === 'constructor' && ++reads > 1 ? { ...d, value: Misleading } : d
+      },
+    })
+    const bad = Object.create(proto)
+    if (site === 'ancestor') target.child = bad
+    const def = {
+      default: { data: { earlier: proto, bad } },
+      declaration: { earlier: proto, data: { bad } },
+      ancestor: { data: { parent: proto } },
+    }[site]
+    const path = site === 'ancestor' ? 'parent.child' : 'bad'
+    assert.throws(() => define(def), {
+      message: "the definition's data at " + path + ' is not plain data (non-plain object)',
+    })
+    assert.equal(reads, 1)
+  })
+}

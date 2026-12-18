@@ -1,6 +1,6 @@
 // Private protocol between the host and a kernel. No mark, version or lookup table is part of a public value.
 import type { Config, Input, Kernel, Stepped, Unit, Value } from './index.ts'
-import { mirrors } from './mirrors.ts'
+import { captureMirrors, mirrorField, mirrors, resumeMirrors, type MirrorFields } from './mirrors.ts'
 
 type Keys = (string | symbol)[]
 export type Enumeration = Keys | { via: object; keys: Keys }
@@ -10,11 +10,13 @@ export interface Header {
   source: object
   proto: object | null
   enumeration: Enumeration | undefined
+  observed?: MirrorFields
   fields?: (PropertyDescriptor | undefined)[]
   partial?: Map<PropertyKey, PropertyDescriptor | undefined>
   inherited?: Map<object, Header>
 }
 export interface Adapter {
+  resume?(): void
   header?(value: object): Header | undefined
   keys?(value: object): Enumeration
   resolve(value: object): object
@@ -31,6 +33,10 @@ export class Handover implements Adapter {
     this.result = result
     this.envelope = change
     this.drafts = drafts
+  }
+  resume(): void {
+    if (this.envelope?.observed) resumeMirrors(this.envelope.observed)
+    if (this.result?.observed) resumeMirrors(this.result.observed)
   }
   header(value: object): Header | undefined {
     if (this.envelope?.source === value) return this.envelope
@@ -73,6 +79,7 @@ export class Sample {
   count = 0
   hidden: Set<number> | undefined = undefined
   declare candidate?: object
+  declare parentMirror?: boolean
   declare partial?: Map<PropertyKey, PropertyDescriptor | undefined>
   declare saved?: (PropertyDescriptor | undefined)[]
   value?: object
@@ -90,6 +97,7 @@ export class Sample {
   descriptor(key: string | symbol): PropertyDescriptor | undefined {
     if (this.saved) return this.saved[this.next - 1]
     if (this.partial?.has(key)) return this.partial.get(key)
+    if (this.parentMirror) return mirrorField(this.source, key)
     return Reflect.getOwnPropertyDescriptor(this.source, key)
   }
   add(key: string | symbol, value: unknown, enumerable: boolean): void {
@@ -131,13 +139,16 @@ export function inspect(
   const keys = Array.isArray(found) ? found : found.keys
   // The reader compacts missing fields in place. Leave any earlier inspection intact.
   const sample = new Sample(value, prototype, header?.fields ? keys.slice() : keys)
+  if (mirrors.fields?.bySource.has(value)) sample.parentMirror = true
   if (header?.fields) sample.saved = header.fields
   else if (header?.partial) sample.partial = header.partial
   if (!Array.isArray(found) && owned(reader).has(found.via)) sample.candidate = found.via
   return sample
 }
 
-export type Reader = (value: object, root: string, adapter?: Adapter) => Sample[]
+// The protocol envelope has already been opened when a graph walk starts.
+// It is an active ancestor, even though it isn't a node in the copied data.
+export type Reader = (value: object, root: string, adapter?: Adapter, parent?: object) => Sample[]
 // A private field identifies only containers built by this reader. It creates no own key,
 // changes no prototype and cannot be read through a proxy or inherited by a different object.
 // The derived constructor installs it on the new plain container returned by the base.
@@ -269,8 +280,10 @@ export function nonPlain(
   proto: object | null,
   adapter?: Adapter,
   visited?: ReadonlyMap<object, Sample | null>,
+  parent?: object,
 ): CaptureError {
   const descriptor = (source: object, key: string) => {
+    if (source === parent) return undefined
     const header = adapter?.header?.(source)
     if (header?.fields && header.enumeration) {
       const keys = Array.isArray(header.enumeration) ? header.enumeration : header.enumeration.keys
@@ -670,26 +683,34 @@ export class History {
     return own(this.reader, value)
   }
 
-  take<T>(value: T, root?: string, adapter?: Adapter): Captured<T>
-  take<T>(value: T, root = '', adapter: Adapter | undefined = mirrors.direct): T {
+  take<T>(value: T, root?: string, adapter?: Adapter, parent?: object): Captured<T>
+  take<T>(value: T, root = '', adapter: Adapter | undefined = mirrors.direct, parent?: object): T {
     if (typeof value === 'function') throw invalid(root, [], 'is not plain data (function)')
     if (typeof value !== 'object' || value === null || this.ours.has(value)) return value
-    const source = adapter ? adapter.resolve(value) : value
-    if (source !== value && this.ours.has(source)) return source as T
-    return this.resolve(this.reader(source, root, adapter)) as T
+    if (!adapter) return this.resolve(this.reader(value, root, adapter, parent)) as T
+    return captureMirrors(() => {
+      adapter.resume?.()
+      const source = value !== parent ? adapter.resolve(value) : value
+      if (source !== value && this.ours.has(source)) return source as T
+      return this.resolve(this.reader(source, root, adapter, parent)) as T
+    })
+  }
+
+  input<T>(parent: object, value: T, root?: string): Captured<T> {
+    return this.take(value, root, undefined, parent)
   }
 
   // Read before returning, including when called from a trap in another capture. Only the
   // lookup of a previous identity can wait. No part of a failed walk is entered in history.
-  observe<T>(value: T, root: string, adapter?: Adapter): Resolve<T> {
+  observe<T>(value: T, root: string, adapter?: Adapter, parent?: object): Resolve<T> {
     try {
       if (typeof value === 'function') throw invalid(root, [], 'is not plain data (function)')
       if (typeof value !== 'object' || value === null || this.ours.has(value)) return () => value
       const read = () => {
-        const source = adapter ? adapter.resolve(value) : value
-        return this.ours.has(source) ? source : this.reader(source, root, adapter)
+        const source = adapter && value !== parent ? adapter.resolve(value) : value
+        return this.ours.has(source) ? source : this.reader(source, root, adapter, parent)
       }
-      const observed = adapter ? adapter.untracked(read) : read()
+      const observed = captureMirrors(read, adapter)
       if (this.ours.has(observed)) return () => observed as T
       return (history) => history.resolve(observed as Sample[]) as T
     } catch (error) {

@@ -237,6 +237,11 @@ is isolated from tracking. A synchronous subscriber can still add a dependency t
 A decorator that waits before forwarding the event owns that wait. Capture begins when it calls the runtime.
 A stand-in implementing its own `send` decides how to handle its argument.
 
+When a projection supplies a getter, capture refuses it at the field's path without calling it.
+This includes a getter on the parent of a displayed field, even through a transparent wrapper.
+Normal component reads can still evaluate getters. Capturing both a view and its data uses the same
+parent descriptor in either order. A nested send makes its own observations.
+
 Both send methods resolve a registered mirror in constant time. For a proxy around a mirror the visible fields
 decide what is sent. A filtered or changed field stays filtered or changed. Only a matching prototype,
 key list in the same order, enumerability and resolved values allow reuse of the underlying snapshot.
@@ -743,7 +748,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   or embed another draft node inside it. Capture resolves those references in the same traversal.
   Spreading `answered` or `prepared` preserves the meaning of the result. A helper returned directly from
   ask arguments, work or stored data still supplies its payload and change. A helper nested inside an
-  answer payload remains data. Forwarding proxies can wrap either helper or a declared refusal.
+  answer payload remains data. Only `prepare` acts on `prepared`. As a final answer it is data
+  and its change never runs. Forwarding proxies can wrap either helper or a declared refusal.
   A helper's control fields must be own data properties. A malformed helper fails the ask before any
   change is applied. The change itself can supply inherited fields. Inspection runs with the handler
   scope closed. Only the draft body can use that scope again. A handler can spread the change
@@ -783,7 +789,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   own descriptor in order, descending into a child as it is met. A compound result is one handover.
   For example, in `answered({ saved: change }, change)`, the answer and the state use the same reading
   of `change.data`. The same applies to `prepared(change, change)`. The data walk reuses descriptors
-  already inspected as controls, including fields found on a prototype. Keep symbols, hidden fields, `__proto__`,
+  already inspected as controls, including fields found on a prototype. A reference back to the
+  enclosing input, scheduler result or tagged helper is a cycle. Refuse it where the reference occurs,
+  before a second read could hide it. Even a diagnostic that names a bad prototype in a definition
+  uses the constructor descriptor already seen. Keep symbols, hidden fields, `__proto__`,
   array lengths and holes. A proxy can report indices or symbols in an order no plain object can reproduce.
   Visit them as reported and store them in ordinary JavaScript key order. A trap can affect a field still
   to be visited. The kernel never freezes the source or looks again for a lie visible only on a second read

@@ -450,6 +450,114 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
       assert.deepEqual(calls.sort(), where === 'missing fields' ? [] : ['constructor', 'then'])
     })
 
+  for (const phase of ['answer', 'done'])
+    run(`a preparation returned by ${phase} is data and its change is inspected once`, async (sys) => {
+      let reads = 0
+      const next = new Proxy(
+        { data: { n: 1 } },
+        {
+          ownKeys(target) {
+            reads++
+            return Reflect.ownKeys(target)
+          },
+        },
+      )
+      const plan = () => prepared(7, next)
+      const h = sys.start(
+        's',
+        state()({
+          data: { n: 0 },
+          answers: (answer) => ({ answer: plan, done: answer({ work: () => 1, done: plan }) }),
+        }),
+      )
+      const reply = await sys.ask(h, phase)
+      assert.equal(reads, 1)
+      assert.deepEqual(reply.value, prepared(7, { data: { n: 1 } }))
+      assert.equal(sys.read(h).data.n, 0)
+    })
+
+  for (const via of ['answer', 'change'])
+    test(`${name} / a tagged parent used as the prototype of its ${via} is inspected once`, async (t) => {
+      let prototypes = 0
+      let thens = 0
+      const root = { ...answered(5), data: { n: 1 } }
+      // oxlint-disable-next-line unicorn/no-thenable -- a second read would see a fraudulent thenable
+      Object.defineProperty(root, 'then', { configurable: true, value: null })
+      const tag = new Proxy(root, {
+        getPrototypeOf(target) {
+          prototypes++
+          return Reflect.getPrototypeOf(target)
+        },
+        getOwnPropertyDescriptor(target, key) {
+          if (key === 'then' && ++thens > 1) return { configurable: true, value() {} }
+          return Reflect.getOwnPropertyDescriptor(target, key)
+        },
+      })
+      if (via === 'change') root.next = Object.create(tag)
+      else root.answer = Object.create(tag)
+      const sys = make({ clock: manualClock(), onDefect() {} })
+      t.after(() => sys.close())
+      const h = sys.start('s', state()({ data: { n: 0 }, answers: { A: () => tag } }))
+      const reply = await sys.ask(h, 'A')
+      assert.deepEqual([prototypes, thens], [1, 1])
+      if (via === 'change') {
+        assert.deepEqual(reply, { ok: true, value: 5 })
+        assert.equal(sys.read(h).data.n, 1)
+      } else assert.match(reply.failure?.message, /answer is not plain data/)
+    })
+
+  for (const phase of ['answer', 'prepare', 'done'])
+    for (const via of ['payload', 'nested payload', 'change', 'change data']) {
+      test(`${name} / ${phase} cannot read its control a second time through ${via}`, async (t) => {
+        const change = { data: { n: 1, item: null } }
+        const root = phase === 'prepare' ? { ...prepared(null, change) } : { ...answered(null, change) }
+        const field = phase === 'prepare' ? 'input' : 'answer'
+        const edge = via.startsWith('change') ? 'next' : field
+        let reads = 0
+        let prototypes = 0
+        const result = new Proxy(root, {
+          getPrototypeOf(target) {
+            prototypes++
+            return Reflect.getPrototypeOf(target)
+          },
+          getOwnPropertyDescriptor(target, key) {
+            const d = Reflect.getOwnPropertyDescriptor(target, key)
+            // A second observation would turn the cycle into ordinary data.
+            return key === edge && ++reads > 1 ? { ...d, value: 1 } : d
+          },
+        })
+        if (via === 'change data') change.data.item = result
+        else root[edge] = via === 'nested payload' ? { item: result } : result
+        let starts = 0
+        const work = () => ++starts
+        const defects = []
+        const sys = make({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
+        t.after(() => sys.close())
+        const h = sys.start(
+          's',
+          state()({
+            data: { n: 0, item: null },
+            answers: (answer) => ({
+              answer: () => result,
+              prepare: answer({ prepare: () => result, work }),
+              done: answer({ work, done: () => result }),
+            }),
+          }),
+        )
+        const reply = await sys.ask(h, phase)
+        assert.equal(reply.failure?.kind, 'failed')
+        const payload = phase === 'prepare' ? 'prepared' : 'answer'
+        const path = { payload, 'nested payload': payload + '.item', change: 'next', 'change data': 'data.item' }[via]
+        const reason = 'a value at ' + path + ' holds itself, so it is not plain data'
+        assert.ok(reply.failure.message.endsWith(reason), reply.failure.message)
+        assert.equal(defects.length, 1)
+        assert.ok(defects[0].endsWith(reason), defects[0])
+        assert.deepEqual(sys.read(h).data, { n: 0, item: null })
+        assert.equal(starts, phase === 'done' ? 1 : 0)
+        assert.deepEqual([reads, prototypes], [1, 1])
+      })
+    }
+
   for (const phase of ['answer', 'prepare', 'done'])
     for (const nested of [false, true])
       for (const shape of ['class change', 'change as prototype']) {

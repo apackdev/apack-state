@@ -46,7 +46,7 @@ import {
 } from 'vue'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
-import { mirrorRaw, mirrorKey, mirrorKeys, registerMirror } from '../contract/mirrors.ts'
+import { mirrors, mirrorField, mirrorRaw, mirrorKey, mirrorKeys, registerMirror } from '../contract/mirrors.ts'
 import { eventCapture } from './vue-mirrors.ts'
 import { takeDelivery } from '../host/delivery.ts'
 import {
@@ -93,9 +93,9 @@ const deny = (): false => false
 
 /** Removes collected `WeakRef` slot entries from per-record slot maps so dynamic keys never accumulate. */
 const slotCleanup = new FinalizationRegistry<{
-  readonly map: Map<PropertyKey, WeakRef<ComputedRef<unknown>>>
+  readonly map: Map<PropertyKey, WeakRef<object>>
   readonly key: PropertyKey
-  readonly ref: WeakRef<ComputedRef<unknown>>
+  readonly ref: WeakRef<object>
 }>(({ map, key, ref }) => {
   if (map.get(key) === ref) map.delete(key)
 })
@@ -180,23 +180,103 @@ interface Mirror {
   readonly stop: () => void
 }
 
+type Transform = (prop: PropertyKey, value: unknown) => unknown
+
+// A forwarded mirror must expose an accessor as such so capture can
+// refuse it at its original path, without evaluating the projection.
+const mirrorDescriptor = (prop: PropertyKey, field: PropertyDescriptor | undefined, transform?: Transform) => {
+  if (!field) return undefined
+  if (!('value' in field)) return { ...field, configurable: true }
+  return {
+    configurable: true,
+    enumerable: !!field.enumerable,
+    writable: false,
+    value: transform ? transform(prop, field.value) : field.value,
+  }
+}
+
+const trackKeys = (mirror: Mirror, getObj: () => object) => {
+  interface KeySlot {
+    readonly visibility: ComputedRef<boolean | undefined>
+    current: boolean | undefined | null
+  }
+  const keySlots = new Map<PropertyKey, WeakRef<KeySlot>>()
+  const keySlot = (prop: PropertyKey): KeySlot => {
+    let slot = keySlots.get(prop)?.deref()
+    if (slot === undefined) {
+      // Track presence and visibility only. A descriptor read supplies the field
+      // to the computed too, so a projection's trap runs just once per read.
+      const created: KeySlot = {
+        current: null,
+        visibility: computed(() => {
+          void mirror.version.value
+          return created.current === null
+            ? Reflect.getOwnPropertyDescriptor(getObj(), prop)?.enumerable
+            : created.current
+        }),
+      }
+      slot = created
+      const ref = new WeakRef(slot)
+      keySlots.set(prop, ref)
+      slotCleanup.register(slot, { map: keySlots, key: prop, ref })
+    }
+    return slot
+  }
+
+  const hasOf = (prop: PropertyKey): boolean =>
+    mirror.stopped ? Object.hasOwn(getObj(), prop) : keySlot(prop).visibility.value !== undefined
+
+  const descriptorOf = (prop: PropertyKey): PropertyDescriptor | undefined => {
+    const field = mirrorField(getObj(), prop)
+    // Bound.send isolates its own effect. A proxy trap can also trigger
+    // a synchronous watcher here, and that watcher still needs its keys.
+    if (mirror.stopped) return field
+    const slot = keySlot(prop)
+    slot.current = field?.enumerable
+    try {
+      void slot.visibility.value
+    } finally {
+      slot.current = null
+    }
+    return field
+  }
+
+  return { hasOf, descriptorOf }
+}
+
+// A child mirror does not own its parent's fields. Traverse the parent through
+// descriptors during inspection, even when the projection is a proxy.
+type Container = Record<PropertyKey, unknown>
+type ReadMode = 'read' | 'inspect'
+const containerAt = (parent: object, key: string, mode: ReadMode): Container => {
+  let value: unknown
+  if (mode === 'read') value = Reflect.get(parent, key)
+  else {
+    const field = mirrorField(parent, key)
+    if (field && !('value' in field)) throw new Error('the projection reads ' + key + ' through a getter')
+    value = field?.value
+  }
+  return value !== null && typeof value === 'object' ? (value as Container) : EMPTY_RECORD
+}
+
 const makeTracked = (
   mirror: Mirror,
-  getObj: () => Record<PropertyKey, unknown>,
+  getObj: (mode: ReadMode) => Container,
   getKeysVer: () => number,
   kind: 'data' | 'group' | 'keys',
-  transform?: (prop: PropertyKey, value: unknown) => unknown,
+  transform?: Transform,
 ): Readonly<Record<string, unknown>> => {
   const proto = kind === 'data' ? Object.prototype : null
+  const visible = () => getObj(mirrors.fields === undefined ? 'read' : 'inspect')
+  const { hasOf, descriptorOf } = trackKeys(mirror, visible)
   const valSlots = new Map<PropertyKey, WeakRef<ComputedRef<unknown>>>()
-  const hasSlots = new Map<PropertyKey, WeakRef<ComputedRef<boolean>>>()
   const keysSlot = computed(() => {
     void mirror.version.value
     return getKeysVer()
   })
 
   const readProp = (prop: PropertyKey): unknown => {
-    const obj = getObj()
+    const obj = getObj('read')
     if (!Object.hasOwn(obj, prop)) return MISSING
     const raw = obj[prop]
     return transform === undefined ? raw : transform(prop, raw)
@@ -217,31 +297,12 @@ const makeTracked = (
     return slot.value
   }
 
-  const hasOf = (prop: PropertyKey): boolean => {
-    if (mirror.stopped) return Object.hasOwn(getObj(), prop)
-    let slot = hasSlots.get(prop)?.deref()
-    if (slot === undefined) {
-      slot = computed(() => {
-        void mirror.version.value
-        return Object.hasOwn(getObj(), prop)
-      })
-      const ref = new WeakRef(slot)
-      hasSlots.set(prop, ref)
-      slotCleanup.register(slot, {
-        map: hasSlots as unknown as Map<PropertyKey, WeakRef<ComputedRef<unknown>>>,
-        key: prop,
-        ref: ref as unknown as WeakRef<ComputedRef<unknown>>,
-      })
-    }
-    return slot.value
-  }
-
   const rawCarrier = {
     get __v_isReactive(): boolean {
       return true
     },
     get __v_raw(): Record<PropertyKey, unknown> {
-      return getObj()
+      return getObj('read')
     },
   }
 
@@ -261,7 +322,7 @@ const makeTracked = (
       if (!mirror.stopped && ((prop === '__v_skip' && v) || (prop === '__v_isRef' && v === true))) {
         void keysSlot.value
         if (kind !== 'keys') {
-          for (const key of Object.keys(getObj())) {
+          for (const key of Object.keys(getObj('read'))) {
             const field = valOf(key)
             if (kind === 'group' && field !== null && typeof field === 'object') Reflect.ownKeys(field)
           }
@@ -272,13 +333,11 @@ const makeTracked = (
     has: (_, prop) => hasOf(prop) || (proto !== null && prop in proto),
     ownKeys: () => {
       if (!mirror.stopped) void keysSlot.value
-      return mirrorKeys(Reflect.ownKeys(getObj()))
+      return mirrorKeys(Reflect.ownKeys(visible()))
     },
     getOwnPropertyDescriptor: (_, prop) => {
       if (prop === mirrorKey) return { configurable: true, value: view }
-      if (!hasOf(prop)) return undefined
-      const v = readProp(prop)
-      return v !== MISSING ? { configurable: true, enumerable: true, writable: false, value: v } : undefined
+      return mirrorDescriptor(prop, descriptorOf(prop), transform)
     },
     set: deny,
     deleteProperty: deny,
@@ -286,19 +345,24 @@ const makeTracked = (
     setPrototypeOf: deny,
     preventExtensions: deny,
   })
-  registerMirror(view, (track) => {
-    if (track && !mirror.stopped) void mirror.version.value
-    return getObj()
-  })
+  registerMirror(
+    view,
+    (track) => {
+      if (track && !mirror.stopped) void mirror.version.value
+      return getObj(track ? 'read' : 'inspect')
+    },
+    kind === 'group',
+  )
   return view
 }
 
 const makeGroupView = (
   mirror: Mirror,
-  getGroup: () => Readonly<Record<string, Pending | Armed>>,
+  group: 'pending' | 'armed',
   getKeysVer: () => number,
   eachMap: Map<string, EachTracker>,
 ): Readonly<Record<string, Pending | Armed>> => {
+  const getGroup = (mode: ReadMode) => containerAt(mirror.current, group, mode)
   const eachOf = (name: string): Readonly<Record<string, true>> => {
     let tracker = eachMap.get(name)
     if (tracker === undefined) {
@@ -308,10 +372,7 @@ const makeGroupView = (
       }
       const view = makeTracked(
         mirror,
-        () => {
-          const entry = getGroup()[name]
-          return entry !== null && typeof entry === 'object' ? (entry as Record<PropertyKey, unknown>) : EMPTY_RECORD
-        },
+        (mode) => containerAt(getGroup(mode), name, mode),
         () => created.keysVer,
         'keys',
       ) as Readonly<Record<string, true>>
@@ -329,12 +390,8 @@ const makeGroupView = (
     return tracker.view
   }
 
-  return makeTracked(
-    mirror,
-    () => getGroup() as Record<PropertyKey, unknown>,
-    getKeysVer,
-    'group',
-    (prop, value) => (typeof prop === 'string' && value !== null && typeof value === 'object' ? eachOf(prop) : value),
+  return makeTracked(mirror, getGroup, getKeysVer, 'group', (prop, value) =>
+    typeof prop === 'string' && value !== null && typeof value === 'object' ? eachOf(prop) : value,
   ) as Readonly<Record<string, Pending | Armed>>
 }
 
@@ -360,22 +417,12 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
   })
   const dataView = makeTracked(
     mirror,
-    () => mirror.current.data as Record<PropertyKey, unknown>,
+    (mode) => containerAt(mirror.current, 'data', mode),
     () => mirror.dataKeysVer,
     'data',
   )
-  const pendingView = makeGroupView(
-    mirror,
-    () => mirror.current.pending,
-    () => mirror.pendingKeysVer,
-    mirror.pendingEach,
-  )
-  const armedView = makeGroupView(
-    mirror,
-    () => mirror.current.armed,
-    () => mirror.armedKeysVer,
-    mirror.armedEach,
-  )
+  const pendingView = makeGroupView(mirror, 'pending', () => mirror.pendingKeysVer, mirror.pendingEach)
+  const armedView = makeGroupView(mirror, 'armed', () => mirror.armedKeysVer, mirror.armedEach)
 
   const readField = (prop: PropertyKey): unknown => {
     if (prop === 'at') return mirror.stopped ? mirror.current.at : atSlot.value
@@ -384,6 +431,8 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     if (prop === 'armed') return armedView
     return MISSING
   }
+  const { descriptorOf } = trackKeys(mirror, () => mirror.current)
+  const display: Transform = (prop, value) => (prop === 'at' ? value : readField(prop))
 
   const stateRawCarrier = {
     get __v_isReactive(): boolean {
@@ -408,11 +457,8 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     ownKeys: () => mirrorKeys(['at', 'data', 'pending', 'armed']),
     getOwnPropertyDescriptor: (_, prop) => {
       if (prop === mirrorKey) return { configurable: true, value: stateView }
-      if (prop === 'at') return { configurable: true, enumerable: true, writable: false, value: mirror.current.at }
-      if (prop === 'data') return { configurable: true, enumerable: true, writable: false, value: dataView }
-      if (prop === 'pending') return { configurable: true, enumerable: true, writable: false, value: pendingView }
-      if (prop === 'armed') return { configurable: true, enumerable: true, writable: false, value: armedView }
-      return undefined
+      if (prop !== 'at' && prop !== 'data' && prop !== 'pending' && prop !== 'armed') return undefined
+      return mirrorDescriptor(prop, descriptorOf(prop), display)
     },
     set: deny,
     deleteProperty: deny,
@@ -420,10 +466,14 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     setPrototypeOf: deny,
     preventExtensions: deny,
   })
-  registerMirror(stateView, (track) => {
-    if (track && !mirror.stopped) void mirror.version.value
-    return mirror.current
-  })
+  registerMirror(
+    stateView,
+    (track) => {
+      if (track && !mirror.stopped) void mirror.version.value
+      return mirror.current
+    },
+    true,
+  )
   ;(mirror as { view: Value }).view = stateView
   return mirror
 }
@@ -444,7 +494,7 @@ const syncEachKeys = (
 
 const syncMirror = (mirror: Mirror, now: Value): void => {
   const prev = mirror.current
-  if (prev.at === now.at && prev.data === now.data && prev.pending === now.pending && prev.armed === now.armed) return
+  if (prev === now) return
   if (prev.data !== now.data && keysDiffer(prev.data, now.data)) mirror.dataKeysVer += 1
   if (prev.pending !== now.pending) {
     if (keysDiffer(prev.pending, now.pending)) mirror.pendingKeysVer += 1

@@ -2,12 +2,19 @@
 // identify the same mirror and compare the same fields at handover.
 import type { Adapter } from './ownership.ts'
 
+export interface MirrorFields {
+  readonly bySource: WeakMap<object, Map<PropertyKey, PropertyDescriptor | undefined>>
+  earlier?: MirrorFields[]
+}
+
 // A component can hand its mirror to a binding from another installation. Share
 // discovery, without retaining mirrors or exposing a marker on ordinary data.
 interface Mirrors {
   readonly mirrorRaw: WeakMap<object, (track: boolean) => object>
   readonly mirrorKey: symbol
   enumeration: number
+  // Undefined outside capture. Allocate only if a mirror needs a descriptor.
+  fields?: MirrorFields | null | undefined
   direct?: Adapter
 }
 const protocol = Symbol.for('@apackdev/state/vue/mirrors/1')
@@ -19,9 +26,67 @@ export const mirrors: Mirrors = (shared[protocol] ??= {
 })
 export const { mirrorRaw, mirrorKey } = mirrors
 
+// A projection can come from another installation. A nested send gets its own
+// observations even when it reads a mirror that the outer send is still using.
+export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: MirrorFields): T {
+  const outer = mirrors.fields
+  if (mirrors.direct) mirrors.fields = null
+  try {
+    if (earlier) resumeMirrors(earlier)
+    adapter?.resume?.()
+    return adapter ? adapter.untracked(read) : read()
+  } finally {
+    if (mirrors.direct) mirrors.fields = outer
+  }
+}
+
+// The descriptor a wrapper exposes also locates its child mirror. Keep the
+// first observation for both, including when the descriptor was absent.
+const observations = (): MirrorFields => (mirrors.fields ??= { bySource: new WeakMap() })
+
+function fieldsOf(source: object) {
+  const observed = observations()
+  let fields = observed.bySource.get(source)
+  if (!fields) {
+    fields = new Map()
+    if (observed.earlier) {
+      for (const prior of observed.earlier) {
+        const saved = prior.bySource.get(source)
+        if (saved) for (const [k, field] of saved) fields.set(k, field)
+      }
+    }
+    observed.bySource.set(source, fields)
+  }
+  return fields
+}
+
+export function mirrorField(source: object, key: PropertyKey): PropertyDescriptor | undefined {
+  if (mirrors.fields === undefined) return Reflect.getOwnPropertyDescriptor(source, key)
+  const fields = fieldsOf(source)
+  if (!fields.has(key)) fields.set(key, Reflect.getOwnPropertyDescriptor(source, key))
+  return fields.get(key)
+}
+
+// The result or change may have opened a projected parent before the graph
+// walk. Never write this walk's new observations back into that header.
+export function resumeMirrors(earlier: MirrorFields): void {
+  if (mirrors.fields !== undefined) (observations().earlier ??= []).push(earlier)
+}
+
 // Use the ordinary capture path until the first binding creates a mirror.
-export function registerMirror(view: object, read: (track: boolean) => object): void {
-  mirrorRaw.set(view, read)
+export function registerMirror(view: object, read: (track: boolean) => object, parent = false): void {
+  // A state or group and its child mirrors can all occur in the same event.
+  // The plain walk and a child lookup must use the same parent descriptor.
+  mirrorRaw.set(
+    view,
+    parent
+      ? (track) => {
+          const source = read(track)
+          if (!track && mirrors.fields !== undefined) fieldsOf(source)
+          return source
+        }
+      : read,
+  )
   mirrors.direct ??= directCapture
 }
 

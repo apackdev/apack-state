@@ -16,9 +16,11 @@ function enter(
   value: object,
   root: string,
   open: Sample[],
+  parent?: object,
   adapter?: Adapter,
   visited?: Map<object, Sample | null>,
 ): Sample {
+  if (value === parent) throw invalid(root, open, 'holds itself, so it is not plain data')
   check(value)
   const header = adapter?.header?.(value)
   let proto: object | null
@@ -31,17 +33,17 @@ function enter(
     ArrayBuffer.isView(value) ||
     (!header?.fields && Array.isArray(value) ? proto !== Array.prototype : proto !== Object.prototype && proto !== null)
   ) {
-    throw nonPlain(root, open, value, proto, adapter, visited)
+    throw nonPlain(root, open, value, proto, adapter, visited, parent)
   }
   return inspect(reader, value, proto, adapter, header)
 }
 
-export const reader: Reader = (source, root, adapter) => {
+export const reader: Reader = (source, root, adapter, parent) => {
   let open: Sample[] = []
   let visited: Map<object, Sample | null> | undefined
   let done: Sample[] | undefined
   try {
-    open = [enter(source, root, open, adapter)]
+    open = [enter(source, root, open, parent, adapter)]
     while (true) {
       const node = open[open.length - 1]!
       if (node.next === node.keys.length) {
@@ -61,7 +63,7 @@ export const reader: Reader = (source, root, adapter) => {
       let child: unknown = field.value
       if (typeof child === 'function') throw invalid(root, open, 'is not plain data (function)', key === 'then')
       if (typeof child === 'object' && child !== null) {
-        const object = adapter ? adapter.resolve(child) : child
+        const object = adapter && child !== parent ? adapter.resolve(child) : child
         if (ours.has(object)) child = object
         else {
           visited ??= new Map([[source, null]])
@@ -69,7 +71,7 @@ export const reader: Reader = (source, root, adapter) => {
           if (known === null) throw invalid(root, open, 'holds itself, so it is not plain data')
           if (known) child = known
           else {
-            const next = enter(object, root, open, adapter, visited)
+            const next = enter(object, root, open, parent, adapter, visited)
             visited.set(object, null)
             open.push(next)
             child = next

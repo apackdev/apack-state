@@ -208,11 +208,13 @@ export const isBuiltRefusal = (value: object): value is Refusal => refusals.has(
 
 // A wrapped refusal can inherit through a change already inspected by the
 // door. Use its recorded links wherever the two prototype chains meet.
-export function markedRefusal(result: Header, change?: Header): Refusal | 'cycle' | undefined {
+export function markedRefusal(result: Header, change?: Header, control?: object): Refusal | 'cycle' | undefined {
   let base = result.proto
   // Ordinary arrays need no record of inherited controls.
   if (base === Array.prototype && Object.getPrototypeOf(base) === Object.prototype) return
   while (base !== null && base !== Object.prototype) {
+    // A tagged parent was already established to be a plain object.
+    if (base === control) return
     if (base === Error.prototype) {
       if (Object.getOwnPropertyDescriptor(result.source, REFUSAL)?.value === true) return result.source as Refusal
       return
@@ -713,6 +715,18 @@ function detach<D extends Def>(def: D): D {
   const declarations = new Map<object, Declaration>()
   const stack: Declaration[] = []
   const activeData = new Set<object>()
+  // A bad value can inherit from an earlier default, a declaration, or an
+  // open ancestor. Naming its type must not ask that source for a second read.
+  function diagnosticField(source: object, key: string): PropertyDescriptor | undefined {
+    const copy = copies.get(source)
+    if (!copy) return Object.getOwnPropertyDescriptor(source, key)
+    const frame = declarations.get(source) ?? stack.find((entry) => entry.value === source)
+    if (!frame) return Object.getOwnPropertyDescriptor(copy, key)
+    const index = frame.keys.indexOf(key)
+    if (index < 0) return
+    if (frame.fields && index < frame.fields.length) return frame.fields[index]
+    return Object.getOwnPropertyDescriptor(index < frame.next ? copy : source, key)
+  }
   function location(): string {
     const path = pathOf(stack)
     if (path === 'data') return "the definition's data"
@@ -762,7 +776,7 @@ function detach<D extends Def>(def: D): D {
       throw new TypeError(location() + ' is not plain data (non-plain object)')
     }
     if (ArrayBuffer.isView(value) || (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null))
-      throw new TypeError(location() + ' is not plain data (' + kindOf(value, proto) + ')')
+      throw new TypeError(location() + ' is not plain data (' + kindOf(value, proto, diagnosticField) + ')')
     const copy = array ? [] : Object.create(proto)
     copies.set(value, copy)
     remember(copy, value)

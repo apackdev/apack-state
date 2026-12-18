@@ -265,10 +265,11 @@ for (const [name, make] of Object.entries({ core: system, reference: runtime(ref
             void answer
             return rest
           },
+          F: () => ({ ...prepared(12), [Symbol.for('@apackdev/state/prepared')]: false }),
         },
       }),
     )
-    for (const k of ['A', 'B', 'C', 'D', 'E']) assert.equal((await sys.ask(h, k)).failure?.kind, 'failed', k)
+    for (const k of ['A', 'B', 'C', 'D', 'E', 'F']) assert.equal((await sys.ask(h, k)).failure?.kind, 'failed', k)
     assert.equal(sys.read(h).data.n, 0)
     assert.equal(reads, 0)
   })

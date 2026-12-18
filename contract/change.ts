@@ -1,5 +1,5 @@
-import { mirrors } from './mirrors.ts'
-import { CaptureError, enumerate, Handover, type Adapter, type Header } from './ownership.ts'
+import { captureMirrors, mirrors } from './mirrors.ts'
+import { CaptureError, enumerate, Handover, invalid, type Adapter, type Header } from './ownership.ts'
 
 // Composed handlers can spread several edits into one change. Share the lookup
 // by the invocation's raise function, even across installed copies. Neither a
@@ -101,10 +101,10 @@ const READING = Symbol.for('@apackdev/state/inspecting-change/v1')
 const scopes = globalThis as { [READING]?: object[] }
 const reading = (scopes[READING] ??= [])
 export const inspecting = (key: object): boolean => reading.includes(key)
-export function inspectChange(key: object, value: object): Change {
+export function inspectChange(key: object, value: unknown, parent?: object): Change {
   reading.push(key)
   try {
-    const change = inspect(value)
+    const change = inspect(value, parent)
     const group = drafts.get(key)
     if (group && change !== value) drafts.set(change, group)
     return change
@@ -117,14 +117,20 @@ export function unpack(raw: unknown): Change {
   return Change.finish(inspect(raw))
 }
 
+const badChange = 'a handler returns a change or nothing, and is synchronous'
+
 // A change can also be a node in the payload. Save every descriptor by
 // position, including symbols, hidden fields and keys that disappeared.
-function inspect(raw: unknown): Change {
-  const invalid = 'a handler returns a change or nothing, and is synchronous'
-  if (typeof raw !== 'object' || raw === null) throw new CaptureError(invalid)
+function inspect(raw: unknown, parent?: object): Change {
+  if (typeof raw !== 'object' || raw === null) throw new CaptureError(badChange)
   if (Change.known(raw)) return raw
-  const next = mirrors.direct?.resolve(raw) ?? raw
-  if (Array.isArray(next)) throw new CaptureError(invalid)
+  const direct = mirrors.direct
+  return direct ? captureMirrors(() => readChange(direct.resolve(raw), parent)) : readChange(raw, parent)
+}
+
+function readChange(next: object, parent?: object): Change {
+  if (next === parent) throw invalid('next', [], 'holds itself, so it is not plain data')
+  if (Array.isArray(next)) throw new CaptureError(badChange)
   const proto: object | null = Object.getPrototypeOf(next)
   const enumeration = enumerate(next)
   const keys = Array.isArray(enumeration) ? enumeration : enumeration.keys
@@ -142,17 +148,18 @@ function inspect(raw: unknown): Change {
     else if (key === 'data') data = field
     else if (key === 'then') {
       then = field
-      if (field.enumerable) throw new CaptureError(invalid)
+      if (field.enumerable) throw new CaptureError(badChange)
     } else if (typeof key === 'string' && field.enumerable) throw new CaptureError(`a change has no ${key}`)
   }
   const header: Header = { source: next, proto, enumeration, fields }
+  if (mirrors.fields) header.observed = mirrors.fields
   // A class can provide inherited control fields. They are never payload fields.
   if (proto !== null && proto !== Object.prototype) {
     let base: object | null = proto
     const seen = new Map<object, Header>()
     header.inherited = seen
     while (base !== null && base !== Object.prototype && (!at || !data || !then)) {
-      if (base === next || seen.has(base)) throw new CaptureError(invalid)
+      if (base === next || seen.has(base)) throw new CaptureError(badChange)
       const source: object = base
       const partial = new Map<PropertyKey, PropertyDescriptor | undefined>()
       const read = (key: string) => {
@@ -161,15 +168,18 @@ function inspect(raw: unknown): Change {
         // Inherited controls work on a direct return but never spread.
         return field?.enumerable ? { ...field, enumerable: false } : field
       }
-      then ??= read('then')
+      // The tagged parent was already checked for a thenable and has a
+      // plain prototype. Only its own change fields remain to be read.
+      if (source !== parent) then ??= read('then')
       at ??= read('at')
       data ??= read('data')
+      if (source === parent) break
       base = Object.getPrototypeOf(source)
       seen.set(source, { source, proto: base, enumeration: undefined, partial })
     }
-    if (!at && !data) throw new CaptureError(invalid)
+    if (!at && !data) throw new CaptureError(badChange)
   }
-  if (then && (!('value' in then) || typeof then.value === 'function')) throw new CaptureError(invalid)
-  if ((data && !('value' in data)) || (at && !('value' in at) && !at.get)) throw new CaptureError(invalid)
+  if (then && (!('value' in then) || typeof then.value === 'function')) throw new CaptureError(badChange)
+  if ((data && !('value' in data)) || (at && !('value' in at) && !at.get)) throw new CaptureError(badChange)
   return new Change(header, at, data?.value, data?.enumerable)
 }

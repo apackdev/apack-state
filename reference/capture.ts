@@ -2,7 +2,7 @@
 // either an active ancestor or a finished observation. Only finished entries can be shared.
 import { Sample, inspect, check, failedRead, invalid, nonPlain, owned, type Reader } from '../contract/ownership.ts'
 
-export const reader: Reader = (source, root, adapter) => {
+export const reader: Reader = (source, root, adapter, parent) => {
   const seen = new Map<object, Sample>()
   const visiting = new Set<object>()
   const stack: Sample[] = []
@@ -11,7 +11,7 @@ export const reader: Reader = (source, root, adapter) => {
   function visit(item: object): object {
     if (ours.has(item)) return item
     check(item)
-    if (visiting.has(item)) throw invalid(root, stack, 'holds itself, so it is not plain data')
+    if (item === parent || visiting.has(item)) throw invalid(root, stack, 'holds itself, so it is not plain data')
     const prior = seen.get(item)
     if (prior) return prior
     const header = adapter?.header?.(item)
@@ -26,7 +26,7 @@ export const reader: Reader = (source, root, adapter) => {
         ? prototype === Array.prototype
         : prototype === null || prototype === Object.prototype
     if (!plain || ArrayBuffer.isView(item)) {
-      throw nonPlain(root, stack, item, prototype, adapter, seen)
+      throw nonPlain(root, stack, item, prototype, adapter, seen, parent)
     }
     const entry = inspect(reader, item, prototype, adapter, header)
     seen.set(item, entry)
@@ -54,7 +54,10 @@ export const reader: Reader = (source, root, adapter) => {
       if (typeof child === 'function') throw invalid(root, stack, 'is not plain data (function)', key === 'then')
       // Compact missing descriptors as we go. Moving the whole tail after each gap would be quadratic.
       entry.keys[entry.count] = key
-      const value = child !== null && typeof child === 'object' ? visit(adapter?.resolve(child) ?? child) : child
+      const value =
+        child !== null && typeof child === 'object'
+          ? visit(adapter && child !== parent ? adapter.resolve(child) : child)
+          : child
       entry.add(key, value, !!field.enumerable)
     }
     return result

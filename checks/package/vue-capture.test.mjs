@@ -510,6 +510,332 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.equal(send(fork), restored)
   })
 
+  for (const wrapper of ['direct', 'proxy', 'readonly'])
+    test(name + ': a projected accessor is refused without a read through ' + wrapper, async (t) => {
+      const { sys, received, defects } = setup(t)
+      let calls = 0
+      const b = mount(t, {
+        ...sys,
+        read: (h) => ({
+          ...sys.read(h),
+          data: {
+            __v_raw: '',
+            get title() {
+              calls++
+              return 'projected'
+            },
+          },
+        }),
+      })
+      const data = b.state.value.data
+      const item = wrapper === 'direct' ? data : wrapper === 'proxy' ? new Proxy(data, {}) : readonly(data)
+      if (wrapper !== 'direct') assert.notEqual(item, data)
+      await b.send({ type: 'SAVE', item })
+      assert.equal(calls, 0)
+      assert.deepEqual(received, [])
+      assert.equal(defects.length, 1)
+      assert.match(defects[0], /event\.item\.title.*getter/)
+      assert.equal(data.title, 'projected')
+      assert.equal(calls, 1)
+    })
+
+  for (const key of ['at', 'data', 'pending', 'armed'])
+    test(name + ': wrapping a whole state preserves the projected ' + key + ' accessor', async (t) => {
+      const { sys, received, defects } = setup(t)
+      let calls = 0
+      const b = mount(t, {
+        ...sys,
+        read(h) {
+          const value = sys.read(h)
+          return {
+            ...value,
+            get [key]() {
+              calls++
+              return value[key]
+            },
+          }
+        },
+      })
+      const item = new Proxy(b.state.value, {})
+      calls = 0
+      await b.send({ type: 'SAVE', item })
+      assert.equal(calls, 0)
+      assert.deepEqual(received, [])
+      assert.equal(defects.length, 1)
+      assert.match(defects[0], new RegExp('event\\.item\\.' + key + '.*getter'))
+    })
+
+  for (const part of ['state', 'pending'])
+    test(name + ': a wrapped ' + part + ' resolves nested mirrors without ordinary reads', async (t) => {
+      const { sys, received, defects } = setup(t)
+      const reads = []
+      const descriptors = []
+      const proxy = (source) =>
+        new Proxy(source, {
+          getOwnPropertyDescriptor(target, key) {
+            descriptors.push(key)
+            return Reflect.getOwnPropertyDescriptor(target, key)
+          },
+          get(target, key) {
+            reads.push(key)
+            return Reflect.get(target, key)
+          },
+        })
+      const b = mount(t, {
+        ...sys,
+        read: (h) =>
+          part === 'state' ? proxy({ ...sys.read(h) }) : { ...sys.read(h), pending: proxy({ uploads: { id: true } }) },
+      })
+      const item = new Proxy(part === 'state' ? b.state.value : b.state.value.pending, {})
+      reads.length = 0
+      descriptors.length = 0
+      await b.send({ type: 'SAVE', item })
+      assert.deepEqual(reads, [])
+      assert.deepEqual(descriptors, part === 'state' ? ['at', 'data', 'pending', 'armed'] : ['uploads'])
+      assert.deepEqual(defects, [])
+      assert.equal(
+        part === 'state' ? received[0].item.data.title : received[0].item.uploads.id,
+        part === 'state' ? 'one' : true,
+      )
+    })
+
+  for (const wrapped of [false, true])
+    test(name + ': a parent accessor cannot be invoked by capturing its child, wrapped ' + wrapped, async (t) => {
+      const { sys, received, defects } = setup(t)
+      let calls = 0
+      const b = mount(t, {
+        ...sys,
+        read(h) {
+          const value = sys.read(h)
+          return {
+            ...value,
+            get data() {
+              calls++
+              return value.data
+            },
+          }
+        },
+      })
+      const data = b.state.value.data
+      calls = 0
+      await b.send({ type: 'SAVE', item: wrapped ? new Proxy(data, {}) : data })
+      assert.equal(calls, 0)
+      assert.deepEqual(received, [])
+      assert.equal(defects.length, 1)
+      assert.match(defects[0], /event\.item.*data.*getter/)
+      assert.equal(data.title, 'one')
+      assert.deepEqual(Object.keys(data), ['title', 'omitted'])
+    })
+
+  test(name + ': another installation and a nested send each observe the projected parent once', async (t) => {
+    const { sys, defects, received } = setup(t, secondRuntime)
+    let fields = 0
+    const b = mount(t, {
+      ...sys,
+      read: (h) =>
+        new Proxy(
+          { ...sys.read(h) },
+          {
+            getOwnPropertyDescriptor(target, key) {
+              const descriptor = Reflect.getOwnPropertyDescriptor(target, key)
+              if (key !== 'data') return descriptor
+              return { ...descriptor, value: { serial: ++fields } }
+            },
+          },
+        ),
+    })
+    const view = b.state.value
+    let nested
+    const item = new Proxy(view.data, {
+      ownKeys(target) {
+        const keys = Reflect.ownKeys(target)
+        nested ??= b.send({ type: 'SAVE', item: new Proxy(view, {}) })
+        return keys
+      },
+    })
+    fields = 0
+    await b.send({ type: 'SAVE', item })
+    await nested
+    await sys.send({ ref: 'doc' }, { type: 'SAVE', item: new Proxy(view, {}) })
+    assert.deepEqual(defects, [])
+    assert.equal(fields, 3)
+    assert.equal(received[0].item.serial, 1)
+    assert.equal(received[1].item.data.serial, 2)
+    assert.equal(received[2].item.data.serial, 3)
+  })
+
+  for (const accessor of [false, true])
+    test(
+      name + ': a wrapped projection returned from a handler inspects its parent once, accessor ' + accessor,
+      async (t) => {
+        const { sys, defects } = setup(t)
+        const reads = []
+        const b = mount(t, {
+          ...sys,
+          read(h) {
+            const current = sys.read(h)
+            return new Proxy(
+              { ...current },
+              {
+                get(target, key) {
+                  reads.push('get ' + key)
+                  return Reflect.get(target, key)
+                },
+                getOwnPropertyDescriptor(target, key) {
+                  reads.push('describe ' + key)
+                  return accessor && key === 'data'
+                    ? { configurable: true, get: () => reads.push('getter') }
+                    : Reflect.getOwnPropertyDescriptor(target, key)
+                },
+              },
+            )
+          },
+        })
+        const item = new Proxy(b.state.value.data, {})
+        const reader = sys.start('reader', state()({ data: {}, answers: { SHOW: () => item } }))
+        reads.length = 0
+        const reply = await sys.ask(reader, 'SHOW')
+        assert.deepEqual(reads, ['describe data'])
+        assert.equal(reply.ok, !accessor)
+        if (accessor) assert.match(defects[0], /answer.*data.*getter/)
+        else assert.equal(reply.value.title, 'one')
+      },
+    )
+
+  for (const wrapped of [false, true])
+    test(name + ': an answer using a projected change reads its parent once, wrapped=' + wrapped, async (t) => {
+      const { sys } = setup(t)
+      let reads = 0
+      const b = mount(t, {
+        ...sys,
+        read: (h) =>
+          new Proxy(
+            { ...sys.read(h), data: { data: { n: 1 } } },
+            {
+              get(target, key) {
+                if (key === 'data') reads++
+                return Reflect.get(target, key)
+              },
+              getOwnPropertyDescriptor(target, key) {
+                const d = Reflect.getOwnPropertyDescriptor(target, key)
+                return key === 'data' && ++reads > 1 ? { ...d, value: { data: { n: 99 } } } : d
+              },
+            },
+          ),
+      })
+      const item = b.state.value.data
+      const next = wrapped ? new Proxy(item, {}) : item
+      const reader = sys.start('reader', state()({ data: { n: 0 }, answers: { A: () => answered('ok', next) } }))
+      reads = 0
+      assert.deepEqual(await sys.ask(reader, 'A'), { ok: true, value: 'ok' })
+      assert.deepEqual([reads, sys.read(reader).data.n], [1, 1])
+    })
+
+  for (const path of ['state first', 'child first', 'answer', 'nested answer', 'prepared'])
+    test(name + ': a projected parent is observed once across aliases / ' + path, async (t) => {
+      const { sys, received } = setup(t)
+      let reads = 0
+      const b = mount(t, {
+        ...sys,
+        read: (h) =>
+          new Proxy(
+            { ...sys.read(h) },
+            {
+              getOwnPropertyDescriptor(target, key) {
+                const d = Reflect.getOwnPropertyDescriptor(target, key)
+                return key === 'data' ? { ...d, value: { data: { n: ++reads } } } : d
+              },
+            },
+          ),
+      })
+      const view = b.state.value
+      const part = view.data
+      const reader = sys.start(
+        'reader',
+        state()({
+          data: { n: 0 },
+          answers: (a) => ({
+            answer: () => answered(part, part),
+            'nested answer': () => answered({ part }, part),
+            prepared: a({ prepare: () => prepared(part, part), work: (x) => x }),
+          }),
+        }),
+      )
+      reads = 0
+      if (path.endsWith('first')) {
+        await b.send(path === 'state first' ? { type: 'SAVE', view, part } : { type: 'SAVE', part, view })
+        assert.equal(received[0].view.data, received[0].part)
+        assert.equal(received[0].part.data.n, 1)
+      } else {
+        const reply = await sys.ask(reader, path)
+        const item = path === 'nested answer' ? reply.value.part : reply.value
+        assert.deepEqual([item.data.n, sys.read(reader).data.n], [1, 1])
+      }
+      assert.equal(reads, 1)
+    })
+
+  test(name + ': root key watchers follow projection visibility without rerunning on value changes', async (t) => {
+    const { sys } = setup(t)
+    const b = mount(t, {
+      ...sys,
+      read(h) {
+        const value = sys.read(h)
+        return Object.defineProperty({ ...value }, 'pending', { enumerable: value.data.title === 'one' })
+      },
+    })
+    const keys = []
+    t.after(watchSyncEffect(() => void keys.push(Object.keys(b.state.value))))
+    await b.send({ type: 'RENAME', title: 'two' })
+    assert.deepEqual(keys.at(-1), Object.keys(b.state.value))
+    assert.equal(keys.at(-1).includes('pending'), false)
+    await b.send({ type: 'RENAME', title: 'three' })
+    assert.equal(keys.length, 2)
+  })
+
+  test(name + ': equal displayed values cannot hide a new projection accessor', async (t) => {
+    const { sys, h, received, defects } = setup(t)
+    const same = sys.read(h)
+    const b = mount(t, {
+      ...sys,
+      read: (handle) =>
+        sys.read(handle).data.title === 'one'
+          ? same
+          : {
+              ...same,
+              get at() {
+                return same.at
+              },
+            },
+    })
+    const item = new Proxy(b.state.value, {})
+    await b.send({ type: 'RENAME', title: 'two' })
+    await b.send({ type: 'SAVE', item })
+    assert.deepEqual(received, [])
+    assert.equal(defects.length, 1)
+    assert.match(defects[0], /event\.item\.at.*getter/)
+  })
+
+  test(name + ': a wrapped projection preserves hidden fields and reads descriptors only', async (t) => {
+    const { sys, received, defects } = setup(t)
+    const data = Object.defineProperty({ title: 'one' }, 'hidden', { value: 'two' })
+    const fields = []
+    const projection = new Proxy(data, {
+      getOwnPropertyDescriptor(target, key) {
+        fields.push(key)
+        return Reflect.getOwnPropertyDescriptor(target, key)
+      },
+      get() {
+        throw Error('read a field')
+      },
+    })
+    const b = mount(t, { ...sys, read: (h) => ({ ...sys.read(h), data: projection }) })
+    await b.send({ type: 'SAVE', item: new Proxy(b.state.value.data, {}) })
+    assert.deepEqual(defects, [])
+    assert.deepEqual(fields, ['title', 'hidden'])
+    assert.deepEqual(Object.keys(received[0].item), ['title'])
+    assert.equal(received[0].item.hidden, 'two')
+  })
+
   test(name + ': a forwarded mirror descriptor can refuse capture without retrying or invoking getters', async (t) => {
     const { sys, received, defects } = setup(t)
     const b = mount(t, sys)

@@ -298,9 +298,16 @@ export interface Host {
   readonly faults: readonly unknown[]
 }
 
-const makePlainContainer = (value: object): object | undefined => {
+type Control<T extends object = object> = { parent: T; adapter?: Adapter }
+
+const prototypeOf = (value: object, adapter?: Adapter): unknown => {
+  const header = adapter?.header?.(value)
+  return header ? header.proto : Object.getPrototypeOf(value)
+}
+
+const makePlainContainer = (value: object, adapter?: Adapter): object | undefined => {
   if (ArrayBuffer.isView(value)) return undefined
-  const proto: unknown = Object.getPrototypeOf(value)
+  const proto = prototypeOf(value, adapter)
   if (Array.isArray(value)) {
     if (proto !== Array.prototype) return undefined
     const lengthDesc = Object.getOwnPropertyDescriptor(value, 'length')
@@ -320,14 +327,17 @@ const makePlainContainer = (value: object): object | undefined => {
  * sparse arrays, and own keys), or returns `{ ok: false }` if it contains any getter, non-plain object, function,
  * cycle, or throwing proxy trap. Cloning ensures a lying Proxy never crosses into the kernel.
  */
-const clonePlainAcyclic = (value: unknown): { readonly ok: true; readonly value: unknown } | { readonly ok: false } => {
-  if (typeof value === 'function') return { ok: false }
+const clonePlainAcyclic = (
+  value: unknown,
+  control: Control,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false } => {
+  if (value === control.parent || typeof value === 'function') return { ok: false }
   if (typeof value !== 'object' || value === null) return { ok: true, value }
   try {
-    const rootClone = makePlainContainer(value)
+    const rootClone = makePlainContainer(value, control.adapter)
     if (rootClone === undefined) return { ok: false }
     const seen = new Map<object, object>([[value, rootClone]])
-    const onStack = new Set<object>([value])
+    const onStack = new Set<object>([control.parent, value])
     const open: {
       readonly value: object
       readonly clone: object
@@ -347,7 +357,8 @@ const clonePlainAcyclic = (value: unknown): { readonly ok: true; readonly value:
         continue
       }
       const key = top.keys[top.next++] as PropertyKey
-      const held = Object.getOwnPropertyDescriptor(top.value, key)
+      const partial = control.adapter?.header?.(top.value)?.partial
+      const held = partial?.has(key) ? partial.get(key) : Object.getOwnPropertyDescriptor(top.value, key)
       if (held === undefined) continue
       if (!('value' in held)) return { ok: false }
       const inner: unknown = held.value
@@ -362,7 +373,7 @@ const clonePlainAcyclic = (value: unknown): { readonly ok: true; readonly value:
         if (existing !== undefined) {
           copied = existing
         } else {
-          const innerClone = makePlainContainer(inner)
+          const innerClone = makePlainContainer(inner, control.adapter)
           if (innerClone === undefined) return { ok: false }
           seen.set(inner, innerClone)
           onStack.add(inner)
@@ -385,10 +396,10 @@ const clonePlainAcyclic = (value: unknown): { readonly ok: true; readonly value:
 }
 
 /** Realm-independent check for an `Error` or `Error` subclass, without invoking getters, throwing, or looping on proxies. */
-const isErrorLike = (value: unknown): value is Error => {
+const isErrorLike = (value: unknown, adapter?: Adapter): value is Error => {
   if (typeof value !== 'object' || value === null) return false
   try {
-    let proto: unknown = Object.getPrototypeOf(value)
+    let proto = prototypeOf(value, adapter)
     for (let depth = 0; typeof proto === 'object' && proto !== null && depth < 64; depth++) {
       if (proto === Error.prototype) return true
       const name = Object.getOwnPropertyDescriptor(proto, 'name')
@@ -403,7 +414,7 @@ const isErrorLike = (value: unknown): value is Error => {
       ) {
         return true
       }
-      proto = Object.getPrototypeOf(proto)
+      proto = prototypeOf(proto, adapter)
     }
   } catch {
     return false
@@ -483,10 +494,11 @@ const MAX_CAUSE_DEPTH = 16
  */
 const normaliseThrown = (
   thrown: unknown,
+  control: Control,
   seen = new Set<object>(),
   depth = 0,
 ): { readonly plain: unknown; readonly message: string } => {
-  if (isErrorLike(thrown)) {
+  if (thrown !== control.parent && isErrorLike(thrown, control.adapter)) {
     if (seen.has(thrown)) {
       const plain = { name: 'Thrown', message: '[Circular]' }
       return { plain, message: '[Circular]' }
@@ -550,7 +562,7 @@ const normaliseThrown = (
         name,
         message,
         ...(code === undefined ? {} : { code }),
-        ...(hasCause ? { cause: normaliseThrown(rawCause, seen, depth + 1).plain } : {}),
+        ...(hasCause ? { cause: normaliseThrown(rawCause, control, seen, depth + 1).plain } : {}),
       }
       try {
         // Native stack formatting can run other getters again. Keep the failure as captured above.
@@ -564,14 +576,14 @@ const normaliseThrown = (
       seen.delete(thrown)
     }
   }
-  const cloned = clonePlainAcyclic(thrown)
+  const cloned = clonePlainAcyclic(thrown, control)
   if (cloned.ok) return { plain: cloned.value, message: safeText(cloned.value) }
   const message = safeText(thrown)
   return { plain: { name: 'Thrown', message }, message }
 }
 
-const failed = (error: unknown): { ok: false; failure: WorkFailure } => {
-  const { plain, message } = normaliseThrown(error)
+const failed = (error: unknown, control: Control): { ok: false; failure: WorkFailure } => {
+  const { plain, message } = normaliseThrown(error, control)
   return { ok: false, failure: { kind: 'failed', message, error: plain } }
 }
 
@@ -776,8 +788,8 @@ export const host = (ports: Ports): Host => {
     })
   }
 
-  const resourceLanding = (kind: 'acquire' | 'release', hold: number, raw: Landed): Landed =>
-    landingOf(raw, {
+  const resourceLanding = (kind: 'acquire' | 'release', hold: number, control: Control<Landed>): Landed =>
+    landingOf(control, {
       kind,
       defect: (error) =>
         safe('defect', () =>
@@ -1255,15 +1267,16 @@ export const host = (ports: Ports): Host => {
 
   // An injected scheduler or raw input can reenter even before the body exists. Reserve both
   // the FIFO position and the observation before reading a descriptor or formatting an error.
-  const reserve = (read: () => Body | undefined): void =>
+  const reserve = <T extends object>(read: (control: Control<T>) => Body | undefined, parent: T): void =>
     admit(() => {
       let next: Body | undefined
       waiting.push(() => {
         if (next !== undefined) take(next)
       })
       handovers.observe((history) => {
-        next = read()
-        return next && closed === undefined ? observeBody(history, next) : undefined
+        const control: Control<T> = { parent }
+        next = read(control)
+        return next && closed === undefined ? observeBody(history, next, control.adapter, parent) : undefined
       })
     })
 
@@ -1339,10 +1352,10 @@ export const host = (ports: Ports): Host => {
                 waiting.push(() => {
                   if (!pendingAborts.has(work)) landedWork.delete(work)
                 })
-                reserve(() => {
-                  const how = landingOf(raw)
-                  return { kind: 'settled', work, outcome: how.ok ? how : failed(how.error) }
-                })
+                reserve((control) => {
+                  const how = landingOf(control)
+                  return { kind: 'settled', work, outcome: how.ok ? how : failed(how.error, control) }
+                }, raw)
                 abandon(work, ended('the work that asked has ended'))
               }),
             ),
@@ -1370,15 +1383,15 @@ export const host = (ports: Ports): Host => {
             }),
           (raw) =>
             land(() =>
-              reserve(() => {
-                const how = resourceLanding('acquire', hold, raw)
+              reserve((control) => {
+                const how = resourceLanding('acquire', hold, control)
                 signals.delete(hold)
                 holding.state = how.ok ? 'held' : 'failed'
                 if (how.ok) holding.kept = how.value
                 // A gate that closed while this was being acquired asked for nothing, so it is given back here
                 if (closed !== undefined) giveBack(hold, holding)
-                return { kind: 'acquired', hold, outcome: how.ok ? { ok: true } : failed(how.error) }
-              }),
+                return { kind: 'acquired', hold, outcome: how.ok ? { ok: true } : failed(how.error, control) }
+              }, raw),
             ),
         )
         break
@@ -1398,11 +1411,11 @@ export const host = (ports: Ports): Host => {
           },
           (raw) =>
             land(() =>
-              reserve(() => {
-                const how = resourceLanding('release', hold, raw)
+              reserve((control) => {
+                const how = resourceLanding('release', hold, control)
                 holdings.delete(hold)
-                return { kind: 'released', hold, outcome: how.ok ? { ok: true } : failed(how.error) }
-              }),
+                return { kind: 'released', hold, outcome: how.ok ? { ok: true } : failed(how.error, control) }
+              }, raw),
             ),
         )
         break
@@ -2062,7 +2075,7 @@ export const host = (ports: Ports): Host => {
         }
         gone(input)
         return input
-      })
+      }, raw)
       if (duplicate !== undefined) throw duplicate
     },
     read: (ref) => same(ref, kernel.read(shown, ref)),

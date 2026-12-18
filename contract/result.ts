@@ -10,8 +10,8 @@ import {
   type Next,
   Refusal,
 } from './index.ts'
-import { mirrors } from './mirrors.ts'
-import type { Change } from './change.ts'
+import { captureMirrors, mirrors } from './mirrors.ts'
+import { inspectChange, unpack, type Change } from './change.ts'
 import { CaptureError, failedRead, invalid, enumerate, type Header, Handover, type History } from './ownership.ts'
 
 // Each handler invocation has its own raise function, preserved by typed scope
@@ -42,6 +42,9 @@ export function refusedName(key: object, error: unknown): void {
 
 export interface Result {
   value: unknown
+  // Rebuilding a tagged result must not erase the ancestor of both branches.
+  control?: object
+  change?: Change
   refusal?: Refusal
   adapter?: Handover
 }
@@ -66,18 +69,30 @@ function control(value: object, keys?: PropertyKey[]): Result | undefined {
     throw new CaptureError('a handler is synchronous')
   const payload = read(value, keys, a ? 'answer' : 'input')
   const next = read(value, keys, 'next') as Next | undefined
-  return { value: a ? answered(payload, next) : prepared(payload, next) }
+  return { value: a ? answered(payload, next) : prepared(payload, next), control: value }
 }
 
-function inspect(history: History, raw: unknown, field: string, inner = false, change?: Change): Result {
+function inspect(history: History, raw: unknown, field: string, parent?: object, change?: Change): Result {
   if (typeof raw !== 'object' || raw === null) return { value: raw }
+  const direct = mirrors.direct
+  return direct
+    ? captureMirrors(
+        () => readResult(history, direct.resolve(raw), field, parent, change),
+        undefined,
+        change?.envelope.observed,
+      )
+    : readResult(history, raw, field, parent, change)
+}
+
+function readResult(history: History, value: object, field: string, parent?: object, change?: Change): Result {
   // Inspect the same source the graph walk will use. A direct mirror may
   // represent a user projection whose descriptors are observable.
-  const value = mirrors.direct?.resolve(raw) ?? raw
+  if (value === parent) throw invalid(field, [], 'holds itself, so it is not plain data')
   if (change?.envelope.source === value || change?.envelope.inherited?.has(value)) return { value }
-  if (history.has(value)) return inner || Array.isArray(value) ? { value } : (control(value) ?? { value })
+  if (history.has(value)) return parent || Array.isArray(value) ? { value } : (control(value) ?? { value })
   if (isBuiltRefusal(value)) return { value, refusal: value }
-  if (!inner && (isAnswered(value) || isPrepared(value))) return { value }
+  if (!parent && isAnswered(value)) return { value, control: value }
+  if (!parent && isPrepared(value)) return field === 'prepared' ? { value, control: value } : { value }
   let proto: object | null
   try {
     proto = Object.getPrototypeOf(value)
@@ -87,14 +102,15 @@ function inspect(history: History, raw: unknown, field: string, inner = false, c
   try {
     const header: Header = { source: value, proto, enumeration: undefined }
     if (proto !== Object.prototype && proto !== null) {
-      const refusal = markedRefusal(header, change?.envelope)
+      const refusal = markedRefusal(header, change?.envelope, parent)
       if (refusal === 'cycle') throw invalid(field, [], 'is not plain data (cyclic prototype)')
       if (refusal) return { value, refusal, adapter: new Handover(header) }
-    } else if (!inner && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
+    } else if (!parent && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
       const enumeration = (header.enumeration = enumerate(value))
       const tagged = control(value, Array.isArray(enumeration) ? enumeration : enumeration.keys)
       if (tagged) return tagged
     }
+    if (mirrors.fields) header.observed = mirrors.fields
     return { value, adapter: new Handover(header) }
   } catch (error) {
     return failedRead(field, [], error)
@@ -122,8 +138,12 @@ export function resultOf(
   const result = inspect(history, raw, field)
   const { value } = result
   if (!isAnswered(value) && !isPrepared(value)) return result
-  if (call.settle && value.next !== undefined) {
-    const next = call.settle(value.next, (edit) => {
+  // A preparation returned as the final answer is data. Its next is inspected
+  // by the plain walk, never executed as a change.
+  if (value.next === undefined || (field === 'answer' && isPrepared(value))) return result
+  const change = inspectChange(key, value.next, result.control)
+  if (call.settle) {
+    const next = call.settle(change, (edit) => {
       edits.set(key, call)
       active(true)
       let changed: unknown
@@ -138,8 +158,8 @@ export function resultOf(
       if (call.refused) throw call.refused.error
       return changed
     })
-    result.value = isAnswered(value) ? answered(value.answer, next) : prepared(value.input, next)
-  }
+    result.change = unpack(next)
+  } else result.change = unpack(change)
   return result
 }
 
@@ -184,5 +204,5 @@ export function caught(error: unknown): { error: unknown; declared?: CaughtRefus
 }
 
 // Inside answered(), only a refusal is special. Otherwise the answer is data.
-export const payloadOf = (history: History, value: unknown, change?: Change): Result =>
-  inspect(history, value, 'answer', true, change)
+export const payloadOf = (history: History, value: unknown, parent: object, change?: Change): Result =>
+  inspect(history, value, 'answer', parent, change)
