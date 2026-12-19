@@ -128,6 +128,7 @@ interface Target {
 }
 class Drafts implements Adapter {
   readonly targets = new WeakMap<object, Target>()
+  refused?: { error: unknown } | undefined
   // Keep only the original sources. Public copies can be freely changed.
   originals?: WeakMap<object, Header>
   // A null entry identifies a public node that may still be edited.
@@ -180,6 +181,12 @@ function groupFor(key?: object): Drafts {
     if (key) drafts.set(key, group)
   }
   return group
+}
+
+// A directly called handler can fail before it returns a change, even
+// when no draft ran. Its caller cannot clear that failure by catching it.
+export function refuseChange(key: object, error: unknown): void {
+  groupFor(key).refused ??= { error }
 }
 
 export function rememberOriginal(key: object, header: Header): void {
@@ -457,6 +464,13 @@ export function endComposition(key: object): void {
   if (group) {
     drafts.delete(key)
     group.changes = undefined
+    // The first failed lookup wins even if a later call threw. Drop the
+    // error before returning control to anyone who retained a draft patch.
+    if (group.refused) {
+      const failure = group.refused
+      group.refused = undefined
+      throw failure.error
+    }
   }
 }
 

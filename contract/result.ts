@@ -15,6 +15,7 @@ import {
   draftsOf,
   inspectingResult,
   finalChange,
+  refuseChange,
   rememberOriginal,
   runEdit,
   unpack,
@@ -54,11 +55,12 @@ export function withEdits(key: object, raw: unknown, settle: Settle): unknown {
   return raw
 }
 
-// The door's scope wrapper has already returned when a draft calls tell or
-// forward. Keep its first failed name lookup on the live invocation instead.
+// Direct calls share the outer invocation. An answer must fail before
+// settlement, even if the caller catches the error and returns no draft.
 export function refusedName(key: object, error: unknown): void {
   const call = edits.get(key)
   if (call) call.refused ??= { error }
+  else refuseChange(key, error)
 }
 
 export interface Result {
@@ -237,17 +239,23 @@ export function unitError(thrown: unknown): unknown {
   return typeof thrown === 'object' && thrown !== null ? (rollingBack.get(thrown)?.error ?? thrown) : thrown
 }
 
-export function resultOf(history: History, key: object, run: () => unknown, field: 'answer' | 'prepared'): Result {
-  const call: Pending = {}
+function invoke(key: object, call: Pending, run: () => unknown): unknown {
   edits.set(key, call)
   let raw: unknown
   try {
     raw = run()
   } catch (error) {
-    throw rollbackThrown(key, error)
+    call.refused ??= { error }
   } finally {
     edits.delete(key)
   }
+  if (call.refused) throw rollbackThrown(key, call.refused.error)
+  return raw
+}
+
+export function resultOf(history: History, key: object, run: () => unknown, field: 'answer' | 'prepared'): Result {
+  const call: Pending = {}
+  const raw = invoke(key, call, run)
   return inspectingResult(() => settleResult(history, key, raw, field, call))
 }
 
@@ -269,19 +277,7 @@ function settleResult(
   if ((isAnswered(value) || (field === 'prepared' && isPrepared(value))) && value.next !== undefined) {
     const change = finalChange(key, value.next, !!call.settle, result.control)
     if (call.settle) {
-      const next = call.settle(change, (edit) => {
-        edits.set(key, call)
-        let changed: unknown
-        try {
-          changed = runEdit(key, edit)
-        } catch (error) {
-          call.refused ??= { error }
-        } finally {
-          edits.delete(key)
-        }
-        if (call.refused) throw rollbackThrown(key, call.refused.error)
-        return changed
-      })
+      const next = call.settle(change, (edit) => invoke(key, call, () => runEdit(key, edit)))
       result.change = unpack(next)
     } else result.change = unpack(change)
   }

@@ -1205,7 +1205,9 @@ contract's definition back, having checked it. The shape says the fields of each
   features bare. It is given each name a handler tells, each name its work asks and each feature it follows.
   A name `resolve` refuses by throwing has failed its handler, whether or not the handler caught it, as what a
   scope refuses does, and the defect says what `resolve` said of the first it refused. This includes a draft
-  edit in an answer, `prepare` or `done`. The edit rolls back and a failed `prepare` starts no work.
+  edit in an answer, `prepare` or `done`. A directly called handler shares this rule with its caller.
+  Catching a lookup error and returning an ordinary result, a draft or nothing still fails the invocation.
+  Queued effects and edits roll back. A failed `prepare` starts no work.
   In work the ask throws, and the first lookup failure fails the work even if it caught the error. The kernel
   knows nothing of it: the door hands each handler a copy of its scope that resolves, which costs one object for
   each handler run.
