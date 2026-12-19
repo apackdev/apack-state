@@ -20,14 +20,14 @@ import {
   finalChange,
   directChange,
 } from '../contract/change.ts'
-import type { InvokeWork, WorkReturn } from '../contract/work.ts'
+import type { InvokeWork, WorkReturn, WorkValue } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
 type Fn = (...given: unknown[]) => unknown
 
 type Inspected =
-  | { readonly kind: 'value'; readonly value: unknown }
+  | WorkValue
   | { readonly kind: 'then'; readonly target: unknown; readonly fn: Fn }
   | { readonly kind: 'threw'; readonly error: unknown }
 
@@ -96,6 +96,7 @@ interface Chainable<T> extends PromiseLike<T> {
 interface DeferredBox<T> {
   readonly thenable: Chainable<T>
   readonly resolve: (value: T | PromiseLike<T>) => void
+  readonly checked: (value: T) => void
   readonly reject: (error: unknown) => void
 }
 
@@ -118,6 +119,11 @@ const deferredBox = <T>(): DeferredBox<T> => {
   const fail = (error: unknown): void => {
     state = { kind: 'rejected', error }
     flush()
+  }
+  const checked = (value: T): void => {
+    if (settled) return
+    settled = true
+    fulfill(value)
   }
   const resolve = (value: T | PromiseLike<T>): void => {
     if (settled) return
@@ -158,7 +164,7 @@ const deferredBox = <T>(): DeferredBox<T> => {
       const deliver = (): void => {
         if (state.kind === 'fulfilled') {
           if (typeof onfulfilled !== 'function') {
-            next.resolve(state.value as unknown as R1)
+            next.checked(state.value as unknown as R1)
             return
           }
           try {
@@ -188,7 +194,7 @@ const deferredBox = <T>(): DeferredBox<T> => {
       return thenable.then(undefined, onrejected)
     },
   }
-  return { thenable, resolve, reject }
+  return { thenable, resolve, checked, reject }
 }
 
 /** The fields the states on `path` declare, read from the definition at `root`. */
@@ -491,11 +497,31 @@ const cleanups = (
 
 /** A nested call can finish long before the signal shared with its caller. */
 const onAbort = (signal: ListenableSignal, then: () => void) => {
+  // A port can delay calling the job until its owner has already stopped.
+  if (signal.aborted) {
+    then()
+    return
+  }
   const listen = signal.addEventListener
   if (typeof listen !== 'function') return
   listen.call(signal, 'abort', then, { once: true })
   return () => signal.removeEventListener?.('abort', then)
 }
+
+// Only direct callers and injected schedulers read value. Deliver what was
+// already inspected to their callback without resolving the raw object again.
+export const pendingWork = (pending: PromiseLike<WorkValue>): WorkReturn => ({
+  kind: 'pending',
+  pending,
+  get value() {
+    const box = deferredBox<unknown>()
+    pending.then((result) => box.checked(result.value), box.reject)
+    return box.thenable
+  },
+})
+
+const checkedWork = (result: WorkReturn): WorkValue | PromiseLike<WorkValue> =>
+  result.kind === 'value' ? result : result.pending
 
 /**
  * Run each invocation's cleanups last first, awaiting each in turn when work ends or is dropped.
@@ -522,10 +548,10 @@ export const deferring =
       },
     )
     const unlisten = onAbort(scope.signal, deferred.run)
-    const settleAll = (then: () => unknown): WorkReturn => {
+    const settleAll = (then: () => WorkValue): WorkReturn => {
       const p = deferred.wait()
-      if (p === undefined) return { kind: 'value', value: then() }
-      return { kind: 'pending', value: p.then(() => (deferred.wait() === p ? then() : settleAll(then).value)) }
+      if (p === undefined) return then()
+      return pendingWork(p.then(() => (deferred.wait() === p ? then() : checkedWork(settleAll(then)))))
     }
     type End = Exclude<Inspected, { kind: 'then' }>
     const finish = (result: End): WorkReturn => {
@@ -538,7 +564,7 @@ export const deferring =
           throw result.error
         }
         if (failure) throw failure.error
-        return result.value
+        return result
       })
     }
     let gave: unknown
@@ -549,10 +575,10 @@ export const deferring =
     }
     const inspected = inspectThenable(gave)
     if (inspected.kind !== 'then') return finish(inspected)
-    const box = deferredBox<unknown>()
+    const box = deferredBox<WorkValue>()
     const complete = (result: End) => {
       try {
-        box.resolve(finish(result).value)
+        box.resolve(checkedWork(finish(result)))
       } catch (error) {
         box.reject(error)
       }
@@ -563,7 +589,7 @@ export const deferring =
       (value) => complete({ kind: 'value', value }),
       (error) => complete({ kind: 'threw', error }),
     )
-    return { kind: 'pending', value: box.thenable }
+    return pendingWork(box.thenable)
   }
 
 type ListenableSignal = Signal & {

@@ -12,8 +12,66 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       const defects = []
       const sys = runtime(kernel)({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
       t.after(() => sys.close())
-      await run(sys)
+      await run(sys, t, defects)
       assert.deepEqual(defects, [])
+    })
+  }
+
+  for (const result of ['plain', 'answered', 'change']) {
+    check('a nested step suspends the caller through capture / ' + result, async (sys, t, defects) => {
+      const other = runtime(kernel)({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
+      t.after(() => other.close())
+      let outer, reply
+      const attempts = []
+      const attempt = (from) => {
+        attempts.push(from)
+        try {
+          outer.raise({ type: 'HIT', from })
+        } catch {}
+      }
+      const inner = other.start(
+        'inside',
+        state()({
+          data: { n: 0, ran: false },
+          answers: {
+            GET(_, scope) {
+              attempt('handler')
+              scope.raise({ type: 'RAN' })
+              const value = new Proxy(
+                { n: 1 },
+                {
+                  ownKeys(target) {
+                    attempt('capture')
+                    return Reflect.ownKeys(target)
+                  },
+                },
+              )
+              if (result === 'change') return answered(1, { data: value })
+              return result === 'answered' ? answered(value) : value
+            },
+          },
+          internal: { RAN: () => ({ data: { ran: true } }) },
+        }),
+      )
+      const h = sys.start(
+        'outside',
+        state()({
+          data: { seen: [] },
+          on: {
+            GO(_, scope) {
+              outer = scope
+              reply = other.ask(inner, 'GET')
+              scope.raise({ type: 'HIT', from: 'restored' })
+            },
+          },
+          internal: { HIT: ({ from }, { data }) => ({ data: { seen: [...data.seen, from] } }) },
+        }),
+      )
+      await sys.send(h, { type: 'GO' })
+      assert.deepEqual(await reply, { ok: true, value: result === 'change' ? 1 : { n: 1 } })
+      assert.deepEqual(other.read(inner).data, { n: result === 'change' ? 1 : 0, ran: true })
+      assert.deepEqual(attempts, ['handler', 'capture'])
+      assert.deepEqual(sys.read(h).data.seen, ['restored'])
     })
   }
 

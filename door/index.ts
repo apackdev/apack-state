@@ -26,7 +26,7 @@ import {
 import { executing, decorate, compositionKey, standalone } from '../contract/change.ts'
 import { refusedName } from '../contract/result.ts'
 import { workEntry, wrapWork } from '../contract/work.ts'
-import { askLoad, deferring, forms } from './forms.ts'
+import { askLoad, deferring, forms, pendingWork } from './forms.ts'
 import {
   standing,
   type ArgsGiven,
@@ -2804,7 +2804,7 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
       const gave = invoke(input, { ...given, ask }, holdFailure)
       if (gave.kind === 'value') return failing(gave)
       // What work gave to be awaited is handed on with its failure, so that nothing it rejects with is left unheard
-      return { kind: 'pending', value: gave.value.then(failing) }
+      return pendingWork(gave.pending.then(failing))
     })
   }
 

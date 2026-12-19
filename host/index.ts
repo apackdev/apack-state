@@ -609,9 +609,15 @@ const direct = (handovers: Handovers) => (what: JobKind, job: () => JobResult, l
     landed({ ok: false, error })
     return
   }
-  const gave = result.value
   const success = (value: unknown) => landed({ ok: true, value })
   const failure = (error: unknown) => landed({ ok: false, error })
+  if (result.kind === 'pending') {
+    // Only the box goes through promise resolution. Its contents have already
+    // passed the door's then check and can go straight to capture.
+    void Promise.resolve(result.pending).then(({ value }) => success(value), failure)
+    return
+  }
+  const gave = result.value
   // Resource handles stay opaque. Only a work result can hand over editable data.
   if (what !== 'work' || gave === null || typeof gave !== 'object') {
     // Promise.resolve would check a callable's then a second time.

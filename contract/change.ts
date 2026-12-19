@@ -12,6 +12,7 @@ import {
   type EditNode,
   type Adapter,
   type Header,
+  type stepping,
 } from './ownership.ts'
 
 // Only a call from a kernel may carry a private inspection straight to capture.
@@ -85,6 +86,17 @@ export function inspectingResult<T>(read: () => T): T {
     return read()
   } finally {
     resumeHandler(key)
+  }
+}
+
+type Advance = Parameters<typeof stepping>[1]
+
+// A synchronous call to another system suspends its caller until the whole
+// step returns. The nested handler ends before its payload is captured.
+export function isolateStep(advance: Advance): Advance {
+  return (history, config, input, unit, handed) => {
+    if (!calls.length) return advance(history, config, input, unit, handed)
+    return inspectingResult(() => advance(history, config, input, unit, handed))
   }
 }
 

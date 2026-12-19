@@ -1,16 +1,18 @@
 import type { WorkScope } from './index.ts'
 
 // Only the caller that made this invocation can reuse its thenable check.
-// A synchronous value can still become pending while its cleanups run.
+// A synchronous value can still become pending while its cleanups run. Keep
+// that value boxed through every internal then, exposing it only to a caller.
+export type WorkValue = { readonly kind: 'value'; readonly value: unknown }
 export type WorkReturn =
-  | { readonly kind: 'value'; readonly value: unknown }
-  | { readonly kind: 'pending'; readonly value: PromiseLike<unknown> }
+  | WorkValue
+  | { readonly kind: 'pending'; readonly pending: PromiseLike<WorkValue>; readonly value: PromiseLike<unknown> }
 
 export type InvokeWork = (input: unknown, scope: WorkScope, holdFailure?: (report: () => void) => void) => WorkReturn
 
 // Rebuilding a definition in any compatible installation reuses the exact
 // wrapper's entry point. No per-call state belongs to the signal or result.
-const WORK = Symbol.for('@apackdev/state/work-entry/v1')
+const WORK = Symbol.for('@apackdev/state/work-entry/v2')
 const shared = globalThis as { [WORK]?: WeakMap<object, InvokeWork> }
 const entries = (shared[WORK] ??= new WeakMap<object, InvokeWork>())
 

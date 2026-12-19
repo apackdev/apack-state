@@ -9,12 +9,47 @@ import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
 
 for (const [name, kernel] of Object.entries({ core, reference })) {
-  function start(t) {
+  function start(t, calls) {
     const defects = []
-    const sys = runtime(kernel)({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
+    const sys = runtime(kernel)({ clock: manualClock(), calls, onDefect: (d) => defects.push(d.message) })
     t.after(() => sys.close())
     return { sys, defects }
   }
+
+  test(`${name} / cleanup starts immediately if a scheduler starts work after stop`, async (t) => {
+    let launch
+    const { sys, defects } = start(t, (_kind, _id, job, land) => {
+      launch = () =>
+        job().then(
+          (value) => land({ ok: true, value }),
+          (error) => land({ ok: false, error }),
+        )
+    })
+    const seen = []
+    const h = sys.start(
+      's',
+      state()({
+        run: {
+          work(_, { signal, defer }) {
+            seen.push(signal.aborted)
+            return new Promise((resolve) => {
+              defer(() => {
+                seen.push('cleaned')
+                resolve(42)
+              })
+            })
+          },
+        },
+      }),
+    )
+    const stop = sys.stop(h)
+    const launched = launch()
+    assert.deepEqual(seen, [true, 'cleaned'])
+    await launched
+    await stop
+    await sys.settled()
+    assert.deepEqual(defects, [])
+  })
 
   test(`${name} / a function whose first then check returned nothing is invalid work data`, async (t) => {
     const { sys, defects } = start(t)
@@ -132,6 +167,49 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       assert.deepEqual(await sys.ask(h, 'GET'), { ok: true, value: { n: 1 } })
       assert.deepEqual([reads, defects], [3, []])
       assert.equal(listeners[1], listeners[0], 'finished direct calls release their abort listeners')
+    })
+  }
+
+  for (const kind of ['async cleanup', 'sync thenable cleanup', 'thenable work', 'injected scheduler', 'direct work']) {
+    test(name + ' / one then observation survives ' + kind, async (t) => {
+      const calls = (_kind, _id, job, land) => {
+        job().then(
+          (value) => land({ ok: true, value }),
+          (error) => land({ ok: false, error }),
+        )
+      }
+      const { sys, defects } = start(t, kind === 'injected scheduler' ? calls : undefined)
+      let reads = 0
+      const result = new Proxy(
+        { n: 1 },
+        {
+          get(target, key) {
+            if (key === 'then' && ++reads > 1) return (resolve) => resolve('converted')
+            return Reflect.get(target, key)
+          },
+        },
+      )
+      const resolved = (value) => ({
+        // oxlint-disable-next-line unicorn/no-thenable -- test a synchronous thenable
+        then: (resolve) => resolve(value),
+      })
+      const work = (_, { defer }) => {
+        if (kind === 'thenable work') return resolved(result)
+        defer(kind === 'async cleanup' ? async () => {} : () => resolved(undefined))
+        return result
+      }
+      const inner = state()({ answers: { GET: { work } } })
+      const rebuilt = state()({ ...inner })
+      if (kind === 'direct work') {
+        const read = (input, ctx) => rebuilt.answers.GET.work(input, ctx).then((value) => value.n)
+        const h = sys.start('s', define({ answers: { GET: { work: read } } }))
+        assert.deepEqual(await sys.ask(h, 'GET'), { ok: true, value: 1 })
+      } else {
+        const h = sys.start('s', rebuilt)
+        assert.deepEqual(await sys.ask(h, 'GET'), { ok: true, value: { n: 1 } })
+      }
+      assert.equal(reads, 1)
+      assert.deepEqual(defects, [])
     })
   }
 }

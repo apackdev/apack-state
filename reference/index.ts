@@ -35,6 +35,7 @@ import {
   endComposition,
   executing,
   forStep,
+  isolateStep,
   unpack,
   type Change as Envelope,
 } from '../contract/change.ts'
@@ -3608,7 +3609,7 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
   return w.discarded?.length ? { ...result, discarded: w.discarded } : result
 }
 
-const step = stepping(reader, advance, create, checkEnvelope)
+const step = stepping(reader, isolateStep(advance), create, checkEnvelope)
 
 const snapshot = (config: Config): Readonly<Record<string, Value>> => {
   const all: Record<string, OwnedValue> = Object.create(null)
