@@ -1,5 +1,26 @@
 # What ownership costs
 
+## Direct handler composition
+
+Run the benchmark from this checkout with the path to a master checkout as the other root.
+Both roots need their dependencies installed.
+
+```sh
+node tools/composition-bench.mjs "$base" .
+node tools/composition-bench.mjs . "$base"
+```
+
+Each process alternates ordinary and composed event handlers on both kernels. It reports elapsed
+and process CPU time per awaited send in microseconds. Discard two warmup rounds and pool seven
+samples from each starting order. Each sample runs 5,000 sends, or ten for the fresh list.
+The cases cover a plain patch, a draft counter with zero or 10,000 stored rows, an edit through
+an alias in a frozen container and 1,000 newly allocated rows. The harness verifies the resulting
+values, alias identity and unchanged branches outside the timed section.
+
+The ordinary path can discard unused fields before capture. A direct call must return an editable
+result, so it inspects newly assigned containers to resolve draft aliases. Final capture must then
+validate the caller's copy. Compare both paths when evaluating the cost of that second traversal.
+
 ## One-field update after review
 
 The [first CI comparison](https://github.com/spankyed/apack-state/actions/runs/50173712632) measured

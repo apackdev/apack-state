@@ -1,8 +1,10 @@
 // Open ancestors store their stack index. An object already completed contributes the same sample
 // on every later edge. Flat inputs and inputs whose children are owned need no lookup table.
-import { capturePrototype, shareSamples } from '../contract/mirrors.ts'
+import { shareSamples } from '../contract/mirrors.ts'
 import {
   Sample,
+  plainContainer,
+  prototypeOf,
   inspect,
   type Adapter,
   check,
@@ -26,14 +28,12 @@ function enter(
   const header = adapter?.header?.(value)
   let proto: object | null
   try {
-    proto = header ? header.proto : capturePrototype(value)
+    proto = prototypeOf(value, header)
   } catch {
     throw invalid(root, open, 'is not plain data (non-plain object)')
   }
-  if (
-    ArrayBuffer.isView(value) ||
-    (!header?.fields && Array.isArray(value) ? proto !== Array.prototype : proto !== Object.prototype && proto !== null)
-  ) {
+  if (header?.unreadable) throw invalid(root, open, header.unreadable)
+  if (!plainContainer(value, proto, header)) {
     throw nonPlain(root, open, value, proto, adapter, visited, parent)
   }
   return inspect(reader, value, proto, adapter, header)

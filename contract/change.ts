@@ -1,5 +1,18 @@
-import { captureField, captureMirrors, capturePrototype, mirrorRaw, mirrors, resumeMirrors } from './mirrors.ts'
-import { CaptureError, enumerate, Handover, invalid, type Adapter, type Header } from './ownership.ts'
+import { captureField, captureMirrors, mirrorRaw, mirrors, resumeMirrors } from './mirrors.ts'
+import {
+  CaptureError,
+  enumerate,
+  Handover,
+  invalid,
+  headerField,
+  prototypeOf,
+  observeEdit,
+  rememberEdit,
+  type EditReader,
+  type EditNode,
+  type Adapter,
+  type Header,
+} from './ownership.ts'
 
 // Only a call from a kernel may carry a private inspection straight to capture.
 // A composing handler gets a fresh change. Even when it returns that change
@@ -38,8 +51,6 @@ class Drafts implements Adapter {
   readonly targets = new WeakMap<object, object>()
   // Keep only the original sources. Public copies can be freely changed.
   originals?: WeakMap<object, Header>
-  // Source headers for comparing validated copies, never for reading them.
-  copies?: WeakMap<object, Header>
   // A later direct call may receive a proxy created by an earlier edit.
   completed?: WeakMap<object, object>
   // A null entry identifies a public node that may still be edited.
@@ -87,95 +98,84 @@ export interface Composition {
   copy?: (value: unknown) => unknown
 }
 
-// The caller may retain the result, clone it, or edit it and return the
-// original instead. Copy only this edit's new graph, once across both the
-// change and its payload. Original descriptors belong to the source alone.
+// Allocate before filling so aliases and repairable cycles share a single
+// destination. Reuse a caller's earlier row unless a locked link actually
+// needs replacing. The walk returns children before their parents.
+function buildEdit(graph: EditNode[], copies: Map<object, object>, changes: NonNullable<Drafts['changes']>) {
+  const copied = (value: unknown) =>
+    typeof value === 'object' && value !== null ? (copies.get(value) ?? value) : value
+  let members: Set<object> | undefined
+  for (const node of graph) {
+    const { source, keys, record, fields } = node
+    if (
+      changes.get(source) === null &&
+      !keys.some((key, i) => {
+        const field = headerField(record, key)!
+        if (field.configurable || field.writable || !('value' in field)) return false
+        const child = fields[i]
+        if (!Object.is(field.value, copied(child))) return true
+        // Postorder leaves only back edges unresolved. A locked one may
+        // need to point at a rebuilt ancestor before the caller repairs it.
+        if (typeof child !== 'object' || child === null || copies.has(child)) return false
+        members ??= new Set(graph.map((item) => item.source))
+        return members.has(child)
+      })
+    ) {
+      copies.set(source, source)
+    } else {
+      const copy: object = node.prototype === Array.prototype ? [] : Object.create(node.prototype)
+      changes.set(copy, null)
+      copies.set(source, copy)
+    }
+  }
+  for (const node of graph) {
+    const { source, record, keys, fields } = node
+    const copy = copies.get(source)!
+    let length: PropertyDescriptor | undefined
+    let plain = true
+    for (let i = 0; i < keys.length; i++) {
+      const name = keys[i]!
+      const desc = headerField(record, name)!
+      if (name === 'length' && node.prototype === Array.prototype) {
+        length = desc
+        continue
+      }
+      const value = copied(fields[i])
+      if (!('value' in desc) || typeof value === 'function') plain = false
+      if (source === copy && Object.is(value, desc.value)) continue
+      Object.defineProperty(copy, name, 'value' in desc ? { ...desc, value } : desc)
+    }
+    if (source === copy) continue
+    if (length) Object.defineProperty(copy, 'length', length)
+    if (plain) rememberEdit(copy, node)
+  }
+}
+
+// A change and its payload share the same editable rows. Only proxies of
+// an enclosing draft that is still open may cross this return.
 function editable(key: object, group: Drafts, { local, owned }: NonNullable<Composition['draft']>) {
   const copies = new Map<object, object>()
   const changes = (group.changes ??= new WeakMap())
-  const queue: { copy: object; source: object; header: Header }[] = []
-  const visit = (value: unknown): unknown => {
-    if (typeof value !== 'object' || value === null) return value
-    // Leave any still-open outer draft in the caller's hands.
-    if (!local.has(value) && group.targets.has(value)) return group.completed?.get(value) ?? value
-    const source = group.resolve(value)
-    if (owned?.(source) || mirrorRaw.has(source)) return source
-    const known = copies.get(source)
-    if (known) return known
-    const seen = group.header(source)
-    const header: Header = seen ?? { source, proto: capturePrototype(source), enumeration: undefined }
-    const proto = header.proto
-    const array = Array.isArray(source)
-    if (!seen) rememberOriginal(key, header)
-    if (mirrors.fields?.wrappers?.has(source)) header.observed = mirrors.fields
-    if (header.observed?.wrappers?.has(source)) return source
-    if (
-      ArrayBuffer.isView(source) ||
-      (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null)
-    )
-      return source
-    // A mirror wrapper keeps its own identity history. Preserve the candidate
-    // and its observed keys for validation in the kernel.
-    const enumeration = (header.enumeration ??= enumerate(source))
-    if (!Array.isArray(enumeration)) return source
-    // Another direct call can put a reference to this draft in an earlier
-    // public result. Resolve it in place where possible. A locked edge
-    // requires rebuilding the container, even when it is already public.
-    const previous = changes.get(source) === null
-    const locked =
-      previous &&
-      enumeration.some((name) => {
-        const field = Object.getOwnPropertyDescriptor(source, name)
-        return (
-          field && !field.configurable && !field.writable && field.value !== null && typeof field.value === 'object'
-        )
-      })
-    const copy: object = previous && !locked ? source : array ? [] : (Object.create(proto) as object)
-    if (copy !== source) {
-      changes.set(copy, null)
-      ;(group.copies ??= new WeakMap()).set(copy, header)
-    }
-    copies.set(source, copy)
-    queue.push({ copy, source, header })
-    return copy
+  const outer = (value: object) => !local.has(value) && group.targets.has(value)
+  const edit: EditReader = {
+    header: (value) => group.header(value),
+    save: (header) => rememberOriginal(key, header),
+    keep: (source) => !!owned?.(source) || mirrorRaw.has(source) || outer(source) || copies.has(source),
+    resolve: (value) => (outer(value) ? (group.completed?.get(value) ?? value) : group.resolve(value)),
+    untracked: (read) => read(),
   }
   return (root: unknown) =>
     inspectingResult(key, () =>
       captureMirrors(() => {
-        const result = visit(root)
-        for (let item = queue.pop(); item; item = queue.pop()) {
-          const { source, copy, header } = item
-          const enumeration = (header.enumeration ??= enumerate(source))
-          const keys = Array.isArray(enumeration) ? enumeration : enumeration.keys
-          const fields = (header.partial ??= new Map())
-          let length: PropertyDescriptor | undefined
-          for (let i = 0; i < keys.length; i++) {
-            const name = keys[i]!
-            if (!header.fields && !fields.has(name)) fields.set(name, captureField(source, name))
-            const desc = header.fields ? header.fields[i] : fields.get(name)
-            if (!desc) continue
-            if (name === 'length' && Array.isArray(copy)) {
-              length = desc
-              continue
-            }
-            const field = 'value' in desc ? { ...desc, value: visit(desc.value) } : desc
-            if (source !== copy || !Object.is(field.value, desc.value)) Object.defineProperty(copy, name, field)
-          }
-          // Applying a short length can silently delete even invalid fields.
-          // Let the indices set the lower bound first, in any key order.
-          if (Array.isArray(copy)) {
-            const n: unknown = length?.value
-            if (typeof n !== 'number' || !Object.is(n >>> 0, n) || n < copy.length)
-              throw new CaptureError('a draft assigned an array with an invalid length')
-            if (copy !== source) Object.defineProperty(copy, 'length', length!)
-          }
-        }
+        if (typeof root !== 'object' || root === null) return root
+        const source = edit.resolve(root)
+        buildEdit(observeEdit(source, edit), copies, changes)
         const completed = (group.completed ??= new WeakMap())
         for (const proxy of local.keys()) {
-          const source = group.resolve(proxy)
-          completed.set(proxy, copies.get(source) ?? source)
+          const target = group.resolve(proxy)
+          completed.set(proxy, copies.get(target) ?? target)
         }
-        return result
+        return copies.get(source) ?? source
       }),
     )
 }
@@ -369,7 +369,8 @@ function readChange(next: object, parent?: object, group?: Drafts): Change {
   if (Array.isArray(next)) throw new CaptureError(badChange)
   const previous = group?.header(next)
   if (previous?.observed) resumeMirrors(previous.observed)
-  const proto: object | null = previous ? previous.proto : capturePrototype(next)
+  if (previous?.unreadable) throw new CaptureError(previous.unreadable)
+  const proto = prototypeOf(next, previous)
   const enumeration = previous?.enumeration ?? enumerate(next)
   const keys = Array.isArray(enumeration) ? enumeration : enumeration.keys
   // oxlint-disable-next-line unicorn/no-new-array -- exactly one observation per key, including absences
@@ -403,10 +404,10 @@ function readChange(next: object, parent?: object, group?: Drafts): Change {
     while (base !== null && base !== Object.prototype && (!at || !data || !then)) {
       if (base === next || seen.has(base)) throw new CaptureError(badChange)
       const source: object = base
-      const partial = new Map<PropertyKey, PropertyDescriptor | undefined>()
+      const prior = group?.header(source)
+      const record: Header = prior ?? { source, proto: null, enumeration: undefined }
       const read = (key: string) => {
-        const field = Object.getOwnPropertyDescriptor(source, key)
-        partial.set(key, field)
+        const field = headerField(record, key)
         // Inherited controls work on a direct return but never spread.
         return field?.enumerable ? { ...field, enumerable: false } : field
       }
@@ -416,8 +417,9 @@ function readChange(next: object, parent?: object, group?: Drafts): Change {
       at ??= read('at')
       data ??= read('data')
       if (source === parent) break
-      base = Object.getPrototypeOf(source)
-      seen.set(source, { source, proto: base, enumeration: undefined, partial })
+      base = prototypeOf(source, prior)
+      record.proto = base
+      seen.set(source, record)
     }
     if (!at && !data) throw new CaptureError(badChange)
   }

@@ -791,11 +791,17 @@ Settled in it, each a claim in [claims.md](claims.md):
   Replace the child on a changed parent to edit that branch. Only a reference to the caller's
   own open draft can still be a live draft when the inner call returns.
   A direct call can inspect newly assigned containers once to resolve these references, including
-  a field the caller later drops. The kernel validates the caller's edited copy from scratch.
+  a field the caller later drops. Core and reference walk graphs independently. Direct calls use
+  the same rules for prototypes, descriptors and aliases as the kernels. They visit children
+  depth first and build an editable copy. They leave invalid values in place for the caller to
+  replace. Even after an accessor they preserve the remaining fields without invoking the getter.
+  Final capture validates the copy from scratch. A surviving getter or cycle fails capture before
+  the change commits or any new work starts.
   Returning the original change reuses its inspection and the original draft result. A discarded
-  copy cannot change that result. An unchanged copy can still share a snapshot with the outside
-  source. An edited copy has its own history. A getter or cycle introduced by the caller fails
-  capture before the change commits or any new work starts.
+  copy cannot change that result. An unchanged copy can share the source snapshot through
+  `raise`, `tell` and later sends, even after the source is collected if its snapshot is still
+  reachable. Editing the copy after a raise leaves the raised value intact. The copy has its own
+  history and cannot overwrite a newer observation of the source. A failed capture advances neither.
   The kernel checks the change it actually receives. Calling a typed handler does not enable drafts
   in a raw handler.
   Only the change's own enumerable fields spread. An absent field leaves
