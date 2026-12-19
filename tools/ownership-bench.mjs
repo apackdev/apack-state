@@ -13,16 +13,13 @@ import { Session } from 'node:inspector/promises'
 import { resolve } from 'node:path'
 import { setImmediate as turn } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
-import { seeded } from '../package/random.ts'
-import { createApp, effectScope, version, watch } from 'vue'
+import { emit, isolated } from './bench-checkouts.mjs'
 
 const [mode, ...roots] = process.argv.slice(2)
 const field = mode === 'field' || mode === 'steady'
 assert.ok(
   global.gc && roots.length && (field || ['time', 'space', 'live', 'counts', 'history', 'defaults'].includes(mode)),
 )
-const emit = (result) => console.log(JSON.stringify(result))
-emit({ node: process.version, vue: version, mode, roots })
 
 const checkout = async (root) => {
   const read = (name) => import(pathToFileURL(resolve(root, name + '.ts')))
@@ -33,9 +30,18 @@ const checkout = async (root) => {
   const { manualClock } = await read('package/testing')
   const { vueBinding } = await read('package/vue')
   const { bench } = await read('conformance/bench')
-  return { read, core, reference, state, given, runtime, manualClock, vueBinding, bench, root }
+  const { createApp, effectScope, version, watch } = await import('vue')
+  const mount = (sys, name) => {
+    const scope = effectScope(),
+      app = createApp({}),
+      { provide, useState } = vueBinding()
+    provide(app, sys)
+    const bound = scope.run(() => app.runWithContext(() => useState(name)))
+    return { scope, bound }
+  }
+
+  return { read, core, reference, state, given, runtime, manualClock, mount, watch, version, bench, root }
 }
-const builds = await Promise.all(roots.map(checkout))
 const rows = (length = 10_000) => Array.from({ length }, (_, id) => ({ id }))
 const collect = async () => {
   for (let i = 0; i < 3; i++) {
@@ -45,18 +51,9 @@ const collect = async () => {
   return process.memoryUsage().heapUsed
 }
 
-const mount = (vueBinding, sys, name) => {
-  const scope = effectScope(),
-    app = createApp({}),
-    { provide, useState } = vueBinding()
-  provide(app, sys)
-  const bound = scope.run(() => app.runWithContext(() => useState(name)))
-  return { scope, bound }
-}
-
 // One reader, including on the direct send path. 'host' bypasses Vue altogether.
 const environment = (build, kernel, path, store) => {
-  const { state, runtime, manualClock, vueBinding } = build
+  const { state, runtime, manualClock, mount } = build
   const defects = []
   const constant = { ready: true }
   const def = state()({
@@ -109,7 +106,7 @@ const environment = (build, kernel, path, store) => {
   }
   const host = { sys, h, send, data, close, defects }
   if (path === 'host') return host
-  const { scope, bound } = mount(vueBinding, sys, 's')
+  const { scope, bound } = mount(sys, 's')
   let row
   return {
     ...host,
@@ -119,7 +116,7 @@ const environment = (build, kernel, path, store) => {
       // container to ensure this row is a mirror, with the same shape as the other rows.
       if (!row) {
         const handle = sys.start('row', state()({ data: { id: 0 } }))
-        const binding = mount(vueBinding, sys, 'row')
+        const binding = mount(sys, 'row')
         row = { ...binding, handle }
         assert.notEqual(row.bound.state.value.data, sys.read(handle).data)
       }
@@ -205,13 +202,11 @@ const space = async (run, n) => {
   return { peak: peak - start, live, allocated: Math.round(bytes / n) }
 }
 
-const run = async (kernel, path) => {
+const run = async (build, kernel, path) => {
   if (mode === 'steady' && (path === 'direct' || path === 'bound')) return
-  const group = []
-  for (const build of builds) {
-    const env = environment(build, kernel, path)
-    group.push({ root: build.root, env, tasks: await workloads(env) })
-  }
+  const { root } = build
+  const env = environment(build, kernel, path)
+  const tasks = await workloads(env)
   for (const [name, count] of Object.entries({
     field: mode === 'steady' ? 25_000 : field ? 5000 : 2000,
     small: 2000,
@@ -232,23 +227,21 @@ const run = async (kernel, path) => {
     if (path === 'host' && !['field', 'small', 'large', 'load', 'batch'].includes(name)) continue
     if (path === 'kernel' && !['field', 'small', 'large'].includes(name)) continue
     if (['direct', 'bound'].includes(path) && ['load', 'batch'].includes(name)) continue
-    const ready = group.filter((b) => b.tasks[name]).map((b) => ({ ...b, samples: [] }))
-    if (!ready.length) continue
-    for (const { tasks } of ready) await batch(tasks[name], field ? 5 * count : 2 * count)
+    const task = tasks[name]
+    if (!task) continue
+    await batch(task, field ? 5 * count : 2 * count)
     if (mode === 'space') {
-      for (const { root, tasks } of ready) emit({ root, kernel, path, name, ...(await space(tasks[name], count)) })
+      emit({ root, kernel, path, name, ...(await space(task, count)) })
     } else {
+      const samples = []
       for (let i = 0; i < 7; i++) {
-        for (const { tasks, samples } of ready) {
-          await turn()
-          samples.push(await timed(tasks[name], count))
-        }
-        ready.reverse()
+        await turn()
+        samples.push(await timed(task, count))
       }
-      for (const { root, samples } of ready) emit({ root, kernel, path, name, count, samples })
+      emit({ root, kernel, path, name, count, samples })
     }
   }
-  for (const { env } of group) env.close()
+  env.close()
 }
 
 // A separate synchronous store makes both sides of execution observable. Force collection at
@@ -292,7 +285,7 @@ const live = async (build, kernel, path) => {
 // Count inspections of one object repeated throughout a list and reuse on the second send.
 // Separately count the downstream work caused by returning one shared constant.
 const counts = async (build, kernel, path) => {
-  const { state, given, vueBinding, root } = build
+  const { state, given, mount, watch, root } = build
   const env = environment(build, kernel, path)
   const { send, data, sys } = env
   const walk = { keys: 0, proto: 0, fields: 0 }
@@ -357,7 +350,7 @@ const counts = async (build, kernel, path) => {
       on: { RESET: () => ({ data: { item: constant } }) },
     }),
   )
-  const { scope, bound } = mount(vueBinding, sys, 'parent')
+  const { scope, bound } = mount(sys, 'parent')
   scope.run(() =>
     watch(
       () => bound.state.value.data.item,
@@ -437,7 +430,7 @@ const delayed = async (build, kernel) => {
 
 // Simple reference model. Store a copy of the index for each branch. An earlier snapshot can be reused
 // exactly when all of its fields, including the captured identity of its child, still match.
-const branches = (make) => {
+const branches = (make, seeded) => {
   const random = seeded(18)
   const keys = rows(16),
     children = rows(8)
@@ -581,12 +574,13 @@ const definitions = async (make, define) => {
 }
 
 const history = async (build, kernel) => {
+  const { seeded } = await build.read('package/random')
   const { History } = await build.read('contract/ownership')
   const { define } = await build.read('contract/index')
   const make = () => new History(build[kernel])
   const root = build.root
   emit({ root, kernel, definitions: await definitions(make, define) })
-  emit({ root, kernel, branches: 16_000, hits: branches(make) })
+  emit({ root, kernel, branches: 16_000, hits: branches(make, seeded) })
   for (const n of [100, 10_000, 100_000]) emit({ root, kernel, ...(await distance(make, n)) })
   emit({ root, kernel, oldList: await oldList(make) })
   for (const fork of [false, true]) emit({ root, kernel, fork, ...(await newest(make, fork)) })
@@ -637,22 +631,22 @@ const defaults = (build, kernel) => {
   }
 }
 
-for (const kernel of ['core', 'reference']) {
-  if (mode === 'defaults') {
-    for (const build of builds) defaults(build, kernel)
-  } else if (mode === 'live') {
-    for (const build of builds) {
+await isolated(roots, async (root) => {
+  const build = await checkout(root)
+  emit({ node: process.version, vue: build.version, mode, roots: [root] })
+  for (const kernel of ['core', 'reference']) {
+    if (mode === 'defaults') {
+      defaults(build, kernel)
+    } else if (mode === 'live') {
       for (const path of ['host', 'direct', 'bound']) await live(build, kernel, path)
-    }
-  } else if (mode === 'history') {
-    for (const build of builds) await history(build, kernel)
-  } else if (mode === 'counts') {
-    for (const build of builds) {
+    } else if (mode === 'history') {
+      await history(build, kernel)
+    } else if (mode === 'counts') {
       for (const path of ['direct', 'bound']) await counts(build, kernel, path)
       await delayed(build, kernel)
+    } else {
+      for (const path of ['kernel', 'host', 'direct', 'bound']) await run(build, kernel, path)
+      if (mode === 'space') await retention(build, kernel)
     }
-  } else {
-    for (const path of ['kernel', 'host', 'direct', 'bound']) await run(kernel, path)
-    if (mode === 'space') for (const build of builds) await retention(build, kernel)
   }
-}
+})

@@ -1,21 +1,39 @@
 # What ownership costs
 
+## Comparing checkouts
+
+Run the benchmark drivers from this checkout, with the same installed dependencies available
+to each build. Both drivers run the roots in command-line order, starting a fresh Node process
+for each. Compatible copies share identity and change registries through `globalThis`. Loading
+two revisions together can cause both to execute the first revision's draft code.
+
+Repeat timings with the roots reversed. Each invocation writes one JSON header followed by
+the samples for each root. Compare process medians in both orders. Use two copies of the
+same revision to estimate variation. Earlier paired measurements below used multiple builds
+in one process. Remeasure comparisons between revisions sharing those registries before
+attributing a difference to a change in the shared code.
+
 ## Direct handler composition
 
-Run the benchmark from this checkout with the path to a master checkout as the other root.
-Both roots need their dependencies installed.
+Set `base` to the path to a master checkout, as in [the baseline setup](#reproducing-the-comparison).
 
 ```sh
 node tools/composition-bench.mjs "$base" .
 node tools/composition-bench.mjs . "$base"
+node tools/composition-bench.mjs --steady "$base" .
+node tools/composition-bench.mjs --steady . "$base"
 ```
 
 Each process alternates ordinary and composed event handlers on both kernels. It reports elapsed
-and process CPU time per awaited send in microseconds. Discard two warmup rounds and pool seven
-samples from each starting order. Each sample runs 5,000 sends, or ten for the fresh list.
+and process CPU time per awaited send in microseconds. The default run discards two warmup
+rounds and records seven samples. Each sample runs 5,000 sends, or ten for the fresh list.
 The cases cover a plain patch, a draft counter with zero or 10,000 stored rows, an edit through
 an alias in a frozen container and 1,000 newly allocated rows. The harness verifies the resulting
 values, alias identity and unchanged branches outside the timed section.
+
+`--steady` measures only the draft counter beside 10,000 stored rows. Each path gets 125,000
+warmup sends followed by seven batches of 25,000. Use `--smoke` for a quick correctness check
+of all five workloads.
 
 The ordinary path can discard unused fields before capture. A direct call must return an editable
 result, so it inspects newly assigned containers to resolve draft aliases. Final capture must then
@@ -98,17 +116,16 @@ ln -s "$PWD/node_modules" "$base/node_modules"
 node --expose-gc tools/ownership-bench.mjs time "$base" .
 node --expose-gc tools/ownership-bench.mjs field . "$base"
 node --expose-gc tools/ownership-bench.mjs steady "$base" .
+node --expose-gc tools/ownership-bench.mjs defaults "$base" .
 node --expose-gc tools/ownership-bench.mjs counts "$base" .
-node --expose-gc tools/ownership-bench.mjs space .
-node --expose-gc tools/ownership-bench.mjs live .
+node --expose-gc tools/ownership-bench.mjs space "$base" .
+node --expose-gc tools/ownership-bench.mjs live "$base" .
 node --expose-gc tools/ownership-bench.mjs history .
 ```
 
 The [driver](../../../tools/ownership-bench.mjs) prints one JSON object per line. The original
-three-way timings also included `04d7fbf5`. Run `space` and `live` separately in fresh
-processes per build.
-For `time`, the driver warms each build for two batches then alternates the order of builds over seven
-rounds. Each operation awaits one completion.
+three-way timings also included `04d7fbf5`. For `time`, the driver warms each build for two batches
+then measures seven rounds. Each operation awaits one completion.
 Each timed batch starts in its own turn. Reading a weak reference can keep an object alive until
 the end of that turn.
 

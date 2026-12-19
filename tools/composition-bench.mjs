@@ -1,29 +1,28 @@
-// node tools/composition-bench.mjs [--smoke] /path/to/master .
+// node tools/composition-bench.mjs [--smoke | --steady] /path/to/master .
 // Repeat with the roots reversed in a fresh process. Each JSON line reports
 // microseconds per awaited runtime send. No Vue binding or forced collection.
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import { setImmediate as turn } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
+import { emit, isolated } from './bench-checkouts.mjs'
 
 const roots = process.argv.slice(2)
 const smoke = roots[0] === '--smoke'
-if (smoke) roots.shift()
+const steady = roots[0] === '--steady'
+if (smoke || steady) roots.shift()
 assert.ok(roots.length, 'supply at least one checkout')
 const rounds = smoke ? 3 : 7
-const warmupRounds = 2
-const emit = (result) => console.log(JSON.stringify(result))
-emit({ node: process.version, roots, smoke, rounds, warmupRounds })
+const warmupRounds = steady ? 5 : 2
 
-const builds = []
-for (const root of roots) {
+const checkout = async (root) => {
   const read = (name) => import(pathToFileURL(resolve(root, name + '.ts')))
   const { state } = await read('package/index')
   const { runtime } = await read('runtime/index')
   const { manualClock } = await read('package/testing')
   const { core } = await read('core/index')
   const { reference } = await read('reference/index')
-  builds.push({ root, state, runtime, manualClock, core, reference })
+  return { state, runtime, manualClock, core, reference }
 }
 
 const field = () => ({
@@ -55,7 +54,7 @@ const handlers = {
 }
 
 const setup = async (build, kernel, name, path) => {
-  const { root, state, runtime, manualClock } = build
+  const { state, runtime, manualClock } = build
   const defects = []
   const sys = runtime(build[kernel])({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
   const data = { n: 0, rows: [], row: { meta: { n: 0 }, kept: {} }, alias: null, page: null }
@@ -81,7 +80,6 @@ const setup = async (build, kernel, name, path) => {
   const initial = sys.read(h).data
   assert.equal(initial.rows.length, length)
   return {
-    root,
     path,
     samples: [],
     send: () => sys.send(h, { type: 'EDIT' }),
@@ -112,32 +110,34 @@ const setup = async (build, kernel, name, path) => {
 }
 
 const median = (values) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)]
-for (const kernel of ['core', 'reference']) {
-  for (const name of Object.keys(handlers)) {
-    const count = smoke ? 3 : name === 'fresh' ? 10 : 5000
-    const group = []
-    for (const path of ['ordinary', 'composed']) {
-      for (const build of builds) group.push(await setup(build, kernel, name, path))
-    }
-    for (let round = 1; round <= warmupRounds + rounds; round++) {
-      for (const env of group) {
-        await turn()
-        const start = process.cpuUsage()
-        const then = performance.now()
-        for (let i = 0; i < count; i++) await env.send()
-        const wall = performance.now() - then
-        const cpu = process.cpuUsage(start)
-        env.check(round * count)
-        if (round > warmupRounds)
-          env.samples.push({ wall: (wall * 1000) / count, cpu: (cpu.user + cpu.system) / count })
+await isolated(roots, async (root) => {
+  emit({ node: process.version, roots: [root], smoke, steady, rounds, warmupRounds })
+  const build = await checkout(root)
+  for (const kernel of ['core', 'reference']) {
+    for (const name of steady ? ['field'] : Object.keys(handlers)) {
+      const count = smoke ? 3 : steady ? 25_000 : name === 'fresh' ? 10 : 5000
+      const group = []
+      for (const path of ['ordinary', 'composed']) group.push(await setup(build, kernel, name, path))
+      for (let round = 1; round <= warmupRounds + rounds; round++) {
+        for (const env of group) {
+          await turn()
+          const start = process.cpuUsage()
+          const then = performance.now()
+          for (let i = 0; i < count; i++) await env.send()
+          const wall = performance.now() - then
+          const cpu = process.cpuUsage(start)
+          env.check(round * count)
+          if (round > warmupRounds)
+            env.samples.push({ wall: (wall * 1000) / count, cpu: (cpu.user + cpu.system) / count })
+        }
+        group.reverse()
       }
-      group.reverse()
-    }
-    for (const { root, path, samples, close } of group) {
-      close()
-      const wall = median(samples.map((s) => s.wall))
-      const cpu = median(samples.map((s) => s.cpu))
-      emit({ kernel, name, root, path, count, wall, cpu, samples })
+      for (const { path, samples, close } of group) {
+        close()
+        const wall = median(samples.map((s) => s.wall))
+        const cpu = median(samples.map((s) => s.cpu))
+        emit({ kernel, name, root, path, count, wall, cpu, samples })
+      }
     }
   }
-}
+})
