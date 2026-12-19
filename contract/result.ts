@@ -11,7 +11,15 @@ import {
   Refusal,
 } from './index.ts'
 import { captureField, captureMirrors, capturePrototype, mirrors } from './mirrors.ts'
-import { draftsOf, inspectingResult, finalChange, rememberOriginal, unpack, type Change } from './change.ts'
+import {
+  draftsOf,
+  inspectingResult,
+  finalChange,
+  rememberOriginal,
+  unpack,
+  type Change,
+  type Composition,
+} from './change.ts'
 import { CaptureError, failedRead, invalid, enumerate, type Header, Handover, type History } from './ownership.ts'
 
 // Each handler invocation has its own raise function, preserved by typed scope
@@ -54,7 +62,8 @@ const ANSWERED = Symbol.for('@apackdev/state/answered')
 const PREPARED = Symbol.for('@apackdev/state/prepared')
 
 function read(source: object, keys: PropertyKey[] | undefined, key: PropertyKey, header?: Header): unknown {
-  const d = (!keys || keys.includes(key)) && captureField(source, key)
+  const d =
+    (!keys || keys.includes(key)) && (header?.partial?.has(key) ? header.partial.get(key) : captureField(source, key))
   if (!d || !('value' in d)) throw new CaptureError('a result must give ' + String(key) + ' as an own value')
   header?.partial?.set(key, d)
   return d.value
@@ -66,11 +75,12 @@ function control(value: object, field: string, keys?: PropertyKey[], header?: He
   const a = keys ? keys.includes(ANSWERED) : Object.hasOwn(value, ANSWERED)
   const p = keys ? keys.includes(PREPARED) : Object.hasOwn(value, PREPARED)
   if (!a && !p) return
-  const tag = captureField(value, a ? ANSWERED : PREPARED)
+  const name = a ? ANSWERED : PREPARED
+  const tag = header?.partial?.has(name) ? header.partial.get(name) : captureField(value, name)
   if ((a && p) || tag?.value !== true) throw new CaptureError('a result must have exactly one valid control tag')
   // A final preparation is ordinary data, including extra fields. Save the
   // tag descriptor for the data walk so even a spread proxy is opened once.
-  if (header) header.partial = new Map([[a ? ANSWERED : PREPARED, tag]])
+  if (header) (header.partial ??= new Map()).set(name, tag)
   if (p && field === 'answer') return
   if (keys?.includes('then') && typeof read(value, keys, 'then', header) === 'function')
     throw new CaptureError('a handler is synchronous')
@@ -79,16 +89,23 @@ function control(value: object, field: string, keys?: PropertyKey[], header?: He
   return { value: a ? answered(payload, next) : prepared(payload, next), control: value }
 }
 
-function inspect(history: History | undefined, raw: unknown, field: string, parent?: object, change?: Change): Result {
+function inspect(
+  history: History | undefined,
+  raw: unknown,
+  field: string,
+  parent?: object,
+  change?: Change,
+  previous?: Header,
+): Result {
   if (typeof raw !== 'object' || raw === null) return { value: raw }
   const direct = mirrors.direct
   return direct
     ? captureMirrors(
-        () => readResult(history, direct.resolve(raw), field, parent, change),
+        () => readResult(history, direct.resolve(raw), field, parent, change, previous),
         undefined,
-        change?.envelope.observed,
+        change?.envelope.observed ?? previous?.observed,
       )
-    : readResult(history, raw, field, parent, change)
+    : readResult(history, raw, field, parent, change, previous)
 }
 
 function readResult(
@@ -97,6 +114,7 @@ function readResult(
   field: string,
   parent?: object,
   change?: Change,
+  previous?: Header,
 ): Result {
   // Inspect the same source the graph walk will use. A direct mirror may
   // represent a user projection whose descriptors are observable.
@@ -108,18 +126,18 @@ function readResult(
   if (!parent && isPrepared(value)) return field === 'prepared' ? { value, control: value } : { value }
   let proto: object | null
   try {
-    proto = capturePrototype(value)
+    proto = previous ? previous.proto : capturePrototype(value)
   } catch {
     throw invalid(field, [], 'is not plain data (non-plain object)')
   }
   try {
-    const header: Header = { source: value, proto, enumeration: undefined }
+    const header: Header = previous ?? { source: value, proto, enumeration: undefined }
     if (proto !== Object.prototype && proto !== null) {
       const refusal = markedRefusal(header, change?.envelope, parent)
       if (refusal === 'cycle') throw invalid(field, [], 'is not plain data (cyclic prototype)')
       if (refusal) return { value, refusal, adapter: new Handover(header) }
     } else if (!parent && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
-      const enumeration = (header.enumeration = enumerate(value))
+      const enumeration = (header.enumeration ??= enumerate(value))
       const tagged = control(value, field, Array.isArray(enumeration) ? enumeration : enumeration.keys, header)
       if (tagged) {
         if (mirrors.fields) header.observed = mirrors.fields
@@ -140,14 +158,14 @@ export function composedResult(
   key: object,
   raw: unknown,
   field: 'answer' | 'prepared',
-  settle: (next: unknown, parent: object, saved: object) => Change,
+  settle: (next: unknown, parent: object, direct: Composition) => Change,
 ): unknown {
   if (typeof raw !== 'object' || raw === null) return raw
   const tagged = inspectingResult(key, () => {
     // A plain payload can still be edited by the caller. Do not open it
     // until capture. Only helpers have a change to finish before returning.
     if (!(ANSWERED in raw) && (field !== 'prepared' || !(PREPARED in raw))) return
-    return inspect(undefined, raw, field)
+    return inspect(undefined, raw, field, undefined, undefined, draftsOf(key)?.header?.(raw))
   })
   if (!tagged?.control) return raw
   // A caller can spread or rebuild the helper, losing the copy's identity.
@@ -157,10 +175,23 @@ export function composedResult(
   if (!isAnswered(value) && !isPrepared(value)) return raw
   const call = edits.get(key)
   const control = call?.controls?.get(tagged.control)?.control ?? tagged.control
-  const saved = {}
-  const original = value.next === undefined ? undefined : settle(value.next, control, saved)
-  const next = original?.plain(key, saved) as Next | undefined
-  const copy = isAnswered(value) ? answered(value.answer, next) : prepared(value.input, next)
+  const direct: Composition = {}
+  const original = value.next === undefined ? undefined : settle(value.next, control, direct)
+  const next = original?.plain(key, direct) as Next | undefined
+  const finish = (payload: unknown) => {
+    if (!direct.copy) return payload
+    if (typeof payload !== 'object' || payload === null) return payload
+    const completed = direct.copy(payload)
+    const header = draftsOf(key)?.header?.(payload)
+    const refusal = isBuiltRefusal(payload) ? payload : header && markedRefusal(header)
+    if (refusal && refusal !== 'cycle') {
+      const data = Object.getOwnPropertyDescriptor(payload, 'data')
+      if (!data || !('value' in data)) return payload
+      return refusalCopy(refusal, { ...data, value: direct.copy(data.value) })
+    }
+    return completed
+  }
+  const copy = isAnswered(value) ? answered(finish(value.answer), next) : prepared(finish(value.input), next)
   // The helper is fresh, but its payload and change still descend from
   // the original. A back edge must fail before observing the source again.
   if (call) {
@@ -200,7 +231,7 @@ export function resultOf(
       ? observed
       : original?.fields
         ? { value: raw }
-        : inspect(history, raw, field)
+        : inspect(history, raw, field, undefined, undefined, original)
   const { value } = result
   // A nested edit may survive only in the payload. Resolve its aliases
   // even when there is no accompanying change to carry the draft table.
@@ -236,13 +267,18 @@ export function resultOf(
 const rollingBack = new WeakMap<Refusal, Handover>()
 export function rollback(refusal: Refusal, adapter?: Handover): Refusal {
   if (isBuiltRefusal(refusal)) return refusal
+  const copy = refusalCopy(refusal)
+  if (adapter) rollingBack.set(copy, adapter)
+  return copy
+}
+
+function refusalCopy(refusal: Refusal, data?: PropertyDescriptor): Refusal {
   const copy = new Refusal('', '')
   for (const name of ['kind', 'message', 'data']) {
-    const field = Object.getOwnPropertyDescriptor(refusal, name)
+    const field = name === 'data' && data ? data : Object.getOwnPropertyDescriptor(refusal, name)
     if (field) Object.defineProperty(copy, name, field)
     else Reflect.deleteProperty(copy, name)
   }
-  if (adapter) rollingBack.set(copy, adapter)
   return copy
 }
 

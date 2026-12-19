@@ -9,7 +9,7 @@
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { composedResult, withEdits, type Editing } from '../contract/result.ts'
-import { handler, forStep, draftTable, finalChange, inspectChange } from '../contract/change.ts'
+import { handler, forStep, draftTable, type Composition, finalChange, inspectChange } from '../contract/change.ts'
 import { cleanupFailure, returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
@@ -202,7 +202,7 @@ const settleNext = (
   data: Data,
   root: Def,
   scopeKey: object,
-  editing?: Editing | { parent?: object; saved?: object },
+  editing?: Editing | { parent?: object; direct: Composition },
 ) => {
   const composition = typeof editing === 'object' ? editing : undefined
   const change = composition ? inspectChange(scopeKey, gave, composition.parent) : finalChange(scopeKey, gave, true)
@@ -213,7 +213,7 @@ const settleNext = (
       data,
       typeof editing === 'function' ? (draft) => editing(() => edit(draft)) : edit,
       scopeKey,
-      composition,
+      composition?.direct,
     )
   } else if (!draftTable(change.data)) return change
   const target: unknown = Object.getOwnPropertyDescriptor(change, 'at')?.value
@@ -227,8 +227,8 @@ const answerStep = (fn: unknown, root: Def, field: 'answer' | 'prepared' = 'answ
   const run = forStep(fn as Fn, field)
   return handler(
     (value: unknown, scope: EditScope) =>
-      composedResult(scope.raise, (fn as Fn)(value, scope), field, (next, parent, saved) =>
-        settleNext(next, scope.data, root, scope.raise, { parent, saved }),
+      composedResult(scope.raise, (fn as Fn)(value, scope), field, (next, parent, direct) =>
+        settleNext(next, scope.data, root, scope.raise, { parent, direct }),
       ),
     (value: unknown, scope: EditScope) =>
       withEdits(
@@ -249,8 +249,8 @@ const step = (fn: unknown, at: number, root: Def): unknown => {
     const gave = (direct ? (fn as Fn) : run)(...given)
     if (typeof gave !== 'object' || gave === null) return gave
     if (!direct) return settleNext(gave, data, root, raise)
-    const saved = {}
-    return settleNext(gave, data, root, raise, { saved }).plain(raise, saved)
+    const composition: Composition = {}
+    return settleNext(gave, data, root, raise, { direct: composition }).plain(raise, composition)
   }
   return handler(
     (...given: unknown[]) => invoke(given, true),

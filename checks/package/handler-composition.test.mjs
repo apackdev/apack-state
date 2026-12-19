@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import { setImmediate as turn } from 'node:timers/promises'
 import v8 from 'node:v8'
+import { isProxy } from 'node:util/types'
 import vm from 'node:vm'
 import assert from 'node:assert/strict'
 import { core } from '../../core/index.ts'
@@ -366,44 +367,61 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     })
 
   for (const changed of [true, false])
-    check('several writes through one composed alias, row changed=' + changed, async (sys, defects) => {
-      const data = { row: { a: 0, child: { n: 0 }, other: { n: 0 }, kept: {} }, alias: null }
-      const inner = state()({
-        data,
-        on: {
-          GO: () => ({
-            data(d) {
-              d.alias = { row: d.row }
-              if (changed) d.row.a++
+    for (const locked of [true, false])
+      check(
+        'a composed alias shares its row, row changed=' + changed + ', frozen container=' + locked,
+        async (sys, defects) => {
+          const data = { row: { a: 0, child: { n: 0 }, other: { n: 0 }, kept: {} }, alias: null }
+          const inner = state()({
+            data,
+            on: {
+              GO: () => ({
+                data(d) {
+                  d.alias = locked ? Object.freeze({ list: [d.row] }) : { row: d.row }
+                  if (changed) d.row.a++
+                },
+              }),
             },
-          }),
+          })
+          const h = sys.start(
+            's',
+            state()({
+              data,
+              on: {
+                GO: (e, s) => {
+                  const next = inner.on.GO(e, s)
+                  const row = locked ? next.data.alias.list[0] : next.data.alias.row
+                  assert.equal(isProxy(row), false)
+                  assert.equal(row, changed ? next.data.row : s.data.row)
+                  assert.equal(row.child, s.data.row.child)
+                  assert.throws(() => {
+                    row.child.n = 43
+                  }, TypeError)
+                  if (changed) {
+                    assert.equal(Object.getPrototypeOf(row), Object.prototype)
+                    assert.notEqual(row, s.data.row)
+                    row.a = 42
+                    row.child = { n: 43 }
+                    row.other = { n: 44 }
+                  } else {
+                    assert.throws(() => {
+                      row.a = 42
+                    }, TypeError)
+                  }
+                  return next
+                },
+              },
+            }),
+          )
+          const { kept } = sys.read(h).data.row
+          await sys.send(h, { type: 'GO' })
+          assert.deepEqual(defects, [])
+          const { row, alias } = sys.read(h).data
+          assert.equal(locked ? alias.list[0] : alias.row, row)
+          assert.deepEqual([row.a, row.child.n, row.other.n], changed ? [42, 43, 44] : [0, 0, 0])
+          assert.equal(row.kept, kept)
         },
-      })
-      const h = sys.start(
-        's',
-        state()({
-          data,
-          on: {
-            GO: (e, s) => {
-              const next = inner.on.GO(e, s)
-              const { row } = next.data.alias
-              row.a = 42
-              row.child.n = 43
-              row.other.n = 44
-              return next
-            },
-          },
-        }),
       )
-      const { kept } = sys.read(h).data.row
-      await sys.send(h, { type: 'GO' })
-      assert.deepEqual(defects, [])
-      const { row, alias } = sys.read(h).data
-      assert.deepEqual([alias.row.a, alias.row.child.n, alias.row.other.n], [42, 43, 44])
-      assert.equal(alias.row.kept, kept)
-      if (changed) assert.equal(alias.row, row)
-      else assert.equal(row.a, 0)
-    })
 
   for (const changed of [true, false])
     check('editing an initially unchanged child through an alias, parent changed=' + changed, async (sys, defects) => {
@@ -426,7 +444,10 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           on: {
             GO: (e, s) => {
               const next = inner.on.GO(e, s)
-              next.data.alias.child.item.v = 42
+              assert.equal(next.data.alias.child, s.data.row.child)
+              assert.throws(() => {
+                next.data.alias.child.item.v = 42
+              }, TypeError)
               return next
             },
           },
@@ -435,10 +456,9 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       await sys.send(h, { type: 'GO' })
       assert.deepEqual(defects, [])
       const { row, alias } = sys.read(h).data
-      assert.equal(alias.child.item.v, 42)
-      // When the inner update only supplies alias, row is not in the change.
-      if (changed) assert.equal(row.child, alias.child)
-      else assert.equal(row.child.item.v, 0)
+      assert.equal(alias.child.item.v, 0)
+      assert.equal(row.child, alias.child)
+      assert.equal(row.n, Number(changed))
     })
 
   check(

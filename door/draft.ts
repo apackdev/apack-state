@@ -4,10 +4,11 @@
 //
 // Under Decision 4 (acyclic plain values; a value reached twice is a value, not a cell), each accessed path gets its
 // own lazy copy-on-write proxy node. Untouched subtrees are never opened, copied, or walked: finalization walks only
-// mutated nodes and their attached ancestor chains to the root. The kernel alone opens newly assigned values.
+// mutated nodes and their attached ancestor chains to the root. Direct callers need their results before capture.
 // Every traversal uses explicit loops and work lists, never the call stack, so data is as deep as it is.
 
-import { registerDrafts, retainDraft } from '../contract/change.ts'
+import { ownerOf } from '../contract/ownership.ts'
+import { registerDrafts, type Composition } from '../contract/change.ts'
 
 type Table = Record<PropertyKey, unknown>
 
@@ -88,16 +89,14 @@ export const edited = (
   data: object,
   edit: (draft: unknown) => unknown,
   scopeKey?: object,
-  compose?: { saved?: object },
+  compose?: Composition,
 ): Table => {
   const rootOwn = ownValues(data)
-  const byProxy = new WeakMap<object, DraftNode>()
+  const byProxy = new Map<object, DraftNode>()
   const mutatedNodes = new Set<DraftNode>()
   const changed: Table = {}
   const targets = registerDrafts(changed, scopeKey)
-  const saved = compose?.saved
-  const original = saved && retainDraft(changed, saved)
-  let returned = false
+  if (compose) compose.draft = { local: byProxy, owned: ownerOf(data) }
 
   const materialize = (node: DraftNode): Table => {
     if (node.copy !== undefined) return node.copy
@@ -107,23 +106,6 @@ export const edited = (
     node.copy = copy
     node.written = new Set()
     mutatedNodes.add(node)
-    return copy
-  }
-
-  // An alias can point at a row the inner edit only read. Keep its original
-  // identity until the caller actually writes, then attach that one path.
-  const writable = (node: DraftNode): Table => {
-    const copy = materialize(node)
-    if (!returned) return copy
-    let child = node
-    while (targets.get(child.proxy) === child.orig) {
-      targets.set(child.proxy, materialize(child))
-      if (!isAttached(child)) break
-      const parent = child.parent!
-      Object.defineProperty(materialize(parent), child.keyInParent!, { value: child.proxy })
-      parent.written!.add(child.keyInParent!)
-      child = parent
-    }
     return copy
   }
 
@@ -243,7 +225,7 @@ export const edited = (
             configurable: true,
           })
         }
-        const copy = writable(node)
+        const copy = materialize(node)
         const own = Reflect.getOwnPropertyDescriptor(copy, prop)
         if (own !== undefined && 'value' in own) {
           if (!own.writable) return false
@@ -256,12 +238,12 @@ export const edited = (
         return Reflect.set(copy, prop, value, proxy)
       },
       deleteProperty(_target, prop) {
-        const copy = writable(node)
+        const copy = materialize(node)
         node.written?.add(prop)
         return Reflect.deleteProperty(copy, prop)
       },
       defineProperty(_target, prop, descriptor) {
-        const copy = writable(node)
+        const copy = materialize(node)
         const existed = Object.hasOwn(copy, prop)
         // If locking an existing unwrapped plain child without replacing its value, wrap it first while still
         // configurable (even if already marked non-writable) so reads keep yielding a draft node.
@@ -293,11 +275,11 @@ export const edited = (
         return Reflect.getPrototypeOf(node.copy ?? node.orig)
       },
       setPrototypeOf(_target, proto) {
-        const copy = writable(node)
+        const copy = materialize(node)
         return Reflect.setPrototypeOf(copy, proto)
       },
       preventExtensions(target) {
-        writable(node)
+        materialize(node)
         return Reflect.preventExtensions(target)
       },
     })
@@ -305,13 +287,11 @@ export const edited = (
     byProxy.set(proxy, node)
     // A nested value may retain this proxy even when no edit touches it.
     targets.set(proxy, orig)
-    original?.set(proxy, orig)
     return node
   }
 
   const rootNode = wrap(data, undefined, undefined)
   const gave = edit(rootNode.proxy)
-  returned = compose !== undefined
   if (gave !== undefined) {
     throw new TypeError('a draft is changed in place, and what changes it gives nothing back: give the field instead')
   }
@@ -434,27 +414,6 @@ export const edited = (
   }
 
   for (const node of changedNodes) {
-    if (compose) {
-      // An assigned (even frozen) container can hold node.proxy anywhere.
-      // Finish the row behind that identity instead of opening the container
-      // to find and replace it. Later writes can still reach untouched paths.
-      const row = materialize(node)
-      if (node.children)
-        for (const [key, child] of node.children)
-          if (isAttached(child) && (node !== rootNode || changedNodes.has(child))) {
-            Object.defineProperty(row, key, { value: child.proxy })
-            node.written!.add(key)
-          }
-      targets.set(node.proxy, row)
-      // A discarded copy cannot change the original helper. Only the
-      // draft's own rows need saving; never inspect a newly assigned value.
-      if (original) {
-        const savedRow = emptyLike(row)
-        if (Array.isArray(row)) Object.setPrototypeOf(savedRow, Object.getPrototypeOf(row))
-        original.set(node.proxy, Object.defineProperties(savedRow, Object.getOwnPropertyDescriptors(row)))
-      }
-      continue
-    }
     if (node.copy !== undefined) {
       let changedAttached: Map<PropertyKey, DraftNode> | undefined
       if (node.dirtyChildren !== undefined) {
@@ -535,7 +494,7 @@ export const edited = (
   }
 
   // Step 6: Extract top-level changed fields from `finalRoot`
-  const finalRoot = (compose ? rootNode.copy : outDraft.get(rootNode)) ?? data
+  const finalRoot = outDraft.get(rootNode) ?? data
   const before = new Map(rootOwn.map(([key, value]) => [key, value]))
   for (const key of before.keys()) {
     if (!Object.hasOwn(finalRoot, key)) {
@@ -548,6 +507,5 @@ export const edited = (
     if (!('value' in desc)) Object.defineProperty(changed, key, { ...desc, configurable: true })
     else if (!before.has(key) || !Object.is(before.get(key), resolve(desc.value))) put(changed, key, desc.value, true)
   }
-  if (saved) Object.defineProperties(saved, Object.getOwnPropertyDescriptors(changed))
   return changed
 }

@@ -16,6 +16,7 @@ export interface Header {
   inherited?: Map<object, Header>
 }
 export interface Adapter {
+  readonly copies?: WeakMap<object, Header> | undefined
   resume?(): void
   header?(value: object): Header | undefined
   keys?(value: object): Enumeration
@@ -33,6 +34,9 @@ export class Handover implements Adapter {
     this.result = result
     this.envelope = change
     this.drafts = drafts
+  }
+  get copies() {
+    return this.drafts?.copies
   }
   resume(): void {
     if (this.envelope?.observed) resumeMirrors(this.envelope.observed)
@@ -79,6 +83,7 @@ export class Sample {
   count = 0
   hidden: Set<number> | undefined = undefined
   declare candidate?: object
+  declare unchanged?: object
   declare parentMirror?: boolean
   declare partial?: Map<PropertyKey, PropertyDescriptor | undefined>
   declare saved?: (PropertyDescriptor | undefined)[]
@@ -175,6 +180,7 @@ export function inspect(
   adapter?: Adapter,
   header?: Header,
 ): Sample {
+  if (header?.observed?.wrappers?.has(value)) resumeMirrors(header.observed)
   const found = header?.enumeration ?? adapter?.keys?.(value) ?? Reflect.ownKeys(value)
   const keys = Array.isArray(found) ? found : found.keys
   // The reader compacts missing fields in place. Leave any earlier inspection intact.
@@ -212,10 +218,27 @@ const brand = (): Marks =>
       if (!(#made in value)) new OwnedCopy(value)
     }
   }
+// Direct composition can run in a different installation from the kernel.
+// Share only membership tests. Knowing which branches are frozen lets the
+// draft reuse them, but grants no right to skip another kernel's capture.
+const BRANDS = Symbol.for('@apackdev/state/ownership-tests/v1')
+type Test = Marks['has']
+const registry = globalThis as { [BRANDS]?: Set<WeakRef<Test>> }
+const tests = (registry[BRANDS] ??= new Set<WeakRef<Test>>())
+export function ownerOf(value: object): Test | undefined {
+  for (const test of tests) {
+    const has = test.deref()
+    if (!has) tests.delete(test)
+    else if (has(value)) return has
+  }
+}
 const owners = new WeakMap<Reader, Marks>()
 export const owned = (reader: Reader): Marks => {
   let set = owners.get(reader)
-  if (!set) owners.set(reader, (set = brand()))
+  if (!set) {
+    owners.set(reader, (set = brand()))
+    tests.add(new WeakRef(set.has))
+  }
   return set
 }
 // Private evidence, like the runtime mark above, does not survive a spread.
@@ -481,6 +504,30 @@ function inCopyOrder(keys: (string | symbol)[], previous: (string | symbol)[], a
   return Reflect.ownKeys(shape).every((key, i) => key === previous[i])
 }
 
+// An editable draft copy has been read and validated in full. Only a
+// matching copy can share history with its source. Children precede their
+// parents, so replacing or editing a child breaks the match up the path.
+function unchangedSource(node: Sample, copies: WeakMap<object, Header>): object | undefined {
+  const header = copies.get(node.source)
+  if (!header || header.proto !== node.prototype) return
+  const keys = header.enumeration
+  if (!Array.isArray(keys) || keys.length !== node.keys.length) return
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    if (key !== node.keys[i]) return
+    const field = header.fields ? header.fields[i] : header.partial?.get(key)
+    const value = node.fields[i]
+    if (
+      !field ||
+      !('value' in field) ||
+      !!field.enumerable === !!node.hidden?.has(i) ||
+      !Object.is(field.value, value instanceof Sample ? (value.unchanged ?? value.source) : value)
+    )
+      return
+  }
+  return (node.unchanged = header.source)
+}
+
 function matchesMirror(node: Sample, candidate: object): boolean {
   if (Object.getPrototypeOf(candidate) !== node.prototype) return false
   const keys = Reflect.ownKeys(candidate)
@@ -732,7 +779,7 @@ export class History {
       adapter.resume?.()
       const source = value !== parent ? adapter.resolve(value) : value
       if (source !== value && this.ours.has(source)) return source as T
-      return this.resolve(this.reader(source, root, adapter, parent)) as T
+      return this.resolve(this.reader(source, root, adapter, parent), false, adapter.copies) as T
     })
   }
 
@@ -769,7 +816,7 @@ export class History {
     return this.resolve(this.reader(data, '', table), true) as T
   }
 
-  private resolve(graph: Sample[], defaults = false): object {
+  private resolve(graph: Sample[], defaults = false, copies?: WeakMap<object, Header>): object {
     const table = current(this.version)
     const undo: Undo[] | undefined = this.version.branched ? [] : undefined
     const log = undo ?? this.attempt
@@ -778,14 +825,17 @@ export class History {
       const origin = defaults ? original.get(node.source) : undefined
       const token = origin?.token ?? identity(node.source, graph.length === 1)
       const entry = token.get(table)
-      const before = entry?.value
+      const related = copies && unchangedSource(node, copies)
+      const shared = related && identity(related)
+      const prior = shared?.get(table)
+      const before = entry?.value ?? prior?.value
       // A definition built from a read already has a snapshot for this kernel. Its detached
       // data remains usable when the original is gone or belongs to another kernel.
       const source = origin?.source.deref()
       // Only a wrapper that has always forwarded its mirror can still follow
       // it. Losing the private descriptor must not erase a previous projection.
       const candidate = node.candidate
-      const following = !before || entry.mirrored
+      const following = !before || entry?.mirrored
       const matches = !!candidate && following && matchesMirror(node, candidate)
       let copy: Snapshot
       if (source && this.ours.has(source)) copy = source
@@ -805,8 +855,9 @@ export class History {
       // with those fields, on the other hand, proves a constant projection.
       const mirrored = matches || (!candidate && copy === before && !!entry?.mirrored)
       // Starting a state never replaces a more recent observation with an old default.
-      if ((!defaults || !before) && (copy !== before || mirrored !== entry?.mirrored))
+      if ((!defaults || !before) && (copy !== entry?.value || mirrored !== entry?.mirrored))
         put(table, token, entry, copy, log, mirrored)
+      if (shared && prior?.value !== copy) put(table, shared, prior, copy, log)
       if (origin) put(node.source, table.defaults, table.defaults.get(node.source), copy, log)
     }
     if (undo?.length) {

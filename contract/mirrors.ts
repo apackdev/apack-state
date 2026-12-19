@@ -216,7 +216,13 @@ function wrapper(source: object): Inspection | undefined {
   if (current || !mirrors.fields?.earlier) return current
   for (const prior of mirrors.fields.earlier) {
     const view = prior.wrappers?.get(source)
-    if (view) return view
+    if (view) {
+      // The door, result reader and graph walk may resume one another.
+      // Carry the wrapper forward without retaining a chain of old walks.
+      fieldsOf(source)
+      ;(mirrors.fields.wrappers ??= new WeakMap()).set(source, view)
+      return view
+    }
   }
 }
 

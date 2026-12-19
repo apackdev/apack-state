@@ -93,11 +93,11 @@ for (const [name, create] of [
       )
       await sys.send(h, { type: 'SET' })
       const { at, data } = sys.read(h)
-      assert.equal(visits, 0)
+      assert.ok(visits <= 1)
       assert.deepEqual(defects, [])
       assert.deepEqual([at, data.row.n, data.extra, Object.hasOwn(data, 'temp')], ['b', 1, 1, false])
       assert.equal(data.alias.row, data.row)
-      assert.equal(original.temp[0], dropped)
+      assert.equal(original.temp.length, 2)
     })
   }
 
@@ -204,7 +204,7 @@ for (const [name, create] of [
     })
   }
 
-  check('merging draft changes preserves aliases without opening discarded fields', async (sys, defects) => {
+  check('merging direct draft results inspects discarded fields at most once', async (sys, defects) => {
     let visits = 0
     const discarded = new Proxy({}, { ownKeys: () => (++visits, []) })
     const data = { row: { n: 0 }, other: { n: 1 }, alias: null, back: null, discarded: null }
@@ -239,11 +239,81 @@ for (const [name, create] of [
     await sys.send(h, { type: 'SET' })
     const { alias, row, back, other } = sys.read(h).data
     assert.deepEqual(defects, [])
-    assert.equal(visits, 0)
+    assert.ok(visits <= 1)
     assert.equal(row.n, 1)
     assert.equal(alias.list[0], row)
     assert.equal(back.other, other)
   })
+
+  for (const edit of ['replace', 'getter', 'map', 'discard']) {
+    check(
+      `a composed assignment is inspected once and its copy can change before capture, ${edit}`,
+      async (sys, defects) => {
+        const data = { item: null, row: { n: 0 } }
+        let edits = 0
+        let reads = 0
+        const seen = []
+        let atReturn
+        const original = {
+          data(d) {
+            edits++
+            d.item = new Proxy(
+              { row: d.row, n: 1 },
+              {
+                getPrototypeOf(o) {
+                  seen.push('prototype')
+                  return Reflect.getPrototypeOf(o)
+                },
+                ownKeys(o) {
+                  seen.push('keys')
+                  return Reflect.ownKeys(o)
+                },
+                getOwnPropertyDescriptor(o, k) {
+                  seen.push(k)
+                  return Reflect.getOwnPropertyDescriptor(o, k)
+                },
+              },
+            )
+            d.row.n++
+          },
+        }
+        const inner = state()({ data, on: { GO: () => original } })
+        const h = sys.start(
+          's',
+          state()({
+            data,
+            on: {
+              GO(e, s) {
+                const result = inner.on.GO(e, s)
+                const { item } = result.data
+                atReturn = seen.slice()
+                if (edit === 'getter') Object.defineProperty(item, 'n', { get: () => ++reads })
+                else item.n = edit === 'map' ? new Map() : 42
+                return edit === 'discard' ? original : result
+              },
+            },
+          }),
+        )
+        await sys.send(h, { type: 'GO' })
+        assert.equal(edits, 1)
+        assert.equal(reads, 0)
+        assert.deepEqual(seen, atReturn)
+        assert.deepEqual(seen.sort(), ['keys', 'n', 'prototype', 'row'])
+        const { item, row } = sys.read(h).data
+        if (edit === 'getter' || edit === 'map') {
+          assert.equal(defects.length, 1)
+          assert.match(defects[0], edit === 'getter' ? /getter/ : /Map/)
+          assert.equal(item, null)
+          assert.equal(row.n, 0)
+        } else {
+          assert.deepEqual(defects, [])
+          assert.equal(item.n, edit === 'discard' ? 1 : 42)
+          assert.equal(row.n, 1)
+          assert.equal(item.row, row)
+        }
+      },
+    )
+  }
 
   check('a nested edit leaves a locked reference to the outer draft for capture', async (sys, defects) => {
     const data = { row: { n: 0 }, alias: { ref: null } }

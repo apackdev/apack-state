@@ -778,13 +778,17 @@ Settled in it, each a claim in [claims.md](claims.md):
   change is applied. The change itself can supply inherited fields. Inspection runs with the handler
   scope closed. Only the draft body can use that scope again. When one handler calls another
   directly, it gets a fresh ordinary change with the draft applied, including in `next.data`.
-  If the draft sets `d.alias = { row: d.row }` and edits the row, the caller already sees
-  `alias.row === row`. Edits through either reference reach the same row, including later edits
-  to its children. Unchanged branches still share the stored snapshot after capture.
-  A caller can edit or spread the change. Returning the original helper or its original change
-  reuses the original inspection and draft result. Edits to the discarded copy stay with that copy.
-  An outside value assigned into a draft remains the caller's own object until capture. Mutating
-  that object affects every place still referring to it. Discarding a field never requires walking it.
+  A changed row is a fresh plain object. For example, after `d.alias = { row: d.row }` and
+  `d.row.n++`, both references point to the same editable row, even through a frozen container.
+  Unchanged rows and their children keep the state's frozen identity. A write to one throws.
+  Replace the child on a changed parent to edit that branch. Only a reference to the caller's
+  own open draft can still be a live draft when the inner call returns.
+  A direct call can inspect newly assigned containers once to resolve these references, including
+  a field the caller later drops. The kernel validates the caller's edited copy from scratch.
+  Returning the original change reuses its inspection and the original draft result. A discarded
+  copy cannot change that result. An unchanged copy can still share a snapshot with the outside
+  source. An edited copy has its own history. A getter or cycle introduced by the caller fails
+  capture before the change commits or any new work starts.
   The kernel checks the change it actually receives. Calling a typed handler does not enable drafts
   in a raw handler.
   Only the change's own enumerable fields spread. An absent field leaves
@@ -792,8 +796,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   or `done` decides which draft fields survive a move. The same applies when a handler spreads
   another handler's change and changes the destination. Spreading the fields of `data` itself
   creates an explicit update, so each field must be valid. Merging several edits from one invocation
-  preserves references to their edited rows, even inside another object. Discarded fields need
-  no inspection.
+  preserves references to their edited rows, even inside another object. Ordinary kernel execution
+  skips fields discarded by a move without inspecting their values.
 - **Every successful capture counts.** A handler filtering by `!==` in `REMOVE(x)` removes an unchanged
   item added by `ADD(x)`. Edit `x`, send `INSPECT(x)`, then restore it before `REMOVE(x)` and the item stays,
   even when `INSPECT` stored nothing. If only another system saw the edit, removal succeeds. A refusal
