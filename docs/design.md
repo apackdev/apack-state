@@ -798,8 +798,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   copy. Only the draft body can use that scope again. A handler invocation owns its inspection
   records even if a wrapper replaces or reuses `raise`. If one direct call returns a change
   and a later draft opens a row from that change, returning the original reuses the row's
-  first observation. A nested system restores the outer invocation on return or throw.
-  Each standalone call starts with fresh observations. Only the currently executing handler
+  first observation. A synchronous call into another system suspends the outer handler before
+  inspecting the input. Work, subscribers, cleanup and injected schedulers run outside that handler.
+  Each direct call they make starts with fresh observations. The outer invocation resumes on return
+  or throw. The same isolation applies when the host reads a queued input on a busy system.
+  Only the currently executing handler
   or its explicit draft body may use the scope. Check this before resolving a name, including
   when a trap runs during result inspection or a spread evaluates a computed destination.
   A direct call returns a fresh ordinary change with the draft applied, including in `next.data`.

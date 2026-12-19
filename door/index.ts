@@ -23,7 +23,7 @@ import {
   type WorkFailure,
   type WorkScope,
 } from '../contract/index.ts'
-import { executing, decorate, compositionKey, standalone } from '../contract/change.ts'
+import { executing, decorate, compositionKey, standalone, outsideHandler } from '../contract/change.ts'
 import { refusedName } from '../contract/result.ts'
 import { workEntry, wrapWork } from '../contract/work.ts'
 import { askLoad, deferring, forms, pendingWork } from './forms.ts'
@@ -2792,11 +2792,10 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
         }
       }
       // What it asks with is handed on as it was given, so arguments left out are left out, and `{}` is asked with
-      const ask = (
-        to: unknown,
-        name: string,
-        ...rest: [args?: unknown, progress?: (updates: readonly unknown[]) => void]
-      ) => given.ask(whom(to, named, peers, net), name, ...rest)
+      const ask = outsideHandler(
+        (to: unknown, name: string, ...rest: [args?: unknown, progress?: (updates: readonly unknown[]) => void]) =>
+          given.ask(whom(to, named, peers, net), name, ...rest),
+      )
       const failing = <T>(gave: T): T => {
         if (refused !== undefined) throw refused.error
         return gave

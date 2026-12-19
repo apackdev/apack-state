@@ -1,6 +1,7 @@
 // The runtime: a system, which is the host on the store, the clock and the transport it is given, with the states
 // it runs reached by a handle that carries what they take and what they show. It adds nothing a step could tell:
 // what it does beyond the host is name things, peers, ports and handles, and hand each to the host's ports.
+import { outsideHandler } from '../contract/change.ts'
 import type { Adapter } from '../contract/ownership.ts'
 import type { AnyEvent, Data, Kernel, Limits, Outcome, StepLog, Unit, Value } from '../contract/index.ts'
 import {
@@ -963,37 +964,43 @@ export const runtime =
       return true
     }
 
+    // Isolate the public call before reading handles or delivery options:
+    // checking an address may invoke outside code without starting a host turn.
     const port: Port = {
-      tell: (to, event, how) => {
+      tell: outsideHandler((to, event, how) => {
         void h.send(to, event, how?.origin).catch(() => {})
-      },
-      ask: (to, name, args, progress, done, how) => {
+      }),
+      ask: outsideHandler((to, name, args, progress, done, how) => {
         const made = asking(to, name, args, progress, how)
         // `done` is another system's or a transport's: one that throws is a fault, and ends nothing
         void made.outcome.then(done).catch((error: unknown) => fault(error, 'done'))
         return made.gone
-      },
-      follow: (feature, view, args, rows) => {
+      }),
+      follow: outsideHandler((feature, view, args, rows) => {
         if (options.views !== undefined) return options.views(feature, view, args, rows)
         defect({ message: `${feature} ${view} was asked of a system that serves no view` })
         return () => {}
-      },
+      }),
     }
 
     const made: System<N> = {
-      start: (ref, state, ...given) => {
+      start: outsideHandler((ref, state, ...given) => {
         begin(ref, state as unknown as State<Shape, AnyEvent, Asks>, given)
         return { ref }
-      },
-      startFor: (owner, ref, state, ...given) => {
+      }),
+      startFor: outsideHandler((owner, ref, state, ...given) => {
         begin(ref, state as unknown as State<Shape, AnyEvent, Asks>, given, owner)
         return { ref }
-      },
+      }),
       at: (ref: string) => ({ ref }) as never,
-      child: ((of: Handle<Shape, never>, name: string, key?: string) => ({ ref: address(of.ref, name, key) })) as never,
-      stop: (of) => (of !== undefined && unnamed(of.ref, () => 'stopped') ? Promise.resolve([]) : h.stop(of?.ref)),
+      child: outsideHandler((of: Handle<Shape, never>, name: string, key?: string) => ({
+        ref: address(of.ref, name, key),
+      })) as never,
+      stop: outsideHandler((of) =>
+        of !== undefined && unnamed(of.ref, () => 'stopped') ? Promise.resolve([]) : h.stop(of?.ref),
+      ),
       drain: h.drain,
-      send: (to, event) => {
+      send: outsideHandler((to, event) => {
         const ref = to.ref
         const key = targetKey(to)
         const target = key && targets.get(key)
@@ -1003,8 +1010,8 @@ export const runtime =
         return unnamed(ref, () => `sent ${adapter ? adapter.untracked(() => typeOf(event)) : typeOf(event)}`)
           ? Promise.resolve()
           : h.send(ref, event, undefined, target?.run, target?.delivery, adapter)
-      },
-      ask: (of, name, ...given) =>
+      }),
+      ask: outsideHandler((of, name, ...given) =>
         asking(
           of.ref,
           name,
@@ -1012,10 +1019,11 @@ export const runtime =
           given[1] as ((updates: readonly unknown[]) => void) | undefined,
           given[2],
         ),
-      read: ({ ref }) => {
+      ),
+      read: outsideHandler(({ ref }) => {
         registry.reading?.(ops, ref)
         return h.read(ref) as never
-      },
+      }),
       snapshot: h.snapshot,
       subscribe: h.subscribe,
       port,

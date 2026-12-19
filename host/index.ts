@@ -24,6 +24,7 @@ import type {
   WorkScope,
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
+import { outsideHandler, inspectingResult } from '../contract/change.ts'
 import type { Adapter } from '../contract/ownership.ts'
 import { workEntry, type WorkReturn } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
@@ -815,7 +816,8 @@ export const host = (ports: Ports): Host => {
     }
     safe('calls', () => {
       try {
-        if (dispatch) dispatch(what, id, () => job().value, once)
+        // An injected scheduler can start or land a job later, even inside a handler.
+        if (dispatch) dispatch(what, id, () => inspectingResult(job).value, outsideHandler(once))
         else local(what, job, once)
       } catch (error) {
         once({ ok: false, error })
@@ -995,7 +997,7 @@ export const host = (ports: Ports): Host => {
   }
 
   /** One thing at a time: what is asked for while another is under way waits for it, in the order asked. */
-  const turn = (run: () => void): void => {
+  const turn = outsideHandler((run: () => void): void => {
     if (busy) {
       waiting.push(run)
       return
@@ -1017,11 +1019,12 @@ export const host = (ports: Ports): Host => {
       resume?.()
     }
     rest()
-  }
+  })
 
-  // Capture may call back into the host. Never start the next step until every such observation is complete.
+  // The step waits for its turn, but capture runs immediately, even from a
+  // handler on this host. Suspend that handler for the observation alone.
   const admit = (read: () => void): void => {
-    if (busy) read()
+    if (busy) inspectingResult(read)
     else turn(read)
   }
 
@@ -1133,7 +1136,7 @@ export const host = (ports: Ports): Host => {
   }
 
   /** Work reported an update: an input now, or gathered for the next frame. */
-  const report = (work: number, update: unknown): void => {
+  const report = outsideHandler((work: number, update: unknown): void => {
     if (!live.has(work)) return
     const frame = ports.frame
     if (frame === undefined) return send({ kind: 'progress', work, updates: [update] })
@@ -1153,7 +1156,7 @@ export const host = (ports: Ports): Host => {
     framed = true
     // A frame that could not be asked for is not coming, so what was gathered is handed over now
     if (safe('frame', () => (frame(flush), true)) === undefined && framed) flush()
-  }
+  })
 
   /** What a piece of work gathered for a frame is handed over before anything that follows it. */
   const flushed = (work: number): void => {
@@ -1305,7 +1308,7 @@ export const host = (ports: Ports): Host => {
     // Reserve the position before any payload trap can submit something else.
     if (busy) {
       waiting.push(() => take(input))
-      handovers.body(input, adapter)
+      inspectingResult(() => handovers.body(input, adapter))
     } else {
       turn(() => {
         handovers.body(input, adapter)
@@ -1428,7 +1431,7 @@ export const host = (ports: Ports): Host => {
           () =>
             invoke(output.input, {
               signal,
-              defect: (error) =>
+              defect: outsideHandler((error) =>
                 safe('defect', () =>
                   outside.defect?.({
                     message: `the work of ${output.ref} failed outside its outcome: ${safeReason(error)}`,
@@ -1436,9 +1439,10 @@ export const host = (ports: Ports): Host => {
                     error,
                   }),
                 ),
+              ),
               progress: (update) => report(work, update),
               // Asked with nothing, it asks with `{}`, as every form that leaves its arguments out does
-              ask: (to, ask, ...given) => {
+              ask: outsideHandler((to, ask, ...given) => {
                 const args = given.length > 0 ? given[0] : {}
                 const progress = given[1]
                 // A state an input started, asked so, is asked at its address, answered only if such a state runs there
@@ -1476,7 +1480,7 @@ export const host = (ports: Ports): Host => {
                     send(input)
                   }
                 })
-              },
+              }),
             }),
           (raw) =>
             land(() =>
@@ -2347,12 +2351,12 @@ export const host = (ports: Ports): Host => {
     },
     read: (ref) => same(ref, kernel.read(shown, ref)),
     run: (ref) => kernel.run(shown, ref),
-    snapshot: () => {
+    snapshot: outsideHandler(() => {
       const running = kernel.snapshot(shown)
       const listed: Record<string, Value> = Object.create(null)
       for (const ref of Object.keys(running).sort()) listed[ref] = same(ref, running[ref] as Value)
       return Object.freeze(listed)
-    },
+    }),
     ahead: (ref) => kernel.read(config, ref),
     subscribe: (changed) => {
       subscribers.add(changed)
@@ -2375,20 +2379,22 @@ export const host = (ports: Ports): Host => {
         stopAt(why, upTo)
       }),
     closed: () => closed !== undefined,
-    onClose: (told) => {
+    onClose: outsideHandler((told) => {
       if (closed !== undefined) {
         safe('close', () => told(closedWhy))
         return () => {}
       }
       closers.add(told)
       return () => void closers.delete(told)
-    },
-    idle: () => kernel.idle(config) && kernel.gate.idle(gate),
-    settled: () =>
-      new Promise((resolve) => {
-        rests.push(resolve)
-        rest()
-      }),
+    }),
+    idle: outsideHandler(() => kernel.idle(config) && kernel.gate.idle(gate)),
+    settled: outsideHandler(
+      () =>
+        new Promise((resolve) => {
+          rests.push(resolve)
+          rest()
+        }),
+    ),
     signal: (id) => signals.get(id)?.signal,
     faults,
   }

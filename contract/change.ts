@@ -90,6 +90,16 @@ export function inspectingResult<T>(read: () => T): T {
   }
 }
 
+// A handler can enter a system synchronously. Neither host callbacks nor the
+// runtime's argument reads may borrow its scope or draft inspections. Build
+// the suspension callback only on that nested path.
+function suspended<A extends unknown[], R>(run: (...args: A) => R, args: A): R {
+  return inspectingResult(() => run(...args))
+}
+export function outsideHandler<F extends (...args: never[]) => unknown>(run: F): F {
+  return ((...args: never[]) => (compositionKey() ? suspended(run, args) : run(...args))) as F
+}
+
 type Advance = Parameters<typeof stepping>[1]
 
 // A synchronous call to another system suspends its caller until the whole
