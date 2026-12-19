@@ -146,17 +146,17 @@ export class Sample {
   // Preserve the list before the first gap is compacted. A later wrapper
   // can supply a field that the raw projection left absent.
   missing(): void {
-    if (mirrors.projections) this.originalKeys ??= this.keys.slice()
+    if (mirrors.fields !== undefined) this.originalKeys ??= this.keys.slice()
   }
   resolve(child: object, field: PropertyDescriptor, adapter?: Adapter, parent?: object): object {
     if (!adapter || child === parent) return child
     // While opening this edge a wrapper can ask for the same descriptor.
     // Use its pending slot until add() replaces it with the resolved value.
-    if (mirrors.projections) this.fields[this.count] = field
+    if (mirrors.fields !== undefined) this.fields[this.count] = field
     const resolved = adapter.resolve(child)
     // A wrapper observes the actual descriptor, before the adapter follows
     // a mirror or draft. Preserve just those edges that changed identity.
-    if (resolved !== child && mirrors.projections) (this.forwarded ??= new Map()).set(this.count, child)
+    if (resolved !== child && mirrors.fields !== undefined) (this.forwarded ??= new Map()).set(this.count, child)
     return resolved
   }
   // A projected wrapper needs the observed data descriptors, with the
@@ -874,6 +874,10 @@ export function execute(
   }
 }
 
+// A descriptor trap may register the first mirror. Until an adapter is
+// installed, an empty Handover checks again at each edge of the walk.
+const beforeFirstMirror = new Handover()
+
 type Resolve<T> = (history: History) => T
 export class History {
   private version: Version
@@ -936,10 +940,9 @@ export class History {
   }
 
   take<T>(value: T, root?: string, adapter?: Adapter, parent?: object): Captured<T>
-  take<T>(value: T, root = '', adapter: Adapter | undefined = mirrors.direct, parent?: object): T {
+  take<T>(value: T, root = '', adapter: Adapter = mirrors.direct ?? beforeFirstMirror, parent?: object): T {
     if (typeof value === 'function') throw invalid(root, [], 'is not plain data (function)')
     if (typeof value !== 'object' || value === null || this.ours.has(value)) return value
-    if (!adapter) return this.resolve(this.reader(value, root, adapter, parent)) as T
     return captureMirrors(() => {
       adapter.resume?.()
       const source = value !== parent ? adapter.resolve(value) : value
@@ -960,7 +963,7 @@ export class History {
       if (typeof value !== 'object' || value === null || this.ours.has(value)) return () => value
       const read = () => {
         const source = adapter && value !== parent ? adapter.resolve(value) : value
-        return this.ours.has(source) ? source : this.reader(source, root, adapter, parent)
+        return this.ours.has(source) ? source : this.reader(source, root, adapter ?? beforeFirstMirror, parent)
       }
       const observed = captureMirrors(read, adapter)
       if (this.ours.has(observed)) return () => observed as T

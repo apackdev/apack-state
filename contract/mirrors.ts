@@ -45,7 +45,9 @@ export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: Mi
   const { probing, inspecting, samples, open, enumeration } = mirrors
   mirrors.probing = mirrors.inspecting = undefined
   mirrors.samples = mirrors.open = undefined
-  if (mirrors.direct) mirrors.fields = null
+  // Even the first reader can mount in a descriptor trap. Reserve the
+  // scope now, but leave the tables unallocated until a mirror is seen.
+  mirrors.fields = null
   try {
     if (earlier) resumeMirrors(earlier)
     adapter?.resume?.()
@@ -56,7 +58,7 @@ export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: Mi
     mirrors.samples = samples
     mirrors.open = open
     mirrors.enumeration = enumeration
-    if (mirrors.direct) mirrors.fields = outer
+    mirrors.fields = outer
   }
 }
 
@@ -79,7 +81,7 @@ export function shareSamples(
   samples: ReadonlyMap<object, Sample | number> | undefined,
   open?: readonly Sample[],
 ): void {
-  if (mirrors.fields === undefined || !mirrors.projections) return
+  if (mirrors.fields === undefined) return
   mirrors.samples = samples
   mirrors.open = open
 }
@@ -214,7 +216,7 @@ export function resumeMirrors(earlier: MirrorFields): void {
 // way, the corresponding key and descriptor reads can be scoped to this
 // mirror, even for wrappers that hide the private symbol.
 export function capturePrototype(source: object, inherit = false): object | null {
-  // Even the first plain binding can be behind a proxy, before there are any projections.
+  // A lazy wrapper can mount the very first reader in getPrototypeOf.
   if (mirrors.fields === undefined) return Object.getPrototypeOf(source) as object | null
   const parent = inherit || mirrors.projections?.has(source) || mirrors.fields?.bySource.has(source)
   if (parent) {

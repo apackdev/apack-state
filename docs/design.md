@@ -248,8 +248,11 @@ outside object still requires a plain prototype. A parent and its displayed chil
 in either order, including a keyed table in `pending` or `armed`. The same applies to a raw projected
 object sent alongside a transparent wrapper of its view. Within one send, the first observation
 of a mirror selects the revision for its root, data, pending and armed tables, even if another
-system publishes an update during inspection. A nested send makes its own observations. Subscribers
-in the nested system see its current values, keys and property descriptors.
+system publishes an update during inspection. This applies to direct and bound sends even if a
+proxy trap mounts the first reader halfway through the event. Previously observed keys,
+including absent keys, and aliases still describe the same revision. A nested send makes its
+own observations. Subscribers in the nested system see its current values, keys and property
+descriptors.
 
 Ordinary component reads may still evaluate getters. A synchronous watcher triggered by a proxy trap
 keeps its usual view, even when it reads the same fields being captured. Vue exposes the current watcher
