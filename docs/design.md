@@ -1301,7 +1301,10 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   rejection. An abort alone does not determine who handles a cleanup error. For example, after `gone()`
   the active state's `done` can still receive it. A step records work whose outcome loses its consumer
   in `discarded`. The host reports a cleanup failure once when that loss takes effect, including when
-  a final progress callback cancels the job or shutdown prevents delivery.
+  a final progress callback cancels the job or shutdown prevents delivery. Once `done` receives
+  the cleanup error, a later abort, loss or unknown commit still reports the store failure
+  without reporting the cleanup again. If `done` was absent or skipped, an answer or defect
+  must reach its recipient before the host can drop the fallback report.
 - **`entered` is the contract's `setup`, at the door**: it runs as its state is entered, inside the move that enters
   it, on every entry, and what it gives is the change `setup` gives, which may be an edit of a draft. A change of the
   fields alone is made at once; a move is made once the move has entered everything, the outermost state's first, and

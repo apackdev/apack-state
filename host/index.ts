@@ -1980,6 +1980,17 @@ export const host = (ports: Ports): Host => {
                 return run()
               })
             })
+            // A done handler heard the failure even if the store now loses or
+            // aborts this step. A skipped unit logs the attempt but discards
+            // the outcome. Keep its fallback, just as for work dropped earlier.
+            if (
+              input.kind === 'settled' &&
+              cleanups.has(input.work) &&
+              !discarded.has(input.work) &&
+              !result.discarded?.includes(input.work) &&
+              result.outputs.some((one) => one.kind === 'log')
+            )
+              cleanups.delete(input.work)
             return storeStopped() ? undefined : result
           })
         })
@@ -2037,16 +2048,12 @@ export const host = (ports: Ports): Host => {
     if (stepped.discarded) {
       for (const id of stepped.discarded) if (!discarded.has(id)) discarded.set(id, 'committed')
     }
-    const logged = stepped.outputs.find((one) => one.kind === 'log')
+    const logged = from && stepped.outputs.find((one) => one.kind === 'log')
     let unhandled: number | undefined
     if (input.kind === 'settled') {
       working.delete(input.work)
-      // Only a handler can produce a log here. With no done, the answer
-      // or unhandled-failure defect must actually leave before it counts.
-      if (!discarded.delete(input.work) && cleanups.has(input.work)) {
-        if (logged) cleanups.delete(input.work)
-        else unhandled = input.work
-      }
+      // With no done, the answer or unhandled-failure defect must leave before it counts.
+      if (!discarded.delete(input.work) && cleanups.has(input.work)) unhandled = input.work
     }
     // The answer to an ask that was given up may be held still, and the name is that ask's until it has left
     if (input.kind === 'asker-gone' && open.get(input.from)?.going === input) {
