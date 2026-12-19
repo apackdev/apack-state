@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { setImmediate as turn } from 'node:timers/promises'
 import v8 from 'node:v8'
 import vm from 'node:vm'
+import { History } from '../../contract/ownership.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
@@ -238,4 +239,129 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         assert.equal(sys.read(h).data.saved, restore ? original : newer)
       },
     )
+  for (const depth of [1, 2, 3])
+    for (const nested of [false, true])
+      check('unchanged editable row across ' + depth + ' calls, nested=' + nested, async (sys) => {
+        const data = { items: [], focus: null }
+        const source = nested ? { id: 1, child: { n: 2 } } : { id: 1 }
+        const base = state()({
+          data,
+          on: {
+            FOCUS: ({ item }) => ({
+              data(d) {
+                d.focus = item
+              },
+            }),
+          },
+        })
+        let held = source
+        const h = sys.start(
+          's',
+          state()({
+            data,
+            on: {
+              ADD: ({ item }) => ({ data: { items: [item] } }),
+              STAGE(_, s) {
+                held = base.on.FOCUS({ type: 'FOCUS', item: held }, s).data.focus
+              },
+              REMOVE: ({ item }, s) => ({ data: { items: s.data.items.filter((x) => x !== item) } }),
+            },
+          }),
+        )
+        await sys.send(h, { type: 'ADD', item: source })
+        for (let i = 0; i < depth; i++) await sys.send(h, { type: 'STAGE' })
+        assert.deepEqual(held, source)
+        await sys.send(h, { type: 'REMOVE', item: held })
+        assert.deepEqual(sys.read(h).data.items, [])
+      })
+
+  for (const depth of [1, 3])
+    for (const kind of ['edit', 'nested edit', 'restored', 'refused', 'another system']) {
+      check('a copy of a copy respects ' + kind + ' through ' + depth + ' more calls', async (sys, defects) => {
+        const source = { id: 1, child: { n: 0 } }
+        const data = { row: null, original: null }
+        let held = source
+        const inner = assigning(data, () => held)
+        const def = state()({
+          data,
+          on: {
+            STAGE(e, s) {
+              held = inner.on.GO(e, s).data.row
+            },
+            ADD: (e) => ({ data: { original: e.item } }),
+            READ: (e) => ({ data: { row: e.item } }),
+            INSPECT: () => {},
+          },
+        })
+        const h = sys.start('s', def)
+        await sys.send(h, { type: 'ADD', item: source })
+        await sys.send(h, { type: 'STAGE' })
+        const first = held
+        if (kind === 'nested edit') {
+          first.child.n = source.child.n = 1
+        } else {
+          first.id = 2
+          if (kind === 'edit') source.id = 2
+          if (kind === 'restored') await sys.send(h, { type: 'INSPECT', item: first })
+          if (kind === 'refused') {
+            await sys.send(h, { type: 'INSPECT', item: first, bad: new Map() })
+            assert.match(defects.shift(), /bad.*Map/)
+          }
+          if (kind === 'another system') {
+            const other = runtime(kernel)({ clock: manualClock() })
+            await other.send(other.start('s', def), { type: 'INSPECT', item: first })
+            other.close()
+          }
+          if (kind !== 'edit') first.id = 1
+        }
+        await sys.send(h, { type: 'ADD', item: source })
+        for (let i = 0; i < depth; i++) await sys.send(h, { type: 'STAGE' })
+        await sys.send(h, { type: 'READ', item: held })
+        const { row, original } = sys.read(h).data
+        assert.deepEqual(row, original)
+        assert.equal(row === original, kind === 'refused' || kind === 'another system')
+        await sys.send(h, { type: 'READ', item: first })
+        assert.equal(sys.read(h).data.row, row)
+      })
+    }
+
+  for (const trial of ['reroot', 'abort', 'fork']) {
+    test(name + ' / a nearer edit on another version cannot hide a restored copy, ' + trial, () => {
+      const data = { row: null }
+      const inner = state()({
+        data,
+        on: {
+          GO: ({ x }) => ({
+            data(d) {
+              d.row = x
+            },
+          }),
+        },
+      })
+      const copy = (x) => inner.on.GO({ type: 'GO', x }, { data, raise: () => {} }).data.row
+      const history = new History(kernel)
+      const source = { n: 1 }
+      const original = history.take(source)
+      const prior = trial === 'reroot' ? history.fork() : undefined
+      const first = copy(source)
+      first.n = 2
+      history.take(first)
+      first.n = 1
+      const second = copy(first)
+      if (prior) prior.take({ n: 0 })
+      const middle = copy(second)
+      if (!prior) {
+        if (trial === 'abort') history.begin()
+        const other = trial === 'fork' ? history.fork() : history
+        second.n = 3
+        other.take(second)
+        second.n = 1
+      }
+      const last = copy(middle)
+      if (trial === 'abort') history.finish(false)
+      const final = history.take(last)
+      assert.notEqual(final, original)
+      assert.equal(history.take(first), final)
+    })
+  }
 }

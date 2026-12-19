@@ -788,7 +788,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   change is applied. The change itself can supply inherited fields. Inspection runs with the handler
   scope closed, including refusal recognition and construction of the editable copy. A declared
   refusal keeps its meaning when the caller returns the original helper after discarding the
-  copy. Only the draft body can use that scope again. When one handler calls another
+  copy. Only the draft body can use that scope again. A handler invocation owns its inspection
+  records even if a wrapper replaces or reuses `raise`. A nested system restores the outer
+  invocation on return or throw. Each standalone call starts with fresh observations.
+  When one handler calls another
   directly, it gets a fresh ordinary change with the draft applied, including in `next.data`.
   A changed row is a fresh plain object. For example, after `d.alias = { row: d.row }` and
   `d.row.n++`, both references point to the same editable row, even through a frozen container.
@@ -810,6 +813,12 @@ Settled in it, each a claim in [claims.md](claims.md):
   `raise`, `tell` and later sends, even after the source is collected if its snapshot is still
   reachable. Editing the copy after a raise leaves the raised value intact. The copy has its own
   history and cannot overwrite a newer observation of the source. A failed capture advances neither.
+  Passing an unchanged row through several direct calls before handing it over preserves its
+  original identity. If this system already observed an intermediate copy, its nearest observation
+  on the current branch takes precedence. A refused or aborted capture and a different system's
+  observations cannot break that link. The copies keep identity tokens without retaining prior
+  editable objects. Ordinary committed histories can discard older candidates. Replay keeps
+  alternatives for versions in which a nearer observation is absent.
   The kernel checks the change it actually receives. Calling a typed handler does not enable drafts
   in a raw handler.
   Only the change's own enumerable fields spread. An absent field leaves

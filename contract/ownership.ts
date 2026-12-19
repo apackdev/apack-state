@@ -238,7 +238,7 @@ export function inspect(
 // field observations, but do not validate or freeze a caller's work in
 // progress. Every link is resolved before a finished node is handed to
 // the copy builder. Cycles remain repairable until the final handover.
-export type EditNode = Sample & { record: Header; scalar: boolean }
+export type EditNode = Sample & { record: Header; scalar: boolean; priorEdit?: Origin }
 export interface EditReader extends Adapter {
   keep(source: object): boolean
   save(header: Header): void
@@ -248,6 +248,7 @@ export function observeEdit(source: object, edit: EditReader): EditNode[] {
   const seen = new Set<object>()
   const open: EditNode[] = []
   const done: EditNode[] = []
+  let unchanged: Map<object, symbol> | undefined
   const enter = (value: object) => {
     if (seen.has(value) || edit.keep(value)) return
     seen.add(value)
@@ -280,7 +281,16 @@ export function observeEdit(source: object, edit: EditReader): EditNode[] {
       node.compact()
       // An impossible length could silently delete fields. Keep the
       // original and let the kernel check its saved descriptors instead.
-      if (!node.invalidLength) done.push(node)
+      if (!node.invalidLength) {
+        // Verify a copy of a copy against the already observed fields.
+        // Children finish first, so an edit anywhere breaks the link.
+        const prior = edits.get(node.source)
+        if (prior && unchangedSource(node, prior, (unchanged ??= new Map()))) {
+          unchanged.set(node.source, prior.stamp)
+          node.priorEdit = prior
+        }
+        done.push(node)
+      }
       continue
     }
     const name = node.keys[node.next++]!
@@ -545,13 +555,20 @@ export function failedRead(root: string, open: readonly Sample[], cause: unknown
 // which some engines would have to keep alive until the turn ends.
 type Snapshot = object
 interface Cell {
+  permanent?: true
   value: Snapshot | undefined
   mirrored: boolean
 }
 // A source can participate in several independent systems. Retain a cell only while
 // both the system and the source (or a definition made from it) are reachable.
 // Keying in this order also handles a definition made after the first ordinary send.
-type Token = WeakMap<Entries, Cell> & { editable?: boolean; stamp?: symbol }
+type Token = WeakMap<Entries, Cell> & {
+  editable?: boolean
+  stamp?: symbol
+  // Only editable copies need to remember which histories have observed
+  // them. Index a live table weakly, once for the whole history.
+  observed?: WeakRef<Entries> | Set<WeakRef<Entries>>
+}
 
 // A copy can outlive its source. It holds the source token, never the source
 // or that source's own edit record. Weak values for editable tokens let an
@@ -562,9 +579,20 @@ function previous(token: Token, cell: Cell | undefined): Snapshot | undefined {
   return token.editable ? (cell?.value as WeakRef<Snapshot> | undefined)?.deref() : cell?.value
 }
 
+// A provisional or replayable observation can disappear on another
+// branch. Only those observations need an earlier candidate.
+interface Candidate {
+  token: Token
+  earlier?: Candidate
+}
+
 interface Origin {
   token?: Token
   source: Token
+  // Keep the original and the nearest observation per history without
+  // retaining a chain of earlier copies or their field descriptors.
+  ancestor?: Token
+  nearer?: Map<WeakRef<Entries>, Candidate>
   stamp: symbol
   prototype: object | null
   keys: Keys
@@ -577,6 +605,7 @@ function identity(source: object, single = false): Token {
   return token
 }
 class Entries implements Adapter {
+  readonly key = new WeakRef(this)
   // A detached field sent in an ordinary event has its own identity. Only a
   // successful default resolution can skip the same field on a later descent.
   readonly defaults = new WeakMap<object, Cell>()
@@ -648,12 +677,13 @@ function put<K extends object>(
   value: object | undefined,
   log: Undo[] | undefined,
   mirrored = false,
-) {
+): Cell {
   const cell = entry ?? { value: undefined, mirrored: false }
   log?.push({ cell, value: cell.value, mirrored: cell.mirrored })
   cell.value = value
   cell.mirrored = mirrored
   if (!entry) index.set(key, cell)
+  return cell
 }
 
 // A proxy may interleave symbols and strings or return integer keys out of order. The copy obeys
@@ -671,6 +701,40 @@ function inCopyOrder(keys: (string | symbol)[], previous: (string | symbol)[], a
 const stamp = (token: Token): symbol => (token.stamp ??= Symbol())
 const fieldIdentity = (value: unknown): unknown =>
   typeof value === 'object' && value !== null ? stamp(identity(value)) : value
+
+function noteObservation(token: Token, table: Entries): void {
+  const old = token.observed
+  if (!old) token.observed = table.key
+  else if (old instanceof Set) {
+    if (!old.has(table.key)) {
+      for (const key of old) if (!key.deref()) old.delete(key)
+      old.add(table.key)
+    }
+  } else if (old !== table.key) token.observed = new Set([old, table.key])
+}
+
+// Collapse unsubmitted intermediate edits. A nearer observation can win in
+// one system while another still recognises the original. Only the version
+// at capture decides which of these tokens still has a live observation.
+function inheritEdit(origin: Origin, prior: Origin): void {
+  origin.ancestor = prior.ancestor ?? prior.source
+  if (!prior.ancestor) return
+  const observed = prior.source.observed
+  if (!observed && !prior.nearer) return
+  const nearer = new Map<WeakRef<Entries>, Candidate>()
+  for (const [key, token] of prior.nearer ?? []) if (key.deref()) nearer.set(key, token)
+  if (observed) {
+    for (const key of observed instanceof Set ? observed : [observed]) {
+      const table = key.deref()
+      if (!table) continue
+      const candidate: Candidate = { token: prior.source }
+      const earlier = nearer.get(key)
+      if (earlier && !prior.source.get(table)?.permanent) candidate.earlier = earlier
+      nearer.set(key, candidate)
+    }
+  }
+  if (nearer.size) origin.nearer = nearer
+}
 
 export function rememberEdit(copy: object, node: EditNode): void {
   // This object was just allocated by the builder. Its public identity
@@ -696,18 +760,26 @@ export function rememberEdit(copy: object, node: EditNode): void {
     })
   }
   if (!node.scalar) for (let i = 0; i < values.length; i++) values[i] = fieldIdentity(values[i])
-  edits.set(copy, { token, source, stamp: stamp(source), prototype: node.prototype, keys, hidden, values })
+  const origin: Origin = { token, source, stamp: stamp(source), prototype: node.prototype, keys, hidden, values }
+  if (node.priorEdit) inheritEdit(origin, node.priorEdit)
+  edits.set(copy, origin)
 }
 
 // Compare only after a successful read of the entire graph. Children
 // precede parents, so changing one breaks the match all the way up.
-function unchangedSource(node: Sample, edit: Origin): Token | undefined {
+function unchangedSource(node: Sample, edit: Origin, unchanged?: Map<object, symbol>): Token | undefined {
   const { keys, values, hidden } = edit
   if (edit.prototype !== node.prototype || keys.length !== node.keys.length) return
   for (let i = 0; i < keys.length; i++) {
     if (keys[i] !== node.keys[i] || !!hidden?.has(i) !== !!node.hidden?.has(i)) return
     const field = node.fields[i]
-    const value = field instanceof Sample ? (field.unchanged ?? fieldIdentity(field.source)) : fieldIdentity(field)
+    // Raw fields may be proxies. Only the kernel's finished walk supplies
+    // trusted Sample objects on which instanceof is safe.
+    const value = unchanged
+      ? ((typeof field === 'object' && field !== null ? unchanged.get(field) : undefined) ?? fieldIdentity(field))
+      : field instanceof Sample
+        ? (field.unchanged ?? fieldIdentity(field.source))
+        : fieldIdentity(field)
     if (!Object.is(values[i], value)) return
   }
   node.unchanged = edit.stamp
@@ -947,6 +1019,7 @@ export class History {
   // A live host has only one writer and cannot replay an earlier call. Keep an undo list just
   // until the store decides. No rollback record survives the store verdict.
   private attempt: Undo[] | undefined
+  private pendingEdits: Cell[] | undefined
   private start: Version | undefined
   begin(): void {
     this.attempt = []
@@ -959,6 +1032,10 @@ export class History {
       current(this.version)
       for (let i = changes.length - 1; i >= 0; i--) restore(changes[i]!)
     }
+    // Only a commit before the first fork is present in every version.
+    if (committed && this.pendingEdits && !this.version.branched)
+      for (const cell of this.pendingEdits) cell.permanent = true
+    this.pendingEdits = undefined
     this.attempt = undefined
     this.start = undefined
   }
@@ -1011,6 +1088,21 @@ export class History {
     return this.resolve(this.reader(data, '', table), true) as T
   }
 
+  private recordEdit(
+    table: Entries,
+    token: Token,
+    entry: Cell | undefined,
+    copy: Snapshot,
+    log: Undo[] | undefined,
+    mirrored = false,
+  ) {
+    const cell = put(table, token, entry, new WeakRef(copy), log, mirrored)
+    if (entry?.permanent) return
+    noteObservation(token, table)
+    if (!log) cell.permanent = true
+    else if (!this.version.branched) (this.pendingEdits ??= []).push(cell)
+  }
+
   private resolve(graph: Sample[], defaults = false): object {
     const table = current(this.version)
     const undo: Undo[] | undefined = this.version.branched ? [] : undefined
@@ -1020,10 +1112,20 @@ export class History {
       const origin = defaults ? original.get(node.source) : undefined
       const token = origin?.token ?? identity(node.source, graph.length === 1)
       const entry = token.get(table)
-      const edit = token.editable && edits.get(node.source)
+      const edit = token.editable ? edits.get(node.source) : undefined
       const related = edit ? unchangedSource(node, edit) : undefined
-      const shared = entry?.value ? undefined : related
-      const prior = shared?.get(table)
+      // An intermediate copy may have been handed over and edited in this
+      // system. Its observation, even a collected one, takes precedence.
+      const direct = entry?.value ? undefined : related
+      const immediate = direct?.get(table)
+      let shared = direct
+      let prior = immediate
+      if (direct && !prior?.value && edit?.ancestor) {
+        let candidate = edit.nearer?.get(table.key)
+        while (candidate && !candidate.token.get(table)?.value) candidate = candidate.earlier
+        shared = candidate?.token ?? edit.ancestor
+        prior = shared.get(table)
+      }
       const held = previous(token, entry)
       const before = shared ? previous(shared, prior) : held
       const alternatives = table.alternatives
@@ -1056,14 +1158,19 @@ export class History {
       // with those fields, on the other hand, proves a constant projection.
       const mirrored = matches || (!candidate && copy === before && !!entry?.mirrored)
       // Starting a state never replaces a more recent observation with an old default.
-      if ((!defaults || !before) && (copy !== held || mirrored !== entry?.mirrored))
-        put(table, token, entry, token.editable ? new WeakRef(copy) : copy, log, mirrored)
+      if ((!defaults || !before) && (copy !== held || mirrored !== entry?.mirrored)) {
+        if (token.editable) this.recordEdit(table, token, entry, copy, log, mirrored)
+        else put(table, token, entry, copy, log, mirrored)
+      }
       if (!shared && alternative?.value && !defaults) put(token, alternatives!, alternative, undefined, log)
       // Seed a first observation once. On later handovers this copy has
       // its own history and cannot rewind a newer observation of the source.
       if (shared) {
-        if (!prior?.value) put(table, shared, prior, shared.editable ? new WeakRef(copy) : copy, log)
-        else if (copy !== before && copy !== other) {
+        if (direct && direct !== shared) this.recordEdit(table, direct, immediate, copy, log)
+        if (!prior?.value) {
+          if (shared.editable) this.recordEdit(table, shared, prior, copy, log)
+          else put(table, shared, prior, copy, log)
+        } else if (copy !== before && copy !== other) {
           const index = (table.alternatives ??= new WeakMap())
           put(shared, index, index.get(shared), new WeakRef(copy), log)
         }

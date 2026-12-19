@@ -9,7 +9,15 @@
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { composedResult, withEdits, type Editing } from '../contract/result.ts'
-import { handler, forStep, draftTable, type Composition, finalChange, inspectChange } from '../contract/change.ts'
+import {
+  handler,
+  forStep,
+  compositionKey,
+  draftTable,
+  type Composition,
+  finalChange,
+  inspectChange,
+} from '../contract/change.ts'
 import { cleanupFailure, returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
@@ -226,16 +234,18 @@ const answerStep = (fn: unknown, root: Def, field: 'answer' | 'prepared' = 'answ
   if (typeof fn !== 'function') return fn
   const run = forStep(fn as Fn, field)
   return handler(
-    (value: unknown, scope: EditScope) =>
-      composedResult(scope.raise, (fn as Fn)(value, scope), field, (next, parent, direct) =>
-        settleNext(next, scope.data, root, scope.raise, { parent, direct }),
-      ),
-    (value: unknown, scope: EditScope) =>
-      withEdits(
-        scope.raise,
-        run(value, scope),
-        (next, editing) => settleNext(next, scope.data, root, scope.raise, editing) as Next,
-      ),
+    (value: unknown, scope: EditScope) => {
+      const key = compositionKey()!
+      const data = scope.data
+      return composedResult(key, (fn as Fn)(value, scope), field, (next, parent, direct) =>
+        settleNext(next, data, root, key, { parent, direct }),
+      )
+    },
+    (value: unknown, scope: EditScope) => {
+      const key = scope.raise
+      const data = scope.data
+      return withEdits(key, run(value, scope), (next, editing) => settleNext(next, data, root, key, editing) as Next)
+    },
     field,
   )
 }
@@ -245,12 +255,14 @@ const step = (fn: unknown, at: number, root: Def): unknown => {
   if (typeof fn !== 'function') return fn
   const run = forStep(fn as Fn)
   const invoke = (given: unknown[], direct: boolean) => {
-    const { data, raise } = given[at] as EditScope
+    const scope = given[at] as EditScope
+    const data = scope.data
+    const key = direct ? compositionKey()! : scope.raise
     const gave = (direct ? (fn as Fn) : run)(...given)
     if (typeof gave !== 'object' || gave === null) return gave
-    if (!direct) return settleNext(gave, data, root, raise)
+    if (!direct) return settleNext(gave, data, root, key)
     const composition: Composition = {}
-    return settleNext(gave, data, root, raise, { direct: composition }).plain(raise, composition)
+    return settleNext(gave, data, root, key, { direct: composition }).plain(key, composition)
   }
   return handler(
     (...given: unknown[]) => invoke(given, true),

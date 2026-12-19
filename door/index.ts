@@ -23,7 +23,7 @@ import {
   type WorkFailure,
   type WorkScope,
 } from '../contract/index.ts'
-import { inspecting, decorate } from '../contract/change.ts'
+import { inspecting, decorate, compositionKey, standalone } from '../contract/change.ts'
 import { refusedName } from '../contract/result.ts'
 import { returning, wrappedWork } from '../contract/work.ts'
 import { askLoad, forms } from './forms.ts'
@@ -2713,15 +2713,17 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
     (fn: Fn, at: number): Fn =>
     (...given: unknown[]): unknown => {
       const scope = given[at] as StepScope & Partial<AnswerScopePlain>
+      const current = compositionKey()
+      const invocation = current ?? {}
       // A name that is refused has failed the handler, whether or not the handler caught it
       let refused: { readonly error: unknown } | undefined
       const named = (name: string): string => {
-        if (inspecting(scope.raise)) throw new Error('a scope was used after the handler it was given to had returned')
+        if (inspecting(invocation)) throw new Error('a scope was used after the handler it was given to had returned')
         try {
           return resolving(name)
         } catch (error) {
           refused ??= { error }
-          refusedName(scope.raise, error)
+          refusedName(invocation, error)
           throw error
         }
       }
@@ -2758,7 +2760,7 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
           : {}),
       }
       given[at] = adapted
-      const gave = fn(...given)
+      const gave = current ? fn(...given) : standalone(invocation, fn, given)
       if (refused !== undefined) throw refused.error
       return gave
     }

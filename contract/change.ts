@@ -45,9 +45,31 @@ export function decorate<T extends object>(fn: T, wrap: (fn: T) => T): T {
   return entry ? handler(direct, wrap(entry.step as T), entry.position) : direct
 }
 
-// Composed handlers can spread several edits into one change. Share the lookup
-// by the invocation's raise function, even across installed copies. Neither a
-// retained change nor a retained scope should keep discarded drafts alive.
+// A wrapper may replace raise or reuse it across calls. The kernel saves
+// its original invocation key here before handing out the scope. Synchronous
+// direct calls share that invocation, even across installed copies. A nested
+// system pushes a separate key and restores the caller on return.
+const INVOCATIONS = Symbol.for('@apackdev/state/composition/v1')
+const invocations = globalThis as { [INVOCATIONS]?: object[] }
+const calls = (invocations[INVOCATIONS] ??= [])
+export function beginComposition(key: object): void {
+  calls.push(key)
+}
+export function compositionKey(): object | undefined {
+  return calls[calls.length - 1]
+}
+
+// A standalone handler starts a fresh composition even if its caller passes
+// the same scope every time, or supplies just the data for a draft.
+export function standalone(key: object, fn: (...args: unknown[]) => unknown, args: unknown[]): unknown {
+  beginComposition(key)
+  try {
+    return fn(...args)
+  } finally {
+    endComposition(key)
+  }
+}
+
 interface Target {
   value: object
   // Later calls may encounter a proxy that belonged to a finished edit.
@@ -391,6 +413,7 @@ export function inspectChange(key: object, value: unknown, parent?: object): Cha
 // Returning a scope or a different composed change can keep the group
 // alive. No consumer needs its discarded alternatives past this invocation.
 export function endComposition(key: object): void {
+  calls.pop()
   const group = drafts.get(key)
   if (group) {
     drafts.delete(key)

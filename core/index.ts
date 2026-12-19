@@ -80,6 +80,7 @@ import {
   type FinishResult,
 } from '../contract/result.ts'
 import {
+  beginComposition,
   composedChange,
   endComposition,
   forStep,
@@ -1595,7 +1596,7 @@ function within<T>(
   }
   let live = true
   const alive = (): void => {
-    if (!live || inspecting(scope.raise))
+    if (!live || inspecting(invocation))
       throw new Error(`${where}: a scope was used after the handler it was given to had returned`)
   }
   /** The first thing the scope refused to do. A handler that was refused has failed, whether or not it caught it. */
@@ -1605,7 +1606,7 @@ function within<T>(
       try {
         return does(...args)
       } catch (error) {
-        if (live && !inspecting(scope.raise)) broke ??= { error }
+        if (live && !inspecting(invocation)) broke ??= { error }
         throw error
       }
     }
@@ -1802,19 +1803,21 @@ function within<T>(
       return forwarding(target, asked.name, asked.args)
     }),
   })
+  const invocation = scope.raise
+  beginComposition(invocation)
   try {
     const made = body(scope, answering, (run, field) => {
       // Reading the result cannot use a saved scope. Only the declared edit
       // beside a tagged answer or preparation is still handler code.
-      return resultOf(w.history, scope.raise, run, field, (active) => {
+      return resultOf(w.history, invocation, run, field, (active) => {
         live = active
       })
     })
     if (broke !== undefined) throw broke.error
-    return purpose.asked ? made : composedChange(scope.raise, made)
+    return purpose.asked ? made : composedChange(invocation, made)
   } finally {
     live = false
-    endComposition(scope.raise)
+    endComposition(invocation)
   }
 }
 

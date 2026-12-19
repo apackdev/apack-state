@@ -33,8 +33,7 @@ import {
   type History,
 } from './ownership.ts'
 
-// Each handler invocation has its own raise function, preserved by typed scope
-// adapters. Keep the change normalizer on this call, never on returned data.
+// Keep the change normalizer on this invocation, never on returned data.
 export type Editing = (run: () => unknown) => unknown
 type Settle = (next: unknown, editing: Editing) => Next
 interface Pending {
