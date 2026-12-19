@@ -834,7 +834,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   A direct observation determines the source's next snapshot. Until then the runtime can
   match any live delayed revision without choosing a winner among different revisions.
   Each copy keeps its own successful observation. After the direct observation the source
-  cannot recover an earlier identity by restoring old fields.
+  cannot recover an earlier identity by restoring old fields. Starting from a detached
+  default can reuse a matching delayed version without adding one to an existing history.
   The runtime keeps identity tokens, without retaining earlier editable objects. A long chain
   periodically drops dead intermediates that no reachable history needs. A closer observation
   can hide an older one permanently only if it applies on every branch of the relevant history.
@@ -1340,7 +1341,9 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   register a fallback for that launch. The host checks a raw caller's actual return even if
   an inner typed call already checked an object the caller later edits. Awaiting cleanup
   preserves the return check. If a scheduler begins work after cancellation, a cleanup
-  registered on the already aborted signal runs immediately.
+  registered on the already aborted signal runs immediately. Its failure can still reach
+  an active `done` until work and pending cleanups have settled. After settlement a new
+  cleanup reports its own failure directly.
 - **`entered` is the contract's `setup`, at the door**: it runs as its state is entered, inside the move that enters
   it, on every entry, and what it gives is the change `setup` gives, which may be an edit of a draft. A change of the
   fields alone is made at once; a move is made once the move has entered everything, the outermost state's first, and

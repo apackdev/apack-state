@@ -213,3 +213,59 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     })
   }
 }
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  for (const kind of ['sync', 'async', 'after yield']) {
+    test(name + ' / gone before dispatch still delivers cleanup failure to done, ' + kind, async (t) => {
+      let launch
+      const defects = [],
+        seen = []
+      const sys = runtime(kernel)({
+        clock: manualClock(),
+        onDefect: (d) => defects.push(d.message),
+        calls(_, _id, job, land) {
+          launch = () =>
+            Promise.resolve()
+              .then(job)
+              .then(
+                (value) => land({ ok: true, value }),
+                (error) => land({ ok: false, error }),
+              )
+        },
+      })
+      t.after(() => sys.close())
+      const fail = () => {
+        throw Error('cleanup failed')
+      }
+      function work(_, { defer }) {
+        if (kind === 'after yield')
+          return Promise.resolve().then(() => {
+            defer(fail)
+            return 42
+          })
+        defer(kind === 'sync' ? fail : async () => fail())
+        return 42
+      }
+      const h = sys.start(
+        's',
+        state()({
+          answers: {
+            GET: {
+              work,
+              done: (o) => {
+                seen.push(o.failure?.message)
+                return 42
+              },
+            },
+          },
+        }),
+      )
+      const req = sys.ask(h, 'GET')
+      req.gone()
+      await req
+      await launch()
+      await sys.settled()
+      assert.deepEqual([seen, defects], [['cleanup failed'], []])
+    })
+  }
+}

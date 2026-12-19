@@ -823,22 +823,25 @@ const negativeZero = Symbol()
 class Revisions {
   private next?: Map<unknown, Revisions>
   private value?: Snapshot
-  private at(key: unknown): Revisions {
+  private at(key: unknown, add: boolean): Revisions | undefined {
+    if (!add) return this.next?.get(key)
     const entries = (this.next ??= new Map<unknown, Revisions>())
     let node = entries.get(key)
     if (!node) entries.set(key, (node = new Revisions()))
     return node
   }
-  match(copy: Snapshot): Snapshot {
-    let edge = this.at(Object.getPrototypeOf(copy))
+  match(copy: Snapshot, add: boolean): Snapshot {
+    let edge = this.at(Object.getPrototypeOf(copy), add)
     for (const key of Reflect.ownKeys(copy)) {
       const field = Object.getOwnPropertyDescriptor(copy, key)!
       edge = edge
-        .at(key)
-        .at(field.enumerable)
-        .at(Object.is(field.value, -0) ? negativeZero : field.value)
+        ?.at(key, add)
+        ?.at(field.enumerable, add)
+        ?.at(Object.is(field.value, -0) ? negativeZero : field.value, add)
+      if (!edge) return copy
     }
-    return (edge.value ??= copy)
+    if (edge && add) edge.value ??= copy
+    return edge?.value ?? copy
   }
 }
 
@@ -857,7 +860,9 @@ interface Delayed {
   index?: WeakRef<Revisions>
 }
 
-function revision(group: Family, prior: Delayed | undefined, copy: Snapshot): Snapshot {
+// Only a delayed copy contributes a candidate. In particular, a detached
+// default can match one but must never add itself to the incoming version.
+function revision(group: Family, prior: Delayed | undefined, copy: Snapshot, add: boolean): Snapshot {
   if (!group.index && prior) {
     // Transfer the temporary index to a single writer. A fork or an
     // undo must rebuild from its own immutable sequence of weak matches.
@@ -871,14 +876,14 @@ function revision(group: Family, prior: Delayed | undefined, copy: Snapshot): Sn
       for (let link: Delayed | undefined = prior; link; link = link.older) {
         const held = link.snapshot.deref()
         if (!held) continue
-        index.match(held)
+        index.match(held, true)
         const next: Delayed = { snapshot: link.snapshot }
         if (group.added) next.older = group.added
         group.added = next
       }
     }
   }
-  if (group.index) copy = group.index.match(copy)
+  if (group.index) copy = group.index.match(copy, add)
   return copy
 }
 
@@ -891,9 +896,9 @@ function propose(group: Family, prior: Delayed | undefined, copy: Snapshot): Sna
   if (!group.index && group.delayed) {
     group.added = { snapshot: new WeakRef(group.delayed) }
     group.index = new Revisions()
-    group.index.match(group.delayed)
+    group.index.match(group.delayed, true)
   }
-  const found = revision(group, prior, copy)
+  const found = revision(group, prior, copy, true)
   if (found === copy) {
     const older = group.added
     const next: Delayed = { snapshot: new WeakRef(copy) }
@@ -1430,7 +1435,7 @@ export class History {
       else copy = materialize(node, before)
       if (copy !== before && shared) copy = propose(family((pending ??= new Map()), shared), delayed, copy)
       else if (copy !== before && (delayed || staged?.index))
-        copy = revision(family((pending ??= new Map()), token), delayed, copy)
+        copy = revision(family((pending ??= new Map()), token), delayed, copy, false)
       node.value = copy
       if (copy !== before) {
         this.ours.add(copy)

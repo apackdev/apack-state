@@ -540,13 +540,16 @@ export const deferring =
       reported = true
       scope.defect(failure.error)
     }
-    const deferred = cleanups(
-      (error) => scope.defect(error),
-      (threw) => {
-        failure = threw
-        holdFailure?.(report)
-      },
-    )
+    // An abort can precede the first registration, even the launch.
+    // A cleanup added after that drain still has an outcome to fail
+    // until the work and all of its pending cleanups have settled.
+    let settled = false
+    const failed = (threw: Threw) => {
+      if (failure) return
+      failure = threw
+      holdFailure?.(report)
+    }
+    const deferred = cleanups((error) => (settled ? scope.defect(error) : failed({ threw: true, error })), failed)
     const unlisten = onAbort(scope.signal, deferred.run)
     const settleAll = (then: () => WorkValue): WorkReturn => {
       const p = deferred.wait()
@@ -558,6 +561,7 @@ export const deferring =
       deferred.run()
       unlisten?.()
       return settleAll(() => {
+        settled = true
         if (result.kind === 'threw') {
           // The work's own failure already occupies its outcome.
           report()

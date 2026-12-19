@@ -270,3 +270,27 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.notEqual(stage(branch, 3), third)
   })
 }
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  for (const mode of ['fork', 'abort', 'same']) {
+    test(name + ' / starting a default cannot add a delayed match to the live source, ' + mode, () => {
+      const h = new History(kernel)
+      const x = { n: 0 }
+      h.take(x)
+      x.n = 1
+      const first = h.take(copy(x))
+      x.n = 2
+      const second = h.take(copy(x))
+      x.n = 3
+      const branch = mode === 'fork' ? h.fork() : h
+      if (mode === 'abort') branch.begin()
+      const detached = branch.defaults(state()({ data: { x } }).data).x
+      if (mode === 'abort') branch.finish(false)
+      const sibling = h.fork()
+      assert.notEqual(h.take(x), detached)
+      x.n = 2
+      assert.equal(sibling.take(x), second)
+      assert.notEqual(first, second)
+    })
+  }
+}
