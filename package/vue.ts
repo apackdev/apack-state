@@ -52,12 +52,12 @@ import {
   mirrors,
   mirrorKeys,
   mirrorField,
-  mirrorRaw,
   mirrorKey,
   projectedField,
   projectedKeys,
   projectedParent,
   registerMirror,
+  revision,
 } from '../contract/mirrors.ts'
 import { eventCapture } from './vue-mirrors.ts'
 import { takeDelivery } from '../host/delivery.ts'
@@ -404,7 +404,7 @@ const makeGroupView = (
   getKeysVer: () => number,
   eachMap: Map<string, EachTracker>,
 ): Readonly<Record<string, Pending | Armed>> => {
-  const getGroup = (mode: ReadMode) => containerAt(mirror.current, group, mode)
+  const getGroup = (mode: ReadMode) => containerAt(revision(mirror, mode), group, mode)
   const eachOf = (name: string): Readonly<Record<string, true>> => {
     let tracker = eachMap.get(name)
     if (tracker === undefined) {
@@ -459,7 +459,7 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
   })
   const dataView = makeTracked(
     mirror,
-    (mode) => containerAt(mirror.current, 'data', mode),
+    (mode) => containerAt(revision(mirror, mode), 'data', mode),
     () => mirror.dataKeysVer,
     'data',
   )
@@ -508,7 +508,8 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     getOwnPropertyDescriptor: (_, prop) => {
       if (prop === mirrorKey) return { configurable: true, value: stateView }
       if (prop !== 'at' && prop !== 'data' && prop !== 'pending' && prop !== 'armed') return undefined
-      const field = mirrors.inspecting?.() === stateView ? projectedField(mirror.current, prop) : descriptorOf(prop)
+      const field =
+        mirrors.inspecting?.() === stateView ? projectedField(revision(mirror, 'inspect'), prop) : descriptorOf(prop)
       return mirrorDescriptor(prop, field, display)
     },
     set: deny,
@@ -521,7 +522,7 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     stateView,
     (track) => {
       if (track && !mirror.stopped) void mirror.version.value
-      return mirror.current
+      return revision(mirror, track ? 'read' : 'inspect')
     },
     true,
   )
@@ -561,7 +562,7 @@ const syncMirror = (mirror: Mirror, now: Value): void => {
 /** A named reader remembers the last view even when its address has stopped. */
 interface Reader {
   run: number | undefined
-  shown?: Value | undefined
+  shown?: Mirror | undefined
 }
 
 type Signal = ShallowRef<undefined>
@@ -666,7 +667,7 @@ const syncEntry = (found: Entry, now: Value | undefined, run: number | undefined
     else syncMirror(found.mirror, now)
     for (const reader of found.readers) {
       reader.run = run
-      if ('shown' in reader) reader.shown = found.mirror.view
+      if ('shown' in reader) reader.shown = found.mirror
     }
   }
   found.run = run
@@ -759,7 +760,7 @@ const reading = (
   }
   if (found.mirror !== undefined) {
     reader.run = found.run
-    if ('shown' in reader) reader.shown = found.mirror.view
+    if ('shown' in reader) reader.shown = found.mirror
   }
   found.readers.add(reader)
   let finished = false
@@ -842,7 +843,8 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         live = undefined
         const { value: snap, run } = published(system, ref)
         if (snap !== undefined) reader.run = run
-        const last = reader.shown === undefined ? undefined : (mirrorRaw.get(reader.shown)?.(false) as Value)
+        // Disposal can run inside a capture that still sees an older revision.
+        const last = reader.shown?.current
         delete reader.shown
         frozen.value = { value: snap ?? last }
       }
@@ -856,7 +858,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         if (disposed) freeze()
       }
       const state = computed(() => {
-        const value = frozen.value?.value ?? live?.box.value ?? reader.shown
+        const value = frozen.value?.value ?? live?.box.value ?? reader.shown?.view
         if (value === undefined) throw new Error(`${ref} is read by a component, and no state has run there`)
         return value
       })

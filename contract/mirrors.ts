@@ -1,11 +1,13 @@
 // A wrapper can reach the same system through either send method. Both must
 // identify the same mirror and compare the same fields at handover.
+import type { Value } from './index.ts'
 import type { Adapter, Sample } from './ownership.ts'
 
 type Inspection = () => object | undefined
 
 export interface MirrorFields {
   readonly bySource: WeakMap<object, Map<PropertyKey, PropertyDescriptor | undefined>>
+  revisions?: WeakMap<object, Value>
   keys?: WeakMap<object, (string | symbol)[]>
   wrappers?: WeakMap<object, Inspection>
   parents?: WeakMap<object, object | null>
@@ -23,7 +25,7 @@ interface Mirrors {
   projections?: WeakMap<object, 'root' | 'group' | object>
   samples?: ReadonlyMap<object, Sample | number> | undefined
   open?: readonly Sample[] | undefined
-  // Undefined outside capture. Allocate only if a mirror needs a descriptor.
+  // Undefined outside capture. Allocate only when observing a mirror.
   fields?: MirrorFields | null | undefined
   direct?: Adapter
 }
@@ -40,7 +42,7 @@ export const { mirrorRaw, mirrorKey } = mirrors
 // observations even when it reads a mirror that the outer send is still using.
 export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: MirrorFields): T {
   const outer = mirrors.fields
-  const { probing, inspecting, samples, open } = mirrors
+  const { probing, inspecting, samples, open, enumeration } = mirrors
   mirrors.probing = mirrors.inspecting = undefined
   mirrors.samples = mirrors.open = undefined
   if (mirrors.direct) mirrors.fields = null
@@ -53,7 +55,21 @@ export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: Mi
     mirrors.inspecting = inspecting
     mirrors.samples = samples
     mirrors.open = open
+    mirrors.enumeration = enumeration
     if (mirrors.direct) mirrors.fields = outer
+  }
+}
+
+// A trap can synchronously run another host. That turn's handlers,
+// publications and subscribers read live views, outside the trap's walk.
+export function suspendMirrors(): () => void {
+  const { fields, probing, inspecting, enumeration } = mirrors
+  mirrors.probing = mirrors.inspecting = mirrors.fields = undefined
+  return () => {
+    mirrors.fields = fields
+    mirrors.probing = probing
+    mirrors.inspecting = inspecting
+    mirrors.enumeration = enumeration
   }
 }
 
@@ -71,6 +87,25 @@ export function shareSamples(
 // The descriptor a wrapper exposes also locates its child mirror. Keep the
 // first observation for both, including when the descriptor was absent.
 const observations = (): MirrorFields => (mirrors.fields ??= { bySource: new WeakMap() })
+
+// The root, data and keyed views all belong to one mirror. A trap may
+// publish a new revision between them, or send again with that revision.
+// Only inspection uses this cache. Watchers always see the live value.
+export function revision(mirror: { readonly current: Value }, mode: 'read' | 'inspect'): Value {
+  if (mode === 'read' || mirrors.fields === undefined) return mirror.current
+  const fields = observations()
+  const revisions = (fields.revisions ??= new WeakMap())
+  let value = revisions.get(mirror)
+  if (value) return value
+  if (fields.earlier)
+    for (const earlier of fields.earlier) {
+      value = earlier.revisions?.get(mirror)
+      if (value) break
+    }
+  value ??= mirror.current
+  revisions.set(mirror, value)
+  return value
+}
 
 function fieldsOf(source: object) {
   const observed = observations()
@@ -179,8 +214,9 @@ export function resumeMirrors(earlier: MirrorFields): void {
 // way, the corresponding key and descriptor reads can be scoped to this
 // mirror, even for wrappers that hide the private symbol.
 export function capturePrototype(source: object, inherit = false): object | null {
-  if (mirrors.fields === undefined || !mirrors.projections) return Object.getPrototypeOf(source) as object | null
-  const parent = inherit || mirrors.projections.has(source) || mirrors.fields?.bySource.has(source)
+  // Even the first plain binding can be behind a proxy, before there are any projections.
+  if (mirrors.fields === undefined) return Object.getPrototypeOf(source) as object | null
+  const parent = inherit || mirrors.projections?.has(source) || mirrors.fields?.bySource.has(source)
   if (parent) {
     const saved = mirrors.fields?.parents?.get(source)
     if (saved !== undefined) return saved

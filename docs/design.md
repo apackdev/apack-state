@@ -234,7 +234,11 @@ The form remains writable. Sending the same value through `system.send` also cap
 `Bound.send` resolves displayed mirrors to their frozen snapshots during capture. It neither calls getters
 nor subscribes the sender to what it visits. A refusal takes the event's place in the queue. Only the walk
 is isolated from tracking. A synchronous subscriber can still add a dependency to the sending effect.
-A decorator that waits before forwarding the event owns that wait. Capture begins when it calls the runtime.
+The binding isolates every runtime capture made synchronously by a provider's `send`, even if it
+forwards more than once or rebuilds both the address and event. The provider's own reads still
+track. A nested provider restores the enclosing call's tracking rules when it returns or throws.
+A decorator that waits before forwarding owns that wait. Forward the original handle to preserve
+isolation after returning. Capture begins when the decorator calls the runtime.
 A stand-in implementing its own `send` decides how to handle its argument.
 
 A projected snapshot can inherit its root fields. Enumerable ones appear in `Object.keys` on the
@@ -242,7 +246,10 @@ displayed view and participate in deep watches. Capture refuses an own or inheri
 invoking it, including on a partial projection and through a transparent wrapper. Sending an entire
 outside object still requires a plain prototype. A parent and its displayed child share one observation
 in either order, including a keyed table in `pending` or `armed`. The same applies to a raw projected
-object sent alongside a transparent wrapper of its view. A nested send makes its own observations.
+object sent alongside a transparent wrapper of its view. Within one send, the first observation
+of a mirror selects the revision for its root, data, pending and armed tables, even if another
+system publishes an update during inspection. A nested send makes its own observations. Subscribers
+in the nested system see its current values, keys and property descriptors.
 
 Ordinary component reads may still evaluate getters. A synchronous watcher triggered by a proxy trap
 keeps its usual view, even when it reads the same fields being captured. Vue exposes the current watcher

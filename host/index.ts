@@ -25,7 +25,7 @@ import { targetOf } from '../contract/index.ts'
 import type { Adapter } from '../contract/ownership.ts'
 import { cleanupFailure, returning } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
-import { mirrors } from '../contract/mirrors.ts'
+import { mirrors, suspendMirrors } from '../contract/mirrors.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
 
 /** An input without its time, which the host reads from its clock. */
@@ -983,6 +983,7 @@ export const host = (ports: Ports): Host => {
       waiting.push(run)
       return
     }
+    const resume = mirrors.fields === undefined ? undefined : suspendMirrors()
     busy = true
     try {
       run()
@@ -996,6 +997,7 @@ export const host = (ports: Ports): Host => {
     } finally {
       stepsInTurn = 0
       busy = false
+      resume?.()
     }
     rest()
   }

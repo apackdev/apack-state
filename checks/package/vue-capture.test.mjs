@@ -13,9 +13,8 @@ import { runtime as secondRuntime } from '../../runtime/index.ts?second'
 import { History } from '../../contract/ownership.ts'
 import { observeDelivery } from '../../host/delivery.ts?second'
 
-function mount(t, sys, ref = 'doc') {
+function mount(t, sys, ref = 'doc', scope = effectScope()) {
   const app = createApp({})
-  const scope = effectScope()
   const { provide, useState } = vueBinding()
   provide(app, sys)
   t.after(() => scope.stop())
@@ -64,13 +63,26 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.equal(received[1].form.added, true)
   })
 
-  for (const provider of ['runtime', 'facade', 'second runtime facade', 'copied address'])
+  for (const provider of [
+    'runtime',
+    'facade',
+    'second runtime facade',
+    'copied address',
+    'decorated event',
+    'twice',
+    'decorator',
+  ])
     test(name + ': reactive event capture does not subscribe the sender via ' + provider, async (t) => {
       const { sys, received, defects } = setup(t, provider === 'second runtime facade' ? secondRuntime : runtime)
       const facade = {
-        read: (h) => sys.read(h),
+        read: provider === 'decorator' ? sys.read : (h) => sys.read(h),
         subscribe: (listener) => sys.subscribe(listener),
-        send: (h, e) => sys.send(provider === 'copied address' ? { ...h } : h, e),
+        send(h, e) {
+          if (provider === 'decorator') return sys.send({ ref: h.ref }, { ...e, at: Date.now() })
+          if (provider === 'decorated event') return sys.send({ ...h }, { ...e, at: Date.now() })
+          if (provider === 'twice' && e.type === 'SAVE') void sys.send({ ...h }, e)
+          return sys.send(provider === 'copied address' || provider === 'twice' ? { ...h } : h, e)
+        },
       }
       const b = mount(t, provider === 'runtime' ? sys : facade)
       const items = reactive([b.state.value.data])
@@ -81,7 +93,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       assert.deepEqual(defects, [])
       assert.deepEqual(
         received.map((e) => e.items.length),
-        [1],
+        provider === 'twice' ? [1, 1] : [1],
       )
 
       // Only capture is isolated. A subscriber reading a ref still adds it to the sender.
@@ -92,6 +104,67 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       t.after(watchSyncEffect(() => void b.send({ type: 'RENAME', title: String(++sequence) })))
       tick.value++
       assert.deepEqual(reads, [0, 1])
+    })
+
+  for (const outcome of ['returns', 'throws'])
+    test(`${name}: nested forwarding tracks provider reads and restores capture when a provider ${outcome}`, (t) => {
+      const { sys, h, received, defects } = setup(t)
+      const outerTick = ref(0),
+        innerTick = ref(0)
+      const facade = (send) =>
+        mount(t, {
+          read: (to) => sys.read(to),
+          subscribe: (fn) => sys.subscribe(fn),
+          send,
+        })
+      const inner = facade((to, e) => {
+        const sent = sys.send({ ...to }, { ...e, tick: innerTick.value })
+        if (outcome === 'throws') throw new Error('inner')
+        return sent
+      })
+      const outer = facade((to, e) => {
+        if (outcome === 'throws') assert.throws(() => inner.send(e), /inner/)
+        else void inner.send(e)
+        const sent = sys.send({ ...to }, { ...e, tick: outerTick.value })
+        if (outcome === 'throws') throw new Error('outer')
+        return sent
+      })
+      const forwarded = reactive([]),
+        direct = reactive([])
+      const stop = watchSyncEffect(() => {
+        const send = () => outer.send({ type: 'SAVE', items: forwarded })
+        if (outcome === 'throws') assert.throws(send, /outer/)
+        else void send()
+        void sys.send(h, { type: 'SAVE', items: direct })
+      })
+      const take = () => received.splice(0).map((e) => [e.tick, e.items.length])
+      assert.deepEqual(take(), [
+        [0, 0],
+        [0, 0],
+        [undefined, 0],
+      ])
+      forwarded.push(1)
+      assert.deepEqual(take(), [])
+      innerTick.value++
+      assert.deepEqual(take(), [
+        [1, 1],
+        [0, 1],
+        [undefined, 0],
+      ])
+      outerTick.value++
+      assert.deepEqual(take(), [
+        [1, 1],
+        [1, 1],
+        [undefined, 0],
+      ])
+      direct.push(1)
+      stop()
+      assert.deepEqual(take(), [
+        [1, 1],
+        [1, 1],
+        [undefined, 1],
+      ])
+      assert.deepEqual(defects, [])
     })
 
   test(name + ': a facade can forward the plain handle later without tracking the event', async (t) => {
@@ -141,6 +214,120 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     await send()
     assert.deepEqual(received, [])
   })
+
+  for (const sender of ['bound', 'direct']) {
+    test(`${name}: disposal uses the last displayed state during a ${sender} capture of an earlier revision`, async (t) => {
+      const a = setup(t),
+        b = setup(t)
+      const scope = effectScope()
+      const source = mount(t, a.sys, 'doc', scope)
+      const item = source.state.value
+      const trigger = new Proxy(
+        {},
+        {
+          ownKeys() {
+            void a.sys.send(a.h, { type: 'RENAME', title: 'two' })
+            void a.sys.stop(a.h)
+            scope.stop()
+            return []
+          },
+        },
+      )
+      const body = { type: 'SAVE', item, trigger, again: item }
+      await (sender === 'bound' ? mount(t, b.sys).send(body) : b.sys.send(b.h, body))
+      assert.equal(a.sys.read(a.h), undefined)
+      assert.equal(source.state.value.data.title, 'two')
+      assert.equal(b.received[0].item.data.title, 'one')
+      assert.equal(b.received[0].item, b.received[0].again)
+    })
+
+    for (const field of ['root', 'data', 'transparent'])
+      test(`${name}: repeated ${field} reference through ${sender} send`, async (t) => {
+        const a = setup(t),
+          b = setup(t)
+        const view = mount(t, a.sys).state.value
+        const bound = mount(t, b.sys)
+        const item = field === 'root' ? view : field === 'data' ? view.data : new Proxy(view.data, {})
+        const trigger = new Proxy(
+          {},
+          {
+            ownKeys() {
+              void a.sys.send(a.h, { type: 'RENAME', title: 'two' })
+              return []
+            },
+          },
+        )
+        const body = { type: 'SAVE', item, trigger, again: item, data: view.data }
+        await (sender === 'bound' ? bound.send(body) : b.sys.send(b.h, body))
+        const event = b.received[0]
+        assert.equal(event.data, field === 'root' ? event.item.data : event.item)
+        const title = (value) => (field === 'root' ? value.data.title : value.title)
+        assert.deepEqual(
+          [title(event.item), title(event.again), event.item === event.again, a.sys.read(a.h).data.title, b.defects],
+          ['one', 'one', true, 'two', []],
+        )
+      })
+
+    for (const first of ['root', 'data', 'pending', 'armed', 'pendingKeys', 'armedKeys'])
+      test(`${name}: ${sender} sends keep the revision first seen via ${first}, even across a nested send`, async (t) => {
+        const a = setup(t),
+          b = setup(t)
+        const h = a.sys.start(
+          'jobs',
+          state()({
+            data: { key: '' },
+            calls: ({ each }) => ({ byKey: each({ work: () => new Promise(() => {}) }) }),
+            arms: { byKey: { each: true, after: 50, expired() {} } },
+            on: {
+              ADD: ({ key }, { call, arm }) => {
+                call('byKey', key, key)
+                arm('byKey', key)
+                return { data: { key } }
+              },
+            },
+          }),
+        )
+        await a.sys.send(h, { type: 'ADD', key: 'a' })
+        const view = mount(t, a.sys, 'jobs').state.value
+        const parts = (value) => ({
+          root: value,
+          data: value.data,
+          pending: value.pending,
+          armed: value.armed,
+          pendingKeys: value.pending.byKey,
+          armedKeys: value.armed.byKey,
+        })
+        const refs = parts(view)
+        const before = parts(a.sys.read(h))
+        const bound = mount(t, b.sys)
+        const send = (e) => (sender === 'bound' ? bound.send(e) : b.sys.send(b.h, e))
+        const trigger = new Proxy(
+          {},
+          {
+            ownKeys() {
+              void a.sys.send(h, { type: 'ADD', key: 'b' })
+              void send({ type: 'SAVE', which: 'inner', ...refs })
+              return []
+            },
+          },
+        )
+        const wrapped = new Proxy(refs[first], {})
+        await send({ type: 'SAVE', which: 'outer', start: refs[first], trigger, wrapped, ...refs })
+        const after = parts(a.sys.read(h))
+        assert.deepEqual([a.defects, b.defects, b.received.length], [[], [], 2])
+        for (const [which, expected] of [
+          ['outer', before],
+          ['inner', after],
+        ]) {
+          const event = b.received.find((e) => e.which === which)
+          if (which === 'outer') assert.equal(event.wrapped, expected[first])
+          for (const key of Object.keys(refs)) {
+            assert.notEqual(before[key], after[key], key)
+            assert.equal(event[key], expected[key], which + ' ' + key)
+          }
+        }
+      })
+  }
 
   test(name + ': another installation can send a mirror, directly or through a transparent wrapper', (t) => {
     const { sys, h } = setup(t)
