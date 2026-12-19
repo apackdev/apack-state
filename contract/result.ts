@@ -10,7 +10,7 @@ import {
   type Next,
   Refusal,
 } from './index.ts'
-import { captureField, captureMirrors, capturePrototype, mirrors } from './mirrors.ts'
+import { captureField, captureMirrors, mirrors } from './mirrors.ts'
 import {
   draftsOf,
   inspectingResult,
@@ -20,7 +20,18 @@ import {
   type Change,
   type Composition,
 } from './change.ts'
-import { CaptureError, failedRead, invalid, enumerate, type Header, Handover, type History } from './ownership.ts'
+import {
+  CaptureError,
+  failedRead,
+  invalid,
+  enumerate,
+  headerField,
+  prototypeOf,
+  type Adapter,
+  type Header,
+  Handover,
+  type History,
+} from './ownership.ts'
 
 // Each handler invocation has its own raise function, preserved by typed scope
 // adapters. Keep the change normalizer on this call, never on returned data.
@@ -95,17 +106,17 @@ function inspect(
   field: string,
   parent?: object,
   change?: Change,
-  previous?: Header,
+  drafts?: Adapter,
 ): Result {
   if (typeof raw !== 'object' || raw === null) return { value: raw }
   const direct = mirrors.direct
   return direct
     ? captureMirrors(
-        () => readResult(history, direct.resolve(raw), field, parent, change, previous),
+        () => readResult(history, direct.resolve(raw), field, parent, change, drafts),
         undefined,
-        change?.envelope.observed ?? previous?.observed,
+        change?.envelope.observed ?? drafts?.header?.(raw)?.observed,
       )
-    : readResult(history, raw, field, parent, change, previous)
+    : readResult(history, raw, field, parent, change, drafts)
 }
 
 function readResult(
@@ -114,29 +125,32 @@ function readResult(
   field: string,
   parent?: object,
   change?: Change,
-  previous?: Header,
+  drafts?: Adapter,
 ): Result {
   // Inspect the same source the graph walk will use. A direct mirror may
   // represent a user projection whose descriptors are observable.
   if (value === parent) throw invalid(field, [], 'holds itself, so it is not plain data')
-  if (change?.envelope.source === value || change?.envelope.inherited?.has(value)) return { value }
+  const previous =
+    drafts?.header?.(value) ??
+    (change?.envelope.source === value ? change.envelope : change?.envelope.inherited?.get(value))
+  if (previous?.unreadable) throw invalid(field, [], previous.unreadable)
   if (history?.has(value)) return parent || Array.isArray(value) ? { value } : (control(value, field) ?? { value })
   if (isBuiltRefusal(value)) return { value, refusal: value }
   if (!parent && isAnswered(value)) return { value, control: value }
   if (!parent && isPrepared(value)) return field === 'prepared' ? { value, control: value } : { value }
   let proto: object | null
   try {
-    proto = previous ? previous.proto : capturePrototype(value)
+    proto = prototypeOf(value, previous)
   } catch {
     throw invalid(field, [], 'is not plain data (non-plain object)')
   }
   try {
     const header: Header = previous ?? { source: value, proto, enumeration: undefined }
     if (proto !== Object.prototype && proto !== null) {
-      const refusal = markedRefusal(header, change?.envelope, parent)
+      const refusal = markedRefusal(header, change?.envelope, parent, drafts)
       if (refusal === 'cycle') throw invalid(field, [], 'is not plain data (cyclic prototype)')
       if (refusal) return { value, refusal, adapter: new Handover(header) }
-    } else if (!parent && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
+    } else if (!parent && !(history && header.fields) && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
       const enumeration = (header.enumeration ??= enumerate(value))
       const tagged = control(value, field, Array.isArray(enumeration) ? enumeration : enumeration.keys, header)
       if (tagged) {
@@ -165,7 +179,7 @@ export function composedResult(
     // A plain payload can still be edited by the caller. Do not open it
     // until capture. Only helpers have a change to finish before returning.
     if (!(ANSWERED in raw) && (field !== 'prepared' || !(PREPARED in raw))) return
-    return inspect(undefined, raw, field, undefined, undefined, draftsOf(key)?.header?.(raw))
+    return inspect(undefined, raw, field, undefined, undefined, draftsOf(key))
   })
   if (!tagged?.control) return raw
   // A caller can spread or rebuild the helper, losing the copy's identity.
@@ -179,17 +193,20 @@ export function composedResult(
   const original = value.next === undefined ? undefined : settle(value.next, control, direct)
   const next = original?.plain(key, direct) as Next | undefined
   const finish = (payload: unknown) => {
-    if (!direct.copy) return payload
-    if (typeof payload !== 'object' || payload === null) return payload
-    const completed = direct.copy(payload)
-    const header = draftsOf(key)?.header?.(payload)
-    const refusal = isBuiltRefusal(payload) ? payload : header && markedRefusal(header)
-    if (refusal && refusal !== 'cycle') {
-      const data = Object.getOwnPropertyDescriptor(payload, 'data')
-      if (!data || !('value' in data)) return payload
-      return refusalCopy(refusal, { ...data, value: direct.copy(data.value) })
-    }
-    return completed
+    const copy = direct.copy
+    if (!copy || typeof payload !== 'object' || payload === null) return payload
+    return inspectingResult(key, () => {
+      const completed = copy(payload)
+      const drafts = draftsOf(key)
+      const header = drafts?.header?.(payload)
+      if (header?.unreadable) return completed
+      const refusal = isBuiltRefusal(payload)
+        ? payload
+        : header && markedRefusal(header, original?.envelope, control, drafts)
+      if (header?.inherited) rememberOriginal(key, header)
+      if (!refusal || refusal === 'cycle') return completed
+      return refusalCopy(refusal, header, copy)
+    })
   }
   const copy = isAnswered(value) ? answered(finish(value.answer), next) : prepared(finish(value.input), next)
   // The helper is fresh, but its payload and change still descend from
@@ -207,6 +224,23 @@ export function composedResult(
 
 export type FinishResult = (run: () => unknown, field: 'answer' | 'prepared') => Result
 
+// A fresh wrapper can carry fields observed by an earlier edit. Keep the
+// inspection on a unique throw, never on an exception the caller can reuse.
+const rollingBack = new WeakMap<object, { error: object; adapter: Handover }>()
+function rollbackThrown(key: object, error: unknown): unknown {
+  const drafts = draftsOf(key)
+  if (!drafts || typeof error !== 'object' || error === null) return error
+  const thrown = {}
+  rollingBack.set(thrown, { error, adapter: new Handover(undefined, undefined, drafts) })
+  return thrown
+}
+
+// Keep the observation token inside the kernel. The store's transaction
+// still receives exactly the exception thrown by the handler.
+export function unitError(thrown: unknown): unknown {
+  return typeof thrown === 'object' && thrown !== null ? (rollingBack.get(thrown)?.error ?? thrown) : thrown
+}
+
 export function resultOf(
   history: History,
   key: object,
@@ -219,65 +253,63 @@ export function resultOf(
   let raw: unknown
   try {
     raw = run()
+  } catch (error) {
+    throw rollbackThrown(key, error)
   } finally {
     edits.delete(key)
     active(false)
   }
-  const drafts = draftsOf(key)
-  const original = typeof raw === 'object' && raw !== null ? drafts?.header?.(raw) : undefined
   const observed = typeof raw === 'object' && raw !== null ? call.controls?.get(raw) : undefined
   const result: Result =
     observed && (field === 'prepared' || !isPrepared(observed.value))
       ? observed
-      : original?.fields
-        ? { value: raw }
-        : inspect(history, raw, field, undefined, undefined, original)
+      : inspect(history, raw, field, undefined, undefined, draftsOf(key))
   const { value } = result
-  // A nested edit may survive only in the payload. Resolve its aliases
-  // even when there is no accompanying change to carry the draft table.
-  if (drafts) result.adapter = new Handover(result.adapter?.result, undefined, drafts)
-  if (!isAnswered(value) && !isPrepared(value)) return result
   // A preparation returned as the final answer is data. Its next is inspected
   // by the plain walk, never executed as a change.
-  if (value.next === undefined || (field === 'answer' && isPrepared(value))) return result
-  const change = finalChange(key, value.next, !!call.settle, result.control)
-  if (call.settle) {
-    const next = call.settle(change, (edit) => {
-      edits.set(key, call)
-      active(true)
-      let changed: unknown
-      try {
-        changed = edit()
-      } catch (error) {
-        call.refused ??= { error }
-      } finally {
-        edits.delete(key)
-        active(false)
-      }
-      if (call.refused) throw call.refused.error
-      return changed
-    })
-    result.change = unpack(next)
-  } else result.change = unpack(change)
+  if ((isAnswered(value) || (field === 'prepared' && isPrepared(value))) && value.next !== undefined) {
+    const change = finalChange(key, value.next, !!call.settle, result.control)
+    if (call.settle) {
+      const next = call.settle(change, (edit) => {
+        edits.set(key, call)
+        active(true)
+        let changed: unknown
+        try {
+          changed = edit()
+        } catch (error) {
+          call.refused ??= { error }
+        } finally {
+          edits.delete(key)
+          active(false)
+        }
+        if (call.refused) throw rollbackThrown(key, call.refused.error)
+        return changed
+      })
+      result.change = unpack(next)
+    } else result.change = unpack(change)
+  }
+  // The last edit can itself compose a handler. Hand over its observations
+  // after settlement, even if all that survives is the answer payload.
+  const drafts = draftsOf(key)
+  if (drafts) result.adapter = new Handover(result.adapter?.result, undefined, drafts)
   return result
 }
 
-// Carry the inspection across the throw only on the fresh rollback copy.
-// Never associate it with the caller's refusal, which could be used again.
-const rollingBack = new WeakMap<Refusal, Handover>()
 export function rollback(refusal: Refusal, adapter?: Handover): Refusal {
-  if (isBuiltRefusal(refusal)) return refusal
-  const copy = refusalCopy(refusal)
-  if (adapter) rollingBack.set(copy, adapter)
+  if (isBuiltRefusal(refusal) && !adapter?.drafts) return refusal
+  const copy = refusalCopy(refusal, adapter?.header(refusal))
+  if (adapter) rollingBack.set(copy, { error: copy, adapter })
   return copy
 }
 
-function refusalCopy(refusal: Refusal, data?: PropertyDescriptor): Refusal {
+function refusalCopy(refusal: Refusal, header?: Header, copyData?: (value: unknown) => unknown): Refusal {
   const copy = new Refusal('', '')
   for (const name of ['kind', 'message', 'data']) {
-    const field = name === 'data' && data ? data : Object.getOwnPropertyDescriptor(refusal, name)
-    if (field) Object.defineProperty(copy, name, field)
-    else Reflect.deleteProperty(copy, name)
+    const field = header ? headerField(header, name) : Object.getOwnPropertyDescriptor(refusal, name)
+    if (!field) Reflect.deleteProperty(copy, name)
+    else if (name === 'data' && copyData && 'value' in field)
+      Object.defineProperty(copy, name, { ...field, value: copyData(field.value) })
+    else Object.defineProperty(copy, name, field)
   }
   return copy
 }
@@ -289,18 +321,20 @@ export interface CaughtRefusal {
 
 // A thrown wrapper bypasses inspect(). Recognise it and retain its prototype
 // chain in the same pass, before examining the fields of its failure.
-export function caught(error: unknown): { error: unknown; declared?: CaughtRefusal } {
-  if (typeof error !== 'object' || error === null) return { error }
-  if (isBuiltRefusal(error)) {
-    const adapter = rollingBack.get(error)
-    if (adapter) rollingBack.delete(error)
-    return { error, declared: { refusal: error, adapter } }
-  }
+export function caught(thrown: unknown): { error: unknown; declared?: CaughtRefusal } {
+  if (typeof thrown !== 'object' || thrown === null) return { error: thrown }
+  const saved = rollingBack.get(thrown)
+  if (saved) rollingBack.delete(thrown)
+  const error = saved?.error ?? thrown
+  const adapter = saved?.adapter
+  const previous = adapter?.header(error)
+  if (previous?.unreadable) return { error: invalid('refusal', [], previous.unreadable) }
+  if (isBuiltRefusal(error)) return { error, declared: { refusal: error, adapter } }
   try {
-    const header: Header = { source: error, proto: Object.getPrototypeOf(error), enumeration: undefined }
-    const refusal = markedRefusal(header)
+    const header: Header = previous ?? { source: error, proto: Object.getPrototypeOf(error), enumeration: undefined }
+    const refusal = markedRefusal(header, undefined, undefined, adapter?.drafts)
     if (refusal === 'cycle') return { error: invalid('refusal', [], 'is not plain data (cyclic prototype)') }
-    if (refusal) return { error, declared: { refusal, adapter: new Handover(header) } }
+    if (refusal) return { error, declared: { refusal, adapter: new Handover(header, undefined, adapter?.drafts) } }
   } catch {
     // An unreadable exception is still the original, undeclared error.
   }
@@ -315,9 +349,10 @@ export function payloadOf(
   change?: Change,
   adapter?: Handover,
 ): Result {
-  if (typeof value === 'object' && value !== null && value !== parent && adapter?.drafts?.header?.(value))
-    return { value, adapter }
-  const payload = inspect(history, value, 'answer', parent, change)
-  if (!change && adapter?.drafts) payload.adapter = new Handover(payload.adapter?.result, undefined, adapter.drafts)
+  // A direct edit may already have opened this payload. It can still be a
+  // refusal, including when the caller returned the original helper.
+  const payload = inspect(history, value, 'answer', parent, change, adapter?.drafts)
+  if ((!change || payload.refusal) && adapter?.drafts)
+    payload.adapter = new Handover(payload.adapter?.result, undefined, adapter.drafts)
   return payload
 }

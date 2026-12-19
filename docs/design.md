@@ -783,7 +783,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   and its change never runs. Forwarding proxies can wrap either helper or a declared refusal.
   A helper's control fields must be own data properties. A malformed helper fails the ask before any
   change is applied. The change itself can supply inherited fields. Inspection runs with the handler
-  scope closed. Only the draft body can use that scope again. When one handler calls another
+  scope closed, including refusal recognition and construction of the editable copy. A declared
+  refusal keeps its meaning when the caller returns the original helper after discarding the
+  copy. Only the draft body can use that scope again. When one handler calls another
   directly, it gets a fresh ordinary change with the draft applied, including in `next.data`.
   A changed row is a fresh plain object. For example, after `d.alias = { row: d.row }` and
   `d.row.n++`, both references point to the same editable row, even through a frozen container.

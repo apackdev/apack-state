@@ -7,7 +7,7 @@
 //
 // This is the untyped door. The typed one, where a state's events, asks and data are checked, is built over it.
 
-import { type Header, kindOf, remember } from './ownership.ts'
+import { type Adapter, type Header, headerField, kindOf, remember } from './ownership.ts'
 
 // ---- Values ----
 
@@ -208,19 +208,30 @@ export const isBuiltRefusal = (value: object): value is Refusal => refusals.has(
 
 // A wrapped refusal can inherit through a change already inspected by the
 // door. Use its recorded links wherever the two prototype chains meet.
-export function markedRefusal(result: Header, change?: Header, control?: object): Refusal | 'cycle' | undefined {
+export function markedRefusal(
+  result: Header,
+  change?: Header,
+  control?: object,
+  drafts?: Adapter,
+): Refusal | 'cycle' | undefined {
   let base = result.proto
   // Ordinary arrays need no record of inherited controls.
   if (base === Array.prototype && Object.getPrototypeOf(base) === Object.prototype) return
+  // Links from an earlier direct call are observations, not a cycle on this walk.
+  const seen = result.inherited && new Set<object>()
   while (base !== null && base !== Object.prototype) {
     // A tagged parent was already established to be a plain object.
     if (base === control) return
     if (base === Error.prototype) {
-      if (Object.getOwnPropertyDescriptor(result.source, REFUSAL)?.value === true) return result.source as Refusal
+      if (headerField(result, REFUSAL)?.value === true) return result.source as Refusal
       return
     }
-    if (base === result.source || result.inherited?.has(base)) return 'cycle'
-    const known: Header | undefined = base === change?.source ? change : change?.inherited?.get(base)
+    if (base === result.source || (seen ?? result.inherited)?.has(base)) return 'cycle'
+    seen?.add(base)
+    const known: Header | undefined =
+      result.inherited?.get(base) ??
+      (base === change?.source ? change : change?.inherited?.get(base)) ??
+      drafts?.header?.(base)
     const link: Header = known ?? { source: base, proto: Object.getPrototypeOf(base), enumeration: undefined }
     // The wrapper or an ancestor may itself occur in refusal or change data.
     // Keep new links on this result, never on a reusable change.

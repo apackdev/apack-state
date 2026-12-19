@@ -7,6 +7,7 @@
 import {
   CaptureError as Refused,
   stepping,
+  headerField,
   envelopeFailure,
   own as freezeOwned,
   type Adapter,
@@ -23,6 +24,7 @@ import {
   payloadOf,
   rollback,
   caught,
+  unitError,
   type CaughtRefusal,
   type Result,
   type FinishResult,
@@ -1905,7 +1907,7 @@ const run = (
       } catch (error) {
         threw = true
         thrown.error = error
-        throw error
+        throw unitError(error)
       }
     })
   } catch (error) {
@@ -1987,8 +1989,9 @@ const refusalOutcome = (
   next?: Envelope,
   parent?: object,
 ): Outcome => {
+  const header = adapter?.header(r)
   const read = (key: string): unknown => {
-    const field = Object.getOwnPropertyDescriptor(r, key)
+    const field = header ? headerField(header, key) : Object.getOwnPropertyDescriptor(r, key)
     if (field !== undefined && !('value' in field)) throw new Refused(`a refusal reads ${key} through a getter`)
     return field?.value
   }
