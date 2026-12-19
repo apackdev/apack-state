@@ -481,7 +481,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.ask-ends-with-it',
-    says: 'An ask made by work is given up when the work ends or is dropped: its work is aborted, it is taken from what is kept, and it is answered as abandoned, since work that was dropped may be running yet and awaiting it. An ask by work that has already ended is answered the same way.',
+    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress.',
     from: `${RFC} §2.4`,
     needs: BEHAVIOUR,
   },
@@ -1139,13 +1139,13 @@ export const CLAIMS = [
   },
   {
     id: 'door.cleanup-waited',
-    says: 'When a drain resolves, every cleanup registered while work was running or draining has settled: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work.',
+    says: 'When a drain resolves, every cleanup registered while work was running or draining has settled: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work. If delivery loses its consumer, the host reports the cleanup failure once.',
     from: 'held-at-the-edge execution plan, row 7',
     needs: { real: 5 },
   },
   {
     id: 'door.work-defers',
-    says: 'Work is given `defer(fn)`: what it defers runs one after another, last first, each awaited before the next, and once, when the work ends or is dropped, whichever is first, and `defer` gives a way to take it back. A cleanup that throws or rejects fails the work once every other has settled; one that throws or rejects as the work is dropped, when nothing hears how it ends, is reported as a defect of its state with no unhandled rejection.',
+    says: 'Work is given `defer(fn)`: what it defers runs one after another, last first, each awaited before the next, and once, when the work ends or is dropped, whichever is first, and `defer` gives a way to take it back. A failing cleanup fails the work once all cleanups settle. An active `done` can still receive that failure after `gone()` aborts the signal. If the outcome is dropped, the failure becomes one defect of the state, with no unhandled rejection.',
     from: `${API}, work; held-at-the-edge execution plan, row 7`,
     needs: { ...TYPES, exemplar: 2 },
   },

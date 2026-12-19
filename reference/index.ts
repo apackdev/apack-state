@@ -129,6 +129,8 @@ interface WorkEntry {
   /** Whoever its state belongs to, which a drain waits by. */
   readonly owner: string | undefined
   readonly flying: boolean
+  /** Its queued progress and settlement can still be owed after its own asks have ended. */
+  readonly landed?: true
   /** Whether it was told to stop. It is told once, whatever gives it up and however often. */
   readonly aborted: boolean
   /** An answer's asker, until it leaves. */
@@ -360,6 +362,8 @@ interface Working {
    * Neither the beginning nor the end of any of it is sent, so nothing runs for it.
    */
   readonly withdrawn: number[]
+  /** Work whose outcome can no longer be consumed, even if its signal was aborted earlier. */
+  discarded?: number[]
   readonly queue: Queued[]
   head: number
   readonly handled: Handled[]
@@ -912,6 +916,11 @@ const endKept = (w: Working, kept: Kept, why: string): void => {
   else w.out.push({ kind: 'trace', about: 'dropped', line: `${kept.ref}: ${kept.item.type} was kept and ${why}` })
 }
 
+/** Record loss of the outcome separately from aborting the signal. */
+const discard = (w: Working, id: number): void => {
+  ;(w.discarded ??= []).push(id)
+}
+
 /** Tells a piece of work to stop, where nothing has yet. */
 const abort = (w: Working, id: number): void => {
   const work = w.cfg.work.find((work) => work.id === id)
@@ -965,6 +974,7 @@ const leave = (w: Working, ref: string, leaving: readonly number[], stopping: bo
     // Oldest first: what waited for a slot is as old as the call or the read that made it
     const dropped = w.cfg.work.filter((work) => work.entry === entry && work.flying).sort((a, b) => a.id - b.id)
     for (const work of dropped) {
+      discard(w, work.id)
       abort(w, work.id)
       gone(w, (_from, by) => by === work.id, workEnded)
       if (work.kind === 'answer') {
@@ -1455,6 +1465,7 @@ const queue = (w: Working, waiting: Waiting): void => {
 /** Drops work in flight: it is told to stop, answers nobody, and is only waited for from here. */
 const drop = (w: Working, dropped: readonly WorkEntry[]): void => {
   for (const work of dropped) {
+    discard(w, work.id)
     abort(w, work.id)
     gone(w, (_from, by) => by === work.id, workEnded)
   }
@@ -1864,6 +1875,7 @@ const run = (
     cfg: w.cfg,
     out: w.out.length,
     withdrawn: w.withdrawn.length,
+    discarded: w.discarded?.length ?? 0,
     queue: w.queue.length,
     changes: w.changes.length,
     reloads: w.reloads.length,
@@ -1909,6 +1921,9 @@ const run = (
     w.cfg = saved.cfg
     w.out.length = saved.out
     w.withdrawn.length = saved.withdrawn
+    if (w.discarded) w.discarded.length = saved.discarded
+    // The log records even an attempted done. Only a handler that ran heard the failure.
+    if (!ran && record.kind === 'done' && w.input.kind === 'settled') discard(w, w.input.work)
     w.queue.length = saved.queue
     w.changes.length = saved.changes
     w.reloads.length = saved.reloads
@@ -2328,7 +2343,7 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
   const depth = r.entered.indexOf(work.entry)
   const def = must(defsOn(r.def, r.path)[depth])
   if (work.kind === 'load') {
-    if (w.refusing) return
+    if (w.refusing) return discard(w, id)
     const declared = must(own(decl(def, 'loads'), work.name))
     const d = declaredAt(w, work.entry, 'loads', work.name)
     // Asked again once the read has settled, so two of one key are never in flight
@@ -2352,7 +2367,10 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
     const done = must(own(decl(def, 'calls'), work.name)).done
     if (done === undefined) unhandled()
     // Past the limit no handler runs, and nothing waiting is launched
-    if (w.refusing) return
+    if (w.refusing) {
+      if (done !== undefined) discard(w, id)
+      return
+    }
     if (done !== undefined) {
       handle(w, { ref: r.ref, kind: 'done', name: work.name }, () =>
         apply(
@@ -2369,6 +2387,7 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
       answer(w, work.from, failure('unavailable', `the system takes no more steps, so ${work.name} was not finished`))
     // No handler runs, and a failure nothing was declared to handle is a defect all the same
     if (work.kind !== 'answer' && must(decl(def, work.kind)).done === undefined) unhandled()
+    else discard(w, id)
     return
   }
 
@@ -3122,7 +3141,13 @@ const gone = (
   const asked = (work: WorkEntry): boolean => work.from !== undefined && theirs(work.from, work.by)
   for (const work of w.cfg.work) {
     if (!asked(work)) continue
-    if (work.flying) abort(w, work.id)
+    if (work.flying) {
+      const r = current(w, work.ref)
+      const def = must(defsOn(r.def, r.path)[r.entered.indexOf(work.entry)])
+      if (work.forward !== undefined || (must(own(decl(def, 'answers'), work.name)) as TwoPhase).done === undefined)
+        discard(w, work.id)
+      abort(w, work.id)
+    }
     if (told !== undefined) answer(w, must(work.from), told(work.name))
   }
   if (w.cfg.work.some(asked)) {
@@ -3145,7 +3170,7 @@ const workEnded = (name: string): Outcome => failure('abandoned', `the work that
 const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
   let chain: readonly string[] = []
   if (input.by !== undefined) {
-    const by = w.cfg.work.find((work) => work.id === input.by && work.flying)
+    const by = w.cfg.work.find((work) => work.id === input.by && work.flying && !work.landed)
     if (by === undefined) {
       return answer(w, input.from, workEnded(input.name))
     }
@@ -3204,6 +3229,7 @@ const flown = (w: Working, before: Cfg): Map<string, { pending: boolean; armed: 
 const unsent = (w: Working): void => {
   if (w.withdrawn.length === 0) return
   const ids = new Set(w.withdrawn)
+  if (w.discarded) w.discarded = w.discarded.filter((id) => !ids.has(id))
   const kept = w.out.filter(
     (output) =>
       !(output.kind === 'launch' && ids.has(output.work)) &&
@@ -3317,6 +3343,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
   ask: { to: text, name: text, from: text, root: (value: unknown) => value === undefined || value === true },
   progress: { work: count, updates: Array.isArray },
   'asker-gone': { from: text },
+  landed: { work: count },
   settled: { work: count },
   expired: { timer: count },
   acquired: { hold: count },
@@ -3531,6 +3558,13 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
     case 'asker-gone':
       gone(w, (from) => from === input.from)
       break
+    case 'landed': {
+      const work = w.cfg.work.find((entry) => entry.id === input.work)
+      if (!work?.flying || work.landed) break
+      w.cfg = { ...w.cfg, work: w.cfg.work.map((entry) => (entry === work ? { ...entry, landed: true } : entry)) }
+      gone(w, (_from, by) => by === work.id, workEnded)
+      break
+    }
     case 'settled':
       settled(w, input.work, input.outcome)
       break
@@ -3572,7 +3606,8 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
   if (w.reloads.length !== kept.length || w.reloads.some((reload, at) => reload !== kept[at]))
     w.cfg = { ...w.cfg, reloads: [...w.reloads] }
   joined(w)
-  return finish(w, config)
+  const result = finish(w, config)
+  return w.discarded?.length ? { ...result, discarded: w.discarded } : result
 }
 
 const step = stepping(reader, advance, create, checkEnvelope)

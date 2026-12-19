@@ -479,6 +479,7 @@ export const step: readonly Case[] = [
         { kind: 'event', to: 'nowhere', event: { type: 'ANY' } },
         { kind: 'event', to: 's', event: { type: 'UNHANDLED' } },
         { kind: 'expired', timer: 9999 },
+        { kind: 'landed', work: 9999 },
         { kind: 'settled', work: 9999, outcome: { ok: true, value: undefined } },
         { kind: 'acquired', hold: 9999, outcome: { ok: true } },
         { kind: 'released', hold, outcome: { ok: true } },

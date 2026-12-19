@@ -1047,7 +1047,12 @@ export type Input = {
     | { readonly kind: 'asker-gone'; readonly from: string }
     /** Work a `launch` named reported these updates, in this order. */
     | { readonly kind: 'progress'; readonly work: number; readonly updates: readonly unknown[] }
-    /** Work a `launch` named has ended. */
+    /**
+     * Optional before `settled` while final progress still awaits publication. Retire the work's asks
+     * and refuse later asks from it. Its queued progress and eventual outcome can still be delivered.
+     */
+    | { readonly kind: 'landed'; readonly work: number }
+    /** Work a `launch` named has ended. Also retires its asks if no separate `landed` was needed. */
     | { readonly kind: 'settled'; readonly work: number; readonly outcome: WorkOutcome }
     | { readonly kind: 'expired'; readonly timer: number }
     /** An `acquire` has ended. */
@@ -1208,6 +1213,8 @@ export interface Config {
 }
 
 export interface Stepped {
+  /** Work whose outcome this step gave up. Aborting its signal alone need not give up its outcome. */
+  readonly discarded?: readonly number[]
   readonly config: Config
   readonly outputs: readonly Output[]
 }

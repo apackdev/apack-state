@@ -684,6 +684,7 @@ export const edges: readonly Case[] = [
         ask: [{ to: 's', name: 'GET', from: 'me' }, ['to', 'name', 'from']],
         progress: [{ work: 1, updates: [] }, ['work', 'updates']],
         'asker-gone': [{ from: 'me' }, ['from']],
+        landed: [{ work: 1 }, ['work']],
         settled: [{ work: 1, outcome: ended }, ['work']],
         expired: [{ timer: 1 }, ['timer']],
         acquired: [{ hold: 1, outcome: { ok: true } }, ['hold']],

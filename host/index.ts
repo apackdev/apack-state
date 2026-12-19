@@ -23,7 +23,7 @@ import type {
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
 import type { Adapter } from '../contract/ownership.ts'
-import { returning } from '../contract/work.ts'
+import { cleanupFailure, returning } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { mirrors } from '../contract/mirrors.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
@@ -638,6 +638,8 @@ const direct =
   }
 
 interface Open {
+  /** Only local work asks can still be queued when their owner lands. */
+  readonly by?: number
   readonly resolve?: (outcome: Outcome) => void
   readonly progress?: (updates: readonly unknown[]) => void
   /**
@@ -706,6 +708,10 @@ export const host = (ports: Ports): Host => {
     settlement?: Body
   }
   const progress = new Map<number, Progress>()
+  // A cleanup can fail on either side of the step that gives up its
+  // outcome. Keep only failed cleanups and work that lost its consumer.
+  const discarded = new Map<number, 'committed' | 'published'>()
+  const cleanups = new Map<number, { readonly report: () => void; readonly asker: string | undefined }>()
   const dispatch = ports.calls ?? direct(handovers, signals)
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
@@ -736,6 +742,8 @@ export const host = (ports: Ports): Host => {
     readonly through: number
     readonly waiter: SendWaiter | undefined
     readonly progress?: number
+    readonly discarded: readonly number[] | undefined
+    readonly unhandled: number | undefined
   }
   const awaited = new Map<Body, SendWaiter>()
   /** What is told whether a start was taken, by the input, until the step that takes it. */
@@ -1155,6 +1163,9 @@ export const host = (ports: Ports): Host => {
     // interrupted, possibly before final progress could even commit.
     for (const signal of landedWork.values()) abort(signal)
     landedWork.clear()
+    for (const { report } of cleanups.values()) report()
+    cleanups.clear()
+    discarded.clear()
     progress.clear()
     pendingAborts.clear()
     // Giving one up takes it from the table, so the table is read before any is
@@ -1198,6 +1209,8 @@ export const host = (ports: Ports): Host => {
 
   const ended = (message: string): Outcome => ({ ok: false, failure: { kind: 'abandoned', message } })
 
+  const endedByWork = (): Outcome => ended('the work that asked has ended')
+
   /** Work asks a peer. The ask is the work's: it is given up when the work ends, is dropped, or the gate closes. */
   const far = (
     work: number,
@@ -1214,7 +1227,7 @@ export const host = (ports: Ports): Host => {
         resolve({ ok: false, failure: { kind: closed, message: 'the system has stopped' } })
         return
       }
-      if (!live.has(work)) return resolve(ended('the work that asked has ended'))
+      if (!live.has(work)) return resolve(endedByWork())
       const asks = outside.ask
       if (asks === undefined) {
         resolve({ ok: false, failure: { kind: 'unavailable', message: `${peer} is a peer nothing asks` } })
@@ -1344,7 +1357,7 @@ export const host = (ports: Ports): Host => {
 
   const nestedAsk = (input: Body, claim: () => boolean): void => namedInput(input, () => ({ input, claim }))
 
-  const settle = (input: Body): void => {
+  const settle = (input: Body, asked = false): void => {
     if (input.kind === 'settled') {
       // A loss while committing final progress can queue shutdown behind
       // this turn. Leave its signal for shutdown, as for a held batch.
@@ -1352,6 +1365,9 @@ export const host = (ports: Ports): Host => {
       const outstanding = progress.get(input.work)
       if (outstanding) {
         outstanding.settlement = input
+        // Retire all unanswered local asks in a single step. Only the kernel
+        // knows which replies have already committed but are still held.
+        if (asked) take({ kind: 'landed', work: input.work })
         return
       }
       if (!pendingAborts.has(input.work)) landedWork.delete(input.work)
@@ -1379,6 +1395,10 @@ export const host = (ports: Ports): Host => {
         const controller = new AbortController()
         const signal = controller.signal
         const { work, fn } = output
+        cleanupFailure.set(signal, (report) => {
+          if (closed !== undefined || discarded.get(work) === 'published') report()
+          else cleanups.set(work, { report, asker: output.asked })
+        })
         signals.set(work, controller)
         live.add(work)
         let asked = 0
@@ -1413,6 +1433,7 @@ export const host = (ports: Ports): Host => {
                     resolve({ ok: false, failure: { kind: closed, message: 'the system has stopped' } })
                     return
                   }
+                  if (!live.has(work)) return resolve(endedByWork())
                   const input = {
                     kind: 'ask' as const,
                     to: at,
@@ -1424,7 +1445,10 @@ export const host = (ports: Ports): Host => {
                   }
                   const claim = () => {
                     while (open.has(input.from)) input.from = `work ${work} ask ${++asked}`
-                    open.set(input.from, progress === undefined ? { resolve } : { resolve, progress })
+                    open.set(
+                      input.from,
+                      progress === undefined ? { by: work, resolve } : { by: work, resolve, progress },
+                    )
                     return true
                   }
                   if (admissions.length) nestedAsk(input, claim)
@@ -1440,6 +1464,11 @@ export const host = (ports: Ports): Host => {
               admit(() => {
                 // Put any previous progress ahead of the outcome. Neither the progress handlers nor
                 // abandonment callbacks can run until the outcome itself has been captured.
+                cleanupFailure.delete(signal)
+                // The final batch can itself leave a state postponing one of
+                // our asks. Retire those asks before any such handler runs.
+                const retiring = asked > 0 && batches.has(work)
+                if (retiring) waiting.push(() => take({ kind: 'landed', work }))
                 if (live.delete(work)) flushed(work)
                 // Hide the signal immediately. A progress listener or a held
                 // cancellation may still need it before the result is taken.
@@ -1451,9 +1480,9 @@ export const host = (ports: Ports): Host => {
                     return { kind: 'settled', work, outcome: how.ok ? how : failed(how.error, control) }
                   },
                   raw,
-                  settle,
+                  (input) => settle(input, asked > 0 && !retiring),
                 )
-                abandon(work, ended('the work that asked has ended'))
+                abandon(work, endedByWork())
               }),
             ),
         )
@@ -1675,9 +1704,23 @@ export const host = (ports: Ports): Host => {
             caused.delete(step.number)
             safe('log', () => outside.log?.(step, tie))
           }
+          const pending = leftStep?.unhandled
+          const fallback = pending === undefined ? undefined : cleanups.get(pending)
           for (const one of output.outputs) {
             watch.leaves?.(one, output.commit)
+            if (fallback && one.kind === 'answer' && one.to === fallback.asker) {
+              const asker = open.get(one.to)
+              if (asker?.going || asker?.goneBy !== undefined) fallback.report()
+            }
             act(one, step?.number ?? 0)
+          }
+          if (pending !== undefined) cleanups.delete(pending)
+          if (leftStep?.discarded) {
+            for (const id of leftStep.discarded) {
+              if (discarded.has(id)) discarded.set(id, 'published')
+              cleanups.get(id)?.report()
+              cleanups.delete(id)
+            }
           }
           const work = leftStep?.progress
           if (work !== undefined) waiting.push(() => resumeSettlement(work, 'progress'))
@@ -1898,6 +1941,15 @@ export const host = (ports: Ports): Host => {
     if (closed === undefined) {
       // Leave receipts in place for shut() until the queued verdict publishes the confirmed prefix.
       if (storeStopped()) return
+      // A synchronous scheduler can land reentrantly, before an ask
+      // submitted by its job reaches the front of this queue.
+      if (
+        input.kind === 'ask' &&
+        input.by !== undefined &&
+        !live.has(input.by) &&
+        open.get(input.from)?.by === input.by
+      )
+        return end(input.from, endedByWork())
       const begun =
         input.kind === 'ask'
           ? deliveries.get(input.from)
@@ -1980,11 +2032,26 @@ export const host = (ports: Ports): Host => {
       const ask = deliveries.get(output.asked)
       if (ask !== undefined) working.set(output.work, ask)
     }
-    if (input.kind === 'settled') working.delete(input.work)
+    if (stepped.discarded) {
+      for (const id of stepped.discarded) if (!discarded.has(id)) discarded.set(id, 'committed')
+    }
+    const logged = stepped.outputs.find((one) => one.kind === 'log')
+    let unhandled: number | undefined
+    if (input.kind === 'settled') {
+      working.delete(input.work)
+      // Only a handler can produce a log here. With no done, the answer
+      // or unhandled-failure defect must actually leave before it counts.
+      if (!discarded.delete(input.work) && cleanups.has(input.work)) {
+        if (logged) cleanups.delete(input.work)
+        else unhandled = input.work
+      }
+    }
     // The answer to an ask that was given up may be held still, and the name is that ask's until it has left
     if (input.kind === 'asker-gone' && open.get(input.from)?.going === input) {
       deliveries.delete(input.from)
-      if (watermark && commit > durable) open.set(input.from, { goneBy: commit })
+      // A read-only departure can observe a lower snapshot than the answer ahead of it.
+      const goneBy = Math.max(through, commit)
+      if (watermark && goneBy > durable) open.set(input.from, { goneBy })
       else open.delete(input.from)
     }
     watch.stepped?.({ input, outputs: stepped.outputs, commit, wrote: commit !== before })
@@ -2005,7 +2072,6 @@ export const host = (ports: Ports): Host => {
       // Ahead of whatever is waiting, last first, so that they are taken in the order given
       for (const ref of [...(stoppingRuns ?? [])].reverse()) waiting.unshift(() => take({ kind: 'stop', ref }))
     }
-    const logged = stepped.outputs.find((one) => one.kind === 'log')
     if (from !== undefined && logged?.kind === 'log') caused.set(logged.step.number, from)
     // A lower read-only snapshot still waits behind all earlier writes in publication order.
     through = Math.max(commit, through)
@@ -2016,8 +2082,8 @@ export const host = (ports: Ports): Host => {
       const outstanding = progress.get(input.work)
       if (outstanding) outstanding.remaining++
       else progress.set(input.work, { remaining: 1 })
-      leaving.push({ through, waiter, progress: input.work })
-    } else leaving.push({ through, waiter })
+      leaving.push({ through, waiter, progress: input.work, discarded: stepped.discarded, unhandled })
+    } else leaving.push({ through, waiter, discarded: stepped.discarded, unhandled })
     into({
       kind: 'committed',
       commit,

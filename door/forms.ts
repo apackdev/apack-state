@@ -10,7 +10,7 @@
 import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { composedResult, withEdits, type Editing } from '../contract/result.ts'
 import { handler, forStep, draftTable, finalChange, inspectChange } from '../contract/change.ts'
-import { returning, wrappedWork } from '../contract/work.ts'
+import { cleanupFailure, returning, wrappedWork } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
@@ -263,20 +263,17 @@ interface Threw {
   readonly error: unknown
 }
 
-type RunResult =
-  | { readonly kind: 'sync'; readonly threw: Threw | undefined }
-  | { readonly kind: 'async'; readonly thenable: Chainable<Threw | undefined> }
-
 /**
  * A list of cleanups, run one after another, last first, once. Each cleanup is awaited before the next begins.
- * One that throws or rejects does not keep the rest from running, and the first failure is returned once all have
+ * One that throws or rejects does not keep the rest from running, and the first failure is handed on once all have
  * settled (never as an unhandled rejection).
  */
 const cleanups = (
   onLateError: (error: unknown) => void,
+  onFailure: (failure: Threw) => void,
 ): {
   readonly add: (fn: unknown) => () => void
-  readonly run: () => RunResult
+  readonly run: () => void
   readonly wait: () => Chainable<void> | undefined
 } => {
   const list: (() => unknown)[] = []
@@ -362,10 +359,10 @@ const cleanups = (
     return box.thenable
   }
 
-  const run = (): RunResult => {
-    if (ran) return { kind: 'sync', threw: undefined }
+  const run = (): void => {
+    if (ran) return
     ran = true
-    if (list.length === 0) return { kind: 'sync', threw: undefined }
+    if (list.length === 0) return
     // Reserve `pending` before running any cleanup so re-entrant work settlement during the initial sync pass
     // (or during `drainAsync`'s synchronous `adopt`) waits until the entire drain finishes.
     const gate = deferredBox<void>()
@@ -388,16 +385,19 @@ const cleanups = (
       if (inspected.kind === 'then') {
         const p = drainAsync(inspected.target, inspected.fn, first)
         p.then(
-          () => gate.resolve(undefined),
+          (failure) => {
+            if (failure) onFailure(failure)
+            gate.resolve(undefined)
+          },
           () => gate.resolve(undefined),
         )
-        return { kind: 'async', thenable: p }
+        return
       }
     }
     draining = false
+    if (first) onFailure(first)
     if (pending === gate.thenable) pending = undefined
     gate.resolve(undefined)
-    return { kind: 'sync', threw: first }
   }
 
   return {
@@ -485,54 +485,47 @@ const onAbort = (signal: Signal, then: () => void): void => {
 const deferring = (fn: unknown): unknown => {
   if (typeof fn !== 'function' || wrappedWork.has(fn)) return fn
   return (input: unknown, scope: WorkScope): unknown => {
-    const deferred = cleanups((error) => {
-      scope.defect(error)
-    })
-    onAbort(scope.signal, () => {
-      const done = deferred.run()
-      if (done.kind === 'async') {
-        done.thenable.then((threw) => {
-          if (threw !== undefined) scope.defect(threw.error)
-        })
-      } else if (done.threw !== undefined) {
-        scope.defect(done.threw.error)
-      }
-    })
+    // An asker's departure aborts the signal but may still leave done active.
+    // Keep the first failure available to that outcome, whoever began the drain.
+    // Only the launched work owns the host's fallback. A nested invocation
+    // has a caller of its own which can catch the failure.
+    const hold = cleanupFailure.get(scope.signal)
+    if (hold) cleanupFailure.delete(scope.signal)
+    let failure: Threw | undefined
+    let reported = false
+    const report = (): void => {
+      if (!failure || reported) return
+      reported = true
+      scope.defect(failure.error)
+    }
+    const deferred = cleanups(
+      (error) => scope.defect(error),
+      (threw) => {
+        failure = threw
+        if (hold) hold(report)
+        else if (scope.signal.aborted && !('defer' in scope)) report()
+      },
+    )
+    onAbort(scope.signal, deferred.run)
     const settleAll = <T>(then: () => T): T | Chainable<T> => {
       const p = deferred.wait()
       if (p === undefined) return then()
       return p.then(() => (deferred.wait() === p ? then() : settleAll(then)))
     }
     const finishOk = <T>(value: T): T | Chainable<T> => {
-      const done = deferred.run()
-      const resolveWith = (threw: Threw | undefined): T => {
-        if (threw !== undefined) {
-          if (scope.signal.aborted) scope.defect(threw.error)
-          throw threw.error
-        }
+      deferred.run()
+      return settleAll(() => {
+        if (failure) throw failure.error
         return value
-      }
-      if (done.kind === 'async') {
-        return done.thenable.then((threw) => settleAll(() => resolveWith(threw)))
-      }
-      if (deferred.wait() !== undefined) {
-        return settleAll(() => resolveWith(done.threw))
-      }
-      return resolveWith(done.threw)
+      })
     }
     const finishErr = (error: unknown): never | Chainable<never> => {
-      const done = deferred.run()
-      const rejectWith = (threw: Threw | undefined): never => {
-        if (threw !== undefined && scope.signal.aborted) scope.defect(threw.error)
+      deferred.run()
+      return settleAll(() => {
+        // The work's own failure already occupies its outcome.
+        report()
         throw error
-      }
-      if (done.kind === 'async') {
-        return done.thenable.then((threw) => settleAll(() => rejectWith(threw)))
-      }
-      if (deferred.wait() !== undefined) {
-        return settleAll(() => rejectWith(done.threw))
-      }
-      return rejectWith(done.threw)
+      })
     }
     let gave: unknown
     try {

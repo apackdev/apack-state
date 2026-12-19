@@ -64,7 +64,7 @@ One thing that happened, with the time it happened at. The kinds:
 |---|---|
 | The host | start a state, stop one or all, drain an owner, an event, an ask, an ask given up |
 | Another system | an event, an ask, an answer, an asker gone, a peer connected or gone |
-| What the kernel launched | work settled, a batch of progress, an acquire or a release settled, a view's update, a timer expired |
+| What the kernel launched | work landed or settled, a batch of progress, an acquire or a release settled, a view's update, a timer expired |
 
 ## An output
 
@@ -704,10 +704,13 @@ Settled in it, each a claim in [claims.md](claims.md):
   Past the limit on steps, or once the work has settled
   or was dropped, it is ignored. Each update is a handler run and counts against the step's budget: a batch that
   would pass it halts the step, and the rest of the batch is dropped with what the step had queued.
-- **An ask made by work** says which work made it (`by`). It is given up when that work settles or is dropped: its
-  work is aborted and answers nobody, one that was kept ends, and each is answered `abandoned`. Work that was
-  dropped may be running yet, awaiting what it asked, and is owed an end to it; the kernel gives it, so no runtime
-  has to. An ask by work that has ended is `abandoned` as well. An asker that left is still sent nothing.
+- **An ask made by work** belongs to that work (`by`). As soon as the work returns a result to the host,
+  it gives up its outstanding asks. The host refuses queued asks and any later use of the saved `ask`,
+  including local, root and peer targets. An unanswered ask ends as `abandoned`. A postponed ask leaves
+  its queue and an answering job receives an abort. An answer already committed keeps its place in the
+  durability gate. Dropping work also gives up its asks.
+  When progress delays settlement, the host can send `landed` separately to retire outstanding asks
+  before that progress releases a postponed request. The later `settled` delivers the outcome to `done`.
 - **Depth.** An ask made by the work of an answer is one deeper than the ask that work answers. At `limits.asks`
   deep the next is failed, as a defect that names the cycle from the ask it comes back to, or the whole chain.
 - **What only a host does is held on a host.** A kernel is a function: it queues no input, calls nothing back and
@@ -1270,7 +1273,10 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   next. On a normal end, work settles only once every deferred cleanup has settled, and a cleanup that throws or
   rejects fails the work once every other has settled; when work is dropped, `drain`, `settled`, and `idle` wait until
   every registered cleanup settles, and a throwing or rejecting cleanup is reported as a defect, never an unhandled
-  rejection.
+  rejection. An abort alone does not determine who handles a cleanup error. For example, after `gone()`
+  the active state's `done` can still receive it. A step records work whose outcome loses its consumer
+  in `discarded`. The host reports a cleanup failure once when that loss takes effect, including when
+  a final progress callback cancels the job or shutdown prevents delivery.
 - **`entered` is the contract's `setup`, at the door**: it runs as its state is entered, inside the move that enters
   it, on every entry, and what it gives is the change `setup` gives, which may be an edit of a draft. A change of the
   fields alone is made at once; a move is made once the move has entered everything, the outermost state's first, and
