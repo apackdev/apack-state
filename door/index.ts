@@ -25,8 +25,8 @@ import {
 } from '../contract/index.ts'
 import { inspecting, decorate, compositionKey, standalone } from '../contract/change.ts'
 import { refusedName } from '../contract/result.ts'
-import { returning, wrappedWork } from '../contract/work.ts'
-import { askLoad, forms } from './forms.ts'
+import { workEntry, wrapWork } from '../contract/work.ts'
+import { askLoad, deferring, forms } from './forms.ts'
 import {
   standing,
   type ArgsGiven,
@@ -2766,10 +2766,9 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
     }
 
   /** Work, given a way to ask that resolves whom it asks. */
-  const work =
-    (fn: Fn): Fn =>
-    (input: unknown, scope: unknown): unknown => {
-      const given = scope as WorkScope
+  const work = (fn: Fn): Fn => {
+    const invoke = workEntry(fn) ?? deferring(fn)
+    return wrapWork((input, given, holdFailure) => {
       // A name that is refused has failed the work, whether or not the work caught it, as it fails a handler
       let refused: { readonly error: unknown } | undefined
       const named = (name: string): string => {
@@ -2785,24 +2784,20 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
         to: unknown,
         name: string,
         ...rest: [args?: unknown, progress?: (updates: readonly unknown[]) => void]
-      ): PromiseLike<unknown> => given.ask(whom(to, named, peers, net), name, ...rest)
+      ) => given.ask(whom(to, named, peers, net), name, ...rest)
       const failing = <T>(gave: T): T => {
         if (refused !== undefined) throw refused.error
         return gave
       }
-      const gave = fn(input, { ...given, ask })
-      if (gave === null || typeof gave !== 'object' || returning.get(given.signal) === gave) return failing(gave)
-      const then = (gave as Table)['then']
+      const gave = invoke(input, { ...given, ask }, holdFailure)
+      if (gave.kind === 'value') return failing(gave)
       // What work gave to be awaited is handed on with its failure, so that nothing it rejects with is left unheard
-      return typeof then === 'function' ? Reflect.apply(then, gave, [failing]) : failing(gave)
-    }
+      return { kind: 'pending', value: gave.value.then(failing) }
+    })
+  }
 
   return through(def, scoped, {
-    worked: (fn) => {
-      const wrapped = work(fn)
-      wrappedWork.add(wrapped)
-      return wrapped
-    },
+    worked: work,
     ...(resolve === undefined
       ? {}
       : {

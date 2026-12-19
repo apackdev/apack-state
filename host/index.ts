@@ -19,11 +19,13 @@ import type {
   Time,
   Unit,
   Value,
+  Work,
   WorkFailure,
+  WorkScope,
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
 import type { Adapter } from '../contract/ownership.ts'
-import { cleanupFailure, returning } from '../contract/work.ts'
+import { workEntry, type WorkReturn } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { mirrors, suspendMirrors } from '../contract/mirrors.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
@@ -587,55 +589,62 @@ const failed = (error: unknown, control: Control): { ok: false; failure: WorkFai
   return { ok: false, failure: { kind: 'failed', message, error: plain } }
 }
 
-const direct =
-  (handovers: Handovers, signals: ReadonlyMap<number, Aborts>): Calls =>
-  (what, id, job, landed) => {
-    const signal = what === 'work' ? signals.get(id)?.signal : undefined
-    if (signal) returning.set(signal, undefined)
-    let inspected = false
-    let gave: unknown
-    try {
-      gave = job()
-      inspected = signal !== undefined && returning.get(signal) === gave
-    } catch (error) {
-      landed({ ok: false, error })
-      return
-    } finally {
-      if (signal) returning.delete(signal)
-    }
-    const success = (value: unknown) => landed({ ok: true, value })
-    const failure = (error: unknown) => landed({ ok: false, error })
-    // Resource handles stay opaque. Only a work result can hand over editable data.
-    if (what !== 'work' || gave === null || typeof gave !== 'object') {
-      void Promise.resolve(gave).then(success, failure)
-      return
-    }
-    try {
-      const then = inspected ? undefined : (gave as { readonly then?: unknown }).then
-      if (typeof then !== 'function') {
-        // A pending progress callback can edit the result as soon as this turn drains.
-        // Observe it now, leaving delivery in the same microtask as a resolved promise.
-        handovers.observe((history) => {
-          const read = history.observe(gave, 'outcome.value', mirrors.direct)
-          return (version) => {
-            const copy = read(version)
-            void Promise.resolve().then(() => success(copy))
-          }
-        })
-      } else if (then === Promise.prototype.then && gave.constructor === Promise) {
-        Reflect.apply(then, gave, [success, failure])
-      } else {
-        // Let promises assimilate a custom thenable with its original receiver and
-        // timing. Hand them the method already read so a getter runs only once.
-        void Promise.resolve({
-          // oxlint-disable-next-line unicorn/no-thenable -- this adapter is a thenable
-          then: (ok: unknown, bad: unknown) => Reflect.apply(then, gave, [ok, bad]),
-        }).then(success, failure)
-      }
-    } catch (error) {
-      void Promise.resolve().then(() => failure(error))
-    }
+// A port sees only the job's public return. The built-in scheduler can also
+// use a door's observation. Raw work and resource jobs have none.
+type JobKind = Parameters<Calls>[0]
+type JobResult = WorkReturn | { readonly kind: 'unchecked'; readonly value: unknown }
+const unchecked = (value: unknown): JobResult => ({ kind: 'unchecked', value })
+
+const launchWork = (fn: Work, holdFailure: (report: () => void) => void) => {
+  const entry = workEntry(fn)
+  return (input: unknown, scope: WorkScope): JobResult =>
+    entry ? entry(input, scope, holdFailure) : unchecked(fn(input, scope))
+}
+
+const direct = (handovers: Handovers) => (what: JobKind, job: () => JobResult, landed: (how: Landed) => void) => {
+  let result: JobResult
+  try {
+    result = job()
+  } catch (error) {
+    landed({ ok: false, error })
+    return
   }
+  const gave = result.value
+  const success = (value: unknown) => landed({ ok: true, value })
+  const failure = (error: unknown) => landed({ ok: false, error })
+  // Resource handles stay opaque. Only a work result can hand over editable data.
+  if (what !== 'work' || gave === null || typeof gave !== 'object') {
+    // Promise.resolve would check a callable's then a second time.
+    if (result.kind === 'value') void Promise.resolve().then(() => success(gave))
+    else void Promise.resolve(gave).then(success, failure)
+    return
+  }
+  try {
+    const then = result.kind === 'value' ? undefined : (gave as { readonly then?: unknown }).then
+    if (typeof then !== 'function') {
+      // A pending progress callback can edit the result as soon as this turn drains.
+      // Observe it now, leaving delivery in the same microtask as a resolved promise.
+      handovers.observe((history) => {
+        const read = history.observe(gave, 'outcome.value', mirrors.direct)
+        return (version) => {
+          const copy = read(version)
+          void Promise.resolve().then(() => success(copy))
+        }
+      })
+    } else if (then === Promise.prototype.then && gave.constructor === Promise) {
+      Reflect.apply(then, gave, [success, failure])
+    } else {
+      // Let promises assimilate a custom thenable with its original receiver and
+      // timing. Hand them the method already read so a getter runs only once.
+      void Promise.resolve({
+        // oxlint-disable-next-line unicorn/no-thenable -- this adapter is a thenable
+        then: (ok: unknown, bad: unknown) => Reflect.apply(then, gave, [ok, bad]),
+      }).then(success, failure)
+    }
+  } catch (error) {
+    void Promise.resolve().then(() => failure(error))
+  }
+}
 
 interface Open {
   /** Only local work asks can still be queued when their owner lands. */
@@ -712,7 +721,8 @@ export const host = (ports: Ports): Host => {
   // outcome. Keep only failed cleanups and work that lost its consumer.
   const discarded = new Map<number, 'committed' | 'published'>()
   const cleanups = new Map<number, { readonly report: () => void; readonly asker: string | undefined }>()
-  const dispatch = ports.calls ?? direct(handovers, signals)
+  const dispatch = ports.calls
+  const local = direct(handovers)
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
   const live = new Set<number>()
@@ -790,7 +800,7 @@ export const host = (ports: Ports): Host => {
   }
 
   // A broken port can report a result and then throw, or land twice. Balance each launch exactly once.
-  const calls: Calls = (what, id, job, landed) => {
+  const calls = (what: JobKind, id: number, job: () => JobResult, landed: (how: Landed) => void) => {
     let finished = false
     const once = (result: Landed): void => {
       if (finished) return
@@ -799,7 +809,8 @@ export const host = (ports: Ports): Host => {
     }
     safe('calls', () => {
       try {
-        dispatch(what, id, job, once)
+        if (dispatch) dispatch(what, id, () => job().value, once)
+        else local(what, job, once)
       } catch (error) {
         once({ ok: false, error })
         throw error
@@ -1044,7 +1055,7 @@ export const host = (ports: Ports): Host => {
       hold,
       () => {
         const { release, kept } = holding
-        return release(kept)
+        return unchecked(release(kept))
       },
       () => land(() => {}),
     )
@@ -1397,7 +1408,7 @@ export const host = (ports: Ports): Host => {
         const controller = new AbortController()
         const signal = controller.signal
         const { work, fn } = output
-        cleanupFailure.set(signal, (report) => {
+        const invoke = launchWork(fn, (report) => {
           if (closed !== undefined || discarded.get(work) === 'published') report()
           else cleanups.set(work, { report, asker: output.asked })
         })
@@ -1409,7 +1420,7 @@ export const host = (ports: Ports): Host => {
           'work',
           work,
           () =>
-            fn(output.input, {
+            invoke(output.input, {
               signal,
               defect: (error) =>
                 safe('defect', () =>
@@ -1464,11 +1475,9 @@ export const host = (ports: Ports): Host => {
           (raw) =>
             land(() =>
               admit(() => {
-                // Put any previous progress ahead of the outcome. Neither the progress handlers nor
-                // abandonment callbacks can run until the outcome itself has been captured.
-                cleanupFailure.delete(signal)
-                // The final batch can itself leave a state postponing one of
-                // our asks. Retire those asks before any such handler runs.
+                // Put progress ahead of the outcome. Retire asks before a
+                // final batch can leave a state postponing one of them.
+                // Admission holds all callbacks until capture finishes.
                 const retiring = asked > 0 && batches.has(work)
                 if (retiring) waiting.push(() => take({ kind: 'landed', work }))
                 if (live.delete(work)) flushed(work)
@@ -1503,12 +1512,14 @@ export const host = (ports: Ports): Host => {
           'acquire',
           hold,
           () =>
-            fn(output.input, {
-              signal,
-              report: (event) => {
-                if (live.has(hold)) send({ kind: 'reported', hold, event })
-              },
-            }),
+            unchecked(
+              fn(output.input, {
+                signal,
+                report: (event) => {
+                  if (live.has(hold)) send({ kind: 'reported', hold, event })
+                },
+              }),
+            ),
           (raw) =>
             land(() =>
               reserve((control) => {
@@ -1552,7 +1563,7 @@ export const host = (ports: Ports): Host => {
           hold,
           () => {
             const { fn } = output
-            return fn(holding?.kept)
+            return unchecked(fn(holding?.kept))
           },
           (raw) =>
             land(() =>

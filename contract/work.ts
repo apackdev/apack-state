@@ -1,22 +1,25 @@
-import type { Signal } from './index.ts'
+import type { WorkScope } from './index.ts'
 
-// The default scheduler opens this slot only while calling work. A door from any
-// compatible installation can tell it exactly which return already passed the
-// thenable check. Never cache a decision on the caller's object across calls.
-const RETURNING = Symbol.for('@apackdev/state/returning/v1')
-const WRAPPED = Symbol.for('@apackdev/state/wrapped-work/v1')
-const CLEANUP = Symbol.for('@apackdev/state/cleanup-failure/v1')
-const shared = globalThis as {
-  [RETURNING]?: WeakMap<Signal, unknown>
-  [WRAPPED]?: WeakSet<object>
-  [CLEANUP]?: WeakMap<Signal, (report: () => void) => void>
+// Only the caller that made this invocation can reuse its thenable check.
+// A synchronous value can still become pending while its cleanups run.
+export type WorkReturn =
+  | { readonly kind: 'value'; readonly value: unknown }
+  | { readonly kind: 'pending'; readonly value: PromiseLike<unknown> }
+
+export type InvokeWork = (input: unknown, scope: WorkScope, holdFailure?: (report: () => void) => void) => WorkReturn
+
+// Rebuilding a definition in any compatible installation reuses the exact
+// wrapper's entry point. No per-call state belongs to the signal or result.
+const WORK = Symbol.for('@apackdev/state/work-entry/v1')
+const shared = globalThis as { [WORK]?: WeakMap<object, InvokeWork> }
+const entries = (shared[WORK] ??= new WeakMap<object, InvokeWork>())
+
+export const workEntry = (fn: object): InvokeWork | undefined => entries.get(fn)
+
+export function wrapWork(invoke: InvokeWork) {
+  // A direct caller receives the value or hears the failure itself. Only a
+  // launch can lose its outcome and needs the host to hold a fallback report.
+  const direct = (input: unknown, scope: unknown) => invoke(input, scope as WorkScope).value
+  entries.set(direct, invoke)
+  return direct
 }
-export const returning = (shared[RETURNING] ??= new WeakMap<Signal, unknown>())
-
-// A rebuilt definition may reuse a work function from another installation.
-// Only an exact wrapper already supplies defer and checks the returned value.
-export const wrappedWork = (shared[WRAPPED] ??= new WeakSet<object>())
-
-// A cleanup error can fail the work even after its signal was aborted. Let the
-// host hold the fallback report until it knows that no outcome can carry it.
-export const cleanupFailure = (shared[CLEANUP] ??= new WeakMap<Signal, (report: () => void) => void>())

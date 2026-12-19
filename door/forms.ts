@@ -18,7 +18,7 @@ import {
   finalChange,
   inspectChange,
 } from '../contract/change.ts'
-import { cleanupFailure, returning, wrappedWork } from '../contract/work.ts'
+import type { InvokeWork, WorkReturn } from '../contract/work.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
@@ -482,27 +482,24 @@ const cleanups = (
   }
 }
 
-/** Listens for a signal's abort where it can be listened to, as a real `AbortSignal` can. */
-const onAbort = (signal: Signal, then: () => void): void => {
-  const listen = (signal as { readonly addEventListener?: unknown }).addEventListener
-  if (typeof listen === 'function') listen.call(signal, 'abort', then, { once: true })
+/** A nested call can finish long before the signal shared with its caller. */
+const onAbort = (signal: ListenableSignal, then: () => void) => {
+  const listen = signal.addEventListener
+  if (typeof listen !== 'function') return
+  listen.call(signal, 'abort', then, { once: true })
+  return () => signal.removeEventListener?.('abort', then)
 }
 
 /**
- * Work, given `defer`: what it defers runs one after another, last first, each awaited before the next, when the
- * work ends or is dropped, whichever is first. A cleanup that throws or rejects fails the work once every other has
- * settled; one that throws or rejects as the work is dropped is reported as a defect instead, with no unhandled
- * rejection, and the work settles only once every registered cleanup has settled.
+ * Run each invocation's cleanups last first, awaiting each in turn when work ends or is dropped.
+ * The first cleanup failure reaches the caller once every cleanup has settled. On a launch,
+ * the host can report that failure if its outcome loses its consumer.
  */
-const deferring = (fn: unknown): unknown => {
-  if (typeof fn !== 'function' || wrappedWork.has(fn)) return fn
-  return (input: unknown, scope: WorkScope): unknown => {
+export const deferring =
+  (fn: Fn): InvokeWork =>
+  (input, scope, holdFailure) => {
     // An asker's departure aborts the signal but may still leave done active.
     // Keep the first failure available to that outcome, whoever began the drain.
-    // Only the launched work owns the host's fallback. A nested invocation
-    // has a caller of its own which can catch the failure.
-    const hold = cleanupFailure.get(scope.signal)
-    if (hold) cleanupFailure.delete(scope.signal)
     let failure: Threw | undefined
     let reported = false
     const report = (): void => {
@@ -514,70 +511,56 @@ const deferring = (fn: unknown): unknown => {
       (error) => scope.defect(error),
       (threw) => {
         failure = threw
-        if (hold) hold(report)
-        else if (scope.signal.aborted && !('defer' in scope)) report()
+        holdFailure?.(report)
       },
     )
-    onAbort(scope.signal, deferred.run)
-    const settleAll = <T>(then: () => T): T | Chainable<T> => {
+    const unlisten = onAbort(scope.signal, deferred.run)
+    const settleAll = (then: () => unknown): WorkReturn => {
       const p = deferred.wait()
-      if (p === undefined) return then()
-      return p.then(() => (deferred.wait() === p ? then() : settleAll(then)))
+      if (p === undefined) return { kind: 'value', value: then() }
+      return { kind: 'pending', value: p.then(() => (deferred.wait() === p ? then() : settleAll(then).value)) }
     }
-    const finishOk = <T>(value: T): T | Chainable<T> => {
+    type End = Exclude<Inspected, { kind: 'then' }>
+    const finish = (result: End): WorkReturn => {
       deferred.run()
+      unlisten?.()
       return settleAll(() => {
+        if (result.kind === 'threw') {
+          // The work's own failure already occupies its outcome.
+          report()
+          throw result.error
+        }
         if (failure) throw failure.error
-        return value
-      })
-    }
-    const finishErr = (error: unknown): never | Chainable<never> => {
-      deferred.run()
-      return settleAll(() => {
-        // The work's own failure already occupies its outcome.
-        report()
-        throw error
+        return result.value
       })
     }
     let gave: unknown
     try {
-      gave = (fn as Fn)(input, { ...scope, defer: deferred.add })
+      gave = fn(input, { ...scope, defer: deferred.add })
     } catch (error) {
-      return finishErr(error)
+      return finish({ kind: 'threw', error })
     }
     const inspected = inspectThenable(gave)
-    if (inspected.kind === 'threw') return finishErr(inspected.error)
-    if (inspected.kind === 'value') {
-      const result = finishOk(inspected.value)
-      // A deferred cleanup can turn a synchronous return into a pending one.
-      if (result === inspected.value && returning.has(scope.signal)) returning.set(scope.signal, result)
-      return result
-    }
+    if (inspected.kind !== 'then') return finish(inspected)
     const box = deferredBox<unknown>()
+    const complete = (result: End) => {
+      try {
+        box.resolve(finish(result).value)
+      } catch (error) {
+        box.reject(error)
+      }
+    }
     adopt(
       inspected.target,
       inspected.fn,
-      (value) => {
-        try {
-          box.resolve(finishOk(value))
-        } catch (error) {
-          box.reject(error)
-        }
-      },
-      (error) => {
-        try {
-          box.resolve(finishErr(error))
-        } catch (err) {
-          box.reject(err)
-        }
-      },
+      (value) => complete({ kind: 'value', value }),
+      (error) => complete({ kind: 'threw', error }),
     )
-    return box.thenable
+    return { kind: 'pending', value: box.thenable }
   }
-}
 
 type ListenableSignal = Signal & {
-  readonly addEventListener?: (type: 'abort', listener: () => void) => void
+  readonly addEventListener?: (type: 'abort', listener: () => void, options?: { once: boolean }) => void
   readonly removeEventListener?: (type: 'abort', listener: () => void) => void
 }
 
@@ -742,14 +725,13 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
             ...phases,
             ...('prepare' in phases ? { prepare: answerStep(phases['prepare'], root, 'prepared') } : {}),
             ...('done' in phases ? { done: answerStep(phases['done'], root) } : {}),
-            ...('work' in phases ? { work: deferring(phases['work']) } : {}),
           },
         ]
       }),
     )
   }
 
-  /** Each entry of a table, with its handlers' changes made plain and its work given `defer`. */
+  /** Each entry of a table, with its handlers' changes made plain. */
   const entries = (key: string, steps: Readonly<Record<string, number>>): void => {
     const table = typed[key]
     if (table === null || typeof table !== 'object') return
@@ -764,7 +746,6 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
     if (entry === null || typeof entry !== 'object') return entry
     const own: Record<string, unknown> = { ...(entry as Table) }
     for (const [key, at] of Object.entries(steps)) if (key in own) own[key] = step(own[key], at, root)
-    if ('work' in own) own['work'] = deferring(own['work'])
     return own
   }
   entries('arms', { expired: 0 })
