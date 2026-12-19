@@ -112,9 +112,9 @@ export function check(value: object): void {
 }
 
 interface Projection {
-  source: object
   matches: boolean
-  children?: Sample[]
+  children?: { child: Sample; target: object }[]
+  followed?: boolean
 }
 
 // An observation holds only descriptors already visited, in order. Children precede parents in a completed walk.
@@ -127,7 +127,7 @@ export class Sample {
   hidden: Set<number> | undefined = undefined
   declare candidate?: object
   declare projection?: object
-  declare views?: Projection[]
+  declare views?: Map<object, Projection>
   declare unchanged?: symbol
   declare record?: Header
   declare parentMirror?: boolean
@@ -227,19 +227,15 @@ export class Sample {
 // A provider can display another binding, possibly through a proxy. Collect
 // each link now, while descriptor observations are live. History decides how
 // far it still forwards only when this input reaches its place in the queue.
-function projectedViews(node: Sample, source: object): Projection[] {
-  const views: Projection[] = []
-  let seen: Set<object> | undefined
+function projectedViews(node: Sample, source: object): Map<object, Projection> {
+  const views = new Map<object, Projection>()
   for (;;) {
-    const view: Projection = { source, matches: false }
-    views.push(view)
-    view.matches = matchesProjection(node, view)
+    const view: Projection = { matches: false }
+    views.set(source, view)
+    view.matches = matchesProjection(node, source, view)
     if (!view.matches) break
     const next = forwardedView(source)
-    if (!next) break
-    seen ??= new Set([node.source])
-    seen.add(source)
-    if (seen.has(next)) break
+    if (!next || next === node.source || views.has(next)) break
     source = next
   }
   return views
@@ -248,8 +244,7 @@ function projectedViews(node: Sample, source: object): Projection[] {
 // A wrapper over an external projection has no trusted snapshot yet. Compare
 // the validated sample to the projection while this capture owns its observations.
 // Never invoke a getter or open a field the wrapper did not expose.
-function matchesProjection(node: Sample, view: Projection): boolean {
-  const { source } = view
+function matchesProjection(node: Sample, source: object, view: Projection): boolean {
   const store = mirrors.fields
   if (!store || source === node.source) return false
   const fields = store.bySource.get(source)
@@ -285,12 +280,12 @@ function matchesProjection(node: Sample, view: Projection): boolean {
       !Object.is(field.value, value instanceof Sample ? value.source : value) &&
       !(node.forwarded?.has(i) && node.forwarded.get(i) === field.value)
     ) {
-      // A wrapper may itself wrap a child mirror. Its prior history can
-      // veto forwarding, so decide that edge when the child is resolved.
-      if (!(value instanceof Sample)) return false
-      const target = value.projection ?? value.candidate
-      if (!target || target !== field.value) return false
-      ;(view.children ??= []).push(value)
+      // Each projected parent can expose a different link of the child's
+      // chain. Save the exact target this parent needs the child to reach.
+      const target: unknown = field.value
+      if (!(value instanceof Sample) || !target || typeof target !== 'object') return false
+      if (target !== value.candidate && !value.views?.has(target)) return false
+      ;(view.children ??= []).push({ child: value, target })
     }
     i++
   }
@@ -515,7 +510,7 @@ class SourceIndex {
 // A definition can cross compatible installations. Share the weak origin links only.
 // The table used to dereference each token belongs to a single execution history.
 interface Sources {
-  original: WeakMap<object, { token: Token; source: WeakRef<object> }>
+  original: WeakMap<object, { token: Token; source: WeakRef<object>; anchor?: object }>
   identities: SourceIndex
   edits?: { get(source: object): Origin | undefined; set(copy: object, origin: Origin): unknown }
 }
@@ -529,7 +524,9 @@ const { original, identities } = sources
 const edits = (sources.edits ??= identities.edits ?? new WeakMap<object, Origin>())
 
 export function remember(copy: object, value: object): void {
-  original.set(copy, original.get(value) ?? { token: identity(value), source: new WeakRef(value) })
+  const source = original.get(value) ?? { token: identity(value), source: new WeakRef(value) }
+  if (source.token.editable) source.anchor = anchor(source.token)
+  original.set(copy, source)
 }
 
 export function pathOf(root: string, open: readonly Sample[], limit = open.length): string {
@@ -642,7 +639,8 @@ export function failedRead(root: string, open: readonly Sample[], cause: unknown
 // which some engines would have to keep alive until the turn ends.
 type Snapshot = object
 interface Cell {
-  permanent?: true
+  permanent?: boolean
+  replay?: WeakRef<object>
   value: Snapshot | undefined
   mirrored: boolean
 }
@@ -652,9 +650,12 @@ interface Cell {
 type Token = WeakMap<Entries, Cell> & {
   editable?: boolean
   stamp?: symbol
-  // Only editable copies need to remember which histories have observed
-  // them. Index a live table weakly, once for the whole history.
-  observed?: WeakRef<Entries> | Set<WeakRef<Entries>>
+  derived?: true
+  // Only intermediate copies need these hints for pruning. A detached
+  // definition or a new chain starting at this token can outlive the row.
+  owner?: WeakRef<object>
+  anchor?: WeakRef<object>
+  systems?: WeakRef<Entries> | Set<WeakRef<Entries>>
 }
 
 // A copy can outlive its source. It holds the source token, never the source
@@ -666,20 +667,19 @@ function previous(token: Token, cell: Cell | undefined): Snapshot | undefined {
   return token.editable ? (cell?.value as WeakRef<Snapshot> | undefined)?.deref() : cell?.value
 }
 
-// A provisional or replayable observation can disappear on another
-// branch. Only those observations need an earlier candidate.
-interface Candidate {
-  token: Token
-  earlier?: Candidate
+// A direct call knows which unchanged sources it copied, but cannot know
+// which system, branch or intervening observations will precede handover.
+// Share only identity tokens between paths. Never retain another Origin,
+// its descriptors, its field values or the editable object itself.
+interface Lineage {
+  source: Token
+  earlier?: Lineage
+  anchor?: object
 }
 
-interface Origin {
+interface Origin extends Lineage {
+  budget?: number
   token?: Token
-  source: Token
-  // Keep the original and the nearest observation per history without
-  // retaining a chain of earlier copies or their field descriptors.
-  ancestor?: Token
-  nearer?: Map<WeakRef<Entries>, Candidate>
   stamp: symbol
   prototype: object | null
   keys: Keys
@@ -711,6 +711,7 @@ class Entries implements Adapter {
 }
 interface Undo extends Cell {
   cell: Cell
+  anchor?: object
 }
 
 function restore(change: Undo): void {
@@ -773,6 +774,155 @@ function put<K extends object>(
   return cell
 }
 
+function record(
+  table: Entries,
+  token: Token,
+  prior: Cell | undefined,
+  copy: Snapshot,
+  log: Undo[] | undefined,
+  mirrored = false,
+): void {
+  if (!token.editable) {
+    put(table, token, prior, copy, log, mirrored)
+    return
+  }
+  const cell = put(table, token, prior, new WeakRef(copy), log, mirrored)
+  cell.permanent ||= !log
+  if (log && !cell.permanent) {
+    // A discarded attempt or unreachable replay branch must not keep
+    // the entire chain alive. Undo is the only way it can return.
+    let keep = cell.replay?.deref()
+    if (!keep) cell.replay = new WeakRef((keep = {}))
+    log[log.length - 1]!.anchor = keep
+  }
+  const seen = token.systems
+  if (!seen) token.systems = table.key
+  else if (seen instanceof Set) {
+    if (!seen.has(table.key)) {
+      for (const key of seen) if (!key.deref()) seen.delete(key)
+      seen.add(table.key)
+    }
+  } else if (seen !== table.key) token.systems = new Set([seen, table.key])
+}
+
+// A handover can include the original, copies and copies of copies.
+// Their observations must all see the same incoming history. Group only
+// related nodes, never independently created objects with equal contents.
+interface Family {
+  direct?: Snapshot
+  mirrored?: boolean
+  delayed?: Snapshot | null
+  index?: Revisions
+  added?: Delayed
+}
+
+// Only a second distinct delayed revision needs an index. Walk the
+// detached descriptors, including resolved child identities, once per
+// revision instead of comparing all pairs. Map combines +0 and -0.
+const negativeZero = Symbol()
+class Revisions {
+  private next?: Map<unknown, Revisions>
+  private value?: Snapshot
+  private at(key: unknown): Revisions {
+    const entries = (this.next ??= new Map<unknown, Revisions>())
+    let node = entries.get(key)
+    if (!node) entries.set(key, (node = new Revisions()))
+    return node
+  }
+  match(copy: Snapshot): Snapshot {
+    let edge = this.at(Object.getPrototypeOf(copy))
+    for (const key of Reflect.ownKeys(copy)) {
+      const field = Object.getOwnPropertyDescriptor(copy, key)!
+      edge = edge
+        .at(key)
+        .at(field.enumerable)
+        .at(Object.is(field.value, -0) ? negativeZero : field.value)
+    }
+    return (edge.value ??= copy)
+  }
+}
+
+function family(groups: Map<Token, Family>, token: Token): Family {
+  let group = groups.get(token)
+  if (!group) groups.set(token, (group = {}))
+  return group
+}
+
+// A delayed copy cannot replace a live observation of its source.
+// Keep weak matches for the intervening revisions until the source
+// itself arrives. Undo can point at the prior list without copying it.
+interface Delayed {
+  snapshot: WeakRef<Snapshot>
+  older?: Delayed
+  index?: WeakRef<Revisions>
+}
+
+function revision(group: Family, prior: Delayed | undefined, copy: Snapshot): Snapshot {
+  if (!group.index && prior) {
+    // Transfer the temporary index to a single writer. A fork or an
+    // undo must rebuild from its own immutable sequence of weak matches.
+    const cached = prior.index?.deref()
+    if (cached) {
+      delete prior.index
+      group.index = cached
+      group.added = prior
+    } else {
+      const index = (group.index = new Revisions())
+      for (let link: Delayed | undefined = prior; link; link = link.older) {
+        const held = link.snapshot.deref()
+        if (!held) continue
+        index.match(held)
+        const next: Delayed = { snapshot: link.snapshot }
+        if (group.added) next.older = group.added
+        group.added = next
+      }
+    }
+  }
+  if (group.index) copy = group.index.match(copy)
+  return copy
+}
+
+function propose(group: Family, prior: Delayed | undefined, copy: Snapshot): Snapshot {
+  if (group.delayed === copy) return copy
+  if (!prior && !group.index && !group.delayed) {
+    group.delayed = copy
+    return copy
+  }
+  if (!group.index && group.delayed) {
+    group.added = { snapshot: new WeakRef(group.delayed) }
+    group.index = new Revisions()
+    group.index.match(group.delayed)
+  }
+  const found = revision(group, prior, copy)
+  if (found === copy) {
+    const older = group.added
+    const next: Delayed = { snapshot: new WeakRef(copy) }
+    if (older) next.older = older
+    group.added = next
+  }
+  if (group.delayed !== found) group.delayed = group.delayed === undefined ? found : null
+  return found
+}
+
+function publishFamilies(groups: Map<Token, Family>, table: Entries, log: Undo[] | undefined): void {
+  for (const [token, group] of groups) {
+    const prior = token.get(table)
+    // Without a direct observation only an unambiguous version can seed
+    // a first identity. Keep multiple revisions eligible for a later match.
+    const alt = table.alternatives?.get(token)
+    const copy = group.direct ?? (!prior?.value && !alt?.value ? group.delayed : undefined)
+    if (copy && (copy !== previous(token, prior) || !!group.mirrored !== prior?.mirrored))
+      record(table, token, prior, copy, log, group.mirrored)
+    if (copy) {
+      if (alt?.value) put(token, table.alternatives!, alt, undefined, log)
+    } else if (group.added || group.delayed) {
+      const next: Delayed = group.added ?? { snapshot: new WeakRef(group.delayed!) }
+      if (group.index) next.index = new WeakRef(group.index)
+      if (next !== alt?.value) put(token, (table.alternatives ??= new WeakMap()), alt, next, log)
+    }
+  }
+}
+
 // A proxy may interleave symbols and strings or return integer keys out of order. The copy obeys
 // ordinary own-key ordering. Ask the same kind of container for that order only on a mismatch.
 function inCopyOrder(keys: (string | symbol)[], previous: (string | symbol)[], array: boolean): boolean {
@@ -789,38 +939,62 @@ const stamp = (token: Token): symbol => (token.stamp ??= Symbol())
 const fieldIdentity = (value: unknown): unknown =>
   typeof value === 'object' && value !== null ? stamp(identity(value)) : value
 
-function noteObservation(token: Token, table: Entries): void {
-  const old = token.observed
-  if (!old) token.observed = table.key
-  else if (old instanceof Set) {
-    if (!old.has(table.key)) {
-      for (const key of old) if (!key.deref()) old.delete(key)
-      old.add(table.key)
-    }
-  } else if (old !== table.key) token.observed = new Set([old, table.key])
+// A default or an edited copy can submit this token even after its
+// original editable object has been collected. Share their lifetime
+// marker, without retaining any of the values or the definitions.
+function anchor(source: Token): object {
+  const live = source.anchor?.deref()
+  if (live) return live
+  const marker = {}
+  source.anchor = new WeakRef(marker)
+  return marker
 }
 
-// Collapse unsubmitted intermediate edits. A nearer observation can win in
-// one system while another still recognises the original. Only the version
-// at capture decides which of these tokens still has a live observation.
-function inheritEdit(origin: Origin, prior: Origin): void {
-  origin.ancestor = prior.ancestor ?? prior.source
-  if (!prior.ancestor) return
-  const observed = prior.source.observed
-  if (!observed && !prior.nearer) return
-  const nearer = new Map<WeakRef<Entries>, Candidate>()
-  for (const [key, token] of prior.nearer ?? []) if (key.deref()) nearer.set(key, token)
-  if (observed) {
-    for (const key of observed instanceof Set ? observed : [observed]) {
-      const table = key.deref()
-      if (!table) continue
-      const candidate: Candidate = { token: prior.source }
-      const earlier = nearer.get(key)
-      if (earlier && !prior.source.get(table)?.permanent) candidate.earlier = earlier
-      nearer.set(key, candidate)
+// Only compact after adding at least as many links as the preceding
+// scan retained. Never rewrite the suffix another descendant still uses.
+// A dead intermediate can matter only to a system that already saw it,
+// and only until a closer observation is present on every branch there.
+function compactLineage(origin: Origin, path: Lineage): Lineage {
+  const keep: Token[] = []
+  const covered = new Set<WeakRef<Entries>>()
+  while (path.earlier) {
+    const { source } = path
+    let needed = !source.owner || !!source.owner.deref() || !!source.anchor?.deref()
+    const seen = source.systems
+    if (seen) {
+      for (const key of seen instanceof Set ? seen : [seen]) {
+        const table = key.deref()
+        if (!table || covered.has(key)) continue
+        const observation = source.get(table)
+        if (observation?.value || observation?.replay?.deref()) needed = true
+        if (observation?.permanent) covered.add(key)
+      }
     }
+    if (needed) keep.push(source)
+    path = path.earlier
   }
-  if (nearer.size) origin.nearer = nearer
+  origin.budget = Math.max(64, keep.length)
+  for (let i = keep.length - 1; i >= 0; i--) path = { source: keep[i]!, earlier: path }
+  return path
+}
+
+// Select from the version at the start of the handover. Path compression
+// belongs to this graph alone, since later observations can change the answer.
+function nearest(path: Lineage, table: Entries, memo: Map<Lineage, Token>): Token {
+  let cursor = path
+  for (;;) {
+    const { source, earlier } = cursor
+    const known = memo.get(cursor)
+    if (known || !earlier || source.get(table)?.value) {
+      const found = known ?? source
+      while (path !== cursor) {
+        memo.set(path, found)
+        path = path.earlier!
+      }
+      return found
+    }
+    cursor = earlier
+  }
 }
 
 export function rememberEdit(copy: object, node: EditNode): void {
@@ -848,7 +1022,16 @@ export function rememberEdit(copy: object, node: EditNode): void {
   }
   if (!node.scalar) for (let i = 0; i < values.length; i++) values[i] = fieldIdentity(values[i])
   const origin: Origin = { token, source, stamp: stamp(source), prototype: node.prototype, keys, hidden, values }
-  if (node.priorEdit) inheritEdit(origin, node.priorEdit)
+  source.derived = true
+  const prior = node.priorEdit
+  if (prior) {
+    const link: Lineage = { source: prior.source }
+    if (prior.earlier) link.earlier = prior.earlier
+    if (prior.anchor) link.anchor = prior.anchor
+    source.owner ??= new WeakRef(node.source)
+    origin.budget = (prior.budget ?? 64) - 1
+    origin.earlier = origin.budget ? link : compactLineage(origin, link)
+  } else if (source.editable) origin.anchor = anchor(source)
   edits.set(copy, origin)
 }
 
@@ -1106,7 +1289,6 @@ export class History {
   // A live host has only one writer and cannot replay an earlier call. Keep an undo list just
   // until the store decides. No rollback record survives the store verdict.
   private attempt: Undo[] | undefined
-  private pendingEdits: Cell[] | undefined
   private start: Version | undefined
   begin(): void {
     this.attempt = []
@@ -1119,10 +1301,9 @@ export class History {
       current(this.version)
       for (let i = changes.length - 1; i >= 0; i--) restore(changes[i]!)
     }
-    // Only a commit before the first fork is present in every version.
-    if (committed && this.pendingEdits && !this.version.branched)
-      for (const cell of this.pendingEdits) cell.permanent = true
-    this.pendingEdits = undefined
+    // Before the first fork a committed observation is on every branch.
+    if (committed && !this.version.branched && changes)
+      for (const { cell } of changes) if (cell.permanent === false) cell.permanent = true
     this.attempt = undefined
     this.start = undefined
   }
@@ -1175,25 +1356,15 @@ export class History {
     return this.resolve(this.reader(data, '', table), true) as T
   }
 
-  private recordEdit(
-    table: Entries,
-    token: Token,
-    entry: Cell | undefined,
-    copy: Snapshot,
-    log: Undo[] | undefined,
-    mirrored = false,
-  ) {
-    const cell = put(table, token, entry, new WeakRef(copy), log, mirrored)
-    if (entry?.permanent) return
-    noteObservation(token, table)
-    if (!log) cell.permanent = true
-    else if (!this.version.branched) (this.pendingEdits ??= []).push(cell)
-  }
-
   private resolve(graph: Sample[], defaults = false): object {
     const table = current(this.version)
     const undo: Undo[] | undefined = this.version.branched ? [] : undefined
     const log = undo ?? this.attempt
+    // When an original is also present, do not let visiting it first
+    // change which lineage each copy sees. Only originals of direct
+    // copies need staging. Ordinary events need neither of these maps.
+    let pending: Map<Token, Family> | undefined
+    let memo: Map<Lineage, Token> | undefined
     for (const node of graph) {
       if (node.value) continue
       const origin = defaults ? original.get(node.source) : undefined
@@ -1204,44 +1375,42 @@ export class History {
       let aliases: Token[] | undefined
       let divergent = false
       if (node.views) {
-        for (const view of node.views) {
+        for (const [source, view] of node.views) {
           const wrapper = identity(observed)
           const prior = wrapper.get(table)
           if (prior?.value && !prior.mirrored) break
-          if (this.ours.has(view.source)) {
-            candidate = view.source
+          if (this.ours.has(source)) {
+            candidate = source
             break
           }
-          if (!view.matches || view.children?.some((child) => !child.projection && child.value !== child.candidate)) {
+          // Children finish first. A previous divergence can shorten a
+          // child's forwarding chain even when its fields now match again.
+          if (
+            !view.matches ||
+            view.children?.some(({ child, target }) => child.value !== target && !child.views?.get(target)?.followed)
+          ) {
             divergent = true
             break
           }
+          view.followed = true
           ;(aliases ??= []).push(wrapper)
-          observed = view.source
+          observed = source
         }
-        if (!aliases) delete node.projection
       }
       const token = origin?.token ?? identity(observed, graph.length === 1)
       const entry = token.get(table)
       const edit = token.editable ? edits.get(observed) : undefined
       const related = edit ? unchangedSource(node, edit) : undefined
-      // An intermediate copy may have been handed over and edited in this
-      // system. Its observation, even a collected one, takes precedence.
-      const direct = entry?.value ? undefined : related
-      const immediate = direct?.get(table)
-      let shared = direct
-      let prior = immediate
-      if (direct && !prior?.value && edit?.ancestor) {
-        let candidate = edit.nearer?.get(table.key)
-        while (candidate && !candidate.token.get(table)?.value) candidate = candidate.earlier
-        shared = candidate?.token ?? edit.ancestor
-        prior = shared.get(table)
-      }
+      const shared = entry?.value
+        ? undefined
+        : related && edit?.earlier
+          ? nearest(edit, table, (memo ??= new Map()))
+          : related
+      const prior = shared?.get(table)
       const held = previous(token, entry)
       const before = shared ? previous(shared, prior) : held
-      const alternatives = table.alternatives
-      const alternative = alternatives?.get(shared ?? token)
-      const other = (alternative?.value as WeakRef<Snapshot> | undefined)?.deref()
+      const staged = pending?.get(shared ?? token)
+      const delayed = table.alternatives?.get(shared ?? token)?.value as Delayed | undefined
       // A definition built from a read already has a snapshot for this kernel. Its detached
       // data remains usable when the original is gone or belongs to another kernel.
       const source = origin?.source.deref()
@@ -1256,8 +1425,12 @@ export class History {
         // The projection may have stayed constant while the mirror moved. Require
         // exact key order here, before ordinary copying normalises integer keys.
         copy = matchesSnapshot(node, before, 'exact') ? before : materialize(node, undefined)
-      } else if (other && matchesSnapshot(node, other, 'copy')) copy = other
+      } else if (staged?.direct && matchesSnapshot(node, staged.direct, 'copy')) copy = staged.direct
+      else if (staged?.delayed && matchesSnapshot(node, staged.delayed, 'copy')) copy = staged.delayed
       else copy = materialize(node, before)
+      if (copy !== before && shared) copy = propose(family((pending ??= new Map()), shared), delayed, copy)
+      else if (copy !== before && (delayed || staged?.index))
+        copy = revision(family((pending ??= new Map()), token), delayed, copy)
       node.value = copy
       if (copy !== before) {
         this.ours.add(copy)
@@ -1270,28 +1443,19 @@ export class History {
       if (aliases)
         for (const wrapper of aliases) {
           const prior = wrapper.get(table)
-          if (prior?.value !== copy) put(table, wrapper, prior, copy, log, true)
+          if (prior?.value !== copy) record(table, wrapper, prior, copy, log, true)
         }
       // Starting a state never replaces a more recent observation with an old default.
-      if ((!defaults || !before) && (copy !== held || mirrored !== entry?.mirrored)) {
-        if (token.editable) this.recordEdit(table, token, entry, copy, log, mirrored)
-        else put(table, token, entry, copy, log, mirrored)
-      }
-      if (!shared && alternative?.value && !defaults) put(token, alternatives!, alternative, undefined, log)
-      // Seed a first observation once. On later handovers this copy has
-      // its own history and cannot rewind a newer observation of the source.
-      if (shared) {
-        if (direct && direct !== shared) this.recordEdit(table, direct, immediate, copy, log)
-        if (!prior?.value) {
-          if (shared.editable) this.recordEdit(table, shared, prior, copy, log)
-          else put(table, shared, prior, copy, log)
-        } else if (copy !== before && copy !== other) {
-          const index = (table.alternatives ??= new WeakMap())
-          put(shared, index, index.get(shared), new WeakRef(copy), log)
-        }
+      if (!defaults || !before) {
+        if (token.derived) {
+          const group = family((pending ??= new Map()), token)
+          group.direct = copy
+          group.mirrored = mirrored
+        } else if (copy !== held || mirrored !== entry?.mirrored) record(table, token, entry, copy, log, mirrored)
       }
       if (origin) put(node.source, table.defaults, table.defaults.get(node.source), copy, log)
     }
+    if (pending) publishFamilies(pending, table, log)
     if (undo?.length) {
       const next = { table, branched: true }
       turn(this.version, next, undo)

@@ -495,6 +495,16 @@ The weak control has a cost at each write and can make the engine retain many ta
 An earlier implementation with a weak reference per change hit V8's limit on distinct targets in one
 synchronous turn during differential testing. The selected cells need no weak reference per capture.
 
+## Retained direct copies
+
+The `history` command also passes one unchanged row through 100,000 direct drafts. Keep the original
+snapshot and the latest editable row. Collect after each 10,000 calls and record the ten heap deltas in
+bytes. Run once with only a final capture and once with a capture after every call. The last snapshot
+must still be the original. Look for growth across batches, since a single synchronous batch can keep
+weak targets alive until the next turn. Live intermediate copies and pinned branches can require longer
+paths. [The forced collection case](../../../checks/package/composed-history.test.mjs) keeps one live
+intermediate and checks that later observations still affect the correct history.
+
 ## Versions and delayed publication
 
 The `history` probe compares each branch to an independent model that copies the whole source index.

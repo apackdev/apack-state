@@ -268,7 +268,8 @@ comes from a projection or another kernel, the receiving system validates and co
 A matching wrapper and the view share that copy in either order, so an item added through one can
 be removed through the other by identity. The comparison reuses the fields observed during capture.
 A different nested view breaks forwarding for the parent too. A projection may display another
-binding's mirror. Each wrapper follows the next view only as long as it matches. If the inner
+binding's mirror. At each level a parent needs its child's exact projected target. A transparent
+wrapper can follow several such levels in either field order. If the inner
 wrapper changes, an outer wrapper that still matches follows that change. Once a wrapper supplies
 a different view, that system tracks the wrapper as an ordinary source, even if the two views later
 agree. A constant projection keeps its identity when only the displayed data changes. Direct sends,
@@ -795,10 +796,13 @@ Settled in it, each a claim in [claims.md](claims.md):
   scope closed, including refusal recognition and construction of the editable copy. A declared
   refusal keeps its meaning when the caller returns the original helper after discarding the
   copy. Only the draft body can use that scope again. A handler invocation owns its inspection
-  records even if a wrapper replaces or reuses `raise`. A nested system restores the outer
-  invocation on return or throw. Each standalone call starts with fresh observations.
-  When one handler calls another
-  directly, it gets a fresh ordinary change with the draft applied, including in `next.data`.
+  records even if a wrapper replaces or reuses `raise`. If one direct call returns a change
+  and a later draft opens a row from that change, returning the original reuses the row's
+  first observation. A nested system restores the outer invocation on return or throw.
+  Each standalone call starts with fresh observations. Only the currently executing handler
+  or its explicit draft body may use the scope. Check this before resolving a name, including
+  when a trap runs during result inspection or a spread evaluates a computed destination.
+  A direct call returns a fresh ordinary change with the draft applied, including in `next.data`.
   A changed row is a fresh plain object. For example, after `d.alias = { row: d.row }` and
   `d.row.n++`, both references point to the same editable row, even through a frozen container.
   Unchanged rows and their children keep the state's frozen identity. A write to one throws.
@@ -820,11 +824,22 @@ Settled in it, each a claim in [claims.md](claims.md):
   reachable. Editing the copy after a raise leaves the raised value intact. The copy has its own
   history and cannot overwrite a newer observation of the source. A failed capture advances neither.
   Passing an unchanged row through several direct calls before handing it over preserves its
-  original identity. If this system already observed an intermediate copy, its nearest observation
-  on the current branch takes precedence. A refused or aborted capture and a different system's
-  observations cannot break that link. The copies keep identity tokens without retaining prior
-  editable objects. Ordinary committed histories can discard older candidates. Replay keeps
-  alternatives for versions in which a nearer observation is absent.
+  original identity. The first successful handover selects the nearest intermediate this
+  system already observed on this branch, even if it observed that intermediate after the
+  last direct call. Editing a copy breaks its link to the source. A refused or aborted capture
+  and a different system's observations cannot break that link.
+  For example, make unchanged copies `x → a → b → c`, then send an edit of `a` and restore
+  its contents. Sending `[b, c]` or `[c, b]` now shares a new snapshot. Neither restores
+  the identity of `x`. All related values in a single handover consult the same incoming history.
+  A direct observation determines the source's next snapshot. Until then the runtime can
+  match any live delayed revision without choosing a winner among different revisions.
+  Each copy keeps its own successful observation. After the direct observation the source
+  cannot recover an earlier identity by restoring old fields.
+  The runtime keeps identity tokens, without retaining earlier editable objects. A long chain
+  periodically drops dead intermediates that no reachable history needs. A closer observation
+  can hide an older one permanently only if it applies on every branch of the relevant history.
+  The [independent model](../checks/differential/composed-history.test.mjs) compares identity in
+  both directions and checks field permutations, rollback, replay and independent systems.
   The kernel checks the change it actually receives. Calling a typed handler does not enable drafts
   in a raw handler.
   Only the change's own enumerable fields spread. An absent field leaves
@@ -1320,6 +1335,12 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   the cleanup error, a later abort, loss or unknown commit still reports the store failure
   without reporting the cleanup again. If `done` was absent or skipped, an answer or defect
   must reach its recipient before the host can drop the fallback report.
+  Each call owns its return check and cleanup failure. Calling another piece of work directly
+  with the same signal lets the caller handle its failure. Only the work the host launched can
+  register a fallback for that launch. The host checks a raw caller's actual return even if
+  an inner typed call already checked an object the caller later edits. Awaiting cleanup
+  preserves the return check. If a scheduler begins work after cancellation, a cleanup
+  registered on the already aborted signal runs immediately.
 - **`entered` is the contract's `setup`, at the door**: it runs as its state is entered, inside the move that enters
   it, on every entry, and what it gives is the change `setup` gives, which may be an edit of a draft. A change of the
   fields alone is made at once; a move is made once the move has entered everything, the outermost state's first, and

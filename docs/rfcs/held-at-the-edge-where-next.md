@@ -743,6 +743,23 @@ cause a miss. It can never make an earlier version current again.
   old default. Distinct systems can use the same definition independently.
 - An owned value read from the system and sent back keeps its identity. A different kernel copies it.
 
+#### Direct calls and copies
+
+The guarantee above concerns the identity of an observed source. A direct call to a typed handler also
+preserves a known relationship when it returns an editable copy of a row. This compatibility rule applies
+only to copies the door itself makes. A spread or an independently constructed equal row has its own identity.
+
+- Each handover checks the actual returned contents. On first submission an unchanged copy can
+  follow its source through several direct calls. Use the nearest observation on this branch at
+  handover, including observations made after the copy was built. A successful observation of the
+  copy then gives it its own history. An edit submitted on its own cannot rewind the source.
+- Related rows in the same graph use the same incoming history. Among those with the same origin,
+  matching versions share a snapshot in either field order. A direct observation determines the
+  source's next version. Until then, live delayed revisions can match a later submission.
+  Several conflicting revisions in one handover cannot pick a winner by traversal order.
+- A transparent view follows its actual target at each level, including nested projected children.
+  Once a view diverges, restoring its fields cannot undo that observation.
+
 The original outside object and the stored snapshot are different. Compare a value read back or use a domain
 identifier where one exists. A weak table keyed by the caller's object also misses. In apack, seven asks will
 read authority from their own trusted delivery and `RESET_APP` will become an ask. A plain event or an ask

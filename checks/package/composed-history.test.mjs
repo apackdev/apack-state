@@ -365,3 +365,51 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     })
   }
 }
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ' / compacting a long chain preserves every live observation and branch', async () => {
+    const base = { row: null }
+    let latest = { n: 1 }
+    const inner = assigning(base, () => latest)
+    const pass = () => {
+      latest = inner.on.GO({ type: 'GO' }, { data: base }).data.row
+    }
+    const left = new History(kernel)
+    const right = new History(kernel)
+    const first = left.take(latest)
+    const other = right.take(latest)
+    pass()
+    latest.n = 2
+    left.take(latest)
+    latest.n = 1
+    const restored = left.take(latest)
+    assert.notEqual(restored, first)
+    const branch = left.fork()
+    pass()
+    latest.n = 3
+    branch.take(latest)
+    latest.n = 1
+    const branchRow = branch.take(latest)
+    assert.notEqual(branchRow, restored)
+    pass()
+    const live = latest
+    pass()
+    const released = new WeakRef(latest)
+    v8.setFlagsFromString('--expose-gc')
+    const gc = vm.runInNewContext('gc')
+    for (let batch = 0; batch < 4; batch++) {
+      for (let i = 0; i < 200; i++) pass()
+      await turn()
+      gc()
+    }
+    assert.equal(released.deref(), undefined)
+    live.n = 4
+    right.take(live)
+    live.n = 1
+    const late = right.take(live)
+    assert.notEqual(late, other)
+    assert.equal(right.take(latest), late)
+    assert.equal(branch.take(latest), branchRow)
+    assert.equal(left.take(latest), restored)
+  })
+}

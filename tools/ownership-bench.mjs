@@ -573,6 +573,36 @@ const definitions = async (make, define) => {
   return { defined, keyLive, ...result, active, after, copyLive: !!copy.deref() }
 }
 
+// Keep just the most recent direct result. Between batches collect earlier
+// inputs, then extend again so the path can drop unreachable candidates.
+async function compositionHistory(make, state, observe) {
+  const data = { row: null }
+  const stage = state()({
+    data,
+    on: {
+      COPY: ({ row }) => ({
+        data(d) {
+          d.row = row
+        },
+      }),
+    },
+  })
+  const h = make()
+  let row = { n: 1 }
+  const first = h.take(row)
+  const start = await collect()
+  const retained = []
+  for (let batch = 0; batch < 10; batch++) {
+    for (let i = 0; i < 10000; i++) {
+      row = stage.on.COPY({ type: 'COPY', row }, { data }).data.row
+      if (observe) assert.equal(h.take(row), first)
+    }
+    retained.push((await collect()) - start)
+  }
+  assert.equal(h.take(row), first)
+  return { copies: 100000, observe, retained }
+}
+
 const history = async (build, kernel) => {
   const { seeded } = await build.read('package/random')
   const { History } = await build.read('contract/ownership')
@@ -582,6 +612,7 @@ const history = async (build, kernel) => {
   emit({ root, kernel, definitions: await definitions(make, define) })
   emit({ root, kernel, branches: 16_000, hits: branches(make, seeded) })
   for (const n of [100, 10_000, 100_000]) emit({ root, kernel, ...(await distance(make, n)) })
+  for (const observe of [false, true]) emit({ root, kernel, ...(await compositionHistory(make, build.state, observe)) })
   emit({ root, kernel, oldList: await oldList(make) })
   for (const fork of [false, true]) emit({ root, kernel, fork, ...(await newest(make, fork)) })
 }
