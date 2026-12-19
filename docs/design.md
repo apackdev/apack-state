@@ -263,7 +263,13 @@ Run the synchronous watcher cases in `vue-capture.test.mjs` when upgrading Vue.
 Both send methods resolve a registered mirror in constant time. For a proxy around a mirror the visible fields
 decide what is sent. A filtered or changed field stays filtered or changed. Only a matching prototype,
 key list in the same order, enumerability and resolved values allow reuse of the underlying snapshot.
-A transparent proxy and Vue's `readonly()` can follow the mirror as it changes. Once a wrapper supplies
+A transparent proxy and Vue's `readonly()` can follow the mirror as it changes. When the display
+comes from a projection or another kernel, the receiving system validates and copies it locally.
+A matching wrapper and the view share that copy in either order, so an item added through one can
+be removed through the other by identity. The comparison reuses the fields observed during capture.
+A different nested view breaks forwarding for the parent too. A projection may display another
+binding's mirror. Each wrapper follows the next view only as long as it matches. If the inner
+wrapper changes, an outer wrapper that still matches follows that change. Once a wrapper supplies
 a different view, that system tracks the wrapper as an ordinary source, even if the two views later
 agree. A constant projection keeps its identity when only the displayed data changes. Direct sends,
 bound sends, ask arguments, progress, work results and handler results use the same lookup and history.

@@ -5,6 +5,8 @@ import {
   capturePrototype,
   captureMirrors,
   mirrorField,
+  forwardedView,
+  projectedKeys,
   mirrors,
   resumeMirrors,
   type MirrorFields,
@@ -109,6 +111,12 @@ export function check(value: object): void {
   if (failure) throw failure
 }
 
+interface Projection {
+  source: object
+  matches: boolean
+  children?: Sample[]
+}
+
 // An observation holds only descriptors already visited, in order. Children precede parents in a completed walk.
 export class Sample {
   readonly source: object
@@ -118,6 +126,8 @@ export class Sample {
   count = 0
   hidden: Set<number> | undefined = undefined
   declare candidate?: object
+  declare projection?: object
+  declare views?: Projection[]
   declare unchanged?: symbol
   declare record?: Header
   declare parentMirror?: boolean
@@ -205,12 +215,86 @@ export class Sample {
   }
   finish(root: string, open: readonly Sample[]): void {
     this.compact()
+    if (this.projection) this.views = projectedViews(this, this.projection)
     if (!this.invalidLength) return
     // It is the array itself that is malformed, regardless of which field was visited last.
     const reason =
       this.length < 0 ? 'has an invalid array length' : 'has an array length that does not cover its own indices'
     throw invalid(root, open.slice(0, -1), reason)
   }
+}
+
+// A provider can display another binding, possibly through a proxy. Collect
+// each link now, while descriptor observations are live. History decides how
+// far it still forwards only when this input reaches its place in the queue.
+function projectedViews(node: Sample, source: object): Projection[] {
+  const views: Projection[] = []
+  let seen: Set<object> | undefined
+  for (;;) {
+    const view: Projection = { source, matches: false }
+    views.push(view)
+    view.matches = matchesProjection(node, view)
+    if (!view.matches) break
+    const next = forwardedView(source)
+    if (!next) break
+    seen ??= new Set([node.source])
+    seen.add(source)
+    if (seen.has(next)) break
+    source = next
+  }
+  return views
+}
+
+// A wrapper over an external projection has no trusted snapshot yet. Compare
+// the validated sample to the projection while this capture owns its observations.
+// Never invoke a getter or open a field the wrapper did not expose.
+function matchesProjection(node: Sample, view: Projection): boolean {
+  const { source } = view
+  const store = mirrors.fields
+  if (!store || source === node.source) return false
+  const fields = store.bySource.get(source)
+  if (!fields) return false
+  let keys: Keys
+  try {
+    if (capturePrototype(source, true) !== node.prototype || !plainContainer(source, node.prototype)) return false
+    keys = projectedKeys(source)
+  } catch (error) {
+    // A filtered wrapper can be readable even if the underlying view is
+    // not. Keep the error for a direct occurrence of that view in this graph.
+    ;(store.unreadable ??= new WeakMap()).set(source, error)
+    return false
+  }
+  const original = node.originalKeys ?? node.keys
+  if (keys.length !== original.length) return false
+  let i = 0
+  for (let j = 0; j < keys.length; j++) {
+    const key = keys[j]!
+    if (original[j] !== key || !fields.has(key)) return false
+    const field = fields.get(key)
+    // Missing descriptors were compacted from node.keys, but a wrapper
+    // must not hide a present one or supply a field the projection lacks.
+    if (!field) {
+      if (node.keys[i] === key) return false
+      continue
+    }
+    if (node.keys[i] !== key || !('value' in field) || !!field.enumerable === !!node.hidden?.has(i)) return false
+    // A parent mirror exposes its child as a mirror too. The observation
+    // stores the child's resolved source and, when forwarded, its original.
+    const value = node.fields[i]
+    if (
+      !Object.is(field.value, value instanceof Sample ? value.source : value) &&
+      !(node.forwarded?.has(i) && node.forwarded.get(i) === field.value)
+    ) {
+      // A wrapper may itself wrap a child mirror. Its prior history can
+      // veto forwarding, so decide that edge when the child is resolved.
+      if (!(value instanceof Sample)) return false
+      const target = value.projection ?? value.candidate
+      if (!target || target !== field.value) return false
+      ;(view.children ??= []).push(value)
+    }
+    i++
+  }
+  return true
 }
 
 // Resolving a wrapper never lets an adapter declare an arbitrary object to be owned.
@@ -230,7 +314,10 @@ export function inspect(
   if (mirrors.fields?.bySource.has(value) || header?.observed?.bySource.has(value)) sample.parentMirror = true
   if (header?.fields) sample.saved = header.fields
   else if (header?.partial) sample.partial = header.partial
-  if (reader && !Array.isArray(found) && owned(reader).has(found.via)) sample.candidate = found.via
+  if (reader && !Array.isArray(found)) {
+    if (owned(reader).has(found.via)) sample.candidate = found.via
+    else sample.projection = found.via
+  }
   return sample
 }
 
@@ -1110,9 +1197,33 @@ export class History {
     for (const node of graph) {
       if (node.value) continue
       const origin = defaults ? original.get(node.source) : undefined
-      const token = origin?.token ?? identity(node.source, graph.length === 1)
+      // Forward only the matching prefix. A change in an inner proxy
+      // breaks its link to its source, while the outer view still follows it.
+      let observed = node.source
+      let candidate = node.candidate
+      let aliases: Token[] | undefined
+      let divergent = false
+      if (node.views) {
+        for (const view of node.views) {
+          const wrapper = identity(observed)
+          const prior = wrapper.get(table)
+          if (prior?.value && !prior.mirrored) break
+          if (this.ours.has(view.source)) {
+            candidate = view.source
+            break
+          }
+          if (!view.matches || view.children?.some((child) => !child.projection && child.value !== child.candidate)) {
+            divergent = true
+            break
+          }
+          ;(aliases ??= []).push(wrapper)
+          observed = view.source
+        }
+        if (!aliases) delete node.projection
+      }
+      const token = origin?.token ?? identity(observed, graph.length === 1)
       const entry = token.get(table)
-      const edit = token.editable ? edits.get(node.source) : undefined
+      const edit = token.editable ? edits.get(observed) : undefined
       const related = edit ? unchangedSource(node, edit) : undefined
       // An intermediate copy may have been handed over and edited in this
       // system. Its observation, even a collected one, takes precedence.
@@ -1136,12 +1247,11 @@ export class History {
       const source = origin?.source.deref()
       // Only a wrapper that has always forwarded its mirror can still follow
       // it. Losing the private descriptor must not erase a previous projection.
-      const candidate = node.candidate
       const following = !before || entry?.mirrored
-      const matches = !!candidate && following && matchesSnapshot(node, candidate, 'exact')
+      const match = candidate && following && matchesSnapshot(node, candidate, 'exact') ? candidate : undefined
       let copy: Snapshot
       if (source && this.ours.has(source)) copy = source
-      else if (matches) copy = candidate
+      else if (match) copy = match
       else if (entry?.mirrored && before) {
         // The projection may have stayed constant while the mirror moved. Require
         // exact key order here, before ordinary copying normalises integer keys.
@@ -1156,7 +1266,12 @@ export class History {
       // Only an observed mismatch breaks forwarding. A plain handler can return
       // the same fields without any binding metadata. A different live mirror
       // with those fields, on the other hand, proves a constant projection.
-      const mirrored = matches || (!candidate && copy === before && !!entry?.mirrored)
+      const mirrored = !!match || (!candidate && !divergent && copy === before && !!entry?.mirrored)
+      if (aliases)
+        for (const wrapper of aliases) {
+          const prior = wrapper.get(table)
+          if (prior?.value !== copy) put(table, wrapper, prior, copy, log, true)
+        }
       // Starting a state never replaces a more recent observation with an old default.
       if ((!defaults || !before) && (copy !== held || mirrored !== entry?.mirrored)) {
         if (token.editable) this.recordEdit(table, token, entry, copy, log, mirrored)

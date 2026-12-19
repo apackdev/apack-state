@@ -9,6 +9,8 @@ export interface MirrorFields {
   readonly bySource: WeakMap<object, Map<PropertyKey, PropertyDescriptor | undefined>>
   revisions?: WeakMap<object, Value>
   keys?: WeakMap<object, (string | symbol)[]>
+  views?: WeakMap<object, object>
+  unreadable?: WeakMap<object, unknown>
   wrappers?: WeakMap<object, Inspection>
   parents?: WeakMap<object, object | null>
   earlier?: MirrorFields[]
@@ -174,7 +176,12 @@ export function projectedKeys(source: object): (string | symbol)[] {
       if (keys) return keys
     }
   const view = projectedWrapper(source)
+  const before = mirrors.enumeration
   keys = view ? through(view, () => Reflect.ownKeys(source)) : Reflect.ownKeys(source)
+  if (before !== mirrors.enumeration) {
+    const via = rawOf(source, false)
+    if (via) (store.views ??= new WeakMap()).set(source, via)
+  }
   ;(store.keys ??= new WeakMap()).set(source, keys)
   return keys
 }
@@ -220,10 +227,13 @@ export function capturePrototype(source: object, inherit = false): object | null
   if (mirrors.fields === undefined) return Object.getPrototypeOf(source) as object | null
   const parent = inherit || mirrors.projections?.has(source) || mirrors.fields?.bySource.has(source)
   if (parent) {
+    const failed = mirrors.fields?.unreadable
+    if (failed?.has(source)) throw failed.get(source)
     const saved = mirrors.fields?.parents?.get(source)
     if (saved !== undefined) return saved
     if (mirrors.fields?.earlier)
       for (const earlier of mirrors.fields.earlier) {
+        if (earlier.unreadable?.has(source)) throw earlier.unreadable.get(source)
         const proto = earlier.parents?.get(source)
         if (proto !== undefined) {
           fieldsOf(source)
@@ -239,7 +249,7 @@ export function capturePrototype(source: object, inherit = false): object | null
       fieldsOf(source)
       ;(observations().wrappers ??= new WeakMap()).set(source, mirrors.probing)
     }
-    if (parent) {
+    if (parent || mirrors.probing) {
       fieldsOf(source)
       ;(observations().parents ??= new WeakMap()).set(source, proto)
     }
@@ -332,15 +342,23 @@ export function mirrorKeys(keys: (string | symbol)[]) {
   mirrors.enumeration++
   return keys
 }
+// The key list can be reused by a projection of a projection. Preserve
+// its forwarding target without probing the private descriptor again.
+export function forwardedView(source: object): object | undefined {
+  const fields = mirrors.fields
+  if (!fields) return
+  if (fields.keys?.has(source)) return fields.views?.get(source)
+  for (const prior of fields.earlier ?? []) if (prior.keys?.has(source)) return prior.views?.get(source)
+}
 export const directCapture: Adapter = {
   keys(value) {
+    if (mirrors.fields?.bySource.has(value) || (mirrors.fields && wrapper(value))) {
+      const keys = projectedKeys(value).slice()
+      const via = forwardedView(value)
+      return via ? { via, keys } : keys
+    }
     const before = mirrors.enumeration
-    const view = mirrors.fields && wrapper(value)
-    const keys = view
-      ? through(view, () => Reflect.ownKeys(value))
-      : mirrors.fields?.bySource.has(value)
-        ? projectedKeys(value).slice()
-        : Reflect.ownKeys(value)
+    const keys = Reflect.ownKeys(value)
     if (before === mirrors.enumeration) return keys
     const via = rawOf(value, false)
     return via ? { via, keys } : keys
