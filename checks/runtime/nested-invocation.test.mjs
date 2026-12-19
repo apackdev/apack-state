@@ -474,9 +474,9 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.deepEqual(sys.read(h).data.seen, ['restored'])
   })
 
-  test(name + ' / peer registration and the disposer of a followed view run outside the handler', async (t) => {
+  test(name + ' / peer registration, view updates and disposal run outside the handler', async (t) => {
     const sys = system(t)
-    let outer
+    let outer, publish
     const visited = []
     const other = system(t, {
       engine: {
@@ -489,22 +489,27 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           return kernel.read(...args)
         },
       },
-      views() {
+      views(_feature, _view, _args, rows) {
+        publish = rows
         return () => {
           visited.push('dispose')
           attempt(outer, 'dispose')
         }
       },
     })
-    const dispose = other.port.follow('remote', 'items', {}, () => {})
+    const dispose = other.port.follow('remote', 'items', {}, (rows) => {
+      visited.push(rows[0])
+      attempt(outer, 'rows')
+    })
     const h = caller(sys, (scope) => {
       outer = scope
       other.peer('remote', () => {})
+      publish(['rows'])
       dispose()
       outer = undefined
     })
     await sys.send(h, { type: 'RUN' })
-    assert.deepEqual(visited, ['read', 'dispose'])
+    assert.deepEqual(visited, ['read', 'rows', 'dispose'])
     assert.deepEqual(sys.read(h).data.seen, ['restored'])
   })
 }

@@ -802,10 +802,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   inspecting the input. Work, subscribers, cleanup and injected schedulers run outside that handler.
   Each direct call they make starts with fresh observations. The outer invocation resumes on return
   or throw. This also applies to a queued input on a busy system, late cleanup, callbacks kept
-  by a peer and the disposer of a followed view.
-  Only the currently executing handler or its explicit draft body may use the scope. Check this
-  before resolving a name, including
-  when a trap runs during result inspection or a spread evaluates a computed destination.
+  by a peer, and both the updates and the disposer of a followed view.
+  Only the currently executing handler or its explicit draft body may use the scope. Check this before
+  resolving a name, including when a trap runs during result inspection or a spread evaluates a
+  computed destination.
   A direct call returns a fresh ordinary change with the draft applied, including in `next.data`.
   A changed row is a fresh plain object. For example, after `d.alias = { row: d.row }` and
   `d.row.n++`, both references point to the same editable row, even through a frozen container.

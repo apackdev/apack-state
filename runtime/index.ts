@@ -977,7 +977,7 @@ export const runtime =
         return made.gone
       }),
       follow: outsideHandler((feature, view, args, rows) => {
-        if (options.views !== undefined) return outsideHandler(options.views(feature, view, args, rows))
+        if (options.views !== undefined) return outsideHandler(options.views(feature, view, args, outsideHandler(rows)))
         defect({ message: `${feature} ${view} was asked of a system that serves no view` })
         return () => {}
       }),
