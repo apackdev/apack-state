@@ -411,4 +411,100 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.deepEqual(visited, ['snapshot', 'target', 'peer'])
     assert.deepEqual(sys.read(h).data.seen, ['restored'])
   })
+
+  test(name + ' / late cleanup and retained peer callbacks stay outside the handler', async (t) => {
+    const sys = system(t)
+    const other = system(t)
+    const visited = []
+    let outer, report, complete, defer, finish
+    const visit = (key) => {
+      visited.push(key)
+      attempt(outer, key)
+    }
+    other.attach({
+      ask(_to, _name, _args, progress, done) {
+        report = progress
+        complete = done
+        return () => {}
+      },
+    })
+    const inner = other.start(
+      'inner',
+      state()({
+        answers: {
+          FIRST: {
+            work(_, ctx) {
+              defer = ctx.defer
+              return 1
+            },
+          },
+          GET: {
+            work(_, ctx) {
+              void ctx.ask({ peer: 'remote' }, 'GET', {}, () => visit('progress'))
+              return new Promise((resolve) => {
+                finish = resolve
+              })
+            },
+          },
+        },
+      }),
+    )
+    await other.ask(inner, 'FIRST')
+    const reply = other.ask(inner, 'GET')
+    const h = caller(sys, (scope) => {
+      outer = scope
+      defer(() => visit('cleanup'))
+      report([1])
+      complete(
+        new Proxy(
+          { ok: true, value: 1 },
+          {
+            get(target, key) {
+              if (key === 'then') visit('reply')
+              return Reflect.get(target, key)
+            },
+          },
+        ),
+      )
+    })
+    await sys.send(h, { type: 'RUN' })
+    finish(2)
+    await reply
+    assert.deepEqual(visited, ['cleanup', 'progress', 'reply'])
+    assert.deepEqual(sys.read(h).data.seen, ['restored'])
+  })
+
+  test(name + ' / peer registration and the disposer of a followed view run outside the handler', async (t) => {
+    const sys = system(t)
+    let outer
+    const visited = []
+    const other = system(t, {
+      engine: {
+        ...kernel,
+        read(...args) {
+          if (outer) {
+            visited.push('read')
+            attempt(outer, 'read')
+          }
+          return kernel.read(...args)
+        },
+      },
+      views() {
+        return () => {
+          visited.push('dispose')
+          attempt(outer, 'dispose')
+        }
+      },
+    })
+    const dispose = other.port.follow('remote', 'items', {}, () => {})
+    const h = caller(sys, (scope) => {
+      outer = scope
+      other.peer('remote', () => {})
+      dispose()
+      outer = undefined
+    })
+    await sys.send(h, { type: 'RUN' })
+    assert.deepEqual(visited, ['read', 'dispose'])
+    assert.deepEqual(sys.read(h).data.seen, ['restored'])
+  })
 }

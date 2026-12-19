@@ -1261,18 +1261,18 @@ export const host = (ports: Ports): Host => {
       let over = false
       let gone: (() => void) | undefined
       // What ends it a second time finds it ended: it is no longer among what is asked, and is resolved already
-      const end = (outcome: Outcome): void => {
+      const end = outsideHandler((outcome: Outcome): void => {
         over = true
         asked.delete(giveUp)
         resolve(outcome)
-      }
+      })
       // What the peer reports once the ask has ended is not heard, as its second answer is not
       const reported =
         progress === undefined
           ? undefined
-          : (updates: readonly unknown[]): void => {
+          : outsideHandler((updates: readonly unknown[]): void => {
               if (!over) progress(updates)
-            }
+            })
       const giveUp = (outcome: Outcome): void => {
         end(outcome)
         left = true

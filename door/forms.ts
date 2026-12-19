@@ -14,6 +14,7 @@ import {
   forStep,
   compositionKey,
   inspectingResult,
+  outsideHandler,
   runEdit,
   draftTable,
   type Composition,
@@ -426,7 +427,7 @@ const cleanups = (
   }
 
   return {
-    add: (fn) => {
+    add: outsideHandler((fn) => {
       if (typeof fn !== 'function') throw new TypeError('what is deferred is a function, to run as it is let go')
       const one = (): unknown => (fn as () => unknown)()
       // One added while cleanups are draining joins the active LIFO pass
@@ -489,7 +490,7 @@ const cleanups = (
         const at = list.indexOf(one)
         if (at >= 0) list.splice(at, 1)
       }
-    },
+    }),
     run,
     wait: () => pending,
   }

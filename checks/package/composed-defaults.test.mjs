@@ -5,7 +5,7 @@ import v8 from 'node:v8'
 import vm from 'node:vm'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
-import { state } from '../../package/index.ts'
+import { given, state } from '../../package/index.ts'
 import { runtime } from '../../runtime/index.ts'
 import { manualClock } from '../../package/testing.ts'
 
@@ -149,4 +149,33 @@ for (const [k, kernel] of Object.entries({ core, reference })) {
       for (const item of sys.read(doc).data.items) assert.equal(item, x)
     })
   }
+
+  test(k + ' / a missing field stops default observations in declaration order', async (t) => {
+    const errors = []
+    const sys = make(t, errors)
+    const x = { n: 1 }
+    const a = copy(x)
+    sys.start('bad', state()({ data: { req: given, a, b: {} } }))
+    assert.match(errors.join(' '), /without its field req/)
+    const h = sys.start('list', list([]))
+    x.n = 2
+    await sys.send(h, { type: 'INSPECT', item: x })
+    x.n = 1
+    await sys.send(h, { type: 'ADD', items: [a, x] })
+    const [one, two] = sys.read(h).data.items
+    assert.equal(one, two)
+  })
+
+  test(k + ' / a row stays frozen in a standalone call with another kernel’s scope', (t) => {
+    const errors = []
+    const sys = make(t, errors)
+    const other = runtime(kernel === core ? reference : core)({ clock: manualClock() })
+    t.after(() => other.close())
+    const foreign = other.read(other.start('foreign', state()({ data }))).data
+    const x = sys.read(sys.start('first', list([{ n: 1 }]))).data.items[0]
+    const a = base.on.COPY({ type: 'COPY', row: x }, { data: foreign, raise() {} }).data.row
+    const doc = sys.start('doc', list([a, x]))
+    assert.deepEqual(errors, [])
+    assert.equal(sys.read(doc).data.items[0], x)
+  })
 }

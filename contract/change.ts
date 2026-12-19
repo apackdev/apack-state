@@ -299,10 +299,10 @@ function editable(key: object, group: Drafts, { local, owned }: NonNullable<Comp
   const edit: EditReader = {
     header: (value) => group.header(value),
     save: (header) => rememberOriginal(key, header),
-    // Standalone callers can supply a plain scope alongside a row read
-    // from the kernel. It is still a frozen snapshot in either order.
+    // A standalone caller's scope can be plain or belong to a different
+    // kernel. A frozen row still keeps the identity of its actual owner.
     keep: (source) =>
-      (owned ? owned(source) : !!ownerOf(source)) || mirrorRaw.has(source) || outer(source) || copies.has(source),
+      !!owned?.(source) || mirrorRaw.has(source) || outer(source) || copies.has(source) || !!ownerOf(source),
     resolve: (value) => (outer(value) ? (group.targets.get(value)?.completed ?? value) : group.resolve(value)),
     untracked: (read) => read(),
   }

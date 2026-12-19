@@ -801,9 +801,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   first observation. A synchronous call into another system suspends the outer handler before
   inspecting the input. Work, subscribers, cleanup and injected schedulers run outside that handler.
   Each direct call they make starts with fresh observations. The outer invocation resumes on return
-  or throw. The same isolation applies when the host reads a queued input on a busy system.
-  Only the currently executing handler
-  or its explicit draft body may use the scope. Check this before resolving a name, including
+  or throw. This also applies to a queued input on a busy system, late cleanup, callbacks kept
+  by a peer and the disposer of a followed view.
+  Only the currently executing handler or its explicit draft body may use the scope. Check this
+  before resolving a name, including
   when a trap runs during result inspection or a spread evaluates a computed destination.
   A direct call returns a fresh ordinary change with the draft applied, including in `next.data`.
   A changed row is a fresh plain object. For example, after `d.alias = { row: d.row }` and
@@ -842,7 +843,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   This holds even when the system has seen several copies and has never seen the source directly.
   A definition records which editable copies still match at definition time. Changing or dropping
   a copy later leaves that decision intact. On entry the kernel resolves the defaults in use at
-  that level together. Putting a row in a separate field or changing field order preserves sharing.
+  that level together, stopping at the first missing required field. Putting a row in a separate
+  field or changing the order of the selected fields preserves sharing.
   An unchanged copy used as the first default can therefore match a later removal by source identity.
   The runtime keeps identity tokens, without retaining earlier editable objects. A long chain
   periodically drops dead intermediates that no reachable history needs. A closer observation

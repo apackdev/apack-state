@@ -1388,14 +1388,23 @@ export class History {
   // The kernels enter one field at a time. Resolve multiple cold roots
   // together so related rows see one incoming history, in either order.
   // Never descend into defaults replaced by explicit input or prior entry.
-  primeDefaults(names: readonly string[], data: Readonly<Record<string, unknown>> | undefined, give: Fields): void {
+  primeDefaults(
+    names: readonly string[],
+    data: Readonly<Record<string, unknown>> | undefined,
+    give: Fields,
+    required: symbol,
+  ): void {
     if (names.length < 2 || !data) return
     const table = current(this.version)
     let first: object | undefined
     let roots: object[] | undefined
     for (const key of names) {
-      const value = data[key]
-      if (typeof value !== 'object' || value === null || Object.prototype.propertyIsEnumerable.call(give, key)) continue
+      // The kernel refuses entry at the first missing field. No later
+      // default has been observed, even if other roots could share it.
+      const supplied = Object.prototype.propertyIsEnumerable.call(give, key)
+      const value = supplied ? give[key] : data[key]
+      if (value === required) break
+      if (supplied || typeof value !== 'object' || value === null) continue
       if (this.ours.has(value) || table.defaults.get(value)?.value) continue
       if (!first) first = value
       else (roots ??= [first]).push(value)

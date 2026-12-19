@@ -977,7 +977,7 @@ export const runtime =
         return made.gone
       }),
       follow: outsideHandler((feature, view, args, rows) => {
-        if (options.views !== undefined) return options.views(feature, view, args, rows)
+        if (options.views !== undefined) return outsideHandler(options.views(feature, view, args, rows))
         defect({ message: `${feature} ${view} was asked of a system that serves no view` })
         return () => {}
       }),
@@ -1038,7 +1038,7 @@ export const runtime =
           else attached.delete(other)
         }
       },
-      peer: (name: string, peer: Peer) => {
+      peer: outsideHandler((name: string, peer: Peer) => {
         if (peers.has(name)) throw new Error(`${name} is a peer already, and a name is one peer's`)
         if (running(name))
           throw new Error(`${name} is a state of this system, and a name is a state of it or a peer, not both`)
@@ -1046,7 +1046,7 @@ export const runtime =
         return () => {
           if (peers.get(name) === peer) peers.delete(name)
         }
-      },
+      }),
       idle: h.idle,
       settled: h.settled,
       close: (why) => h.close(why ?? 'the system was closed'),

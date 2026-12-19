@@ -1228,7 +1228,7 @@ const place = (
     const depth = defs.length
     defs.push(def)
     const names = fieldsOf(def)
-    if (depth > keep) w.history.primeDefaults(names, decl(def, 'data'), give)
+    if (depth > keep) w.history.primeDefaults(names, decl(def, 'data'), give, given)
     for (const field of names) {
       declared.add(field)
       if (depth > keep) touched.add(field)
@@ -1285,7 +1285,7 @@ const place = (
     const into = [...now.path, name as string]
     const fields: Fields = { ...now.data }
     const names = fieldsOf(def)
-    w.history.primeDefaults(names, decl(def, 'data'), give)
+    w.history.primeDefaults(names, decl(def, 'data'), give, given)
     for (const field of names) {
       declared.add(field)
       const value = lists(give, field) ? give[field] : w.history.defaults(must(decl(def, 'data'))[field])
