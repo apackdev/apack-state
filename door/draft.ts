@@ -38,17 +38,20 @@ const emptyLike = (of: object): Table => {
   return empty as unknown as Table
 }
 
+type Field = readonly [PropertyKey, unknown, boolean]
+
 /** The value of each own key of a plain value, or a throw for one read through a getter, which is no value. */
-const ownValues = (of: object): readonly (readonly [PropertyKey, unknown, boolean])[] =>
-  Reflect.ownKeys(of)
-    .filter((key) => !(Array.isArray(of) && key === 'length'))
-    .map((key) => {
-      const held = Reflect.getOwnPropertyDescriptor(of, key)
-      if (held === undefined || !('value' in held)) {
-        throw new TypeError(`a draft reads ${String(key)} through a getter, so it is no value to copy`)
-      }
-      return [key, held.value as unknown, held.enumerable === true] as const
-    })
+const ownValues = (of: object): readonly Field[] => {
+  const fields: Field[] = []
+  for (const key of Reflect.ownKeys(of)) {
+    if (key === 'length' && Array.isArray(of)) continue
+    const held = Reflect.getOwnPropertyDescriptor(of, key)
+    if (held === undefined || !('value' in held))
+      throw new TypeError(`a draft reads ${String(key)} through a getter, so it is no value to copy`)
+    fields.push([key, held.value as unknown, held.enumerable === true])
+  }
+  return fields
+}
 
 const put = (on: Table, key: PropertyKey, value: unknown, enumerable: boolean): void =>
   void Object.defineProperty(on, key, { value, writable: true, enumerable, configurable: true })
@@ -91,26 +94,41 @@ export const edited = (
   scopeKey?: object,
   compose?: Composition,
 ): Table => {
-  const rootOwn = ownValues(data)
+  const owned = ownerOf(data)
+  // Owned records are plain, frozen and getter-free. Spread can create
+  // the writable root shell in one go if it preserves every key.
+  let shell: Table | undefined
+  if (owned && Object.getPrototypeOf(data) === Object.prototype) {
+    const copy = { ...data } as Table
+    if (Reflect.ownKeys(copy).length === Reflect.ownKeys(data).length) shell = copy
+  }
+  const rootOwn = shell ? undefined : ownValues(data)
   const byProxy = new Map<object, DraftNode>()
   const mutatedNodes = new Set<DraftNode>()
   const changed: Table = {}
   const targets = registerDrafts(changed, scopeKey)
-  if (compose) compose.draft = { local: byProxy, owned: ownerOf(data) }
+  if (compose) compose.draft = { local: byProxy, owned }
 
   const materialize = (node: DraftNode): Table => {
     if (node.copy !== undefined) return node.copy
     const copy = node.shell
     if (Array.isArray(node.orig)) (copy as unknown as unknown[]).length = node.orig.length
-    for (const [key, value, enumerable] of ownValues(node.orig)) put(copy, key, value, enumerable)
+    if (copy !== shell) {
+      const initial = owned && !node.parent ? rootOwn! : ownValues(node.orig)
+      for (const [key, value, enumerable] of initial) put(copy, key, value, enumerable)
+    }
     node.copy = copy
     node.written = new Set()
     mutatedNodes.add(node)
     return copy
   }
 
-  const wrap = (orig: object, parent: DraftNode | undefined, keyInParent: PropertyKey | undefined): DraftNode => {
-    const shell = (Array.isArray(orig) ? [] : Object.create(Object.getPrototypeOf(orig) as object | null)) as Table
+  const wrap = (
+    orig: object,
+    parent: DraftNode | undefined,
+    keyInParent: PropertyKey | undefined,
+    shell: Table = (Array.isArray(orig) ? [] : Object.create(Object.getPrototypeOf(orig) as object | null)) as Table,
+  ): DraftNode => {
     const node: DraftNode = {
       orig,
       parent,
@@ -286,18 +304,38 @@ export const edited = (
     node.proxy = proxy
     byProxy.set(proxy, node)
     // A nested value may retain this proxy even when no edit touches it.
-    targets.set(proxy, orig)
+    targets.set(proxy, { value: orig })
     return node
   }
 
-  const rootNode = wrap(data, undefined, undefined)
+  const rootNode = wrap(data, undefined, undefined, shell)
   const gave = edit(rootNode.proxy)
   if (gave !== undefined) {
     throw new TypeError('a draft is changed in place, and what changes it gives nothing back: give the field instead')
   }
 
-  // Fast path: nothing was mutated at all -> zero copies allocated, zero walks
+  // No mutations means there is no draft graph to finish.
   if (mutatedNodes.size === 0) return changed
+
+  // A changed scalar on the root has no draft edges or aliases to settle.
+  // Keep the root target for references to the draft in an accompanying answer.
+  if (owned && byProxy.size === 1 && rootNode.copy && rootNode.written?.size === 1 && !Array.isArray(data)) {
+    const key = rootNode.written.values().next().value!
+    const field = Reflect.getOwnPropertyDescriptor(rootNode.copy, key)
+    if (typeof key === 'string' && field?.enumerable && 'value' in field) {
+      const value: unknown = field.value
+      if (
+        (value === null || (typeof value !== 'object' && typeof value !== 'function')) &&
+        Object.hasOwn(data, key) &&
+        !Object.is(value, (data as Table)[key])
+      ) {
+        targets.get(rootNode.proxy)!.value = rootNode.copy
+        put(changed, key, value, true)
+        if (compose) compose.scalar = changed
+        return changed
+      }
+    }
+  }
 
   // Step 1: Build the touched draft subgraph by walking attached parent pointers from every mutated node up to root.
   // Untouched subtrees of `data` are never opened or walked.
@@ -433,13 +471,13 @@ export const edited = (
     } else {
       outDraft.set(node, emptyLike(node.orig))
     }
-    targets.set(node.proxy, outDraft.get(node)!)
+    targets.get(node.proxy)!.value = outDraft.get(node)!
   }
 
   // Step 5: Populate each output once. A proxy from an enclosing edit may
   // still change, so substitute only this edit's own proxies here.
   const resolve = (value: unknown): unknown =>
-    typeof value === 'object' && value !== null && byProxy.has(value) ? targets.get(value)! : value
+    typeof value === 'object' && value !== null && byProxy.has(value) ? targets.get(value)!.value : value
   for (const [node, dst] of outDraft) {
     if (inPlace.has(node)) {
       if (node.dirtyChildren !== undefined) {
@@ -495,7 +533,7 @@ export const edited = (
 
   // Step 6: Extract top-level changed fields from `finalRoot`
   const finalRoot = outDraft.get(rootNode) ?? data
-  const before = new Map(rootOwn.map(([key, value]) => [key, value]))
+  const before = new Map((rootOwn ?? ownValues(data)).map(([key, value]) => [key, value]))
   for (const key of before.keys()) {
     if (!Object.hasOwn(finalRoot, key)) {
       throw new TypeError(`a draft removed ${String(key)}, and a field is never removed`)

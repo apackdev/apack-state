@@ -802,6 +802,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   replace. Even after an accessor they preserve the remaining fields without invoking the getter.
   Final capture validates the copy from scratch. A surviving getter or cycle fails capture before
   the change commits or any new work starts.
+  A draft that changes one existing scalar field on the root without opening a child has no
+  aliases to resolve in its patch. The door can copy that patch directly. A payload that
+  refers to the draft still gets its own resolved copy, and final capture checks both.
   Returning the original change reuses its inspection and the original draft result. A discarded
   copy cannot change that result. An unchanged copy can share the source snapshot through
   `raise`, `tell` and later sends, even after the source is collected if its snapshot is still

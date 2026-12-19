@@ -238,7 +238,7 @@ export function inspect(
 // field observations, but do not validate or freeze a caller's work in
 // progress. Every link is resolved before a finished node is handed to
 // the copy builder. Cycles remain repairable until the final handover.
-export type EditNode = Sample & { record: Header }
+export type EditNode = Sample & { record: Header; scalar: boolean }
 export interface EditReader extends Adapter {
   keep(source: object): boolean
   save(header: Header): void
@@ -264,6 +264,7 @@ export function observeEdit(source: object, edit: EditReader): EditNode[] {
       if (!Array.isArray(header.enumeration)) return
       const node = inspect(undefined, value, header.proto, edit, header) as EditNode
       node.record = header
+      node.scalar = node.prototype === Object.prototype
       open.push(node)
     } catch {
       // No plain copy can represent a throwing trap. Keep the offending
@@ -294,7 +295,9 @@ export function observeEdit(source: object, edit: EditReader): EditNode[] {
     if (!field) continue
     node.keys[node.count] = name
     const child: unknown = field.value
+    if (!field.configurable || !field.writable || !field.enumerable || typeof child === 'function') node.scalar = false
     if (child !== null && typeof child === 'object') {
+      node.scalar = false
       const next = node.resolve(child, field, edit)
       node.add(name, next, !!field.enumerable)
       enter(next)
@@ -372,16 +375,36 @@ export const own = <T extends Record<PropertyKey, Checked>>(reader: Reader, valu
   return Object.freeze(value) as Owned<T & Readonly<Fields>>
 }
 
+// Private metadata on a freshly constructed copy survives neither
+// spread nor wrapping. Only the token can outlive the copy, so a chain
+// of edits cannot keep the chain of previous origins alive.
+class Editable extends Container {
+  readonly #edit: Origin
+  constructor(copy: object, edit: Origin) {
+    super(copy)
+    this.#edit = edit
+  }
+  static of(copy: object): Origin | undefined {
+    return #edit in copy ? copy.#edit : undefined
+  }
+}
+
 // Single-object captures (often events and handler results) turn over rapidly.
 // Keep their insertions from repeatedly resizing a table full of long-lived rows.
 // The first encounter selects storage only. A later capture can put the same
 // source anywhere, so always look in both tables before allocating a token.
 class SourceIndex {
+  // Compatible installations share this pair of operations. Only the
+  // fresh plain copies made by the direct builder receive private fields.
+  readonly edits = {
+    get: Editable.of,
+    set: (copy: object, origin: Origin) => new Editable(copy, origin),
+  }
   private readonly single = new WeakMap<object, Token>()
   private readonly graph = new WeakMap<object, Token>()
 
   get(source: object): Token | undefined {
-    return this.single.get(source) ?? this.graph.get(source)
+    return Editable.of(source)?.token ?? this.single.get(source) ?? this.graph.get(source)
   }
 
   set(source: object, token: Token, single = false): void {
@@ -397,7 +420,7 @@ class SourceIndex {
 interface Sources {
   original: WeakMap<object, { token: Token; source: WeakRef<object> }>
   identities: SourceIndex
-  edits?: WeakMap<object, Origin>
+  edits?: { get(source: object): Origin | undefined; set(copy: object, origin: Origin): unknown }
 }
 const SOURCES = Symbol.for('@apackdev/state/sources/v1')
 const shared = globalThis as { [SOURCES]?: Sources }
@@ -406,7 +429,8 @@ const sources = (shared[SOURCES] ??= {
   identities: new SourceIndex(),
 } as Sources)
 const { original, identities } = sources
-const edits = (sources.edits ??= new WeakMap<object, Origin>())
+const edits = (sources.edits ??= identities.edits ?? new WeakMap<object, Origin>())
+
 export function remember(copy: object, value: object): void {
   original.set(copy, original.get(value) ?? { token: identity(value), source: new WeakRef(value) })
 }
@@ -539,6 +563,7 @@ function previous(token: Token, cell: Cell | undefined): Snapshot | undefined {
 }
 
 interface Origin {
+  token?: Token
   source: Token
   stamp: symbol
   prototype: object | null
@@ -647,29 +672,31 @@ const stamp = (token: Token): symbol => (token.stamp ??= Symbol())
 const fieldIdentity = (value: unknown): unknown =>
   typeof value === 'object' && value !== null ? stamp(identity(value)) : value
 
-export function rememberEdit(copy: object, node: Sample): void {
-  const token = identity(node.source)
-  // A proxy may have reported keys in an order a plain copy cannot have.
-  const keys = Reflect.ownKeys(copy)
-  let positions: Map<PropertyKey, number> | undefined
-  let hidden: Set<number> | undefined
-  const values = []
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i]!
-    if (node.keys[i] !== key) positions ??= new Map(node.keys.map((k, j) => [k, j]))
-    const index = positions ? positions.get(key)! : i
-    if (node.hidden?.has(index)) (hidden ??= new Set()).add(i)
-    values.push(fieldIdentity(node.fields[index]))
+export function rememberEdit(copy: object, node: EditNode): void {
+  // This object was just allocated by the builder. Its public identity
+  // and its link to the source are distinct.
+  const token: Token = new WeakMap()
+  token.editable = true
+  // An older installation may have provisioned two separate weak maps.
+  if (edits !== identities.edits) identities.set(copy, token)
+  const source = identity(node.source)
+  // A proxy may report keys in an order a plain copy cannot have.
+  // The walk is finished with its arrays. Keep scalar fields verbatim
+  // and replace all object references with stamps before retaining them.
+  const keys = node.keys.length <= 1 ? node.keys : Reflect.ownKeys(copy)
+  let values = node.fields
+  let hidden = node.hidden
+  if (keys.some((key, i) => key !== node.keys[i])) {
+    const positions = new Map(node.keys.map((key, i) => [key, i]))
+    hidden = undefined
+    values = keys.map((key, i) => {
+      const index = positions.get(key)!
+      if (node.hidden?.has(index)) (hidden ??= new Set()).add(i)
+      return node.fields[index]
+    })
   }
-  identity(copy).editable = true
-  edits.set(copy, {
-    source: token,
-    stamp: stamp(token),
-    prototype: node.prototype,
-    keys,
-    hidden,
-    values,
-  })
+  if (!node.scalar) for (let i = 0; i < values.length; i++) values[i] = fieldIdentity(values[i])
+  edits.set(copy, { token, source, stamp: stamp(source), prototype: node.prototype, keys, hidden, values })
 }
 
 // Compare only after a successful read of the entire graph. Children
