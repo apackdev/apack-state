@@ -836,6 +836,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   Each copy keeps its own successful observation. After the direct observation the source
   cannot recover an earlier identity by restoring old fields. Starting from a detached
   default can reuse a matching delayed version without adding one to an existing history.
+  This holds even when the system has seen several copies and has never seen the source directly.
+  A definition records which editable copies still match at definition time. Changing or dropping
+  a copy later leaves that decision intact. On entry the kernel resolves the defaults in use at
+  that level together. Putting a row in a separate field or changing field order preserves sharing.
+  An unchanged copy used as the first default can therefore match a later removal by source identity.
   The runtime keeps identity tokens, without retaining earlier editable objects. A long chain
   periodically drops dead intermediates that no reachable history needs. A closer observation
   can hide an older one permanently only if it applies on every branch of the relevant history.

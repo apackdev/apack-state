@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { setImmediate as turn } from 'node:timers/promises'
+import v8 from 'node:v8'
+import vm from 'node:vm'
+import { core } from '../../core/index.ts'
+import { reference } from '../../reference/index.ts'
+import { state } from '../../package/index.ts'
+import { runtime } from '../../runtime/index.ts'
+import { manualClock } from '../../package/testing.ts'
+
+const data = { row: null }
+const base = state()({
+  data,
+  on: {
+    COPY: ({ row }) => ({
+      data(d) {
+        d.row = row
+      },
+    }),
+  },
+})
+const copy = (row) => base.on.COPY({ type: 'COPY', row }, { data, raise() {} }).data.row
+const list = (items) =>
+  state()({
+    data: { items },
+    on: {
+      ADD: ({ items }) => ({ data: { items } }),
+      REMOVE: ({ item }, { data }) => ({ data: { items: data.items.filter((v) => v !== item) } }),
+      INSPECT() {},
+    },
+  })
+
+for (const [k, kernel] of Object.entries({ core, reference })) {
+  function make(t, defects) {
+    const sys = runtime(kernel)({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
+    t.after(() => sys.close())
+    return sys
+  }
+
+  for (const earlier of [false, true])
+    for (const start of [false, true]) {
+      test(k + ' / starting a default preserves delayed matches, prior=' + earlier + ' start=' + start, async (t) => {
+        const errors = []
+        const sys = make(t, errors)
+        const x = { n: 0 }
+        const passive = state()({ data: { x } })
+        const h = sys.start('list', list([]))
+        if (earlier) await sys.send(h, { type: 'INSPECT', item: x })
+        x.n = 1
+        const a = copy(x)
+        x.n = 2
+        const b = copy(x)
+        await sys.send(h, { type: 'ADD', items: [a, b] })
+        if (start) sys.start('passive', passive)
+        await sys.send(h, { type: 'REMOVE', item: x })
+        assert.deepEqual(errors, [])
+        assert.deepEqual(
+          sys.read(h).data.items.map((r) => r.n),
+          [1],
+        )
+      })
+    }
+
+  for (const first of ['copy', 'original']) {
+    test(k + ' / definition starts with ' + first, async (t) => {
+      const errors = []
+      const sys = make(t, errors)
+      const x = { n: 1 },
+        a = copy(x)
+      const h = sys.start('doc', list([first === 'copy' ? a : x]))
+      await sys.send(h, { type: 'REMOVE', item: first === 'copy' ? x : a })
+      assert.deepEqual(errors, [])
+      assert.deepEqual(sys.read(h).data.items, [])
+    })
+  }
+
+  test(k + ' / decide which fields were unchanged at definition time', (t) => {
+    const errors = []
+    const sys = make(t, errors)
+    const x = { rows: [{ n: 1 }, { n: 2 }] }
+    const a = copy(x)
+    const b = copy(a)
+    const c = copy(x)
+    c.rows[0].n = 3
+    const d = list([b, a, x, c])
+    a.rows[0].n = 4
+    c.rows[0].n = 1
+    const [second, first, original, edited] = sys.read(sys.start('doc', d)).data.items
+    assert.deepEqual(errors, [])
+    assert.equal(second, original)
+    assert.equal(first, original)
+    assert.equal(first.rows[0].n, 1)
+    assert.notEqual(edited, original)
+    assert.equal(edited.rows[0].n, 3)
+    assert.equal(edited.rows[1], original.rows[1])
+  })
+  test(k + ' / detached defaults keep identity after the source and editable copies are collected', async (t) => {
+    const errors = []
+    const sys = make(t, errors)
+    function definitions() {
+      const x = { row: { n: 1 } }
+      const a = copy(x)
+      const b = copy(a)
+      return { first: list([b]), second: list([x]), refs: [x, a, b].map((row) => new WeakRef(row)) }
+    }
+    const { first, second, refs } = definitions()
+    v8.setFlagsFromString('--expose-gc')
+    const gc = vm.runInNewContext('gc')
+    for (let i = 0; i < 5; i++) {
+      await turn()
+      gc()
+    }
+    for (const ref of refs) assert.equal(ref.deref(), undefined)
+    const one = sys.read(sys.start('first', first)).data.items[0]
+    const two = sys.read(sys.start('second', second)).data.items[0]
+    assert.deepEqual(errors, [])
+    assert.equal(one, two)
+  })
+
+  for (const first of [true, false]) {
+    test(k + ' / sibling fields share the same stale default, container first=' + first, async (t) => {
+      const errors = []
+      const sys = make(t, errors)
+      const x = { n: 1 }
+      const a = copy(x)
+      const b = copy(x)
+      const together = [a, b, x]
+      const doc = state()({ data: first ? { together, x, a, b } : { x, a, b, together } })
+      x.n = 9
+      const h = sys.start('list', list([]))
+      await sys.send(h, { type: 'ADD', items: [x] })
+      const current = sys.read(h).data.items[0]
+      const result = sys.read(sys.start('doc', doc)).data
+      assert.deepEqual(errors, [])
+      assert.equal(new Set([...result.together, result.a, result.b, result.x]).size, 1)
+      assert.equal(result.x.n, 1)
+      await sys.send(h, { type: 'ADD', items: [x] })
+      assert.equal(sys.read(h).data.items[0], current)
+    })
+
+    test(k + ' / a copy of an owned row follows its snapshot, copy first=' + first, (t) => {
+      const errors = []
+      const sys = make(t, errors)
+      const x = sys.read(sys.start('first', list([{ n: 1 }]))).data.items[0]
+      const a = copy(x)
+      const doc = sys.start('doc', list(first ? [a, x] : [x, a]))
+      assert.deepEqual(errors, [])
+      for (const item of sys.read(doc).data.items) assert.equal(item, x)
+    })
+  }
+}

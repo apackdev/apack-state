@@ -7,6 +7,7 @@ import {
   headerField,
   prototypeOf,
   observeEdit,
+  ownerOf,
   rememberEdit,
   type EditReader,
   type EditNode,
@@ -281,7 +282,10 @@ function editable(key: object, group: Drafts, { local, owned }: NonNullable<Comp
   const edit: EditReader = {
     header: (value) => group.header(value),
     save: (header) => rememberOriginal(key, header),
-    keep: (source) => !!owned?.(source) || mirrorRaw.has(source) || outer(source) || copies.has(source),
+    // Standalone callers can supply a plain scope alongside a row read
+    // from the kernel. It is still a frozen snapshot in either order.
+    keep: (source) =>
+      (owned ? owned(source) : !!ownerOf(source)) || mirrorRaw.has(source) || outer(source) || copies.has(source),
     resolve: (value) => (outer(value) ? (group.targets.get(value)?.completed ?? value) : group.resolve(value)),
     untracked: (read) => read(),
   }

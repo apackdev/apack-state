@@ -509,8 +509,14 @@ class SourceIndex {
 // it alive. The weak reference is needed only to recognise a live owned snapshot.
 // A definition can cross compatible installations. Share the weak origin links only.
 // The table used to dereference each token belongs to a single execution history.
+interface DefaultSource {
+  token: Token
+  source: WeakRef<object>
+  anchor?: object
+  lineage?: Lineage
+}
 interface Sources {
-  original: WeakMap<object, { token: Token; source: WeakRef<object>; anchor?: object }>
+  original: WeakMap<object, DefaultSource>
   identities: SourceIndex
   edits?: { get(source: object): Origin | undefined; set(copy: object, origin: Origin): unknown }
 }
@@ -524,8 +530,27 @@ const { original, identities } = sources
 const edits = (sources.edits ??= identities.edits ?? new WeakMap<object, Origin>())
 
 export function remember(copy: object, value: object): void {
-  const source = original.get(value) ?? { token: identity(value), source: new WeakRef(value) }
-  if (source.token.editable) source.anchor = anchor(source.token)
+  const prior = original.get(value)
+  const source: DefaultSource = prior ?? { token: identity(value), source: new WeakRef(value) }
+  if (!prior && source.token.editable) {
+    source.anchor = anchor(source.token)
+    const edit = edits.get(value)
+    if (edit) {
+      // The definition has finished this node and its children. Compare
+      // the detached fields now, without another read of any live source.
+      const node = new Sample(copy, Object.getPrototypeOf(copy), Reflect.ownKeys(copy))
+      for (const key of node.keys) {
+        const field = Object.getOwnPropertyDescriptor(copy, key)!
+        const child = original.get(field.value)
+        node.add(
+          key,
+          child ? stamp(child.lineage?.source ?? child.token) : fieldIdentity(field.value),
+          !!field.enumerable,
+        )
+      }
+      if (unchangedSource(node, edit)) source.lineage = lineage(edit)
+    }
+  }
   original.set(copy, source)
 }
 
@@ -909,12 +934,15 @@ function propose(group: Family, prior: Delayed | undefined, copy: Snapshot): Sna
   return found
 }
 
-function publishFamilies(groups: Map<Token, Family>, table: Entries, log: Undo[] | undefined): void {
+function publishFamilies(groups: Map<Token, Family>, table: Entries, log: Undo[] | undefined, defaults: boolean): void {
   for (const [token, group] of groups) {
     const prior = token.get(table)
     // Without a direct observation only an unambiguous version can seed
     // a first identity. Keep multiple revisions eligible for a later match.
     const alt = table.alternatives?.get(token)
+    // Related defaults can match one another in this graph. They can
+    // seed a new family but never choose or extend an existing history.
+    if (defaults && (prior?.value || alt?.value)) continue
     const copy = group.direct ?? (!prior?.value && !alt?.value ? group.delayed : undefined)
     if (copy && (copy !== previous(token, prior) || !!group.mirrored !== prior?.mirrored))
       record(table, token, prior, copy, log, group.mirrored)
@@ -1002,6 +1030,13 @@ function nearest(path: Lineage, table: Entries, memo: Map<Lineage, Token>): Toke
   }
 }
 
+function lineage(prior: Origin): Lineage {
+  const link: Lineage = { source: prior.source }
+  if (prior.earlier) link.earlier = prior.earlier
+  if (prior.anchor) link.anchor = prior.anchor
+  return link
+}
+
 export function rememberEdit(copy: object, node: EditNode): void {
   // This object was just allocated by the builder. Its public identity
   // and its link to the source are distinct.
@@ -1030,9 +1065,7 @@ export function rememberEdit(copy: object, node: EditNode): void {
   source.derived = true
   const prior = node.priorEdit
   if (prior) {
-    const link: Lineage = { source: prior.source }
-    if (prior.earlier) link.earlier = prior.earlier
-    if (prior.anchor) link.anchor = prior.anchor
+    const link = lineage(prior)
     source.owner ??= new WeakRef(node.source)
     origin.budget = (prior.budget ?? 64) - 1
     origin.earlier = origin.budget ? link : compactLineage(origin, link)
@@ -1352,6 +1385,24 @@ export class History {
     }
   }
 
+  // The kernels enter one field at a time. Resolve multiple cold roots
+  // together so related rows see one incoming history, in either order.
+  // Never descend into defaults replaced by explicit input or prior entry.
+  primeDefaults(names: readonly string[], data: Readonly<Record<string, unknown>> | undefined, give: Fields): void {
+    if (names.length < 2 || !data) return
+    const table = current(this.version)
+    let first: object | undefined
+    let roots: object[] | undefined
+    for (const key of names) {
+      const value = data[key]
+      if (typeof value !== 'object' || value === null || Object.prototype.propertyIsEnumerable.call(give, key)) continue
+      if (this.ours.has(value) || table.defaults.get(value)?.value) continue
+      if (!first) first = value
+      else (roots ??= [first]).push(value)
+    }
+    if (roots) this.defaults(roots)
+  }
+
   defaults<T>(data: T): T & Checked
   defaults<T>(data: T): T {
     if (typeof data !== 'object' || data === null || this.ours.has(data)) return data
@@ -1404,12 +1455,13 @@ export class History {
       }
       const token = origin?.token ?? identity(observed, graph.length === 1)
       const entry = token.get(table)
-      const edit = token.editable ? edits.get(observed) : undefined
-      const related = edit ? unchangedSource(node, edit) : undefined
+      const edit = token.editable && !origin ? edits.get(observed) : undefined
+      const related = edit ? unchangedSource(node, edit) : origin?.lineage?.source
+      const path = edit ?? origin?.lineage
       const shared = entry?.value
         ? undefined
-        : related && edit?.earlier
-          ? nearest(edit, table, (memo ??= new Map()))
+        : related && path?.earlier
+          ? nearest(path, table, (memo ??= new Map()))
           : related
       const prior = shared?.get(table)
       const held = previous(token, entry)
@@ -1450,17 +1502,15 @@ export class History {
           const prior = wrapper.get(table)
           if (prior?.value !== copy) record(table, wrapper, prior, copy, log, true)
         }
-      // Starting a state never replaces a more recent observation with an old default.
-      if (!defaults || !before) {
-        if (token.derived) {
-          const group = family((pending ??= new Map()), token)
-          group.direct = copy
-          group.mirrored = mirrored
-        } else if (copy !== held || mirrored !== entry?.mirrored) record(table, token, entry, copy, log, mirrored)
-      }
+      if (token.derived) {
+        const group = family((pending ??= new Map()), token)
+        group.direct = copy
+        group.mirrored = mirrored
+      } else if ((!defaults || !entry?.value) && (copy !== held || mirrored !== entry?.mirrored))
+        record(table, token, entry, copy, log, mirrored)
       if (origin) put(node.source, table.defaults, table.defaults.get(node.source), copy, log)
     }
-    if (pending) publishFamilies(pending, table, log)
+    if (pending) publishFamilies(pending, table, log, defaults)
     if (undo?.length) {
       const next = { table, branched: true }
       turn(this.version, next, undo)

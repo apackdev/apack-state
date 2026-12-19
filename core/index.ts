@@ -1071,6 +1071,7 @@ const place = (w: Working, r: Running, root: Node, keep: number, target: readonl
   const add = (node: Node): void => {
     const depth = nodes.length
     nodes.push(node)
+    if (depth > keep) w.history.primeDefaults(node.fields, node.defaults, give)
     for (const field of node.fields) {
       if (depth > keep) touched.add(field)
       const value = lists(give, field)
@@ -1137,6 +1138,7 @@ const place = (w: Working, r: Running, root: Node, keep: number, target: readonl
       throw new Refused(`${whereOf(r.ref, node)} starts in ${String(name)}, which is not one of its states`)
     node = child
     const fields: Fields = { ...now.data }
+    w.history.primeDefaults(node.fields, node.defaults, give)
     for (const field of node.fields) {
       const value = lists(give, field) ? give[field] : w.history.defaults(node.defaults[field])
       if (value === given) throw new Refused(`${whereOf(r.ref, node)} is entered without its field ${field}`)

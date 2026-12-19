@@ -790,7 +790,6 @@ function detach<D extends Def>(def: D): D {
       throw new TypeError(location() + ' is not plain data (' + kindOf(value, proto, diagnosticField) + ')')
     const copy = array ? [] : Object.create(proto)
     copies.set(value, copy)
-    remember(copy, value)
     let keys: PropertyKey[]
     try {
       keys = Reflect.ownKeys(value)
@@ -824,6 +823,7 @@ function detach<D extends Def>(def: D): D {
       }
       if (frame.position === 'data') {
         activeData.delete(frame.value)
+        remember(frame.copy, frame.value)
         Object.freeze(frame.copy)
       } else frame.finished = true
       continue
@@ -855,6 +855,7 @@ function detach<D extends Def>(def: D): D {
   }
   for (const frame of declarations.values()) {
     if (frame.array) {
+      remember(frame.copy, frame.value)
       Object.freeze(frame.copy)
       continue
     }
@@ -863,6 +864,7 @@ function detach<D extends Def>(def: D): D {
       if (held?.enumerable && typeof key === 'string')
         Object.defineProperty(frame.copy, key, { value: copies.get(held.value) ?? held.value, enumerable: true })
     }
+    remember(frame.copy, frame.value)
     Object.freeze(frame.copy)
   }
   return result

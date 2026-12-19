@@ -757,6 +757,10 @@ only to copies the door itself makes. A spread or an independently constructed e
   matching versions share a snapshot in either field order. A direct observation determines the
   source's next version. Until then, live delayed revisions can match a later submission.
   Several conflicting revisions in one handover cannot pick a winner by traversal order.
+- A definition records the relationship of each unchanged copy when it detaches the data.
+  Entry considers the selected fields of a state together. A default may establish the first
+  identity for a source or match a live revision. It cannot choose between, add to or erase
+  earlier revisions, even if the system has only seen the source through copies.
 - A transparent view follows its actual target at each level, including nested projected children.
   Once a view diverges, restoring its fields cannot undo that observation.
 

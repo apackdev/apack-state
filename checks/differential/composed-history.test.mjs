@@ -294,3 +294,53 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     })
   }
 }
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  for (const mode of ['fork', 'abort', 'same']) {
+    test(name + ' / an older default cannot choose or extend a set of delayed revisions, ' + mode, () => {
+      for (const prior of [false, true])
+        for (const reverse of [false, true])
+          for (const n of [0, 1, 2, 3]) {
+            const h = new History(kernel)
+            const x = { n: 0 }
+            const old = prior && h.take(x)
+            x.n = 1
+            const a = copy(x)
+            x.n = 2
+            const b = copy(x)
+            const pair = reverse ? [...h.take([b, a])].reverse() : h.take([a, b])
+            x.n = n
+            const sibling = copy(x)
+            const fields = reverse ? [x, sibling, copy(x)] : [sibling, copy(x), x]
+            const target = mode === 'fork' ? h.fork() : h
+            if (mode === 'abort') target.begin()
+            const defaults = target.defaults(state()({ data: { fields } }).data.fields)
+            if (mode === 'abort') target.finish(false)
+            assert.equal(new Set(defaults).size, 1)
+            if (n === 1 || n === 2) assert.equal(defaults[0], pair[n - 1])
+            if (n === 0 && old) assert.equal(defaults[0], old)
+            for (const wanted of [1, 2]) {
+              x.n = wanted
+              assert.equal(h.fork().take(x), pair[wanted - 1])
+            }
+            x.n = n
+            if (n === 3) assert.notEqual(h.take(x), defaults[0])
+            if (mode === 'same') {
+              x.n = 9
+              h.take(x)
+              assert.equal(h.take(sibling), defaults[0])
+            }
+          }
+    })
+  }
+}
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ' / declaration aliases keep their identity when reused as defaults', () => {
+    const h = new History(kernel)
+    const names = ['SAVE']
+    const declaration = state()({ postpones: names })
+    const doc = state()({ data: { names: declaration.postpones } })
+    assert.equal(h.take(names), h.defaults(doc.data.names))
+  })
+}

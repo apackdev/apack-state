@@ -1227,7 +1227,9 @@ const place = (
   const add = (def: Def): void => {
     const depth = defs.length
     defs.push(def)
-    for (const field of fieldsOf(def)) {
+    const names = fieldsOf(def)
+    if (depth > keep) w.history.primeDefaults(names, decl(def, 'data'), give)
+    for (const field of names) {
       declared.add(field)
       if (depth > keep) touched.add(field)
       const value = lists(give, field)
@@ -1282,7 +1284,9 @@ const place = (
     def = child
     const into = [...now.path, name as string]
     const fields: Fields = { ...now.data }
-    for (const field of fieldsOf(def)) {
+    const names = fieldsOf(def)
+    w.history.primeDefaults(names, decl(def, 'data'), give)
+    for (const field of names) {
       declared.add(field)
       const value = lists(give, field) ? give[field] : w.history.defaults(must(decl(def, 'data'))[field])
       if (value === given) throw new Refused(`${whereOf(r.ref, into)} is entered without its field ${field}`)
