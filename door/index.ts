@@ -23,7 +23,7 @@ import {
   type WorkFailure,
   type WorkScope,
 } from '../contract/index.ts'
-import { inspecting, decorate, compositionKey, standalone } from '../contract/change.ts'
+import { executing, decorate, compositionKey, standalone } from '../contract/change.ts'
 import { refusedName } from '../contract/result.ts'
 import { workEntry, wrapWork } from '../contract/work.ts'
 import { askLoad, deferring, forms } from './forms.ts'
@@ -2681,6 +2681,11 @@ const whom = (
   return (typeof started?.value === 'string' ? started.value : to) as never
 }
 
+// Check before the adapter opens a target or invokes the net resolver.
+const requireScope = (invocation: object): void => {
+  if (!executing(invocation)) throw new Error('a scope was used after the handler it was given to had returned')
+}
+
 /**
  * Compiles a definition in a single pass for the kernel: wraps `child`/`tell`/`read`/`forward` and work's `ask`
  * (resolving names once in a net, `door.resolved-once`), and adapts key-first `call`/`arm` arguments when any call
@@ -2718,7 +2723,6 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
       // A name that is refused has failed the handler, whether or not the handler caught it
       let refused: { readonly error: unknown } | undefined
       const named = (name: string): string => {
-        if (inspecting(invocation)) throw new Error('a scope was used after the handler it was given to had returned')
         try {
           return resolving(name)
         } catch (error) {
@@ -2729,15 +2733,23 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
       }
       const adapted: Record<string, unknown> = {
         ...scope,
-        tell: (to: string | Peer | Pick<Started, 'started'>, event: AnyEvent) =>
-          scope.tell(whom(to, named, peers, net), event),
+        tell: (to: string | Peer | Pick<Started, 'started'>, event: AnyEvent) => {
+          requireScope(invocation)
+          return scope.tell(whom(to, named, peers, net), event)
+        },
         child: (name: string, key?: string) => Object.freeze({ started: scope.child(name, key) }),
         // Text read is an address, which no name is resolved to
-        read: (to: unknown) => scope.read(address(to)),
+        read: (to: unknown) => {
+          requireScope(invocation)
+          return scope.read(address(to))
+        },
         ...(scope.forward === undefined
           ? {}
           : {
-              forward: (to: unknown) => (scope.forward as AnswerScopePlain['forward'])(whom(to, named, peers, net)),
+              forward: (to: unknown) => {
+                requireScope(invocation)
+                return (scope.forward as AnswerScopePlain['forward'])(whom(to, named, peers, net))
+              },
             }),
         ...(adaptKinds
           ? {

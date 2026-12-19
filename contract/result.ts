@@ -16,6 +16,7 @@ import {
   inspectingResult,
   finalChange,
   rememberOriginal,
+  runEdit,
   unpack,
   type Change,
   type Composition,
@@ -174,13 +175,11 @@ export function composedResult(
   settle: (next: unknown, parent: object, direct: Composition) => Change,
 ): unknown {
   if (typeof raw !== 'object' || raw === null) return raw
-  const tagged = inspectingResult(key, () => {
-    // A plain payload can still be edited by the caller. Do not open it
-    // until capture. Only helpers have a change to finish before returning.
-    if (!(ANSWERED in raw) && (field !== 'prepared' || !(PREPARED in raw))) return
-    return inspect(undefined, raw, field, undefined, undefined, draftsOf(key))
-  })
-  if (!tagged?.control) return raw
+  // A plain payload can still be edited by the caller. Do not open it
+  // until capture. Only helpers have a change to finish before returning.
+  if (!(ANSWERED in raw) && (field !== 'prepared' || !(PREPARED in raw))) return raw
+  const tagged = inspect(undefined, raw, field, undefined, undefined, draftsOf(key))
+  if (!tagged.control) return raw
   // A caller can spread or rebuild the helper, losing the copy's identity.
   // If its original occurs inside the new payload, reuse the fields just read.
   if (key && tagged.adapter?.result) rememberOriginal(key, tagged.adapter.result)
@@ -194,18 +193,16 @@ export function composedResult(
   const finish = (payload: unknown) => {
     const copy = direct.copy
     if (!copy || typeof payload !== 'object' || payload === null) return payload
-    return inspectingResult(key, () => {
-      const completed = copy(payload)
-      const drafts = draftsOf(key)
-      const header = drafts?.header?.(payload)
-      if (header?.unreadable) return completed
-      const refusal = isBuiltRefusal(payload)
-        ? payload
-        : header && markedRefusal(header, original?.envelope, control, drafts)
-      if (header?.inherited) rememberOriginal(key, header)
-      if (!refusal || refusal === 'cycle') return completed
-      return refusalCopy(refusal, header, copy)
-    })
+    const completed = copy(payload)
+    const drafts = draftsOf(key)
+    const header = drafts?.header?.(payload)
+    if (header?.unreadable) return completed
+    const refusal = isBuiltRefusal(payload)
+      ? payload
+      : header && markedRefusal(header, original?.envelope, control, drafts)
+    if (header?.inherited) rememberOriginal(key, header)
+    if (!refusal || refusal === 'cycle') return completed
+    return refusalCopy(refusal, header, copy)
   }
   const copy = isAnswered(value) ? answered(finish(value.answer), next) : prepared(finish(value.input), next)
   // The helper is fresh, but its payload and change still descend from
@@ -240,13 +237,7 @@ export function unitError(thrown: unknown): unknown {
   return typeof thrown === 'object' && thrown !== null ? (rollingBack.get(thrown)?.error ?? thrown) : thrown
 }
 
-export function resultOf(
-  history: History,
-  key: object,
-  run: () => unknown,
-  field: 'answer' | 'prepared',
-  active: (live: boolean) => void,
-): Result {
+export function resultOf(history: History, key: object, run: () => unknown, field: 'answer' | 'prepared'): Result {
   const call: Pending = {}
   edits.set(key, call)
   let raw: unknown
@@ -256,8 +247,17 @@ export function resultOf(
     throw rollbackThrown(key, error)
   } finally {
     edits.delete(key)
-    active(false)
   }
+  return inspectingResult(() => settleResult(history, key, raw, field, call))
+}
+
+function settleResult(
+  history: History,
+  key: object,
+  raw: unknown,
+  field: 'answer' | 'prepared',
+  call: Pending,
+): Result {
   const observed = typeof raw === 'object' && raw !== null ? call.controls?.get(raw) : undefined
   const result: Result =
     observed && (field === 'prepared' || !isPrepared(observed.value))
@@ -271,15 +271,13 @@ export function resultOf(
     if (call.settle) {
       const next = call.settle(change, (edit) => {
         edits.set(key, call)
-        active(true)
         let changed: unknown
         try {
-          changed = edit()
+          changed = runEdit(key, edit)
         } catch (error) {
           call.refused ??= { error }
         } finally {
           edits.delete(key)
-          active(false)
         }
         if (call.refused) throw rollbackThrown(key, call.refused.error)
         return changed

@@ -45,18 +45,56 @@ export function decorate<T extends object>(fn: T, wrap: (fn: T) => T): T {
   return entry ? handler(direct, wrap(entry.step as T), entry.position) : direct
 }
 
-// A wrapper may replace raise or reuse it across calls. The kernel saves
-// its original invocation key here before handing out the scope. Synchronous
-// direct calls share that invocation, even across installed copies. A nested
-// system pushes a separate key and restores the caller on return.
+// Only the handler or draft executing at the top of the stack has a live
+// scope. An empty slot during inspection keeps even a nested system from
+// falling back to its caller. Direct calls share the original key, even if
+// a wrapper replaces raise or calls through a second installation.
 const INVOCATIONS = Symbol.for('@apackdev/state/composition/v1')
-const invocations = globalThis as { [INVOCATIONS]?: object[] }
+const invocations = globalThis as { [INVOCATIONS]?: (object | undefined)[] }
 const calls = (invocations[INVOCATIONS] ??= [])
 export function beginComposition(key: object): void {
   calls.push(key)
 }
 export function compositionKey(): object | undefined {
   return calls[calls.length - 1]
+}
+
+// Older doors and kernels share this inspection signal. They can still
+// suspend an invocation while processing a directly composed change.
+const READING = Symbol.for('@apackdev/state/inspecting-change/v1')
+const scopes = globalThis as { [READING]?: object[] }
+const reading = (scopes[READING] ??= [])
+export const executing = (key: object): boolean => compositionKey() === key && !reading.includes(key)
+
+function suspendHandler(key: object): void {
+  calls[calls.length - 1] = undefined
+  reading.push(key)
+}
+function resumeHandler(key: object): void {
+  reading.pop()
+  calls[calls.length - 1] = key
+}
+
+// A direct call hands control back to the outer handler after processing
+// the entire result. Only the explicit edit within it can use the scope.
+export function inspectingResult<T>(read: () => T): T {
+  const key = compositionKey()
+  if (!key) return read()
+  suspendHandler(key)
+  try {
+    return read()
+  } finally {
+    resumeHandler(key)
+  }
+}
+
+export function runEdit(key: object, edit: () => unknown): unknown {
+  resumeHandler(key)
+  try {
+    return edit()
+  } finally {
+    suspendHandler(key)
+  }
 }
 
 // A standalone handler starts a fresh composition even if its caller passes
@@ -122,9 +160,17 @@ const PATCH = Symbol.for('@apackdev/state/draft-patch/v1')
 const tables = globalThis as { [PATCH]?: typeof Patch }
 const DraftPatch = (tables[PATCH] ??= Patch)
 
+function groupFor(key?: object): Drafts {
+  let group = key && drafts.get(key)
+  if (!group) {
+    group = new Drafts()
+    if (key) drafts.set(key, group)
+  }
+  return group
+}
+
 export function rememberOriginal(key: object, header: Header): void {
-  let group = drafts.get(key)
-  if (!group) drafts.set(key, (group = new Drafts()))
+  const group = groupFor(key)
   if (group.changes?.get(header.source) === null) return
   const saved = (group.originals ??= new WeakMap())
   saved.set(header.source, header)
@@ -132,11 +178,7 @@ export function rememberOriginal(key: object, header: Header): void {
 }
 
 export function registerDrafts(data: object, key?: object): WeakMap<object, Target> {
-  let group = key && drafts.get(key)
-  if (!group) {
-    group = new Drafts()
-    if (key) drafts.set(key, group)
-  }
+  const group = groupFor(key)
   new DraftPatch(data, group)
   return group.targets
 }
@@ -231,8 +273,9 @@ function editable(key: object, group: Drafts, { local, owned }: NonNullable<Comp
     resolve: (value) => (outer(value) ? (group.targets.get(value)?.completed ?? value) : group.resolve(value)),
     untracked: (read) => read(),
   }
+  // Older callers of the shared change class enter this copy with a live scope.
   return (root: unknown) =>
-    inspectingResult(key, () =>
+    inspectingResult(() =>
       captureMirrors(() => {
         if (typeof root !== 'object' || root === null) return root
         const source = edit.resolve(root)
@@ -384,30 +427,10 @@ export type Change = Inspected
 export const draftTable = (value: unknown): value is object =>
   typeof value === 'object' && value !== null && !!DraftPatch.of(value)
 
-// A typed handler may call and spread another handler. Suspend its own
-// scope only while inspecting the returned envelope, then let the explicit
-// draft run normally. A trap can run another system before it returns.
-const READING = Symbol.for('@apackdev/state/inspecting-change/v1')
-const scopes = globalThis as { [READING]?: object[] }
-const reading = (scopes[READING] ??= [])
-export const inspecting = (key: object): boolean => reading.includes(key)
-export function inspectingResult<T>(key: object, read: () => T): T {
-  reading.push(key)
-  try {
-    return read()
-  } finally {
-    reading.pop()
-  }
-}
-
-export function inspectChange(key: object, value: unknown, parent?: object): Change {
-  reading.push(key)
-  try {
-    const group = drafts.get(key)
-    return inspect(value, parent, group)
-  } finally {
-    reading.pop()
-  }
+// A direct call can cache the original before a later draft observes one
+// of its rows. Give that original the shared group from the first read.
+export function directChange(key: object, value: unknown, parent?: object): Change {
+  return inspect(value, parent, groupFor(key))
 }
 
 // Returning a scope or a different composed change can keep the group
@@ -424,8 +447,9 @@ export function endComposition(key: object): void {
 // Only the final return may reuse a completed edit. Direct calls still
 // produce independent copies, and raw handlers cannot return a draft.
 export function finalChange(key: object, value: unknown, typed: boolean, parent?: object): Change {
-  const entry = typeof value === 'object' && value !== null ? drafts.get(key)?.changes?.get(value) : undefined
-  if (!entry) return inspectChange(key, value, parent)
+  const group = drafts.get(key)
+  const entry = typeof value === 'object' && value !== null ? group?.changes?.get(value) : undefined
+  if (!entry) return inspect(value, parent, group)
   if (value === parent) throw invalid('next', [], 'holds itself, so it is not plain data')
   if (!typed && entry.draft) throw invalid('data', [], 'is not plain data (function)')
   return entry.change
@@ -435,7 +459,7 @@ export function finalChange(key: object, value: unknown, typed: boolean, parent?
 // that invocation's draft aliases without granting permission to run edits.
 export function composedChange<T>(key: object, next: T): T {
   if (typeof next !== 'object' || !next || Change.known(next) || !drafts.has(key)) return next
-  return finalChange(key, next, false) as T
+  return inspectingResult(() => finalChange(key, next, false)) as T
 }
 
 export function unpack(raw: unknown): Change {
@@ -514,5 +538,11 @@ function readChange(next: object, parent?: object, group?: Drafts): Change {
   }
   if (then && (!('value' in then) || typeof then.value === 'function')) throw new CaptureError(badChange)
   if ((data && !('value' in data)) || (at && !('value' in at) && !at.get)) throw new CaptureError(badChange)
+  // A spread can force the destination inside another handler. Guard it
+  // here even when an older installation supplied the shared Change class.
+  if (at?.get) {
+    const get = at.get
+    at = { ...at, get: () => inspectingResult(() => Reflect.apply(get, next, [])) }
+  }
   return new Change(header, at, data?.value, data?.enumerable, group)
 }

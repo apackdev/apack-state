@@ -13,10 +13,12 @@ import {
   handler,
   forStep,
   compositionKey,
+  inspectingResult,
+  runEdit,
   draftTable,
   type Composition,
   finalChange,
-  inspectChange,
+  directChange,
 } from '../contract/change.ts'
 import type { InvokeWork, WorkReturn } from '../contract/work.ts'
 import { edited } from './draft.ts'
@@ -213,13 +215,13 @@ const settleNext = (
   editing?: Editing | { parent?: object; direct: Composition },
 ) => {
   const composition = typeof editing === 'object' ? editing : undefined
-  const change = composition ? inspectChange(scopeKey, gave, composition.parent) : finalChange(scopeKey, gave, true)
+  const change = composition ? directChange(scopeKey, gave, composition.parent) : finalChange(scopeKey, gave, true)
   if (typeof change.data === 'function') {
     if (change.envelope.proto !== Object.prototype && change.envelope.proto !== null) return change
     const edit = change.data as (draft: unknown) => unknown
     change.data = edited(
       data,
-      typeof editing === 'function' ? (draft) => editing(() => edit(draft)) : edit,
+      (draft) => (typeof editing === 'function' ? editing(() => edit(draft)) : runEdit(scopeKey, () => edit(draft))),
       scopeKey,
       composition?.direct,
     )
@@ -229,7 +231,7 @@ const settleNext = (
   return change
 }
 
-type EditScope = { data: Data; raise: object }
+type EditScope = { data: Data }
 const answerStep = (fn: unknown, root: Def, field: 'answer' | 'prepared' = 'answer'): unknown => {
   if (typeof fn !== 'function') return fn
   const run = forStep(fn as Fn, field)
@@ -237,12 +239,15 @@ const answerStep = (fn: unknown, root: Def, field: 'answer' | 'prepared' = 'answ
     (value: unknown, scope: EditScope) => {
       const key = compositionKey()!
       const data = scope.data
-      return composedResult(key, (fn as Fn)(value, scope), field, (next, parent, direct) =>
-        settleNext(next, data, root, key, { parent, direct }),
+      const gave = (fn as Fn)(value, scope)
+      return inspectingResult(() =>
+        composedResult(key, gave, field, (next, parent, direct) =>
+          settleNext(next, data, root, key, { parent, direct }),
+        ),
       )
     },
     (value: unknown, scope: EditScope) => {
-      const key = scope.raise
+      const key = compositionKey()!
       const data = scope.data
       return withEdits(key, run(value, scope), (next, editing) => settleNext(next, data, root, key, editing) as Next)
     },
@@ -257,12 +262,14 @@ const step = (fn: unknown, at: number, root: Def): unknown => {
   const invoke = (given: unknown[], direct: boolean) => {
     const scope = given[at] as EditScope
     const data = scope.data
-    const key = direct ? compositionKey()! : scope.raise
+    const key = compositionKey()!
     const gave = (direct ? (fn as Fn) : run)(...given)
     if (typeof gave !== 'object' || gave === null) return gave
-    if (!direct) return settleNext(gave, data, root, key)
-    const composition: Composition = {}
-    return settleNext(gave, data, root, key, { direct: composition }).plain(key, composition)
+    return inspectingResult(() => {
+      if (!direct) return settleNext(gave, data, root, key)
+      const composition: Composition = {}
+      return settleNext(gave, data, root, key, { direct: composition }).plain(key, composition)
+    })
   }
   return handler(
     (...given: unknown[]) => invoke(given, true),
