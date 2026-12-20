@@ -751,9 +751,11 @@ only to copies the door itself makes. A spread or an independently constructed e
 
 - Each direct call and each independent return starts a new observation. Discarding an edit
   that copied a source at 1 cannot make a fresh answer of the source at 2 return 1. A retained
-  helper, its original change and any already inspected inherited controls finish the same
-  observation. Keep the one read of each field on that path, including failures. A second
-  explicit call gets its own reading even if the same change object is used.
+  helper and its original change finish the same observation. Keep one read of each control on
+  that path, including inherited fields and failures. A second explicit call, a new change with
+  the same prototype or an independently returned or thrown payload gets a fresh reading.
+  Validate edits to public copies at handover. A failed read belongs to the field that retained
+  it. A successful alias cannot hide that failure, and replacing the field permits repair.
 - Resolve a saved draft reference to its completed row at each handover. A handler can raise,
   tell, report or start a call with the row and then change it again. Each receiver keeps the
   contents at that call, with one snapshot for all aliases. Read a still-open draft as it stands.

@@ -160,7 +160,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     )
   })
 
-  check('a wrapped refusal reuses a prototype seen in another edit', async (sys, defects) => {
+  check('a wrapped refusal reads a prototype independently of another edit', async (sys, defects) => {
     const data = { n: 0, item: null }
     let reads = 0
     const link = new Proxy(Object.create(Error.prototype), {
@@ -195,14 +195,15 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       }),
     )
     const result = await sys.ask(h, 'GET')
-    assert.deepEqual([result.failure?.kind, sys.read(h).data.n, reads, defects], ['denied', 1, 1, []])
+    assert.deepEqual([result.failure?.kind, sys.read(h).data.n, reads, defects], ['denied', 1, 2, []])
   })
 
   for (const via of ['copy', 'original', 'rebuilt', 'inherited', 'bare', 'throw'])
     for (const shape of ['built', 'wrapped', 'missing data'])
-      check(`${shape} refusal is read once via ${via}`, async (sys, defects) => {
+      check(`${shape} refusal is read once per handover via ${via}`, async (sys, defects) => {
         const data = { n: 0 }
         const seen = []
+        let first = []
         const missing = shape === 'missing data'
         let reads = 0
         let original
@@ -246,6 +247,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
             answers: {
               GET(x, s) {
                 const copy = inner.answers.GET(x, s)
+                first = seen.splice(0)
                 if (via === 'original') return original
                 if (via === 'rebuilt') return answered(original.answer, copy.next)
                 if (via === 'inherited') {
@@ -264,9 +266,12 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         const failure = { kind: 'denied', message: 'no', ...(missing ? {} : { n: 7 }) }
         const n = via === 'bare' || via === 'throw' ? 0 : via === 'inherited' && !missing ? 7 : 1
         assert.deepEqual([result, sys.read(h).data.n, defects], [{ ok: false, failure }, n, []])
-        assert.equal(reads, missing ? 0 : 1)
+        const retained = via === 'copy' || via === 'original'
+        assert.equal(reads, missing ? 0 : retained ? 1 : 2)
         if (shape !== 'built') {
           const expected = ['Symbol(@apackdev/state/refusal)', 'data', 'kind', 'message', 'prototype']
+          assert.deepEqual(first.map(String).sort(), expected.sort())
+          if (retained) expected.length = 0
           if (via === 'inherited') expected.push('at', 'then')
           assert.deepEqual(seen.map(String).sort(), expected.sort())
         }
@@ -276,10 +281,11 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     for (const shape of ['built', 'wrapped', 'plain'])
       for (const fails of [false, true])
         check(
-          `the final draft observes its ${shape} payload through an ${via}, throws=${fails}`,
+          `the final draft observes its ${shape} payload independently of an ${via}, throws=${fails}`,
           async (sys, defects) => {
             const data = { n: 0, item: null }
             const seen = []
+            let first = []
             let answer
             const inner = state()({
               data,
@@ -299,12 +305,12 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
                         : new Proxy(raw, {
                             getPrototypeOf(target) {
                               seen.push('prototype')
-                              if (fails && seen.length === 1) throw Error('first read')
+                              if (fails && first.length === 0 && seen.length === 1) throw Error('first read')
                               return Reflect.getPrototypeOf(target)
                             },
                             getOwnPropertyDescriptor(target, key) {
                               const field = Reflect.getOwnPropertyDescriptor(target, key)
-                              if (key === 'kind' && seen.includes(key)) field.value = 'wrong'
+                              if (key === 'kind' && first.includes(key)) field.value = 'changed'
                               seen.push(key)
                               return field
                             },
@@ -313,6 +319,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
                       data(d) {
                         if (via === 'event') inner.on.SAVE({ type: 'SAVE' }, s)
                         else inner.answers.GET(x, s)
+                        first = seen.splice(0)
                         d.n++
                       },
                     })
@@ -321,19 +328,21 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
               }),
             )
             const reply = await sys.ask(h, 'GET')
-            if (fails && shape !== 'built') {
-              assert.deepEqual(
-                [reply.failure?.kind, sys.read(h).data.n, defects.length, seen],
-                ['failed', 0, 1, ['prototype']],
-              )
-            } else {
-              const expected =
-                shape === 'plain'
-                  ? { ok: true, value: { kind: 'plain' } }
-                  : { ok: false, failure: { kind: 'denied', message: 'no', n: 7 } }
-              assert.deepEqual([reply, sys.read(h).data.n, defects], [expected, 1, []])
-              assert.equal(seen.length, new Set(seen).size)
+            const kind = shape === 'plain' ? 'plain' : 'denied'
+            const changed = !fails && (shape === 'plain' || (shape === 'wrapped' && via === 'answer'))
+            const latest = changed ? 'changed' : kind
+            const expected =
+              shape === 'plain'
+                ? { ok: true, value: { kind: latest } }
+                : { ok: false, failure: { kind: latest, message: 'no', n: 7 } }
+            assert.deepEqual([reply, sys.read(h).data.n, defects], [expected, 1, []])
+            if (shape !== 'built') {
+              assert.equal(first[0], 'prototype')
+              if (fails) assert.deepEqual(first, ['prototype'])
+              assert.equal(seen[0], 'prototype')
+              assert.ok(seen.includes('kind'))
             }
+            for (const pass of [first, seen]) assert.equal(pass.length, new Set(pass).size)
           },
         )
 
@@ -389,7 +398,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           }),
         )
         const reply = await sys.ask(h, 'GET')
-        if (via === 'event') {
+        if (via === 'event' || (via.endsWith('original') && action !== 'kept')) {
           // A discarded change and a newly created refusal are separate
           // handovers. The second observation succeeds independently.
           assert.deepEqual(
@@ -451,6 +460,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       check(`a refusal used as a change, then ${via}, wrapped=${wrapped}`, async (sys, defects) => {
         const data = { n: 0 }
         const seen = []
+        let earlier = []
         let refusal
         const inner = state()({
           data,
@@ -479,6 +489,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
                   : raw
                 if (via.startsWith('answer')) inner.answers.GET(x, s)
                 else inner.on.SAVE({ type: 'SAVE' }, s)
+                earlier = seen.splice(0)
                 if (via.endsWith('throw')) throw refusal
                 if (via.endsWith('bare')) return refusal
                 return answered(refusal, via === 'inherited' ? Object.create(refusal) : { data: { n: 1 } })
@@ -490,7 +501,10 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         const first = await sys.ask(h, 'GET')
         const n = via === 'kept' ? 1 : via === 'inherited' ? 7 : 0
         assert.deepEqual([first.failure, sys.read(h).data.n, defects], [{ kind: 'denied', message: 'no', n: 7 }, n, []])
-        assert.equal(seen.length, new Set(seen).size)
+        for (const pass of [earlier, seen]) {
+          if (wrapped) assert.ok(pass.includes('prototype'))
+          assert.equal(pass.length, new Set(pass).size)
+        }
         seen.length = 0
         refusal.data.n = 9
         const second = await sys.ask(h, 'AGAIN')

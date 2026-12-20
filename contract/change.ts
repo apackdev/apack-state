@@ -28,7 +28,7 @@ interface Entry {
   readonly position: Position
 }
 // Incompatible draft versions must compose through the public function.
-const HANDLERS = Symbol.for('@apackdev/state/step-handlers/v3')
+const HANDLERS = Symbol.for('@apackdev/state/step-handlers/v4')
 const handlers = globalThis as { [HANDLERS]?: WeakMap<object, Entry> }
 const entries = (handlers[HANDLERS] ??= new WeakMap<object, Entry>())
 
@@ -168,50 +168,36 @@ export function captureEmission<T>(history: History, key: object, value: T, root
 
 type Observations = WeakMap<object, Header>
 type LocalDrafts = ReadonlyMap<object, { readonly orig: object }>
-type Branch = Pick<Observations, 'get'>
-
-// A plain change can return a data table without opening it. When a later
-// edit opens one of its children, keep the first such reading for that table.
-// Index by child so another pending table neither replaces nor scans the
-// others. Only an actual walk of the retained table consults this index.
-class Deferred {
-  private order = 0
-  private readonly seen = new WeakMap<object, { order: number; header: Header }[]>()
-  start(): Branch {
-    const since = ++this.order
-    return { get: (source) => this.seen.get(source)?.find((entry) => entry.order >= since)?.header }
-  }
-  save(header: Header): void {
-    const entries = this.seen.get(header.source)
-    if (!entries) this.seen.set(header.source, [{ order: this.order, header }])
-    else if (entries[entries.length - 1]!.order < this.order) entries.push({ order: this.order, header })
-  }
+// A handler owns draft targets and may finish an explicit result later.
+// Only the selected result can supply previously inspected control fields.
+// A separate call, throw or bare return cannot discover them by looking
+// up a source object encountered in an earlier edit.
+interface Continuation {
+  control?: Header | undefined
+  envelope?: Header | undefined
 }
 
 class Drafts implements Adapter {
   readonly targets = new WeakMap<object, Target>()
   completed?: Completed
   refused?: { error: unknown } | undefined
-  // A control can be returned again, even under a different wrapper.
-  // Ordinary data belongs to the particular result that opened it.
-  originals?: Observations
-  inherited?: Observations
-  branches?: WeakMap<object, Branch>
-  pending?: Deferred
-  tables?: WeakMap<object, Branch>
-  activeControl?: Header | undefined
-  activeChange?: Header | undefined
-  payloads?: WeakMap<object, { source: object; fields: Observations }>
-  resumePayload(control: object): void {
-    const payload = this.payloads?.get(control)
-    if (payload) this.link(payload.source, payload.fields)
+  selected?: Continuation
+  // An original resumes its private graph. A public copy can carry only
+  // an uncopyable child, and only at the field that retained it.
+  branches?: WeakMap<object, Observations>
+  retained?: WeakMap<object, Map<PropertyKey, Header>>
+  resumed?: Observations
+  // Refusal data enters capture as a root. Follow only the descriptor
+  // already read on this refusal, without opening the control again.
+  resumePayload(control: Header): void {
+    const data: unknown = control.partial?.get('data')?.value
+    if (data === null || typeof data !== 'object') return
+    const fields = this.branches?.get(control.source)
+    if (fields?.has(data)) this.link(data, fields)
+    const edge = this.retained?.get(control.source)?.get('data')
+    if (edge?.source === data) (this.resumed ??= new WeakMap()).set(data, edge)
   }
-  defer(root: object): Branch {
-    const fields = (this.pending ??= new Deferred()).start()
-    ;(this.tables ??= new WeakMap()).set(root, fields)
-    return fields
-  }
-  link(root: object, fields: Branch): void {
+  link(root: object, fields: Observations): void {
     ;(this.branches ??= new WeakMap()).set(root, fields)
   }
   // A null entry identifies a public node that may still be edited.
@@ -221,23 +207,22 @@ class Drafts implements Adapter {
   // fields. Only fields already present in that patch can be discarded.
   moves?: WeakMap<object, { at: string; fields: Set<string> }>
   header(source: object): Header | undefined {
-    if (source === this.activeChange?.source) return this.activeChange
-    if (source === this.activeControl?.source) return this.activeControl
-    return this.branches?.get(source)?.get(source)
+    const selected = this.selected
+    if (selected?.envelope?.source === source) return selected.envelope
+    if (selected?.control?.source === source) return selected.control
+    return this.resumed?.get(source) ?? this.branches?.get(source)?.get(source)
   }
-  control(source: object): Header | undefined {
-    return this.originals?.get(source) ?? this.header(source)
-  }
-  prototype(source: object): Header | undefined {
-    return this.control(source) ?? this.inherited?.get(source)
-  }
-  resolve(value: object, from?: object): object {
+  resolve(value: object, from?: object, key?: PropertyKey): object {
     const target = this.targets.get(value)
     const resolved = target?.completed ?? target?.value ?? value
     // Continue only along edges of the original graph. The answer beside
     // this patch may be a fresh handover of a previously inspected source.
+    if (from && key !== undefined) {
+      const edge = this.retained?.get(from)?.get(key)
+      if (edge?.source === resolved) (this.resumed ??= new WeakMap()).set(resolved, edge)
+    }
     const fields = from && this.branches?.get(from)
-    if (fields && !this.branches!.has(resolved)) this.link(resolved, fields)
+    if (fields?.has(resolved) && !this.branches!.has(resolved)) this.link(resolved, fields)
     return resolved
   }
   untracked<T>(run: () => T): T {
@@ -246,7 +231,7 @@ class Drafts implements Adapter {
 }
 // Version these tables and Inspected together. Earlier installations
 // keep completed targets and patch metadata in separate weak maps.
-const DRAFTS = Symbol.for('@apackdev/state/drafts/v5')
+const DRAFTS = Symbol.for('@apackdev/state/drafts/v6')
 const shared = globalThis as { [DRAFTS]?: WeakMap<object, Drafts> }
 const drafts = (shared[DRAFTS] ??= new WeakMap<object, Drafts>())
 // Public data tables keep only the fact that a move may filter their
@@ -290,36 +275,22 @@ export function refuseChange(key: object, error: unknown): void {
   groupFor(key).refused ??= { error }
 }
 
-export function rememberOriginal(key: object, header: Header): void {
-  const group = groupFor(key)
-  if (group.changes?.get(header.source) === null) return
-  const saved = (group.originals ??= new WeakMap())
-  saved.set(header.source, header)
-  for (const [object, base] of header.inherited ?? []) saved.set(object, base)
+// Resume a result returned by a direct call, including a spread that kept
+// its patch. Copies get validated anew. An original finishes the exact
+// observation that produced it, including any unreadable fields.
+export function resumeResult(key: object, selected: Continuation, payload: unknown, fields?: Observations): void {
+  const group = drafts.get(key)
+  if (!group) return
+  group.selected = selected
+  if (fields && typeof payload === 'object' && payload !== null && fields.has(payload)) group.link(payload, fields)
 }
 
-// An answer, a refusal or a prepared input may be returned separately
-// from its change. Resume only when its original control is chosen.
-export function continueResult(key: object, source: unknown, fields?: Observations, control?: object): void {
+// An unreadable value cannot be copied. Keep the failed observation
+// on the door's own refusal, never on the external object.
+export function carryRefusal(key: object, control: object, source: unknown, fields?: Observations): void {
   const group = drafts.get(key)
-  if (!group || !fields || typeof source !== 'object' || source === null) return
-  if (control) (group.payloads ??= new WeakMap()).set(control, { source, fields })
-  else group.link(source, fields)
-}
-
-// The compound result already has its payload when its final draft starts.
-// If that edit opens the payload, the kernel must not open it a second time.
-export function deferPayload(key: object, value: unknown): void {
-  const group = drafts.get(key)
-  if (group && typeof value === 'object' && value !== null) group.link(value, group.defer(value))
-}
-
-export function resumeControls(key: object, control?: Header, envelope?: Header): void {
-  const group = drafts.get(key)
-  if (group) {
-    group.activeControl = control
-    group.activeChange = envelope
-  }
+  const edge = typeof source === 'object' && source !== null ? fields?.get(source) : undefined
+  if (group && edge) (group.retained ??= new WeakMap()).set(control, new Map([['data', edge]]))
 }
 
 export function registerDrafts(data: object, key?: object): WeakMap<object, Target> {
@@ -384,7 +355,7 @@ function buildEdit(graph: EditNode[], copies: WeakMap<object, object>, group: Dr
     const copy = copies.get(source)!
     let length: PropertyDescriptor | undefined
     let plain = true
-    let carried: Observations | undefined
+    let carried: Map<PropertyKey, Header> | undefined
     for (let i = 0; i < keys.length; i++) {
       const name = keys[i]!
       const desc = headerField(record, name)!
@@ -397,17 +368,20 @@ function buildEdit(graph: EditNode[], copies: WeakMap<object, object>, group: Dr
       // Its observation survives only along the edge that retained it.
       if (value === fields[i] && value !== null && typeof value === 'object' && !copies.has(value)) {
         const prior = records.get(value)
-        if (prior) (carried ??= new WeakMap()).set(value, prior)
+        if (prior) (carried ??= new Map()).set(name, prior)
       }
       if (!('value' in desc) || typeof value === 'function') plain = false
       if (source === copy && Object.is(value, desc.value)) continue
       Object.defineProperty(copy, name, 'value' in desc ? { ...desc, value } : desc)
     }
-    if (carried) {
-      group.link(copy, carried)
-      group.link(source, carried)
+    if (carried) (group.retained ??= new WeakMap()).set(copy, carried)
+    else if (source === copy) group.retained?.delete(copy)
+    if (source === copy) {
+      // A previous public row can be reused by this edit. Its caller
+      // may still change it. No later return may trust its old fields.
+      records.delete(source)
+      continue
     }
-    if (source === copy) continue
     if (length) Object.defineProperty(copy, 'length', length)
     if (plain) rememberEdit(copy, node)
   }
@@ -488,7 +462,7 @@ function editable(group: Drafts, direct: Composition) {
   const { local, owned } = direct.draft!
   const fields = (direct.fields = new WeakMap<object, Header>())
   const copies = new WeakMap<object, object>()
-  const changes = (group.changes ??= new WeakMap())
+  group.changes ??= new WeakMap()
   const outer = (value: object) => !local.has(value) && group.targets.has(value)
   const edit: EditReader = {
     header: (value) =>
@@ -498,13 +472,7 @@ function editable(group: Drafts, direct: Composition) {
         : value === direct.control?.source
           ? direct.control
           : undefined),
-    save: (header) => {
-      const source = header.source
-      fields.set(source, header)
-      if (changes.get(source) === null) return
-      ;(group.inherited ??= new WeakMap()).set(source, header)
-      group.pending?.save(header)
-    },
+    save: (header) => fields.set(header.source, header),
     // A standalone caller's scope can be plain or belong to a different
     // kernel. A frozen row still keeps the identity of its actual owner.
     keep: (source) =>
@@ -574,12 +542,9 @@ class Inspected {
   // Keep hidden and inherited fields out of spreads. A computed destination
   // stays deferred, and the caller can still replace either field.
   plain(key: object, direct: Composition): object {
-    // A composing handler may use the original envelope as answer data.
-    // Its descriptors have already been observed in this invocation.
     // A public copy can pass through a second handler and still be
     // edited before its final return, even when returned as payload.
     direct.envelope = this.#header
-    if (key) rememberOriginal(key, this.#header)
     let out = {}
     const at = Object.getOwnPropertyDescriptor(this, 'at')
     if (at) {
@@ -609,11 +574,8 @@ class Inspected {
           ;(group.changes ??= new WeakMap()).set(copy, null)
           complete(group, direct.draft.local)
           // A separate answer or prepared payload can still hold the draft.
-          direct.copy = (value) => {
-            const copyPayload = editable(group, direct)
-            direct.copy = copyPayload
-            return copyPayload(value)
-          }
+          let copyPayload: typeof direct.copy
+          direct.copy = (value) => (copyPayload ??= editable(group, direct))(value)
         } else {
           direct.copy = editable(group, direct)
           data.value = direct.copy(data.value)
@@ -627,11 +589,6 @@ class Inspected {
     if (key) {
       const group = drafts.get(key)!
       const changes = (group.changes ??= new WeakMap())
-      if (!direct.draft && typeof data?.value === 'object' && data.value !== null) {
-        // Plain changes defer their table walk. A subsequent draft may open
-        // one of its children before the original table is handed back.
-        group.defer(data.value)
-      }
       if (direct.draft && typeof at?.value === 'string' && draftTable(data?.value)) {
         const fields = new Set(Object.keys(data.value))
         ;(group.moves ??= new WeakMap()).set(data.value, { at: at.value, fields })
@@ -670,6 +627,8 @@ class Inspected {
     const group = change.#context ?? DraftPatch.of(data)!
     const fields = group.branches?.get(data)
     if (fields) group.link(selected, fields)
+    const retained = group.retained?.get(data)
+    if (retained) group.retained!.set(selected, retained)
     new DraftPatch(selected, group)
     return new Inspected(change.#header, Object.getOwnPropertyDescriptor(change, 'at'), selected)
   }
@@ -678,14 +637,10 @@ class Inspected {
   }
   access(payload?: Handover): Handover {
     const group = this.#context
-    if (group?.tables && typeof this.data === 'object' && this.data !== null) {
-      const fields = group.tables.get(this.data)
-      if (fields) group.link(this.data, fields)
-    }
     return new Handover(payload?.result, this.#header, group ?? draftsOf(this.data))
   }
 }
-const CHANGE = Symbol.for('@apackdev/state/inspected-change/v5')
+const CHANGE = Symbol.for('@apackdev/state/inspected-change/v6')
 const registry = globalThis as { [CHANGE]?: typeof Inspected }
 const Change = (registry[CHANGE] ??= Inspected)
 export type Change = Inspected
@@ -734,7 +689,10 @@ export function finalChange(key: object, value: unknown, typed: boolean, parent?
   const group = drafts.get(key)
   const entry = typeof value === 'object' && value !== null ? group?.changes?.get(value) : undefined
   if (!entry) {
-    if (group && typeof value === 'object' && value !== null) group.activeChange ??= group.envelopes?.get(value)
+    if (group?.envelopes && !group.selected && typeof value === 'object' && value !== null) {
+      const envelope = group.envelopes.get(value)
+      if (envelope) group.selected = { envelope }
+    }
     return inspect(value, parent, group)
   }
   if (value === parent) throw invalid('next', [], 'holds itself, so it is not plain data')
@@ -829,7 +787,7 @@ function readChange(next: object, parent?: object, group?: Drafts, fresh = false
     while (base !== null && base !== Object.prototype && (!at || !data || !then)) {
       if (base === next || seen.has(base)) throw new CaptureError(badChange)
       const source: object = base
-      const prior = fresh ? undefined : group?.prototype(source)
+      const prior = fresh ? undefined : group?.header(source)
       const record: Header = prior ?? { source, proto: null, enumeration: undefined }
       const read = (key: string) => {
         const field = headerField(record, key)

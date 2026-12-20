@@ -58,12 +58,10 @@ export function plainContainer(source: object, proto: object | null, header?: He
 
 export interface Adapter {
   resume?(): void
-  resumePayload?(source: object): void
+  resumePayload?(control: Header): void
   header?(value: object): Header | undefined
-  control?(value: object): Header | undefined
-  prototype?(value: object): Header | undefined
   keys?(value: object): Enumeration
-  resolve(value: object, from?: object): object
+  resolve(value: object, from?: object, key?: PropertyKey): object
   untracked<T>(run: () => T): T
 }
 
@@ -79,7 +77,7 @@ export class Handover implements Adapter {
     this.drafts = drafts
   }
   resume(): void {
-    if (this.result) this.drafts?.resumePayload?.(this.result.source)
+    if (this.result) this.drafts?.resumePayload?.(this.result)
     if (this.envelope?.observed) resumeMirrors(this.envelope.observed)
     if (this.result?.observed) resumeMirrors(this.result.observed)
   }
@@ -88,8 +86,8 @@ export class Handover implements Adapter {
     if (this.result?.source === value) return this.result
     return this.envelope?.inherited?.get(value) ?? this.result?.inherited?.get(value) ?? this.drafts?.header?.(value)
   }
-  resolve(value: object, from?: object): object {
-    const resolved = this.drafts?.resolve(value, from) ?? value
+  resolve(value: object, from?: object, key?: PropertyKey): object {
+    const resolved = this.drafts?.resolve(value, from, key) ?? value
     return mirrors.direct?.resolve(resolved) ?? resolved
   }
   keys(value: object): Enumeration {
@@ -167,7 +165,7 @@ export class Sample {
     // While opening this edge a wrapper can ask for the same descriptor.
     // Use its pending slot until add() replaces it with the resolved value.
     if (mirrors.fields !== undefined) this.fields[this.count] = field
-    const resolved = adapter.resolve(child, this.source)
+    const resolved = adapter.resolve(child, this.source, this.keys[this.next - 1])
     // A wrapper observes the actual descriptor, before the adapter follows
     // a mirror or draft. Preserve just those edges that changed identity.
     if (resolved !== child && mirrors.fields !== undefined) (this.forwarded ??= new Map()).set(this.count, child)
@@ -217,14 +215,24 @@ export class Sample {
   get invalidLength(): boolean {
     return this.prototype === Array.prototype && this.length <= this.lastIndex
   }
+  // A fresh alias can finish before the reader reaches a retained edge
+  // of a composed copy. That edge still has to pass its own inspection.
+  reuse(root: string, open: readonly Sample[], adapter?: Adapter): this {
+    const header = adapter?.header?.(this.source)
+    if (header?.unreadable) throw invalid(root, open, header.unreadable)
+    if (header && header.proto !== this.prototype && !plainContainer(this.source, header.proto, header))
+      throw invalid(root, open, 'is not plain data (non-plain object)')
+    return this
+  }
+  get lengthError(): string {
+    return this.length < 0 ? 'has an invalid array length' : 'has an array length that does not cover its own indices'
+  }
   finish(root: string, open: readonly Sample[]): void {
     this.compact()
     if (this.projection) this.views = projectedViews(this, this.projection)
     if (!this.invalidLength) return
     // It is the array itself that is malformed, regardless of which field was visited last.
-    const reason =
-      this.length < 0 ? 'has an invalid array length' : 'has an array length that does not cover its own indices'
-    throw invalid(root, open.slice(0, -1), reason)
+    throw invalid(root, open.slice(0, -1), this.lengthError)
   }
 }
 
@@ -367,7 +375,8 @@ export function observeEdit(source: object, edit: EditReader): EditNode[] {
       node.compact()
       // An impossible length could silently delete fields. Keep the
       // original and let the kernel check its saved descriptors instead.
-      if (!node.invalidLength) {
+      if (node.invalidLength) node.record.unreadable = node.lengthError
+      else {
         // Verify a copy of a copy against the already observed fields.
         // Children finish first, so an edit anywhere breaks the link.
         const prior = edits.get(node.source)

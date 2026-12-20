@@ -66,13 +66,9 @@ async function read(kernel, direct, seed, shape) {
   const make = fixture(seed, shape, trace)
   const data = { item: null }
   const base = state()({ data, on: { GO: make } })
-  const handler = direct
-    ? (e, s) => {
-        const c = base.on.GO(e, s)
-        // A second envelope reuses the same inherited control fields.
-        return shape === 'inherited' ? make() : c
-      }
-    : make
+  // Forward the actual result. A new envelope with the same prototype
+  // would start a second handover and legitimately inspect it again.
+  const handler = direct ? (e, s) => base.on.GO(e, s) : make
   const sys = runtime(kernel)({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
   try {
     const h = sys.start('s', state()({ data, on: { GO: handler } }))

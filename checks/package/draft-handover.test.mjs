@@ -316,7 +316,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
 // Only the retained table is entitled to its original inspection.
 for (const [name, kernel] of Object.entries({ core, reference })) {
   for (const selected of [true, false])
-    test(name + ' / deep continuation, retained=' + selected, async (t) => {
+    test(name + ' / unopened table reads children independently, retained=' + selected, async (t) => {
       const sys = runtime(kernel)({ clock: manualClock() })
       t.after(() => sys.close())
       const data = { row: null }
@@ -360,7 +360,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       const reply = await sys.ask(h, 'GO')
       assert.deepEqual(
         selected ? [reply.value, sys.read(h).data.row.deep.n, reads] : [reply.value.n, reads],
-        selected ? [1, 1, 1] : [2, 2],
+        selected ? [1, 2, 2] : [2, 2],
       )
     })
   for (const via of ['answer', 'prepare', 'refusal'])

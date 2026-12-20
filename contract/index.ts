@@ -7,7 +7,7 @@
 //
 // This is the untyped door. The typed one, where a state's events, asks and data are checked, is built over it.
 
-import { type Adapter, type Header, headerField, kindOf, remember } from './ownership.ts'
+import { type Header, headerField, kindOf, remember } from './ownership.ts'
 
 // ---- Values ----
 
@@ -203,23 +203,13 @@ export class Refusal extends Error {
   }
 }
 
-// A refusal can first appear as a change. Only continue that observation
-// if it included the mark. Never open a discarded object to look for it.
-export function refusalHeader(drafts: Adapter | undefined, value: object): Header | undefined {
-  const header = drafts?.control?.(value)
-  if (!header) return
-  const keys = header.enumeration
-  if (header.partial?.get(REFUSAL)?.value === true) return header
-  if (keys && header.fields?.[(Array.isArray(keys) ? keys : keys.keys).indexOf(REFUSAL)]?.value === true) return header
-}
-
 // A wrapped refusal can inherit through a change already inspected by the
 // door. Use its recorded links wherever the two prototype chains meet.
 export function markedRefusal(
   result: Header,
   change?: Header,
   control?: object,
-  drafts?: Adapter,
+  fields?: WeakMap<object, Header>,
 ): Refusal | 'cycle' | undefined {
   let base = result.proto
   // Ordinary arrays need no record of inherited controls.
@@ -238,8 +228,7 @@ export function markedRefusal(
     const known: Header | undefined =
       result.inherited?.get(base) ??
       (base === change?.source ? change : change?.inherited?.get(base)) ??
-      drafts?.prototype?.(base) ??
-      drafts?.header?.(base)
+      fields?.get(base)
     const link: Header = known ?? { source: base, proto: Object.getPrototypeOf(base), enumeration: undefined }
     // The wrapper or an ancestor may itself occur in refusal or change data.
     // Keep new links on this result, never on a reusable change.
@@ -287,6 +276,20 @@ export const prepared = (input: unknown, next?: Next): Prepared =>
 
 export const isPrepared = (value: unknown): value is Prepared =>
   typeof value === 'object' && value !== null && preparations.has(value)
+
+// Preserve an immediate back edge in the public copy itself. A caller may
+// replace it. A spread that keeps it must still fail without reopening the
+// original helper or treating an unrelated payload as a continuation.
+export function cyclicHelper(answer: boolean, next?: Next): Answered | Prepared {
+  if (answer) {
+    const copy = { [ANSWERED]: true as const, answer: undefined as unknown, next }
+    copy.answer = copy
+    return marked(answers, copy)
+  }
+  const copy = { [PREPARED]: true as const, input: undefined as unknown, next }
+  copy.input = copy
+  return marked(preparations, copy)
+}
 
 export interface AnswerScope extends StepScope {
   readonly refuse: (kind: string, message: string, data?: Data) => Refusal

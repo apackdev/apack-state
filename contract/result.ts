@@ -2,11 +2,11 @@
 // read while distinguishing an envelope from ordinary data for that same walk.
 import {
   answered,
+  cyclicHelper,
   prepared,
   isAnswered,
   isPrepared,
   markedRefusal,
-  refusalHeader,
   type Def,
   type Next,
   Refusal,
@@ -14,13 +14,11 @@ import {
 import { captureField, captureMirrors, mirrors } from './mirrors.ts'
 import {
   draftsOf,
-  continueResult,
-  deferPayload,
-  resumeControls,
+  carryRefusal,
+  resumeResult,
   inspectingResult,
   finalChange,
   refuseChange,
-  rememberOriginal,
   runEdit,
   selectMove,
   unpack,
@@ -46,10 +44,8 @@ type Settle = (next: unknown, editing: Editing) => Change
 interface Pending {
   // Only for a helper rebuilt by direct composition in this invocation.
   controls?: WeakMap<object, { value: object; control: object; fields?: Composition['fields'] }>
-  // In answered(item, item) the caller can forward the payload alone.
-  sharedPayloads?: WeakMap<object, Header>
-  // A spread loses the helper, but its next (or the payload alone when
-  // there is no change) can still identify the result being finished.
+  // A spread can retain the change the door made. An external payload
+  // can also occur in a new helper and cannot identify a continuation.
   continuations?: WeakMap<
     object,
     { payload: unknown; control?: Header | undefined; envelope?: Header | undefined; fields?: Composition['fields'] }
@@ -57,7 +53,7 @@ interface Pending {
   settle?: Settle
   refused?: { error: unknown }
 }
-const EDITS = Symbol.for('@apackdev/state/answer-edits/v1')
+const EDITS = Symbol.for('@apackdev/state/answer-edits/v2')
 const shared = globalThis as { [EDITS]?: WeakMap<object, Pending> }
 const edits = (shared[EDITS] ??= new WeakMap<object, Pending>())
 
@@ -148,7 +144,6 @@ function readResult(
   // A former plain change or its prototype is fresh data here, even for
   // a bare answer. Only a continued result can carry that earlier reading.
   const previous =
-    refusalHeader(drafts, value) ??
     drafts?.header?.(value) ??
     (change?.envelope.source === value ? change.envelope : change?.envelope.inherited?.get(value))
   if (previous?.unreadable) throw invalid(field, [], previous.unreadable)
@@ -164,7 +159,7 @@ function readResult(
   try {
     const header: Header = previous ?? { source: value, proto, enumeration: undefined }
     if (proto !== Object.prototype && proto !== null) {
-      const refusal = markedRefusal(header, change?.envelope, parent, drafts)
+      const refusal = markedRefusal(header, change?.envelope, parent)
       if (refusal === 'cycle') throw invalid(field, [], 'is not plain data (cyclic prototype)')
       if (refusal) return { value, refusal, adapter: new Handover(header) }
     } else if (!parent && !(history && header.fields) && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
@@ -197,9 +192,6 @@ export function composedResult(
   if (!(ANSWERED in raw) && (field !== 'prepared' || !(PREPARED in raw))) return raw
   const tagged = inspect(undefined, raw, field)
   if (!tagged.control) return raw
-  // A caller can spread or rebuild the helper, losing the copy's identity.
-  // If its original occurs inside the new payload, reuse the fields just read.
-  if (key && tagged.adapter?.result) rememberOriginal(key, tagged.adapter.result)
   const { value } = tagged
   if (!isAnswered(value) && !isPrepared(value)) return raw
   const call = edits.get(key)
@@ -211,38 +203,37 @@ export function composedResult(
     const copy = direct.copy
     if (!copy || typeof payload !== 'object' || payload === null) return payload
     const completed = copy(payload)
-    const drafts = draftsOf(key)
-    const header = direct.fields?.get(payload) ?? drafts?.header?.(payload)
+    const header = direct.fields?.get(payload)
     if (!header || header.unreadable) return completed
-    const refusal = markedRefusal(header, original?.envelope, control, drafts)
+    const refusal = markedRefusal(header, original?.envelope, control, direct.fields)
     if (!refusal || refusal === 'cycle') return completed
-    rememberOriginal(key, header)
     return refusalCopy(header, (data, refusal) => {
       const built = copy(data)
-      continueResult(key, data, direct.fields, header.source)
-      if (built === data) continueResult(key, data, direct.fields, refusal)
+      if (built === data) carryRefusal(key, refusal, data, direct.fields)
       return built
     })
   }
   const payload = finish(isAnswered(value) ? value.answer : value.input)
-  const copy = isAnswered(value) ? answered(payload, next) : prepared(payload, next)
+  const copy =
+    payload === control
+      ? cyclicHelper(isAnswered(value), next)
+      : isAnswered(value)
+        ? answered(payload, next)
+        : prepared(payload, next)
   // The helper is fresh, but its payload and change still descend from
   // the original. A back edge must fail before observing the source again.
   if (call) {
-    if (direct.envelope && payload === direct.envelope.source)
-      (call.sharedPayloads ??= new WeakMap()).set(direct.envelope.source, direct.envelope)
     // Returning the original reuses its own inspection. Returning the
     // editable copy inspects its change anew. Both share the same ancestor.
-    const anchor = next ?? payload
-    if (typeof anchor === 'object' && anchor !== null)
-      (call.continuations ??= new WeakMap()).set(anchor, {
+    if (next)
+      (call.continuations ??= new WeakMap()).set(next, {
         payload,
         control: direct.control,
         envelope: direct.envelope,
         fields: direct.fields,
       })
     const seen = (call.controls ??= new WeakMap())
-    seen.set(copy, { value: copy, control })
+    seen.set(copy, { value: copy, control: payload === control ? copy : control })
     // The latest explicit call owns the original. A copy passed through
     // another direct handler must still be inspected for caller edits.
     if (tagged.control === control) seen.set(control, { value, control, fields: direct.fields })
@@ -323,8 +314,6 @@ function settleResult(
 ): Result {
   const source = typeof raw === 'object' && raw !== null ? raw : undefined
   const observed = source && call.controls?.get(source)
-  const shared = source && call.sharedPayloads?.get(source)
-  if (shared) resumeControls(key, undefined, shared)
   const result: Result =
     observed && (field === 'prepared' || !isPrepared(observed.value))
       ? observed
@@ -332,18 +321,9 @@ function settleResult(
   const { value } = result
   if (call.controls && (isAnswered(value) || isPrepared(value))) {
     const payload = isAnswered(value) ? value.answer : value.input
-    const anchor = value.next ?? payload
-    const prior = typeof anchor === 'object' && anchor !== null ? call.continuations?.get(anchor) : undefined
-    if (prior) resumeControls(key, prior.control, prior.envelope)
-    if (observed?.fields) continueResult(key, payload, observed.fields)
-    else if (
-      prior &&
-      prior.payload === payload &&
-      typeof payload === 'object' &&
-      payload !== null &&
-      prior.fields?.has(payload)
-    )
-      continueResult(key, payload, prior.fields)
+    const prior = value.next && call.continuations?.get(value.next)
+    if (observed?.fields) resumeResult(key, {}, payload, observed.fields)
+    else if (prior && prior.payload === payload) resumeResult(key, prior, payload, prior.fields)
   }
   // A preparation returned as the final answer is data. Its next is inspected
   // by the plain walk, never executed as a change.
@@ -351,7 +331,6 @@ function settleResult(
     const change = finalChange(key, value.next, !!call.settle, result.control)
     const next = call.settle
       ? call.settle(change, (edit) => {
-          deferPayload(key, isAnswered(value) ? value.answer : value.input)
           return invoke(key, call, () => runEdit(key, edit))
         })
       : change
@@ -377,11 +356,11 @@ export function caught(thrown: unknown): { error: unknown; declared?: CaughtRefu
   if (saved) rollingBack.delete(thrown)
   const error = saved?.error ?? thrown
   const adapter = saved?.adapter
-  const previous = refusalHeader(adapter?.drafts, error) ?? adapter?.header(error)
+  const previous = adapter?.header(error)
   if (previous?.unreadable) return { error: invalid('refusal', [], previous.unreadable) }
   try {
     const header: Header = previous ?? { source: error, proto: Object.getPrototypeOf(error), enumeration: undefined }
-    const refusal = markedRefusal(header, undefined, undefined, adapter?.drafts)
+    const refusal = markedRefusal(header)
     if (refusal === 'cycle') return { error: invalid('refusal', [], 'is not plain data (cyclic prototype)') }
     if (refusal) return { error, declared: { refusal, adapter: new Handover(header, undefined, adapter?.drafts) } }
   } catch {

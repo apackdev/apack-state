@@ -75,10 +75,10 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     })
   }
 
-  // The first change is cached before a second handler's draft observes a shared row.
+  // The plain change is still unopened when an independent draft observes a shared row.
   for (const phase of ['event', 'answer'])
     for (const result of ['original', 'copy', 'spread']) {
-      check('one observation / ' + phase + ' / ' + result, async (sys) => {
+      check('one observation per handover / ' + phase + ' / ' + result, async (sys) => {
         let reads = 0
         const row = new Proxy(
           { n: 1 },
@@ -113,7 +113,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         const h = sys.start('doc', state()({ data, on: { GO: go }, answers: { GO: go } }))
         if (phase === 'event') await sys.send(h, { type: 'GO' })
         else assert.equal((await sys.ask(h, 'GO')).value, 1)
-        assert.deepEqual([first, sys.read(h).data.row?.n, reads], [1, 1, 1])
+        assert.deepEqual([first, sys.read(h).data.row?.n, reads], [1, 2, 2])
       })
     }
 

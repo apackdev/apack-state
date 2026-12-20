@@ -15,48 +15,52 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       await run(sys, defects)
     })
 
-  check('an inherited change reuses the first observation of its prototype', async (sys, defects) => {
-    const data = { n: 0, alias: null }
-    let reads = 0,
-      prototypes = 0
-    const proto = new Proxy(
-      { data: { n: 1 } },
-      {
-        getPrototypeOf(target) {
-          prototypes++
-          return Reflect.getPrototypeOf(target)
-        },
-        getOwnPropertyDescriptor(target, key) {
-          const field = Reflect.getOwnPropertyDescriptor(target, key)
-          return key === 'data' && ++reads > 1 ? { ...field, value: { n: 42 } } : field
-        },
-      },
-    )
-    const inner = state()({
-      data,
-      on: {
-        GO: () => ({
-          data(d) {
-            d.alias = proto
+  for (const retained of [false, true])
+    check('an inherited change reads the prototype once per handover, retained=' + retained, async (sys, defects) => {
+      const data = { n: 0, alias: null }
+      let reads = 0,
+        prototypes = 0
+      const proto = new Proxy(
+        { data: { n: 1 } },
+        {
+          getPrototypeOf(target) {
+            prototypes++
+            return Reflect.getPrototypeOf(target)
           },
-        }),
-      },
-    })
-    const h = sys.start(
-      's',
-      state()({
+          getOwnPropertyDescriptor(target, key) {
+            const field = Reflect.getOwnPropertyDescriptor(target, key)
+            return key === 'data' && ++reads > 1 ? { ...field, value: { n: 42 } } : field
+          },
+        },
+      )
+      const inner = state()({
         data,
         on: {
-          GO(e, s) {
-            inner.on.GO(e, s)
-            return Object.create(proto)
-          },
+          GO: () =>
+            retained
+              ? Object.create(proto)
+              : {
+                  data(d) {
+                    d.alias = proto
+                  },
+                },
         },
-      }),
-    )
-    await sys.send(h, { type: 'GO' })
-    assert.deepEqual([sys.read(h).data.n, reads, prototypes, defects], [1, 1, 1, []])
-  })
+      })
+      const h = sys.start(
+        's',
+        state()({
+          data,
+          on: {
+            GO(e, s) {
+              const copy = inner.on.GO(e, s)
+              return retained ? copy : Object.create(proto)
+            },
+          },
+        }),
+      )
+      await sys.send(h, { type: 'GO' })
+      assert.deepEqual([sys.read(h).data.n, reads, prototypes, defects], retained ? [1, 1, 1, []] : [42, 2, 2, []])
+    })
 
   check('a direct edit reads the child before inspecting its next sibling', async (sys, defects) => {
     const data = { alias: null }

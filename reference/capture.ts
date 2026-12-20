@@ -26,7 +26,7 @@ export const reader: Reader = (source, root, adapter, parent) => {
     check(item)
     if (item === parent || visiting.has(item)) throw invalid(root, stack, 'holds itself, so it is not plain data')
     const prior = seen.get(item)
-    if (prior) return prior
+    if (prior) return prior.reuse(root, stack, adapter)
     const header = adapter?.header?.(item)
     let prototype: object | null
     try {

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 test('an older installation cannot take over a direct edit', async (t) => {
-  const installed = [3, 4].flatMap((version) => [
+  const installed = [3, 4, 5].flatMap((version) => [
     Symbol.for('@apackdev/state/drafts/v' + version),
     Symbol.for('@apackdev/state/inspected-change/v' + version),
     Symbol.for('@apackdev/state/step-handlers/v' + (version - 2)),

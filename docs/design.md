@@ -806,13 +806,15 @@ Settled in it, each a claim in [claims.md](claims.md):
   Returning its original helper finishes the most recent call without running its draft again.
   An answer beside a continued change still reads its own new data. A discarded change or
   its prototype returned alone as answer data or work input gets a fresh reading too.
-  In `answered(item, item)`, forwarding the original payload alone continues its one reading.
-  A plain change can pass its table through unopened. If a later edit opens one of its children,
-  returning the table reuses that reading along the original path. Reusing an already inspected
-  prototype for the final change also continues its inherited control fields. To change the
-  destination or data in that case, supply an own field. An explicit second call starts fresh.
-  A spread of a helper can keep its change and payload. An unreadable value left in that result
-  fails on capture, even if a second read would have succeeded.
+  In `answered(item, item)`, the answer and change share one reading. Returning just the
+  original item later hands it over again. The same rule applies to a new change that inherits
+  fields from an earlier prototype. An unopened plain table reads its children when handed over,
+  even if a separate draft copied them earlier. Returning or throwing an independent refusal
+  checks its current mark, prototype and data.
+  A spread of a helper can keep its change and payload. An unreadable field left in that copy
+  fails at its own path, even when a fresh alias succeeds first. Replacing the field removes
+  that earlier observation. A public row reused by another draft stays editable. The final
+  handover checks those edits, including a newly installed getter, without running the getter.
 - **Callbacks have their own scope.** A synchronous call into another system suspends the outer handler before
   inspecting the input. Work, subscribers, cleanup and injected schedulers run outside that handler.
   Each direct call they make starts with fresh observations. The outer invocation resumes on return

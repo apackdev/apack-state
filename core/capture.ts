@@ -79,7 +79,7 @@ export const reader: Reader = (source, root, adapter, parent) => {
           }
           const known = visited.get(object)
           if (typeof known === 'number') throw invalid(root, open, 'holds itself, so it is not plain data')
-          if (known) child = known
+          if (known) child = known.reuse(root, open, adapter)
           else {
             const next = enter(object, root, open, parent, adapter, visited)
             visited.set(object, open.length)

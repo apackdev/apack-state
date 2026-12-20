@@ -616,7 +616,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
   })
 
   for (const kind of ['bare', 'nested', 'same change', 'bare shared', 'nested change', 'event change'])
-    check('one original observation through a composed ' + kind, async (sys, defects) => {
+    check('one observation per handover through a composed ' + kind, async (sys, defects) => {
       let keys = 0,
         prototypes = 0,
         fields = 0
@@ -661,7 +661,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       const r = await sys.ask(h, 'GET')
       assert.deepEqual(defects, [])
       assert.equal((r.value.item ?? r.value).data.n, 1)
-      assert.deepEqual([keys, prototypes, fields], [1, 1, 1])
+      assert.deepEqual([keys, prototypes, fields], kind === 'bare shared' ? [2, 2, 2] : [1, 1, 1])
     })
 
   check('discarding a rebuilt definition cannot enable a raw edit', async (sys) => {
