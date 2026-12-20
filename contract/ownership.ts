@@ -58,9 +58,12 @@ export function plainContainer(source: object, proto: object | null, header?: He
 
 export interface Adapter {
   resume?(): void
+  resumePayload?(source: object): void
   header?(value: object): Header | undefined
+  control?(value: object): Header | undefined
+  prototype?(value: object): Header | undefined
   keys?(value: object): Enumeration
-  resolve(value: object): object
+  resolve(value: object, from?: object): object
   untracked<T>(run: () => T): T
 }
 
@@ -76,6 +79,7 @@ export class Handover implements Adapter {
     this.drafts = drafts
   }
   resume(): void {
+    if (this.result) this.drafts?.resumePayload?.(this.result.source)
     if (this.envelope?.observed) resumeMirrors(this.envelope.observed)
     if (this.result?.observed) resumeMirrors(this.result.observed)
   }
@@ -84,8 +88,8 @@ export class Handover implements Adapter {
     if (this.result?.source === value) return this.result
     return this.envelope?.inherited?.get(value) ?? this.result?.inherited?.get(value) ?? this.drafts?.header?.(value)
   }
-  resolve(value: object): object {
-    const resolved = this.drafts?.resolve(value) ?? value
+  resolve(value: object, from?: object): object {
+    const resolved = this.drafts?.resolve(value, from) ?? value
     return mirrors.direct?.resolve(resolved) ?? resolved
   }
   keys(value: object): Enumeration {
@@ -163,7 +167,7 @@ export class Sample {
     // While opening this edge a wrapper can ask for the same descriptor.
     // Use its pending slot until add() replaces it with the resolved value.
     if (mirrors.fields !== undefined) this.fields[this.count] = field
-    const resolved = adapter.resolve(child)
+    const resolved = adapter.resolve(child, this.source)
     // A wrapper observes the actual descriptor, before the adapter follows
     // a mirror or draft. Preserve just those edges that changed identity.
     if (resolved !== child && mirrors.fields !== undefined) (this.forwarded ??= new Map()).set(this.count, child)

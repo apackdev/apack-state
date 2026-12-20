@@ -81,6 +81,7 @@ import {
 } from '../contract/result.ts'
 import {
   beginComposition,
+  captureEmission,
   composedChange,
   endComposition,
   executing,
@@ -1669,7 +1670,7 @@ function within<T>(
   /** What a handler says is an event, or the handler has failed. */
   const said = (event: unknown) => {
     try {
-      return eventOf(w.history.take(event, 'event'))
+      return eventOf(captureEmission(w.history, invocation, event, 'event'))
     } catch (error) {
       throw new Error(`${where}: what it said was not taken: ${textOf(error)}`)
     }
@@ -1754,8 +1755,9 @@ function within<T>(
       alive()
       const { call, depth: declared, entry } = callAt(name)
       named(`the call ${name}`, call.kind === 'each', key, false)
-      // What it is called with is the kernel's from here, as what a handler returns is
-      w.calling.push({ kind: 'call', ref, depth: declared, entry, name, input: w.history.take(input, 'input'), key })
+      // Resolve finished drafts now, before the handler can edit the input again.
+      const captured = captureEmission(w.history, invocation, input, 'input')
+      w.calling.push({ kind: 'call', ref, depth: declared, entry, name, input: captured, key })
     }),
     cancel: held((name, key) => {
       alive()

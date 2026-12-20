@@ -749,6 +749,15 @@ The guarantee above concerns the identity of an observed source. A direct call t
 preserves a known relationship when it returns an editable copy of a row. This compatibility rule applies
 only to copies the door itself makes. A spread or an independently constructed equal row has its own identity.
 
+- Each direct call and each independent return starts a new observation. Discarding an edit
+  that copied a source at 1 cannot make a fresh answer of the source at 2 return 1. A retained
+  helper, its original change and any already inspected inherited controls finish the same
+  observation. Keep the one read of each field on that path, including failures. A second
+  explicit call gets its own reading even if the same change object is used.
+- Resolve a saved draft reference to its completed row at each handover. A handler can raise,
+  tell, report or start a call with the row and then change it again. Each receiver keeps the
+  contents at that call, with one snapshot for all aliases. Read a still-open draft as it stands.
+  A descriptor trap during capture has no authority to use the handler's scope.
 - Each handover checks the actual returned contents. On first submission an unchanged copy can
   follow its source through several direct calls. Use the nearest observation on this branch at
   handover, including observations made after the copy was built. A successful observation of the

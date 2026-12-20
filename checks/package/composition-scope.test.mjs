@@ -250,7 +250,8 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     await sent
     assert.deepEqual([defects, other.defects], [[], []])
     assert.deepEqual(other.sys.read(inside).data, { n: { n: 2 }, seen: true })
-    assert.deepEqual(sys.read(h).data, { n: { n: 1 }, seen: false })
+    // Both handovers observe the edit. Only the inner handler can raise.
+    assert.deepEqual(sys.read(h).data, { n: { n: 2 }, seen: false })
   })
 }
 

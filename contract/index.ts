@@ -228,6 +228,7 @@ export function markedRefusal(
     const known: Header | undefined =
       result.inherited?.get(base) ??
       (base === change?.source ? change : change?.inherited?.get(base)) ??
+      drafts?.prototype?.(base) ??
       drafts?.header?.(base)
     const link: Header = known ?? { source: base, proto: Object.getPrototypeOf(base), enumeration: undefined }
     // The wrapper or an ancestor may itself occur in refusal or change data.

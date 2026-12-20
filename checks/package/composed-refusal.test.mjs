@@ -389,6 +389,15 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           }),
         )
         const reply = await sys.ask(h, 'GET')
+        if (via === 'event') {
+          // A discarded change and a newly created refusal are separate
+          // handovers. The second observation succeeds independently.
+          assert.deepEqual(
+            [reply.failure, sys.read(h).data.n, defects, reads],
+            [{ kind: 'denied', message: 'no', item: { n: 88 } }, 0, [], 2],
+          )
+          return
+        }
         if (action === 'repair') {
           assert.deepEqual(
             [reply.failure, sys.read(h).data.n, defects],
@@ -402,7 +411,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       })
     }
 
-  check('a newly wrapped thrown refusal keeps the fields first read by an edit', async (sys, defects) => {
+  check('a thrown refusal reads its fields independently of a discarded edit', async (sys, defects) => {
     const data = { item: null }
     let reads = 0
     const fields = new Proxy(
@@ -423,7 +432,8 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         answers: {
           GET(_, s) {
             const refusal = new Proxy(s.refuse('denied', 'no', fields), {})
-            inner.on.SAVE({ type: 'SAVE' }, s)
+            const first = inner.on.SAVE({ type: 'SAVE' }, s)
+            assert.equal(first.data.item.n, 7)
             throw refusal
           },
         },
@@ -432,7 +442,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     const reply = await sys.ask(h, 'GET')
     assert.deepEqual(
       [reply.failure, reads, sys.read(h).data, defects],
-      [{ kind: 'denied', message: 'no', n: 7 }, 1, { item: null }, []],
+      [{ kind: 'denied', message: 'no', n: 99 }, 2, { item: null }, []],
     )
   })
 

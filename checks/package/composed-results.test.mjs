@@ -299,8 +299,10 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         },
       )
       const base = state()({ data, on: { X: () => ({ data: (d) => void (d.row = source) }) } })
+      let first
       const outer = (_, s) => {
         base.on.X({ type: 'X' }, s)
+        first = seen.splice(0)
         return source
       }
       const h = sys.start('s', state()({ data, on: { X: outer }, answers: { X: outer } }))
@@ -315,7 +317,10 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         )
       }
       assert.equal(defects.length, Number(via === 'map'))
-      assert.equal(new Set(seen).size, seen.length)
+      for (const pass of [first, seen]) {
+        assert.equal(pass[0], 'prototype')
+        assert.equal(new Set(pass).size, pass.length)
+      }
     })
 
   for (const kind of ['mirror', 'wrapped mirror', 'refusal', 'wrapped refusal'])
@@ -462,7 +467,10 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       reads = 0
       if (via === 'answer') await sys.ask(h, 'GO')
       else await sys.send(h, { type: 'GO' })
-      assert.deepEqual([sys.read(h).data.row, reads, prototypes, defects.length], [null, 0, 1, 1])
+      assert.deepEqual(
+        [sys.read(h).data.row, reads, prototypes, defects.length],
+        [null, 0, via === 'change' ? 1 : 2, 1],
+      )
       assert.match(defects[0], /getter/)
     })
 

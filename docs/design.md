@@ -797,10 +797,21 @@ Settled in it, each a claim in [claims.md](claims.md):
   change is applied. The change itself can supply inherited fields. Inspection runs with the handler
   scope closed, including refusal recognition and construction of the editable copy. A declared
   refusal keeps its meaning when the caller returns the original helper after discarding the
-  copy. Only the draft body can use that scope again. A handler invocation owns its inspection
-  records even if a wrapper replaces or reuses `raise`. If one direct call returns a change
-  and a later draft opens a row from that change, returning the original reuses the row's
-  first observation. A synchronous call into another system suspends the outer handler before
+  copy. Only the draft body can use that scope again.
+- **A handler can hand over data more than once.** The invocation owns the right to use its scope,
+  even if a wrapper replaces or reuses `raise`. Each direct call, emission and independent return
+  gets a fresh reading. Suppose a direct edit copies a local row at 1. Discard that result, set
+  the source to 2 and return the source. The answer is 2. A new getter instead fails the answer
+  without running the getter. Calling the same handler explicitly a second time also sees the edit.
+  Returning its original helper finishes the most recent call without running its draft again.
+  An answer beside a continued change still reads its own new data.
+  A plain change can pass its table through unopened. If a later edit opens one of its children,
+  returning the table reuses that reading along the original path. Reusing an already inspected
+  prototype for the final change also continues its inherited control fields. To change the
+  destination or data in that case, supply an own field. An explicit second call starts fresh.
+  A spread of a helper can keep its change and payload. An unreadable value left in that result
+  fails on capture, even if a second read would have succeeded.
+- **Callbacks have their own scope.** A synchronous call into another system suspends the outer handler before
   inspecting the input. Work, subscribers, cleanup and injected schedulers run outside that handler.
   Each direct call they make starts with fresh observations. The outer invocation resumes on return
   or throw. This also applies to a queued input on a busy system, late cleanup, callbacks kept
@@ -816,12 +827,20 @@ Settled in it, each a claim in [claims.md](claims.md):
   A changed row is a fresh plain object. For example, after `d.alias = { row: d.row }` and
   `d.row.n++`, both references point to the same editable row, even through a frozen container.
   Assigning a saved draft reference to a field in a later edit links it to the returned row.
+  A writable or configurable property defined with `Object.defineProperty` follows the same rule.
+  A locked property keeps the supplied reference until handover, as JavaScript requires.
   In a caller-created container, such as `{ row: saved }`, the link resolves at handover.
+  A saved parent also follows its edited children, even after detachment. This does not rewrite
+  an outside object inside a container the direct call never opened.
   Make further edits through the returned row. Returning the original change instead discards
   edits to its public copy, including edits through an alias.
   Unchanged rows and their children keep the state's frozen identity. A write to one throws.
   Replace the child on a changed parent to edit that branch. Only a reference to the caller's
   own open draft can still be a live draft when the inner call returns.
+  `raise`, `tell`, `report` and `call` resolve completed references at the time of the call.
+  If a row is 42 then and becomes 43 before return, the receiver gets 42 through both the
+  returned row and its saved reference. State gets 43. An open draft contributes its current
+  contents on each call. During inspection a proxy trap cannot use the handler's scope.
   A direct call can inspect newly assigned containers once to resolve these references, including
   a field the caller later drops. Core and reference walk graphs independently. Direct calls use
   the same rules for prototypes, descriptors and aliases as the kernels. They visit children

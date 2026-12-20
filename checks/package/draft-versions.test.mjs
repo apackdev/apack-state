@@ -4,8 +4,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 test('an older installation cannot take over a direct edit', async (t) => {
-  const installed = ['drafts', 'inspected-change'].map((key) => Symbol.for('@apackdev/state/' + key + '/v3'))
-  installed.push(Symbol.for('@apackdev/state/step-handlers/v1'))
+  const installed = [3, 4].flatMap((version) => [
+    Symbol.for('@apackdev/state/drafts/v' + version),
+    Symbol.for('@apackdev/state/inspected-change/v' + version),
+    Symbol.for('@apackdev/state/step-handlers/v' + (version - 2)),
+  ])
   const previous = installed.map((key) => globalThis[key])
   t.after(() => {
     for (const [i, key] of installed.entries()) {
@@ -16,9 +19,7 @@ test('an older installation cannot take over a direct edit', async (t) => {
   const legacy = () => {
     throw Error('used an incompatible draft implementation')
   }
-  globalThis[installed[0]] = { get: legacy, set: legacy }
-  globalThis[installed[1]] = { known: legacy }
-  globalThis[installed[2]] = { get: legacy, set: legacy }
+  for (const key of installed) globalThis[key] = { get: legacy, set: legacy, known: legacy }
   const { state, system } = await import('../../package/index.ts')
   const { manualClock } = await import('../../package/testing.ts')
   const defects = []

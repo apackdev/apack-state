@@ -8,7 +8,7 @@
 // Every traversal uses explicit loops and work lists, never the call stack, so data is as deep as it is.
 
 import { ownerOf } from '../contract/ownership.ts'
-import { registerDrafts, type Composition } from '../contract/change.ts'
+import { completedReference, draftShell, registerDrafts, type Composition } from '../contract/change.ts'
 
 type Table = Record<PropertyKey, unknown>
 
@@ -28,14 +28,6 @@ const isPlain = (value: unknown): value is object => {
   if (typeof value !== 'object' || value === null) return false
   const proto: unknown = Object.getPrototypeOf(value)
   return proto === null || proto === Object.prototype || (Array.isArray(value) && proto === Array.prototype)
-}
-
-/** An empty value of the kind `of` is: an array of its length, every place a hole, or an object with its prototype. */
-const emptyLike = (of: object): Table => {
-  if (!Array.isArray(of)) return Object.create(Object.getPrototypeOf(of) as object | null) as Table
-  const empty: unknown[] = []
-  empty.length = of.length
-  return empty as unknown as Table
 }
 
 type Field = readonly [PropertyKey, unknown, boolean]
@@ -245,7 +237,7 @@ export const edited = (
         }
         // A reference saved by an earlier edit follows the row returned
         // to the caller, even if this edit reads it before final capture.
-        if (typeof value === 'object' && value !== null) value = targets.get(value)?.completed ?? value
+        value = completedReference(targets, value)
         const copy = materialize(node)
         const own = Reflect.getOwnPropertyDescriptor(copy, prop)
         if (own !== undefined && 'value' in own) {
@@ -265,7 +257,15 @@ export const edited = (
       },
       defineProperty(_target, prop, descriptor) {
         const copy = materialize(node)
-        const existed = Object.hasOwn(copy, prop)
+        const existing = Reflect.getOwnPropertyDescriptor(copy, prop)
+        // A locked field must retain the exact value supplied to the proxy
+        // until handover. Other fields follow saved rows as assignment does.
+        if (
+          'value' in descriptor &&
+          ((descriptor.writable ?? existing?.writable) || (descriptor.configurable ?? existing?.configurable))
+        ) {
+          descriptor.value = completedReference(targets, descriptor.value)
+        }
         // If locking an existing unwrapped plain child without replacing its value, wrap it first while still
         // configurable (even if already marked non-writable) so reads keep yielding a draft node.
         if (
@@ -275,7 +275,6 @@ export const edited = (
           !('set' in descriptor) &&
           !node.written?.has(prop)
         ) {
-          const existing = Reflect.getOwnPropertyDescriptor(copy, prop)
           if (
             existing !== undefined &&
             'value' in existing &&
@@ -287,7 +286,7 @@ export const edited = (
           }
         }
         const ok = Reflect.defineProperty(copy, prop, descriptor)
-        if (ok && (!existed || 'value' in descriptor || 'get' in descriptor || 'set' in descriptor)) {
+        if (ok && (!existing || 'value' in descriptor || 'get' in descriptor || 'set' in descriptor)) {
           node.written?.add(prop)
         }
         return ok
@@ -512,10 +511,10 @@ function finishNodes(
         outDraft.set(node, node.copy)
         inPlace.add(node)
       } else {
-        outDraft.set(node, emptyLike(node.copy))
+        outDraft.set(node, draftShell(node.copy))
       }
     } else {
-      outDraft.set(node, emptyLike(node.orig))
+      outDraft.set(node, draftShell(node.orig))
     }
     targets.get(node.proxy)!.value = outDraft.get(node)!
   }

@@ -13,7 +13,9 @@ import {
   type EditReader,
   type EditNode,
   type Adapter,
+  type Captured,
   type Header,
+  type History,
   type stepping,
 } from './ownership.ts'
 
@@ -26,7 +28,7 @@ interface Entry {
   readonly position: Position
 }
 // Incompatible draft versions must compose through the public function.
-const HANDLERS = Symbol.for('@apackdev/state/step-handlers/v2')
+const HANDLERS = Symbol.for('@apackdev/state/step-handlers/v3')
 const handlers = globalThis as { [HANDLERS]?: WeakMap<object, Entry> }
 const entries = (handlers[HANDLERS] ??= new WeakMap<object, Entry>())
 
@@ -137,22 +139,106 @@ interface Target {
   // Later calls may encounter a proxy that belonged to a finished edit.
   completed?: object
 }
+
+export function completedReference<T>(targets: WeakMap<object, Target>, value: T): T | object {
+  return typeof value === 'object' && value !== null ? (targets.get(value)?.completed ?? value) : value
+}
+
+// A send or call is a separate handover. Resolve references to finished
+// edits, but read an open draft as it is now, with fresh observations.
+class Completed extends Handover {
+  readonly targets: WeakMap<object, Target>
+  constructor(targets: WeakMap<object, Target>) {
+    super()
+    this.targets = targets
+  }
+  override resolve(value: object): object {
+    return super.resolve(completedReference(this.targets, value))
+  }
+}
+
+// A trap in an event or call input cannot use the handler's scope. Suspend
+// it only for the read, then let the handler continue even if capture threw.
+export function captureEmission<T>(history: History, key: object, value: T, root: 'event' | 'input'): Captured<T> {
+  if (typeof value !== 'object' || value === null) return history.take<T>(value, root)
+  const group = drafts.get(key)
+  const adapter = group?.changes ? (group.completed ??= new Completed(group.targets)) : undefined
+  return inspectingResult(() => history.take<T>(value, root, adapter))
+}
+
+type Observations = WeakMap<object, Header>
+type LocalDrafts = ReadonlyMap<object, { readonly orig: object }>
+type Branch = Pick<Observations, 'get'>
+
+// A plain change can return a data table without opening it. When a later
+// edit opens one of its children, keep the first such reading for that table.
+// Index by child so another pending table neither replaces nor scans the
+// others. Only an actual walk of the retained table consults this index.
+class Deferred {
+  private order = 0
+  private readonly seen = new WeakMap<object, { order: number; header: Header }[]>()
+  start(): Branch {
+    const since = ++this.order
+    return { get: (source) => this.seen.get(source)?.find((entry) => entry.order >= since)?.header }
+  }
+  save(header: Header): void {
+    const entries = this.seen.get(header.source)
+    if (!entries) this.seen.set(header.source, [{ order: this.order, header }])
+    else if (entries[entries.length - 1]!.order < this.order) entries.push({ order: this.order, header })
+  }
+}
+
 class Drafts implements Adapter {
   readonly targets = new WeakMap<object, Target>()
+  completed?: Completed
   refused?: { error: unknown } | undefined
-  // Keep only the original sources. Public copies can be freely changed.
-  originals?: WeakMap<object, Header>
+  // A control can be returned again, even under a different wrapper.
+  // Ordinary data belongs to the particular result that opened it.
+  originals?: Observations
+  inherited?: Observations
+  branches?: WeakMap<object, Branch>
+  pending?: Deferred
+  tables?: WeakMap<object, Branch>
+  activeControl?: Header | undefined
+  activeChange?: Header | undefined
+  payloads?: WeakMap<object, { source: object; fields: Observations }>
+  resumePayload(control: object): void {
+    const payload = this.payloads?.get(control)
+    if (payload) this.link(payload.source, payload.fields)
+  }
+  defer(root: object): Branch {
+    const fields = (this.pending ??= new Deferred()).start()
+    ;(this.tables ??= new WeakMap()).set(root, fields)
+    return fields
+  }
+  link(root: object, fields: Branch): void {
+    ;(this.branches ??= new WeakMap()).set(root, fields)
+  }
   // A null entry identifies a public node that may still be edited.
-  changes?: WeakMap<object, { change: Change; draft: boolean; local?: ReadonlyMap<object, unknown> } | null> | undefined
+  changes?: WeakMap<object, { change: Change; draft: boolean; local?: LocalDrafts } | null> | undefined
+  envelopes?: WeakMap<object, Header>
   // A raw wrapper can forward a typed patch but cannot infer its destination
   // fields. Only fields already present in that patch can be discarded.
   moves?: WeakMap<object, { at: string; fields: Set<string> }>
   header(source: object): Header | undefined {
-    return this.originals?.get(source)
+    if (source === this.activeChange?.source) return this.activeChange
+    if (source === this.activeControl?.source) return this.activeControl
+    return this.branches?.get(source)?.get(source)
   }
-  resolve(value: object): object {
+  control(source: object): Header | undefined {
+    return this.originals?.get(source) ?? this.header(source)
+  }
+  prototype(source: object): Header | undefined {
+    return this.control(source) ?? this.inherited?.get(source)
+  }
+  resolve(value: object, from?: object): object {
     const target = this.targets.get(value)
-    return target?.completed ?? target?.value ?? value
+    const resolved = target?.completed ?? target?.value ?? value
+    // Continue only along edges of the original graph. The answer beside
+    // this patch may be a fresh handover of a previously inspected source.
+    const fields = from && this.branches?.get(from)
+    if (fields && !this.branches!.has(resolved)) this.link(resolved, fields)
+    return resolved
   }
   untracked<T>(run: () => T): T {
     return run()
@@ -160,7 +246,7 @@ class Drafts implements Adapter {
 }
 // Version these tables and Inspected together. Earlier installations
 // keep completed targets and patch metadata in separate weak maps.
-const DRAFTS = Symbol.for('@apackdev/state/drafts/v4')
+const DRAFTS = Symbol.for('@apackdev/state/drafts/v5')
 const shared = globalThis as { [DRAFTS]?: WeakMap<object, Drafts> }
 const drafts = (shared[DRAFTS] ??= new WeakMap<object, Drafts>())
 // Public data tables keep only the fact that a move may filter their
@@ -212,6 +298,30 @@ export function rememberOriginal(key: object, header: Header): void {
   for (const [object, base] of header.inherited ?? []) saved.set(object, base)
 }
 
+// An answer, a refusal or a prepared input may be returned separately
+// from its change. Resume only when its original control is chosen.
+export function continueResult(key: object, source: unknown, fields?: Observations, control?: object): void {
+  const group = drafts.get(key)
+  if (!group || !fields || typeof source !== 'object' || source === null) return
+  if (control) (group.payloads ??= new WeakMap()).set(control, { source, fields })
+  else group.link(source, fields)
+}
+
+// The compound result already has its payload when its final draft starts.
+// If that edit opens the payload, the kernel must not open it a second time.
+export function deferPayload(key: object, value: unknown): void {
+  const group = drafts.get(key)
+  if (group && typeof value === 'object' && value !== null) group.link(value, group.defer(value))
+}
+
+export function resumeControls(key: object, control?: Header, envelope?: Header): void {
+  const group = drafts.get(key)
+  if (group) {
+    group.activeControl = control
+    group.activeChange = envelope
+  }
+}
+
 export function registerDrafts(data: object, key?: object): WeakMap<object, Target> {
   const group = groupFor(key)
   new DraftPatch(data, group)
@@ -223,14 +333,18 @@ export function registerDrafts(data: object, key?: object): WeakMap<object, Targ
 export interface Composition {
   // A private scalar patch the door just made. Never supplied by an application.
   scalar?: object
-  draft?: { local: ReadonlyMap<object, unknown>; owned: ((value: object) => boolean) | undefined }
+  draft?: { local: LocalDrafts; owned: ((value: object) => boolean) | undefined }
   copy?: (value: unknown) => unknown
+  fields?: Observations
+  control?: Header | undefined
+  envelope?: Header
 }
 
 // Allocate before filling so aliases and repairable cycles share a single
 // destination. Reuse a caller's earlier row unless a locked link actually
 // needs replacing. The walk returns children before their parents.
-function buildEdit(graph: EditNode[], copies: Map<object, object>, changes: NonNullable<Drafts['changes']>) {
+function buildEdit(graph: EditNode[], copies: WeakMap<object, object>, group: Drafts, records: Observations) {
+  const changes = group.changes!
   const copied = (value: unknown) =>
     typeof value === 'object' && value !== null ? (copies.get(value) ?? value) : value
   let members: Set<object> | undefined
@@ -270,6 +384,7 @@ function buildEdit(graph: EditNode[], copies: Map<object, object>, changes: NonN
     const copy = copies.get(source)!
     let length: PropertyDescriptor | undefined
     let plain = true
+    let carried: Observations | undefined
     for (let i = 0; i < keys.length; i++) {
       const name = keys[i]!
       const desc = headerField(record, name)!
@@ -278,9 +393,19 @@ function buildEdit(graph: EditNode[], copies: Map<object, object>, changes: NonN
         continue
       }
       const value = copied(fields[i])
+      // A failed read, malformed array or wrapper could not be copied.
+      // Its observation survives only along the edge that retained it.
+      if (value === fields[i] && value !== null && typeof value === 'object' && !copies.has(value)) {
+        const prior = records.get(value)
+        if (prior) (carried ??= new WeakMap()).set(value, prior)
+      }
       if (!('value' in desc) || typeof value === 'function') plain = false
       if (source === copy && Object.is(value, desc.value)) continue
       Object.defineProperty(copy, name, 'value' in desc ? { ...desc, value } : desc)
+    }
+    if (carried) {
+      group.link(copy, carried)
+      group.link(source, carried)
     }
     if (source === copy) continue
     if (length) Object.defineProperty(copy, 'length', length)
@@ -288,22 +413,98 @@ function buildEdit(graph: EditNode[], copies: Map<object, object>, changes: NonN
   }
 }
 
-function complete(group: Drafts, local: ReadonlyMap<object, unknown>, copies?: Map<object, object>) {
+// Rebuilding a locked draft or a retained parent must not silently repair
+// an invalid array prototype before the kernel can check it at handover.
+export function draftShell(source: object): Record<PropertyKey, unknown> {
+  const proto = Object.getPrototypeOf(source) as object | null
+  if (!Array.isArray(source)) return Object.create(proto) as Record<PropertyKey, unknown>
+  const shell: unknown[] = []
+  if (proto !== Array.prototype) Object.setPrototypeOf(shell, proto)
+  shell.length = source.length
+  return shell as unknown as Record<PropertyKey, unknown>
+}
+
+// The public patch contains only changed fields. A saved reference to the
+// full draft root or a detached parent also needs its links to edited rows.
+class SavedParent implements Target {
+  readonly value: object
+  readonly copies: WeakMap<object, object>
+  parents?: WeakMap<object, SavedParent>
+  private resolved?: object
+  constructor(value: object, copies: WeakMap<object, object>, first?: SavedParent) {
+    this.value = value
+    this.copies = copies
+    if (first) {
+      first.parents ??= new WeakMap([[first.value, first]])
+      this.parents = first.parents
+      this.parents.set(value, this)
+    }
+  }
+  private shell(todo: SavedParent[]): object {
+    if (!this.resolved) {
+      this.resolved = draftShell(this.value)
+      todo.push(this)
+    }
+    return this.resolved
+  }
+  get completed(): object {
+    if (this.resolved) return this.resolved
+    // Follow private shells only. The other children stay unopened, even
+    // when several detached ancestors lead to one edited row.
+    const todo: SavedParent[] = []
+    const root = this.shell(todo)
+    for (let next = todo.pop(); next; next = todo.pop()) {
+      const fields: Record<PropertyKey, PropertyDescriptor> = Object.getOwnPropertyDescriptors(next.value)
+      for (const key of Reflect.ownKeys(fields)) {
+        const field = fields[key]!
+        if ('value' in field)
+          field.value = this.copies.get(field.value) ?? this.parents?.get(field.value)?.shell(todo) ?? field.value
+      }
+      Object.defineProperties(next.resolved!, fields)
+    }
+    return root
+  }
+  set completed(value: object) {
+    this.resolved = value
+  }
+}
+
+function complete(group: Drafts, local: LocalDrafts, copies?: WeakMap<object, object>) {
+  let first: SavedParent | undefined
   for (const proxy of local.keys()) {
     const target = group.targets.get(proxy)!
-    target.completed = copies?.get(target.value) ?? target.value
+    const copy = copies?.get(target.value)
+    if (!copy && copies && target.value !== local.get(proxy)!.orig) {
+      const parent = new SavedParent(target.value, copies, first)
+      group.targets.set(proxy, parent)
+      first ??= parent
+    } else target.completed = copy ?? target.value
   }
 }
 
 // A change and its payload share the same editable rows. Only proxies of
 // an enclosing draft that is still open may cross this return.
-function editable(key: object, group: Drafts, { local, owned }: NonNullable<Composition['draft']>) {
-  const copies = new Map<object, object>()
+function editable(group: Drafts, direct: Composition) {
+  const { local, owned } = direct.draft!
+  const fields = (direct.fields = new WeakMap<object, Header>())
+  const copies = new WeakMap<object, object>()
   const changes = (group.changes ??= new WeakMap())
   const outer = (value: object) => !local.has(value) && group.targets.has(value)
   const edit: EditReader = {
-    header: (value) => group.header(value),
-    save: (header) => rememberOriginal(key, header),
+    header: (value) =>
+      fields.get(value) ??
+      (value === direct.envelope?.source
+        ? direct.envelope
+        : value === direct.control?.source
+          ? direct.control
+          : undefined),
+    save: (header) => {
+      const source = header.source
+      fields.set(source, header)
+      if (changes.get(source) === null) return
+      ;(group.inherited ??= new WeakMap()).set(source, header)
+      group.pending?.save(header)
+    },
     // A standalone caller's scope can be plain or belong to a different
     // kernel. A frozen row still keeps the identity of its actual owner.
     keep: (source) =>
@@ -323,7 +524,7 @@ function editable(key: object, group: Drafts, { local, owned }: NonNullable<Comp
       captureMirrors(() => {
         if (typeof root !== 'object' || root === null) return root
         const source = edit.resolve(root)
-        buildEdit(observeEdit(source, edit), copies, changes)
+        buildEdit(observeEdit(source, edit), copies, group, fields)
         complete(group, local, copies)
         return copies.get(source) ?? source
       }),
@@ -377,7 +578,8 @@ class Inspected {
     // Its descriptors have already been observed in this invocation.
     // A public copy can pass through a second handler and still be
     // edited before its final return, even when returned as payload.
-    if (key && !drafts.get(key)?.changes?.has(this.#header.source)) rememberOriginal(key, this.#header)
+    direct.envelope = this.#header
+    if (key) rememberOriginal(key, this.#header)
     let out = {}
     const at = Object.getOwnPropertyDescriptor(this, 'at')
     if (at) {
@@ -400,22 +602,22 @@ class Inspected {
     if (data) {
       if (direct.draft) {
         const group = DraftPatch.of(this.data as object)!
-        const draft = direct.draft
         if (direct.scalar && direct.scalar === data.value) {
           // Keep the original intact in case the caller discards its edits.
           const copy = { ...direct.scalar }
           data.value = copy
           ;(group.changes ??= new WeakMap()).set(copy, null)
-          complete(group, draft.local)
+          complete(group, direct.draft.local)
           // A separate answer or prepared payload can still hold the draft.
           direct.copy = (value) => {
-            const copyPayload = editable(key, group, draft)
+            const copyPayload = editable(group, direct)
             direct.copy = copyPayload
             return copyPayload(value)
           }
         } else {
-          direct.copy = editable(key, group, draft)
+          direct.copy = editable(group, direct)
           data.value = direct.copy(data.value)
+          group.link(this.data as object, direct.fields!)
         }
         new DraftPatch(data.value as object, finished)
       }
@@ -425,14 +627,20 @@ class Inspected {
     if (key) {
       const group = drafts.get(key)!
       const changes = (group.changes ??= new WeakMap())
+      if (!direct.draft && typeof data?.value === 'object' && data.value !== null) {
+        // Plain changes defer their table walk. A subsequent draft may open
+        // one of its children before the original table is handed back.
+        group.defer(data.value)
+      }
       if (direct.draft && typeof at?.value === 'string' && draftTable(data?.value)) {
         const fields = new Set(Object.keys(data.value))
         ;(group.moves ??= new WeakMap()).set(data.value, { at: at.value, fields })
       }
+      ;(group.envelopes ??= new WeakMap()).set(out, this.#header)
       changes.set(out, null)
       // A spread can lose the helper while keeping the original change.
       // Never associate its caller's edits with that original identity.
-      if (!changes.has(this.#header.source)) {
+      if (changes.get(this.#header.source) !== null) {
         changes.set(
           this.#header.source,
           direct.draft ? { change: this, draft: true, local: direct.draft.local } : { change: this, draft: false },
@@ -459,17 +667,25 @@ class Inspected {
       const field = Object.getOwnPropertyDescriptor(data, key)!
       if (!field.enumerable || typeof key !== 'string' || kept.has(key)) Object.defineProperty(selected, key, field)
     }
-    new DraftPatch(selected, change.#context ?? DraftPatch.of(data)!)
+    const group = change.#context ?? DraftPatch.of(data)!
+    const fields = group.branches?.get(data)
+    if (fields) group.link(selected, fields)
+    new DraftPatch(selected, group)
     return new Inspected(change.#header, Object.getOwnPropertyDescriptor(change, 'at'), selected)
   }
   get envelope(): Header {
     return this.#header
   }
   access(payload?: Handover): Handover {
-    return new Handover(payload?.result, this.#header, this.#context ?? draftsOf(this.data))
+    const group = this.#context
+    if (group?.tables && typeof this.data === 'object' && this.data !== null) {
+      const fields = group.tables.get(this.data)
+      if (fields) group.link(this.data, fields)
+    }
+    return new Handover(payload?.result, this.#header, group ?? draftsOf(this.data))
   }
 }
-const CHANGE = Symbol.for('@apackdev/state/inspected-change/v4')
+const CHANGE = Symbol.for('@apackdev/state/inspected-change/v5')
 const registry = globalThis as { [CHANGE]?: typeof Inspected }
 const Change = (registry[CHANGE] ??= Inspected)
 export type Change = Inspected
@@ -477,10 +693,10 @@ export type Change = Inspected
 export const draftTable = (value: unknown): value is object =>
   typeof value === 'object' && value !== null && !!DraftPatch.of(value)
 
-// A direct call can cache the original before a later draft observes one
-// of its rows. Give that original the shared group from the first read.
+// Calling the same handler again starts another observation, even when
+// it returns the same envelope. Only a final return can resume that work.
 export function directChange(key: object, value: unknown, parent?: object): Change {
-  return inspect(value, parent, groupFor(key))
+  return inspect(value, parent, groupFor(key), true)
 }
 
 // Returning a scope or a different composed change can keep the group
@@ -517,7 +733,10 @@ const fieldsAlong = (root: Def, path: string): Set<string> => {
 export function finalChange(key: object, value: unknown, typed: boolean, parent?: object): Change {
   const group = drafts.get(key)
   const entry = typeof value === 'object' && value !== null ? group?.changes?.get(value) : undefined
-  if (!entry) return inspect(value, parent, group)
+  if (!entry) {
+    if (group && typeof value === 'object' && value !== null) group.activeChange ??= group.envelopes?.get(value)
+    return inspect(value, parent, group)
+  }
   if (value === parent) throw invalid('next', [], 'holds itself, so it is not plain data')
   if (!typed && entry.draft) throw invalid('data', [], 'is not plain data (function)')
   // Returning the original explicitly discards the public edits to this
@@ -561,17 +780,19 @@ const badChange = 'a handler returns a change or nothing, and is synchronous'
 
 // A change can also be a node in the payload. Save every descriptor by
 // position, including symbols, hidden fields and keys that disappeared.
-function inspect(raw: unknown, parent?: object, group?: Drafts): Change {
+function inspect(raw: unknown, parent?: object, group?: Drafts, fresh = false): Change {
   if (typeof raw !== 'object' || raw === null) throw new CaptureError(badChange)
   if (Change.known(raw)) return raw
   const direct = mirrors.direct
-  return direct ? captureMirrors(() => readChange(direct.resolve(raw), parent, group)) : readChange(raw, parent, group)
+  return direct
+    ? captureMirrors(() => readChange(direct.resolve(raw), parent, group, fresh))
+    : readChange(raw, parent, group, fresh)
 }
 
-function readChange(next: object, parent?: object, group?: Drafts): Change {
+function readChange(next: object, parent?: object, group?: Drafts, fresh = false): Change {
   if (next === parent) throw invalid('next', [], 'holds itself, so it is not plain data')
   if (Array.isArray(next)) throw new CaptureError(badChange)
-  const previous = group?.header(next)
+  const previous = fresh ? undefined : group?.header(next)
   if (previous?.observed) resumeMirrors(previous.observed)
   if (previous?.unreadable) throw new CaptureError(previous.unreadable)
   const proto = prototypeOf(next, previous)
@@ -608,7 +829,7 @@ function readChange(next: object, parent?: object, group?: Drafts): Change {
     while (base !== null && base !== Object.prototype && (!at || !data || !then)) {
       if (base === next || seen.has(base)) throw new CaptureError(badChange)
       const source: object = base
-      const prior = group?.header(source)
+      const prior = fresh ? undefined : group?.prototype(source)
       const record: Header = prior ?? { source, proto: null, enumeration: undefined }
       const read = (key: string) => {
         const field = headerField(record, key)
