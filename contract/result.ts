@@ -60,6 +60,11 @@ const EDITS = Symbol.for('@apackdev/state/answer-edits/v2')
 const shared = globalThis as { [EDITS]?: WeakMap<object, Pending> }
 const edits = (shared[EDITS] ??= new WeakMap<object, Pending>())
 
+function continuedResult(call: Pending, next: Next | undefined, payload: unknown) {
+  const prior = next && call.continuations?.get(next)
+  return prior?.payload === payload ? prior : undefined
+}
+
 export function withEdits(key: object, raw: unknown, settle: Settle): unknown {
   const call = edits.get(key)
   // Wrappers return inside out. The outer definition owns the fields kept on a move.
@@ -211,7 +216,7 @@ export function composedResult(
     const refusal = markedRefusal(header, original?.envelope, control, direct.fields)
     if (!refusal || refusal === 'cycle') return completed
     return refusalCopy(header, (data, refusal) => {
-      const built = copy(data)
+      const built = copy(data, payload)
       if (built === data) carryRefusal(key, refusal, data, direct.fields)
       return built
     })
@@ -226,15 +231,15 @@ export function composedResult(
   // The helper is fresh, but its payload and change still descend from
   // the original. A back edge must fail before observing the source again.
   if (call) {
-    // Returning the original reuses its own inspection. Returning the
-    // editable copy inspects its change anew. Both share the same ancestor.
-    if (next)
-      (call.continuations ??= new WeakMap()).set(next, {
-        payload,
-        control: direct.control,
-        envelope: direct.envelope,
-        fields: direct.fields,
-      })
+    // Each wrapper inspects its editable change anew. Carry the payload's
+    // first reading through those copies unless this call ran a new draft.
+    if (next) {
+      const prior = direct.draft ? undefined : continuedResult(call, value.next, payload)
+      ;(call.continuations ??= new WeakMap()).set(
+        next,
+        prior ?? { payload, control: direct.control, envelope: direct.envelope, fields: direct.fields },
+      )
+    }
     const seen = (call.controls ??= new WeakMap())
     seen.set(copy, { value: copy, control: payload === control ? copy : control })
     // The latest explicit call owns the original. A copy passed through
@@ -323,22 +328,25 @@ function settleResult(
       ? observed
       : inspect(history, raw, field, undefined, undefined, draftsOf(key))
   const { value } = result
-  if (call.controls && (isAnswered(value) || isPrepared(value))) {
-    const payload = isAnswered(value) ? value.answer : value.input
-    const prior = value.next && call.continuations?.get(value.next)
-    if (observed?.fields) resumeResult(key, {}, payload, observed.fields)
-    else if (prior && prior.payload === payload) resumeResult(key, prior, payload, prior.fields)
-  }
+  let edited = false
   // A preparation returned as the final answer is data. Its next is inspected
   // by the plain walk, never executed as a change.
   if ((isAnswered(value) || (field === 'prepared' && isPrepared(value))) && value.next !== undefined) {
     const change = finalChange(key, value.next, !!call.settle, result.control, observed?.original)
     const next = call.settle
       ? call.settle(change, (edit) => {
+          edited = true
           return invoke(key, call, () => runEdit(key, edit))
         })
       : change
     result.change = unpack(selectMove(key, next, root, !!call.settle))
+  }
+  // A new draft in the final handler also starts a fresh handover.
+  if (!edited && call.controls && (isAnswered(value) || isPrepared(value))) {
+    const payload = isAnswered(value) ? value.answer : value.input
+    const prior = continuedResult(call, value.next, payload)
+    if (observed?.fields) resumeResult(key, {}, payload, observed.fields)
+    else if (prior) resumeResult(key, prior, payload, prior.fields)
   }
   // The last edit can itself compose a handler. Hand over its observations
   // after settlement, even if all that survives is the answer payload.

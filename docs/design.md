@@ -812,7 +812,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   fields from an earlier prototype. An unopened plain table reads its children when handed over,
   even if a separate draft copied them earlier. Returning or throwing an independent refusal
   checks its current mark, prototype and data.
-  A spread of a helper can keep its change and payload. An unreadable field left in that copy
+  Forwarding a helper through several handlers, including by spreading it, keeps one observation
+  while the same payload travels with the returned change. This applies to answers and preparations.
+  A new draft reads its inputs anew. An unreadable field left in a forwarded copy
   fails at its own path, even when a fresh alias succeeds first. Replacing the field removes
   that earlier observation. A public row reused by another draft stays editable. The final
   handover checks those edits, including a newly installed getter, without running the getter.

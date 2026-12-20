@@ -752,7 +752,8 @@ only to copies the door itself makes. A spread or an independently constructed e
 - Each direct call and each independent return starts a new observation. Discarding an edit
   that copied a source at 1 cannot make a fresh answer of the source at 2 return 1. A retained
   helper and its original change finish the same observation. Keep one read of each control on
-  that path, including inherited fields and failures. A second explicit call, a new change with
+  that path, including inherited fields and failures. Any number of wrappers can forward the
+  pair of payload and change, including by spreading the helper. A second explicit call, a new change with
   the same prototype or an independently returned or thrown payload gets a fresh reading.
   Validate edits to public copies at handover. A failed read belongs to the field that retained
   it. A successful alias cannot hide that failure, and replacing the field permits repair.

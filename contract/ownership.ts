@@ -339,6 +339,7 @@ export function inspect(
 // the copy builder. Cycles remain repairable until the final handover.
 export type EditNode = Sample & { record: Header; scalar: boolean; priorEdit?: Origin }
 export interface EditReader extends Adapter {
+  retained?: WeakMap<object, Map<PropertyKey, Header>> | undefined
   keep(source: object): boolean
   save(header: Header): void
 }
@@ -410,7 +411,9 @@ export function observeEdit(source: object, edit: EditReader): EditNode[] {
       node.scalar = false
       const next = node.resolve(child, field, edit)
       node.add(name, next, !!field.enumerable)
-      enter(next)
+      // A previously uncopyable field remains on its public row until
+      // replaced. Do not retry it or poison independent aliases.
+      if (edit.retained?.get(node.source)?.get(name)?.source !== next) enter(next)
     } else node.add(name, child, !!field.enumerable)
   }
   return done

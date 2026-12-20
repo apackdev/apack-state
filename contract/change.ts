@@ -312,7 +312,7 @@ export interface Composition {
   scalar?: object
   original?: CompletedChange
   draft?: { local: LocalDrafts; owned: ((value: object) => boolean) | undefined }
-  copy?: (value: unknown) => unknown
+  copy?: (value: unknown, refusal?: object) => unknown
   fields?: Observations
   control?: Header | undefined
   envelope?: Header
@@ -370,10 +370,15 @@ function buildEdit(graph: EditNode[], copies: WeakMap<object, object>, group: Dr
         length = desc
         continue
       }
-      const value = copied(fields[i])
+      // A retained failure belongs to this edge, even when a fresh
+      // alias was copied successfully elsewhere in the same draft.
+      const retained = group.retained?.get(source)?.get(name)
+      const intact = retained && retained.source === fields[i]
+      const value = intact ? fields[i] : copied(fields[i])
+      if (intact) (carried ??= new Map()).set(name, retained)
       // A failed read, malformed array or wrapper could not be copied.
       // Its observation survives only along the edge that retained it.
-      if (value === fields[i] && value !== null && typeof value === 'object' && !copies.has(value)) {
+      else if (value === fields[i] && value !== null && typeof value === 'object' && !copies.has(value)) {
         const prior = records.get(value)
         if (prior) (carried ??= new Map()).set(name, prior)
       }
@@ -484,6 +489,7 @@ function editable(group: Drafts, direct: Composition) {
     // kernel. A frozen row still keeps the identity of its actual owner.
     keep: (source) =>
       !!owned?.(source) || mirrorRaw.has(source) || outer(source) || copies.has(source) || !!ownerOf(source),
+    retained: group.retained,
     resolve: (value) => {
       const target = group.targets.get(value)
       if (!target) return value
@@ -494,10 +500,15 @@ function editable(group: Drafts, direct: Composition) {
     untracked: (read) => read(),
   }
   // Older callers of the shared change class enter this copy with a live scope.
-  return (root: unknown) =>
+  return (root: unknown, refusal?: object) =>
     inspectingResult(() =>
       captureMirrors(() => {
         if (typeof root !== 'object' || root === null) return root
+        const retained = refusal && group.retained?.get(refusal)?.get('data')
+        if (retained?.source === root) {
+          fields.set(root, retained)
+          return root
+        }
         const source = edit.resolve(root)
         buildEdit(observeEdit(source, edit), copies, group, fields)
         complete(group, local, copies)
@@ -582,7 +593,7 @@ class Inspected {
           complete(group, direct.draft.local)
           // A separate answer or prepared payload can still hold the draft.
           let copyPayload: typeof direct.copy
-          direct.copy = (value) => (copyPayload ??= editable(group, direct))(value)
+          direct.copy = (value, refusal) => (copyPayload ??= editable(group, direct))(value, refusal)
         } else {
           direct.copy = editable(group, direct)
           data.value = direct.copy(data.value)
