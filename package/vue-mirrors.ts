@@ -5,10 +5,12 @@ import { directCapture, rawOf } from '../contract/mirrors.ts'
 
 // Even enumerating the keys of a reactive array subscribes the surrounding effect.
 // Isolate that bookkeeping, then release its dependencies even if a proxy throws.
-const untracked = <T>(read: () => T): T => {
+export const untracked = <T>(read: () => T): T => {
   const scope = effectScope(true)
   try {
-    return scope.run(() => new ReactiveEffect(read).run())!
+    // Own only the temporary effect. A proxy trap can create a watcher or
+    // mount a reader during the read, and those belong to the caller's scope.
+    return scope.run(() => new ReactiveEffect(read))!.run()
   } finally {
     scope.stop()
   }

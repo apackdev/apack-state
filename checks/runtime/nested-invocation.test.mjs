@@ -39,6 +39,32 @@ function attempt(scope, from) {
   } catch {}
 }
 
+function askWork(sys, work) {
+  const job = sys.start('job', state()({ answers: { GET: { work } } }))
+  return sys.ask(job, 'GET')
+}
+
+function sourceReader() {
+  const source = { n: 1 }
+  const data = { row: null }
+  const base = state()({
+    data,
+    on: {
+      COPY: () => ({
+        data(d) {
+          d.row = source
+        },
+      }),
+    },
+  })
+  const read = () => base.on.COPY({ type: 'COPY' }, { data }).data.row.n
+  return () => {
+    const first = read()
+    source.n++
+    return [first, read()]
+  }
+}
+
 for (const [name, kernel] of Object.entries({ core, reference })) {
   function system(t, { engine = kernel, ...options } = {}) {
     const defects = []
@@ -104,32 +130,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
   test(`${name} / direct calls from another system's work inspect their own sources`, async (t) => {
     const sys = system(t)
     const other = system(t)
-    const source = { n: 1 }
-    const base = state()({
-      data: { row: null },
-      on: {
-        GO: () => ({
-          data(d) {
-            d.row = source
-          },
-        }),
-      },
-    })
-    const read = () => base.on.GO({ type: 'GO' }, { data: { row: null } }).data.row.n
-    const inner = other.start(
-      'inner',
-      state()({
-        answers: {
-          GET: {
-            work() {
-              const first = read()
-              source.n++
-              return [first, read()]
-            },
-          },
-        },
-      }),
-    )
+    const inner = other.start('inner', state()({ answers: { GET: { work: sourceReader() } } }))
     let reply
     const h = caller(sys, () => {
       reply = other.ask(inner, 'GET')
@@ -138,6 +139,215 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.deepEqual(await reply, { ok: true, value: [1, 2] })
     assert.deepEqual(sys.read(h).data.seen, ['restored'])
   })
+
+  for (const pending of ['work', 'cleanup'])
+    for (const settled of ['fulfilled', 'rejected', 'nested'])
+      test(`${name} / retained ${pending} continuation stays isolated when ${settled}`, async (t) => {
+        const sys = system(t)
+        const other = system(t)
+        const readTwice = sourceReader()
+        let settle, outer
+        const seen = []
+        const later = {
+          // oxlint-disable-next-line unicorn/no-thenable
+          then(resolve, reject) {
+            settle = () => {
+              if (settled === 'rejected') return reject(Error('rejected'))
+              if (settled === 'fulfilled') return resolve(42)
+              resolve({
+                // oxlint-disable-next-line unicorn/no-thenable
+                get then() {
+                  attempt(outer, 'getter')
+                  return (finish) => {
+                    attempt(outer, 'nested')
+                    finish(42)
+                  }
+                },
+              })
+            }
+          },
+        }
+        const reply = askWork(other, (_, { defer }) => {
+          defer(() => {
+            attempt(outer, 'cleanup')
+            seen.push(...readTwice())
+          })
+          if (pending === 'work') return later
+          defer(() => later)
+          return 42
+        })
+        const h = caller(sys, (scope) => {
+          outer = scope
+          settle()
+          seen.push('returned')
+        })
+        await sys.send(h, { type: 'RUN' })
+        assert.deepEqual(
+          await reply,
+          settled === 'rejected'
+            ? { ok: false, failure: { kind: 'failed', message: 'rejected' } }
+            : { ok: true, value: 42 },
+        )
+        assert.deepEqual(seen, [1, 2, 'returned'])
+        assert.deepEqual(sys.read(h).data.seen, ['restored'])
+      })
+
+  test(name + ' / a direct work call suspends the handler through its cleanup', async (t) => {
+    const sys = system(t)
+    const other = system(t)
+    let saved, outer
+    const inner = state()({
+      run: {
+        work(_, { defer }) {
+          attempt(outer, 'work')
+          defer(() => attempt(outer, 'cleanup'))
+          return 42
+        },
+      },
+    })
+    await askWork(other, (_, scope) => {
+      saved = scope
+    })
+    let result
+    const h = caller(sys, (scope) => {
+      outer = scope
+      result = inner.run.work({}, saved)
+    })
+    await sys.send(h, { type: 'RUN' })
+    assert.equal(result, 42)
+    assert.deepEqual(sys.read(h).data.seen, ['restored'])
+  })
+
+  test(name + ' / a joined work signal can abort synchronously in another handler', async (t) => {
+    const sys = system(t)
+    const other = system(t)
+    const controller = new AbortController()
+    const pending = Promise.withResolvers()
+    let outer
+    const seen = []
+    const inner = state()({
+      run: {
+        work(_, { defer }) {
+          defer(() => {
+            seen.push('cleanup')
+            attempt(outer, 'abort')
+          })
+          return pending.promise
+        },
+      },
+    })
+    const reply = askWork(other, (input, scope) => inner.run.work(input, { ...scope, signal: controller.signal }))
+    const h = caller(sys, (scope) => {
+      outer = scope
+      controller.abort()
+      seen.push('returned')
+    })
+    await sys.send(h, { type: 'RUN' })
+    pending.resolve(42)
+    assert.deepEqual(await reply, { ok: true, value: 42 })
+    assert.deepEqual(seen, ['cleanup', 'returned'])
+    assert.deepEqual(sys.read(h).data.seen, ['restored'])
+  })
+
+  for (const status of ['fulfilled', 'rejected'])
+    test(`${name} / a late listener on ${status} work runs outside the handler`, async (t) => {
+      const sys = system(t)
+      const other = system(t)
+      const inner = state()({
+        run: {
+          async work() {
+            if (status === 'rejected') throw Error('rejected')
+            return 42
+          },
+        },
+      })
+      let later
+      const reply = await askWork(other, (input, scope) => {
+        later = inner.run.work(input, scope)
+        return later
+      })
+      assert.equal(reply.ok, status === 'fulfilled')
+      const seen = []
+      const h = caller(sys, (scope) => {
+        const observe = () => {
+          seen.push('listener')
+          attempt(scope, 'late')
+        }
+        if (status === 'rejected') later.catch(observe)
+        else later.then(observe)
+        seen.push('returned')
+      })
+      await sys.send(h, { type: 'RUN' })
+      assert.deepEqual(seen, ['listener', 'returned'])
+      assert.deepEqual(sys.read(h).data.seen, ['restored'])
+    })
+
+  test(name + ' / immediate scheduler delivery suspends the launching handler', async (t) => {
+    const sys = system(t)
+    let outer, launch
+    const other = system(t, {
+      calls(_kind, _id, job, land) {
+        launch = () =>
+          job().then((value) => {
+            attempt(outer, 'delivered')
+            land({ ok: true, value })
+          })
+      },
+    })
+    const reply = askWork(other, () => ({
+      // oxlint-disable-next-line unicorn/no-thenable
+      then: (resolve) => resolve(42),
+    }))
+    const h = caller(sys, (scope) => {
+      outer = scope
+      launch()
+    })
+    await sys.send(h, { type: 'RUN' })
+    assert.deepEqual(await reply, { ok: true, value: 42 })
+    assert.deepEqual(sys.read(h).data.seen, ['restored'])
+  })
+
+  for (const report of ['durable', 'lost'])
+    test(`${name} / ${report} verifies the watermark outside the notifying handler`, async (t) => {
+      let outer, notify
+      let commit = 0
+      const visited = []
+      const defects = []
+      const sys = system(t)
+      const other = system(t, {
+        onDefect: (d) => defects.push(d.message),
+        store: {
+          watermark: true,
+          committed() {
+            if (outer) {
+              visited.push(commit)
+              attempt(outer, 'committed')
+            }
+            return commit
+          },
+          durable: () => commit,
+          watch(told) {
+            notify = told
+            return () => {}
+          },
+          step(run) {
+            run((unit) => unit())
+            return { kind: 'committed', commit: ++commit }
+          },
+        },
+      })
+      other.start('job', state()({ data: { n: 0 } }))
+      const h = caller(sys, (scope) => {
+        outer = scope
+        if (report === 'lost') notify.lost(++commit, 'later commits lost')
+        else notify.durable(commit)
+        outer = undefined
+      })
+      await sys.send(h, { type: 'RUN' })
+      assert.deepEqual(visited, [commit])
+      assert.equal(defects.length, report === 'lost' ? 1 : 0)
+      assert.deepEqual(sys.read(h).data.seen, ['restored'])
+    })
 
   test(`${name} / a busy host isolates immediate capture of queued sends and asks`, async (t) => {
     const sys = system(t)

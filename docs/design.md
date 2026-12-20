@@ -234,6 +234,8 @@ The form remains writable. Sending the same value through `system.send` also cap
 `Bound.send` resolves displayed mirrors to their frozen snapshots during capture. It neither calls getters
 nor subscribes the sender to what it visits. A refusal takes the event's place in the queue. Only the walk
 is isolated from tracking. A synchronous subscriber can still add a dependency to the sending effect.
+A reader or watcher created by a proxy trap or a dynamic address getter belongs to the caller's Vue
+scope. Releasing the temporary tracking effect at the end of the read leaves those readers active.
 The binding isolates every runtime capture made synchronously by a provider's `send`, even if it
 forwards more than once or rebuilds both the address and event. The provider's own reads still
 track. A nested provider restores the enclosing call's tracking rules when it returns or throws.
@@ -803,6 +805,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   Each direct call they make starts with fresh observations. The outer invocation resumes on return
   or throw. This also applies to a queued input on a busy system, late cleanup, callbacks kept
   by a peer, and both the updates and the disposer of a followed view.
+  A thenable can settle synchronously in a different handler. Resolving, rejecting, following
+  another thenable, notifying an immediate listener and draining cleanup on abort all suspend
+  that handler. Calling work directly follows the same rule. A store reporting durability or
+  loss also runs outside its caller, including the check of `committed()` before publication.
   Only the currently executing handler or its explicit draft body may use the scope. Check this before
   resolving a name, including when a trap runs during result inspection or a spread evaluates a
   computed destination.

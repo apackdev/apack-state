@@ -27,10 +27,8 @@
 //   Whole-state or whole-data watches use `{ deep: true }` or a field getter (shallow `watch(bound.state, cb)` fires only on start,
 //   stop, target change, or when an outer watcher observes scope disposal snapping to the frozen kernel snapshot).
 import {
-  ReactiveEffect,
   computed,
   customRef,
-  effectScope,
   getCurrentScope,
   getCurrentWatcher,
   inject,
@@ -59,7 +57,7 @@ import {
   registerMirror,
   revision,
 } from '../contract/mirrors.ts'
-import { eventCapture } from './vue-mirrors.ts'
+import { eventCapture, untracked } from './vue-mirrors.ts'
 import { takeDelivery } from '../host/delivery.ts'
 import {
   address,
@@ -869,10 +867,9 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     // Derive the address through a pull-based `computed` so `Bound.child` and `Bound.state` share one glitch-free
     // reactive node (zero torn reads or duplicate sync runs even for chained `useState(() => mid.child(...))` regardless
     // of mount order, no extraneous getter deps when the address stays the same, and no `watch` `oldValue` clobbering
-    // on re-entrant redirects). `Bound.send` peeks `resolved.value` inside a detached `effectScope(true)` + isolated
-    // `ReactiveEffect` stopped in `finally`, switches this binding if the address moved, and reads its staged run
-    // (or last shown run while stopped / after dispose) while tracking zero Vue refs and leaking nothing into any
-    // active caller `EffectScope`.
+    // on re-entrant redirects). `Bound.send` peeks `resolved.value` without subscribing the sender, switches this
+    // binding if the address moved, and reads its staged run (or last shown run while stopped / after dispose).
+    // A reader mounted by the address getter still belongs to the caller's scope.
     const resolved = computed(() => toValue(source).ref)
     // A source can return to an address while its replacement is still behind the durability gate.
     // Remember run numbers for this reader only, without keeping inactive boxes or snapshots alive.
@@ -937,14 +934,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         return
       }
     }
-    const peekRef = (): string => {
-      const detached = effectScope(true)
-      try {
-        return detached.run(() => new ReactiveEffect(() => resolved.value).run())!
-      } finally {
-        detached.stop()
-      }
-    }
+    const peekRef = (): string => untracked(() => resolved.value)
     if (disposed) {
       switchTo(peekRef())
     } else {

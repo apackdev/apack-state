@@ -58,7 +58,9 @@ const adopt = (
     let calling = true
     let done = false
     let pending: typeof current | undefined
-    const resolve = (value: unknown): void => {
+    // Either callback may resume on a different handler's stack. Suspend that
+    // invocation before even reading the next thenable or draining cleanups.
+    const resolve = outsideHandler((value: unknown): void => {
       if (done) return
       done = true
       if (seen.has(value)) return onRejected(new TypeError('Chaining cycle detected'))
@@ -68,12 +70,12 @@ const adopt = (
       seen.add(next.target)
       if (calling) pending = next
       else adopt(next.target, next.fn, onFulfilled, onRejected, seen)
-    }
-    const reject = (error: unknown): void => {
+    })
+    const reject = outsideHandler((error: unknown): void => {
       if (done) return
       done = true
       onRejected(error)
-    }
+    })
     try {
       current.fn.call(current.target, resolve, reject)
     } catch (error) {
@@ -186,8 +188,10 @@ const deferredBox = <T>(): DeferredBox<T> => {
           }
         }
       }
+      // Pending listeners run under the resolver. An already settled result
+      // can be observed immediately from an unrelated handler instead.
       if (state.kind === 'pending') waiters.push(deliver)
-      else deliver()
+      else inspectingResult(deliver)
       return next.thenable
     },
     catch<R = never>(onrejected?: ((reason: unknown) => R | PromiseLike<R>) | null): Chainable<T | R> {
@@ -531,7 +535,7 @@ export const deferring =
       holdFailure?.(report)
     }
     const deferred = cleanups((error) => (settled ? scope.defect(error) : failed({ threw: true, error })), failed)
-    const unlisten = onAbort(scope.signal, deferred.run)
+    const unlisten = onAbort(scope.signal, outsideHandler(deferred.run))
     const settleAll = (then: () => WorkValue): WorkReturn => {
       const p = deferred.wait()
       if (p === undefined) return then()

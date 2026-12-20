@@ -191,6 +191,73 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.deepEqual(defects, [])
   })
 
+  test(name + ": readers created during capture live in the caller's scope", async (t) => {
+    const { sys, h, defects } = setup(t)
+    const sender = mount(t, sys)
+    const scope = effectScope()
+    t.after(() => scope.stop())
+    const app = createApp({})
+    const { provide, useState } = vueBinding()
+    provide(app, sys)
+    const seen = []
+    const tick = ref(0)
+    const payload = new Proxy(
+      {},
+      {
+        ownKeys() {
+          const reader = app.runWithContext(() => useState('doc'))
+          watchSyncEffect(() => seen.push([reader.state.value.data.title, tick.value]))
+          return []
+        },
+      },
+    )
+    await scope.run(() => sender.send({ type: 'SAVE', payload }))
+    await sys.send(h, { type: 'RENAME', title: 'next' })
+    scope.stop()
+    tick.value++
+    assert.deepEqual(defects, [])
+    assert.deepEqual(seen, [
+      ['one', 0],
+      ['next', 0],
+    ])
+  })
+
+  test(name + ': resolving a new send address preserves watchers created by the getter', async (t) => {
+    const { sys, h, def, defects } = setup(t)
+    const next = sys.start('two', def)
+    const scope = effectScope()
+    t.after(() => scope.stop())
+    const app = createApp({})
+    const { provide, useState } = vueBinding()
+    provide(app, sys)
+    const seen = []
+    const move = ref(false)
+    let sender, sent
+    scope.run(() => {
+      // Send before the binding's own watcher has picked up the new address.
+      watch(
+        move,
+        () => {
+          sent = sender.send({ type: 'SAVE' })
+        },
+        { flush: 'sync' },
+      )
+      sender = app.runWithContext(() =>
+        useState(() => {
+          if (!move.value) return h
+          const reader = app.runWithContext(() => useState('doc'))
+          watchSyncEffect(() => seen.push(reader.state.value.data.title))
+          return next
+        }),
+      )
+      move.value = true
+    })
+    await sent
+    await sys.send(h, { type: 'RENAME', title: 'next' })
+    assert.deepEqual(defects, [])
+    assert.deepEqual(seen, ['one', 'next'])
+  })
+
   test(name + ': forwarding to a second runtime still checks the system, address and displayed run', async (t) => {
     const { sys, h, def, received } = setup(t, secondRuntime)
     const { sys: other } = setup(t)

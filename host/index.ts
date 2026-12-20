@@ -1923,7 +1923,8 @@ export const host = (ports: Ports): Host => {
 
   // Validate at receipt. Publication and failures wait their turn, so a notification from
   // inside step() or sync() cannot re-enter the gate.
-  const reportWatermark = (input: Extract<GateInput, { kind: 'durable' | 'lost' }>): void => {
+  // This can call committed() before the next turn, even from another system's handler.
+  const reportWatermark = outsideHandler((input: Extract<GateInput, { kind: 'durable' | 'lost' }>): void => {
     if (input.kind === 'durable' && (closed !== undefined || storeEnding)) return
     try {
       if (input.kind === 'lost') checkWatermark(input.durable, true)
@@ -1945,7 +1946,7 @@ export const host = (ports: Ports): Host => {
       // A loss received before publication supersedes a now-invalid confirmation.
       if (closed === undefined && input.upTo <= deepestLoss) into(input)
     })
-  }
+  })
 
   // A handler may queue another one before reporting a loss. Refuse both a new unit and a
   // handler about to enter a unit that just failed. No output of this interrupted step escapes.
