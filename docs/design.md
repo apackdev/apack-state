@@ -849,6 +849,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   a copy later leaves that decision intact. On entry the kernel resolves the defaults in use at
   that level together, stopping at the first missing required field. Putting a row in a separate
   field or changing the order of the selected fields preserves sharing.
+  For example, take defaults from an object at revisions 1 and 2. Start a list with both
+  defaults and the object at 2. Removing the object by identity leaves only revision 1, in
+  every field order. Making and discarding an editable copy cannot affect that result.
+  The same rule applies through intermediate copies and children that resolve to the same
+  snapshot. The system reads user fields in their original order before resolving these links.
   An unchanged copy used as the first default can therefore match a later removal by source identity.
   The runtime keeps identity tokens, without retaining earlier editable objects. A long chain
   periodically drops dead intermediates that no reachable history needs. A closer observation

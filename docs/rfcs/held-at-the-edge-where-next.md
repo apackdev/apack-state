@@ -761,6 +761,10 @@ only to copies the door itself makes. A spread or an independently constructed e
   Entry considers the selected fields of a state together. A default may establish the first
   identity for a source or match a live revision. It cannot choose between, add to or erase
   earlier revisions, even if the system has only seen the source through copies.
+  With no earlier observation, several different defaults for one source stay eligible.
+  The next direct observation selects the matching version, if any, and retires the others.
+  A discarded direct call has no effect on that choice. This applies at every depth, including
+  when different child references resolve to the same stored row.
 - A transparent view follows its actual target at each level, including nested projected children.
   Once a view diverges, restoring its fields cannot undo that observation.
 

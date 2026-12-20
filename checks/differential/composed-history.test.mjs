@@ -336,11 +336,85 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
 }
 
 for (const [name, kernel] of Object.entries({ core, reference })) {
+  for (const prior of ['none', 'source', 'delayed']) {
+    test(name + ' / defaults offer distinct revisions only to a fresh history, prior ' + prior, () => {
+      for (const reverse of [false, true]) {
+        const h = new History(kernel)
+        const x = { row: { n: 0 } }
+        const zero = prior === 'delayed' && copy(x)
+        x.row.n = 1
+        const first = prior === 'source' ? h.take(x) : zero && h.take([zero, copy(x)])[1]
+        const a = state()({ data: { x } }).data.x
+        x.row.n = 2
+        const b = state()({ data: { x } }).data.x
+        const fields = reverse ? [x, a, b] : [b, a, x]
+        const def = state()({ data: { fields } })
+        h.begin()
+        const [current, old, again] = h.defaults(def.data.fields)
+        const checkpoint = h.fork()
+        h.finish(false)
+        assert.equal(current, again)
+        assert.notEqual(old, current)
+        if (first) assert.equal(old, first)
+        for (const version of [1, 2]) {
+          x.row.n = version
+          const saved = version === 1 ? old : current
+          const eligible = prior === 'none' || version === 1
+          assert.equal(checkpoint.fork().take(x) === saved, eligible)
+          assert.equal(h.fork().take(x) === saved, prior !== 'none' && version === 1)
+        }
+        x.row.n = 1
+        checkpoint.take(x)
+        x.row.n = 2
+        assert.notEqual(checkpoint.take(x), current)
+      }
+    })
+  }
+
   test(name + ' / declaration aliases keep their identity when reused as defaults', () => {
     const h = new History(kernel)
     const names = ['SAVE']
     const declaration = state()({ postpones: names })
     const doc = state()({ data: { names: declaration.postpones } })
     assert.equal(h.take(names), h.defaults(doc.data.names))
+  })
+
+  test(name + ' / revisions of an editable default stay with that copy after its source moves on', () => {
+    for (const reverse of [false, true]) {
+      const h = new History(kernel)
+      const x = { n: 1 }
+      const y = copy(x)
+      const z = copy(y)
+      const a = state()({ data: { y } }).data.y
+      y.n = 2
+      const b = state()({ data: { y } }).data.y
+      const versions = h.defaults(state()({ data: { items: reverse ? [b, a] : [a, b] } }).data.items)
+      const [first, second] = reverse ? [...versions].reverse() : versions
+      assert.equal(h.take(x), first)
+      x.n = 3
+      h.take(x)
+      assert.equal(h.fork().take(y), second)
+      y.n = 1
+      assert.equal(h.fork().take(y), first)
+      assert.equal(h.take(z), first)
+    }
+  })
+
+  test(name + ' / a restored copy and a descendant use one resolved revision in either order', () => {
+    for (const order of ['yz', 'zy', 'yzx', 'zyx', 'xyz', 'xzy', 'yxz', 'zxy'])
+      for (const prior of [false, true]) {
+        const h = new History(kernel)
+        const x = { row: { n: 1 } }
+        const saved = prior && h.take(x)
+        const y = copy(x)
+        const original = y.row
+        y.row = copy(y.row)
+        const z = copy(y)
+        y.row = original
+        const items = h.take([...order].map((key) => ({ x, y, z })[key]))
+        assert.equal(new Set(items).size, 1, order)
+        if (saved) assert.equal(items[0], saved, order)
+        for (const source of [x, y, z]) assert.equal(h.take(source), items[0], order)
+      }
   })
 }

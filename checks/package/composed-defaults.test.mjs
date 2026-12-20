@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { setImmediate as turn } from 'node:timers/promises'
 import v8 from 'node:v8'
 import vm from 'node:vm'
+import { History } from '../../contract/ownership.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { given, state } from '../../package/index.ts'
@@ -21,6 +22,14 @@ const base = state()({
   },
 })
 const copy = (row) => base.on.COPY({ type: 'COPY', row }, { data, raise() {} }).data.row
+async function collect() {
+  v8.setFlagsFromString('--expose-gc')
+  const gc = vm.runInNewContext('gc')
+  for (let i = 0; i < 5; i++) {
+    await turn()
+    gc()
+  }
+}
 const list = (items) =>
   state()({
     data: { items },
@@ -75,6 +84,95 @@ for (const [k, kernel] of Object.entries({ core, reference })) {
     })
   }
 
+  for (const discarded of [false, true]) {
+    test(k + ' / REMOVE finds the current default in any order, discarded copy=' + discarded, async (t) => {
+      const errors = []
+      const sys = make(t, errors)
+      for (const order of ['abx', 'axb', 'bax', 'bxa', 'xab', 'xba']) {
+        const x = { n: 1 }
+        const a = state()({ data: { x } }).data.x
+        x.n = 2
+        const b = state()({ data: { x } }).data.x
+        if (discarded) copy(x)
+        const items = [...order].map((key) => ({ a, b, x })[key])
+        const h = sys.start(order, list(items))
+        const before = sys.read(h).data.items
+        assert.equal(before[order.indexOf('b')], before[order.indexOf('x')], order)
+        await sys.send(h, { type: 'REMOVE', item: x })
+        assert.deepEqual(sys.read(h).data.items, [{ n: 1 }], order)
+      }
+      assert.deepEqual(errors, [])
+    })
+  }
+
+  for (const replacement of ['copy', 'owned', 'owned with prior parent']) {
+    test(k + ' / a replaced child can resolve to the same default, ' + replacement, async (t) => {
+      const errors = []
+      const sys = make(t, errors)
+      const h = sys.start('source', list([]))
+      for (const order of [
+        'ay',
+        'ya',
+        'xay',
+        'xya',
+        'axy',
+        'ayx',
+        'yxa',
+        'yax',
+        'az',
+        'za',
+        'ayz',
+        'zya',
+        'ayzx',
+        'zyax',
+      ])
+        for (const remove of ['x', 'y']) {
+          const x = { row: { n: 1 } }
+          const y = copy(x)
+          const a = state()({ data: { y } }).data.y
+          if (replacement === 'copy') y.row = copy(y.row)
+          else {
+            await sys.send(h, { type: 'ADD', items: replacement === 'owned' ? [x.row] : [x.row, x] })
+            y.row = sys.read(h).data.items[0]
+          }
+          const z = order.includes('z') ? copy(y) : undefined
+          const doc = sys.start(order + remove, list([...order].map((key) => ({ x, a, y, z })[key])))
+          const items = sys.read(doc).data.items
+          assert.equal(new Set(items.map((item) => item.row)).size, 1, order)
+          assert.equal(new Set(items).size, 1, order)
+          if (replacement === 'owned with prior parent') assert.equal(items[0], sys.read(h).data.items[1], order)
+          await sys.send(doc, { type: 'REMOVE', item: remove === 'x' ? x : y })
+          assert.deepEqual(sys.read(doc).data.items, [], order)
+        }
+      assert.deepEqual(errors, [])
+    })
+  }
+
+  test(k + ' / independent defaults can need opposite orders through their containers', (t) => {
+    const errors = []
+    const sys = make(t, errors)
+    function versions() {
+      const y = copy({ row: { n: 1 } })
+      const first = state()({ data: { y } }).data.y
+      y.row = copy(y.row)
+      return [first, y]
+    }
+    const [a, b] = versions()
+    const [c, d] = versions()
+    const h = sys.start(
+      'doc',
+      list([
+        { a, d },
+        { b, c },
+      ]),
+    )
+    const [left, right] = sys.read(h).data.items
+    assert.equal(left.a, right.b)
+    assert.equal(left.d, right.c)
+    assert.notEqual(left.a, left.d)
+    assert.deepEqual(errors, [])
+  })
+
   test(k + ' / decide which fields were unchanged at definition time', (t) => {
     const errors = []
     const sys = make(t, errors)
@@ -105,17 +203,33 @@ for (const [k, kernel] of Object.entries({ core, reference })) {
       return { first: list([b]), second: list([x]), refs: [x, a, b].map((row) => new WeakRef(row)) }
     }
     const { first, second, refs } = definitions()
-    v8.setFlagsFromString('--expose-gc')
-    const gc = vm.runInNewContext('gc')
-    for (let i = 0; i < 5; i++) {
-      await turn()
-      gc()
-    }
+    await collect()
     for (const ref of refs) assert.equal(ref.deref(), undefined)
     const one = sys.read(sys.start('first', first)).data.items[0]
     const two = sys.read(sys.start('second', second)).data.items[0]
     assert.deepEqual(errors, [])
     assert.equal(one, two)
+  })
+
+  test(k + ' / compacting a chain keeps unresolved revisions after the definitions are collected', async () => {
+    const history = new History(kernel)
+    function enter() {
+      const x = { n: 1 }
+      const y = copy(x)
+      const later = copy(y)
+      const original = list([y])
+      y.n = 2
+      const [kept] = history.defaults(list([original.data.items[0], y]).data.items)
+      x.n = 3
+      history.take(x)
+      return { later, kept, refs: [y, original.data.items[0]].map((row) => new WeakRef(row)) }
+    }
+    const { later, kept, refs } = enter()
+    await collect()
+    for (const ref of refs) assert.equal(ref.deref(), undefined)
+    let row = later
+    for (let i = 0; i < 200; i++) row = copy(row)
+    assert.equal(history.take(row), kept)
   })
 
   for (const first of [true, false]) {

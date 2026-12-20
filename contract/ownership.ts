@@ -812,6 +812,10 @@ function record(
     return
   }
   const cell = put(table, token, prior, new WeakRef(copy), log, mirrored)
+  rememberObservation(table, token, cell, log)
+}
+
+function rememberObservation(table: Entries, token: Token, cell: Cell, log: Undo[] | undefined): void {
   cell.permanent ||= !log
   if (log && !cell.permanent) {
     // A discarded attempt or unreachable replay branch must not keep
@@ -876,6 +880,73 @@ function family(groups: Map<Token, Family>, token: Token): Family {
   return group
 }
 
+// A copy can still resolve to its ancestor after a child was replaced
+// with another copy or an owned snapshot. If y links to x and a sibling
+// selects y, give y first choice of x's identity before either parent
+// freezes. Use the incoming history for every link, including long chains.
+// Only a handover involving an editable intermediate needs this pass.
+// Reorder finished samples, never user reads.
+function orderCopies(
+  graph: Sample[],
+  start: number,
+  table: Entries,
+  memo: Map<Lineage, Token>,
+  defaults: boolean,
+): void {
+  const selected = new Map<Sample, Token>()
+  const linked = new Map<Token, Sample[]>()
+  const used = new Set<Token>()
+  let reorder = false
+  for (let i = start; i < graph.length; i++) {
+    const node = graph[i]!
+    const origin = defaults ? original.get(node.source) : undefined
+    const token = origin?.token ?? identities.get(node.source)
+    if (!token?.editable) continue
+    const edit = !origin ? edits.get(node.source) : undefined
+    const path = edit && unchangedSource(node, edit) ? edit : origin?.lineage
+    const owner =
+      path && !token.get(table)?.value && !table.alternatives?.get(token)?.value ? nearest(path, table, memo) : token
+    if (owner !== token) {
+      let copies = linked.get(token)
+      if (!copies) linked.set(token, (copies = []))
+      copies.push(node)
+      reorder ||= used.has(token)
+    }
+    if (owner.editable) {
+      used.add(owner)
+      selected.set(node, owner)
+    }
+  }
+  if (!reorder) return
+  const done = new Set<Sample>()
+  const open = [graph[graph.length - 1]!]
+  while (open.length) {
+    const node = open[open.length - 1]!
+    if (node.value || done.has(node)) {
+      open.pop()
+      continue
+    }
+    const owner = selected.get(node)
+    const earlier = owner && linked.get(owner)
+    if (earlier && earlier.length) {
+      // Consume each preference once. Even if an earlier revision
+      // contains another as a child, actual data dependencies win.
+      for (let i = earlier.length - 1; i >= 0; i--) open.push(earlier[i]!)
+      earlier.length = 0
+      continue
+    }
+    const depth = open.length
+    for (let i = node.fields.length - 1; i >= 0; i--) {
+      const child = node.fields[i]
+      if (child instanceof Sample && !child.value && !done.has(child)) open.push(child)
+    }
+    if (open.length !== depth) continue
+    graph[start++] = node
+    done.add(node)
+    open.pop()
+  }
+}
+
 // A delayed copy cannot replace a live observation of its source.
 // Keep weak matches for the intervening revisions until the source
 // itself arrives. Undo can point at the prior list without copying it.
@@ -885,8 +956,8 @@ interface Delayed {
   index?: WeakRef<Revisions>
 }
 
-// Only a delayed copy contributes a candidate. In particular, a detached
-// default can match one but must never add itself to the incoming version.
+// Build the index for this handover. A detached default can contribute
+// a local candidate without extending an existing history at publication.
 function revision(group: Family, prior: Delayed | undefined, copy: Snapshot, add: boolean): Snapshot {
   if (!group.index && prior) {
     // Transfer the temporary index to a single writer. A fork or an
@@ -951,7 +1022,10 @@ function publishFamilies(groups: Map<Token, Family>, table: Entries, log: Undo[]
     } else if (group.added || group.delayed) {
       const next: Delayed = group.added ?? { snapshot: new WeakRef(group.delayed!) }
       if (group.index) next.index = new WeakRef(group.index)
-      if (next !== alt?.value) put(token, (table.alternatives ??= new WeakMap()), alt, next, log)
+      if (next !== alt?.value) {
+        const cell = put(token, (table.alternatives ??= new WeakMap()), alt, next, log)
+        if (token.editable) rememberObservation(table, token, cell, log)
+      }
     }
   }
 }
@@ -999,8 +1073,10 @@ function compactLineage(origin: Origin, path: Lineage): Lineage {
         const table = key.deref()
         if (!table || covered.has(key)) continue
         const observation = source.get(table)
-        if (observation?.value || observation?.replay?.deref()) needed = true
-        if (observation?.permanent) covered.add(key)
+        const alternatives = table.alternatives?.get(source)
+        if (observation?.value || alternatives?.value || observation?.replay?.deref() || alternatives?.replay?.deref())
+          needed = true
+        if (observation?.permanent || alternatives?.permanent) covered.add(key)
       }
     }
     if (needed) keep.push(source)
@@ -1018,7 +1094,7 @@ function nearest(path: Lineage, table: Entries, memo: Map<Lineage, Token>): Toke
   for (;;) {
     const { source, earlier } = cursor
     const known = memo.get(cursor)
-    if (known || !earlier || source.get(table)?.value) {
+    if (known || !earlier || source.get(table)?.value || table.alternatives?.get(source)?.value) {
       const found = known ?? source
       while (path !== cursor) {
         memo.set(path, found)
@@ -1426,11 +1502,13 @@ export class History {
     const undo: Undo[] | undefined = this.version.branched ? [] : undefined
     const log = undo ?? this.attempt
     // When an original is also present, do not let visiting it first
-    // change which lineage each copy sees. Only originals of direct
-    // copies need staging. Ordinary events need neither of these maps.
+    // change which lineage each copy sees. Detached defaults can also
+    // carry several revisions of one source. Ordinary events need no maps.
     let pending: Map<Token, Family> | undefined
     let memo: Map<Lineage, Token> | undefined
-    for (const node of graph) {
+    let ordered = false
+    for (let i = 0; i < graph.length; i++) {
+      const node = graph[i]!
       if (node.value) continue
       const origin = defaults ? original.get(node.source) : undefined
       // Forward only the matching prefix. A change in an inner proxy
@@ -1467,16 +1545,28 @@ export class History {
       const edit = token.editable && !origin ? edits.get(observed) : undefined
       const related = edit ? unchangedSource(node, edit) : origin?.lineage?.source
       const path = edit ?? origin?.lineage
-      const shared = entry?.value
-        ? undefined
-        : related && path?.earlier
-          ? nearest(path, table, (memo ??= new Map()))
-          : related
+      // Even a set of conflicting defaults establishes an editable row's
+      // own history. Later edits of its ancestor cannot hide these matches.
+      const alternatives = table.alternatives?.get(token)?.value
+      const shared =
+        entry?.value || alternatives
+          ? undefined
+          : related && path?.earlier
+            ? nearest(path, table, (memo ??= new Map()))
+            : related
+      if (!ordered && (shared?.editable || (origin && !shared && token.editable)) && i + 1 < graph.length) {
+        ordered = true
+        orderCopies(graph, i, table, (memo ??= new Map()), defaults)
+        if (node !== graph[i]) {
+          i--
+          continue
+        }
+      }
       const prior = shared?.get(table)
       const held = previous(token, entry)
       const before = shared ? previous(shared, prior) : held
       const staged = pending?.get(shared ?? token)
-      const delayed = table.alternatives?.get(shared ?? token)?.value as Delayed | undefined
+      const delayed = (shared ? table.alternatives?.get(shared)?.value : alternatives) as Delayed | undefined
       // A definition built from a read already has a snapshot for this kernel. Its detached
       // data remains usable when the original is gone or belongs to another kernel.
       const source = origin?.source.deref()
@@ -1494,7 +1584,8 @@ export class History {
       } else if (staged?.direct && matchesSnapshot(node, staged.direct, 'copy')) copy = staged.direct
       else if (staged?.delayed && matchesSnapshot(node, staged.delayed, 'copy')) copy = staged.delayed
       else copy = materialize(node, before)
-      if (copy !== before && shared) copy = propose(family((pending ??= new Map()), shared), delayed, copy)
+      if (copy !== before && (shared || origin))
+        copy = propose(family((pending ??= new Map()), shared ?? token), delayed, copy)
       else if (copy !== before && (delayed || staged?.index))
         copy = revision(family((pending ??= new Map()), token), delayed, copy, false)
       node.value = copy
@@ -1511,13 +1602,19 @@ export class History {
           const prior = wrapper.get(table)
           if (prior?.value !== copy) record(table, wrapper, prior, copy, log, true)
         }
-      if (token.derived) {
+      if (origin) {
+        // A default is a candidate, never a direct observation. An unchanged
+        // editable copy also establishes a possible match for its own token.
+        if (shared) propose(family((pending ??= new Map()), token), undefined, copy)
+        put(node.source, table.defaults, table.defaults.get(node.source), copy, log)
+      } else if (token.derived || delayed) {
+        // A direct handover retires every earlier candidate, even if
+        // those revisions came solely from definitions of this source.
         const group = family((pending ??= new Map()), token)
         group.direct = copy
         group.mirrored = mirrored
       } else if ((!defaults || !entry?.value) && (copy !== held || mirrored !== entry?.mirrored))
         record(table, token, entry, copy, log, mirrored)
-      if (origin) put(node.source, table.defaults, table.defaults.get(node.source), copy, log)
     }
     if (pending) publishFamilies(pending, table, log, defaults)
     if (undo?.length) {
