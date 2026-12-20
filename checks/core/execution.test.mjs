@@ -5,7 +5,9 @@ import { define } from '../../contract/index.ts'
 import { registerMirror } from '../../contract/mirrors.ts'
 import { execute, History } from '../../contract/ownership.ts'
 import { core } from '../../core/index.ts'
+import { manualClock } from '../../package/testing.ts'
 import { reference } from '../../reference/index.ts'
+import { runtime } from '../../runtime/index.ts'
 
 const state = define({
   data: { xs: [] },
@@ -22,6 +24,67 @@ const instrument = (k) => ({ ...k, step: (config, input, unit) => k.step(config,
 for (const [name, k] of Object.entries({ core, reference })) {
   const items = (config) => k.read(config, 's').data.xs
   const wrapped = instrument(k)
+  const decorated = { ...wrapped, create: (...args) => k.create(...args) }
+
+  test(name + ': a method-only decorator can still identify a kernel by either original method', () => {
+    const methods = Object.fromEntries(Object.entries(decorated))
+    for (const key of ['create', 'step']) {
+      const partial = { ...methods, [key]: k[key] }
+      const history = new History(partial)
+      const first = execute(history, partial, partial.create(), start).config
+      const x = { n: 1 }
+      const added = execute(history, partial, first, event('ADD', x, 2)).config
+      assert.equal(history.take(x), items(added)[0])
+    }
+    assert.throws(() => new History(methods), /execution capability/)
+    assert.throws(() => execute(new History(k), methods, k.create(), start), /execution capability/)
+  })
+
+  test(name + ': method-only proxies can reject symbol reads', async (t) => {
+    const instrumentation = new Proxy(wrapped, {
+      get(target, key) {
+        if (typeof key !== 'string') throw new Error('not a method')
+        return Reflect.get(target, key)
+      },
+    })
+    const sys = runtime(instrumentation)({ clock: manualClock() })
+    t.after(() => sys.close())
+    const h = sys.start('s', state)
+    const x = { n: 1 }
+    await sys.send(h, { type: 'ADD', x })
+    await sys.send(h, { type: 'REMOVE', x })
+    assert.deepEqual(sys.read(h).data.xs, [])
+  })
+
+  test(name + ': a runtime can wrap both create and step', async (t) => {
+    const sys = runtime(decorated)({ clock: manualClock() })
+    t.after(() => sys.close())
+    const h = sys.start('s', state)
+    const x = { n: 1 }
+    await sys.send(h, { type: 'ADD', x })
+    assert.deepEqual(sys.read(h).data.xs, [x])
+    await sys.send(h, { type: 'REMOVE', x })
+    assert.deepEqual(sys.read(h).data.xs, [])
+  })
+
+  for (const [onAdd, onRemove] of [
+    [decorated, k],
+    [k, decorated],
+  ]) {
+    const operation = onAdd === decorated ? 'add' : 'remove'
+    test(name + ': wrapping create and step for ' + operation + ' shares the chosen history on replay', () => {
+      const history = new History(k)
+      const x = { n: 1 }
+      const first = execute(history, decorated, decorated.create(), start).config
+      const added = execute(history, onAdd, first, event('ADD', x, 2)).config
+      assert.equal(history.fork().take(x), items(added)[0])
+      const replay = history.fork()
+      const remove = event('REMOVE', x, 3)
+      assert.deepEqual(items(execute(history, onRemove, added, remove).config), [])
+      assert.deepEqual(items(execute(replay, k, added, remove).config), [])
+    })
+  }
+
   for (const nested of [false, true]) {
     test(name + ': an input cannot resolve its own mirror to hide a cycle, nested=' + nested, () => {
       const cfg = k.step(k.create(), start).config

@@ -1276,14 +1276,33 @@ function materialize(node: Sample, previous: object | undefined): object {
 
 type Run = (history: History, config: Config, input: Input, unit?: Unit, handed?: boolean) => Stepped
 type Validate = (fields: Readonly<Record<string, unknown>>) => string | undefined
-const kernels = new WeakMap<Kernel['step'], Run>()
-const readers = new WeakMap<Kernel['step'] | Kernel['create'], Reader>()
-const validators = new WeakMap<Kernel['step'] | Kernel['create'], Validate>()
+// Spreading a kernel carries its execution with it even when a decorator
+// wraps every method. No input, configuration or snapshot carries this key.
+const execution = Symbol('kernel execution')
+interface Execution {
+  readonly reader: Reader
+  readonly validate: Validate
+  readonly run: Run
+  readonly step: Kernel['step']
+}
+interface KernelExecution {
+  readonly [execution]?: Execution
+}
+
+// Method-only decorators written before the execution key can still
+// identify their kernel by either method if they leave it intact.
+const methods = new WeakMap<Kernel['create'] | Kernel['step'], Execution>()
+function executionOf(kernel: Kernel & KernelExecution): Execution {
+  const capability = methods.get(kernel.step) ?? methods.get(kernel.create) ?? kernel[execution]
+  if (!capability) throw new Error('a kernel decorator must preserve the kernel’s execution capability')
+  return capability
+}
+
 // Only a synchronous instrumented call needs to find its execution again. A decorator
 // can copy the envelope, so match the kernel and configuration. Only the original
 // envelope, if already checked by the host, may take the validation shortcut.
 interface Delegation {
-  readonly create: Kernel['create']
+  readonly execution: Execution
   readonly config: Config
   readonly history: History
   readonly checked: Input | undefined
@@ -1304,12 +1323,15 @@ function scoped(frame: Delegation | undefined, invoke: () => Stepped): Stepped {
 // A raw host input must pass the selected kernel's envelope check before its payload
 // contributes to history. The fields here have already been collected by the host.
 export function validateEnvelope(kernel: Kernel, fields: Readonly<Record<string, unknown>>): string | undefined {
-  const validate = validators.get(kernel.step) ?? validators.get(kernel.create)
-  if (!validate) throw new Error('the kernel has no input validation')
-  return validate(fields)
+  return executionOf(kernel).validate(fields)
 }
 
-export function stepping(reader: Reader, run: Run, create: Kernel['create'], validate: Validate): Kernel['step'] {
+export function stepping(
+  reader: Reader,
+  run: Run,
+  create: Kernel['create'],
+  validate: Validate,
+): KernelExecution & Pick<Kernel, 'step'> {
   // Only bare step callers use configurations as replay checkpoints. An executing
   // host owns its history separately, even when a gate holds many configurations.
   const checkpoints = new WeakMap<Config, History>()
@@ -1324,7 +1346,7 @@ export function stepping(reader: Reader, run: Run, create: Kernel['create'], val
     if (!frame) return bare(config, input, unit)
     // Code inside a step can run another step from this very configuration.
     return scoped(undefined, () => {
-      if (frame.create !== create || frame.config !== config) return bare(config, input, unit)
+      if (frame.execution !== capability || frame.config !== config) return bare(config, input, unit)
       // A decorator can run the same input several ways and discard all but one.
       // Each attempt starts at the caller's checkpoint, never at a sibling's result.
       const branch = frame.history.fork()
@@ -1333,12 +1355,10 @@ export function stepping(reader: Reader, run: Run, create: Kernel['create'], val
       return result
     })
   }
-  readers.set(step, reader)
-  readers.set(create, reader)
-  validators.set(step, validate)
-  validators.set(create, validate)
-  kernels.set(step, run)
-  return step
+  const capability = Object.freeze({ reader, validate, run, step })
+  methods.set(create, capability)
+  methods.set(step, capability)
+  return { [execution]: capability, step }
 }
 
 export function execute(
@@ -1349,15 +1369,16 @@ export function execute(
   unit?: Unit,
   handed = false,
 ): Stepped {
-  const run = kernels.get(kernel.step)
-  if (run) {
+  const capability = executionOf(kernel)
+  if (kernel.step === capability.step) {
+    const { run } = capability
     if (!delegation) return run(history, config, input, unit, handed)
     return scoped(undefined, () => run(history, config, input, unit, handed))
   }
   // Keep candidate histories only for this call. No gate-held configuration
   // needs a checkpoint, even if the decorator keeps its results for tracing.
   const branches = new Map<Stepped, History>()
-  const frame = { create: kernel.create, config, history, checked: handed ? input : undefined, branches }
+  const frame = { execution: capability, config, history, checked: handed ? input : undefined, branches }
   let selected: History | undefined
   try {
     const result = scoped(frame, () => kernel.step(config, input, unit))
@@ -1389,8 +1410,7 @@ export class History {
   private readonly ours: Marks
 
   constructor(kernel: Kernel | Reader, version?: Version) {
-    const reader = typeof kernel === 'function' ? kernel : (readers.get(kernel.step) ?? readers.get(kernel.create))
-    if (!reader) throw new Error('the kernel has no capture operation')
+    const reader = typeof kernel === 'function' ? kernel : executionOf(kernel).reader
     this.reader = reader
     this.ours = owned(reader)
     this.version = version ?? { table: new Entries() }

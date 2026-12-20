@@ -594,6 +594,9 @@ Two things follow from the rows being the store's.
   successful captures even if one handler rolled back. A store abort, unknown result or loss discards the
   attempted successor. Neither the gate nor a published configuration keeps a history checkpoint.
   Internal callers use `execute` with an explicit history when replaying or instrumenting steps.
+  To instrument a kernel, spread it and replace the methods being observed. The spread keeps its
+  private execution key even when both `create` and `step` are wrapped. A decorator that copies
+  only string keys must leave at least one of those methods intact to identify the kernel.
   A decorator may copy the input and try several branches. Return the chosen step result so its history
   is the one kept. Bare `kernel.step` remembers a checkpoint for each new configuration. A stale input
   returns the identical configuration and cannot advance that checkpoint. Use `execute` to keep all

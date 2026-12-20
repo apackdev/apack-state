@@ -3615,8 +3615,6 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
   return w.discarded?.length ? { ...result, discarded: w.discarded } : result
 }
 
-const step = stepping(reader, isolateStep(advance), create, checkEnvelope)
-
 const snapshot = (config: Config): Readonly<Record<string, Value>> => {
   const all: Record<string, OwnedValue> = Object.create(null)
   const cfg = open(config)
@@ -3657,7 +3655,7 @@ const sizeOf = (config: Config): number => {
 export const reference: Kernel = {
   gate,
   create,
-  step,
+  ...stepping(reader, isolateStep(advance), create, checkEnvelope),
   read: (config, ref) => {
     const cfg = open(config)
     const r = cfg.running[ref]
