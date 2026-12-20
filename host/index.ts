@@ -451,25 +451,6 @@ const safeReason = (value: unknown): string => {
   return safeText(value)
 }
 
-// A transaction callback belongs to one attempt. A retained callback must not be
-// able to run a handler in a later transaction or advance its provisional history.
-const transaction = (store: Store, step: Store['step'], run: (unit: Unit) => void): StepEnded => {
-  let pending: typeof run | undefined = run
-  try {
-    return step.call(
-      store,
-      outsideHandler((unit) => {
-        const invoke = pending
-        if (!invoke) throw new Error('a store step can run only once, inside its transaction')
-        pending = undefined
-        invoke(unit)
-      }),
-    )
-  } finally {
-    pending = undefined
-  }
-}
-
 // Retries block the host synchronously. Keep even a misconfigured store bounded.
 const retryLimit = (limit = 3): number => (Number.isInteger(limit) && limit >= 0 && limit <= 32 ? limit : 0)
 
@@ -2037,6 +2018,25 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (storeStopped()) throw new Error('the store stopped during a step')
   }
 
+  // A transaction callback belongs to one attempt. A retained callback must not be
+  // able to run a handler in a later transaction or advance its provisional history.
+  const transaction = (step: Store['step'], run: (unit: Unit) => void): StepEnded => {
+    let pending: typeof run | undefined = run
+    try {
+      return step.call(
+        store,
+        outsideHandler((unit) => {
+          const invoke = pending
+          if (!invoke) throw new Error('a store step can run only once, inside its transaction')
+          pending = undefined
+          invoke(unit)
+        }),
+      )
+    } finally {
+      pending = undefined
+    }
+  }
+
   const take = (input: Body): void => {
     const from =
       ties.delete(input) && (input.kind === 'event' || input.kind === 'ask')
@@ -2108,7 +2108,7 @@ export const host = outsideHandler((ports: Ports): Host => {
           const step = store.step
           if (storeStopped()) return
           stepped = undefined
-          const result = transaction(store, step, attempt)
+          const result = transaction(step, attempt)
           if (result === null || typeof result !== 'object') break
           const kind = result.kind
           if (kind === 'committed') {
