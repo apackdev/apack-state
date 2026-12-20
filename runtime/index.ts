@@ -3,7 +3,7 @@
 // what it does beyond the host is name things, peers, ports and handles, and hand each to the host's ports.
 import { outsideHandler } from '../contract/change.ts'
 import { entryPoints } from '../contract/ports.ts'
-import type { Adapter } from '../contract/ownership.ts'
+import { deliveryKey, deliveryToken, type Adapter } from '../contract/ownership.ts'
 import type { AnyEvent, Data, Kernel, Limits, Outcome, StepLog, Unit, Value } from '../contract/index.ts'
 import {
   peersOf,
@@ -668,10 +668,10 @@ export const sendRun = (
 ): Promise<void> => {
   const ops = runOps.get(system)
   if (!ops) throw new Error('sendRun requires a system made by runtime()')
-  // Keep the handle plain and safe to proxy or include in an event. A frozen key survives
-  // both a shallow copy and Vue reactive queues without exposing host functions.
-  const key = Object.freeze({})
-  targets.set(key, { ref, owner: ops.key, run, delivery, adapter })
+  // Capture preserves the identity of this empty key through a queue.
+  // The actual run, delivery and adapter stay in the weak table.
+  const key = deliveryKey()
+  targets.set(deliveryToken(key), { ref, owner: ops.key, run, delivery, adapter })
   const to = { ref, [targeted]: key }
   return forward(system, to, event, adapter)
 }
@@ -1001,7 +1001,7 @@ export const runtime = (kernel: Kernel) =>
       send: (to, event) => {
         const ref = to.ref
         const key = targetKey(to)
-        const target = key && targets.get(key)
+        const target = key && targets.get(deliveryToken(key))
         if (key && (target?.owner !== ops.key || target.ref !== ref))
           throw new Error('A Vue binding must forward a send to its original system and address')
         const adapter = target?.adapter ?? registry.captures?.get(to) ?? registry.providerCapture

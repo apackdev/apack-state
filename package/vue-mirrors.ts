@@ -1,17 +1,21 @@
 import { effectScope, isRef, ReactiveEffect } from 'vue'
 import type { Adapter } from '../contract/ownership.ts'
 
-import { directCapture, rawOf } from '../contract/mirrors.ts'
+import { directCapture, mirrors, rawOf } from '../contract/mirrors.ts'
 
 // Even enumerating the keys of a reactive array subscribes the surrounding effect.
 // Isolate that bookkeeping, then release its dependencies even if a proxy throws.
 export const untracked = <T>(read: () => T): T => {
   const scope = effectScope(true)
+  const before = mirrors.effect
   try {
     // Own only the temporary effect. A proxy trap can create a watcher or
     // mount a reader during the read, and those belong to the caller's scope.
-    return scope.run(() => new ReactiveEffect(read))!.run()
+    const effect = scope.run(() => new ReactiveEffect(read))!
+    mirrors.effect = effect
+    return effect.run()
   } finally {
+    mirrors.effect = before
     scope.stop()
   }
 }

@@ -18,6 +18,7 @@ if (process.argv[2] !== 'probe') {
         cold: 'cold first reader mounts in an event descriptor',
         warm: 'warm first reader mounts in an event descriptor',
         projection: 'a late projection preserves missing keys and mirror identity',
+        enumeration: 'a wrapper mounts the first reader while listing its keys',
         prototype: 'a wrapper mounts the first reader while forwarding its prototype',
       })) {
         test([kernel, sender, description].join(' '), () => {
@@ -74,16 +75,22 @@ async function probe(name, sender, scenario) {
         send: (target, event) => destination.send(target, event),
       })
     const send = (event) => (bound ? bound.send(event) : destination.send(to, event))
-    if (scenario === 'prototype') {
+    if (scenario === 'prototype' || scenario === 'enumeration') {
       let view
       const wrapped = new Proxy(
         {},
         {
-          getPrototypeOf() {
+          getPrototypeOf:
+            scenario === 'prototype'
+              ? () => {
+                  view ??= mount(source).state.value
+                  return Reflect.getPrototypeOf(view.data)
+                }
+              : undefined,
+          ownKeys() {
             view ??= mount(source).state.value
-            return Reflect.getPrototypeOf(view.data)
+            return Reflect.ownKeys(view.data)
           },
-          ownKeys: () => Reflect.ownKeys(view.data),
           getOwnPropertyDescriptor(_, key) {
             if (key === 'extra') void source.send(from, { type: 'MOVE', at: 'b', title: 'two' })
             return Reflect.getOwnPropertyDescriptor(view.data, key)

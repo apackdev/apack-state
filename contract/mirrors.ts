@@ -12,6 +12,7 @@ export interface MirrorFields {
   views?: WeakMap<object, object>
   unreadable?: WeakMap<object, unknown>
   wrappers?: WeakMap<object, Inspection>
+  markers?: WeakMap<object, object | null>
   parents?: WeakMap<object, object | null>
   earlier?: MirrorFields[]
 }
@@ -22,6 +23,10 @@ interface Mirrors {
   readonly mirrorRaw: WeakMap<object, (track: boolean) => object>
   readonly mirrorKey: symbol
   enumeration: number
+  effect?: object | undefined
+  discovering?: object | undefined
+  enter?: <T>(read: () => T, direct: boolean) => T
+  current?: (() => boolean) | undefined
   probing?: Inspection | null | undefined
   inspecting?: Inspection | undefined
   projections?: WeakMap<object, 'root' | 'group' | object>
@@ -44,7 +49,8 @@ export const { mirrorRaw, mirrorKey } = mirrors
 // observations even when it reads a mirror that the outer send is still using.
 export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: MirrorFields): T {
   const outer = mirrors.fields
-  const { probing, inspecting, samples, open, enumeration } = mirrors
+  const { probing, inspecting, samples, open, enumeration, discovering, current } = mirrors
+  mirrors.discovering = mirrors.current = undefined
   mirrors.probing = mirrors.inspecting = undefined
   mirrors.samples = mirrors.open = undefined
   // Even the first reader can mount in a descriptor trap. Reserve the
@@ -53,8 +59,12 @@ export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: Mi
   try {
     if (earlier) resumeMirrors(earlier)
     adapter?.resume?.()
-    return adapter ? adapter.untracked(read) : read()
+    const enter = mirrors.enter
+    if (!enter) return adapter ? adapter.untracked(read) : read()
+    return adapter ? adapter.untracked(() => enter(read, adapter === mirrors.direct)) : enter(read, false)
   } finally {
+    mirrors.discovering = discovering
+    mirrors.current = current
     mirrors.probing = probing
     mirrors.inspecting = inspecting
     mirrors.samples = samples
@@ -67,10 +77,15 @@ export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: Mi
 // A trap can synchronously run another host. That turn's handlers,
 // publications and subscribers read live views, outside the trap's walk.
 export function suspendMirrors(): () => void {
-  const { fields, probing, inspecting, enumeration } = mirrors
+  const { fields, probing, inspecting, enumeration, discovering, current, effect } = mirrors
+  mirrors.effect = undefined
+  mirrors.discovering = mirrors.current = undefined
   mirrors.probing = mirrors.inspecting = mirrors.fields = undefined
   return () => {
+    mirrors.effect = effect
     mirrors.fields = fields
+    mirrors.discovering = discovering
+    mirrors.current = current
     mirrors.probing = probing
     mirrors.inspecting = inspecting
     mirrors.enumeration = enumeration
@@ -163,6 +178,43 @@ export function projectedParent(source: object, origin: 'root' | 'group' | objec
   parents.set(source, origin)
 }
 
+// A facade over an ordinary target may only forward keys and descriptors.
+// Discover the view *inside* either trap. Even the key list can open a
+// projected getter. A nested read must restore the enclosing facade.
+function discover<T>(source: object, read: (source: object) => T): T {
+  const before = mirrors.discovering
+  mirrors.discovering = source
+  try {
+    return read(source)
+  } finally {
+    mirrors.discovering = before
+  }
+}
+
+export function inspectingView(view: object): boolean {
+  // A later walk may resume the wrapper under a new tracking effect.
+  // Carry the view forward and check the reader of the active walk.
+  if (mirrors.inspecting?.() === view) return mirrors.current?.() ?? true
+  const { discovering: source, current } = mirrors
+  if (!source || !current?.() || source === view) return false
+  const fields = observations()
+  let marker = fields.markers?.get(source)
+  if (marker === undefined) {
+    // The private descriptor can itself run user code. Read it just once,
+    // even if the facade consults several views or hides its marker.
+    mirrors.discovering = undefined
+    marker = markerOf(source)
+    mirrors.discovering = source
+    ;(fields.markers ??= new WeakMap()).set(source, marker)
+  }
+  if (marker !== view) return false
+  if (!fields.wrappers?.has(source)) {
+    fieldsOf(source)
+    ;(fields.wrappers ??= new WeakMap()).set(source, () => view)
+  }
+  return true
+}
+
 // A wrapper can enumerate a table before or after its parent. The walker
 // compacts missing fields in place, so it receives a fresh list below.
 export function projectedKeys(source: object): (string | symbol)[] {
@@ -177,7 +229,7 @@ export function projectedKeys(source: object): (string | symbol)[] {
     }
   const view = projectedWrapper(source)
   const before = mirrors.enumeration
-  keys = view ? through(view, () => Reflect.ownKeys(source)) : Reflect.ownKeys(source)
+  keys = view ? through(view, () => Reflect.ownKeys(source)) : discover(source, Reflect.ownKeys)
   if (before !== mirrors.enumeration) {
     const via = rawOf(source, false)
     if (via) (store.views ??= new WeakMap()).set(source, via)
@@ -296,10 +348,10 @@ function through<T>(view: Inspection, read: () => T): T {
 }
 
 export function captureField(source: object, key: PropertyKey): PropertyDescriptor | undefined {
-  const view = mirrors.fields && projectedWrapper(source)
-  return view
-    ? through(view, () => Reflect.getOwnPropertyDescriptor(source, key))
-    : Reflect.getOwnPropertyDescriptor(source, key)
+  if (mirrors.fields === undefined) return Reflect.getOwnPropertyDescriptor(source, key)
+  const view = projectedWrapper(source)
+  const read = () => Reflect.getOwnPropertyDescriptor(source, key)
+  return view ? through(view, read) : discover(source, read)
 }
 
 // Use the ordinary capture path until the first binding creates a mirror.
@@ -325,21 +377,26 @@ export const rawOf = (value: unknown, track: boolean): object | undefined => {
   if (value === null || typeof value !== 'object') return undefined
   const direct = mirrorRaw.get(value)
   if (direct) return direct(track)
-  let key: unknown
+  const saved = track ? undefined : mirrors.fields?.markers?.get(value)
+  const key = saved === undefined ? markerOf(value) : saved
+  return key ? mirrorRaw.get(key)?.(track) : undefined
+}
+
+function markerOf(value: object): object | null {
   try {
-    key = Object.getOwnPropertyDescriptor(value, mirrorKey)?.value
+    const key: unknown = Object.getOwnPropertyDescriptor(value, mirrorKey)?.value
+    return key !== null && typeof key === 'object' ? key : null
   } catch {
-    // Proxies may refuse unknown symbols. Their own event fields are still checked below.
-    return undefined
+    // A refused private descriptor leaves the facade's visible fields to be checked.
+    return null
   }
-  return key !== null && typeof key === 'object' ? mirrorRaw.get(key)?.(track) : undefined
 }
 
 // Direct mirrors resolve in one lookup. Only look for a wrapper when a mirror was
 // enumerated. Its raw value is a candidate: the reader must check the wrapper's own
 // fields first, since a proxy can hide, replace or refuse any of them.
 export function mirrorKeys(keys: (string | symbol)[]) {
-  mirrors.enumeration++
+  if (!mirrors.discovering || !mirrors.current || mirrors.current()) mirrors.enumeration++
   return keys
 }
 // The key list can be reused by a projection of a projection. Preserve
@@ -358,7 +415,7 @@ export const directCapture: Adapter = {
       return via ? { via, keys } : keys
     }
     const before = mirrors.enumeration
-    const keys = Reflect.ownKeys(value)
+    const keys = discover(value, Reflect.ownKeys)
     if (before === mirrors.enumeration) return keys
     const via = rawOf(value, false)
     return via ? { via, keys } : keys

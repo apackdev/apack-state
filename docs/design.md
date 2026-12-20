@@ -248,7 +248,10 @@ displayed view and participate in deep watches. Capture refuses an own or inheri
 invoking it, including on a partial projection and through a transparent wrapper. Sending an entire
 outside object still requires a plain prototype. A parent and its displayed child share one observation
 in either order, including a keyed table in `pending` or `armed`. The same applies to a raw projected
-object sent alongside a transparent wrapper of its view. Within one send, the first observation
+object sent alongside a transparent wrapper of its view. A facade can use a separate target
+and forward the view's keys and descriptors. It must forward the private descriptor too, even
+when asked from inside its own key or descriptor trap. The reader still checks the fields the
+facade actually exposes. Within one send, the first observation
 of a mirror selects the revision for its root, data, pending and armed tables, even if another
 system publishes an update during inspection. This applies to direct and bound sends even if a
 proxy trap mounts the first reader halfway through the event. Previously observed keys,
@@ -260,7 +263,12 @@ Ordinary component reads may still evaluate getters. A synchronous watcher trigg
 keeps its usual view, even when it reads the same fields being captured. Vue exposes the current watcher
 during callbacks. To tell a watch source getter apart from the enclosing capture, the binding also
 checks the subscriber on Vue 3.5's tracking link when available. That link is an implementation detail.
-Run the synchronous watcher cases in `vue-capture.test.mjs` when upgrading Vue.
+For a direct `system.send` in an effect, Vue's development `onTrack` hook can see the reader
+check with no field key. That check never triggers an update. A direct send still tracks reactive
+inputs. A bound send isolates the check along with the event. A handler's returned change is
+inspected outside the sender's tracking scope, including inside watch source getters and standalone
+effects. Editing a reactive result later cannot repeat the send. Run the synchronous watcher cases
+in `vue-capture.test.mjs` and `vue-forwarding.test.mjs` when upgrading Vue.
 
 Both send methods resolve a registered mirror in constant time. For a proxy around a mirror the visible fields
 decide what is sent. A filtered or changed field stays filtered or changed. Only a matching prototype,
@@ -289,7 +297,12 @@ in the other installations before the host reports the first failure.
 
 Vue captures the methods at each `provide`. Keeping any original runtime method among `read`, `send` and
 `subscribe` identifies the system. Forward the original handle when decorating `send` so a click stays with
-the run the reader saw. A decorated `read` can project a snapshot, for example to format its data.
+the run the reader saw. A queue can store the handle in state, even in another compatible installation
+in the same JavaScript realm. Copies keep the association with the original run. A stopped run
+ignores a late click. Forwarding to a different system or address throws. Rebuilding a handle
+from its address alone loses that association.
+
+A decorated `read` can project a snapshot, for example to format its data.
 Return a stable view for each snapshot, preserve whether the state is running, and read the same
 address on the same system. Apps can display different views of one address. Each view is cached
 by the original snapshot, including for a route send that settles after another change. Mixing methods

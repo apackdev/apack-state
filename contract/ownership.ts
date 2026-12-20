@@ -537,6 +537,7 @@ interface DefaultSource {
   lineage?: Lineage
 }
 interface Sources {
+  deliveryKeys?: WeakMap<object, object>
   original: WeakMap<object, DefaultSource>
   identities: SourceIndex
   edits?: { get(source: object): Origin | undefined; set(copy: object, origin: Origin): unknown }
@@ -550,7 +551,26 @@ const sources = (shared[SOURCES] ??= {
 const { original, identities } = sources
 const edits = (sources.edits ??= identities.edits ?? new WeakMap<object, Origin>())
 
+// A queued handle can cross installations or kernels. Carry only its
+// routing identity through copies. The token itself must never enter
+// history or it can keep every subsequent copy of the key alive.
+const deliveryKeys = (sources.deliveryKeys ??= new WeakMap<object, object>())
+
+export function deliveryKey(): object {
+  const key = Object.freeze({})
+  deliveryKeys.set(key, {})
+  return key
+}
+
+export const deliveryToken = (key: object): object => deliveryKeys.get(key) ?? key
+
+function copyDeliveryKey(copy: object, source: object): void {
+  const key = deliveryKeys.get(source)
+  if (key) deliveryKeys.set(copy, key)
+}
+
 export function remember(copy: object, value: object): void {
+  copyDeliveryKey(copy, value)
   const prior = original.get(value)
   const source: DefaultSource = prior ?? { token: identity(value), source: new WeakRef(value) }
   if (!prior && source.token.editable) {
@@ -1135,6 +1155,7 @@ function lineage(prior: Origin): Lineage {
 }
 
 export function rememberEdit(copy: object, node: EditNode): void {
+  if (!node.keys.length) copyDeliveryKey(copy, node.source)
   // This object was just allocated by the builder. Its public identity
   // and its link to the source are distinct.
   const token: Token = new WeakMap()
@@ -1266,6 +1287,7 @@ function materialize(node: Sample, previous: object | undefined): object {
   if (prototype === Object.prototype && !hidden && keys.length === 2)
     return { [keys[0]!]: fields[0], [keys[1]!]: fields[1] }
   const copy = prototype === Array.prototype ? [] : Object.create(prototype)
+  if (!keys.length) copyDeliveryKey(copy, node.source)
   for (let i = 0; i < fields.length; i++) {
     const key = keys[i]!
     if (prototype === Array.prototype && key === 'length') copy.length = node.length

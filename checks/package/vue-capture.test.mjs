@@ -992,7 +992,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
   })
 
   for (const group of ['data', 'pending', 'armed'])
-    for (const nested of ['mirror', 'wrapped mirror'])
+    for (const nested of ['mirror', 'wrapped mirror', 'forwarding facade'])
       for (const wrap of [false, true])
         test(`${name}: a projection of a ${nested} refuses its ${group} getter, outer wrapped=${wrap}`, async (t) => {
           const { sys, received, defects } = setup(t)
@@ -1013,7 +1013,19 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           const data = inner.state.value[group]
           const outer = mount(t, {
             ...sys,
-            read: (h) => ({ ...sys.read(h), [group]: nested === 'mirror' ? data : new Proxy(data, {}) }),
+            read: (h) => ({
+              ...sys.read(h),
+              [group]:
+                nested === 'mirror'
+                  ? data
+                  : nested === 'wrapped mirror'
+                    ? new Proxy(data, {})
+                    : new Proxy(Object.create(Reflect.getPrototypeOf(data)), {
+                        get: (_target, key) => Reflect.get(data, key),
+                        ownKeys: () => Reflect.ownKeys(data),
+                        getOwnPropertyDescriptor: (_target, key) => Reflect.getOwnPropertyDescriptor(data, key),
+                      }),
+            }),
           })
           const part = group === 'data' ? outer.state.value.data : outer.state.value[group].uploads
           reads = 0

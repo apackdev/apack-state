@@ -53,6 +53,8 @@ import {
   mirrorKeys,
   mirrorField,
   mirrorKey,
+  directCapture,
+  inspectingView,
   projectedField,
   projectedKeys,
   projectedParent,
@@ -279,17 +281,59 @@ const containerAt = (parent: object, key: string, mode: ReadMode, optional = fal
 // A wrapper trap can wake a synchronous watcher of this very view. Vue
 // exposes the watcher while running its callback, but not while running a
 // watch source getter. In Vue 3.5 the tracking link also identifies the
-// current subscriber. Use it only when present. This probe belongs to one
-// wrapper observation, is never triggered and never lives on the mirror.
-function inspectWrapper(view: object): void {
-  if (mirrors.probing === undefined) return
-  const watcher = getCurrentWatcher()
-  const probe = customRef<unknown>((track) => ({
+// current subscriber. Reuse a probe only while idle. Once it has tracked
+// an effect it belongs to that capture alone and is never triggered.
+const readerProbe = () =>
+  customRef<unknown>((track) => ({
     get: () => (track() as unknown as { sub?: unknown } | undefined)?.sub,
     set: deny,
   }))
+let idle = readerProbe()
+function outsideEffect() {
+  if (getCurrentWatcher()) return false
+  if (idle.value === undefined) return true
+  idle = readerProbe()
+  return false
+}
+function sameReader(): () => boolean {
+  const watcher = getCurrentWatcher()
+  // The callback's watcher can differ from the active subscriber. A
+  // binding already knows its temporary subscriber, a direct send must
+  // observe the actual one before a trap can wake a different reader.
+  const expected = mirrors.effect
+  if (expected) {
+    let probe: ReturnType<typeof readerProbe> | undefined
+    return () => {
+      if (getCurrentWatcher() !== watcher) return false
+      const actual = (probe ??= readerProbe()).value
+      return actual === undefined || actual === expected
+    }
+  }
+  const probe = idle
   const owner = probe.value
-  mirrors.probing = () => (getCurrentWatcher() === watcher && probe.value === owner ? view : undefined)
+  if (owner === undefined && !watcher) return outsideEffect
+  idle = readerProbe()
+  return () => getCurrentWatcher() === watcher && probe.value === owner
+}
+
+// A facade can mount the first reader inside its ownKeys trap.
+mirrors.enter ??= <T>(read: () => T, direct: boolean): T => {
+  const run = () => {
+    mirrors.current = sameReader()
+    mirrors.effect = undefined
+    return read()
+  }
+  // Direct inputs track reactive values as usual. Checking a handler
+  // result must not subscribe the sender, even inside a watch source
+  // or a bare effect, where Vue exposes no current watcher.
+  return direct || mirrors.effect ? run() : untracked(run)
+}
+mirrors.direct ??= directCapture
+
+function inspectWrapper(view: object): void {
+  if (mirrors.probing === undefined) return
+  const current = mirrors.current ?? sameReader()
+  if (current()) mirrors.probing = () => view
 }
 
 const makeTracked = (
@@ -372,13 +416,13 @@ const makeTracked = (
     },
     has: (_, prop) => hasOf(prop) || (proto !== null && prop in proto),
     ownKeys: () => {
-      if (mirrors.inspecting?.() === view) return mirrorKeys(projectedKeys(getObj('inspect')))
+      if (inspectingView(view)) return mirrorKeys(projectedKeys(getObj('inspect')))
       if (!mirror.stopped) void keysSlot.value
       return mirrorKeys(Reflect.ownKeys(getObj('read')))
     },
     getOwnPropertyDescriptor: (_, prop) => {
       if (prop === mirrorKey) return { configurable: true, value: view }
-      const field = mirrors.inspecting?.() === view ? mirrorField(getObj('inspect'), prop) : descriptorOf(prop)
+      const field = inspectingView(view) ? mirrorField(getObj('inspect'), prop) : descriptorOf(prop)
       return mirrorDescriptor(prop, field, transform)
     },
     set: deny,
@@ -504,12 +548,14 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
     },
     has: (_, prop) =>
       prop === 'at' || prop === 'data' || prop === 'pending' || prop === 'armed' || prop in Object.prototype,
-    ownKeys: () => mirrorKeys(['at', 'data', 'pending', 'armed']),
+    ownKeys: () => {
+      inspectingView(stateView)
+      return mirrorKeys(['at', 'data', 'pending', 'armed'])
+    },
     getOwnPropertyDescriptor: (_, prop) => {
       if (prop === mirrorKey) return { configurable: true, value: stateView }
       if (prop !== 'at' && prop !== 'data' && prop !== 'pending' && prop !== 'armed') return undefined
-      const field =
-        mirrors.inspecting?.() === stateView ? projectedField(revision(mirror, 'inspect'), prop) : descriptorOf(prop)
+      const field = inspectingView(stateView) ? projectedField(revision(mirror, 'inspect'), prop) : descriptorOf(prop)
       return mirrorDescriptor(prop, field, display)
     },
     set: deny,
