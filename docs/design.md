@@ -820,10 +820,16 @@ Settled in it, each a claim in [claims.md](claims.md):
   Each direct call they make starts with fresh observations. The outer invocation resumes on return
   or throw. This also applies to a queued input on a busy system, late cleanup, callbacks kept
   by a peer, and both the updates and the disposer of a followed view.
+  The host, runtime and work scopes install their methods together, before any argument is
+  inspected. Store registration and binding providers cross the same boundary. A store reporting
+  durability or loss also runs outside its caller, including the check of `committed()` before
+  publication. A timer leaves the armed table on arrival even when its input must wait.
   A thenable can settle synchronously in a different handler. Resolving, rejecting, following
   another thenable, notifying an immediate listener and draining cleanup on abort all suspend
-  that handler. Calling work directly follows the same rule. A store reporting durability or
-  loss also runs outside its caller, including the check of `committed()` before publication.
+  that handler. Typed and raw work, acquisition and release share this rule. The host keeps
+  each then call in its own promise job. A direct call can follow synchronous links immediately.
+  The tools check uses TypeScript declarations to flag unguarded calls and callbacks at these
+  interfaces. Tests exercise synchronous reentry, including calls through dynamic providers.
   Only the currently executing handler or its explicit draft body may use the scope. Check this before
   resolving a name, including when a trap runs during result inspection or a spread evaluates a
   computed destination.

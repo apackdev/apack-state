@@ -26,3 +26,71 @@ export function wrapWork(invoke: InvokeWork) {
   entries.set(direct, invoke)
   return direct
 }
+
+export type Then = (resolve: (value: unknown) => void, reject: (error: unknown) => void) => unknown
+
+type Inspected =
+  | WorkValue
+  | { readonly kind: 'then'; readonly target: unknown; readonly fn: Then }
+  | { readonly kind: 'threw'; readonly error: unknown }
+
+export const inspectThenable = (value: unknown): Inspected => {
+  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+    return { kind: 'value', value }
+  }
+  let fn: unknown
+  try {
+    fn = (value as { readonly then?: unknown }).then
+  } catch (error) {
+    return { kind: 'threw', error }
+  }
+  return typeof fn === 'function' ? { kind: 'then', target: value, fn: fn as Then } : { kind: 'value', value }
+}
+
+/** Assimilates a Promises/A+ thenable (once-semantics, cycle detection, recursive unwrapping, catching throws from `.then`). */
+export const adopt = outsideHandler(
+  (
+    target: unknown,
+    thenFn: Then,
+    onFulfilled: (value: unknown) => void,
+    onRejected: (error: unknown) => void,
+    seen: Set<unknown> = new Set([target]),
+    later?: (run: () => void) => void,
+  ): void => {
+    // The door may follow synchronous resolutions on this stack. The host schedules
+    // each then call in a separate promise job, still reading then at resolution.
+    let current: Extract<Inspected, { kind: 'then' }> = { kind: 'then', target, fn: thenFn }
+    for (;;) {
+      let calling = true
+      let done = false
+      let pending: typeof current | undefined
+      // Either callback may resume on a different handler's stack. Suspend that
+      // invocation before even reading the next thenable or draining cleanups.
+      const resolve = outsideHandler((value: unknown): void => {
+        if (done) return
+        done = true
+        if (seen.has(value)) return onRejected(new TypeError('Chaining cycle detected'))
+        const next = inspectThenable(value)
+        if (next.kind === 'threw') return onRejected(next.error)
+        if (next.kind === 'value') return onFulfilled(next.value)
+        seen.add(next.target)
+        if (later) later(() => adopt(next.target, next.fn, onFulfilled, onRejected, seen, later))
+        else if (calling) pending = next
+        else adopt(next.target, next.fn, onFulfilled, onRejected, seen)
+      })
+      const reject = outsideHandler((error: unknown): void => {
+        if (done) return
+        done = true
+        onRejected(error)
+      })
+      try {
+        Reflect.apply(current.fn, current.target, [resolve, reject])
+      } catch (error) {
+        reject(error)
+      }
+      calling = false
+      if (pending === undefined) return
+      current = pending
+    }
+  },
+)

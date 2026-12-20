@@ -2,6 +2,7 @@
 // it runs reached by a handle that carries what they take and what they show. It adds nothing a step could tell:
 // what it does beyond the host is name things, peers, ports and handles, and hand each to the host's ports.
 import { outsideHandler } from '../contract/change.ts'
+import { entryPoints } from '../contract/ports.ts'
 import type { Adapter } from '../contract/ownership.ts'
 import type { AnyEvent, Data, Kernel, Limits, Outcome, StepLog, Unit, Value } from '../contract/index.ts'
 import {
@@ -456,9 +457,10 @@ const mayStart = (def: unknown, rest: string): boolean => {
  * return. If a handler throws and its nested call fails to roll back (throwing a different error), the outer call is
  * aborted rather than committed and the step ends `unknown`.
  */
-const kept = (transact: Unit): Store => {
+const kept = outsideHandler((volatile?: Unit): Store => {
   let commit = 0
-  return {
+  const transact = <T>(run: () => T): T => (volatile ? volatile(outsideHandler(run)) : run())
+  return entryPoints<Store>({
     watermark: false,
     step: (run) => {
       let ran = false
@@ -496,8 +498,8 @@ const kept = (transact: Unit): Store => {
     committed: () => commit,
     durable: () => commit,
     watch: () => () => {},
-  }
-}
+  })
+})
 
 /** The system surface accepted by a Vue binding. Only child lookups require `at`. */
 export type BindingSource = Pick<System, 'send' | 'subscribe'> & {
@@ -547,40 +549,42 @@ export const bindingKey = (system: Binding): object => system.ops ?? system
 export const subscribeBinding = (system: Binding, listener: Subscriber): BindingSubscription => {
   if (system.ops) return system.ops.bind(system, listener)
   let off: (() => void) | undefined
-  return {
+  return entryPoints<BindingSubscription>({
     start: () => {
-      off = system.subscribe(listener)
+      off = system.subscribe(outsideHandler(listener))
     },
     stop: () => off?.(),
-  }
+  })
 }
 
 // A decorator may return an entirely new object. Check which runtime it read, even when
 // both addresses are empty. Nested attachments restore the enclosing check on return.
-export const projectedRead = (system: Binding, ref: string, previous?: Value): Partial<Value> | undefined => {
-  const outer = registry.reading
-  let crossed = false
-  let read = false
-  registry.reading = (owner, address) => {
-    read = true
-    if (owner !== system.ops || address !== ref) crossed = true
-  }
-  try {
-    const value = system.read({ ref })
-    if (crossed) throw new Error('A Vue binding must read the original system snapshot at its address')
-    return value
-  } catch (error) {
-    // Recover a failed forwarding hook only before it reads the snapshot.
-    // A later throw may be a formatting failure even if the previous view was unchanged.
-    if (!read && previous && system.views?.get(previous) === previous) return system.ops?.read(ref)
-    throw error
-  } finally {
-    registry.reading = outer
-  }
-}
+export const projectedRead = outsideHandler(
+  (system: Binding, ref: string, previous?: Value): Partial<Value> | undefined => {
+    const outer = registry.reading
+    let crossed = false
+    let read = false
+    registry.reading = (owner, address) => {
+      read = true
+      if (owner !== system.ops || address !== ref) crossed = true
+    }
+    try {
+      const value = system.read({ ref })
+      if (crossed) throw new Error('A Vue binding must read the original system snapshot at its address')
+      return value
+    } catch (error) {
+      // Recover a failed forwarding hook only before it reads the snapshot.
+      // A later throw may be a formatting failure even if the previous view was unchanged.
+      if (!read && previous && system.views?.get(previous) === previous) return system.ops?.read(ref)
+      throw error
+    } finally {
+      registry.reading = outer
+    }
+  },
+)
 
 /** Resolve the current methods once per app. Never associate mutable wrapper objects with a runtime. */
-export const forBinding = (system: BindingSource): Binding => {
+export const forBinding = outsideHandler((system: BindingSource): Binding => {
   const { read, send, subscribe, at } = system
   const ops = runOps.get(read) ?? runOps.get(send) ?? runOps.get(subscribe)
   for (const method of [read, send, subscribe]) {
@@ -593,11 +597,11 @@ export const forBinding = (system: BindingSource): Binding => {
     ...(ops && !runOps.has(read) && { views: new WeakMap<Value, Value>() }),
     send: send.bind(system),
     subscribe: runOps.has(subscribe) ? subscribe : subscribe.bind(system),
-    ...(at && { at: at.bind(system) }),
+    ...(at && { at: outsideHandler(at.bind(system)) }),
   }
   if (ops) runOps.set(binding, ops)
   return binding
-}
+})
 
 export const shownRun = (system: Binding | System, of: { readonly ref: string }): number | undefined =>
   runOps.get(system)?.run(of.ref)
@@ -605,20 +609,17 @@ export const shownRun = (system: Binding | System, of: { readonly ref: string })
 // A provider can transform both arguments or forward more than once.
 // Only runtime event capture uses the adapter. The provider's own reads
 // and those of subscribers still belong to the calling effect.
-const forward = (
-  system: Binding | System,
-  to: { readonly ref: string },
-  event: AnyEvent,
-  adapter?: Adapter,
-): Promise<void> => {
-  const previous = registry.providerCapture
-  registry.providerCapture = adapter
-  try {
-    return system.send<AnyEvent>(to, event)
-  } finally {
-    registry.providerCapture = previous
-  }
-}
+const forward = outsideHandler(
+  (system: Binding | System, to: { readonly ref: string }, event: AnyEvent, adapter?: Adapter): Promise<void> => {
+    const previous = registry.providerCapture
+    registry.providerCapture = adapter
+    try {
+      return system.send<AnyEvent>(to, event)
+    } finally {
+      registry.providerCapture = previous
+    }
+  },
+)
 
 // A stand-in may forward the original plain handle even after returning.
 export const sendByAddress = (system: Binding, ref: string, event: AnyEvent, adapter: Adapter): Promise<void> => {
@@ -681,9 +682,8 @@ export const checkTransactionOption = (options: object): void => {
 }
 
 /** Makes `system` for a kernel. */
-export const runtime =
-  (kernel: Kernel) =>
-  <N extends Net = never>(options: Options): System<N> => {
+export const runtime = (kernel: Kernel) =>
+  outsideHandler(<N extends Net = never>(options: Options): System<N> => {
     checkTransactionOption(options)
     const peers = new Map<string, Peer>()
     /** Each port that is attached, with how many times: it is told once, and parted when each has been taken back. */
@@ -699,7 +699,7 @@ export const runtime =
 
     const h = host({
       kernel,
-      store: options.store ?? kept(options.volatile ?? ((run) => run())),
+      store: options.store ?? kept(options.volatile),
       clock: options.clock,
       ...(options.calls === undefined ? {} : { calls: options.calls }),
       ...(options.deliver === undefined ? {} : { deliver: options.deliver }),
@@ -966,41 +966,39 @@ export const runtime =
 
     // Isolate the public call before reading handles or delivery options:
     // checking an address may invoke outside code without starting a host turn.
-    const port: Port = {
-      tell: outsideHandler((to, event, how) => {
+    const port = entryPoints<Port>({
+      tell: (to, event, how) => {
         void h.send(to, event, how?.origin).catch(() => {})
-      }),
-      ask: outsideHandler((to, name, args, progress, done, how) => {
+      },
+      ask: (to, name, args, progress, done, how) => {
         const made = asking(to, name, args, progress, how)
         // `done` is another system's or a transport's: one that throws is a fault, and ends nothing
         void made.outcome.then(done).catch((error: unknown) => fault(error, 'done'))
         return made.gone
-      }),
-      follow: outsideHandler((feature, view, args, rows) => {
+      },
+      follow: (feature, view, args, rows) => {
         if (options.views !== undefined) return outsideHandler(options.views(feature, view, args, outsideHandler(rows)))
         defect({ message: `${feature} ${view} was asked of a system that serves no view` })
         return () => {}
-      }),
-    }
+      },
+    })
 
-    const made: System<N> = {
-      start: outsideHandler((ref, state, ...given) => {
+    const made = entryPoints<System<N>>({
+      start: (ref, state, ...given) => {
         begin(ref, state as unknown as State<Shape, AnyEvent, Asks>, given)
         return { ref }
-      }),
-      startFor: outsideHandler((owner, ref, state, ...given) => {
+      },
+      startFor: (owner, ref, state, ...given) => {
         begin(ref, state as unknown as State<Shape, AnyEvent, Asks>, given, owner)
         return { ref }
-      }),
+      },
       at: (ref: string) => ({ ref }) as never,
-      child: outsideHandler((of: Handle<Shape, never>, name: string, key?: string) => ({
+      child: ((of: Handle<Shape, never>, name: string, key?: string) => ({
         ref: address(of.ref, name, key),
       })) as never,
-      stop: outsideHandler((of) =>
-        of !== undefined && unnamed(of.ref, () => 'stopped') ? Promise.resolve([]) : h.stop(of?.ref),
-      ),
+      stop: (of) => (of !== undefined && unnamed(of.ref, () => 'stopped') ? Promise.resolve([]) : h.stop(of?.ref)),
       drain: h.drain,
-      send: outsideHandler((to, event) => {
+      send: (to, event) => {
         const ref = to.ref
         const key = targetKey(to)
         const target = key && targets.get(key)
@@ -1010,8 +1008,8 @@ export const runtime =
         return unnamed(ref, () => `sent ${adapter ? adapter.untracked(() => typeOf(event)) : typeOf(event)}`)
           ? Promise.resolve()
           : h.send(ref, event, undefined, target?.run, target?.delivery, adapter)
-      }),
-      ask: outsideHandler((of, name, ...given) =>
+      },
+      ask: (of, name, ...given) =>
         asking(
           of.ref,
           name,
@@ -1019,11 +1017,10 @@ export const runtime =
           given[1] as ((updates: readonly unknown[]) => void) | undefined,
           given[2],
         ),
-      ),
-      read: outsideHandler(({ ref }) => {
+      read: ({ ref }) => {
         registry.reading?.(ops, ref)
         return h.read(ref) as never
-      }),
+      },
       snapshot: h.snapshot,
       subscribe: h.subscribe,
       port,
@@ -1038,7 +1035,7 @@ export const runtime =
           else attached.delete(other)
         }
       },
-      peer: outsideHandler((name: string, peer: Peer) => {
+      peer: (name: string, peer: Peer) => {
         if (peers.has(name)) throw new Error(`${name} is a peer already, and a name is one peer's`)
         if (running(name))
           throw new Error(`${name} is a state of this system, and a name is a state of it or a peer, not both`)
@@ -1046,26 +1043,26 @@ export const runtime =
         return () => {
           if (peers.get(name) === peer) peers.delete(name)
         }
-      }),
+      },
       idle: h.idle,
       settled: h.settled,
       close: (why) => h.close(why ?? 'the system was closed'),
       closed: h.closed,
       onClose: h.onClose,
-    }
+    })
     const ops: RunOps = {
       key: Symbol('runtime'),
       bind: (system, listener) => {
         // Only the mirror runs early. A wrapper can forward through a different callback and register
         // ordinary subscribers of its own. Keep their usual order and publish once per host notification.
         let seen = publication
-        const publish: Subscriber = (refs) => {
+        const publish: Subscriber = outsideHandler((refs) => {
           if (seen === publication || !bindings.has(publish)) return
           seen = publication
           listener(refs)
-        }
+        })
         let off: (() => void) | undefined
-        return {
+        return entryPoints<BindingSubscription>({
           start: () => {
             bindings.add(publish)
             if (system.subscribe !== h.subscribe) off = system.subscribe(publish)
@@ -1074,7 +1071,7 @@ export const runtime =
             bindings.delete(publish)
             off?.()
           },
-        }
+        })
       },
       run: h.run,
       read: h.read,
@@ -1084,4 +1081,4 @@ export const runtime =
     runOps.set(made.read, ops)
     runOps.set(made.send, ops)
     return made
-  }
+  })

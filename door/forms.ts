@@ -20,72 +20,18 @@ import {
   finalChange,
   directChange,
 } from '../contract/change.ts'
-import type { InvokeWork, WorkReturn, WorkValue } from '../contract/work.ts'
+import {
+  adopt,
+  inspectThenable,
+  type Then,
+  type InvokeWork,
+  type WorkReturn,
+  type WorkValue,
+} from '../contract/work.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
 type Fn = (...given: unknown[]) => unknown
-
-type Inspected =
-  | WorkValue
-  | { readonly kind: 'then'; readonly target: unknown; readonly fn: Fn }
-  | { readonly kind: 'threw'; readonly error: unknown }
-
-const inspectThenable = (value: unknown): Inspected => {
-  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
-    return { kind: 'value', value }
-  }
-  let fn: unknown
-  try {
-    fn = (value as { readonly then?: unknown }).then
-  } catch (error) {
-    return { kind: 'threw', error }
-  }
-  return typeof fn === 'function' ? { kind: 'then', target: value, fn: fn as Fn } : { kind: 'value', value }
-}
-
-/** Assimilates a Promises/A+ thenable (once-semantics, cycle detection, recursive unwrapping, catching throws from `.then`). */
-const adopt = (
-  target: unknown,
-  thenFn: Fn,
-  onFulfilled: (value: unknown) => void,
-  onRejected: (error: unknown) => void,
-  seen: Set<unknown> = new Set([target]),
-): void => {
-  // Follow synchronous resolutions in this loop. A later resolution resumes on its own stack.
-  let current: Extract<Inspected, { kind: 'then' }> = { kind: 'then', target, fn: thenFn }
-  for (;;) {
-    let calling = true
-    let done = false
-    let pending: typeof current | undefined
-    // Either callback may resume on a different handler's stack. Suspend that
-    // invocation before even reading the next thenable or draining cleanups.
-    const resolve = outsideHandler((value: unknown): void => {
-      if (done) return
-      done = true
-      if (seen.has(value)) return onRejected(new TypeError('Chaining cycle detected'))
-      const next = inspectThenable(value)
-      if (next.kind === 'threw') return onRejected(next.error)
-      if (next.kind === 'value') return onFulfilled(next.value)
-      seen.add(next.target)
-      if (calling) pending = next
-      else adopt(next.target, next.fn, onFulfilled, onRejected, seen)
-    })
-    const reject = outsideHandler((error: unknown): void => {
-      if (done) return
-      done = true
-      onRejected(error)
-    })
-    try {
-      current.fn.call(current.target, resolve, reject)
-    } catch (error) {
-      reject(error)
-    }
-    calling = false
-    if (pending === undefined) return
-    current = pending
-  }
-}
 
 interface Chainable<T> extends PromiseLike<T> {
   then<R1 = T, R2 = never>(
@@ -293,7 +239,7 @@ const cleanups = (
 
   const drainAsync = (
     firstTarget: unknown,
-    firstThen: Fn,
+    firstThen: Then,
     initial: Threw | undefined,
   ): Chainable<Threw | undefined> => {
     const box = deferredBox<Threw | undefined>()
@@ -541,7 +487,7 @@ export const deferring =
       if (p === undefined) return then()
       return pendingWork(p.then(() => (deferred.wait() === p ? then() : checkedWork(settleAll(then)))))
     }
-    type End = Exclude<Inspected, { kind: 'then' }>
+    type End = Exclude<ReturnType<typeof inspectThenable>, { kind: 'then' }>
     const finish = (result: End): WorkReturn => {
       deferred.run()
       unlisten?.()

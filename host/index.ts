@@ -9,6 +9,7 @@ import type {
   Def,
   GateConfig,
   GateInput,
+  HoldScope,
   Input,
   Kernel,
   Limits,
@@ -19,14 +20,14 @@ import type {
   Time,
   Unit,
   Value,
-  Work,
   WorkFailure,
   WorkScope,
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
 import { outsideHandler, inspectingResult } from '../contract/change.ts'
+import { entryPoints } from '../contract/ports.ts'
 import type { Adapter } from '../contract/ownership.ts'
-import { workEntry, type WorkReturn } from '../contract/work.ts'
+import { adopt, inspectThenable, workEntry, type WorkReturn } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { mirrors, suspendMirrors } from '../contract/mirrors.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
@@ -596,10 +597,8 @@ type JobKind = Parameters<Calls>[0]
 type JobResult = WorkReturn | { readonly kind: 'unchecked'; readonly value: unknown }
 const unchecked = (value: unknown): JobResult => ({ kind: 'unchecked', value })
 
-const launchWork = (fn: Work, holdFailure: (report: () => void) => void) => {
-  const entry = workEntry(fn)
-  return (input: unknown, scope: WorkScope): JobResult =>
-    entry ? entry(input, scope, holdFailure) : unchecked(fn(input, scope))
+const later = (run: () => void): void => {
+  void Promise.resolve().then(run)
 }
 
 const direct = (handovers: Handovers) => (what: JobKind, job: () => JobResult, landed: (how: Landed) => void) => {
@@ -618,38 +617,50 @@ const direct = (handovers: Handovers) => (what: JobKind, job: () => JobResult, l
     void Promise.resolve(result.pending).then(({ value }) => success(value), failure)
     return
   }
-  const gave = result.value
-  // Resource handles stay opaque. Only a work result can hand over editable data.
-  if (what !== 'work' || gave === null || typeof gave !== 'object') {
-    // Promise.resolve would check a callable's then a second time.
-    if (result.kind === 'value') void Promise.resolve().then(() => success(gave))
-    else void Promise.resolve(gave).then(success, failure)
-    return
-  }
-  try {
-    const then = result.kind === 'value' ? undefined : (gave as { readonly then?: unknown }).then
-    if (typeof then !== 'function') {
-      // A pending progress callback can edit the result as soon as this turn drains.
-      // Observe it now, leaving delivery in the same microtask as a resolved promise.
-      handovers.observe((history) => {
-        const read = history.observe(gave, 'outcome.value', mirrors.direct)
-        return (version) => {
-          const copy = read(version)
-          void Promise.resolve().then(() => success(copy))
+  // A raw job or hold can give us a thenable. A native promise resolver would
+  // inspect the next value on its caller's stack, even inside another handler.
+  // Isolate every link, while keeping native promise order and the original receiver.
+  const read = result.kind === 'value' ? result : inspectThenable(result.value)
+  if (read.kind === 'threw') return later(() => failure(read.error))
+  if (read.kind === 'then') {
+    const { target, fn } = read
+    const native = Promise.prototype.then
+    if (fn === native) {
+      try {
+        if ((target as object).constructor === Promise) {
+          Reflect.apply(native, target, [success, failure])
+          return
         }
-      })
-    } else if (then === Promise.prototype.then && gave.constructor === Promise) {
-      Reflect.apply(then, gave, [success, failure])
-    } else {
-      // Let promises assimilate a custom thenable with its original receiver and
-      // timing. Hand them the method already read so a getter runs only once.
-      void Promise.resolve({
-        // oxlint-disable-next-line unicorn/no-thenable -- this adapter is a thenable
-        then: (ok: unknown, bad: unknown) => Reflect.apply(then, gave, [ok, bad]),
-      }).then(success, failure)
+      } catch (error) {
+        return later(() => failure(error))
+      }
     }
+    return later(() =>
+      adopt(
+        target,
+        fn,
+        (value) => later(() => success(value)),
+        (error) => later(() => failure(error)),
+        undefined,
+        later,
+      ),
+    )
+  }
+  const gave = read.value
+  // Resource handles stay opaque. Only a work result can hand over editable data.
+  if (what !== 'work' || gave === null || typeof gave !== 'object') return later(() => success(gave))
+  try {
+    // A pending progress callback can edit the result as soon as this turn drains.
+    // Observe it now, leaving delivery in the same microtask as a resolved promise.
+    handovers.observe((history) => {
+      const read = history.observe(gave, 'outcome.value', mirrors.direct)
+      return (version) => {
+        const copy = read(version)
+        later(() => success(copy))
+      }
+    })
   } catch (error) {
-    void Promise.resolve().then(() => failure(error))
+    later(() => failure(error))
   }
 }
 
@@ -682,7 +693,7 @@ interface Holding {
   released: boolean
 }
 
-export const host = (ports: Ports): Host => {
+export const host = outsideHandler((ports: Ports): Host => {
   const { kernel, store, clock } = ports
   const { watermark } = store
   const handovers = new Handovers(kernel)
@@ -817,7 +828,13 @@ export const host = (ports: Ports): Host => {
     safe('calls', () => {
       try {
         // An injected scheduler can start or land a job later, even inside a handler.
-        if (dispatch) dispatch(what, id, () => inspectingResult(job).value, outsideHandler(once))
+        if (dispatch)
+          dispatch(
+            what,
+            id,
+            outsideHandler(() => job().value),
+            outsideHandler(once),
+          )
         else local(what, job, once)
       } catch (error) {
         once({ ok: false, error })
@@ -997,7 +1014,8 @@ export const host = (ports: Ports): Host => {
   }
 
   /** One thing at a time: what is asked for while another is under way waits for it, in the order asked. */
-  const turn = outsideHandler((run: () => void): void => {
+  const turn = outsideHandler((run: () => void, onArrival?: () => void): void => {
+    onArrival?.()
     if (busy) {
       waiting.push(run)
       return
@@ -1112,7 +1130,7 @@ export const host = (ports: Ports): Host => {
     if (begun === undefined || deliver === undefined) return run()
     let stepped: { readonly value: T } | undefined
     const once = (): T => (stepped ??= { value: run() }).value
-    safe('deliver', () => deliver(begun.delivery, once))
+    safe('deliver', () => deliver(begun.delivery, outsideHandler(once)))
     return once()
   }
 
@@ -1125,7 +1143,7 @@ export const host = (ports: Ports): Host => {
     turn(() => take({ kind: 'progress', work, updates: Object.freeze(updates) }))
 
   /** Hands over what work reported since the last frame, each piece of work's as one input. */
-  const flush = (): void => {
+  const flush = outsideHandler((): void => {
     framed = false
     for (const [work, updates] of Array.from(batches)) {
       // An earlier handler can land or drop another job in this frame.
@@ -1133,10 +1151,10 @@ export const host = (ports: Ports): Host => {
       batches.delete(work)
       batchReady(work, updates)
     }
-  }
+  })
 
   /** Work reported an update: an input now, or gathered for the next frame. */
-  const report = outsideHandler((work: number, update: unknown): void => {
+  const report = (work: number, update: unknown): void => {
     if (!live.has(work)) return
     const frame = ports.frame
     if (frame === undefined) return send({ kind: 'progress', work, updates: [update] })
@@ -1156,7 +1174,7 @@ export const host = (ports: Ports): Host => {
     framed = true
     // A frame that could not be asked for is not coming, so what was gathered is handed over now
     if (safe('frame', () => (frame(flush), true)) === undefined && framed) flush()
-  })
+  }
 
   /** What a piece of work gathered for a frame is handed over before anything that follows it. */
   const flushed = (work: number): void => {
@@ -1417,10 +1435,11 @@ export const host = (ports: Ports): Host => {
         const controller = new AbortController()
         const signal = controller.signal
         const { work, fn } = output
-        const invoke = launchWork(fn, (report) => {
+        const invoke = workEntry(fn)
+        const holdFailure = (report: () => void) => {
           if (closed !== undefined || discarded.get(work) === 'published') report()
           else cleanups.set(work, { report, asker: output.asked })
-        })
+        }
         signals.set(work, controller)
         live.add(work)
         let asked = 0
@@ -1428,10 +1447,10 @@ export const host = (ports: Ports): Host => {
         calls(
           'work',
           work,
-          () =>
-            invoke(output.input, {
+          () => {
+            const scope = entryPoints<WorkScope>({
               signal,
-              defect: outsideHandler((error) =>
+              defect: (error) =>
                 safe('defect', () =>
                   outside.defect?.({
                     message: `the work of ${output.ref} failed outside its outcome: ${safeReason(error)}`,
@@ -1439,10 +1458,9 @@ export const host = (ports: Ports): Host => {
                     error,
                   }),
                 ),
-              ),
               progress: (update) => report(work, update),
               // Asked with nothing, it asks with `{}`, as every form that leaves its arguments out does
-              ask: outsideHandler((to, ask, ...given) => {
+              ask: (to, ask, ...given) => {
                 const args = given.length > 0 ? given[0] : {}
                 const progress = given[1]
                 // A state an input started, asked so, is asked at its address, answered only if such a state runs there
@@ -1480,8 +1498,10 @@ export const host = (ports: Ports): Host => {
                     send(input)
                   }
                 })
-              }),
-            }),
+              },
+            })
+            return invoke ? invoke(output.input, scope, holdFailure) : unchecked(fn(output.input, scope))
+          },
           (raw) =>
             land(() =>
               admit(() => {
@@ -1523,12 +1543,15 @@ export const host = (ports: Ports): Host => {
           hold,
           () =>
             unchecked(
-              fn(output.input, {
-                signal,
-                report: (event) => {
-                  if (live.has(hold)) send({ kind: 'reported', hold, event })
-                },
-              }),
+              fn(
+                output.input,
+                entryPoints<HoldScope>({
+                  signal,
+                  report: (event) => {
+                    if (live.has(hold)) send({ kind: 'reported', hold, event })
+                  },
+                }),
+              ),
             ),
           (raw) =>
             land(() =>
@@ -1603,9 +1626,14 @@ export const host = (ports: Ports): Host => {
         // Rows a view hands as it is followed are rows of it too
         views.set(follow, () => {})
         const stop = safe('view', () =>
-          outside.view?.(output.feature, output.view, output.args, (rows) => {
-            if (views.has(follow)) send({ kind: 'view', follow, rows })
-          }),
+          outside.view?.(
+            output.feature,
+            output.view,
+            output.args,
+            outsideHandler((rows) => {
+              if (views.has(follow)) send({ kind: 'view', follow, rows })
+            }),
+          ),
         )
         // What those rows do is a later step, so the view is still followed here
         views.set(follow, stop ?? (() => {}))
@@ -1621,10 +1649,14 @@ export const host = (ports: Ports): Host => {
         const timer = output.timer
         timers.set(
           timer,
-          clock.after(output.after, () => {
-            timers.delete(timer)
-            send({ kind: 'expired', timer })
-          }),
+          // A firing retires its timer immediately, even if the step that
+          // receives it must wait behind an input that disarms it.
+          clock.after(output.after, () =>
+            turn(
+              () => take({ kind: 'expired', timer }),
+              () => timers.delete(timer),
+            ),
+          ),
         )
         break
       }
@@ -1924,7 +1956,7 @@ export const host = (ports: Ports): Host => {
   // Validate at receipt. Publication and failures wait their turn, so a notification from
   // inside step() or sync() cannot re-enter the gate.
   // This can call committed() before the next turn, even from another system's handler.
-  const reportWatermark = outsideHandler((input: Extract<GateInput, { kind: 'durable' | 'lost' }>): void => {
+  const reportWatermark = (input: Extract<GateInput, { kind: 'durable' | 'lost' }>): void => {
     if (input.kind === 'durable' && (closed !== undefined || storeEnding)) return
     try {
       if (input.kind === 'lost') checkWatermark(input.durable, true)
@@ -1946,7 +1978,7 @@ export const host = (ports: Ports): Host => {
       // A loss received before publication supersedes a now-invalid confirmation.
       if (closed === undefined && input.upTo <= deepestLoss) into(input)
     })
-  })
+  }
 
   // A handler may queue another one before reporting a loss. Refuse both a new unit and a
   // handler about to enter a unit that just failed. No output of this interrupted step escapes.
@@ -1986,36 +2018,41 @@ export const host = (ports: Ports): Host => {
         if (storeStopped()) return
         const step = store.step
         if (storeStopped()) return
-        ended = step.call(store, (unit) => {
-          // Opening the transaction, wrapping delivery or reading the clock can all call out.
-          if (storeStopped()) return
-          stepped = within(begun, () => {
-            if (storeStopped()) return undefined
-            const at = clock.now()
-            // Leave malformed envelopes intact for the kernel's descriptor-based diagnostic.
-            const next = (input.kind === undefined ? input : { ...input, at }) as Input
-            if (storeStopped()) return undefined
-            const result = handovers.step(config, next, (run) => {
-              checkUnit()
-              return unit(() => {
+        ended = step.call(
+          store,
+          outsideHandler((unit) => {
+            // Opening the transaction, wrapping delivery or reading the clock can all call out.
+            if (storeStopped()) return
+            stepped = within(begun, () => {
+              if (storeStopped()) return undefined
+              const at = clock.now()
+              // Leave malformed envelopes intact for the kernel's descriptor-based diagnostic.
+              const next = (input.kind === undefined ? input : { ...input, at }) as Input
+              if (storeStopped()) return undefined
+              const result = handovers.step(config, next, (run) => {
                 checkUnit()
-                return run()
+                return unit(
+                  outsideHandler(() => {
+                    checkUnit()
+                    return run()
+                  }),
+                )
               })
+              // A done handler heard the failure even if the store now loses or
+              // aborts this step. A skipped unit logs the attempt but discards
+              // the outcome. Keep its fallback, just as for work dropped earlier.
+              if (
+                input.kind === 'settled' &&
+                cleanups.has(input.work) &&
+                !discarded.has(input.work) &&
+                !result.discarded?.includes(input.work) &&
+                result.outputs.some((one) => one.kind === 'log')
+              )
+                cleanups.delete(input.work)
+              return storeStopped() ? undefined : result
             })
-            // A done handler heard the failure even if the store now loses or
-            // aborts this step. A skipped unit logs the attempt but discards
-            // the outcome. Keep its fallback, just as for work dropped earlier.
-            if (
-              input.kind === 'settled' &&
-              cleanups.has(input.work) &&
-              !discarded.has(input.work) &&
-              !result.discarded?.includes(input.work) &&
-              result.outputs.some((one) => one.kind === 'log')
-            )
-              cleanups.delete(input.work)
-            return storeStopped() ? undefined : result
-          })
-        })
+          }),
+        )
       } catch (error) {
         ended = { kind: 'unknown', why: error }
       } finally {
@@ -2159,10 +2196,12 @@ export const host = (ports: Ports): Host => {
   }
   if (closed === undefined) {
     try {
-      store.watch({
-        durable: (upTo) => reportWatermark({ kind: 'durable', upTo }),
-        lost: (lostAt, why) => reportWatermark({ kind: 'lost', durable: lostAt, why }),
-      })
+      store.watch(
+        entryPoints<StoreTold>({
+          durable: (upTo) => reportWatermark({ kind: 'durable', upTo }),
+          lost: (lostAt, why) => reportWatermark({ kind: 'lost', durable: lostAt, why }),
+        }),
+      )
     } catch (error) {
       failCommit('unknown', error, undefined, undefined, undefined)
     }
@@ -2182,7 +2221,7 @@ export const host = (ports: Ports): Host => {
       send(input)
     })
 
-  return {
+  return entryPoints<Host>({
     start: (ref, state, given, owner, taken) => {
       const input: Body = {
         kind: 'start',
@@ -2324,7 +2363,7 @@ export const host = (ports: Ports): Host => {
       })
       if (unreadable) throw unreadable.error
       if (duplicate) throw duplicate
-      return { outcome, gone: () => gone() }
+      return { outcome, gone: outsideHandler(() => gone()) }
     },
     input: (raw) => {
       if (closed !== undefined) return
@@ -2352,12 +2391,12 @@ export const host = (ports: Ports): Host => {
     },
     read: (ref) => same(ref, kernel.read(shown, ref)),
     run: (ref) => kernel.run(shown, ref),
-    snapshot: outsideHandler(() => {
+    snapshot: () => {
       const running = kernel.snapshot(shown)
       const listed: Record<string, Value> = Object.create(null)
       for (const ref of Object.keys(running).sort()) listed[ref] = same(ref, running[ref] as Value)
       return Object.freeze(listed)
-    }),
+    },
     ahead: (ref) => kernel.read(config, ref),
     subscribe: (changed) => {
       subscribers.add(changed)
@@ -2380,23 +2419,21 @@ export const host = (ports: Ports): Host => {
         stopAt(why, upTo)
       }),
     closed: () => closed !== undefined,
-    onClose: outsideHandler((told) => {
+    onClose: (told) => {
       if (closed !== undefined) {
         safe('close', () => told(closedWhy))
         return () => {}
       }
       closers.add(told)
       return () => void closers.delete(told)
-    }),
-    idle: outsideHandler(() => kernel.idle(config) && kernel.gate.idle(gate)),
-    settled: outsideHandler(
-      () =>
-        new Promise((resolve) => {
-          rests.push(resolve)
-          rest()
-        }),
-    ),
+    },
+    idle: () => kernel.idle(config) && kernel.gate.idle(gate),
+    settled: () =>
+      new Promise((resolve) => {
+        rests.push(resolve)
+        rest()
+      }),
     signal: (id) => signals.get(id)?.signal,
     faults,
-  }
-}
+  })
+})
