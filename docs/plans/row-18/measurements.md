@@ -13,6 +13,32 @@ same revision to estimate variation. Earlier paired measurements below used mult
 in one process. Remeasure comparisons between revisions sharing those registries before
 attributing a difference to a change in the shared code.
 
+## Isolating the Vue reader
+
+Run the following modes in separate processes. Set `base` as in
+[the baseline setup](#reproducing-the-comparison). Include a second copy of the baseline when
+judging a small time difference.
+
+```sh
+for mode in field-bare field-imported field-mounted effects-imported effects-mounted; do
+  node --expose-gc tools/ownership-bench.mjs "$mode" "$base" .
+  node --expose-gc tools/ownership-bench.mjs "$mode" . "$base"
+done
+```
+
+`field-bare` runs the kernel and host without importing the binding. `field-imported` loads it
+without mounting a reader. `field-mounted` compares a direct send with a bound send to a state
+with one reader. Each changes a counter beside 10,000 stored rows. Compare the seven samples of
+5,000 updates after 25,000 warmups on each path. Each sample reports elapsed and process CPU
+microseconds per update.
+
+The two untimed modes count distinct Vue effects and scopes first run during 100 updates after
+ten warmups. On `84783b19`, each kernel recorded 300 of each in the kernel harness, 200 through
+the host, 200 for direct sends and 300 for bound sends. Reusing a single empty reader brings all
+four counts to zero. Reactive input, cleanup and nested reads can still require new effects.
+The test checks the counts independently of machine speed. A separate check confirms that an
+ordinary binding can deliver the displayed run without allocating a forwarding key.
+
 ## Direct handler composition
 
 Set `base` to the path to a master checkout, as in [the baseline setup](#reproducing-the-comparison).

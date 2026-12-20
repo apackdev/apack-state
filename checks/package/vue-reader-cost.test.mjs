@@ -72,6 +72,8 @@ for (const fails of [false, true]) {
       )
       // Watchers created in a trap still belong to their caller.
       scope.run(() => untracked(() => watchSyncEffect(() => seen.push('inner ' + nested.value))))
+      assert.equal(first.dep.subs, undefined)
+      assert.equal(second.dep.subs, undefined)
       first.value++
       second.value++
       caller.value++

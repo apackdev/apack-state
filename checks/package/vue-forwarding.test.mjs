@@ -4,7 +4,7 @@ import { setImmediate as turn } from 'node:timers/promises'
 import v8 from 'node:v8'
 import vm from 'node:vm'
 import { History, deliveryKey, deliveryToken } from '../../contract/ownership.ts'
-import { createApp, effect, effectScope, reactive, ref, stop, watch, watchSyncEffect } from 'vue'
+import { createApp, customRef, effect, effectScope, reactive, ref, stop, watch, watchSyncEffect } from 'vue'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
@@ -61,6 +61,69 @@ function setup(t, kernel, path, response) {
   const save = (event) => (path === 'bound' ? dest.send(event) : target.send(to, event))
   return { source, h, events, defects, save, project }
 }
+
+for (const [name, kernel] of Object.entries({ core, reference }))
+  test(name + ' / only a forwarding provider needs a persistent routing key', async (t) => {
+    const source = runtime(kernel)({ clock: manualClock() })
+    const scope = effectScope()
+    t.after(() => {
+      scope.stop()
+      source.close()
+    })
+    const h = source.start('doc', state()({ data: { n: 0 }, on: { SAVE: (e) => ({ data: { n: e.n } }) } }))
+    const mount = (provider) => {
+      const { provide, useState } = vueBinding()
+      const app = createApp({})
+      provide(app, provider)
+      return scope.run(() => app.runWithContext(() => useState('doc')))
+    }
+    const direct = mount(source)
+    const queue = []
+    const decorated = mount({
+      ...source,
+      send(to, event) {
+        queue.push([{ ...to }, event])
+        return Promise.resolve()
+      },
+    })
+    const { targets } = globalThis[Symbol.for('@apackdev/state/vue/binding/1')]
+    const record = t.mock.method(targets, 'set')
+    await direct.send({ type: 'SAVE', n: 1 })
+    assert.equal(source.read(h).data.n, 1)
+    assert.equal(record.mock.callCount(), 0)
+    await decorated.send({ type: 'SAVE', n: 2 })
+    assert.equal(record.mock.callCount(), 1)
+    assert.equal(source.read(h).data.n, 1)
+    await source.send(...queue[0])
+    assert.equal(source.read(h).data.n, 2)
+  })
+
+for (const [name, kernel] of Object.entries({ core, reference }))
+  test(name + ' / a trap stopping its own reader cannot make the next bound send reactive', async (t) => {
+    const { save, events, defects } = setup(t, kernel, 'bound')
+    // Vue 3.5 exposes the active subscriber on the same link the binding
+    // uses to distinguish a nested watcher from the capture itself.
+    const subscriber = customRef((track) => ({ get: () => track().sub, set() {} }))
+    const payload = (read) =>
+      new Proxy(
+        {},
+        {
+          ownKeys() {
+            read()
+            return []
+          },
+        },
+      )
+    await save({ type: 'SAVE', value: payload(() => subscriber.value.stop()) })
+    const source = ref(0)
+    const next = payload(() => source.value)
+    const sends = []
+    t.after(watchSyncEffect(() => sends.push(save({ type: 'SAVE', value: next }))))
+    source.value++
+    await Promise.all(sends)
+    assert.deepEqual(defects, [])
+    assert.equal(events.length, 2)
+  })
 
 // holds: package.binding-per-field
 for (const [name, kernel] of Object.entries({ core, reference }))

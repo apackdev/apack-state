@@ -61,6 +61,7 @@ export function captureMirrors<T>(read: () => T, adapter?: Adapter, earlier?: Mi
     adapter?.resume?.()
     const enter = mirrors.enter
     if (!enter) return adapter ? adapter.untracked(read) : read()
+    if (adapter === directCapture) return enter(read, adapter === mirrors.direct)
     return adapter ? adapter.untracked(() => enter(read, adapter === mirrors.direct)) : enter(read, false)
   } finally {
     mirrors.discovering = discovering
@@ -181,11 +182,13 @@ export function projectedParent(source: object, origin: 'root' | 'group' | objec
 // A facade over an ordinary target may only forward keys and descriptors.
 // Discover the view *inside* either trap. Even the key list can open a
 // projected getter. A nested read must restore the enclosing facade.
-function discover<T>(source: object, read: (source: object) => T): T {
+function discover(source: object): (string | symbol)[]
+function discover(source: object, key: PropertyKey): PropertyDescriptor | undefined
+function discover(source: object, key?: PropertyKey) {
   const before = mirrors.discovering
   mirrors.discovering = source
   try {
-    return read(source)
+    return key === undefined ? Reflect.ownKeys(source) : Reflect.getOwnPropertyDescriptor(source, key)
   } finally {
     mirrors.discovering = before
   }
@@ -229,7 +232,7 @@ export function projectedKeys(source: object): (string | symbol)[] {
     }
   const view = projectedWrapper(source)
   const before = mirrors.enumeration
-  keys = view ? through(view, () => Reflect.ownKeys(source)) : discover(source, Reflect.ownKeys)
+  keys = view ? through(view, () => Reflect.ownKeys(source)) : discover(source)
   if (before !== mirrors.enumeration) {
     const via = rawOf(source, false)
     if (via) (store.views ??= new WeakMap()).set(source, via)
@@ -350,8 +353,7 @@ function through<T>(view: Inspection, read: () => T): T {
 export function captureField(source: object, key: PropertyKey): PropertyDescriptor | undefined {
   if (mirrors.fields === undefined) return Reflect.getOwnPropertyDescriptor(source, key)
   const view = projectedWrapper(source)
-  const read = () => Reflect.getOwnPropertyDescriptor(source, key)
-  return view ? through(view, read) : discover(source, read)
+  return view ? through(view, () => Reflect.getOwnPropertyDescriptor(source, key)) : discover(source, key)
 }
 
 // Use the ordinary capture path until the first binding creates a mirror.
@@ -415,7 +417,7 @@ export const directCapture: Adapter = {
       return via ? { via, keys } : keys
     }
     const before = mirrors.enumeration
-    const keys = discover(value, Reflect.ownKeys)
+    const keys = discover(value)
     if (before === mirrors.enumeration) return keys
     const via = rawOf(value, false)
     return via ? { via, keys } : keys

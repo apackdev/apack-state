@@ -3,20 +3,42 @@ import type { Adapter } from '../contract/ownership.ts'
 
 import { directCapture, mirrors, rawOf } from '../contract/mirrors.ts'
 
-// Even enumerating the keys of a reactive array subscribes the surrounding effect.
-// Isolate that bookkeeping, then release its dependencies even if a proxy throws.
+// Keep at most one empty effect per installation. Construct it outside the
+// caller's scope, but run the read in that scope so a watcher created in a
+// proxy trap still belongs to its caller.
+const empty = () => undefined
+const reader = () => effectScope(true).run(() => new ReactiveEffect<unknown>(empty))!
+let idle: ReactiveEffect<unknown> | undefined
+
+// Even enumerating the keys of a reactive array subscribes the surrounding
+// effect. Nested reads must never borrow the effect currently running.
 export const untracked = <T>(read: () => T): T => {
-  const scope = effectScope(true)
+  const effect = idle ?? reader()
+  idle = undefined
+  const initial = 'flags' in effect ? effect.flags : undefined
   const before = mirrors.effect
+  mirrors.effect = effect
+  effect.fn = read
   try {
-    // Own only the temporary effect. A proxy trap can create a watcher or
-    // mount a reader during the read, and those belong to the caller's scope.
-    const effect = scope.run(() => new ReactiveEffect(read))!
-    mirrors.effect = effect
-    return effect.run()
+    return effect.run() as T
   } finally {
     mirrors.effect = before
-    scope.stop()
+    effect.fn = empty
+    // A trap can stop its own subscriber, which also clears its dependencies.
+    // Reuse only a still-active, empty Vue 3.5 effect. Unknown layouts and
+    // reads that registered any cleanup go through Vue's normal disposal.
+    if (
+      !idle &&
+      typeof initial === 'number' &&
+      'flags' in effect &&
+      effect.flags === initial &&
+      'deps' in effect &&
+      effect.deps === undefined &&
+      'cleanup' in effect &&
+      effect.cleanup === undefined
+    )
+      idle = effect
+    else effect.stop()
   }
 }
 

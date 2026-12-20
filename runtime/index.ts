@@ -536,6 +536,16 @@ const registry: BindingRegistry = (shared[protocol] ??= {
 })
 const { runOps, targets } = registry
 
+// Only a known runtime method can accept the displayed run directly.
+// A decorator or another installation still gets a forwardable handle.
+const nativeSends = new WeakMap<
+  RunOps,
+  {
+    send: BindingSource['send']
+    deliver: (ref: string, event: AnyEvent, run?: number, delivery?: Delivery, adapter?: Adapter) => Promise<void>
+  }
+>()
+
 type Subscriber = (refs: readonly string[]) => void
 interface BindingSubscription {
   readonly start: () => void
@@ -595,7 +605,7 @@ export const forBinding = outsideHandler((system: BindingSource): Binding => {
     ops,
     read: read.bind(system),
     ...(ops && !runOps.has(read) && { views: new WeakMap<Value, Value>() }),
-    send: send.bind(system),
+    send: ops && nativeSends.get(ops)?.send === send ? send : send.bind(system),
     subscribe: runOps.has(subscribe) ? subscribe : subscribe.bind(system),
     ...(at && { at: outsideHandler(at.bind(system)) }),
   }
@@ -610,11 +620,28 @@ export const shownRun = (system: Binding | System, of: { readonly ref: string })
 // Only runtime event capture uses the adapter. The provider's own reads
 // and those of subscribers still belong to the calling effect.
 const forward = outsideHandler(
-  (system: Binding | System, to: { readonly ref: string }, event: AnyEvent, adapter?: Adapter): Promise<void> => {
+  (
+    system: Binding | System,
+    to: { readonly ref: string },
+    event: AnyEvent,
+    adapter?: Adapter,
+    ops?: RunOps,
+    run?: number,
+    delivery?: Delivery,
+  ): Promise<void> => {
     const previous = registry.providerCapture
     registry.providerCapture = adapter
     try {
-      return system.send<AnyEvent>(to, event)
+      if (!ops) return system.send<AnyEvent>(to, event)
+      const { ref } = to
+      const send = system.send
+      const native = nativeSends.get(ops)
+      if (native && native.send === send) return native.deliver(ref, event, run, delivery, adapter)
+      // Capture preserves the identity of this empty key through a queue.
+      // The actual run, delivery and adapter stay in the weak table.
+      const key = deliveryKey()
+      targets.set(deliveryToken(key), { ref, owner: ops.key, run, delivery, adapter })
+      return Reflect.apply(send, system, [{ ref, [targeted]: key }, event])
     } finally {
       registry.providerCapture = previous
     }
@@ -668,12 +695,7 @@ export const sendRun = (
 ): Promise<void> => {
   const ops = runOps.get(system)
   if (!ops) throw new Error('sendRun requires a system made by runtime()')
-  // Capture preserves the identity of this empty key through a queue.
-  // The actual run, delivery and adapter stay in the weak table.
-  const key = deliveryKey()
-  targets.set(deliveryToken(key), { ref, owner: ops.key, run, delivery, adapter })
-  const to = { ref, [targeted]: key }
-  return forward(system, to, event, adapter)
+  return forward(system, { ref }, event, adapter, ops, run, delivery)
 }
 
 // Check before copying options, including non-enumerable or inherited legacy hooks.
@@ -983,6 +1005,10 @@ export const runtime = (kernel: Kernel) =>
       },
     })
 
+    const deliver = (ref: string, event: AnyEvent, run?: number, delivery?: Delivery, adapter?: Adapter) =>
+      unnamed(ref, () => `sent ${adapter ? adapter.untracked(() => typeOf(event)) : typeOf(event)}`)
+        ? Promise.resolve()
+        : h.send(ref, event, undefined, run, delivery, adapter)
     const made = entryPoints<System<N>>({
       start: (ref, state, ...given) => {
         begin(ref, state as unknown as State<Shape, AnyEvent, Asks>, given)
@@ -1005,9 +1031,7 @@ export const runtime = (kernel: Kernel) =>
         if (key && (target?.owner !== ops.key || target.ref !== ref))
           throw new Error('A Vue binding must forward a send to its original system and address')
         const adapter = target?.adapter ?? registry.captures?.get(to) ?? registry.providerCapture
-        return unnamed(ref, () => `sent ${adapter ? adapter.untracked(() => typeOf(event)) : typeOf(event)}`)
-          ? Promise.resolve()
-          : h.send(ref, event, undefined, target?.run, target?.delivery, adapter)
+        return deliver(ref, event, target?.run, target?.delivery, adapter)
       },
       ask: (of, name, ...given) =>
         asking(
@@ -1076,6 +1100,7 @@ export const runtime = (kernel: Kernel) =>
       run: h.run,
       read: h.read,
     }
+    nativeSends.set(ops, { send: made.send, deliver })
     runOps.set(made, ops)
     runOps.set(made.subscribe, ops)
     runOps.set(made.read, ops)

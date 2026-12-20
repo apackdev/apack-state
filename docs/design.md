@@ -235,10 +235,17 @@ The form remains writable. Sending the same value through `system.send` also cap
 nor subscribes the sender to what it visits. A refusal takes the event's place in the queue. Only the walk
 is isolated from tracking. A synchronous subscriber can still add a dependency to the sending effect.
 A reader or watcher created by a proxy trap or a dynamic address getter belongs to the caller's Vue
-scope. Releasing the temporary tracking effect at the end of the read leaves those readers active.
+scope. The binding runs each isolated read in a detached effect. It clears the callback on return
+or throw and stops the effect if the read collected dependencies or registered cleanup. This leaves
+the caller's readers active. Each installation can keep one empty effect for the next read. A nested
+read cannot borrow an effect still in use.
 The binding isolates every runtime capture made synchronously by a provider's `send`, even if it
 forwards more than once or rebuilds both the address and event. The provider's own reads still
 track. A nested provider restores the enclosing call's tracking rules when it returns or throws.
+When the provider uses this installation's original runtime `send`, the binding passes the
+displayed run and delivery receipt straight to that runtime. A decorator or a different installation
+receives a marked handle so the run and receipt can follow a queued send. Both paths use the same
+address checks and host delivery.
 A decorator that waits before forwarding owns that wait. Forward the original handle to preserve
 isolation after returning. Capture begins when the decorator calls the runtime.
 A stand-in implementing its own `send` decides how to handle its argument.
@@ -267,8 +274,10 @@ For a direct `system.send` in an effect, Vue's development `onTrack` hook can se
 check with no field key. That check never triggers an update. A direct send still tracks reactive
 inputs. A bound send isolates the check along with the event. A handler's returned change is
 inspected outside the sender's tracking scope, including inside watch source getters and standalone
-effects. Editing a reactive result later cannot repeat the send. Run the synchronous watcher cases
-in `vue-capture.test.mjs` and `vue-forwarding.test.mjs` when upgrading Vue.
+effects. Editing a reactive result later cannot repeat the send. Reusing an idle effect also depends
+on Vue 3.5's internal status flags, dependency list and cleanup field. The binding stops the effect if
+those fields are missing or its flags changed, including when a trap stopped the subscriber itself.
+Run `vue-reader-cost.test.mjs`, `vue-capture.test.mjs` and `vue-forwarding.test.mjs` when upgrading Vue.
 
 Both send methods resolve a registered mirror in constant time. For a proxy around a mirror the visible fields
 decide what is sent. A filtered or changed field stays filtered or changed. Only a matching prototype,
