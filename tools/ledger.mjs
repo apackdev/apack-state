@@ -77,6 +77,10 @@ export function ledgerProblems({ claims, kinds, stages, families }) {
     for (const key of reasons) {
       if (typeof claim[key] !== 'string' || claim[key].trim() === '') problems.push(`${at}: ${key} without why`)
     }
+    if (claim.open !== undefined) {
+      if (statusOf(claim) !== 'claimed') problems.push(`${at}: open reason on a ${statusOf(claim)} claim`)
+      else if (typeof claim.open !== 'string' || claim.open.trim() === '') problems.push(`${at}: open without why`)
+    }
     const needs = Object.entries(claim.needs ?? {})
     if (statusOf(claim) === 'claimed' && needs.length === 0) problems.push(`${at}: needs no evidence`)
     if (claim.proposed !== undefined && needs.length > 0) {
@@ -264,19 +268,28 @@ export async function reached(root, kinds, marks) {
 export async function readMarks(root, ledger) {
   const marks = findMarks(root)
   const run = await reached(root, ledger.kinds, marks)
+  const held = judge(ledger, run.marks).held
+  const staleOpen = []
+  for (const claim of ledger.claims) {
+    if (statusOf(claim) !== 'claimed' || claim.open === undefined) continue
+    const allHeld = Object.keys(claim.needs).every((kind) => held.get(claim.id)?.[kind] !== undefined)
+    if (allHeld) staleOpen.push(`claim ${claim.id}: says why it is open, and every need is held`)
+  }
   return {
-    problems: [...judge(ledger, marks).problems, ...run.problems],
-    held: judge(ledger, run.marks).held,
+    problems: [...judge(ledger, marks).problems, ...run.problems, ...staleOpen],
+    held,
   }
 }
 
-/** Every need of stages up to `stage` that nothing holds, as `{ id, kind, stage }`. */
+/** Every need of stages up to `stage` that nothing holds, as `{ id, kind, stage, why? }`. */
 export function open({ claims }, held, stage) {
   const needs = []
   for (const claim of claims) {
     if (statusOf(claim) !== 'claimed') continue
     for (const [kind, by] of Object.entries(claim.needs)) {
-      if (by <= stage && !held.get(claim.id)?.[kind]) needs.push({ id: claim.id, kind, stage: by })
+      if (by <= stage && !held.get(claim.id)?.[kind]) {
+        needs.push({ id: claim.id, kind, stage: by, ...(claim.open === undefined ? {} : { why: claim.open }) })
+      }
     }
   }
   return needs
@@ -326,7 +339,12 @@ export function render({ claims, kinds, stages, families }, held) {
           ? Object.entries(claim.needs)
               .map(([kind, by]) => {
                 const files = held.get(claim.id)?.[kind]
-                return `${kind}, by stage ${by}: ${files ? files.map((file) => `\`${file}\``).join(', ') : 'open'}`
+                const state = files
+                  ? files.map((file) => `\`${file}\``).join(', ')
+                  : claim.open === undefined
+                    ? 'open'
+                    : `open (${claim.open})`
+                return `${kind}, by stage ${by}: ${state}`
               })
               .join('<br>')
           : `${status}: ${claim[status]}`

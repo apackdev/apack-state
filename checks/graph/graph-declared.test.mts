@@ -567,10 +567,12 @@ export const s = state<S, { type: 'PUT' } | { type: 'WRITE' } | { type: 'GO' }>(
       ]) {
         deepStrictEqual(typeErrorsIn(source), [], source)
         const ran = await ranUnder(source, { send })
-        strictEqual(ran.went, 'c', source)
+        // The kernel refuses non-plain objects with a custom prototype, so PUT fails and the state stays at 'a',
+        // while the graph stays conservative (unknown / not wrong) about GO.
+        strictEqual(ran.went, 'a', source)
         notWrong(ran, 'GO')
       }
-      // Even in a state definition, a non-plain object before a shallow freeze stays `'not all'` (the spread is unread).
+      // Even in a state definition, a non-plain object before a shallow freeze is refused by define(), and the graph stays `'not all'` (the spread is unread).
       {
         const defSource = `type S = { data: { a: { n: number }; b: unknown }; states: { a: {}; b: {} } }
 const next = {
@@ -583,9 +585,16 @@ const next = {
 }
 export const s = state<S, { type: 'GO' }>()({ ...next, states: { a: {}, b: {} } })`
         deepStrictEqual(typeErrorsIn(defSource), [], defSource)
-        const ran = await ranUnder(defSource, { send: ['GO'] })
-        strictEqual(ran.went, 'b', defSource)
-        strictEqual(ran.graph.complete, false, defSource)
+        const work = mkdtempSync(join(tmpdir(), 'apack-graph-decl-'))
+        try {
+          const file = join(work, 'states.ts')
+          writeFileSync(file, `${PRELUDE}\n${defSource}`)
+          const graph = analyseGraphs([file], { tsconfig }).get(file)?.[0]
+          ok(graph, defSource)
+          strictEqual(graph.complete, false, defSource)
+        } finally {
+          rmSync(work, { recursive: true, force: true })
+        }
       }
       // One with no prototype is plain, and frozen; so is what is spread out of one that has another, and what is
       // under what is frozen at its top only.

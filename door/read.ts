@@ -1,7 +1,6 @@
-// What data is, as an author sees it. A kernel freezes every plain object and array it holds, through, and leaves
-// every other value alone, so the door types what it hands an author as that: nothing plain can be assigned, at any
-// depth, a list a field holds cannot be changed in place, and what the kernel leaves alone keeps its own type.
-// Changes go back through what a handler returns.
+// What data is, as an author sees it. A kernel holds only plain data and freezes every plain object and array it
+// holds, through, so the door types what it hands an author as that: nothing plain can be assigned, at any depth,
+// and a list a field holds cannot be changed in place. Changes go back through what a handler returns.
 
 /**
  * What has nothing inside it to write. Asked first, so that a string marked as a kind of id, which is a string and an
@@ -10,32 +9,11 @@
 type Whole = string | number | bigint | boolean | symbol | null | undefined
 
 /**
- * What a kernel does not read into, and so neither freezes nor types as frozen: a collection that is no list, a date,
- * a pattern, a promise and an error. Each is its owner's, as it was declared. A map is named by the set: the compiler
- * takes a read-only map as a read-only set of its entries.
- */
-type Kept =
-  | ReadonlySet<unknown>
-  | WeakMap<object, unknown>
-  | WeakSet<object>
-  | Date
-  | RegExp
-  | PromiseLike<unknown>
-  | Error
-
-/**
  * Whether `T` is left as it is: `unknown`, and `any`, which `unknown` is assignable to as well, since neither says
- * what is held and so neither is taken to be an object; a value of the kinds above; or one that a table of its fields
- * is not, which is a function (a table has no call) and an instance of a class with private members. A class whose members are all public has the type of a
- * table of them, so the compiler cannot tell it from a plain object, and it is typed as one.
+ * what is held and so neither is taken to be an object; a primitive (`Whole`); or a type that a table of its fields
+ * is not.
  */
-type Left<T> = unknown extends T
-  ? true
-  : T extends Whole | Kept
-    ? true
-    : [{ [K in keyof T]: T[K] }] extends [T]
-      ? false
-      : true
+type Left<T> = unknown extends T ? true : T extends Whole ? true : [{ [K in keyof T]: T[K] }] extends [T] ? false : true
 
 /**
  * A value as it is read. No field of a plain object or array in it can be assigned, at any depth, and a field that is

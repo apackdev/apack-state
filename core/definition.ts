@@ -6,6 +6,8 @@
 // has the table above as its prototype. A name is then found on the innermost state that declares it, which is the
 // order the contract gives, and a state costs only its own declarations to read.
 import type { Arm, Call, Data, Declared, Def, Hold, Loads, Run, Value, Write } from '../contract/index.ts'
+import { own, type Captured, type OwnedValue } from '../contract/ownership.ts'
+import { reader } from './capture.ts'
 import { table } from './value.ts'
 
 /** What takes an event or an ask on a path: a state that postpones it, or the innermost handler of it. */
@@ -93,7 +95,6 @@ export interface Node {
   readonly run: Run | undefined
   readonly setup: Def['setup']
   readonly exit: Def['exit']
-  readonly invariants: readonly (readonly [string, (value: Value) => boolean | string])[]
   /** What it starts, follows and loads, in that order and in the order declared. */
   readonly declared: readonly Declaration[]
   /** The states that may be named from it as started, and the reads that may be reloaded. Chained. */
@@ -159,7 +160,6 @@ const TABLES = Object.freeze([
   'starts',
   'follows',
   'loads',
-  'invariants',
   'data',
   'states',
 ] as const)
@@ -170,7 +170,7 @@ const HANDLERS = Object.freeze(['on', 'internal'] as const)
 /** The entries of a table a state declares, or none where it declares no such table. */
 const entriesOf = (
   def: Def,
-  key: 'holds' | 'answers' | 'on' | 'internal' | 'arms' | 'calls' | 'invariants' | 'starts' | 'follows' | 'loads',
+  key: 'holds' | 'answers' | 'on' | 'internal' | 'arms' | 'calls' | 'starts' | 'follows' | 'loads',
 ): [string, unknown][] => Object.entries<unknown>(decl(def, key) ?? {})
 
 /**
@@ -199,9 +199,9 @@ const uncallable = (def: Def, where: string): string | undefined => {
   }
   for (const [name, answerer] of entriesOf(def, 'answers')) {
     if (fn(answerer)) continue
-    if (!table(answerer) || !fn(answerer['work']) || !fn(answerer['done']))
-      return `${where} answers ${name} with no work or no done`
-    if (!maybe(answerer['prepare'])) return `${where} answers ${name} with a prepare that is not a function`
+    if (!table(answerer) || !fn(answerer['work'])) return `${where} answers ${name} with no work`
+    if (!maybe(answerer['prepare']) || !maybe(answerer['done']))
+      return `${where} answers ${name} with a prepare or done that is not a function`
   }
   for (const key of HANDLERS) {
     for (const [name, handler] of entriesOf(def, key)) {
@@ -240,9 +240,6 @@ const uncallable = (def: Def, where: string): string | undefined => {
       if (!whole(concurrency))
         return `${where} calls ${name} with a concurrency of ${String(concurrency)}, which is not a whole number of at least 1`
     }
-  }
-  for (const [name, holds] of entriesOf(def, 'invariants')) {
-    if (!fn(holds)) return `${where} declares an invariant ${name} that is not a function`
   }
   for (const kind of DECLARED) {
     for (const [name, declared] of entriesOf(def, kind)) {
@@ -308,6 +305,9 @@ const build = (
   if (called !== undefined) return called
 
   const defaults = decl(def, 'data') ?? NO_DATA
+  // The definition holds detached defaults. Size counts the live fields in state data once, even
+  // where the history imported a separate snapshot of the same default.
+  compiledDefs.add(defaults)
   const fields = Object.keys(defaults)
   const declares = chained(above?.declares)
   for (const field of fields) {
@@ -438,7 +438,6 @@ const build = (
     run: decl(def, 'run'),
     setup: decl(def, 'setup'),
     exit: decl(def, 'exit'),
-    invariants: Object.entries(decl(def, 'invariants') ?? {}),
     declared,
     starts: Object.freeze(starts),
     loads: Object.freeze(loads),
@@ -488,15 +487,93 @@ const flightOf = (root: Node): Flight => {
  * What a reader is shown of a definition where nothing is in flight: tables with no prototype, made anew for each
  * state started, so that no two states, and no two names, are shown one object. It costs by the names declared.
  */
-export const nothingOf = (flight: Flight): Pick<Value, 'pending' | 'armed'> => {
-  const table = (sorts: Table<Sort>): Readonly<Record<string, never>> => {
-    const shown: Record<string, unknown> = Object.create(null)
+export const nothingOf = (flight: Flight): Pick<OwnedValue, 'pending' | 'armed'> => {
+  const table = (sorts: Table<Sort>): OwnedValue['pending'] => {
+    const shown: Record<string, Captured<Value['pending'][string]>> = Object.create(null)
     for (const name of Object.keys(sorts)) {
-      shown[name] = sorts[name] === 'many' ? 0 : sorts[name] === 'each' ? Object.freeze(Object.create(null)) : false
+      shown[name] = sorts[name] === 'many' ? 0 : sorts[name] === 'each' ? own(reader, Object.create(null)) : false
     }
-    return Object.freeze(shown) as Readonly<Record<string, never>>
+    return own(reader, shown)
   }
-  return { pending: table(flight.pending), armed: table(flight.armed) }
+  // Only pending calls can be many.
+  return { pending: table(flight.pending), armed: table(flight.armed) as OwnedValue['armed'] }
+}
+
+/** Snapshot copies of definitions read once at `start`, skipped by `sizeOf` just like `defined(def)`. */
+const compiledDefs = new WeakSet<object>()
+
+export const isCompiledDef = (value: object): boolean => compiledDefs.has(value)
+
+const copyTable = (value: unknown): unknown => {
+  if (!table(value)) return value
+  const out: Record<string, unknown> = Object.create(null)
+  for (const key of Object.keys(value)) out[key] = value[key]
+  return Object.freeze(out)
+}
+
+const copyEntryTable = (value: unknown, seen: Map<object, Def>, starts: boolean): unknown => {
+  if (!table(value)) return value
+  const out: Record<string, unknown> = Object.create(null)
+  for (const key of Object.keys(value)) {
+    const entry = value[key]
+    if (!table(entry)) {
+      out[key] = entry
+      continue
+    }
+    const copy: Record<string, unknown> = Object.create(null)
+    for (const field of Object.keys(entry)) {
+      const held = entry[field]
+      copy[field] =
+        starts && field === 'state'
+          ? copyDef(held, seen)
+          : field === 'from' && Array.isArray(held)
+            ? Object.freeze(Array.from({ length: held.length }, (_, i) => held[i]))
+            : field === 'every'
+              ? copyTable(held)
+              : held
+    }
+    out[key] = Object.freeze(copy)
+  }
+  return Object.freeze(out)
+}
+
+const copyDef = (def: unknown, seen = new Map<object, Def>()): Def => {
+  if (!table(def)) return def as Def
+  const already = seen.get(def)
+  if (already !== undefined) return already
+  const out: Record<string, unknown> = Object.create(null)
+  seen.set(def, out as Def)
+  compiledDefs.add(out)
+  for (const key of Object.keys(def)) {
+    const value = def[key]
+    if (key === 'on' || key === 'internal' || key === 'data' || key === 'write' || key === 'run') {
+      out[key] = copyTable(value)
+    } else if (
+      key === 'answers' ||
+      key === 'arms' ||
+      key === 'calls' ||
+      key === 'holds' ||
+      key === 'follows' ||
+      key === 'loads'
+    ) {
+      out[key] = copyEntryTable(value, seen, false)
+    } else if (key === 'starts') {
+      out[key] = copyEntryTable(value, seen, true)
+    } else if (key === 'states') {
+      if (!table(value)) {
+        out[key] = value
+      } else {
+        const inner: Record<string, unknown> = Object.create(null)
+        for (const name of Object.keys(value)) inner[name] = copyDef(value[name], seen)
+        out[key] = Object.freeze(inner)
+      }
+    } else if (key === 'postpones' && Array.isArray(value)) {
+      out[key] = Object.freeze(Array.from({ length: value.length }, (_, i) => value[i]))
+    } else {
+      out[key] = value
+    }
+  }
+  return Object.freeze(out) as Def
 }
 
 /**
@@ -506,8 +583,9 @@ export const nothingOf = (flight: Flight): Pick<Value, 'pending' | 'armed'> => {
  * of those it starts, once for each state an input starts.
  */
 export const compile = (def: Def, ref: string): Node | string => {
+  const copied = copyDef(def)
   const seen = new Map<Def, Slot>()
-  const root = build(def, 0, '', ref, undefined, undefined, seen)
+  const root = build(copied, 0, '', ref, undefined, undefined, seen)
   for (const slot of seen.values()) Object.freeze(slot)
   return root
 }

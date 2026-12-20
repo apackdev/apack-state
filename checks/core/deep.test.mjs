@@ -5,9 +5,10 @@
 //   node --test 'checks/core/deep.test.mjs'
 import { deepStrictEqual, ok, throws } from 'node:assert'
 import { test } from 'node:test'
+import vm from 'node:vm'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
-import { freeze, Refused } from '../../core/value.ts'
+import { History, CaptureError as Refused } from '../../contract/ownership.ts'
 import { reference } from '../../reference/index.ts'
 
 const DEEP = 200_000
@@ -117,17 +118,45 @@ test('of two getters, the one a walk into each field as it meets it comes to fir
   ok(defect?.message.includes('reads deeper through a getter'), `it names the deeper one: ${defect?.message}`)
 })
 
-test('a value that holds itself is walked once, so the getter it names is the one met first all the same', () => {
-  // An ask's args are walked from their top. Under their first field they are met again, then a getter: walked
-  // again from their top there, they would name the getter in their second field
+test('a shared acyclic value is walked once, while a value that holds itself is refused naming its path', () => {
   const getter = (name) => Object.defineProperty({}, name, { get: () => 1, enumerable: true })
-  const args = { first: { back: undefined, under: getter('deeper') }, second: getter('shallower') }
-  args.first.back = args
+  const shared = { ok: 1 }
+  const args = { first: { ref: shared, under: getter('deeper') }, second: { ref: shared, other: getter('shallower') } }
   let config = core.step(core.create(), { at: 1, kind: 'start', ref: 's', state }).config
   const input = { at: 2, kind: 'ask', to: 's', name: 'ECHO', from: 'q', args }
   const answer = core.step(config, input).outputs.find((output) => output.kind === 'answer')
   const message = answer?.outcome.ok === false ? answer.outcome.failure.message : ''
   ok(message.includes('reads deeper through a getter'), `it names the deeper one: ${message}`)
+
+  const cyclic = { first: { back: undefined } }
+  cyclic.first.back = cyclic
+  const cycAnswer = core
+    .step(config, { at: 3, kind: 'ask', to: 's', name: 'ECHO', from: 'q2', args: cyclic })
+    .outputs.find((output) => output.kind === 'answer')
+  const cycMessage = cycAnswer?.outcome.ok === false ? cycAnswer.outcome.failure.message : ''
+  ok(
+    cycMessage.includes('first.back') && cycMessage.includes('holds itself'),
+    `a cycle is refused naming its path: ${cycMessage}`,
+  )
+  ok(!Object.isFrozen(cyclic), 'and left unfrozen')
+
+  // Cross-realm non-plain values (a window's Date / Map) are refused without relying on instanceof
+  const foreignDate = vm.runInNewContext('new Date(0)')
+  const foreignMap = vm.runInNewContext('new Map()')
+  for (const [label, foreign] of [
+    ['Date', foreignDate],
+    ['Map', foreignMap],
+  ]) {
+    for (const [kname, kernel] of [
+      ['reference', reference],
+      ['core', core],
+    ]) {
+      const c0 = kernel.step(kernel.create(), { at: 1, kind: 'start', ref: 's', state }).config
+      const res = kernel.step(c0, { at: 2, kind: 'event', to: 's', event: { type: 'KEEP', in: { nested: foreign } } })
+      const d = res.outputs.find((o) => o.kind === 'defect')?.message ?? ''
+      ok(d.includes('in.nested') && d.includes(label), `${kname} refuses cross-realm ${label} naming path: ${d}`)
+    }
+  }
 })
 
 test(`what a declaration is given and handed, nested ${DEEP} deep, is compared and kept whole`, () => {
@@ -172,38 +201,47 @@ test(`what a declaration is given and handed, nested ${DEEP} deep, is compared a
   deepStrictEqual(end(core.read(config, 's')?.data.kept), [DEEP, 'read', true], 'what its read settled with')
 })
 
-test('args that hold themselves are compared to an end, and are the same where they hold the same', () => {
-  // `one` holds itself; `two` and `three` hold each other. Each is the same as the others at every depth
-  const one = {}
-  one.in = one
-  const two = {}
-  const three = { in: two }
-  two.in = three
-  const other = { in: { in: 'end' } }
+test('shared plain args are compared structurally, while cyclic or non-plain args are refused', () => {
+  const leaf = { v: 1 }
   const declares = define({
     data: { v: null },
     follows: { rows: { feature: 'f', view: 'v', from: ['v'], args: (data) => data.v, updated: () => {} } },
     on: { SET: (event) => ({ data: { v: event.v } }) },
   })
-  let config = core.step(core.create(), { at: 1, kind: 'start', ref: 's', state: declares, given: { v: two } }).config
+  let config = core.step(core.create(), {
+    at: 1,
+    kind: 'start',
+    ref: 's',
+    state: declares,
+    given: { v: { x: leaf, y: leaf } },
+  }).config
   const set = (v, at) => {
     const stepped = core.step(config, { at, kind: 'event', to: 's', event: { type: 'SET', v } })
     config = stepped.config
     return stepped.outputs.map((output) => output.kind).filter((kind) => kind.endsWith('follow'))
   }
-  deepStrictEqual(set(one, 2), [], 'one value that holds itself is the same as two that hold each other')
-  deepStrictEqual(set(other, 3), ['unfollow', 'follow'], 'and not as one that ends')
+  deepStrictEqual(set({ x: { v: 1 }, y: { v: 1 } }, 2), [], 'shared plain value equals structurally equal plain value')
+  deepStrictEqual(set({ x: { v: 1 }, y: { v: 2 } }, 3), ['unfollow', 'follow'], 'and differs when a leaf differs')
   // Two tables with as many keys, each holding nothing under a key the other lacks
   deepStrictEqual(set({ a: undefined }, 4), ['unfollow', 'follow'], 'a key it lacked')
   deepStrictEqual(set({ b: undefined }, 5), ['unfollow', 'follow'], 'is no key it has')
-  // A value that is not plain is compared by which it is, though another holds as little
-  const map = new Map()
-  deepStrictEqual(set({ m: map }, 6), ['unfollow', 'follow'], 'a map')
-  deepStrictEqual(set({ m: map }, 7), [], 'is the same map')
-  deepStrictEqual(set({ m: new Map() }, 8), ['unfollow', 'follow'], 'and not another that holds as little')
+  // Cyclic and non-plain values are refused with a defect
+  const loop = {}
+  loop.in = loop
+  const cycOut = core.step(config, { at: 6, kind: 'event', to: 's', event: { type: 'SET', v: loop } }).outputs
+  ok(cycOut.some((o) => o.kind === 'defect' && o.message.includes('v.in') && o.message.includes('holds itself')))
+  const mapOut = core.step(config, {
+    at: 7,
+    kind: 'event',
+    to: 's',
+    event: { type: 'SET', v: { m: new Map() } },
+  }).outputs
+  ok(mapOut.some((o) => o.kind === 'defect' && o.message.includes('v.m') && o.message.includes('Map')))
 })
 
-test('freeze skips plain values it already froze and verified, while still walking externally frozen shells', () => {
+test('capture checks outside objects once each time and skips returned snapshots', () => {
+  const history = new History(core)
+  const take = (value) => history.take(value)
   let looks = 0
   const tracked = new Proxy(
     { a: 1, b: { c: 2 } },
@@ -214,22 +252,21 @@ test('freeze skips plain values it already froze and verified, while still walki
       },
     },
   )
-  freeze(tracked)
-  ok(looks > 0 && Object.isFrozen(tracked) && Object.isFrozen(tracked.b))
-  const afterFirst = looks
-
-  // Re-freezing the verified value directly or inside a new outer container skips walking it again
-  freeze(tracked)
-  freeze({ reused: tracked })
-  deepStrictEqual(looks, afterFirst, 'verified-frozen subgraph is skipped in O(1)')
-
-  // An externally frozen shell whose child is not frozen must still be walked
+  const taken = take(tracked)
+  deepStrictEqual(looks, 2)
+  ok(Object.isFrozen(taken) && Object.isFrozen(taken.b))
+  ok(!Object.isFrozen(tracked) && !Object.isFrozen(tracked.b))
+  ok(take(tracked) === taken)
+  deepStrictEqual(looks, 4, 'a repeat send observes the source again')
+  ok(take(taken) === taken && take({ reused: taken }).reused === taken)
+  deepStrictEqual(looks, 4, 'owned subtrees are skipped')
   const inner = { mutable: 1 }
   const shell = Object.freeze({ inner })
-  freeze(shell)
-  ok(Object.isFrozen(inner), 'unfrozen child inside an externally frozen shell is frozen')
+  const copy = take(shell)
+  inner.mutable = 2
+  ok(Object.isFrozen(copy.inner) && copy.inner.mutable === 1)
+  ok(!Object.isFrozen(inner))
 
-  // A Proxy that hides a getter on the first look is refused and never cached as verified
   let trapCount = 0
   const dataDesc = { value: 1, writable: true, enumerable: true, configurable: true }
   const liarTarget = Object.defineProperty({ ok: 1 }, 'sneaky', { get: () => 2, enumerable: true, configurable: true })
@@ -239,11 +276,11 @@ test('freeze skips plain values it already froze and verified, while still walki
       return Reflect.getOwnPropertyDescriptor(target, key)
     },
   })
-  throws(() => freeze(liar), Refused)
-  throws(() => freeze(liar), Refused)
+  deepStrictEqual(take(liar), { ok: 1, sneaky: 1 })
+  throws(() => take(liar), Refused)
 })
 
-test('a lying Proxy revealing nested getters on pass 2 is refused in the same DFS order as the reference', () => {
+test('only observed getters are refused, in depth-first order on both kernels', () => {
   const getter = (name) => Object.defineProperty({}, name, { get: () => 1, enumerable: true })
   const makeLying = (target) => {
     let looks = 0
@@ -283,10 +320,40 @@ test('a lying Proxy revealing nested getters on pass 2 is refused in the same DF
     const inner = liesOnce(addGetter({}, 'innerKey'), 'innerKey')
     return liesOnce(addGetter({ x: inner }, 'topKey'), 'topKey')
   }
-  deepStrictEqual(defectOf(core, case1), defectOf(reference, case1), 'first lying-Proxy case matches reference')
-  ok(defectOf(core, case1)?.includes('reads deeper through a getter'))
-  deepStrictEqual(defectOf(core, case2), defectOf(reference, case2), 'nested lying-Proxy case matches reference')
-  ok(defectOf(core, case2)?.includes('reads hiddenDeep through a getter'))
-  deepStrictEqual(defectOf(core, case3), defectOf(reference, case3), 'pass-1-seen lying child matches reference')
-  ok(defectOf(core, case3)?.includes('reads innerKey through a getter'))
+  for (const kernel of [core, reference]) {
+    for (const make of [case1, case2, case3]) deepStrictEqual(defectOf(kernel, make), undefined)
+    const revealed = { first: { under: getter('deeper') }, second: getter('shallower') }
+    ok(defectOf(kernel, () => revealed)?.includes('reads deeper through a getter'))
+  }
+})
+
+test('capture without a root label formats root and nested paths cleanly', () => {
+  const history = new History(core)
+  const messageOf = (value) => {
+    try {
+      history.take(value)
+      return ''
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
+  }
+  deepStrictEqual(
+    messageOf(() => {}),
+    'a value is not plain data (function)',
+  )
+  deepStrictEqual(messageOf(new Date(0)), 'a value is not plain data (Date)')
+  deepStrictEqual(
+    messageOf(
+      new Proxy(
+        {},
+        {
+          getPrototypeOf: () => {
+            throw new Error('boom')
+          },
+        },
+      ),
+    ),
+    'a value is not plain data (non-plain object)',
+  )
+  deepStrictEqual(messageOf({ a: new Date(0) }), 'a value at a is not plain data (Date)')
 })

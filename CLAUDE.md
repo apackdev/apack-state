@@ -76,7 +76,8 @@ linter also refuses `Promise`, `async`, `Date` and `Math.random` (`.oxlintrc.jso
 
 ```bash
 npm ci                    # the compiler, the formatter and the linter, which the checks run
-npm run check             # everything a change must pass, and all CI runs
+npm run check             # everything a change must pass; a change to documents alone skips the two long parts
+npm run check -- --all    # every part whatever changed, which is what CI runs
 npm run conformance       # the cases and the exemplars against the reference
 npm run typecheck         # every layer, by the compiler
 npm run format            # rewrite what the formatter would

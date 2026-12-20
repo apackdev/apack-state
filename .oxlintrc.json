@@ -7,7 +7,7 @@
           "error",
           {
             "name": "Promise",
-            "message": "A step is a function: nothing in this layer awaits."
+            "message": "A step is a function: nothing in this layer waits asynchronously."
           },
           {
             "name": "Date",

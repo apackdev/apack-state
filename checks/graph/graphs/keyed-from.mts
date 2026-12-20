@@ -1,12 +1,12 @@
 // What is loaded and followed one for each key of a field, and again from the fields it names beside it.
-import { stateIn } from '../../../package/index.ts'
+import { defineNet } from '../../../package/index.ts'
 
 type Net = {
   here: { repo: { events: never; asks: { DIFF: { args: { path: string; rev: number }; answer: string } } } }
   peers: {}
   views: { repo: { blame: { args: { path: string; rev: number }; rows: string } } }
 }
-const state = stateIn<Net>()
+const state = defineNet<Net>().state
 export const diffs = state<{
   data: { open: Record<string, string>; blamed: Record<string, string>; rev: number; depth: number }
 }>()({

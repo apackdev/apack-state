@@ -211,6 +211,8 @@ The reference implementation’s policies prevent the shorthand “one event and
 
 **Table 2.** Failure outcomes in the reference implementation.
 
+> **Erratum, 2026-12-10.** This table is of the pinned revision `69b8978`, on `legacy`. On `master` at `5e1a62d` an outer commit that throws does not stop the system: see section 2 of [the RFC](../rfcs/held-at-the-edge-where-next.md). The row holds again once that RFC's first step is merged.
+
 | Event                                             | apack-state policy at the inspected revision                              | Consequence                                                |
 |:--------------------------------------------------|:--------------------------------------------------------------------------|:-----------------------------------------------------------|
 | Synchronous event-handler throw or refused update | Revert its managed edits, nested transaction/savepoint and queued sayings | Other accepted units can still commit                      |

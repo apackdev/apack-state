@@ -7,7 +7,7 @@
 // its name and as `{ peer }`. Each send to the system, the forwards, the tell and what work asks, reaches the peer at
 // the name `resolve` gave it, resolved once whatever the editor declares.
 import type { Kernel } from '../contract/index.ts'
-import { stateIn } from '../door/index.ts'
+import { defineNet } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
 import { host } from './host.ts'
 
@@ -31,7 +31,7 @@ type Shape = {
 type Events = { type: 'OPEN'; id: string } | { type: 'EDIT'; id: string; text: string }
 type Asks = { SEARCH: Search; FIND: Search }
 
-export const editor = stateIn<Net>({ resolve: (bare) => `notes-pack/${bare}`, peers: { notes: true } })<
+export const editor = defineNet<Net>({ resolve: (bare) => `notes-pack/${bare}`, peers: { notes: true } }).state<
   Shape,
   Events,
   Asks

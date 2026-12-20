@@ -1,12 +1,12 @@
 // Who a state tells, named by a call with nothing passed, and a read whose fields it is from written short.
-import { stateIn } from '../../../package/index.ts'
+import { defineNet } from '../../../package/index.ts'
 
 type Net = {
   here: { library: { events: { type: 'SHELVED' }; asks: { LOOKUP: { args: { query: string }; answer: string } } } }
   peers: {}
   views: {}
 }
-const state = stateIn<Net>()
+const state = defineNet<Net>().state
 const where = (): 'library' => 'library'
 const from = ['query'] as const
 export const reader = state<{ data: { query: string; found: string } }, { type: 'SHELVE' }>()({

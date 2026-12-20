@@ -7,6 +7,8 @@
 //
 // This is the untyped door. The typed one, where a state's events, asks and data are checked, is built over it.
 
+import { type Header, headerField, kindOf, remember } from './ownership.ts'
+
 // ---- Values ----
 
 export type Time = number
@@ -16,11 +18,11 @@ export type Time = number
  */
 export type AnyEvent = { readonly type: string }
 /**
- * A state's fields. A kernel reads into and freezes plain objects and arrays, through every own key. Any other
- * value, a class instance, a `Map`, a date, bytes, an error, is opaque to it: never frozen and never read, and
- * whoever hands it over keeps it unchanged. The same holds for what an input carries. A plain object that reads a
- * field through a getter is not one value: `define` throws for it, a change that holds it is refused, and an input
- * that holds it is not taken, as a defect.
+ * A state's fields. A kernel keeps only plain data with no cycle: null, undefined, booleans, numbers, text, plain
+ * arrays, and plain objects (`Object.prototype` or `Object.create(null)`), read and frozen through every own key.
+ * Any non-plain value (a class instance, `Map`, `Set`, `Date`, `RegExp`, bytes, `Error`, `Promise`, function), any
+ * cycle, or any plain object that reads a field through a getter is refused naming the path: `define` throws for it,
+ * a change or answer that holds it is refused with nothing kept, and an input that holds it is not taken, as a defect.
  */
 export type Data = Readonly<Record<string, unknown>>
 
@@ -111,11 +113,6 @@ export interface StepScope {
    * Any other address is refused.
    */
   readonly read: (ref: string) => Value | undefined
-  /**
-   * Runs `fn` when the state this handler belongs to is left, in the step that leaves it, after its own `exit` and
-   * after what was given to `onExit` later. A handler that fails takes it back with the rest of what it did.
-   */
-  readonly onExit: (fn: Exit) => void
   /** Sends this running state an event, handled later in this step. */
   readonly raise: (event: AnyEvent) => void
   /**
@@ -163,8 +160,8 @@ export interface StepScope {
  * What runs as a state is left: in the step that leaves it, innermost first, the states it started before it.
  * Each is a handler of its own, in a unit of its own inside the one of whatever left it: one that fails is a
  * defect and taken back alone, and never refuses the leaving. It may tell, raise, report, read and write rows,
- * and changes nothing of its state: what it returns is not looked at, and setting a timer, taking one back,
- * reloading and `onExit` are refused. Past the limit on steps none runs.
+ * and changes nothing of its state: what it returns is not looked at, and setting a timer, taking one back and
+ * reloading are refused. Past the limit on steps none runs.
  */
 export type Exit = (scope: StepScope) => void
 
@@ -176,7 +173,22 @@ export type Handler = (event: AnyEvent, scope: StepScope) => Next | void
 const REFUSAL: unique symbol = Symbol.for('@apackdev/state/refusal')
 const ANSWERED: unique symbol = Symbol.for('@apackdev/state/answered')
 const PREPARED: unique symbol = Symbol.for('@apackdev/state/prepared')
-const AWAITS: unique symbol = Symbol.for('@apackdev/state/awaits')
+const FORWARDED: unique symbol = Symbol.for('@apackdev/state/forwarded')
+
+// Only frozen helpers keep their meaning by construction. A refusal is an editable Error,
+// so check its current prototype chain and own mark, even for one we created.
+// State definitions and their helpers can come from different installed copies of the package.
+const registry = (name: string): WeakSet<object> => {
+  const key = Symbol.for('@apackdev/state/built/' + name)
+  const shared = globalThis as Record<symbol, WeakSet<object>>
+  return (shared[key] ??= new WeakSet())
+}
+const answers = registry('answered')
+const preparations = registry('prepared')
+function marked<T extends object>(set: WeakSet<object>, value: T): T {
+  set.add(value)
+  return Object.freeze(value)
+}
 
 /** An answer of no, with the kind the ask declares. Thrown, it takes the step back; kept, it does not. */
 export class Refusal extends Error {
@@ -191,11 +203,48 @@ export class Refusal extends Error {
   }
 }
 
-/**
- * Whether a value is a refusal: an `Error` that carries a refusal's mark. What carries the mark and is no `Error` is
- * none, so every value this accepts is an `Error`, and it narrows to one.
- */
-export const isRefusal = (value: unknown): value is Refusal => value instanceof Error && REFUSAL in value
+// A wrapped refusal can inherit through a change already inspected by the
+// door. Use its recorded links wherever the two prototype chains meet.
+export function markedRefusal(
+  result: Header,
+  change?: Header,
+  control?: object,
+  fields?: WeakMap<object, Header>,
+): Refusal | 'cycle' | undefined {
+  let base = result.proto
+  // Ordinary arrays need no record of inherited controls.
+  if (base === Array.prototype && Object.getPrototypeOf(base) === Object.prototype) return
+  // Links from an earlier direct call are observations, not a cycle on this walk.
+  const seen = result.inherited && new Set<object>()
+  while (base !== null && base !== Object.prototype) {
+    // A tagged parent was already established to be a plain object.
+    if (base === control) return
+    if (base === Error.prototype) {
+      if (headerField(result, REFUSAL)?.value === true) return result.source as Refusal
+      return
+    }
+    if (base === result.source || (seen ?? result.inherited)?.has(base)) return 'cycle'
+    seen?.add(base)
+    const known: Header | undefined =
+      result.inherited?.get(base) ??
+      (base === change?.source ? change : change?.inherited?.get(base)) ??
+      fields?.get(base)
+    const link: Header = known ?? { source: base, proto: Object.getPrototypeOf(base), enumeration: undefined }
+    // The wrapper or an ancestor may itself occur in refusal or change data.
+    // Keep new links on this result, never on a reusable change.
+    ;(result.inherited ??= new Map()).set(base, link)
+    base = link.proto
+  }
+}
+
+export const isRefusal = (value: unknown): value is Refusal => {
+  if (typeof value !== 'object' || value === null) return false
+  try {
+    return markedRefusal({ source: value, proto: Object.getPrototypeOf(value), enumeration: undefined }) === value
+  } catch {
+    return false
+  }
+}
 
 /** An answer with the change to make beside it. */
 export interface Answered {
@@ -208,10 +257,11 @@ export interface Answered {
  * The answer and, beside it, a change. `answered(refuse(...), next)` is a refusal that keeps its step: the change,
  * the rows and what was said stand, and the answer is no.
  */
-export const answered = (answer: unknown, next?: Next): Answered => Object.freeze({ [ANSWERED]: true, answer, next })
+export const answered = (answer: unknown, next?: Next): Answered =>
+  marked(answers, { [ANSWERED]: true as const, answer, next })
 
 export const isAnswered = (value: unknown): value is Answered =>
-  typeof value === 'object' && value !== null && ANSWERED in value
+  typeof value === 'object' && value !== null && answers.has(value)
 
 /** What `prepare` hands its work, with the change to make beside it. */
 export interface Prepared {
@@ -221,10 +271,25 @@ export interface Prepared {
 }
 
 /** What work is given and, beside it, a change made in the step the ask arrived in. */
-export const prepared = (input: unknown, next?: Next): Prepared => Object.freeze({ [PREPARED]: true, input, next })
+export const prepared = (input: unknown, next?: Next): Prepared =>
+  marked(preparations, { [PREPARED]: true as const, input, next })
 
 export const isPrepared = (value: unknown): value is Prepared =>
-  typeof value === 'object' && value !== null && PREPARED in value
+  typeof value === 'object' && value !== null && preparations.has(value)
+
+// Preserve an immediate back edge in the public copy itself. A caller may
+// replace it. A spread that keeps it must still fail without reopening the
+// original helper or treating an unrelated payload as a continuation.
+export function cyclicHelper(answer: boolean, next?: Next): Answered | Prepared {
+  if (answer) {
+    const copy = { [ANSWERED]: true as const, answer: undefined as unknown, next }
+    copy.answer = copy
+    return marked(answers, copy)
+  }
+  const copy = { [PREPARED]: true as const, input: undefined as unknown, next }
+  copy.input = copy
+  return marked(preparations, copy)
+}
 
 export interface AnswerScope extends StepScope {
   readonly refuse: (kind: string, message: string, data?: Data) => Refusal
@@ -232,14 +297,12 @@ export interface AnswerScope extends StepScope {
    * What to return to answer with the answer of another: the same ask, by name and args, of a state of this
    * system or of a peer. Its answer is this one's, and so is a refusal, of the kind it was refused as.
    */
-  readonly forward: (to: string | Peer | Root) => Awaits
-  /** `awaits`, beside the ask it answers, so that a door can type it by that ask. */
-  readonly awaits: typeof awaits
+  readonly forward: (to: string | Peer | Root) => Forwarded
 }
 
 /**
  * An ask answered in the step it arrives in. What it returns is the answer; `answered(value, next)` answers and
- * changes; a thrown refusal answers no and takes the step back. `awaits(...)` answers once work has settled.
+ * changes; a thrown refusal answers no and takes the step back; `forward(to)` answers with the answer of another.
  */
 export type Answerer = (args: unknown, scope: AnswerScope) => unknown
 
@@ -287,80 +350,40 @@ export interface WorkScope extends Signalled {
 /** Work: a value in, a value out, a promise of one, or a throw. It is never called by a kernel. */
 export type Work = (input: unknown, scope: WorkScope) => unknown
 
-/**
- * An answer that waits for work, as an answerer returns it, or one that `then`, `failed` or a `done` returns.
- * `work` and `input` are what is launched. `then` runs in a step of its own once the work has given a value,
- * `failed` once it has thrown, for as long as the state that answers is active, and each returns what an answerer
- * returns, another `Awaits` included. Without `then` the answer is the value; without `failed` it is `failed`.
- */
-export interface Awaits {
-  readonly [AWAITS]: true
-  readonly work: Work
-  readonly input: unknown
-  /** `then`, given to `awaits`. A field of that name would make this a value `await` takes for a promise. */
-  readonly onValue: ((value: unknown, scope: AnswerScope) => unknown) | undefined
-  readonly onFailure: ((failure: WorkFailure, scope: AnswerScope) => unknown) | undefined
-}
-
-/** The work `awaits` launches: the work it was given, called with the work's scope. */
-const AWAIT: Work = (input, scope) => (input as (scope: WorkScope) => unknown)(scope)
-
-const callable = (value: unknown, what: string, optional: boolean): void => {
-  if (typeof value === 'function' || (optional && value === undefined)) return
-  throw new TypeError(`awaits is given a ${what} that is not a function`)
-}
-
-/**
- * Answers once `work` has settled: `work(scope)` is launched after the step, closing over what the handler made of
- * the ask, and `then(value, scope)` or `failed(failure, scope)` is the step after it. What each needs is in the
- * configuration, so a step is still a function of that and its input.
- */
-export const awaits = (
-  work: (scope: WorkScope) => unknown,
-  then?: (value: unknown, scope: AnswerScope) => unknown,
-  failed?: (failure: WorkFailure, scope: AnswerScope) => unknown,
-): Awaits => {
-  callable(work, 'work', false)
-  callable(then, 'then', true)
-  callable(failed, 'failed', true)
-  return Object.freeze({ [AWAITS]: true as const, work: AWAIT, input: work, onValue: then, onFailure: failed })
-}
-
-export const isAwaits = (value: unknown): value is Awaits =>
-  typeof value === 'object' && value !== null && AWAITS in value
-
-/** What forwarding asks: the same ask of another. */
-interface Forwarded {
+/** What a forwarded ask keeps in the configuration: plain data, with no functions. */
+export interface ForwardTarget {
   readonly to: string | Peer | Root
-  readonly name: string
+  readonly ask: string
   readonly args: unknown
 }
 
+/** An answer forwarded to another state, root or peer: carries data (`{ to, ask, args }`), not functions. */
+export interface Forwarded extends ForwardTarget {
+  readonly [FORWARDED]: true
+}
+
+/** What `forward` gives: a kernel builds it with the ask it answers, `to` and `args` frozen already. */
+export const forwarding = (to: string | Peer | Root, ask: string, args: unknown): Forwarded =>
+  Object.freeze({ [FORWARDED]: true as const, to, ask, args })
+
+export const isForwarded = (value: unknown): value is Forwarded =>
+  typeof value === 'object' && value !== null && FORWARDED in value
+
 /** The work a forward launches: it asks, reports what the other reports as its own, and gives the outcome. */
-const FORWARD: Work = (input, scope) => {
-  const { to, name, args } = input as Forwarded
-  return scope.ask(to, name, args, (updates) => {
+export const FORWARD_WORK: Work = (input, scope) => {
+  const { to, ask, args } = input as ForwardTarget
+  return scope.ask(to, ask, args, (updates) => {
     for (const update of updates) scope.progress(update)
   })
 }
 
 /** What a forward answers with: the value of the outcome, or a refusal of the kind it was refused as. */
-const FORWARDED = (value: unknown): unknown => {
+export const forwardAnswer = (value: unknown): unknown => {
   const outcome = value as Outcome
   if (outcome.ok) return outcome.value
   const { kind, message, ...data } = outcome.failure
   return new Refusal(kind, message, data)
 }
-
-/** What `forward` gives: a kernel builds it with the ask it answers, `to` and `args` frozen already. */
-export const forwarding = (to: string | Peer | Root, name: string, args: unknown): Awaits =>
-  Object.freeze({
-    [AWAITS]: true as const,
-    work: FORWARD,
-    input: Object.freeze({ to, name, args }),
-    onValue: FORWARDED,
-    onFailure: undefined,
-  })
 
 /** What an `acquire` is given beside its signal: a way for what it holds to say what happens to it. */
 export interface HoldScope extends Signalled {
@@ -385,13 +408,17 @@ export type Settled = { readonly ok: true } | { readonly ok: false; readonly fai
 /**
  * An ask whose answer waits for work. `prepare` runs in the step the ask arrives in and returns what the work is
  * given (the ask's `args` where there is no `prepare`), `prepared(input, next)` to change as well, or `answered(...)`
- * to answer at once and launch nothing. `done` runs in a step of its own once the work has settled, for as long as
- * the state that declares the answer is active, whether or not the asker is still there.
+ * to answer at once and launch nothing. `done`, where declared, runs in a step of its own once the work has settled,
+ * for as long as the state that declares the answer is active, whether or not the asker is still there; without
+ * `done`, the work's value is the answer and a work failure ends the ask `failed`.
  */
 export interface TwoPhase {
   readonly prepare?: (args: unknown, scope: AnswerScope) => unknown
   readonly work: Work
-  readonly done: (outcome: WorkOutcome, scope: AnswerScope & { readonly args: unknown }) => unknown
+  readonly done?: (
+    outcome: WorkOutcome,
+    scope: AnswerScope & { readonly args: unknown; readonly input: unknown },
+  ) => unknown
 }
 
 /** Work a state declares for itself, launched when the state is entered and given what `args` makes of its data. */
@@ -573,80 +600,354 @@ export interface Def {
   readonly follows?: Readonly<Record<string, Follows>>
   /** Standing reads, by name. */
   readonly loads?: Readonly<Record<string, Loads>>
-  /** Read from what a step committed. One that gives `false` or a string, or throws, is a defect. */
-  readonly invariants?: Readonly<Record<string, (value: Value) => boolean | string>>
 }
 
-const isPlain = (value: object): boolean => {
-  const proto: unknown = Object.getPrototypeOf(value)
-  return proto === null || proto === Object.prototype || Array.isArray(value)
+const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
+interface PlainFrame {
+  readonly value: object
+  readonly array: boolean
+  readonly keys: readonly PropertyKey[]
+  next: number
 }
 
-/** Throws for a getter anywhere in a value's plain objects and arrays, having changed nothing. */
-const readThrough = (value: unknown, seen: Set<object>): void => {
-  if (typeof value !== 'object' || value === null || seen.has(value) || !isPlain(value)) return
-  seen.add(value)
-  for (const key of Reflect.ownKeys(value)) {
-    const held = Object.getOwnPropertyDescriptor(value, key)
-    if (held === undefined) continue
-    if (!('value' in held))
-      throw new TypeError(`a definition reads ${String(key)} through a getter, so it could change after it was defined`)
-    readThrough(held.value, seen)
+const pathOf = (open: readonly PlainFrame[]): string => {
+  let out = ''
+  for (let i = 0; i < open.length; i++) {
+    const frame = open[i] as PlainFrame
+    const key = frame.keys[frame.next - 1] as PropertyKey
+    if (frame.array && typeof key === 'string' && /^\d+$/.test(key)) {
+      out += `[${key}]`
+    } else if (typeof key === 'string' && IDENT.test(key)) {
+      out += out.length === 0 ? key : `.${key}`
+    } else if (typeof key === 'symbol') {
+      out += `[${String(key)}]`
+    } else {
+      out += `[${JSON.stringify(String(key))}]`
+    }
+  }
+  return out
+}
+
+const safeCheckPlain = (value: object, what: string, open?: readonly PlainFrame[]): boolean => {
+  let ok: boolean
+  let array = false
+  let proto: unknown
+  try {
+    proto = Object.getPrototypeOf(value)
+    array = Array.isArray(value)
+    ok =
+      !ArrayBuffer.isView(value) && (array ? proto === Array.prototype : proto === null || proto === Object.prototype)
+  } catch {
+    throw new TypeError(
+      `${open !== undefined ? `${what} at ${pathOf(open)}` : what} is not plain data (non-plain object)`,
+    )
+  }
+  if (!ok) {
+    throw new TypeError(
+      `${open !== undefined ? `${what} at ${pathOf(open)}` : what} is not plain data (${kindOf(value, proto)})`,
+    )
+  }
+  return array
+}
+
+const errorText = (error: unknown): string => {
+  try {
+    if (error instanceof Error) {
+      const m: unknown = error.message
+      if (typeof m === 'string') return m
+    }
+  } catch {
+    // Proxy prototype/message trap threw
+  }
+  try {
+    return String(error)
+  } catch {
+    return '[unprintable]'
   }
 }
 
-const freezeThrough = (value: unknown, seen: Set<object>): void => {
-  if (typeof value !== 'object' || value === null || seen.has(value) || !isPlain(value)) return
-  seen.add(value)
-  Object.freeze(value)
-  for (const key of Reflect.ownKeys(value)) {
-    const held = Object.getOwnPropertyDescriptor(value, key)
-    if (held === undefined) continue
-    // Once it is frozen a value cannot say of a key what is not so, so one that hid a getter until now is found
-    if (!('value' in held))
-      throw new TypeError(`a definition reads ${String(key)} through a getter, so it could change after it was defined`)
-    freezeThrough(held.value, seen)
+const ownKeysOf = (value: object, where: string): PropertyKey[] => {
+  try {
+    return Reflect.ownKeys(value)
+  } catch (error) {
+    throw new TypeError(`${where} could not be read: ${errorText(error)}, so it is not plain data`)
   }
+}
+
+const descriptorOf = (value: object, key: PropertyKey, where: string): PropertyDescriptor | undefined => {
+  try {
+    return Object.getOwnPropertyDescriptor(value, key)
+  } catch (error) {
+    throw new TypeError(`${where} could not be read: ${errorText(error)}, so it is not plain data`)
+  }
+}
+
+/** A hole can still supply a different name on every read after freezing. Require an own value at each index. */
+const readNames = (array: object, what: string, copy?: string[]): void => {
+  const length: unknown = descriptorOf(array, 'length', what)?.value
+  if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0)
+    throw new TypeError(`${what} must be a plain array`)
+  for (let i = 0; i < length; i++) {
+    const field = descriptorOf(array, i, what)
+    if (!field) throw new TypeError(`${what} has no field at ${i}`)
+    if (!('value' in field)) throw new TypeError(`${what} reads ${i} through a getter`)
+    copy?.push(field.value)
+  }
+}
+
+/** Copy a declaration's names before the door adds an each field. Leave non-lists for the kernel to refuse. */
+export const copyNames = (value: unknown, what: string): readonly string[] | undefined => {
+  if (typeof value !== 'object' || value === null || !safeCheckPlain(value, what)) return undefined
+  const names: string[] = []
+  readNames(value, what, names)
+  return Object.freeze(names)
+}
+
+// Executable declarations can be recursive and contain functions. Detach all of their plain
+// containers together so an extra route to a default can never freeze or retain its source.
+// Only a state's own data enters a plain-data graph. A handler, answer or child
+// can itself be named "data". Follow nested definitions through states and starts.
+type Position = 'state' | 'states' | 'starts' | 'start' | 'declaration' | 'data'
+function positionOf(parent: Position, key: PropertyKey): Position {
+  if (parent === 'states' || (parent === 'start' && key === 'state')) return 'state'
+  if (parent === 'starts') return 'start'
+  if (parent === 'state' && (key === 'states' || key === 'starts' || key === 'data')) return key
+  return 'declaration'
+}
+
+interface Declaration extends PlainFrame {
+  readonly position: Position
+  readonly copy: Record<PropertyKey, unknown>
+  readonly fields?: (PropertyDescriptor | undefined)[]
+  also?: Set<Position>
+  finished?: boolean
+  length?: number
+}
+
+// The typed door validates the completed declarations, then the wrapped definition.
+// Both can use exactly the same detached defaults.
+const detachedDefaults = new WeakSet<object>()
+
+function detach<D extends Def>(def: D): D {
+  const copies = new Map<object, object>()
+  // A table may appear under a declaration before it appears as a default. Save its
+  // descriptors until we know whether the hidden and symbol keys belong to data too.
+  const declarations = new Map<object, Declaration>()
+  const stack: Declaration[] = []
+  const activeData = new Set<object>()
+  // A bad value can inherit from an earlier default, a declaration, or an
+  // open ancestor. Naming its type must not ask that source for a second read.
+  function diagnosticField(source: object, key: string): PropertyDescriptor | undefined {
+    const copy = copies.get(source)
+    if (!copy) return Object.getOwnPropertyDescriptor(source, key)
+    const frame = declarations.get(source) ?? stack.find((entry) => entry.value === source)
+    if (!frame) return Object.getOwnPropertyDescriptor(copy, key)
+    const index = frame.keys.indexOf(key)
+    if (index < 0) return
+    if (frame.fields && index < frame.fields.length) return frame.fields[index]
+    return Object.getOwnPropertyDescriptor(index < frame.next ? copy : source, key)
+  }
+  function location(): string {
+    const path = pathOf(stack)
+    if (path === 'data') return "the definition's data"
+    if (path.startsWith('data[')) return "the definition's data at " + path.slice(4)
+    if (path.startsWith('data.')) return "the definition's data at " + path.slice(5)
+    return path ? 'the definition at ' + path : 'the definition'
+  }
+  function visit(value: unknown, position: Position): unknown {
+    const data = position === 'data'
+    if (data && typeof value === 'function') throw new TypeError(location() + ' is not plain data (function)')
+    // A built declaration may contain executable handlers. In a data position
+    // validate it before proceeding to the next sibling, like any other value.
+    if (typeof value !== 'object' || value === null || detachedDefaults.has(value)) return value
+    if (defined(value)) {
+      if (data) checkPlainData(value, location(), false, true)
+      return value
+    }
+    if (data && activeData.has(value)) throw new TypeError(location() + ' holds itself, so it is not plain data')
+    const prior = copies.get(value)
+    if (prior) {
+      const table = declarations.get(value)
+      if (table && data) {
+        if (!table.finished) throw new TypeError(location() + ' holds itself, so it is not plain data')
+        declarations.delete(value)
+        activeData.add(value)
+        stack.push({ ...table, next: 0, position })
+      } else if (
+        table?.finished &&
+        position !== 'declaration' &&
+        table.position !== position &&
+        !table.also?.has(position)
+      ) {
+        // An alias can precede its use as a state. Replay the saved fields once
+        // per distinct position, without asking the source for a second read.
+        table.also ??= new Set()
+        table.also.add(position)
+        stack.push({ ...table, next: 0, position })
+      }
+      return prior
+    }
+    let proto: object | null
+    let array: boolean
+    try {
+      proto = Object.getPrototypeOf(value)
+      array = Array.isArray(value)
+    } catch {
+      throw new TypeError(location() + ' is not plain data (non-plain object)')
+    }
+    if (ArrayBuffer.isView(value) || (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null))
+      throw new TypeError(location() + ' is not plain data (' + kindOf(value, proto, diagnosticField) + ')')
+    const copy = array ? [] : Object.create(proto)
+    copies.set(value, copy)
+    let keys: PropertyKey[]
+    try {
+      keys = Reflect.ownKeys(value)
+    } catch (error) {
+      throw new TypeError(location() + ' could not be read: ' + errorText(error) + ', so it is not plain data')
+    }
+    const frame: Declaration = {
+      value,
+      copy,
+      array,
+      keys,
+      next: 0,
+      position,
+      ...(data ? {} : { fields: [] }),
+    }
+    if (data) activeData.add(value)
+    else declarations.set(value, frame)
+    stack.push(frame)
+    return copy
+  }
+  const result = visit(def, 'state') as D
+  while (stack.length) {
+    const frame = stack[stack.length - 1]!
+    if (frame.next === frame.keys.length) {
+      stack.pop()
+      if (frame.array) {
+        if (frame.length === undefined) throw new TypeError(location() + ' has an invalid array length')
+        if ((frame.copy['length'] as number) > frame.length)
+          throw new TypeError(location() + ' has an array length that does not cover its own indices')
+        frame.copy['length'] = frame.length
+      }
+      if (frame.position === 'data') {
+        activeData.delete(frame.value)
+        remember(frame.copy, frame.value)
+        Object.freeze(frame.copy)
+      } else frame.finished = true
+      continue
+    }
+    const key = frame.keys[frame.next++]!
+    let held: PropertyDescriptor | undefined
+    if (frame.fields && frame.next <= frame.fields.length) held = frame.fields[frame.next - 1]
+    else {
+      try {
+        held = Reflect.getOwnPropertyDescriptor(frame.value, key)
+      } catch (error) {
+        throw new TypeError(location() + ' could not be read: ' + errorText(error) + ', so it is not plain data')
+      }
+      frame.fields?.push(held)
+    }
+    if (!held) continue
+    if (!('value' in held)) throw new TypeError(location() + ' reads ' + String(key) + ' through a getter')
+    if (frame.array && key === 'length') {
+      const length: unknown = held.value
+      if (typeof length === 'number' && Object.is(length >>> 0, length) && !held.enumerable) frame.length = length
+    } else if (frame.position === 'data' || frame.array) {
+      // Materialize array indices now so the length check sees them, including
+      // on a malformed declaration array the kernel will diagnose at startup.
+      Object.defineProperty(frame.copy, key, {
+        value: visit(held.value, frame.position === 'data' ? 'data' : positionOf(frame.position, key)),
+        enumerable: !!held.enumerable,
+      })
+    } else if (held.enumerable && typeof key === 'string') visit(held.value, positionOf(frame.position, key))
+  }
+  for (const frame of declarations.values()) {
+    if (frame.array) {
+      remember(frame.copy, frame.value)
+      Object.freeze(frame.copy)
+      continue
+    }
+    for (const [i, key] of frame.keys.entries()) {
+      const held = frame.fields![i]
+      if (held?.enumerable && typeof key === 'string')
+        Object.defineProperty(frame.copy, key, { value: copies.get(held.value) ?? held.value, enumerable: true })
+    }
+    remember(frame.copy, frame.value)
+    Object.freeze(frame.copy)
+  }
+  return result
+}
+
+/** The detached graph is inert. Only the data positions forbid cycles and executable entries. */
+const checkPlainData = (value: unknown, what: string, names = false, nested = false): void => {
+  if (typeof value === 'function') throw new TypeError(what + ' is not plain data (function)')
+  if (typeof value !== 'object' || value === null) return
+  if (Array.isArray(value) && names) readNames(value, what)
+  if (detachedDefaults.has(value)) return
+  const where = () => {
+    const path = pathOf(open)
+    return what + (nested ? (path.startsWith('[') ? '' : '.') : ' at ') + path
+  }
+  const active = new Set<object>([value])
+  const done = new Set<object>()
+  const open: PlainFrame[] = [{ value, array: Array.isArray(value), keys: Reflect.ownKeys(value), next: 0 }]
+  while (open.length) {
+    const frame = open[open.length - 1]!
+    if (frame.next === frame.keys.length) {
+      active.delete(frame.value)
+      done.add(frame.value)
+      open.pop()
+      continue
+    }
+    const child = (frame.value as Record<PropertyKey, unknown>)[frame.keys[frame.next++]!]
+    if (typeof child === 'function') throw new TypeError(where() + ' is not plain data (function)')
+    if (typeof child !== 'object' || child === null || done.has(child)) continue
+    if (active.has(child)) throw new TypeError(where() + ' holds itself, so it is not plain data')
+    active.add(child)
+    open.push({ value: child, array: Array.isArray(child), keys: Reflect.ownKeys(child), next: 0 })
+  }
+  detachedDefaults.add(value)
 }
 
 /** The tables of a definition whose entries are tables themselves. */
 const NESTED = ['answers', 'arms', 'calls', 'holds', 'starts', 'follows', 'loads'] as const
-const TABLES = ['data', 'on', 'internal', 'invariants', 'write', 'run', ...NESTED] as const
-
-/**
- * Refuses a table a definition could not be given once through: one that is not a plain object, which freezing
- * does not reach, and one with a field read through a getter, which may answer differently each time.
- */
-const settle = (value: unknown, what: string): void => {
-  if (typeof value !== 'object' || value === null) return
-  if (!isPlain(value)) throw new TypeError(`${what} is not a plain object, so it could change after it was defined`)
-  for (const key of Reflect.ownKeys(value)) {
-    const held = Object.getOwnPropertyDescriptor(value, key)
-    if (held !== undefined && !('value' in held))
-      throw new TypeError(`${what} reads ${String(key)} through a getter, so it could change after it was defined`)
+const ownEntries = (value: object, what: string): [string, unknown][] => {
+  const out: [string, unknown][] = []
+  for (const key of ownKeysOf(value, what)) {
+    if (typeof key !== 'string') continue
+    const held = descriptorOf(value, key, what)
+    if (held !== undefined && held.enumerable) out.push([key, held.value])
   }
+  return out
 }
 
 const settleDef = (def: unknown, what: string, seen: Set<object>): void => {
   if (typeof def !== 'object' || def === null || seen.has(def)) return
   seen.add(def)
-  settle(def, what)
-  const own = def as Readonly<Record<string, unknown>>
-  for (const key of TABLES) settle(own[key], `${what}'s ${key}`)
+  const ownOf = (key: string, table: object = def, where = what): unknown => {
+    const held = descriptorOf(table, key, where)
+    return held !== undefined && held.enumerable ? held.value : undefined
+  }
+  checkPlainData(ownOf('data'), `${what}'s data`)
+  checkPlainData(ownOf('postpones'), `${what}'s postpones`, true)
   for (const key of NESTED) {
-    const entries = own[key]
+    const entries = ownOf(key)
     if (typeof entries !== 'object' || entries === null) continue
-    for (const [name, entry] of Object.entries(entries)) {
-      settle(entry, `${what}'s ${key} ${name}`)
+    for (const [name, entry] of ownEntries(entries, `${what}'s ${key}`)) {
+      const where = `${what}'s ${key} ${name}`
+      if (typeof entry !== 'object' || entry === null) continue
+      if (key === 'starts' || key === 'follows' || key === 'loads')
+        checkPlainData(ownOf('from', entry, where), `${where} from`, true)
+      if (key === 'loads') checkPlainData(ownOf('every', entry, where), `${where} every`)
       // A state it starts is a definition of its own, settled as this one is
-      if (key === 'starts' && typeof entry === 'object' && entry !== null)
-        settleDef((entry as { state?: unknown }).state, `${what}'s ${key} ${name}`, seen)
+      if (key === 'starts') settleDef(ownOf('state', entry, where), where, seen)
     }
   }
-  const states = own['states']
-  settle(states, `${what}'s states`)
+  const states = ownOf('states')
   if (typeof states !== 'object' || states === null) return
-  for (const [name, state] of Object.entries(states)) settleDef(state, `${what}.${name}`, seen)
+  for (const [name, state] of ownEntries(states, `${what}'s states`)) settleDef(state, `${what}.${name}`, seen)
 }
 
 const DEFINED: unique symbol = Symbol.for('@apackdev/state/defined')
@@ -658,16 +959,16 @@ const built = (): WeakSet<object> => {
 
 /**
  * A definition as a value: frozen, with every plain object and array reached from it through its own keys. It
- * throws for a table that is not a plain object or that reads a field through a getter, and leaves a definition it
- * throws for as it was. A kernel starts nothing that was not built here, which `defined` tells.
+ * throws for a table that is not a plain object, for a field read through a getter, or for non-plain data or a
+ * cycle in any state's `data`, and leaves a definition it throws for as it was. A kernel starts nothing that was
+ * not built here, which `defined` tells.
  */
 export const define = <D extends Def>(def: D): D => {
-  // All of it is read before any of it is frozen, so a definition that is refused is left as it was
-  settleDef(def, 'the definition', new Set())
-  readThrough(def, new Set())
-  freezeThrough(def, new Set())
-  if (typeof def === 'object' && def !== null) built().add(def)
-  return def
+  if (defined(def)) return def
+  const copy = detach(def)
+  settleDef(copy, 'the definition', new Set())
+  if (typeof copy === 'object' && copy !== null) built().add(copy)
+  return copy
 }
 
 /** Whether `define` built this definition. */
@@ -739,10 +1040,18 @@ export type Input = {
     /** The rows of a view a `follow` named. */
     | { readonly kind: 'view'; readonly follow: number; readonly rows: unknown }
     /**
-     * `origin` is where it came from, which the runtime gives, copied to what handles it in the log. A plain object or
-     * array is frozen through with the input, and any other value is carried as it was given and never read.
+     * `origin` is where it came from, which the runtime gives, copied to what handles it in the log. It must be plain
+     * data with no cycle and is frozen through with the input; a non-plain or cyclic `origin` is refused with the input.
+     * `run`, where given, names the run of `to` that may take this event: if another run or nothing runs there, no
+     * handler runs and an `ignored` trace says the run it named has ended.
      */
-    | { readonly kind: 'event'; readonly to: string; readonly event: AnyEvent; readonly origin?: unknown }
+    | {
+        readonly kind: 'event'
+        readonly to: string
+        readonly event: AnyEvent
+        readonly origin?: unknown
+        readonly run?: number
+      }
     | {
         readonly kind: 'ask'
         readonly to: string
@@ -755,11 +1064,18 @@ export type Input = {
         readonly by?: number
         /** As an event's. */
         readonly origin?: unknown
+        /** If given, answered only where the state running at `to` has this run; otherwise ends `unavailable`. */
+        readonly run?: number
       }
     | { readonly kind: 'asker-gone'; readonly from: string }
     /** Work a `launch` named reported these updates, in this order. */
     | { readonly kind: 'progress'; readonly work: number; readonly updates: readonly unknown[] }
-    /** Work a `launch` named has ended. */
+    /**
+     * Optional before `settled` while final progress still awaits publication. Retire the work's asks
+     * and refuse later asks from it. Its queued progress and eventual outcome can still be delivered.
+     */
+    | { readonly kind: 'landed'; readonly work: number }
+    /** Work a `launch` named has ended. Also retires its asks if no separate `landed` was needed. */
     | { readonly kind: 'settled'; readonly work: number; readonly outcome: WorkOutcome }
     | { readonly kind: 'expired'; readonly timer: number }
     /** An `acquire` has ended. */
@@ -785,7 +1101,7 @@ export interface Handled {
     | 'acquired'
     | 'updated'
     | 'exit'
-    | 'setup'
+    | 'entered'
   /**
    * The event's type, the ask's name, or what was declared; an exit's state by its path, and for a move a `setup` gave,
    * made once the states were entered, that state by its path: never a payload.
@@ -920,6 +1236,8 @@ export interface Config {
 }
 
 export interface Stepped {
+  /** Work whose outcome this step gave up. Aborting its signal alone need not give up its outcome. */
+  readonly discarded?: readonly number[]
   readonly config: Config
   readonly outputs: readonly Output[]
 }
@@ -952,8 +1270,13 @@ export type GateInput =
       readonly outputs: readonly Output[]
       readonly asked?: string
     }
-  /** The store is durable up to this commit. */
-  | { readonly kind: 'durable'; readonly upTo: number }
+  /**
+   * The store confirmed this commit. When a loss interrupted publication, replay the confirmation
+   * with the number of steps that left since the previous interruption, then give the gate the
+   * loss. A replay can advance that prefix without raising the watermark. Several steps can share
+   * one commit, so the last commit published cannot identify the prefix by itself.
+   */
+  | { readonly kind: 'durable'; readonly upTo: number; readonly interruptedAfter?: number }
   /** The store kept the commits up to `durable` and lost every one after. */
   | { readonly kind: 'lost'; readonly durable: number; readonly why: string }
   /** The system is stopping, with the store durable up to `durable`. */
@@ -1018,6 +1341,8 @@ export interface Kernel {
   step(config: Config, input: Input, unit?: Unit): Stepped
   /** What a reader sees at an address, or `undefined` where nothing runs. */
   read(config: Config, ref: string): Value | undefined
+  /** The run of what runs at an address, or `undefined` where nothing runs. */
+  run(config: Config, ref: string): number | undefined
   /** Every running state by its address, in a map with no prototype. */
   snapshot(config: Config): Readonly<Record<string, Value>>
   /**

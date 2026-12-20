@@ -47,7 +47,7 @@ export const synchronous = [
   define({
     ...base,
     answers: (answer) => ({
-      SAVE: answer('SAVE', {
+      SAVE: answer({
         work: async ({ text }) => text.length,
         // @ts-expect-error done is a step, and work is where a promise goes
         done: async () => true,
@@ -67,7 +67,7 @@ export const synchronous = [
   loose({
     ...base,
     answers: (answer) => ({
-      GET: answer('GET', {
+      GET: answer({
         work: async () => 1,
         // @ts-expect-error nor is what done gives
         done: async () => 1,
@@ -81,7 +81,7 @@ export const synchronous = [
   }),
   loose({
     ...base,
-    // A field named `then` is data: nothing awaits a value whose `then` is not a function
+    // A field named `then` is data: nothing treats a value whose `then` is not a function as a promise
     answers: {
       GET: () => answered({ first: 'a', ['then' as const]: 'b' }),
       SAVE: () => ({ ['then' as const]: { after: 1 } }),
@@ -95,7 +95,7 @@ export const synchronous = [
   loose({
     ...base,
     answers: (answer) => ({
-      GET: answer('GET', {
+      GET: answer({
         // @ts-expect-error nor is one what prepare hands its work
         prepare: () => prepared(Promise.resolve(1)),
         work: (input) => input,
@@ -107,13 +107,13 @@ export const synchronous = [
     ...base,
     answers: (answer) => ({
       GET: () => ({ rows: [1] }),
-      SAVE: answer('SAVE', { work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : null) }),
+      SAVE: answer({ work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : null) }),
     }),
   }),
   define({
     ...base,
     answers: (answer) => ({
-      SAVE: answer('SAVE', {
+      SAVE: answer({
         // @ts-expect-error prepare is a step, so what it hands the work is not a promise
         prepare: async ({ text }) => text.length,
         work: (length) => length,
@@ -124,7 +124,7 @@ export const synchronous = [
   define({
     ...base,
     answers: (answer) => ({
-      SAVE: answer('SAVE', {
+      SAVE: answer({
         prepare: ({ text }) => text.length,
         work: (length) => length + 1,
         done: (outcome) => outcome.ok && outcome.value > 1,
@@ -198,7 +198,7 @@ export const synchronous = [
     on: { INC: () => {}, GO: () => ({ data: { n: 1 } }) },
     answers: (answer) => ({
       GET: ({ by }, { data }) => data.n + by,
-      SAVE: answer('SAVE', {
+      SAVE: answer({
         work: async ({ text }) => text.length,
         done: (outcome) => outcome.ok && outcome.value > 0,
       }),
@@ -444,7 +444,7 @@ export const workIsAFunction = [
   define({
     ...base,
     answers: (answer) => ({
-      SAVE: answer('SAVE', {
+      SAVE: answer({
         // @ts-expect-error work is given a value and a signal, and nothing of its state
         work: (_input, { data }) => data,
         done: () => true,
@@ -522,8 +522,8 @@ export const workIsAFunction = [
     ...base,
     answers: (answer) => ({
       // What an answer's work reports is what its ask says whoever asked is told
-      SAVE: answer('SAVE', { work: (_args, { progress }) => progress({ done: 1 }), done: () => true }),
-      GET: answer('GET', {
+      SAVE: answer({ work: (_args, { progress }) => progress({ done: 1 }), done: () => true }),
+      GET: answer({
         // @ts-expect-error and an ask that names no progress has work that reports none
         work: (_args, { progress }) => progress({ done: 1 }),
         done: () => 1,
@@ -534,7 +534,7 @@ export const workIsAFunction = [
     ...base,
     answers: (answer) => ({
       // @ts-expect-error nor anything but what the ask names
-      SAVE: answer('SAVE', { work: (_args, { progress }) => progress('half'), done: () => true }),
+      SAVE: answer({ work: (_args, { progress }) => progress('half'), done: () => true }),
     }),
   }),
 ]
@@ -568,7 +568,7 @@ export const builtByItsBuilder = [
   }),
   define({
     ...base,
-    answers: (answer) => ({ SAVE: answer('SAVE', { work: ({ text }) => text.length, done: () => true }) }),
+    answers: (answer) => ({ SAVE: answer({ work: ({ text }) => text.length, done: () => true }) }),
     run: (run) => run({ work: () => 1 }),
     holds: (hold) => ({ w: hold({ acquire: () => 1, release: () => {} }) }),
     states: { b, a: { ...a, write: (write) => write({ work: () => 1, done: () => {} }) } },

@@ -5,7 +5,7 @@
 // Here staging is a call for each file, asking the repository, which takes one at a time; the mark is a timer for
 // each file; and committing is a call of the panel's own that restarts when it is pending.
 import type { Kernel } from '../contract/index.ts'
-import { state, stateIn } from '../door/index.ts'
+import { defineNet, state } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
 import { host } from './host.ts'
 
@@ -18,7 +18,7 @@ type Net = { here: { repo: { events: never; asks: RepoAsks } }; peers: {}; views
 export const repo = (stage: Stage) =>
   state<{}, never, RepoAsks>()({
     answers: (answer) => ({
-      STAGE_HUNK: answer('STAGE_HUNK', {
+      STAGE_HUNK: answer({
         work: async ({ path, hunk }) => (await stage(path, hunk), path),
         done: (outcome) => (outcome.ok ? outcome.value : ''),
       }),
@@ -33,7 +33,7 @@ type Shape = {
 type Events = { type: 'STAGE'; path: string; hunk: number } | { type: 'COMMIT'; message: string }
 
 export const panel = (commit: Commit) =>
-  stateIn<Net>()<Shape, Events>()({
+  defineNet<Net>().state<Shape, Events>()({
     data: { staged: [], committed: null },
     on: {
       STAGE: ({ path, hunk }, { call }) => call('stage', path, { hunk }),

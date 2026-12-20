@@ -688,3 +688,56 @@ test('a project that says what the ledger does not read is refused, and no types
   ok(broken.problems[0]?.includes('cannot be read'), String(broken.problems))
   strictEqual(broken.held.size, 0)
 })
+
+test('a claim may say why an open need is open, and that reason is rendered, checked and rejected once held', async () => {
+  const withOpen = {
+    ...ledger,
+    claims: [
+      {
+        id: 'gate.holds',
+        says: 'Nothing leaves early.',
+        from: 'a document',
+        needs: { model: 2, real: 2 },
+        open: 'waiting on row 16',
+      },
+      { id: 'step.whole', says: 'A step is whole.', from: 'a document', needs: { model: 1 } },
+    ],
+  }
+  deepStrictEqual(ledgerProblems(withOpen), [])
+
+  // Empty open reason or open reason on a proposed/withdrawn claim is rejected
+  ok(
+    ledgerProblems({
+      ...withOpen,
+      claims: [{ ...withOpen.claims[0], open: '   ' }, withOpen.claims[1]],
+    }).some((p) => p.includes('open without why')),
+  )
+  ok(
+    ledgerProblems({
+      ...withOpen,
+      claims: [
+        { id: 'gate.holds', says: 'Nothing leaves early.', from: 'a document', proposed: 'later', open: 'why' },
+        withOpen.claims[1],
+      ],
+    }).some((p) => p.includes('open reason on a proposed claim')),
+  )
+
+  // Open need carries its reason in `open()` and `render()`
+  const partial = await readRun({ 'models/gate.ts': '// holds: gate.holds\n// holds: step.whole\n' }, withOpen)
+  deepStrictEqual(partial.problems, [])
+  deepStrictEqual(open(withOpen, partial.held, 2), [
+    { id: 'gate.holds', kind: 'real', stage: 2, why: 'waiting on row 16' },
+  ])
+  const doc = render(withOpen, partial.held)
+  ok(doc.includes('open (waiting on row 16)'), doc)
+
+  // Once every need is held, a lingering `open` reason is flagged as a problem
+  const complete = await readRun(
+    {
+      'models/gate.ts': '// holds: gate.holds\n// holds: step.whole\n',
+      'checks/real/gate.mjs': '// holds: gate.holds\n',
+    },
+    withOpen,
+  )
+  ok(complete.problems.some((p) => p.includes('says why it is open, and every need is held')))
+})

@@ -168,7 +168,7 @@ export const answering = [
   state<{ data: { items: string[] } }, never, Streaming>()({
     data: { items: ['a'] },
     answers: (answer) => ({
-      STREAM: answer('STREAM', {
+      STREAM: answer({
         prepare: (args, { data }) => ({ items: data.items, count: args.tags.length }),
         work: async (input, { progress }) => progress({ items: input.items }),
         done: () => undefined,
@@ -178,7 +178,7 @@ export const answering = [
   state<{ data: { items: string[] } }, never, Streaming>()({
     data: { items: ['a'] },
     answers: (answer) => ({
-      STREAM: answer('STREAM', {
+      STREAM: answer({
         prepare: (args, { data }) => ({ items: data.items, count: args.tags.length }),
         // @ts-expect-error and nothing else
         work: async (input, { progress }) => progress({ items: input.count }),

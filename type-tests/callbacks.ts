@@ -2,7 +2,7 @@
 // compile, wherever it goes. Each refusal is under the `@ts-expect-error` that fails the build if it compiles.
 // Nothing here runs.
 import { given } from '../contract/index.ts'
-import { state, stateIn, type ArmBuilt, type Called, type Nothing } from '../door/index.ts'
+import { state, defineNet, type ArmBuilt, type Called, type Nothing } from '../door/index.ts'
 
 type S = { data: { n: number; keys: string[] }; states: { a: {}; b: {} } }
 type E = { type: 'GO' }
@@ -21,7 +21,7 @@ type Notes = {
   peers: {}
   views: { notes: { all: { args: { page: number }; rows: number }; count: { rows: number } } }
 }
-const inNet = stateIn<Notes>()<S, E, A, I>()
+const inNet = defineNet<Notes>().state<S, E, A, I>()
 const timed = state<S & { arms: { idle: 'single'; each: 'each' } }, E, A, I>()
 const calling = state<S & { calls: { one: 'single'; keyed: 'each' } }, E, A, I>()
 // What each builder makes, as a function declaring a `this` would return it
@@ -86,7 +86,7 @@ export const unbound = [
   define({
     ...base,
     answers: (answer) => ({
-      READ: answer('READ', {
+      READ: answer({
         // @ts-expect-error nor the phases of a two-phase answer
         prepare(this: Bound) {
           return this.a
@@ -94,7 +94,7 @@ export const unbound = [
         work: (input) => input,
         done: () => 1,
       }),
-      LATER: answer('LATER', {
+      LATER: answer({
         // @ts-expect-error its work
         work(this: Bound) {
           return this.a
@@ -106,7 +106,7 @@ export const unbound = [
   define({
     ...base,
     answers: (answer) => ({
-      READ: answer('READ', {
+      READ: answer({
         work: () => 1,
         // @ts-expect-error or its done
         done(this: Bound) {
@@ -199,7 +199,7 @@ export const unbound = [
   calling({
     ...base,
     calls: (call) => ({
-      one: call.single('peer', 'READ', {
+      one: call.single<Nothing>('peer', 'READ', {
         // @ts-expect-error nor the done of a call that asks
         done(this: Bound) {
           void this.a
@@ -424,15 +424,6 @@ export const unbound = [
   }),
   define({
     ...base,
-    invariants: {
-      // @ts-expect-error nor an invariant
-      positive(this: Bound) {
-        return this.a > 0
-      },
-    },
-  }),
-  define({
-    ...base,
     holds: (hold) => ({
       w: hold({
         // @ts-expect-error nor what acquiring is given
@@ -534,73 +525,6 @@ export const unbound = [
       return undefined
     },
   }),
-  define({
-    ...base,
-    answers: {
-      READ: (_args, { awaits }) =>
-        awaits(
-          // @ts-expect-error nor the work an answer awaits
-          function (this: Bound) {
-            return this.a
-          },
-        ),
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      READ: (_args, { awaits }) =>
-        awaits(
-          () => 1,
-          // @ts-expect-error nor what makes the answer of what it gave
-          function (this: Bound, value: number) {
-            return value + this.a
-          },
-        ),
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      READ: (_args, { awaits }) =>
-        awaits(
-          () => 1,
-          (value) => value,
-          // @ts-expect-error nor what answers its failure
-          function (this: Bound) {
-            return this.a
-          },
-        ),
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      READ: (_args, { awaits }) =>
-        awaits(
-          // @ts-expect-error nor the work whose value is made an answer
-          function (this: Bound) {
-            return this.a
-          },
-          (value: number) => value,
-        ),
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      READ: (_args, { awaits }) =>
-        awaits(
-          () => 1,
-          // @ts-expect-error nor what answers the failure of work whose value is the answer: no form takes it, and the
-          // compiler names the form that takes a `then`
-          undefined,
-          function (this: Bound) {
-            return this.a
-          },
-        ),
-    },
-  }),
   // A method that declares no `this` is taken wherever a function goes
   define({
     ...base,
@@ -617,30 +541,8 @@ export const unbound = [
         return data.n
       },
     },
-    invariants: {
-      positive({ data }) {
-        return data.n >= 0
-      },
-    },
     exit() {
       return undefined
-    },
-  }),
-  define({
-    ...base,
-    answers: {
-      READ: (_args, { awaits }) =>
-        awaits(
-          function () {
-            return 1
-          },
-          function (value) {
-            return value + 1
-          },
-          function () {
-            return 0
-          },
-        ),
     },
   }),
 ]

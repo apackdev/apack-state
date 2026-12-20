@@ -175,7 +175,6 @@ export const handlers: readonly Case[] = [
         () => scope.call('c'),
         () => scope.cancel('c'),
         () => scope.read(scope.ref),
-        () => scope.onExit(() => void ran.push('exit')),
       ]
       ok(
         uses.every((use) => throws(use)),
@@ -188,8 +187,6 @@ export const handlers: readonly Case[] = [
         [[], [], [], 1],
         'or leaves with a later step',
       )
-      b.stop('s')
-      equal(ran, [], 'and what it would have given onExit does not run as the state is left')
     },
   },
 
@@ -199,13 +196,28 @@ export const handlers: readonly Case[] = [
     run: (kernel) => {
       const ran: string[] = []
       const carried = (event: AnyEvent): Next => (event as AnyEvent & { value: Next }).value
+      const wrong: Record<string, unknown> = {
+        text: 'b',
+        'a list': [{ at: 'b' }],
+        'a Map': new Map(),
+        'a Set': new Set(),
+        'a promise': Promise.resolve({ at: 'b' }),
+        'a change with an inherited then method': Object.assign(Object.create(then(() => {})), { at: 'b', data: {} }),
+        'a key that is neither at nor data': { at: 'b', to: 'b' },
+        'a path that is not text': { at: 7 },
+        'data that is a list': { data: [] },
+        'data that is text': { data: '' },
+        'a field no state on the path declares': { data: { nowhere: 1 } },
+        'a field no state on the new path declares': { at: 'b', data: { nowhere: 1 } },
+      }
       const state = define({
         data: { n: 0 },
         initial: 'a',
         on: {
           RETURN: (event, { raise }) => {
             raise({ type: 'SAID' })
-            return carried(event)
+            const what = (event as AnyEvent & { what?: string }).what
+            return (what !== undefined ? wrong[what] : carried(event)) as Next
           },
           SAID: () => void ran.push('SAID'),
         },
@@ -222,21 +234,10 @@ export const handlers: readonly Case[] = [
         },
         states: { a: {}, b: {} },
       })
-      const wrong: Record<string, unknown> = {
-        text: 'b',
-        'a list': [{ at: 'b' }],
-        'a promise': Promise.resolve({ at: 'b' }),
-        'a key that is neither at nor data': { at: 'b', to: 'b' },
-        'a path that is not text': { at: 7 },
-        'data that is a list': { data: [] },
-        'data that is text': { data: '' },
-        'a field no state on the path declares': { data: { nowhere: 1 } },
-        'a field no state on the new path declares': { at: 'b', data: { nowhere: 1 } },
-      }
       const b = bench(kernel)
       b.start('s', state)
-      for (const [what, value] of Object.entries(wrong)) {
-        const out = b.event('s', Object.assign({ type: 'RETURN' }, { value }))
+      for (const what of Object.keys(wrong)) {
+        const out = b.event('s', Object.assign({ type: 'RETURN' }, { what }))
         equal(
           logOf(out)?.handled,
           [{ ref: 's', kind: 'event', name: 'RETURN', outcome: 'refused' }],
@@ -246,6 +247,18 @@ export const handlers: readonly Case[] = [
         equal(b.read('s'), { at: 'a', data: { n: 0 }, pending: {}, armed: {} }, `${what}: nothing changed`)
       }
       equal(ran, [], 'nothing a refused handler raised ran')
+
+      class Move {
+        readonly at = 'b'
+      }
+      let inherited: Next = { at: 'b' }
+      for (let n = 0; n < 40; n++) inherited = Object.create(inherited) as Next
+      for (const change of [new Move(), Object.create({ at: 'b' }) as Next, inherited]) {
+        const other = bench(kernel)
+        other.start('page', define({ initial: 'a', states: { a: {}, b: {} }, on: { GO: () => change } }))
+        other.event('page', 'GO')
+        equal(other.read('page')?.at, 'b', 'a change can supply its destination through a class or prototype')
+      }
 
       const made = b.event('s', Object.assign({ type: 'RETURN' }, { value: { at: 'b', data: { n: 1 } } }))
       equal([b.read('s'), ran], [{ at: 'b', data: { n: 1 }, pending: {}, armed: {} }, ['SAID']], 'and a change is made')

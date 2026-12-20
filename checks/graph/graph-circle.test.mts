@@ -33,7 +33,7 @@ type Raised = { type: 'NEXT'; page: number }
 const data = { page: 1, note: '', rows: [] as Rows, keys: ['k'] as Rows, hash: 'h' as string | null }
 const read = (): Rows => ['r']
 const plain = state<S, Raised, {}, Raised>()
-const net = stateIn<Net>({ peers: { far: true } })<S, Raised, {}, Raised>()
+const net = defineNet<Net>({ peers: { far: true } }).state<S, Raised, {}, Raised>()
 `
 const STATES = `initial: 'a', states: { a: { initial: 'x', states: { x: {}, y: {} } }, b: {} }`
 /** A state that declares `declarations` itself, at its root. */

@@ -9,8 +9,9 @@ each `pkg-<commit>` release is packed from.
 
 ## What is being built
 
-A kernel that keeps three rules, which [the paper](docs/paper/state-system-programming.md) names and the settled
-writes RFC on `legacy` (`docs/rfcs/settled-writes.md`, section 11) takes to their end:
+A kernel that keeps three rules, which the settled writes RFC on `legacy` (`docs/rfcs/settled-writes.md`, section
+11) takes to their end. They are this implementation's way of keeping the model of
+[the paper](docs/paper/state-system-programming.md), which does not name them:
 
 1. **A step is a function.** It takes the configuration and one input, and gives back a new configuration and a list
    of outputs. Nothing reaches outside while it runs.
@@ -37,6 +38,7 @@ dependency.
 | Read | For |
 |---|---|
 | [docs/design.md](docs/design.md) | What the kernel is, what a step takes from outside, and what is still open |
+| [Snapshot ownership decisions](docs/plans/row-18/decisions.md) | Why the runtime copies outside data, preserves identity and checks editable results again, with costs and regression cases |
 | [docs/claims.md](docs/claims.md) | Everything it claims, and what holds each so far |
 | [docs/paper/state-system-programming.md](docs/paper/state-system-programming.md) | The model it implements |
 

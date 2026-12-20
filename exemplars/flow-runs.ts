@@ -5,7 +5,7 @@
 //
 // Here the state that waits for a run picks the next one as it is entered, so nothing that ends a run starts the
 // next. A change to one run is an edit of a draft. The lock the work takes is deferred to its end, and released
-// whether the run finished, failed or was dropped. The log is followed by an effect of the state a run is under way
+// whether the run finished, failed or was dropped. The log is followed by a short hold of the state a run is under way
 // in, and stops being followed as that state is left.
 import type { Kernel } from '../contract/index.ts'
 import { given } from '../contract/index.ts'
@@ -67,7 +67,9 @@ export const flows = (outside: Outside) =>
             if (run !== undefined) run.status = 'running'
           },
         }),
-        effect: ({ data, raise }) => outside.follow(data.current, (text) => raise({ type: 'LINE', text })),
+        holds: (hold) => ({
+          log: hold((data, { report }) => outside.follow(data.current, (text) => report({ type: 'LINE', text }))),
+        }),
         internal: {
           LINE: ({ text }, { data }) => ({
             data: (draft) => void draft.runs[data.current]?.lines.push(text),

@@ -63,11 +63,17 @@ const dropped = (step: Held, kind: string, because: string): GateOutput => {
  * Lets go the steps at the front that the store is durable past. It costs by how many leave: the first that must
  * wait ends it, and nothing behind that one is looked at.
  */
-const release = (cfg: Cfg, durable: number, out: GateOutput[]): Pick<Cfg, 'held' | 'first' | 'left'> => {
+const release = (
+  cfg: Cfg,
+  durable: number,
+  out: GateOutput[],
+  limit = Infinity,
+): Pick<Cfg, 'held' | 'first' | 'left'> => {
   let { held, first, left } = cfg
-  for (; first < cfg.next; first++) {
+  const end = Math.min(cfg.next, first + limit)
+  for (; first < end; first++) {
     const step = must(get(held, first))
-    if (step.commit > durable) break
+    if (!(Number.isFinite(step.commit) && step.commit <= durable)) break
     out.push(go(step))
     held = drop(held, first)
     left = Math.max(left, step.commit)
@@ -77,7 +83,8 @@ const release = (cfg: Cfg, durable: number, out: GateOutput[]): Pick<Cfg, 'held'
 
 /** The gate closes: what the store kept leaves, and every step behind is dropped for `kind`. */
 const ending = (cfg: Cfg, durable: number, kind: string, because: string, out: GateOutput[]): Cfg => {
-  const front = release(cfg, durable, out)
+  // A read may name an older snapshot but still depends on the step ahead of it.
+  const front = release(cfg, durable, out, cfg.left > durable ? 0 : undefined)
   for (let place = front.first; place < cfg.next; place++)
     out.push(dropped(must(get(front.held, place)), kind, because))
   return { ...cfg, durable, left: front.left, held: empty(), first: cfg.next, closed: { kind, because } }
@@ -113,16 +120,17 @@ const afterClosing = (
 ): Stepped => {
   if (input.kind === 'committed') return { gate, outputs: [dropped(heldOf(input), closed.kind, closed.because)] }
   if (input.kind === 'durable') {
-    return input.upTo > cfg.durable
+    return Number.isFinite(input.upTo) && input.upTo > cfg.durable
       ? { gate: close({ ...cfg, durable: input.upTo }), outputs: [] }
       : { gate, outputs: [] }
   }
   // Nothing is held to drop, but a store that kept less than what left on its word has lost it
-  if (!(input.durable < gone(cfg))) return { gate, outputs: [] }
-  const because = loss(cfg, input.durable, input.why)
+  const kept = Number.isFinite(input.durable) ? input.durable : cfg.durable
+  if (!(kept < gone(cfg))) return { gate, outputs: [] }
+  const because = loss(cfg, kept, input.why)
   const halted = closed.kind === 'lost'
   return {
-    gate: close({ ...cfg, durable: input.durable, closed: { kind: 'lost', because } }),
+    gate: close({ ...cfg, durable: kept, closed: { kind: 'lost', because } }),
     outputs: halted ? [{ kind: 'defect', message: because }] : [{ kind: 'defect', message: because }, { kind: 'halt' }],
   }
 }
@@ -133,24 +141,32 @@ const step = (gate: GateConfig, input: GateInput): Stepped => {
   switch (input.kind) {
     case 'committed': {
       const step = heldOf(input)
-      if (!cfg.watermark || (cfg.first === cfg.next && input.commit <= cfg.durable)) {
+      if (!cfg.watermark || (cfg.first === cfg.next && Number.isFinite(input.commit) && input.commit <= cfg.durable)) {
         return { gate: close({ ...cfg, left: Math.max(cfg.left, step.commit) }), outputs: [go(step)] }
       }
       return { gate: close({ ...cfg, held: put(cfg.held, cfg.next, step), next: cfg.next + 1 }), outputs: [] }
     }
     case 'durable': {
-      if (!(input.upTo > cfg.durable)) return { gate, outputs: [] }
+      // A replay names steps already published since the previous interruption.
+      // The watermark need not advance again for that prefix to leave the queue.
+      if (!Number.isFinite(input.upTo) || (input.upTo <= cfg.durable && !input.interruptedAfter))
+        return { gate, outputs: [] }
+      const durable = Math.max(cfg.durable, input.upTo)
       const outputs: GateOutput[] = []
-      return { gate: close({ ...cfg, durable: input.upTo, ...release(cfg, input.upTo, outputs) }), outputs }
+      return {
+        gate: close({ ...cfg, durable, ...release(cfg, durable, outputs, input.interruptedAfter) }),
+        outputs,
+      }
     }
     case 'lost':
-      return lose(cfg, input.durable, input.why)
+      return lose(cfg, Number.isFinite(input.durable) ? input.durable : cfg.durable, input.why)
     case 'stop': {
+      const kept = Number.isFinite(input.durable) ? input.durable : cfg.durable
       // A stop that finds the store durable below what left on its word is a loss, and is told as one
-      if (input.durable < gone(cfg)) return lose(cfg, input.durable, input.why)
-      const because = `the system stopped before the store was durable past ${input.durable}: ${input.why}`
+      if (kept < gone(cfg)) return lose(cfg, kept, input.why)
+      const because = `the system stopped before the store was durable past ${kept}: ${input.why}`
       const outputs: GateOutput[] = []
-      return { gate: close(ending(cfg, input.durable, 'unconfirmed', because, outputs)), outputs }
+      return { gate: close(ending(cfg, kept, 'unconfirmed', because, outputs)), outputs }
     }
   }
 }

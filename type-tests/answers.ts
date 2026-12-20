@@ -1,7 +1,7 @@
 // What an answer gives, at once or by its work, checked against what the ask declares, each refusal under the
 // `@ts-expect-error` that fails the build if it compiles. Nothing here runs.
 import { given } from '../contract/index.ts'
-import { answered, state, type AnsweredWith } from '../door/index.ts'
+import { answered, prepared, state, type AnsweredWith } from '../door/index.ts'
 
 type Counter = { data: { count: number }; states: { open: {}; closed: { given: { reason: string } } } }
 type CounterAsks = {
@@ -102,7 +102,7 @@ export const byWork = [
       open: {
         answers: (answer) => ({
           READ: (_args, { data }) => data.count,
-          ADD_LATER: answer('ADD_LATER', {
+          ADD_LATER: answer({
             prepare: (args, { data }) => ({ after: args.after, base: data.count }),
             work: async (input) => ({ next: input.base + 1, tag: input.after }),
             done: (outcome, { data, args }) => {
@@ -122,10 +122,11 @@ export const byWork = [
     initial: 'open',
     states: {
       open: {
-        // @ts-expect-error an answer by work is answered under its own name
-        answers: (answer) => ({
-          READ: answer('ADD', { work: async () => 1, done: () => 1 }),
-        }),
+        // @ts-expect-error an answer built for ADD cannot be placed under READ
+        answers: (answer) => {
+          const add = answer<'ADD'>({ work: async () => 1, done: () => 1 })
+          return { READ: add }
+        },
       },
       closed,
     },
@@ -136,7 +137,7 @@ export const byWork = [
     states: {
       open: {
         answers: (answer) => ({
-          ADD_LATER: answer('ADD_LATER', {
+          ADD_LATER: answer({
             work: async () => 1,
             done: (_outcome, { args }) => {
               // @ts-expect-error the arguments are the ask's, as it declares them
@@ -156,7 +157,7 @@ export const byWork = [
     states: {
       open: {
         answers: (answer) => ({
-          ADD_LATER: answer('ADD_LATER', {
+          ADD_LATER: answer({
             work: async () => 1,
             // @ts-expect-error the change `done` gives beside its answer is checked as any other
             done: (_outcome, { data }) => answered('added' as const, { data: { count: String(data.count) } }),
@@ -178,11 +179,11 @@ export const anything = [
   raw({
     data: { n: 0 },
     answers: (answer) => ({
-      RAW: answer('RAW', {
+      RAW: answer({
         work: async () => ({ ok: true }),
         done: (out) => answered(out.ok ? out.value : null),
       }),
-      RAW_PREP: answer('RAW_PREP', {
+      RAW_PREP: answer({
         prepare: (args, { data }) => `${args.id}:${data.n}`,
         work: async (key) => ({ key }),
         done: (out) => answered(out.ok ? out.value : null),
@@ -192,7 +193,7 @@ export const anything = [
   raw({
     data: { n: 0 },
     answers: (answer) => ({
-      RAW: answer('RAW', {
+      RAW: answer({
         work: async () => ({ ok: true }),
         // @ts-expect-error and still not with what would be awaited
         done: () => answered(Promise.resolve(1)),
@@ -210,7 +211,7 @@ export const kept = [
   pack({
     data: { n: 0 },
     answers: (answer) => ({
-      DISABLE: answer('DISABLE', {
+      DISABLE: answer({
         prepare: ({ id }, { refuse }) => {
           if (id === '') return answered(refuse('busy', 'empty'))
           return { id }
@@ -226,7 +227,7 @@ export const kept = [
   pack({
     data: { n: 0 },
     answers: (answer) => ({
-      DISABLE: answer('DISABLE', {
+      DISABLE: answer({
         prepare: ({ id }, { refuse }) => {
           // @ts-expect-error a kind the ask does not declare is not one `prepare` refuses as
           if (id === '') return answered(refuse('gone', 'empty'))
@@ -240,7 +241,7 @@ export const kept = [
   pack({
     data: { n: 0 },
     answers: (answer) => ({
-      DISABLE: answer('DISABLE', {
+      DISABLE: answer({
         work: async ({ id }) => id.length > 0,
         // @ts-expect-error nor one `done` does
         done: (_out, { refuse }) => answered(refuse('gone', 'could not stop')),
@@ -291,7 +292,7 @@ export const twoPhase = [
     states: {
       open: {
         answers: (answer) => {
-          const entry = answer('READ', { work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : 0) })
+          const entry = answer({ work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : 0) })
           state<PhasedLabel, never, PhasedAsks>()({
             data: { label: 'x' },
             // @ts-expect-error an entry built for one state is no entry of a state of another shape
@@ -325,7 +326,7 @@ export const twoPhase = [
     states: {
       open: {
         answers: (answer) => ({
-          READ: answer('READ', { work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : 0) }),
+          READ: answer({ work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : 0) }),
         }),
       },
       closed: { data: { reason: given }, answers: (_answer) => ({ READ: (_args, { data }) => data.reason.length }) },
@@ -343,7 +344,7 @@ export const twoPhaseApart = [
   state<Wide, never, ReadAsk>()({
     data: { count: 0, extra: '' },
     answers: (answer) => {
-      const entry = answer('READ', { work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : 0) })
+      const entry = answer({ work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : 0) })
       state<Narrow, never, ReadAsk>()({
         data: { count: 0 },
         // @ts-expect-error built for a shape that extends this one
@@ -355,7 +356,7 @@ export const twoPhaseApart = [
   state<Narrow, { type: 'A' }, ReadAsk>()({
     data: { count: 0 },
     answers: (answer) => {
-      const entry = answer('READ', { work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : 0) })
+      const entry = answer({ work: async () => 1, done: (outcome) => (outcome.ok ? outcome.value : 0) })
       state<Narrow, { type: 'B' }, ReadAsk>()({
         data: { count: 0 },
         // @ts-expect-error built for a state that takes other events
@@ -391,49 +392,40 @@ export const optionalProgress = [
   reporting({
     data: { count: 0 },
     answers: (answer) => ({
-      MAYBE: answer('MAYBE', {
+      MAYBE: answer({
         work: (_input, { progress }) => (progress(1), 1),
         done: (outcome) => (outcome.ok ? 1 : 0),
       }),
-      NEVER: answer('NEVER', { work: () => 1, done: () => 1 }),
+      NEVER: answer({ work: () => 1, done: () => 1 }),
     }),
   }),
   reporting({
     data: { count: 0 },
-    answers: {
-      // What an answer awaits reports the same, whether its value is the answer or `then` makes one of it
-      MAYBE: (_args, { awaits }) =>
-        flag
-          ? awaits(({ progress }) => (progress(1), 1))
-          : awaits(
-              ({ progress }) => (progress(2), 'two'),
-              (value) => value.length,
-            ),
-    },
-  }),
-  reporting({
-    data: { count: 0 },
-    answers: {
-      MAYBE: (_args, { awaits }) =>
-        flag
-          ? // @ts-expect-error never undefined, in work whose value is the answer
-            awaits(({ progress }) => (progress(undefined), 1))
-          : awaits(
-              // @ts-expect-error nor in work whose value `then` makes one of
-              ({ progress }) => (progress(undefined), 'two'),
-              (value: string) => value.length,
-            ),
-    },
+    answers: (answer) => ({
+      // A two-phase answer without done reports progress the same way
+      MAYBE: answer({
+        work: (_input, { progress }) => (progress(1), 1),
+      }),
+    }),
   }),
   reporting({
     data: { count: 0 },
     answers: (answer) => ({
-      MAYBE: answer('MAYBE', {
+      MAYBE: answer({
+        // @ts-expect-error never undefined, in work without done
+        work: (_input, { progress }) => (progress(undefined), 1),
+      }),
+    }),
+  }),
+  reporting({
+    data: { count: 0 },
+    answers: (answer) => ({
+      MAYBE: answer({
         // @ts-expect-error what it reports is the declared type without undefined
         work: (_input, { progress }) => (progress(undefined), 1),
         done: () => 1,
       }),
-      NEVER: answer('NEVER', {
+      NEVER: answer({
         // @ts-expect-error and there is nothing to report through
         work: (_input, { progress }) => (progress(1), 1),
         done: () => 1,
@@ -444,24 +436,24 @@ export const optionalProgress = [
     data: { count: 0 },
     answers: (answer) => ({
       // undefined where it is required and includes it
-      WIDE: answer('WIDE', { work: (_input, { progress }) => (progress(undefined), progress(1), 1), done: () => 1 }),
+      WIDE: answer({ work: (_input, { progress }) => (progress(undefined), progress(1), 1), done: () => 1 }),
       // null where it is optional and includes it
-      NUL: answer('NUL', { work: (_input, { progress }) => (progress(null), progress('x'), 1), done: () => 1 }),
+      NUL: answer({ work: (_input, { progress }) => (progress(null), progress('x'), 1), done: () => 1 }),
       // and null where that is all it declares, which is a report as any other value is
-      NULL: answer('NULL', { work: (_input, { progress }) => (progress(null), 1), done: () => 1 }),
+      NULL: answer({ work: (_input, { progress }) => (progress(null), 1), done: () => 1 }),
       // and anything at all where it is optional and unknown, undefined included
-      OPEN: answer('OPEN', { work: (_input, { progress }) => (progress(undefined), progress(5), 1), done: () => 1 }),
+      OPEN: answer({ work: (_input, { progress }) => (progress(undefined), progress(5), 1), done: () => 1 }),
       // An ask whose shape is a union reports what the members that declare a progress declare
-      UNI: answer('UNI', { work: (_input, { progress }) => (progress(1), 1), done: () => 1 }),
+      UNI: answer({ work: (_input, { progress }) => (progress(1), 1), done: () => 1 }),
       // Where it is any, optional or not, the work may report anything at all
-      ANY: answer('ANY', { work: (_input, { progress }) => (progress(1), progress(undefined), 1), done: () => 1 }),
-      ANY_MAYBE: answer('ANY_MAYBE', { work: (_input, { progress }) => (progress(1), 1), done: () => 1 }),
+      ANY: answer({ work: (_input, { progress }) => (progress(1), progress(undefined), 1), done: () => 1 }),
+      ANY_MAYBE: answer({ work: (_input, { progress }) => (progress(1), 1), done: () => 1 }),
     }),
   }),
   reporting({
     data: { count: 0 },
     answers: (answer) => ({
-      NUL: answer('NUL', {
+      NUL: answer({
         // @ts-expect-error but not the undefined the mark adds
         work: (_input, { progress }) => (progress(undefined), 1),
         done: () => 1,
@@ -480,7 +472,7 @@ export const directInput = [
       open: {
         answers: (answer) => ({
           // @ts-expect-error without prepare, work is handed the ask's args, not a number
-          ADD_LATER: answer('ADD_LATER', {
+          ADD_LATER: answer({
             work: async (wrong: number) => wrong + 1,
             done: () => 'added' as const,
           }),
@@ -495,13 +487,484 @@ export const directInput = [
     states: {
       open: {
         answers: (answer) => ({
-          ADD_LATER: answer('ADD_LATER', {
+          ADD_LATER: answer({
             work: async () => 1,
             // @ts-expect-error done receives the output of work, not an incompatible outcome
             done: (outcome: { readonly ok: true; readonly value: string } | { readonly ok: false }) => {
               void outcome
               return 'added' as const
             },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+]
+
+// holds: answer.done-optional
+export const optionalDone = [
+  // Omitting `done` (with and without `prepare`): work's return type is the ask's answer type
+  counter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          READ: answer({ work: async () => 42 }),
+          ADD_LATER: answer({
+            prepare: ({ after }, { data }) => ({ next: `${after}:${data.count}` }),
+            work: async ({ next }) => {
+              const s: string = next
+              void s
+              return 'added' as const
+            },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  // Wrong ask name in key-less answers table (even beside a valid ask)
+  counter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        // @ts-expect-error NOPE is not a declared ask
+        answers: (answer) => ({
+          READ: () => 0,
+          NOPE: answer({ work: async () => 1 }),
+        }),
+      },
+      closed,
+    },
+  }),
+  // Named form answer('READ', { ... }) is removed
+  counter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          // @ts-expect-error named two-phase form is removed; omit the repeated ask name
+          READ: answer('READ', { work: async () => 1, done: () => 1 }),
+        }),
+      },
+      closed,
+    },
+  }),
+  // Without `done`, work returning a wrong answer type is refused (both without and with `prepare`)
+  counter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        // @ts-expect-error READ answers number, not string
+        answers: (answer) => ({
+          READ: answer({
+            work: async () => 'wrong',
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  counter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        // @ts-expect-error READ answers number, not string (with prepare, without done)
+        answers: (answer) => ({
+          READ: answer({
+            prepare: () => 1,
+            work: async (n) => String(n),
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  // Without `done`, literal answers (sync string literal, sync and async object with literal-union field) compile without `as const`
+  state<
+    { states: { open: {} } },
+    never,
+    { CLOSE: { args: {}; answer: 'closed' }; OBJ: { args: {}; answer: { kind: 'a' | 'b'; items: number[] } } }
+  >()({
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          CLOSE: answer({ work: () => 'closed' }),
+          OBJ: answer({ work: async () => ({ kind: 'a', items: [1, 2] }) }),
+        }),
+      },
+    },
+  }),
+  state<{ states: { open: {} } }, never, { OBJ: { args: {}; answer: { kind: 'a' | 'b'; items: number[] } } }>()({
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          OBJ: answer({ work: () => ({ kind: 'a', items: [1, 2] }) }),
+        }),
+      },
+    },
+  }),
+  state<{}, never, CounterAsks>()({
+    answers: (answer) => ({
+      CLOSE: answer({ work: async () => 'closed' }),
+      ADD_LATER: answer({
+        prepare: ({ after }) => after.length,
+        work: async (length) => {
+          const count: number = length
+          void count
+          return 'added'
+        },
+      }),
+    }),
+  }),
+  state<{}, never, CounterAsks>()({
+    // @ts-expect-error a literal that answers ADD_LATER cannot answer CLOSE
+    answers: (answer) => ({ CLOSE: answer({ work: async () => 'added' }) }),
+  }),
+  // Answer built outside the table literal compiles in a multi-ask state and rejects mismatched asks
+  counter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => {
+          const read = answer({ work: async () => 1 })
+          const add = answer({ work: async () => 1, done: () => 1 })
+          return { READ: read, ADD: add }
+        },
+      },
+      closed,
+    },
+  }),
+  counter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        // @ts-expect-error an extracted answer returning number cannot answer CLOSE ('closed')
+        answers: (answer) => {
+          const read = answer({ work: async () => 1 })
+          return { CLOSE: read }
+        },
+      },
+      closed,
+    },
+  }),
+  // Wrong `prepare` return when used with `work` (without `done`)
+  counter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          ADD_LATER: answer({
+            prepare: ({ after }) => ({ count: after.length }),
+            // @ts-expect-error prepare returns { count: number }, not { text: string }
+            work: async ({ text }: { text: string }) => {
+              void text
+              return 'added' as const
+            },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  // Without done, prepare may still return bare refuse(...) beside prepared(...) or alone
+  state<Counter, never, { PREP: { args: { after: string }; answer: 'added'; refuses: 'empty' } }>()({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            prepare: ({ after }, { data, refuse }) => {
+              if (after === '') return refuse('empty', 'need text')
+              return prepared({ label: after, before: data.count }, { data: { count: data.count + 1 } })
+            },
+            work: async (input) => {
+              const label: string = input.label
+              void label
+              return 'added' as const
+            },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  state<Counter, never, { PREP: { args: { after: string }; answer: 'added'; refuses: 'empty' } }>()({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            prepare: (_args, { refuse }) => refuse('empty', 'always refused'),
+            work: async (input) => {
+              const impossible: never = input
+              return impossible
+            },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+]
+
+// holds: answer.done-input
+type InputAsks = {
+  PREP: { args: { after: string }; answer: 'added'; refuses: 'empty' }
+  DIRECT: { args: { by: number }; answer: number }
+}
+const inputCounter = state<Counter, never, InputAsks>()
+export const doneInput = [
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          // With prepare: scope.input in done is typed as prepare's result (unwrapped from prepared(...) and excluding early answers/refusals)
+          PREP: answer({
+            prepare: ({ after }, { data, refuse }) => {
+              if (after === '') return refuse('empty', 'need text')
+              if (after === 'skip') return answered('added' as const)
+              return prepared({ label: after, before: data.count }, { data: { count: data.count + 1 } })
+            },
+            work: async (input) => input.label.length + input.before,
+            done: (outcome, { args, input }) => {
+              const label: string = input.label
+              const before: number = input.before
+              const raw: string = args.after
+              // @ts-expect-error input is prepare's result ({ label: string; before: number }), not a number
+              const bad: number = input.label
+              void [label, before, raw, bad, outcome]
+              return 'added' as const
+            },
+          }),
+          // Without prepare: scope.input in done is typed as the ask's args
+          DIRECT: answer({
+            work: async (input) => input.by * 2,
+            done: (outcome, { args, input }) => {
+              const by: number = input.by
+              const same: number = args.by
+              // @ts-expect-error input is the ask's args ({ by: number }), not string
+              const bad: string = input.by
+              void [by, same, bad]
+              return outcome.ok ? outcome.value : 0
+            },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  // A prepare that always returns refuse(...) infers `never` for work's input and done's scope.input
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            prepare: (_args, { refuse }) => refuse('empty', 'always refused'),
+            work: async (input) => {
+              const impossible: never = input
+              return impossible
+            },
+            done: (_outcome, { input }) => {
+              const impossible: never = input
+              void impossible
+              return 'added' as const
+            },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+]
+
+// Bare return refuse(...) from a sync handler, prepare (with or without done), and done (with or without prepare)
+// compiles and excludes Refusal from work/done input; undeclared refusal kinds do not compile.
+// holds: answer.typed
+export const prepareBareRefusal = [
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: {
+          PREP: ({ after }, { refuse }) => (after === '' ? refuse('empty', 'need text') : ('added' as const)),
+        },
+      },
+      closed,
+    },
+  }),
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: {
+          // @ts-expect-error undeclared refusal kind in bare return from sync handler
+          PREP: (_args, { refuse }) => refuse('other', 'not declared'),
+        },
+      },
+      closed,
+    },
+  }),
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            prepare: ({ after }, { refuse }) => (after === '' ? refuse('empty', 'need text') : after.length),
+            work: async (input) => {
+              const len: number = input
+              return len
+            },
+            done: (outcome, { input, refuse }) => {
+              const len: number = input
+              void len
+              return outcome.ok ? ('added' as const) : refuse('empty', 'failed')
+            },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            work: async (args) => args.after.length,
+            done: (outcome, { refuse }) =>
+              outcome.ok && outcome.value > 0 ? ('added' as const) : refuse('empty', 'empty'),
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            prepare: ({ after }, { refuse }) => (after === '' ? refuse('empty', 'need text') : after.length),
+            work: async (input) => {
+              const len: number = input
+              void len
+              return 'added' as const
+            },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            prepare: (_args, { refuse }) => refuse('empty', 'always refused'),
+            work: async (input) => {
+              const impossible: never = input
+              return impossible
+            },
+            done: (_outcome, { input }) => {
+              const impossible: never = input
+              void impossible
+              return 'added' as const
+            },
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            // @ts-expect-error undeclared refusal kind in bare return from prepare (with done)
+            prepare: (_args, { refuse }) => refuse('other', 'not declared'),
+            work: async () => 1,
+            done: () => 'added' as const,
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            // @ts-expect-error undeclared refusal kind in bare return from prepare (without done)
+            prepare: (_args, { refuse }) => refuse('other', 'not declared'),
+            work: async () => 'added' as const,
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            prepare: ({ after }) => after.length,
+            work: async (n) => n,
+            // @ts-expect-error undeclared refusal kind in bare return from done (with prepare)
+            done: (_outcome, { refuse }) => refuse('other', 'not declared'),
+          }),
+        }),
+      },
+      closed,
+    },
+  }),
+  inputCounter({
+    data: { count: 0 },
+    initial: 'open',
+    states: {
+      open: {
+        answers: (answer) => ({
+          PREP: answer({
+            work: async (args) => args.after.length,
+            // @ts-expect-error undeclared refusal kind in bare return from done (without prepare)
+            done: (_outcome, { refuse }) => refuse('other', 'not declared'),
           }),
         }),
       },

@@ -1,6 +1,6 @@
 // What a state starts, follows and loads, declared against its data, and the `reload` every step is given, each
 // refusal under the `@ts-expect-error` that fails the build if it compiles. Nothing here runs.
-import { state, stateIn } from '../door/index.ts'
+import { state, defineNet } from '../door/index.ts'
 
 type Board = {
   data: { keys: string[]; page: number; title: string; rows: string[]; counts: number[]; byId: Record<string, string> }
@@ -241,7 +241,7 @@ export const askedForNothing = [
       }),
     }),
   }),
-  stateIn<Viewed>()<Board>()({
+  defineNet<Viewed>().state<Board>()({
     data,
     follows: (follow) => ({
       maybe: follow({
@@ -261,7 +261,7 @@ export const askedForNothing = [
       }),
     }),
   }),
-  stateIn<Viewed>()<Board>()({
+  defineNet<Viewed>().state<Board>()({
     data,
     follows: (follow) => ({
       zero: follow({
@@ -322,7 +322,7 @@ export const reloading = [
     internal: { TICK: (_event, { reload }) => void reload('read') },
     answers: (answer) => ({
       REFRESH: (_args, { reload }) => (reload('read'), 1),
-      LATER: answer('LATER', {
+      LATER: answer({
         prepare: (_args, { reload }) => (reload('read'), 1),
         work: (n) => n,
         done: (_outcome, { reload }) => (reload('read'), 1),

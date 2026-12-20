@@ -12,7 +12,7 @@ import { dead, door, graphsIn, messages, typeErrorsIn } from './graph-helpers.mt
 const BUILDERS = {
   answers: {
     param: 'answer',
-    made: `{ NOW: () => answered(1, { at: 'done' }), LATER: answer('LATER', { work: async () => 1, done: () => answered(1, { at: 'far' }) }) }`,
+    made: `{ NOW: () => answered(1, { at: 'done' }), LATER: answer({ work: async () => 1, done: () => answered(1, { at: 'far' }) }) }`,
   },
   holds: {
     param: 'hold',
@@ -138,7 +138,7 @@ const fail = (): never => {
   throw new Error('failed')
 }
 type Built = { states: { idle: {}; done: {}; far: {} } }
-export const built = stateIn<Net>()<Built, never, Asks>()({
+export const built = defineNet<Net>().state<Built, never, Asks>()({
   initial: 'idle',
   states: {
     idle: {

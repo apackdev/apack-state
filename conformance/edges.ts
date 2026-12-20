@@ -1,9 +1,9 @@
 // The edges of the contract: what a kernel does with a scope kept past its handler, a value that is not plain, a
 // definition that is not one, a limit that is no count, a time that is no number and a unit that keeps a throw
 // or never runs what it was given.
+import { execute, History } from '../contract/ownership.ts'
 import {
   answered,
-  awaits,
   define,
   given,
   prepared,
@@ -110,6 +110,8 @@ export const edges: readonly Case[] = [
   {
     name: 'every input is frozen through before anything sees it: a failure, what a start gives, and every own key',
     run: (kernel) => {
+      let failed: WorkFailure | undefined
+      let received: unknown
       let wrote = false
       const state = define({
         data: { box: given },
@@ -124,6 +126,7 @@ export const edges: readonly Case[] = [
             acquire: work,
             release: work,
             failed: (failure) => {
+              failed = failure
               try {
                 ;(failure as { message: string }).message = 'changed'
               } catch {
@@ -132,7 +135,7 @@ export const edges: readonly Case[] = [
             },
           },
         },
-        on: { SEE: () => {} },
+        on: { SEE: (event) => void (received = event) },
         states: { a: {} },
       })
       const box = { n: 1 }
@@ -152,7 +155,10 @@ export const edges: readonly Case[] = [
       const failure: WorkFailure = { kind: 'failed', message: 'broke' }
       b.step({ kind: 'acquired', hold, outcome: { ok: false, failure } })
       equal(failure.message, 'broke', 'a failure handed to failed cannot be written to')
-      ok(Object.isFrozen(failure), 'being frozen')
+      ok(
+        !Object.isFrozen(failure) && failed && Object.isFrozen(failed),
+        'only the failure seen by the handler is frozen',
+      )
 
       const mark = Symbol('mark')
       const under = { deep: [1] }
@@ -160,8 +166,16 @@ export const edges: readonly Case[] = [
       const event = { type: 'SEE', [mark]: under } as AnyEvent
       Object.defineProperty(event, 'hidden', { value: hidden, enumerable: false })
       b.event('s', event)
-      ok(Object.isFrozen(under) && Object.isFrozen(under.deep), 'what is under a symbol key is frozen through')
-      ok(Object.isFrozen(hidden) && Object.isFrozen(hidden.deep), 'and what is under a key that is not listed')
+      const copy = received as { [mark]: typeof under; hidden: typeof hidden }
+      ok(![under, under.deep, hidden, hidden.deep].some(Object.isFrozen), 'the source stays writable')
+      ok(
+        [copy[mark], copy[mark].deep, copy.hidden, copy.hidden.deep].every(Object.isFrozen),
+        'hidden and symbol fields are frozen through',
+      )
+      under.deep.push(2)
+      hidden.deep.push(3)
+      equal([copy[mark], copy.hidden], [{ deep: [1] }, { deep: [2] }], 'the reader sees the first observation')
+      ok(!Object.prototype.propertyIsEnumerable.call(copy, 'hidden'), 'hidden stays hidden')
     },
   },
 
@@ -369,10 +383,9 @@ export const edges: readonly Case[] = [
 
   // holds: step.function
   {
-    name: 'values that hold themselves are the same where every way into them holds the same',
+    name: 'a shared table held twice is compared by what each place holds, and a cycle in declaration args is refused',
     run: (kernel) => {
       const kindsOf = (outputs: readonly Output[]): string[] => outputs.map((output) => output.kind)
-      /** One that holds itself, and two that hold each other: every way into either comes to a table under `p`. */
       const loops = (): [object, object] => {
         const one: { p?: unknown } = {}
         one.p = one
@@ -380,65 +393,64 @@ export const edges: readonly Case[] = [
         two.p = { p: two }
         return [one, two]
       }
-      for (const first of [0, 1] as const) {
-        const state = define({
-          data: { page: 0 },
-          follows: {
-            rows: {
-              feature: 'f',
-              view: 'v',
-              from: ['page'],
-              args: (data) => {
-                const page = Number(data['page'])
-                if (page < 2) return loops()[page === 0 ? first : 1 - first]
-                if (page === 2) return { p: { p: 1 } }
-                // One table twice, then two tables of which one differs: in either place
-                const twice = { v: 1 }
-                if (page === 3) return { x: twice, y: twice }
-                return page === 4 ? { x: { v: 1 }, y: { v: 2 } } : { x: { v: 2 }, y: { v: 1 } }
-              },
-              updated: () => {},
+      const state = define({
+        data: { page: 3 },
+        follows: {
+          rows: {
+            feature: 'f',
+            view: 'v',
+            from: ['page'],
+            args: (data) => {
+              const page = Number(data['page'])
+              if (page === 0 || page === 1) return loops()[page]
+              // One table twice, then two tables of which one differs: in either place
+              const twice = { v: 1 }
+              if (page === 3) return { x: twice, y: twice }
+              if (page === 6) return { x: { v: 1 }, y: { v: 1 } }
+              return page === 4 ? { x: { v: 1 }, y: { v: 2 } } : { x: { v: 2 }, y: { v: 1 } }
             },
+            updated: () => {},
           },
-          on: { PAGE: (event) => ({ data: { page: (event as { page?: unknown }).page } }) },
-        })
-        const b = bench(kernel)
-        b.start('s', state)
+        },
+        on: { PAGE: (event) => ({ data: { page: (event as { page?: unknown }).page } }) },
+      })
+      const b = bench(kernel)
+      b.start('s', state)
+      equal(
+        kindsOf(b.event('s', { type: 'PAGE', page: 6 } as AnyEvent)),
+        ['publish', 'log'],
+        'a table held twice is equal to two tables holding the same',
+      )
+      for (const page of [4, 3, 5, 3]) {
         equal(
-          kindsOf(b.event('s', { type: 'PAGE', page: 1 } as AnyEvent)),
-          ['publish', 'log'],
-          'one that holds itself and two that hold each other are the same, whichever was asked for first',
-        )
-        equal(
-          kindsOf(b.event('s', { type: 'PAGE', page: 2 } as AnyEvent)).filter((kind) => kind.endsWith('follow')),
+          kindsOf(b.event('s', { type: 'PAGE', page } as AnyEvent)).filter((kind) => kind.endsWith('follow')),
           ['unfollow', 'follow'],
-          'and one that comes to an end is another',
+          'a table held twice is not the same as two tables of which one differs, wherever that one is',
         )
-        b.event('s', { type: 'PAGE', page: 3 } as AnyEvent)
-        for (const page of [4, 3, 5, 3]) {
-          equal(
-            kindsOf(b.event('s', { type: 'PAGE', page } as AnyEvent)).filter((kind) => kind.endsWith('follow')),
-            ['unfollow', 'follow'],
-            'a table held twice is not the same as two tables of which one differs, wherever that one is',
-          )
-        }
+      }
+      for (const page of [0, 1]) {
+        const out = b.event('s', { type: 'PAGE', page } as AnyEvent)
+        ok(
+          only(out, 'defect').message.includes('holds itself'),
+          `cycle page ${page}: cyclic declaration args is refused with a defect`,
+        )
       }
     },
   },
 
   // holds: reconcile.follows-data
   {
-    name: 'what a declaration is given is the same by every key it has, and what is not plain by which it is',
+    name: 'what a declaration is given is the same by every key it has, and non-plain args are refused',
     run: (kernel) => {
       const under = Symbol('under')
       const hidden = (h: number): object => Object.defineProperty({}, 'h', { value: h, enumerable: false })
-      const table = new Map([[1, 1]])
+      const bare = (v: number): object => Object.assign(Object.create(null) as Record<string, unknown>, { m: v })
       /** Pairs of args: each first and second differ, and a kernel that looked at less would take them as one. */
       const pairs: readonly (readonly [string, () => unknown, () => unknown])[] = [
         ['a key that is a symbol', () => ({ [under]: 1 }), () => ({ [under]: 2 })],
         ['a key that is not listed', () => hidden(1), () => hidden(2)],
         ['a key of another name that holds nothing', () => ({ a: undefined }), () => ({ b: undefined })],
-        ['what is not plain, by which it is', () => ({ m: new Map([[1, 1]]) }), () => ({ m: new Map([[1, 1]]) })],
+        ['null-prototype objects with different values', () => bare(1), () => bare(2)],
         ['zero and zero below it', () => ({ n: 0 }), () => ({ n: -0 })],
       ]
       /** Pairs that are the same, made anew each time. */
@@ -446,7 +458,7 @@ export const edges: readonly Case[] = [
         ['a key that is a symbol', () => ({ [under]: { v: 1 } })],
         ['a key that is not listed', () => hidden(1)],
         ['what is no number, which is the same as itself', () => ({ n: Number.NaN })],
-        ['what is not plain, where it is the one thing', () => ({ m: table })],
+        ['null-prototype objects with the same value', () => bare(1)],
       ]
       const followed = (first: () => unknown, second: () => unknown): string[] => {
         const state = define({
@@ -473,6 +485,23 @@ export const edges: readonly Case[] = [
         equal(followed(first, second), ['unfollow', 'follow'], `${what}: two that differ there are asked for anew`)
       }
       for (const [what, make] of alike) equal(followed(make, make), [], `${what}: two alike go on as one`)
+
+      // Non-plain declaration args are refused with a defect
+      const badFollow = define({
+        data: { page: 0 },
+        follows: {
+          rows: {
+            feature: 'f',
+            view: 'v',
+            from: ['page'],
+            args: () => ({ m: new Map([[1, 1]]) }),
+            updated: () => {},
+          },
+        },
+      })
+      const bf = bench(kernel)
+      const bfOut = bf.start('s', badFollow)
+      ok(only(bfOut, 'defect').message.includes('Map'), 'non-plain follows args is refused with a defect')
 
       /** Whether args are asked again, and with what, when a field named in `from` goes from one value to another. */
       const asked = (one: number, other: number): unknown[] => {
@@ -529,7 +558,7 @@ export const edges: readonly Case[] = [
 
   // holds: data.frozen
   {
-    name: 'a value is frozen as it is walked, so one that hides a getter until it is frozen is found',
+    name: 'a getter hidden until freezing cannot enter a snapshot',
     run: (kernel) => {
       let read = 0
       const target = Object.defineProperty({}, 'n', { get: () => ++read, enumerable: true, configurable: true })
@@ -544,11 +573,12 @@ export const edges: readonly Case[] = [
       const b = bench(kernel)
       b.start('s', define({ on: { SEE: (event) => void seen.push(event) } }))
       equal(
-        b.event('s', { type: 'SEE', box } as unknown as AnyEvent).map((output) => output.kind),
-        ['defect'],
-        'it is no one value, and is a defect',
+        of(b.event('s', { type: 'SEE', box } as unknown as AnyEvent), 'defect'),
+        [],
+        'the first data descriptor is taken',
       )
-      equal([seen.length, read], [0, 0], 'no handler is given it, and its getter is never called')
+      equal([seen, read], [[{ type: 'SEE', box: { n: 1 } }], 0], 'the handler gets the data, its getter never runs')
+      ok(Object.isExtensible(target), 'the source was never frozen')
     },
   },
 
@@ -654,6 +684,7 @@ export const edges: readonly Case[] = [
         ask: [{ to: 's', name: 'GET', from: 'me' }, ['to', 'name', 'from']],
         progress: [{ work: 1, updates: [] }, ['work', 'updates']],
         'asker-gone': [{ from: 'me' }, ['from']],
+        landed: [{ work: 1 }, ['work']],
         settled: [{ work: 1, outcome: ended }, ['work']],
         expired: [{ timer: 1 }, ['timer']],
         acquired: [{ hold: 1, outcome: { ok: true } }, ['hold']],
@@ -794,7 +825,7 @@ export const edges: readonly Case[] = [
 
   // holds: step.input-frozen
   {
-    name: 'a value that says a key is a field and reads it through a getter is found once it is frozen',
+    name: 'a value with different descriptors on later handovers is inspected separately each time',
     run: (kernel) => {
       let read = 0
       /** A value whose key reads through a getter, and which says so only the second time it is asked. */
@@ -812,16 +843,20 @@ export const edges: readonly Case[] = [
       const state = define({ on: { SEE: (event) => void seen.push(event) } })
       const b = bench(kernel)
       b.start('s', state)
-      const sent = b.event('s', { type: 'SEE', box: lying() } as AnyEvent)
+      const box = lying()
+      const sent = b.event('s', { type: 'SEE', box } as AnyEvent)
       equal(
-        [seen, of(sent, 'defect').length, logOf(sent)],
-        [[], 1, undefined],
-        'as an event it is a defect and no step',
+        [seen, of(sent, 'defect').length],
+        [[{ type: 'SEE', box: { n: 1 } }], 0],
+        'the field is data on the first handover',
       )
-      ok(
-        throws(() => define({ data: { box: lying() } })),
-        'and a definition that holds one is not defined',
+      const again = b.event('s', { type: 'SEE', box } as AnyEvent)
+      equal(
+        [seen.length, of(again, 'defect').length, logOf(again)],
+        [1, 1, undefined],
+        'the getter is refused on the next handover',
       )
+      equal(define({ data: { box: lying() } }).data.box, { n: 1 }, 'a definition captures the first data descriptor')
 
       const ran: unknown[] = []
       const busy = define({
@@ -833,7 +868,7 @@ export const edges: readonly Case[] = [
       const hold = only(begun, 'acquire').hold
       c.step({ kind: 'acquired', hold, outcome: { ok: true } })
       const done = c.settle(only(begun, 'launch').work, { ok: true, value: { box: lying() } })
-      equal([ran, of(done, 'defect').length], [[false], 1], 'work that ended with one has ended: it failed')
+      equal([ran, of(done, 'defect').length], [[true], 0], 'work that ended with one succeeded with the captured value')
       c.stop('t')
       const failure = { kind: 'failed', message: 'no', error: { x: lying() } } as unknown as WorkFailure
       const released = c.step({ kind: 'released', hold, outcome: { ok: false, failure } })
@@ -868,18 +903,7 @@ export const edges: readonly Case[] = [
       class Typed {
         readonly type = 'SEE'
       }
-      const none = (): readonly unknown[] => [
-        undefined,
-        null,
-        5,
-        'SEE',
-        {},
-        { type: 5 },
-        [],
-        typed(),
-        lying(),
-        new Typed(),
-      ]
+      const none = (): readonly unknown[] => [undefined, null, 5, 'SEE', {}, { type: 5 }, [], typed(), new Typed()]
       const seen: unknown[] = []
       let say: unknown
       let misuse: (scope: StepScope) => void = () => {}
@@ -978,7 +1002,7 @@ export const edges: readonly Case[] = [
         ['p', 1, { n: 1 }],
         'a peer’s name is read once, and the handler that told it goes on',
       )
-      for (const event of [typed(), lying(), new Typed()]) {
+      for (const event of [typed(), new Typed()]) {
         const out = kernel.step(b.config, { at: 1, kind: 'event', to: 's', event } as unknown as Input)
         equal(
           [out.config === b.config, out.outputs.map((output) => output.kind)],
@@ -987,6 +1011,10 @@ export const edges: readonly Case[] = [
         )
       }
       equal([seen, read], [[], 0], 'no handler is given any of them, and no getter is called')
+      say = lying()
+      equal(of(b.event('s', 'TELL'), 'defect'), [], 'tell captures the observed text')
+      b.event('s', lying() as AnyEvent)
+      equal(seen, [{ type: 'SEE' }, { type: 'SEE' }], 'both events use the first observed type')
     },
   },
 
@@ -1089,7 +1117,6 @@ export const edges: readonly Case[] = [
         ['a timer armed for a negative time', { arms: { t: { expired, after: -1 } } }],
         ['a timer that does neither thing when armed', { arms: { t: { expired, whenArmed: 'twice' } } }],
         ['a timer that is nothing', { arms: { t: null } }],
-        ['an invariant that is no function', { invariants: { i: 5 } }],
         ['progress that is no function', { run: { work, progress: 5 } }],
         ['a hold that is nothing', { holds: { g: null } }],
         ['an answer that is nothing', { answers: { GET: null } }],
@@ -1107,7 +1134,7 @@ export const edges: readonly Case[] = [
           `${what}: refused, as one defect, in a step that says so`,
         )
       }
-      const fine = define({ arms: { t: { expired, after: 0, whenArmed: 'ignore' } }, invariants: { i: () => true } })
+      const fine = define({ arms: { t: { expired, after: 0, whenArmed: 'ignore' } } })
       const b = bench(kernel)
       b.start('s', fine)
       equal(b.read('s')?.at, '', 'and one with nothing wrong is started')
@@ -1145,9 +1172,10 @@ export const edges: readonly Case[] = [
       const b = bench(kernel)
       const out = b.start('s', byHand)
       equal([b.read('s'), of(out, 'defect').length], [undefined, 1], 'a definition frozen by hand is not started')
-      const shared = define({ data: { when: new Date(0) }, on: { X: () => {} } })
-      b.start('t', shared)
-      equal(b.read('t')?.at, '', 'and a value in data that is not plain is the definition’s to hold')
+      ok(
+        throws(() => define({ data: { when: new Date(0) }, on: { X: () => {} } })),
+        'a value in data that is not plain is not defined',
+      )
     },
   },
 
@@ -1274,14 +1302,15 @@ export const edges: readonly Case[] = [
     run: (kernel) => {
       const seen: number[] = []
       const state = define({ on: { NOW: (_event, { now }) => void seen.push(now) } })
+      const history = new History(kernel)
       let config = kernel.create()
       const at = (time: unknown): number | undefined => {
         const input = { at: time, kind: 'event', to: 's', event: { type: 'NOW' } } as Input
-        const stepped = kernel.step(config, input)
+        const stepped = execute(history, kernel, config, input)
         config = stepped.config
         return logOf(stepped.outputs)?.now
       }
-      config = kernel.step(config, { at: 10, kind: 'start', ref: 's', state }).config
+      config = execute(history, kernel, config, { at: 10, kind: 'start', ref: 's', state }).config
       const never = Number.POSITIVE_INFINITY
       const logged = [Number.NaN, 100, undefined, '300', never, -never, 200].map(at)
       equal(seen, [10, 100, 100, 100, 100, 100, 200], 'a time that is no finite number moves nothing')
@@ -1349,11 +1378,10 @@ export const edges: readonly Case[] = [
           data: { n: 0 },
           on: { MORE: () => ({ data: { n: 1 } }) },
           answers: {
-            Q: () =>
-              awaits(
-                () => 0,
-                () => 'then',
-              ),
+            Q: {
+              work: () => 0,
+              done: () => 'then',
+            },
           },
         }),
       )

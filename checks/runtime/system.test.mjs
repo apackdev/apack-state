@@ -4,11 +4,14 @@
 //   node --test 'checks/**/*.test.mjs'
 import { deepStrictEqual as equal, ok, throws } from 'node:assert'
 import { test } from 'node:test'
-import { state } from '../../door/index.ts'
+import { everyOrder } from '@apackdev/orderings'
+import { defineNet, state } from '../../door/index.ts'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
-import { runtime } from '../../runtime/index.ts'
+import * as runtimeMod from '../../runtime/index.ts'
+import { runtime, sendRun, shownRun } from '../../runtime/index.ts'
+import { sim } from '../../sim/index.ts'
 
 const kernels = [
   ['the reference', reference],
@@ -21,7 +24,7 @@ const make = (t, kernel, options = {}) => {
   const units = []
   const sys = runtime(kernel)({
     clock,
-    transact: (run) => (units.push('unit'), run()),
+    volatile: (run) => (units.push('unit'), run()),
     onDefect: (defect) => void defects.push(defect.message),
     ...options,
   })
@@ -221,7 +224,7 @@ for (const [name, kernel] of kernels) {
       state()({
         data: {},
         answers: (answer) => ({
-          RUN: answer('RUN', {
+          RUN: answer({
             work: async (input, { progress }) => {
               progress({ done: 1 })
               progress({ done: 2 })
@@ -563,7 +566,11 @@ for (const [name, kernel] of kernels) {
     const before = units.length
     sys.send(a, { type: 'INC' })
     await sys.settled()
-    equal([sys.read(a)?.data.n, units.length - before], [1, 1], 'a handler runs in the unit the system was given')
+    equal(
+      [sys.read(a)?.data.n, units.length - before],
+      [1, 2],
+      'one outer step transact and one nested handler unit run for a single-handler step',
+    )
 
     const changed = []
     const off = sys.subscribe((refs) => void changed.push(...refs))
@@ -677,5 +684,543 @@ for (const [name, kernel] of kernels) {
     }
     equal(ran, [['last', false]], 'only the call its step left in flight runs, and is not aborted as it starts')
     equal([sys.read(s)?.at, defects], ['b', []], 'with nothing else to say')
+  })
+
+  for (const batch of [false, true]) {
+    test(`${name}: the default scheduler captures a sync return before progress runs, batch=${batch}`, async (t) => {
+      const { sys, defects } = make(t, kernel, batch ? { frame: () => {} } : {})
+      const item = { n: 1 }
+      const trace = []
+      const ref = sys.start(
+        's',
+        state()({
+          answers: (answer) => ({
+            SAVE: answer({
+              work: (_, { progress }) => {
+                progress(1)
+                trace.push('return ' + item.n)
+                return item
+              },
+              done: (o) => {
+                trace.push('done')
+                return o.value
+              },
+            }),
+          }),
+        }),
+      )
+      const answer = sys.ask(ref, 'SAVE', {}, () => {
+        trace.push('progress')
+        item.n++
+      })
+      trace.push('caller')
+      const result = await answer
+      equal(trace, batch ? ['return 1', 'caller', 'progress', 'done'] : ['return 1', 'progress', 'caller', 'done'])
+      equal(result, { ok: true, value: { n: 1 } })
+      ok(Object.isFrozen(result.value))
+      equal(item.n, 2)
+      equal(defects, [])
+    })
+  }
+
+  for (const rebuilds of [0, 1, 2]) {
+    test(`${name}: the door and default scheduler share one then check per work return (depth ${rebuilds + 1})`, async (t) => {
+      const { sys, defects } = make(t, kernel)
+      let reads = 0
+      const cleanups = []
+      const value = new Proxy(
+        { n: 1 },
+        {
+          get(target, key) {
+            if (key !== 'then') return Reflect.get(target, key)
+            if (++reads === 1) return undefined
+            if (reads > 2) throw new Error('re-read then')
+            return function (resolve) {
+              resolve(this === value ? 'resolved' : 'wrong receiver')
+            }
+          },
+        },
+      )
+      let def = state()({
+        answers: (answer) => ({
+          GET: answer({
+            work: (_, { defer }) => {
+              defer(() => cleanups.push(reads))
+              return value
+            },
+          }),
+        }),
+      })
+      for (let i = 0; i < rebuilds; i++) def = state()({ ...def })
+      const h = sys.start('s', def)
+      equal(await sys.ask(h, 'GET'), { ok: true, value: { n: 1 } })
+      equal(reads, 1)
+      equal(cleanups, [1])
+      equal(await sys.ask(h, 'GET'), { ok: true, value: 'resolved' })
+      equal(reads, 2)
+      equal(cleanups, [1, 2])
+      equal(defects, [])
+    })
+  }
+
+  test(`${name}: work calling another definition can turn its return into a thenable`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    const cleanups = []
+    const inner = state()({
+      answers: (answer) => ({
+        GET: answer({
+          work: (_, { defer }) => {
+            defer(() => cleanups.push('inner'))
+            return { n: 1 }
+          },
+        }),
+      }),
+    })
+    const outer = state()({
+      answers: (answer) => ({
+        GET: answer({
+          work(input, scope) {
+            scope.defer(() => cleanups.push('outer'))
+            const value = inner.answers.GET.work(input, scope)
+            // oxlint-disable-next-line unicorn/no-thenable
+            value.then = (resolve) => resolve('converted')
+            return value
+          },
+        }),
+      }),
+    })
+    const h = sys.start('s', outer)
+    equal(await sys.ask(h, 'GET'), { ok: true, value: 'converted' })
+    equal(cleanups, ['inner', 'outer'])
+    equal(defects, [])
+  })
+
+  test(`${name}: runtime passes calls to the host so work and holds land only when the schedule says`, async (t) => {
+    const queued = []
+    const schedule = {
+      later: (lane, run) => void queued.push({ lane, run }),
+      clock: { now: () => 0, after: () => () => {} },
+    }
+    const s = sim(schedule)
+    const defects = []
+    const events = []
+    const sys = runtime(kernel)({
+      store: s.store,
+      clock: s.clock,
+      calls: s.calls,
+      onDefect: (d) => void defects.push(d.message),
+    })
+    t.after(() => sys.close())
+
+    const h = sys.start(
+      'w',
+      state()({
+        data: { done: false },
+        initial: 'active',
+        states: {
+          active: {
+            holds: (hold) => ({
+              res: hold({
+                acquire: () => {
+                  events.push('acquire')
+                  return 'handle'
+                },
+                release: () => {
+                  events.push('release')
+                },
+              }),
+            }),
+            calls: (call) => ({
+              go: call.single({
+                work: () => {
+                  events.push('work')
+                  return 'ok'
+                },
+                done: () => ({ data: { done: true } }),
+              }),
+            }),
+            on: {
+              GO: (_event, { call }) => void call('go'),
+              LEAVE: () => ({ at: 'idle' }),
+            },
+          },
+          idle: {},
+        },
+      }),
+    )
+
+    sys.send(h, { type: 'GO' })
+    await new Promise((resolve) => setImmediate(resolve))
+    // Before the schedule runs any task, neither acquire nor work has run or landed
+    equal(events, [], 'neither hold acquire nor work runs before the schedule chooses its lane')
+    equal(sys.read(h)?.data, { done: false }, 'state has not observed work yet')
+    equal(sys.read(h)?.pending.go, true, 'work stays pending while held on the schedule')
+    ok(
+      queued.some((task) => task.lane.label.startsWith('work ')),
+      'work was queued onto a sim schedule lane',
+    )
+    ok(
+      queued.some((task) => task.lane.label.startsWith('hold ')),
+      'hold acquire was queued onto a sim schedule lane',
+    )
+
+    const runOne = (prefix) => {
+      const idx = queued.findIndex((task) => task.lane.label.startsWith(prefix))
+      if (idx < 0) return false
+      const [task] = queued.splice(idx, 1)
+      task.run()
+      return true
+    }
+
+    // Step 1 on work lane runs the job; landing still waits for the next schedule task on that lane
+    ok(runOne('work '), 'work job lane ran')
+    await new Promise((resolve) => setImmediate(resolve))
+    equal(events, ['work'], 'only work ran when its job lane was chosen')
+    equal(sys.read(h)?.data, { done: false }, 'work still has not landed until its landing task runs')
+    equal(sys.read(h)?.pending.go, true, 'work stays pending until its landing task runs')
+    ok(runOne('work '), 'work landing lane ran')
+    equal(sys.read(h)?.data, { done: true }, 'work landed once its schedule landing task ran')
+    equal(sys.read(h)?.pending.go, false, 'work is no longer pending')
+    equal([...s.works.values()], [{ ran: true, ended: true }], 'sim recorded work ran and ended')
+
+    // Run the hold acquire job + landing tasks: acquire lands only when scheduled
+    ok(runOne('hold '), 'hold acquire job lane ran')
+    await new Promise((resolve) => setImmediate(resolve))
+    equal(events, ['work', 'acquire'], 'acquire ran when its schedule lane was chosen')
+    equal(
+      [...s.holds.values()],
+      [{ acquired: false, released: false, owed: true }],
+      'acquire waits for its landing task',
+    )
+    ok(runOne('hold '), 'hold acquire landing lane ran')
+    equal([...s.holds.values()], [{ acquired: true, released: false, owed: false }], 'acquire landed once its lane ran')
+
+    // Leave the state: release is also held on the schedule until its job + landing tasks run
+    sys.send(h, { type: 'LEAVE' })
+    await new Promise((resolve) => setImmediate(resolve))
+    equal(events, ['work', 'acquire'], 'release has not run before its schedule lane runs')
+    ok(runOne('hold '), 'hold release job lane ran')
+    await new Promise((resolve) => setImmediate(resolve))
+    equal(events, ['work', 'acquire', 'release'], 'release ran when its schedule lane was chosen')
+    ok(runOne('hold '), 'hold release landing lane ran')
+    equal([...s.holds.values()], [{ acquired: true, released: true, owed: false }], 'release landed once its lane ran')
+    equal(defects, [], 'no defects')
+  })
+
+  test(`${name}: runtime on sim store, clock and calls explores every work landing order under everyOrder`, async () => {
+    const orders = new Set()
+    const ran = await everyOrder((schedule) => {
+      const s = sim(schedule)
+      const defects = []
+      const sys = runtime(kernel)({
+        store: s.store,
+        clock: s.clock,
+        calls: s.calls,
+        onDefect: (d) => void defects.push(d.message),
+      })
+      const h = sys.start(
+        'race',
+        state()({
+          data: { order: [] },
+          calls: (call) => ({
+            a: call.single({
+              work: () => 'a',
+              done: (outcome, { data }) => ({ data: { order: [...data.order, outcome.value] } }),
+            }),
+            b: call.single({
+              work: () => 'b',
+              done: (outcome, { data }) => ({ data: { order: [...data.order, outcome.value] } }),
+            }),
+          }),
+          on: {
+            START: (_event, { call }) => {
+              call('a')
+              call('b')
+            },
+          },
+        }),
+      )
+      schedule.does('caller', ['start both', () => void sys.send(h, { type: 'START' })])
+      return () => {
+        equal(defects, [], 'no defects')
+        orders.add(sys.read(h)?.data.order.join(','))
+        sys.close()
+      }
+    })
+    ok(ran >= 2, `explored at least 2 orderings (got ${ran})`)
+    equal([...orders].toSorted(), ['a,b', 'b,a'], 'both work landing orders are explored through sim.calls')
+  })
+
+  test(`${name}: internal shownRun and sendRun target one run, check unnamed addresses, and reject non-runtime systems`, async (t) => {
+    const traces = []
+    const { sys, defects } = make(t, kernel, { trace: (about, line) => void traces.push({ about, line }) })
+    const def = state()({
+      data: { n: 0 },
+      on: { INC: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+    })
+
+    equal('askRun' in runtimeMod, false, 'unused askRun is not exported from runtime')
+    equal(shownRun(sys, sys.at('s')), undefined, 'shownRun is undefined before start')
+    // Unnamed address defect matches System.send
+    await sendRun(sys, sys.at('ghost'), { type: 'INC' }, 1)
+    equal(defects.length, 1, 'sendRun to unnamed address reports a defect')
+    ok(
+      defects[0].includes('ghost was sent INC, and no state was ever started there or could be'),
+      `unnamed defect matches System.send: ${defects[0]}`,
+    )
+    defects.length = 0
+
+    const h = sys.start('s', def)
+    const run1 = shownRun(sys, h)
+    ok(typeof run1 === 'number' && run1 > 0, 'shownRun returns positive run id once shown')
+    await sendRun(sys, h, { type: 'INC' }, run1)
+    equal(sys.read(h)?.data.n, 1, 'sendRun naming active run is taken')
+
+    await sys.stop(h)
+    equal(shownRun(sys, h), undefined, 'shownRun is undefined after stop')
+    sys.start('s', def)
+    const run2 = shownRun(sys, h)
+    ok(typeof run2 === 'number' && run2 !== run1, 'restarted state has a new shownRun')
+
+    await sendRun(sys, h, { type: 'INC' }, run1)
+    equal(sys.read(h)?.data.n, 0, 'sendRun with stale run1 does not touch run2')
+    ok(
+      traces.some((tr) => tr.about === 'ignored' && tr.line === 's: the run named for INC has ended'),
+      'stale sendRun emits ended-run trace',
+    )
+
+    await sendRun(sys, h, { type: 'INC' }, run2)
+    equal(sys.read(h)?.data.n, 1, 'sendRun naming run2 succeeds')
+
+    // Non-runtime systems have no fallback: sendRun throws instead of silently sending by place
+    const fakeSys = { send: () => Promise.resolve() }
+    throws(
+      () => sendRun(fakeSys, { ref: 's' }, { type: 'INC' }, 1),
+      /sendRun requires a system made by runtime\(\)/,
+      'sendRun rejects a system not created by runtime()',
+    )
+    equal(shownRun(fakeSys, { ref: 's' }), undefined, 'shownRun returns undefined for a non-runtime object')
+
+    equal(defects, [], 'no defects for valid/stale named-run calls')
+  })
+
+  test(`${name}: liveRoots drops stopped roots eagerly on subscribe and lazily in admit`, async (t) => {
+    // Eager cleanup (h.subscribe -> liveRoots.delete(ref)): after root 'p' stops and settles, starting root 'p/kid'
+    // (which admits 'p/kid' and its child 'p/kid/kid/g1') must not probe kernel.read(config, 'p').
+    let readsOfP = 0
+    let counting = false
+    const spyKernel = {
+      ...kernel,
+      read(config, ref) {
+        if (counting && ref === 'p') readsOfP += 1
+        return kernel.read(config, ref)
+      },
+    }
+    const plain = state()({ data: { n: 0 } })
+    const parent = state()({
+      data: { keys: ['g1'] },
+      starts: (start) => ({ kid: start({ each: 'keys', state: plain }) }),
+      on: { SET: (event) => ({ data: { keys: event.keys } }) },
+    })
+    const { sys, defects } = make(t, spyKernel)
+    const hp = sys.start('p', plain)
+    await sys.stop(hp)
+    await sys.settled()
+
+    counting = true
+    sys.start('p/kid', parent)
+    await sys.settled()
+    equal(readsOfP, 0, 'admit does not probe a root that stopped and settled (eager liveRoots.delete)')
+    equal(defects, [], 'no defects on eager liveRoots cleanup')
+
+    // Lazy cleanup (admit -> liveRoots.delete(prefix)): when root 'p' stop is committed in config but held at the
+    // durability gate (subscribe has not run yet), starting 'p/kid' runs admit('p/kid'), which probes 'p' once and
+    // prunes it so admitting 'p/kid/kid/g1' and later 'p/kid/kid/g2' before publication does not probe 'p' again.
+    let commit = 0
+    let durable = 0
+    let held = false
+    const watchers = new Set()
+    const wmStore = {
+      watermark: true,
+      step(run) {
+        let okStep = false
+        try {
+          run((fn) => fn())
+          okStep = true
+        } finally {
+          if (okStep && held) commit += 1
+        }
+        return { kind: 'committed', commit }
+      },
+      committed: () => commit,
+      durable: () => durable,
+      watch: (w) => {
+        watchers.add(w)
+        return () => void watchers.delete(w)
+      },
+    }
+    let wmReadsOfP = 0
+    let wmCounting = false
+    const wmSpyKernel = {
+      ...kernel,
+      read(config, ref) {
+        if (wmCounting && ref === 'p') wmReadsOfP += 1
+        return kernel.read(config, ref)
+      },
+    }
+    const { sys: wmSys, defects: wmDefects } = make(t, wmSpyKernel, { store: wmStore })
+    const wmP = wmSys.start('p', plain)
+    held = true
+    const stopHeld = wmSys.stop(wmP)
+    wmCounting = true
+    const wmKid = wmSys.start('p/kid', parent)
+    const addG2 = wmSys.send(wmKid, { type: 'SET', keys: ['g1', 'g2'] })
+    wmCounting = false
+    equal(wmReadsOfP, 1, 'admit lazily prunes held-stopped root on first child so second child does not re-probe it')
+    held = false
+    durable = commit
+    for (const w of watchers) w.durable(durable)
+    await Promise.all([stopHeld, addG2, wmSys.settled()])
+    equal(wmDefects, [], 'no defects on lazy liveRoots cleanup')
+  })
+
+  test(`${name}: setListed drops peer names a restarted state no longer lists`, async (t) => {
+    const netAudit = defineNet({ peers: { audit: true } })
+    const netOther = defineNet({ peers: { other: true } })
+    const childAudit = netAudit.state()({ data: { tag: 'audit' } })
+    const childOther = netOther.state()({ data: { tag: 'other' } })
+    const childPlain = state()({ data: { tag: 'plain' } })
+    const parent = state()({
+      data: {},
+      initial: 'withAudit',
+      states: {
+        withAudit: {
+          starts: { kid: { state: childAudit } },
+          on: { TO_OTHER: () => ({ at: 'withOther' }) },
+        },
+        withOther: {
+          starts: { kid: { state: childOther } },
+          on: { TO_PLAIN: () => ({ at: 'withPlain' }) },
+        },
+        withPlain: {
+          starts: { kid: { state: childPlain } },
+        },
+      },
+    })
+    const { sys, defects } = make(t, kernel)
+    const hp = sys.start('p', parent)
+    throws(
+      () => sys.start('audit', state()({ data: {} })),
+      /p\/kid says audit is a peer/,
+      'while p/kid lists audit, starting audit is refused',
+    )
+
+    // Same-step restart of p/kid from childAudit (lists audit) to childOther (lists other):
+    // p/kid remains running across the step so h.subscribe never calls removeListed('p/kid');
+    // setListed must drop 'audit' from namedAsPeer while adding 'other'.
+    await sys.send(hp, { type: 'TO_OTHER' })
+    const hAudit = sys.start('audit', state()({ data: { ok: true } }))
+    equal(sys.read(hAudit)?.data.ok, true, 'after p/kid restarts without peer audit, audit may start')
+    throws(
+      () => sys.start('other', state()({ data: {} })),
+      /p\/kid says other is a peer/,
+      'p/kid now lists other, so starting other is refused',
+    )
+
+    // Same-step restart of p/kid from childOther (lists other) to childPlain (lists no peers):
+    // setListed with empty next must remove 'other' from namedAsPeer.
+    await sys.send(hp, { type: 'TO_PLAIN' })
+    const hOther = sys.start('other', state()({ data: { ok: true } }))
+    equal(sys.read(hOther)?.data.ok, true, 'after p/kid restarts with no peers, other may start')
+    equal(defects, [], 'no defects when restarted child drops previously listed peers')
+  })
+
+  test(`${name}: named recognises children of a pending start not yet taken by the kernel`, async (t) => {
+    const kid = state()({
+      data: { n: 0 },
+      on: { PING: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+    })
+    const parentWithKid = state()({
+      data: {},
+      initial: 'idle',
+      states: {
+        idle: { on: { OPEN: () => ({ at: 'open' }) } },
+        open: { starts: { kid: { state: kid } } },
+      },
+    })
+    const trigger = state()({
+      data: { n: 0 },
+      on: { GO: (_e, { data }) => ({ data: { n: data.n + 1 } }) },
+    })
+    const { sys, defects } = make(t, kernel)
+    const ht = sys.start('trigger', trigger)
+    let sentWhilePending = false
+    const off = sys.subscribe((refs) => {
+      if (!sentWhilePending && refs.includes('trigger')) {
+        sentWhilePending = true
+        // Called inside subscribe while host is mid-turn: sys.start queues 'p' in pendingByRef before kernel takes it.
+        const hp = sys.start('p', parentWithKid)
+        // Sending to declared child p/kid while 'p' is pending must pass named() via pendingByRef + mayStart.
+        void sys.send(sys.child(hp, 'kid'), { type: 'PING' })
+        // Sending to an undeclared child p/ghost while 'p' is pending must still fail named() (kills skipping mayStart).
+        void sys.send(sys.at('p/ghost'), { type: 'PING' })
+      }
+    })
+    await sys.send(ht, { type: 'GO' })
+    off()
+    await sys.settled()
+    equal(sentWhilePending, true, 'subscribe callback ran and queued pending start + child sends')
+    equal(
+      defects,
+      ['p/ghost was sent PING, and no state was ever started there or could be'],
+      'declared child of a pending start produces no defect while an undeclared child still reports unnamed-address',
+    )
+  })
+
+  test(`${name}: both names the earliest currently-running declarer after a stop and restart`, async (t) => {
+    const netAudit = defineNet({ peers: { audit: true } })
+    const declarer = netAudit.state()({ data: {} })
+    const { sys, defects } = make(t, kernel)
+    const hz1 = sys.start('z1', declarer)
+    sys.start('a1', declarer)
+    throws(
+      () => sys.start('audit', state()({ data: {} })),
+      /z1 says audit is a peer/,
+      'before z1 stops, refusal names z1 (inserted first)',
+    )
+    await sys.stop(hz1)
+    sys.start('z1', declarer)
+    throws(
+      () => sys.start('audit', state()({ data: {} })),
+      /a1 says audit is a peer/,
+      'after z1 stops and restarts, refusal names a1 (now earliest active declarer)',
+    )
+    equal(defects, [], 'no defects in both tie-order check')
+  })
+
+  test(`${name}: admit skips stopped root prefix and registers grandchild peer under live parent`, async (t) => {
+    const netAudit = defineNet({ peers: { audit: true } })
+    const grandchild = netAudit.state()({ data: {} })
+    const kid = state()({
+      data: {},
+      initial: 'live',
+      states: { live: { starts: { g: { state: grandchild } } } },
+    })
+    const parent = state()({
+      data: {},
+      initial: 'live',
+      states: { live: { starts: { kid: { state: kid } } } },
+    })
+    const { sys, defects } = make(t, kernel)
+    const stoppedPrefix = sys.start('p/kid', state()({ data: {} }))
+    await sys.stop(stoppedPrefix)
+    sys.start('p', parent)
+    await sys.settled()
+    throws(
+      () => sys.start('audit', state()({ data: {} })),
+      /p\/kid\/g says audit is a peer/,
+      'admit skips stopped root p/kid, resolves p/kid/g under live root p, and refuses audit',
+    )
+    equal(defects, [], 'no defects when registering grandchild peer under live parent')
   })
 }

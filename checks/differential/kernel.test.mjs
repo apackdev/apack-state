@@ -1,21 +1,103 @@
 // The kernel against the reference, on inputs no case was written for: sequences drawn from a seed over a few small
 // definitions, with every output, every readable state and whether anything is in flight compared after each input.
-// Functions are compared by identity. Each kernel is handed a copy of its own of every input, so what one freezes
-// of what it was given the other does not see frozen. How frozen each value is, what each kernel was handed among
-// them, is compared as well. A step touches no clock or timer and calls no work, which is held of each kernel.
+// Functions are compared by identity. Each kernel receives an independent source. Its frozen state after the
+// step must match an untouched copy. A step touches no clock or timer and calls no work in either kernel.
 //
 //   node --test 'checks/differential/kernel.test.mjs'
 //
 // A failure names its seed. `SEED=<n> SEQUENCES=1 node --test checks/differential/kernel.test.mjs` runs that one again.
-import { deepStrictEqual, ok } from 'node:assert'
+import { deepStrictEqual, ok, throws } from 'node:assert'
 import { test } from 'node:test'
-import { answered, awaits, define, defined, forwarding, given, prepared } from '../../contract/index.ts'
+import { answered, define, defined, FORWARD_WORK, given, prepared } from '../../contract/index.ts'
+import { History, execute } from '../../contract/ownership.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 
 const SEQUENCES = Number(process.env.SEQUENCES ?? 12000)
 const FIRST = Number(process.env.SEED ?? 1)
 const LENGTH = 48
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ': an unchanged proxy keeps its identity in ordinary own-key order', () => {
+    const history = new History(kernel)
+    const a = Symbol('a')
+    const b = Symbol('b')
+    for (const source of [{}, []]) {
+      Object.assign(source, { 0: 'zero', 2: 'two', x: 1, y: 2, [a]: 3, [b]: 4 })
+      const length = Array.isArray(source) ? ['length'] : []
+      const keys = [a, '2', 'x', 'missing', b, '0', 'y', ...length]
+      const proxy = new Proxy(source, { ownKeys: () => keys })
+      const first = history.take(proxy)
+      deepStrictEqual(Reflect.ownKeys(first), ['0', '2', ...length, 'x', 'y', a, b])
+      ok(history.take(proxy) === first)
+      keys[2] = 'y'
+      keys[6] = 'x'
+      const next = history.take(proxy)
+      ok(next !== first)
+      deepStrictEqual(Reflect.ownKeys(next), ['0', '2', ...length, 'y', 'x', a, b])
+      ok(history.take(proxy) === next)
+      keys[0] = b
+      keys[4] = a
+      ok(history.take(proxy) !== next)
+    }
+  })
+
+  test(name + ': resolve the root and each child once, within the adapter', () => {
+    const history = new History(kernel)
+    const source = {}
+    const resolved = { item: { n: 1 } }
+    const seen = []
+    let inside = false
+    const read = history.observe(source, 'event', {
+      resolve(value) {
+        seen.push([inside, value])
+        return value === source ? resolved : value
+      },
+      untracked(run) {
+        inside = true
+        try {
+          return run()
+        } finally {
+          inside = false
+        }
+      },
+    })
+    deepStrictEqual(read(history), resolved)
+    deepStrictEqual(seen, [
+      [true, source],
+      [true, resolved.item],
+    ])
+  })
+
+  test(name + ': malformed array lengths and unprintable failures retain the original path', () => {
+    const history = new History(kernel)
+    const fail = (item, expected) => {
+      const observed = history.observe({ rows: [item] }, 'event')(history)
+      throws(() => history.take(observed, 'later'), expected)
+    }
+    for (const length of [0, -1, -0]) {
+      const item = new Proxy(Object.is(length, -0) ? [] : [1], {
+        getOwnPropertyDescriptor(target, key) {
+          const field = Reflect.getOwnPropertyDescriptor(target, key)
+          return key === 'length' ? { ...field, value: length } : field
+        },
+      })
+      fail(item, /event\.rows\[0\].*array length/)
+    }
+    const error = Object.assign(new Error(), { message: Object.create(null) })
+    fail(
+      new Proxy(
+        {},
+        {
+          ownKeys() {
+            throw error
+          },
+        },
+      ),
+      /event\.rows\[0\].*unprintable/,
+    )
+  })
+}
 
 // ---- A seed ----
 
@@ -88,7 +170,6 @@ const late = () => {
   else if (how === 'call') scope.call('one', 1)
   else if (how === 'cancel') scope.cancel('one')
   else if (how === 'read') scope.read(scope.ref)
-  else if (how === 'onExit') scope.onExit(() => {})
   else if (how === 'forward') scope.forward?.('s')
   else scope.refuse?.('late', 'a refusal made after its handler returned')
 }
@@ -140,7 +221,6 @@ const run = (program, scope) => {
     // What a handler reads of its own state, or of one under it, is compared as a row: it is all it makes of it
     else if (op === 'read')
       rows.put(`read ${scope.ref} ${a}`, a === 'snapshot' ? scope.snapshot : scope.read(placeOf(a, scope.ref)))
-    else if (op === 'onExit') scope.onExit(a === 'none' ? 5 : (leaving) => run(a, leaving))
     // The address a state names is compared as a row: it is all a handler makes of it
     else if (op === 'child') rows.put(`child ${a} ${b}`, scope.child(a, b))
     else if (op === 'put') {
@@ -150,7 +230,7 @@ const run = (program, scope) => {
     } else if (op === 'poke') program.bag.n++
     else if (op === 'pokeData' && typeof scope.data.n === 'object') (scope.data.n[SYM] ?? scope.data.n).deep.push(1)
     else if (op === 'stash') stashed = { scope, how: a }
-    // What a handler is given takes no write, and a value it made is frozen only where its change is taken
+    // What a handler is given takes no write. A fresh value it made stays writable.
     else if (op === 'tamper') rows.put(`tamper ${scope.ref}`, takes(scope.data))
     else if (op === 'fresh') {
       const value = { made: [b] }
@@ -163,7 +243,38 @@ const run = (program, scope) => {
     // A change whose data reads a field through a getter, made here: one that came in an input was not taken
     else if (op === 'reads') return { ...program.next, data: { ...program.next?.data, n: unsoundOf(b) } }
   }
-  return program.next
+  return realizeNext(program.next)
+}
+
+const makeCycle = () => {
+  const c = { ok: 1 }
+  c.self = c
+  return c
+}
+
+/** Realises symbolic tags that handlers return directly without smuggling non-plain values inside the triggering input. */
+const realizeValue = (value) => {
+  if (value === '__thenable__') return thenable
+  if (value === '__callable__') return callable
+  if (value === '__map__') return new Map([['k', 1]])
+  if (value === '__date__') return new Date(0)
+  if (value === '__box__') return new Box()
+  if (value === '__fn__') return () => 1
+  if (value === '__cycle__') return makeCycle()
+  return value
+}
+
+const realizeNext = (next) => {
+  if (next === '__thenable__') return thenable
+  if (next === '__callable__') return callable
+  if (next === '__data_map__') return { data: new Map([['n', 1]]) }
+  if (next === '__data_thenable__') return { data: thenable }
+  if (next === '__nonplain_map__') return { data: { n: new Map([['k', 1]]) } }
+  if (next === '__nonplain_date__') return { data: { n: new Date(0) } }
+  if (next === '__nonplain_box__') return { data: { n: new Box() } }
+  if (next === '__nonplain_fn__') return { data: { n: () => 1 } }
+  if (next === '__nonplain_cycle__') return { data: { n: makeCycle() } }
+  return next
 }
 
 /** Where a handler at `ref` reads: its own address, one under it, or one it may not read. */
@@ -182,47 +293,50 @@ const inside = (event, scope) => (rows.put('handled inside', `${scope.ref} ${eve
 /** Ends an ask the way `how` says, with `next` the change the program carried. */
 // holds: answer.kept-refusal
 // holds: answer.kept-refusal-with-refused-change
-const end = (how, value, next, scope, extra) => {
+const end = (how, rawValue, next, scope) => {
+  const value = realizeValue(rawValue)
   if (how === 'answered') return answered(value, next)
   if (how === 'declined') return answered(scope.refuse('declined', 'kept', { value }), next)
   if (how === 'refusal') return scope.refuse('declined', 'returned')
   if (how === 'overriding') return scope.refuse('declined', 'returned', { ...OVERRIDING, value })
-  if (how === 'thenable') return extra
-  // What it answers with once what it awaits has settled, as what that gave says
-  if (how === 'awaits') return awaits(awaited, then, caught)
-  if (how === 'awaits then') return awaits(awaited, then)
-  if (how === 'awaits bare') return answered(awaits(awaited), next)
-  if (how === 'awaits failed') return awaits(awaited, undefined, caught)
+  if (how === 'thenable') return thenable
   if (how === 'forward') return scope.forward(typeof value === 'number' ? NOBODY[value]() : value)
+  if (how === 'forward beside')
+    return answered(scope.forward(typeof value === 'number' ? NOBODY[value]() : value), next)
   return value
 }
-/** What an answer awaits: work the runtime calls, and a kernel only names. */
-const awaited = (scope) => (called++, scope)
-/** What an answer that awaited does with what its work gave, as that says, which may be to await again. */
-const then = (told, scope) => end(told?.how, told?.value, run(told?.program, scope), scope, told?.thenable)
-const caught = (failure, scope) => then(failure.error, scope)
 
-const answerer = (args, scope) => end(args?.how, args?.value, run(args?.program, scope), scope, args?.thenable)
+const answerer = (args, scope) => end(args?.how, args?.value, run(args?.program, scope), scope)
 
 /** How often work, an acquire or a release was called. A kernel only says to call them, so this stays 0. */
 let called = 0
 const work = (input) => (called++, input)
 // holds: answer.prepare-is-a-step
+// holds: answer.done-input
 // holds: answer.launch-names-its-ask
 // holds: answer.unsettled-exit-is-a-defect
 // holds: work.standing-or-settled
 const twoPhase = {
   prepare: (args, scope) => {
     const next = run(args?.program, scope)
-    if (args?.how === 'prepared') return prepared(args.value, next)
-    return end(args?.how, args?.value, next, scope, args?.thenable)
+    if (args?.how === 'prepared') return prepared(realizeValue(args.value), next)
+    return end(args?.how, args?.value, next, scope)
   },
   work,
   done: (outcome, scope) => {
     const told = outcome.ok ? outcome.value : outcome.failure.error
-    const promised = (value) => value === thenable || value === callable
-    const value = promised(told?.value) ? told.value : [told?.value, promised(scope.args?.value)]
-    return end(told?.how, value, run(told?.program, scope), scope, told?.thenable)
+    const raw = told?.value
+    const special = (v) =>
+      v === '__thenable__' ||
+      v === '__callable__' ||
+      v === '__map__' ||
+      v === '__date__' ||
+      v === '__box__' ||
+      v === '__fn__' ||
+      v === '__cycle__'
+    const forwardingTarget = told?.how === 'forward' || told?.how === 'forward beside'
+    const value = forwardingTarget || special(raw) ? raw : [raw, special(scope.args?.value), show(scope.input)]
+    return end(told?.how, value, run(told?.program, scope), scope)
   },
 }
 const noPrepare = { work, done: twoPhase.done }
@@ -258,7 +372,6 @@ const setup = (scope) => run(scope.data.plan?.setup, scope)
 /** An exit does what its state's plan says, and gives the change the program carried, which is not looked at. */
 // holds: handler.exit-as-left
 // holds: handler.exit-changes-nothing
-// holds: handler.on-exit
 const exit = (scope) => run(scope.data.plan?.exit, scope)
 /**
  * What a reader is shown in flight, as text: its names sorted, which no kernel need keep in order, and under each
@@ -275,13 +388,6 @@ const flightShown = (value) =>
         }),
     ),
   )
-const invariant = (value) => {
-  if (value.data.inv === 'throw') throw new Error('the invariant was asked to throw')
-  // An invariant reads what is in flight as it reads the data
-  if (value.data.inv === 'shown') return flightShown(value)
-  return value.data.inv
-}
-
 // holds: handler.innermost-first
 // holds: handler.internal-is-inside-only
 // holds: path.leaves-then-enters
@@ -296,10 +402,9 @@ const invariant = (value) => {
 // holds: postpone.is-not-a-step
 // holds: postpone.handled-in-order
 // holds: postpone.ends-with-the-parent
-// holds: host.invariants-only-observe
 // holds: step.withdraws-what-it-ends
 const tree = define({
-  data: { n: 0, first: 'a', plan: null, inv: true, bad: false },
+  data: { n: 0, first: 'a', plan: null, bad: false },
   exit,
   initial: (data) => {
     late()
@@ -314,7 +419,6 @@ const tree = define({
   answers: { GET: answerer, SLOW: twoPhase },
   postpones: ['ROOTKEEP'],
   arms: { t1: { after: 5, expired }, t2: { whenArmed: 'ignore', expired } },
-  invariants: { inv: invariant },
   states: {
     a: {
       data: { ax: 1 },
@@ -334,7 +438,6 @@ const tree = define({
           answers: { GET: answerer, QUICK: noPrepare },
           arms: { t4: { after: 1, expired } },
           on: { KEEPME: on },
-          invariants: { low: (value) => (value.data.yy > 5 ? 'yy is over five' : true) },
         },
       },
     },
@@ -357,7 +460,7 @@ const tree = define({
 })
 
 const flat = define({
-  data: { n: 0, plan: null, inv: true, bad: false },
+  data: { n: 0, plan: null, bad: false },
   on: { GO: on, PING: on, TICK: on },
   answers: { GET: answerer, SLOW: twoPhase, QUICK: noPrepare },
   postpones: ['KEEPME'],
@@ -366,7 +469,6 @@ const flat = define({
   run: { args, work, progress },
   setup,
   exit,
-  invariants: { inv: invariant },
 })
 
 const writer = define({
@@ -398,22 +500,25 @@ const keysFor = (name) => (data) => {
   const keys = data.want?.[name]?.keys
   if (keys === 'throw') throw new Error('the each was asked to throw')
   // What could be awaited, and a list of keys that could be
-  if (keys === 'awaits') return thenable
-  if (keys === 'awaits a list') return Object.assign(['k1'], { [THEN]: () => {} })
+  if (keys === 'thenable') return thenable
+  if (keys === 'thenable list') return Object.assign(['k1'], { [THEN]: () => {} })
+  // Depends on `bad` (outside `from: ['want']`), so a reload after flipping `bad` reveals an unbegun key with nothing live
+  if (keys === 'whenBad') return data.bad ? ['k1'] : []
   return keys === undefined ? [] : keys
 }
 
 /** What a declaration is given: what `want` holds for it, under the key where there is one. */
-const given1 = (wanted, key) => {
+const given1 = (wanted, key, data) => {
   const args = key === undefined ? wanted : wanted?.[key]
   if (args === 'throw') throw new Error('the args were asked to throw')
   // Not one value, made here: a change that held it would not have been made
   if (args === 'reads') return reads(false)
-  if (args === 'awaits') return thenable
+  if (args === 'thenable') return thenable
+  if (args === 'whenBad') return data?.bad ? { n: data.n } : null
   return args
 }
-const argsFor = (name) => (data, key) => given1(data.want?.[name]?.args, key)
-const argsOne = (field, name) => (data) => given1(data[field]?.[name], undefined)
+const argsFor = (name) => (data, key) => given1(data.want?.[name]?.args, key, data)
+const argsOne = (field, name) => (data) => given1(data[field]?.[name], undefined, data)
 
 const timers = { t1: { after: 4, expired }, t2: { after: 2, whenArmed: 'ignore', expired } }
 
@@ -495,7 +600,7 @@ const host = define({
 const callArgs = (input, data, key) => {
   late()
   if (input === 'throw') throw new Error('the args were asked to throw')
-  if (input === 'awaits') return thenable
+  if (input === 'thenable') return thenable
   return { input, key, n: data.n, sees: Object.keys(data).join(',') }
 }
 
@@ -512,7 +617,7 @@ const callArgs = (input, data, key) => {
 // holds: reconcile.loads-poll
 // holds: step.withdraws-what-it-ends
 const caller = define({
-  data: { n: 0, plan: null, want: null, bad: false, inv: true },
+  data: { n: 0, plan: null, want: null, bad: false },
   initial: 'idle',
   setup,
   on: { GO: on, PING: on },
@@ -543,7 +648,6 @@ const caller = define({
     },
     sub: { from: ['want'], args: argsOne('want', 'sub'), work, done, every: { ms: 3, first: 'after' } },
   },
-  invariants: { inv: invariant },
   states: {
     // Two states that share the name of a call and of a timer, each declared alike
     idle: {
@@ -577,7 +681,7 @@ define(again)
 // A declaration that is no enumerable key of its definition is none: nothing answers by it
 // holds: data.own-keys-only
 const hidden = define(
-  Object.defineProperty({ data: { n: 0, plan: null, inv: true, bad: false }, on: { GO: on } }, 'answers', {
+  Object.defineProperty({ data: { n: 0, plan: null, bad: false }, on: { GO: on } }, 'answers', {
     value: { GET: answerer },
     enumerable: false,
   }),
@@ -624,8 +728,6 @@ const broken = [
     { arms: { t1: { expired, after: -1 } } },
     { arms: { t1: { expired, after: Number.POSITIVE_INFINITY } } },
     { arms: { t1: { expired, whenArmed: 'never' } } },
-    { invariants: { inv: 5 } },
-    { invariants: [] },
     { run: { work, progress: 1 } },
     { write: { work, done, progress: 'no' } },
     { initial: 'a', states: { a: { initial: 'b', states: { b: { internal: [] } } } } },
@@ -706,7 +808,7 @@ const broken = [
 ]
 
 // What a change may name on each definition: the paths it has, and the fields declared on the way to each
-const ROOT = ['n', 'plan', 'inv', 'bad']
+const ROOT = ['n', 'plan', 'bad']
 const SHAPES = new Map([
   [
     tree,
@@ -773,11 +875,11 @@ for (const [state, shape] of [
   [
     caller,
     {
-      fields: [...WANTS, 'inv', 'iw'],
+      fields: [...WANTS, 'iw'],
       paths: [
-        ['idle', [...WANTS, 'inv']],
-        ['busy', [...WANTS, 'inv', 'iw']],
-        ['busy', [...WANTS, 'inv', 'iw']],
+        ['idle', WANTS],
+        ['busy', [...WANTS, 'iw']],
+        ['busy', [...WANTS, 'iw']],
       ],
       declares: ['rows', 'rows', 'sub', 'inner'],
       calls: ['one', 'one', 'one', 'again', 'again', 'each', 'each', 'most', 'most', 'many', 'many', 'side', 'side'],
@@ -823,22 +925,21 @@ const ASKERS = ['q1', 'q2', 'q3']
 const TYPES = ['GO', 'GO', 'GO', 'PING', 'PING', 'TICK', 'KEEPME', 'ROOTKEEP', 'WHAT', 'toString']
 const NAMES = ['GET', 'GET', 'SLOW', 'SLOW', 'QUICK', 'KEEPME', 'WHAT', 'constructor']
 const PATHS = ['a', 'a.x', 'a.y', 'b', 'c', 'c.w', 'c.v', 'idle', 'busy', 'after', 'nope', 'a.nope', '']
-const FIELDS = ['n', 'first', 'plan', 'inv', 'bad', 'ax', 'yy', 'must', 'zzz']
+const FIELDS = ['n', 'first', 'plan', 'bad', 'ax', 'yy', 'must', 'zzz']
 const TIMERS = ['t1', 't1', 't1', 't2', 't2', 't3', 't4', 'nope']
 // The keys a timer or a call is named with: mostly none, and now and then what is no key
 const NAMED_KEYS = [undefined, undefined, undefined, 'k1', 'k1', 'k2', 'k3', 5]
 const CALLS = ['one', 'each', 'many', 'side', 'nope']
 // What a call is given: values, what its args throws for or gives that could be awaited, and what is not one value
-const INPUTS = [undefined, 1, 'two', { three: 3 }, [1], 'throw', 'awaits', 'reads']
+const INPUTS = [undefined, 1, 'two', { three: 3 }, [1], 'throw', 'thenable', 'reads']
 const WAITS = [undefined, undefined, 3, 3, 0, 7, -1, Number.NaN, Number.POSITIVE_INFINITY]
 const HOWS = [undefined, undefined, 'answered', 'declined', 'refusal', 'overriding', 'prepared', 'prepared', 'thenable']
-// How an answer may wait for work: as one function, with what follows it, and as another's answer
-// holds: answer.awaits
+// How an answer may forward to another, alone or beside a change
 // holds: answer.forward
 // holds: answer.forward-progress
-const AWAITS = ['awaits', 'awaits', 'awaits then', 'awaits bare', 'awaits failed', 'forward', 'forward']
+const FORWARDING = ['forward', 'forward', 'forward beside']
 // The work every forward launches, by which a launch is known to be one
-const FORWARD = forwarding('s', 'GET', undefined).work
+const FORWARD = FORWARD_WORK
 // Whom an answer is forwarded to: a state, one under it, a peer, a root, and by its place what is neither
 // holds: handle.root-is-a-root
 const FORWARDS = [
@@ -889,7 +990,6 @@ const LATE = [
   'call',
   'cancel',
   'read',
-  'onExit',
   'forward',
 ]
 // What a handler that was not synchronous would return
@@ -902,9 +1002,11 @@ const callable = Object.assign(() => {}, { [THEN]: (resolve) => resolve(1) })
 // A key that is no text, and values a kernel neither reads nor freezes. Nothing here changes them
 const SYM = Symbol('under a symbol')
 class Box {}
-const OPAQUE = [new Map([['k', 1]]), new Date(0), new Box()]
+const OPAQUE = [new Map([['k', 1]]), new Date(0), new Box(), new Set([1]), new Uint8Array([1]), () => 1]
 /** The values made that are not one value. A kernel takes none, and leaves each as it was: none is ever frozen. */
 let unsound = []
+/** Counts of plainness/liar spoiling shapes drawn across the random differential run. */
+const drawnCounts = { nonPlain: 0, lieProto: 0, lieOwnKeys: 0, lieDesc: 0 }
 /** A plain value that reads a key through a getter, at its top or below it: not one value, and taken nowhere. */
 const reads = (deep) => {
   const top = Object.defineProperty({ first: 1 }, 'second', { get: () => 2, enumerable: !deep })
@@ -914,7 +1016,7 @@ const reads = (deep) => {
 }
 /**
  * A value made to lie: it says a key is a field the first time it is looked at, and reads it through a getter
- * after. Once frozen it can no longer say so, which is when a kernel finds it, so it is left partly frozen.
+ * after. Only the initial data descriptor may reach a kernel.
  */
 const liar = () => {
   let looks = 0
@@ -924,6 +1026,64 @@ const liar = () => {
     getOwnPropertyDescriptor: (held, key) =>
       key === 'second' && looks++ === 0 ? told : Reflect.getOwnPropertyDescriptor(held, key),
   })
+}
+/** A Proxy over a Map that lies about its prototype before freezing, or once before freezing. */
+const lieProto = () => new Proxy(new Map(), { getPrototypeOf: () => Object.prototype })
+const lieProtoOnce = () => {
+  let lied = false
+  return new Proxy(new Map(), {
+    getPrototypeOf: (target) => {
+      if (!lied) {
+        lied = true
+        return Object.prototype
+      }
+      return Reflect.getPrototypeOf(target)
+    },
+  })
+}
+/** A Proxy that hides a non-plain key on its first ownKeys trap and reveals it on the second. */
+const lieOwnKeysOnce = () => {
+  let lied = false
+  return new Proxy(
+    { ok: 1, hidden: new Map([['k', 1]]) },
+    {
+      ownKeys: (target) => {
+        if (!lied) {
+          lied = true
+          return ['ok']
+        }
+        return Reflect.ownKeys(target)
+      },
+    },
+  )
+}
+/** Draws a non-plain or cyclic spoiling factory from `rng` so each kernel gets its own fresh instance tracked in `unsound`. */
+const drawNonPlainFactory = (rng) => {
+  const roll = rng.next()
+  if (roll < 0.25) {
+    return () => {
+      const cyc = makeCycle()
+      unsound.push(cyc)
+      return cyc
+    }
+  }
+  const kind = rng.below(OPAQUE.length + 3)
+  const wrapIt = rng.chance(0.5)
+  const makeInner = () => {
+    if (kind < OPAQUE.length) return OPAQUE[kind]
+    if (kind === OPAQUE.length) return new WeakMap()
+    if (kind === OPAQUE.length + 1) return new Error('x')
+    return Promise.resolve(1)
+  }
+  return () => {
+    const inner = makeInner()
+    if (wrapIt) {
+      const wrap = { bad: [inner] }
+      unsound.push(wrap)
+      return wrap
+    }
+    return inner
+  }
 }
 /** What is not one value, made where it is used: `how` is whether it lies, or else how deep its getter is. */
 const unsoundOf = (how) => (how === 'lies' ? liar() : reads(how))
@@ -938,12 +1098,13 @@ const drawArgs = (rng) => {
   if (roll < 0.5) return { n: rng.below(2) }
   if (roll < 0.62) return {}
   if (roll < 0.78) return rng.pick([null, false, undefined])
-  if (roll < 0.84) return { n: 1, want: { sub: { n: rng.below(2) }, grand: rng.chance(0.6) ? {} : null, me: {} } }
-  if (roll < 0.88) return { n: { deep: [rng.below(2)] } }
-  if (roll < 0.92) return { zzz: 1 }
+  if (roll < 0.81) return 'whenBad'
+  if (roll < 0.85) return { n: 1, want: { sub: { n: rng.below(2) }, grand: rng.chance(0.6) ? {} : null, me: {} } }
+  if (roll < 0.89) return { n: { deep: [rng.below(2)] } }
+  if (roll < 0.93) return { zzz: 1 }
   // A list, and a table that holds what the list does under the same keys: they are not the same
   if (roll < 0.97) return rng.pick([[1], { 0: 1, length: 1 }])
-  return rng.pick([7, 'text', [1], 'throw', 'reads', 'awaits', { n: given }])
+  return rng.pick([7, 'text', [1], 'throw', 'reads', 'thenable', { n: given }])
 }
 
 /** The keys a declaration is asked under, and what it is given under each. */
@@ -965,10 +1126,12 @@ const drawKeyed = (rng) => {
           ['k1', 'k/2'],
           ['k/2', 'k%2F2', '%', '/'],
           ['/', '/'],
-          'awaits',
-          'awaits a list',
+          'thenable',
+          'thenable list',
         ])
-      : KEYS.filter(() => rng.chance(0.5)).sort(() => rng.next() - 0.5)
+      : roll < 0.14
+        ? 'whenBad'
+        : KEYS.filter(() => rng.chance(0.5)).sort(() => rng.next() - 0.5)
   if (rng.chance(0.05)) return { keys, args: rng.pick(['throw', undefined, null, 7]) }
   const args = {}
   for (const key of KEYS) args[key] = drawArgs(rng)
@@ -989,7 +1152,6 @@ const drawWant = (rng) => {
 const drawValue = (rng, field, depth, shape) => {
   if (field === 'want' || field === 'iw') return drawWant(rng)
   if (field === 'first') return rng.pick(['a', 'a', 'b', 'c', 'c', 'nope', 7])
-  if (field === 'inv') return rng.pick([true, true, true, true, false, 'said no', 'throw', 'shown'])
   if (field === 'bad') return rng.chance(0.2)
   if (field === 'plan') {
     if (rng.chance(0.2)) return null
@@ -999,20 +1161,31 @@ const drawValue = (rng, field, depth, shape) => {
   if (rng.chance(0.03)) return given
   if (rng.chance(0.1)) return Object.freeze({ deep: [rng.below(3)] })
   if (rng.chance(0.04)) return { [SYM]: { deep: [rng.below(3)] } }
-  if (rng.chance(0.03)) return rng.pick(OPAQUE)
+  if (rng.chance(0.03)) return Object.assign(Object.create(null), { bare: rng.below(3) })
   return rng.pick([0, 1, 7, 9, 'text', { deep: [rng.below(3)] }])
 }
 
 /** A change: mostly one the definition at hand could take, now and then one no definition could. */
 // holds: handler.returns-a-change
 // holds: data.frozen
+// holds: data.plain-values
 const drawNext = (rng, depth, shape) => {
   const roll = rng.next()
   if (roll < 0.3) return undefined
-  if (roll < 0.33) {
-    const odd = [7, null, [1], { nope: 1 }, { at: 3 }, { data: 4 }, thenable, { at: 'a', data: [] }, plan(1)]
-    const data = [{ data: null }, { data: new Map([['n', 1]]) }, { data: thenable }, { data: unlisted() }]
-    return rng.pick([...odd, ...data, callable, { at: 'a', data: unlisted() }, { data: { n: plan(null) } }])
+  if (roll < 0.34) {
+    const odd = [7, null, [1], { nope: 1 }, { at: 3 }, { data: 4 }, '__thenable__', { at: 'a', data: [] }, plan(1)]
+    const data = [
+      { data: null },
+      '__data_map__',
+      '__data_thenable__',
+      '__nonplain_map__',
+      '__nonplain_date__',
+      '__nonplain_box__',
+      '__nonplain_fn__',
+      '__nonplain_cycle__',
+      { data: unlisted() },
+    ]
+    return rng.pick([...odd, ...data, '__callable__', { at: 'a', data: unlisted() }, { data: { n: plan(null) } }])
   }
   const next = {}
   const wild = shape === undefined || rng.chance(0.12)
@@ -1089,7 +1262,7 @@ const drawReloads = (rng) => {
     ['reload', 'rows', key],
   ]
   const rows = drawKeyed(rng)
-  if (typeof rows.args === 'object' && rows.args !== null) rows.args[key] = rng.pick(['throw', 'awaits', { n: 1 }])
+  if (typeof rows.args === 'object' && rows.args !== null) rows.args[key] = rng.pick(['throw', 'thenable', { n: 1 }])
   return { ops: rng.chance(0.7) ? ops : ops.reverse(), next: { data: { want: { rows } } }, bag: { n: 0 } }
 }
 
@@ -1102,6 +1275,10 @@ const drawReloads = (rng) => {
 function drawProgram(rng, depth, shape) {
   if (depth <= 0 || rng.chance(0.15)) return undefined
   if (shape?.wants === true && rng.chance(0.02)) return drawReloads(rng)
+  // Flip a field outside `from: ['want']` and reload `rows` so `again` can reveal an unbegun key while ending nothing live
+  if (shape?.wants === true && rng.chance(0.03)) {
+    return { ops: [['reload', 'rows', undefined]], next: { data: { bad: true } }, bag: { n: 0 } }
+  }
   const ops = []
   for (let count = rng.below(4); count > 0; count--) {
     // A state that declares calls mostly calls them, cancels them and sets its timers for each key
@@ -1109,10 +1286,9 @@ function drawProgram(rng, depth, shape) {
       ops.push(drawCalling(rng, shape))
       continue
     }
-    // A read of what runs, or what is to run as the state is left
-    if (rng.chance(0.08)) {
-      if (rng.chance(0.6)) ops.push(['read', rng.pick(READS)])
-      else ops.push(['onExit', rng.chance(0.08) ? 'none' : drawProgram(rng, depth - 1, shape)])
+    // A read of what runs
+    if (rng.chance(0.05)) {
+      ops.push(['read', rng.pick(READS)])
       continue
     }
     const roll = rng.next()
@@ -1164,13 +1340,12 @@ function drawProgram(rng, depth, shape) {
 const drawTold = (rng, shape) => {
   const told = {
     program: drawProgram(rng, 2, shape),
-    how: rng.chance(0.2) ? rng.pick(AWAITS) : rng.pick(HOWS),
-    value: rng.chance(0.06)
-      ? rng.pick([thenable, callable])
+    how: rng.chance(0.2) ? rng.pick(FORWARDING) : rng.pick(HOWS),
+    value: rng.chance(0.08)
+      ? rng.pick(['__thenable__', '__callable__', '__map__', '__date__', '__box__', '__fn__', '__cycle__'])
       : rng.pick([1, 'two', { three: 3 }, plan('b'), plan(null)]),
-    thenable,
   }
-  if (told.how === 'forward') told.value = rng.pick(FORWARDS)
+  if (told.how === 'forward' || told.how === 'forward beside') told.value = rng.pick(FORWARDS)
   return told
 }
 
@@ -1344,7 +1519,10 @@ const drawInput = (rng, flight, index) => {
  * Puts a value that is not one value somewhere in what an input carries: at its top where `top`, or under it. No
  * handler is to see such an input: an event, an ask or a start is not taken, and work that ended with one failed.
  */
-const spoil = (input, top, bad) => {
+const spoil = (input, top, bad, onOrigin = false) => {
+  if (onOrigin && (input.kind === 'event' || input.kind === 'ask')) {
+    return { ...input, origin: top ? bad : { nested: bad } }
+  }
   if (input.kind === 'event' || input.kind === 'reported') {
     if (input.event === null || typeof input.event !== 'object') return input
     return { ...input, event: { ...input.event, held: bad } }
@@ -1540,18 +1718,20 @@ const note = (flight, outputs) => {
 }
 
 /** An input as text, for a failure to name. A definition is not written out: one may start its own kind. */
-const show = (input) =>
-  JSON.stringify(input, (key, value) =>
-    key === 'state'
-      ? '[definition]'
-      : typeof value === 'function'
-        ? '[function]'
-        : typeof value === 'symbol'
-          ? String(value)
-          : typeof value === 'bigint'
-            ? `${value}n`
-            : value,
-  )
+const show = (input) => {
+  const seen = new Set()
+  return JSON.stringify(input, (key, value) => {
+    if (key === 'state') return '[definition]'
+    if (typeof value === 'function') return '[function]'
+    if (typeof value === 'symbol') return String(value)
+    if (typeof value === 'bigint') return `${value}n`
+    if (typeof value === 'object' && value !== null) {
+      if (seen.has(value)) return '[cycle]'
+      seen.add(value)
+    }
+    return value
+  })
+}
 
 /** Counts what the sequences reached, for `STATS=1`: each kind of output, each handler by how it ended. */
 const tally = (seen, outputs, began) => {
@@ -1584,8 +1764,8 @@ const tally = (seen, outputs, began) => {
       count(`${output.kind}, gave up ${Math.min(output.gaveUp.length, 3)}`)
     if (output.kind === 'answer' && output.outcome.ok && show(output.outcome.value)?.includes(`"${THEN}"`))
       count('answer ok, with a field named then')
-    // What an answer awaits, and an answer forwarded, by the work each launches
-    if (output.kind === 'launch' && ['AWAIT', 'FORWARD'].includes(output.fn.name)) count(`launch ${output.fn.name}`)
+    // An answer forwarded, by the work it launches
+    if (output.kind === 'launch' && output.fn === FORWARD) count('launch FORWARD')
     if (output.kind === 'launch' && show(output.input)?.includes(`"${THEN}"`)) count('launch, with a field named then')
     if (output.kind === 'defect')
       count(
@@ -1641,6 +1821,7 @@ const sequence = (seed, seen) => {
   const every = 2 + rng.below(6)
   const sides = [reference, core].map((kernel) => ({
     kernel,
+    history: new History(kernel),
     config: kernel.create(setup),
     rows: store(),
     calls: 0,
@@ -1675,22 +1856,45 @@ const sequence = (seed, seen) => {
     unsound = []
     const odd = rng.next()
     const top = rng.chance(0.5)
-    // A value made to lie is used up by the first look at it, so each kernel is handed one of its own
-    const lies = odd >= 0.02 && odd < 0.028 ? () => spoil(drawn, top, liar()) : undefined
-    const input =
-      odd < 0.02
-        ? spoil(drawn, top, reads(rng.chance(0.5)))
-        : lies !== undefined
-          ? lies()
-          : odd < 0.038
-            ? unreadable(rng, drawn)
-            : odd < 0.06
-              ? malformed(rng, drawn)
-              : drawn
-    const where = `seed ${seed}, input ${index}: ${show(input)}`
+    // A value made to lie is used up by the first look at it, so each kernel is handed one of its own;
+    // non-liar spoiled values (`reads` / `drawNonPlainFactory`) also build fresh copies per kernel so `unsound`
+    // checks the exact objects passed to `ours.step` and `theirs.step`, not discarded pre-copy originals.
+    let lies
+    let fresh
+    let input = drawn
+    if (odd < 0.012) {
+      const deep = rng.chance(0.5)
+      const onOrigin = rng.chance(0.25)
+      fresh = () => spoil(copy(drawn), top, reads(deep), onOrigin)
+    } else if (odd < 0.016) {
+      const onOrigin = rng.chance(0.25)
+      drawnCounts.lieDesc += 1
+      lies = () => spoil(copy(drawn), top, liar(), onOrigin)
+    } else if (odd < 0.02) {
+      const onOrigin = rng.chance(0.25)
+      const makeLieProto = rng.chance(0.5) ? lieProto : lieProtoOnce
+      drawnCounts.lieProto += 1
+      lies = () => spoil(copy(drawn), top, makeLieProto(), onOrigin)
+    } else if (odd < 0.024) {
+      const onOrigin = rng.chance(0.25)
+      drawnCounts.lieOwnKeys += 1
+      lies = () => spoil(copy(drawn), top, lieOwnKeysOnce(), onOrigin)
+    } else if (odd < 0.036) {
+      const makeNonPlain = drawNonPlainFactory(rng)
+      const onOrigin = rng.chance(0.25)
+      drawnCounts.nonPlain += 1
+      fresh = () => spoil(copy(drawn), top, makeNonPlain(), onOrigin)
+    } else if (odd < 0.044) {
+      input = unreadable(rng, drawn)
+    } else if (odd < 0.06) {
+      input = malformed(rng, drawn)
+    }
     // holds: step.input-frozen
-    // One copy for each kernel and one for a step taken again, all made before either kernel freezes its own
-    const [forOurs, forTheirs, forAgain] = [0, 1, 2].map(() => lies?.() ?? copy(input))
+    // One copy for each kernel and one for the unchanged control and replay.
+    const [forOurs, forTheirs, forAgain] = [0, 1, 2].map(() => lies?.() ?? fresh?.() ?? copy(input))
+    // Format from `drawn` when `lies`/`fresh` is active so no Proxy trap or getter on `forOurs` is touched before `step`.
+    const where = `seed ${seed}, input ${index}: ${show(lies === undefined && fresh === undefined ? input : drawn)}`
+    const replayThisStep = rng.chance(0.12)
     const [ours, theirs] = [
       [sides[1], forOurs],
       [sides[0], forTheirs],
@@ -1701,9 +1905,10 @@ const sequence = (seed, seen) => {
       const before = side.config
       const [calls, kept] = [side.calls, side.stashed]
       try {
-        const stepped = untouched(() => side.kernel.step(before, given, unitOf(side, mode, every)))
+        const checkpoint = replayThisStep && side.kernel === core ? side.history.fork() : undefined
+        const stepped = untouched(() => execute(side.history, side.kernel, before, given, unitOf(side, mode, every)))
         side.config = stepped.config
-        return { ...stepped, before, calls, kept, made }
+        return { ...stepped, before, checkpoint, calls, kept, made }
       } catch (error) {
         return { threw: String(error) }
       } finally {
@@ -1727,7 +1932,15 @@ const sequence = (seed, seen) => {
     const same = (one, other, what) => deepStrictEqual(frozenness(one), frozenness(other), `${what}: ${where}`)
     same(ours.outputs, theirs.outputs, 'what the outputs hold is not as frozen')
     same(states[0], states[1], 'the states are not as frozen')
-    if (lies === undefined) same(forOurs, forTheirs, 'what each was handed is not left as frozen')
+    // The third copy is untouched. Compare each side with it so a regression shared by both still fails.
+    if (lies === undefined) {
+      const expected = frozenness(forAgain)
+      deepStrictEqual(frozenness(forOurs), expected, `core froze a source: ${where}`)
+      deepStrictEqual(frozenness(forTheirs), expected, `reference froze a source: ${where}`)
+    }
+    for (const value of [...ours.made, ...theirs.made]) {
+      ok(!Object.isFrozen(value) && !Object.isFrozen(value.made), `a handler's fresh value was frozen: ${where}`)
+    }
     same(ours.made, theirs.made, 'what handlers made is not as frozen')
     for (const ref of [...REFS, ...UNDER.map(([at]) => at)]) {
       const [one, other] = [core.read(ours.config, ref), reference.read(theirs.config, ref)]
@@ -1746,11 +1959,11 @@ const sequence = (seed, seen) => {
 
     // holds: publish.coherent
     // The configuration a step was given is as it was: the same input on it gives the same again
-    if (rng.chance(0.12)) {
+    if (replayThisStep) {
       const replay = { rows: store(), calls: ours.calls }
       rows = replay.rows
       stashed = ours.kept
-      const again = core.step(ours.before, forAgain, unitOf(replay, mode, every))
+      const again = execute(ours.checkpoint, core, ours.before, forAgain, unitOf(replay, mode, every))
       deepStrictEqual(again.outputs, ours.outputs, `a configuration was written to: ${where}`)
       deepStrictEqual(
         core.snapshot(again.config),
@@ -1759,6 +1972,9 @@ const sequence = (seed, seen) => {
       )
     }
 
+    // holds: step.no-runtime-functions
+    if (seed < FIRST + 25) assertNoRuntimeFunctions(where, sides[0].config, sides[1].config)
+
     note(flight, theirs.outputs)
     if (theirs.outputs.some((output) => output.kind === 'log')) steps++
     if (seen !== undefined) tally(seen, theirs.outputs, drawn.kind)
@@ -1766,11 +1982,61 @@ const sequence = (seed, seen) => {
   return steps
 }
 
-test(`the kernel and the reference agree over ${SEQUENCES} sequences drawn from a seed`, () => {
+const functionsIn = (root) => {
+  const fns = new Set()
+  const seen = new Set()
+  const walk = (value) => {
+    if (typeof value === 'function') {
+      fns.add(value)
+      return
+    }
+    if (typeof value !== 'object' || value === null || seen.has(value)) return
+    seen.add(value)
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item)
+      return
+    }
+    if (value instanceof Map) {
+      for (const [k, v] of value) {
+        walk(k)
+        walk(v)
+      }
+      return
+    }
+    if (value instanceof Set) {
+      for (const item of value) walk(item)
+      return
+    }
+    for (const key of Reflect.ownKeys(value)) walk(value[key])
+  }
+  walk(root)
+  return fns
+}
+let declaredFns
+const assertNoRuntimeFunctions = (where, refConfig, coreConfig) => {
+  if (declaredFns === undefined) {
+    declaredFns = new Set()
+    for (const def of [...DEFS, ...CALLERS]) for (const fn of functionsIn(def)) declaredFns.add(fn)
+  }
+  for (const [label, config] of [
+    ['reference', refConfig],
+    ['core', coreConfig],
+  ]) {
+    const extra = [...functionsIn(config)].filter((fn) => !declaredFns.has(fn))
+    deepStrictEqual(extra.length, 0, `${label}: runtime-created function stored in configuration (${where})`)
+  }
+}
+
+test(`the kernel and the reference agree over ${SEQUENCES} sequences drawn from a seed`, async () => {
   ok(SEQUENCES >= 1)
   let steps = 0
   const seen = process.env.STATS === undefined ? undefined : new Map()
-  for (let seed = FIRST; seed < FIRST + SEQUENCES; seed++) steps += sequence(seed, seen)
+  for (let seed = FIRST; seed < FIRST + SEQUENCES; seed++) {
+    steps += sequence(seed, seen)
+    // The engine keeps every dereferenced weak target alive until the turn ends. Let it release
+    // completed systems between batches of seeds. Each individual sequence stays synchronous.
+    if ((seed - FIRST + 1) % 50 === 0) await new Promise((resolve) => setImmediate(resolve))
+  }
   if (seen !== undefined)
     console.log(
       [...seen]
@@ -1780,6 +2046,11 @@ test(`the kernel and the reference agree over ${SEQUENCES} sequences drawn from 
     )
   // A sequence that takes no step compares nothing: most inputs here must be steps
   ok(steps > SEQUENCES * (LENGTH / 3), `only ${steps} steps were taken in ${SEQUENCES * LENGTH} inputs`)
+  // Non-plain values and call-counting liars for every trap must actually be drawn across the sequences
+  ok(drawnCounts.nonPlain > 0, `expected non-plain draws > 0, got ${drawnCounts.nonPlain}`)
+  ok(drawnCounts.lieProto > 0, `expected getPrototypeOf liar draws > 0, got ${drawnCounts.lieProto}`)
+  ok(drawnCounts.lieOwnKeys > 0, `expected ownKeys liar draws > 0, got ${drawnCounts.lieOwnKeys}`)
+  ok(drawnCounts.lieDesc > 0, `expected getOwnPropertyDescriptor liar draws > 0, got ${drawnCounts.lieDesc}`)
 })
 
 // ---- Sequences written by hand, for what a seed rarely draws ----
@@ -1789,13 +2060,17 @@ test(`the kernel and the reference agree over ${SEQUENCES} sequences drawn from 
  * be the same and as frozen. An input may be a function of the reference's outputs so far. Gives the reference's.
  */
 const both = (name, inputs, setup) => {
-  const sides = [reference, core].map((kernel) => ({ kernel, config: kernel.create(setup) }))
+  const sides = [reference, core].map((kernel) => ({
+    kernel,
+    history: new History(kernel),
+    config: kernel.create(setup),
+  }))
   const all = []
   for (const [index, given] of inputs.entries()) {
     const input = { at: index, ...(typeof given === 'function' ? given(all) : given) }
     const where = `${name}, input ${index}: ${show(input)}`
     const [theirs, ours] = sides.map((side) => {
-      const stepped = untouched(() => side.kernel.step(side.config, copy(input)))
+      const stepped = untouched(() => execute(side.history, side.kernel, side.config, copy(input)))
       side.config = stepped.config
       return stepped.outputs
     })
@@ -2058,4 +2333,1324 @@ test('a limit that is no count is refused by both, in the same words', () => {
   }
   // Some of these are counts and some are not: a list that refused none, or all, would compare nothing
   ok(refused > 8 && refused < 4 * odd.length - 8, `${refused} were refused`)
+})
+
+// holds: answer.done-optional
+test('a two-phase answer with no done behaves identically on reference and core', () => {
+  const noDone = define({
+    initial: 'live',
+    on: { LEAVE: () => ({ at: 'gone' }) },
+    states: {
+      live: {
+        answers: {
+          GET: { work },
+          PREPPED: { prepare: (args) => ({ wrapped: args }), work },
+        },
+      },
+      gone: {},
+    },
+  })
+  const bad = define({ answers: { BAD: { work, done: 123 } } })
+  const [, , okStep, , failStep, , leftStep, badStart] = both('two-phase answer with optional done', [
+    { kind: 'start', ref: 's', state: noDone },
+    { kind: 'ask', to: 's', name: 'GET', args: { x: 1 }, from: 'a1' },
+    (all) => ({ kind: 'settled', work: launched(all[1]), outcome: { ok: true, value: 99 } }),
+    { kind: 'ask', to: 's', name: 'PREPPED', args: { y: 2 }, from: 'a2' },
+    (all) => ({ kind: 'settled', work: launched(all[3]), outcome: { ok: false, failure: { message: 'nope' } } }),
+    { kind: 'ask', to: 's', name: 'GET', args: {}, from: 'a3' },
+    { kind: 'event', to: 's', event: { type: 'LEAVE' } },
+    { kind: 'start', ref: 'bad', state: bad },
+  ])
+  deepStrictEqual(kinds(okStep, 'answer')[0]?.outcome, { ok: true, value: 99 })
+  deepStrictEqual(kinds(failStep, 'answer')[0]?.outcome.failure?.kind, 'failed')
+  deepStrictEqual(kinds(leftStep, 'answer')[0]?.outcome.failure?.kind, 'abandoned')
+  ok(kinds(badStart, 'defect').length > 0)
+})
+
+// holds: data.plain-values
+test('reference and core refuse every non-plain kind and cycle identically with the same path, and keep shared plain values and null-prototype objects', () => {
+  let bad = null
+  const plain = define({
+    data: { v: null },
+    on: {
+      SET: (event) => ({ data: { v: event.v } }),
+      CHANGE: () => ({ data: { v: { deep: [0, bad] } } }),
+    },
+    answers: {
+      ECHO: (args) => args,
+      MAKE: () => ({ out: bad }),
+    },
+  })
+  const shared = { x: 1 }
+  const bare = Object.assign(Object.create(null), { k: 2 })
+  const badValues = [
+    ...OPAQUE,
+    new WeakMap(),
+    new WeakSet(),
+    /re/,
+    new ArrayBuffer(4),
+    new Error('err'),
+    Promise.resolve(1),
+    makeCycle(),
+  ]
+  const inputs = [
+    { kind: 'start', ref: 's', state: plain },
+    { kind: 'event', to: 's', event: { type: 'SET', v: { a: shared, b: shared } } },
+    { kind: 'event', to: 's', event: { type: 'SET', v: bare } },
+  ]
+  for (const [i, value] of badValues.entries()) {
+    inputs.push({ kind: 'event', to: 's', event: { type: 'SET', v: { nested: [value] } } })
+    inputs.push({ kind: 'ask', to: 's', name: 'ECHO', from: `a-${i}`, args: { nested: value } })
+    inputs.push(() => {
+      bad = value
+      return { kind: 'event', to: 's', event: { type: 'CHANGE' } }
+    })
+    inputs.push(() => {
+      bad = value
+      return { kind: 'ask', to: 's', name: 'MAKE', from: `m-${i}`, args: {} }
+    })
+  }
+  const results = both('plain values and cycles', inputs)
+  for (let idx = 3; idx < results.length; idx++) {
+    ok(kinds(results[idx], 'defect').length === 1, `input ${idx} produced one defect on both kernels`)
+  }
+
+  // holds: data.checked-once
+  // Lying Proxies across all 3 traps (getPrototypeOf, ownKeys, getOwnPropertyDescriptor) get identical verdicts in reference and core at every entry point
+  for (const [label, makeProxy] of [
+    ['always-lies prototype Proxy', lieProto],
+    ['lies-once prototype Proxy', lieProtoOnce],
+    ['lies-once ownKeys Proxy', lieOwnKeysOnce],
+    ['lies-once getOwnPropertyDescriptor Proxy', liar],
+  ]) {
+    let makeForHandler = makeProxy
+    const proxyDef = define({
+      data: { n: 0, kept: null },
+      on: {
+        SET: (event) => ({ data: { kept: event.value, n: 1 } }),
+        CHANGE: () => ({ data: { kept: makeForHandler(), n: 2 } }),
+        RAISE: (_event, { raise }) => {
+          raise({ type: 'SIDE', bad: makeForHandler() })
+          return { data: { n: 3 } }
+        },
+        SIDE: () => ({ data: { n: 4 } }),
+      },
+      answers: {
+        ECHO: (args) => args,
+        ANS: () => ({ bad: makeForHandler() }),
+        WORK: { work: () => 1, done: () => 1 },
+      },
+      run: {
+        work: () => 1,
+        progress: (u) => ({ data: { kept: u } }),
+        done: (outcome) => ({ data: { kept: outcome.ok ? outcome.value : outcome.failure } }),
+      },
+    })
+    const sides = [reference, core].map((kernel) => ({ kernel, history: new History(kernel), config: kernel.create() }))
+    let at = 0
+    const stepBoth = (tag, makeInput) => {
+      at += 1
+      const [theirs, ours] = sides.map((side) => {
+        const stepped = untouched(() => execute(side.history, side.kernel, side.config, { at, ...makeInput() }))
+        side.config = stepped.config
+        return stepped
+      })
+      deepStrictEqual(ours.outputs, theirs.outputs, `${label} / ${tag}: outputs differ`)
+      deepStrictEqual(
+        core.snapshot(ours.config),
+        reference.snapshot(theirs.config),
+        `${label} / ${tag}: snapshots differ`,
+      )
+      return ours.outputs
+    }
+    const started = stepBoth('start', () => ({ kind: 'start', ref: 's', state: proxyDef }))
+    const runWork = launched(started)
+    const cases = [
+      ['event', () => ({ kind: 'event', to: 's', event: { type: 'SET', value: makeProxy() } })],
+      ['change', () => ({ kind: 'event', to: 's', event: { type: 'CHANGE' } })],
+      ['given', () => ({ kind: 'start', ref: 'g', state: proxyDef, given: { kept: makeProxy() } })],
+      ['ask args', () => ({ kind: 'ask', to: 's', name: 'ECHO', from: 'a1', args: { v: makeProxy() } })],
+      ['answer', () => ({ kind: 'ask', to: 's', name: 'ANS', from: 'a2', args: {} })],
+      ['origin', () => ({ kind: 'event', to: 's', event: { type: 'SIDE' }, origin: { v: makeProxy() } })],
+      ['progress', () => ({ kind: 'progress', work: runWork, updates: [makeProxy()] })],
+      ['raise', () => ({ kind: 'event', to: 's', event: { type: 'RAISE' } })],
+    ]
+    const expected = makeProxy === liar ? { first: 1, second: 1 } : makeProxy === lieOwnKeysOnce ? { ok: 1 } : {}
+    for (const [tag, makeInput] of cases) {
+      const out = stepBoth(tag, makeInput)
+      deepStrictEqual(kinds(out, 'defect'), [], `${label} / ${tag}: take the observed plain fields`)
+      if (tag === 'event' || tag === 'change' || tag === 'progress')
+        deepStrictEqual(core.read(sides[1].config, 's').data.kept, expected)
+    }
+    const w1 = launched(stepBoth('launch w1', () => ({ kind: 'ask', to: 's', name: 'WORK', from: 'w1', args: {} })))
+    const w1Out = stepBoth('work result', () => ({
+      kind: 'settled',
+      work: w1,
+      outcome: { ok: true, value: makeProxy() },
+    }))
+    deepStrictEqual(kinds(w1Out, 'defect'), [], label)
+    const w2 = launched(stepBoth('launch w2', () => ({ kind: 'ask', to: 's', name: 'WORK', from: 'w2', args: {} })))
+    const w2Out = stepBoth('work error', () => ({
+      kind: 'settled',
+      work: w2,
+      outcome: { ok: false, failure: { kind: 'failed', message: 'err', error: makeProxy() } },
+    }))
+    deepStrictEqual(kinds(w2Out, 'defect'), [], label)
+    deepStrictEqual(core.read(sides[1].config, 's')?.data.n, 4, `${label}: the raised SIDE ran`)
+  }
+})
+
+// holds: step.named-run
+test('named-run event, ask, postponement, invalid runs, and kernel.run match across reference and core', () => {
+  const childDef = define({
+    data: { n: 0, tag: '' },
+    initial: 'a',
+    states: {
+      a: {
+        postpones: ['KEEP'],
+        on: { MOVE: () => ({ at: 'b' }) },
+      },
+      b: {
+        on: { KEEP: (_event, { data }) => ({ data: { n: data.n + 10 } }) },
+      },
+    },
+    on: { INC: (_event, { data }) => ({ data: { n: data.n + 1 } }) },
+    answers: { GET: (_args, { data }) => data.n },
+  })
+  const parentDef = define({
+    data: { tag: 'one' },
+    starts: {
+      kid: {
+        from: ['tag'],
+        args: (data) => ({ tag: data.tag }),
+        state: childDef,
+      },
+    },
+    on: { RETAG: (event) => ({ data: { tag: event.tag } }) },
+  })
+
+  const sides = [reference, core].map((kernel) => ({ kernel, history: new History(kernel), config: kernel.create() }))
+  let at = 0
+  const stepBoth = (label, input) => {
+    at += 1
+    const [theirs, ours] = sides.map((side) => {
+      const stepped = untouched(() => execute(side.history, side.kernel, side.config, { at, ...input }))
+      side.config = stepped.config
+      return stepped
+    })
+    deepStrictEqual(ours.outputs, theirs.outputs, `${label}: outputs differ`)
+    deepStrictEqual(core.snapshot(ours.config), reference.snapshot(theirs.config), `${label}: snapshots differ`)
+    for (const ref of ['s', 'p', 'p/kid', 'missing']) {
+      deepStrictEqual(
+        core.run(ours.config, ref),
+        reference.run(theirs.config, ref),
+        `${label}: kernel.run(${ref}) differs`,
+      )
+    }
+    return ours.outputs
+  }
+
+  deepStrictEqual(core.run(sides[1].config, 's'), undefined)
+  deepStrictEqual(reference.run(sides[0].config, 's'), undefined)
+
+  stepBoth('start s', { kind: 'start', ref: 's', state: childDef })
+  const run1 = core.run(sides[1].config, 's')
+  ok(typeof run1 === 'number' && run1 > 0)
+
+  // Postpone with run1, move within run1 -> handled; matching event & ask taken
+  stepBoth('postpone KEEP run1', { kind: 'event', to: 's', event: { type: 'KEEP' }, run: run1 })
+  stepBoth('move s', { kind: 'event', to: 's', event: { type: 'MOVE' }, run: run1 })
+  deepStrictEqual(core.read(sides[1].config, 's')?.data.n, 10)
+  stepBoth('inc run1 after move', { kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+  stepBoth('ask run1 after move', { kind: 'ask', to: 's', name: 'GET', args: {}, from: 'q1', run: run1 })
+  deepStrictEqual(core.read(sides[1].config, 's')?.data.n, 11)
+
+  // Stop s: naming run1 emits ended-run trace / unavailable, never "nothing runs there"
+  stepBoth('stop s', { kind: 'stop', ref: 's' })
+  deepStrictEqual(core.run(sides[1].config, 's'), undefined)
+  stepBoth('event run1 while stopped', { kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+  stepBoth('ask run1 while stopped', { kind: 'ask', to: 's', name: 'GET', args: {}, from: 'q2', run: run1 })
+
+  // Restart s: run2 differs; run1 ignored; by-place hits run2; invalid runs ignored with no defect
+  stepBoth('restart s', { kind: 'start', ref: 's', state: childDef })
+  const run2 = core.run(sides[1].config, 's')
+  ok(typeof run2 === 'number' && run2 !== run1)
+  stepBoth('stale run1 event', { kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+  stepBoth('stale run1 ask', { kind: 'ask', to: 's', name: 'GET', args: {}, from: 'q3', run: run1 })
+  stepBoth('by-place event', { kind: 'event', to: 's', event: { type: 'INC' } })
+  stepBoth('by-place ask', { kind: 'ask', to: 's', name: 'GET', args: {}, from: 'q4' })
+
+  const hostile = {
+    [Symbol.toPrimitive]() {
+      throw new Error('must not coerce')
+    },
+  }
+  const badRuns = [Number.NaN, -1, '1', null, {}, Symbol('r'), hostile]
+  for (let i = 0; i < badRuns.length; i++) {
+    stepBoth(`bad run event #${i}`, { kind: 'event', to: 's', event: { type: 'INC' }, run: badRuns[i] })
+    stepBoth(`bad run ask #${i}`, { kind: 'ask', to: 's', name: 'GET', args: {}, from: `qb-${i}`, run: badRuns[i] })
+  }
+  deepStrictEqual(core.read(sides[1].config, 's')?.data.n, 1)
+
+  // Child restart with new args gets a new run
+  stepBoth('start parent', { kind: 'start', ref: 'p', state: parentDef })
+  const kid1 = core.run(sides[1].config, 'p/kid')
+  ok(typeof kid1 === 'number' && kid1 > 0)
+  stepBoth('retag parent', { kind: 'event', to: 'p', event: { type: 'RETAG', tag: 'two' } })
+  const kid2 = core.run(sides[1].config, 'p/kid')
+  ok(typeof kid2 === 'number' && kid2 !== kid1)
+  stepBoth('stale kid1 event', { kind: 'event', to: 'p/kid', event: { type: 'INC' }, run: kid1 })
+  stepBoth('fresh kid2 event', { kind: 'event', to: 'p/kid', event: { type: 'INC' }, run: kid2 })
+  deepStrictEqual(core.read(sides[1].config, 'p/kid')?.data.n, 1)
+})
+
+// holds: data.plain-values
+test('C-1: definition with Proxy data throwing on Nth ownKeys (N=1..12) agrees across reference and core', () => {
+  for (let N = 1; N <= 12; N++) {
+    const makeDef = () => {
+      let calls = 0
+      const data = new Proxy(
+        { n: 0 },
+        {
+          ownKeys(t) {
+            calls += 1
+            if (calls >= N) throw new Error('TRAP')
+            return Reflect.ownKeys(t)
+          },
+        },
+      )
+      return define({
+        data,
+        on: { PING: (_e, { data: d }) => ({ data: { n: d.n + 1 } }) },
+      })
+    }
+    const defs = []
+    const errs = []
+    for (let i = 0; i < 2; i++) {
+      try {
+        defs.push(makeDef())
+        errs.push(undefined)
+      } catch (err) {
+        defs.push(undefined)
+        errs.push(err)
+      }
+    }
+    deepStrictEqual(
+      errs.map((e) => (e === undefined ? undefined : [e.constructor.name, e.message])),
+      [
+        errs[0] === undefined ? undefined : ['TypeError', errs[0].message],
+        errs[0] === undefined ? undefined : ['TypeError', errs[0].message],
+      ],
+      `C-1 N=${N}: both define calls match and throw TypeError if refused`,
+    )
+    deepStrictEqual(!!errs[0], N === 1)
+    if (errs[0] !== undefined) continue
+
+    const sides = [reference, core].map((kernel) => ({ kernel, history: new History(kernel), config: kernel.create() }))
+    const startRes = sides.map((side, idx) => {
+      const s = untouched(() =>
+        execute(side.history, side.kernel, side.config, { at: 1, kind: 'start', ref: 's', state: defs[idx] }),
+      )
+      side.config = s.config
+      return s
+    })
+    deepStrictEqual(startRes[1].outputs, startRes[0].outputs, `C-1 N=${N}: start outputs match`)
+    deepStrictEqual(
+      core.snapshot(sides[1].config),
+      reference.snapshot(sides[0].config),
+      `C-1 N=${N}: start snapshots match`,
+    )
+
+    const pingRes = sides.map((side) => {
+      const s = untouched(() =>
+        execute(side.history, side.kernel, side.config, { at: 2, kind: 'event', to: 's', event: { type: 'PING' } }),
+      )
+      side.config = s.config
+      return s
+    })
+    deepStrictEqual(kinds(pingRes[1].outputs, 'defect'), [])
+    deepStrictEqual(pingRes[1].outputs, pingRes[0].outputs, `C-1 N=${N}: PING outputs match`)
+    deepStrictEqual(
+      core.snapshot(sides[1].config),
+      reference.snapshot(sides[0].config),
+      `C-1 N=${N}: PING snapshots match`,
+    )
+  }
+})
+
+// A source trap can only detect another read of the source. Observe comparisons of the frozen
+// copies themselves by tagging their arguments. Both kernels call Object.is for each pair.
+const tag = Symbol('argument under comparison')
+const probe = (key = 'one') =>
+  new Proxy(
+    { a: 1, [tag]: key },
+    {
+      get(target, field, receiver) {
+        if (field === 'a') throw new Error('read the source after capture')
+        return Reflect.get(target, field, receiver)
+      },
+    },
+  )
+
+const observeComparisons = (run) => {
+  const compared = []
+  const is = Object.is
+  Object.is = (left, right) => {
+    if (
+      left !== right &&
+      left &&
+      typeof left === 'object' &&
+      right &&
+      typeof right === 'object' &&
+      Object.hasOwn(left, tag) &&
+      Object.hasOwn(right, tag) &&
+      Object.isFrozen(left) &&
+      Object.isFrozen(right)
+    )
+      compared.push(left[tag])
+    return is(left, right)
+  }
+  try {
+    return { step: run(), compared }
+  } finally {
+    Object.is = is
+  }
+}
+
+// Give each side independent argument factories. Require the expected comparisons on each side
+// as well as agreement on every output, including handler functions, and the resulting snapshots.
+const compareSteps = (label, make) => {
+  const sides = [reference, core].map((kernel) => ({
+    kernel,
+    config: kernel.create(),
+    history: new History(kernel),
+    states: make(),
+  }))
+  let at = 0
+  return (type, expected, ref = 's', defects = 0) => {
+    at++
+    const where = `C-2 ${label} / ${ref} ${type}`
+    const [theirs, ours] = sides.map((side, index) => {
+      const { kernel, history, config, states } = side
+      const input =
+        type === 'start'
+          ? { kind: 'start', ref, at, state: states[ref] }
+          : { kind: 'event', to: ref, event: { type }, at }
+      const { step, compared } = observeComparisons(() => untouched(() => execute(history, kernel, config, input)))
+      side.config = step.config
+      deepStrictEqual(compared, expected, `${where}: ${index === 0 ? 'reference' : 'core'} compared other keys`)
+      deepStrictEqual(kinds(step.outputs, 'defect').length, defects, `${where}: defects`)
+      return step
+    })
+    deepStrictEqual(ours.outputs, theirs.outputs, `${where}: outputs differ`)
+    deepStrictEqual(core.snapshot(ours.config), reference.snapshot(theirs.config), `${where}: snapshots differ`)
+    return ours.outputs
+  }
+}
+
+// holds: data.plain-values
+test('C-2: loads, follows, and starts do not re-compare args on steps where no from field changed', () => {
+  const work = () => 1
+  const done = () => {}
+  const updated = () => {}
+  const load = { from: ['k'], args: () => probe(), work, done }
+  const keyed = { ...load, each: () => ['a', 'b'], args: (_, key) => probe(key) }
+  const bump = (_e, { data }) => ({ data: { k: data.k + 1 } })
+  const ping = (_e, { data }) => ({ data: { ping: data.ping + 1 } })
+  const same = (_e, { data }) => ({ data: { k: data.k } })
+  for (const kind of ['loads', 'follows', 'starts']) {
+    const child = define({ data: { a: 0 } })
+    const step = compareSteps(kind, () => ({
+      s: define({
+        data: { k: 0, ping: 0 },
+        on: { K: bump, PING: ping },
+        ...(kind === 'loads'
+          ? { loads: { l: load } }
+          : kind === 'follows'
+            ? { follows: { f: { from: ['k'], feature: 'feat', view: 'v', args: () => probe(), updated } } }
+            : { starts: { c: { from: ['k'], args: () => probe(), state: child } } }),
+      }),
+    }))
+    step('start', [])
+    step('K', ['one'])
+    step('PING', [])
+    step('K', ['one'])
+  }
+
+  // A reload whose argument evaluation throws still marks the declaration dirty. Only the
+  // evaluation throws. The already captured arguments remain safe to compare.
+  {
+    let fail = false
+    const step = compareSteps('reload throws', () => ({
+      s: define({
+        data: { k: 0 },
+        on: { K: bump, REL: (_e, { reload }) => void reload('l') },
+        loads: {
+          l: {
+            ...load,
+            args: () => {
+              if (fail) throw new Error('BOOM')
+              return probe()
+            },
+          },
+        },
+      }),
+    }))
+    step('start', [])
+    step('K', ['one'])
+    fail = true
+    const out = step('REL', ['one'], 's', 1)
+    ok(kinds(out, 'defect')[0].message.includes('BOOM'))
+  }
+
+  // Reload leaves the new key b unbegun. A second reload ending another live load causes
+  // another begin phase right away. Otherwise the next step must do the deferred comparison.
+  for (const alsoEndLive of [false, true]) {
+    const step = compareSteps('deferred comparison, also end live ' + alsoEndLive, () => {
+      let calls = 0
+      return {
+        s: define({
+          data: { k: 0, ping: 0 },
+          initial: 'x',
+          on: { PING: ping },
+          ...(alsoEndLive ? { loads: { l2: { ...load, args: () => ({ v: 1 }) } } } : {}),
+          states: {
+            x: {
+              on: {
+                GO: (_e, { raise }) => {
+                  raise({ type: 'RELOAD' })
+                  return { at: 'y' }
+                },
+              },
+            },
+            y: {
+              internal: {
+                RELOAD: (_e, { reload }) => {
+                  reload('l1')
+                  if (alsoEndLive) reload('l2')
+                },
+              },
+              loads: { l1: { ...keyed, each: () => (++calls === 1 ? ['a'] : ['a', 'b']) } },
+            },
+          },
+        }),
+      }
+    })
+    step('start', [])
+    step('GO', alsoEndLive ? ['a', 'a'] : ['a'])
+    step('PING', alsoEndLive ? [] : ['a'])
+  }
+
+  // E-7: pure-data reload during reconcile that ends nothing live and leaves an unbegun wanted key
+  for (const [label, loads] of [
+    [
+      'keyed each',
+      {
+        rows: {
+          from: ['a'],
+          each: ({ b }) => (b === 0 ? [] : ['k1']),
+          args: ({ a, b }, key) => ({ a, b, key }),
+          work: () => 1,
+          done: () => {},
+        },
+      },
+    ],
+    [
+      'single load',
+      {
+        rows: {
+          from: ['a'],
+          args: ({ a, b }) => (b === 0 ? null : { a, b }),
+          work: () => 1,
+          done: () => {},
+        },
+      },
+    ],
+  ]) {
+    const def = define({
+      data: { a: 0, b: 0 },
+      on: {
+        REVEAL: (_e, { reload }) => {
+          reload('rows')
+          return { data: { b: 1 } }
+        },
+        PING: () => {},
+      },
+      loads,
+    })
+    const step = compareSteps(label, () => ({ s: def }))
+    const startOut = step('start', [])
+    deepStrictEqual(kinds(startOut, 'launch').length, 0, `E-7 (${label}): nothing launched when b === 0`)
+    const revealOut = step('REVEAL', [])
+    deepStrictEqual(
+      kinds(revealOut, 'launch').length,
+      0,
+      `E-7 (${label}): reload in again ends nothing live, deferring launch to next step`,
+    )
+    const pingOut = step('PING', [])
+    deepStrictEqual(
+      kinds(pingOut, 'launch').length,
+      1,
+      `E-7 (${label}): next step launches the unbegun key preserved by deferredDirty`,
+    )
+  }
+
+  // A reload of one key leaves its clean sibling alone. Changing k gives a positive control for both keys.
+  {
+    const step = compareSteps('per-key reload', () => ({
+      s: define({
+        data: { k: 0 },
+        on: { K: bump, REL_A: (_e, { reload }) => void reload('l', 'a') },
+        loads: { l: keyed },
+      }),
+    }))
+    step('start', [])
+    step('K', ['a', 'b'])
+    step('REL_A', [])
+  }
+
+  // Writing a kept declaration's from field to its existing value still marks it dirty,
+  // both when moving to a sibling and when staying in place.
+  for (const move of [false, true]) {
+    const step = compareSteps('same-value write, move ' + move, () => ({
+      s: define({
+        data: { k: 0 },
+        loads: { l: load },
+        ...(move
+          ? {
+              initial: 'a',
+              states: { a: { on: { K: bump, SAME: (e, s) => ({ ...same(e, s), at: 'b' }) } }, b: {} },
+            }
+          : { on: { K: bump, SAME: same } }),
+      }),
+    }))
+    step('start', [])
+    step('K', ['one'])
+    step('SAME', ['one'])
+  }
+
+  // Concurrency one keeps a and b waiting. Repeating reload for another key must keep both.
+  // A reload of one key after a from change must still compare all the keys.
+  for (const mode of ['TWO_REL', 'FROM_AND_REL']) {
+    const step = compareSteps(mode, () => ({
+      s: define({
+        data: { k: 0 },
+        on: {
+          BUMP: bump,
+          TWO_REL: (_e, { reload }) => {
+            reload('l', 'a')
+            reload('l', 'b')
+          },
+          FROM_AND_REL: (_e, { reload }) => {
+            reload('l', 'a')
+            return { data: { k: 2 } }
+          },
+        },
+        loads: { l: { ...keyed, concurrency: 1, each: () => ['run', 'a', 'b'] } },
+      }),
+    }))
+    step('start', [])
+    step('BUMP', ['run', 'a', 'b'])
+    step(mode, mode === 'TWO_REL' ? ['a', 'b'] : ['run', 'a', 'b'])
+  }
+
+  // Marking the same field dirty on another state cannot dirty b's declarations.
+  {
+    const step = compareSteps('sibling', () => ({
+      a: define({ data: { k: 0 }, on: { K: bump } }),
+      b: define({ data: { k: 0 }, on: { K: bump }, loads: { l: load } }),
+    }))
+    step('start', [], 'a')
+    step('start', [], 'b')
+    step('K', ['one'], 'b')
+    step('K', [], 'a')
+  }
+
+  // R11 Finding 1 (kills dropping `dirty: true` on evaluate's success path at reference/index.ts:2848):
+  // double-reload('l') in one step where child.setup queues RELOAD_AGAIN after l re-begins with live.id > w.since
+  {
+    const step = compareSteps('double reload', () => {
+      let version = 1
+      const child = define({
+        data: { k: 0 },
+        setup: ({ data, tell }) => {
+          if (data.k === 1) tell('p', { type: 'RELOAD_AGAIN' })
+        },
+      })
+      const parent = define({
+        data: { k: 0 },
+        on: {
+          GO: (_e, { reload }) => {
+            reload('l')
+            return { data: { k: 1 } }
+          },
+          RELOAD_AGAIN: (_e, { reload }) => {
+            version = 2
+            reload('l')
+          },
+        },
+        loads: {
+          l: {
+            args: () => ({ v: version }),
+            work,
+            done,
+          },
+        },
+        starts: {
+          c: {
+            from: ['k'],
+            args: (d) => ({ k: d.k }),
+            state: child,
+          },
+        },
+      })
+      return { p: parent }
+    })
+    step('start', [], 'p')
+    const goOut = step('GO', [], 'p')
+    const launches = kinds(goOut, 'launch').map((o) => o.input)
+    deepStrictEqual(launches, [{ v: 1 }, { v: 2 }], 'C-2 double-reload evaluate dirty: both kernels launch v:1 and v:2')
+  }
+})
+
+// holds: data.plain-values
+test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never throw out of step and agree across kernels', () => {
+  const sharedPing = (_e, { data }) => ({ data: { n: data.n + 1 } })
+  const sharedWork = () => 1
+  const sharedDone = () => {}
+  const sharedExpired = () => {}
+  const builders = [
+    [
+      'states ownKeys',
+      (N) => {
+        let calls = 0
+        const states = new Proxy(
+          { a: { data: { n: 0 }, on: { PING: sharedPing } } },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`STATES_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({ initial: 'a', states })
+      },
+    ],
+    [
+      'arms ownKeys',
+      (N) => {
+        let calls = 0
+        const arms = new Proxy(
+          { t: { after: 10, expired: sharedExpired } },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`ARMS_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({ data: { n: 0 }, arms, on: { PING: sharedPing } })
+      },
+    ],
+    [
+      'calls ownKeys',
+      (N) => {
+        let calls = 0
+        const callsTbl = new Proxy(
+          { c: { kind: 'single', work: sharedWork, done: sharedDone } },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`CALLS_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({ data: { n: 0 }, calls: callsTbl, on: { PING: sharedPing } })
+      },
+    ],
+    [
+      'loads ownKeys',
+      (N) => {
+        let calls = 0
+        const loads = new Proxy(
+          { l: { work: sharedWork, done: sharedDone } },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`LOADS_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({ data: { n: 0 }, loads, on: { PING: sharedPing } })
+      },
+    ],
+    [
+      'def get(states)',
+      (N) => {
+        let calls = 0
+        const raw = new Proxy(
+          { initial: 'a', states: { a: { data: { n: 0 }, on: { PING: sharedPing } } } },
+          {
+            get(t, k, r) {
+              if (k === 'states' && ++calls >= N) throw new Error(`DEF_GET_${N}`)
+              return Reflect.get(t, k, r)
+            },
+          },
+        )
+        return define(raw)
+      },
+    ],
+    [
+      'loads.l.every get(ms/first)',
+      (N) => {
+        let calls = 0
+        const every = new Proxy(
+          { ms: 100, first: 'after' },
+          {
+            get(t, k, r) {
+              if ((k === 'ms' || k === 'first') && ++calls >= N) throw new Error(`EVERY_GET_${N}`)
+              return Reflect.get(t, k, r)
+            },
+          },
+        )
+        return define({
+          data: { n: 0 },
+          loads: { l: { every, work: sharedWork, done: sharedDone } },
+          on: { PING: sharedPing },
+        })
+      },
+    ],
+    [
+      'loads.l.every ownKeys',
+      (N) => {
+        let calls = 0
+        const every = new Proxy(
+          { ms: 100, first: 'after' },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`EVERY_KEYS_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({
+          data: { n: 0 },
+          loads: { l: { every, work: sharedWork, done: sharedDone } },
+          on: { PING: sharedPing },
+        })
+      },
+    ],
+    [
+      'on ownKeys',
+      (N) => {
+        let calls = 0
+        const on = new Proxy(
+          { PING: sharedPing },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`ON_KEYS_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({ data: { n: 0 }, on })
+      },
+    ],
+    [
+      'internal ownKeys',
+      (N) => {
+        let calls = 0
+        const internal = new Proxy(
+          { IN: sharedPing },
+          {
+            ownKeys(t) {
+              if (++calls >= N) throw new Error(`INT_KEYS_${N}`)
+              return Reflect.ownKeys(t)
+            },
+          },
+        )
+        return define({ data: { n: 0 }, on: { PING: sharedPing }, internal })
+      },
+    ],
+    [
+      'postpones get(0)',
+      (N) => {
+        let calls = 0
+        const postpones = new Proxy(['EV'], {
+          get(t, k, r) {
+            if (k === '0' && ++calls >= N) throw new Error(`POST_GET_${N}`)
+            return Reflect.get(t, k, r)
+          },
+        })
+        return define({ data: { n: 0 }, postpones, on: { PING: sharedPing } })
+      },
+    ],
+  ]
+
+  for (const [label, makeDef] of builders) {
+    for (let N = 1; N <= 15; N++) {
+      const defs = []
+      const errs = []
+      for (let i = 0; i < 2; i++) {
+        try {
+          defs.push(makeDef(N))
+          errs.push(undefined)
+        } catch (err) {
+          defs.push(undefined)
+          errs.push(err)
+        }
+      }
+      if (errs[0] !== undefined) {
+        ok(errs[0] instanceof TypeError, `C-1 ${label} N=${N}: define threw TypeError`)
+        deepStrictEqual(errs[1]?.message, errs[0].message)
+        continue
+      }
+      const sides = [reference, core].map((kernel) => ({
+        kernel,
+        history: new History(kernel),
+        config: kernel.create(),
+      }))
+      const startRes = sides.map((side, idx) => {
+        const s = untouched(() =>
+          execute(side.history, side.kernel, side.config, { at: 1, kind: 'start', ref: 's', state: defs[idx] }),
+        )
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(startRes[1].outputs, startRes[0].outputs, `C-1 ${label} N=${N}: start outputs differ`)
+      deepStrictEqual(
+        core.snapshot(sides[1].config),
+        reference.snapshot(sides[0].config),
+        `C-1 ${label} N=${N}: start snapshots differ`,
+      )
+      ok(typeof reference.size(sides[0].config) === 'number', `C-1 ${label} N=${N}: reference.size did not throw`)
+      ok(typeof core.size(sides[1].config) === 'number', `C-1 ${label} N=${N}: core.size did not throw`)
+      const pingRes = sides.map((side) => {
+        const s = untouched(() =>
+          execute(side.history, side.kernel, side.config, { at: 2, kind: 'event', to: 's', event: { type: 'PING' } }),
+        )
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(pingRes[1].outputs, pingRes[0].outputs, `C-1 ${label} N=${N}: PING outputs differ`)
+    }
+  }
+
+  // R3 Finding 1 + R4 Finding 3: late-throwing Proxies on postpones, loads.l.from, starts.c.state, and all copyDef tables
+  {
+    const sharedRaiseIn = (_e, { raise }) => void raise({ type: 'IN' })
+    const sharedMoveB = () => ({ at: 'b' })
+    const sharedAnswer = () => 42
+    const sharedAcquire = () => 1
+    const sharedRelease = () => {}
+    const sharedUpdated = () => {}
+    const lateCases = [
+      [
+        'postpones',
+        () => {
+          let armed = false
+          const postpones = new Proxy(['PING'], {
+            get(t, k, r) {
+              if (armed && (k === '0' || k === 'length' || k === Symbol.iterator)) throw new Error('POST_LATE')
+              return Reflect.get(t, k, r)
+            },
+          })
+          return {
+            def: define({ data: { n: 0 }, postpones, on: { PING: sharedPing } }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'loads.l.from',
+        () => {
+          let armed = false
+          const from = new Proxy(['n'], {
+            get(t, k, r) {
+              if (armed && (k === '0' || k === 'length' || k === Symbol.iterator)) throw new Error('FROM_LATE')
+              return Reflect.get(t, k, r)
+            },
+          })
+          return {
+            def: define({
+              data: { n: 0 },
+              on: { PING: sharedPing },
+              loads: { l: { from, args: (d) => ({ n: d.n }), work: sharedWork, done: sharedDone } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'starts.c.state',
+        () => {
+          let armed = false
+          const child = define(
+            new Proxy(
+              { data: { x: 0 }, on: { PING: sharedPing } },
+              {
+                ownKeys(t) {
+                  if (armed) throw new Error('CHILD_LATE')
+                  return Reflect.ownKeys(t)
+                },
+                get(t, k, r) {
+                  if (armed && k === 'data') throw new Error('CHILD_LATE_GET')
+                  return Reflect.get(t, k, r)
+                },
+              },
+            ),
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              on: { PING: sharedPing },
+              starts: {
+                c: {
+                  from: ['n'],
+                  args: (d) => (d.n > 0 ? {} : undefined),
+                  state: child,
+                },
+              },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'on',
+        () => {
+          let armed = false
+          const on = new Proxy(
+            { PING: sharedPing },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('ON_LATE')
+                return Reflect.get(t, k, r)
+              },
+              getOwnPropertyDescriptor(t, k) {
+                if (armed) throw new Error('ON_LATE_DESC')
+                return Reflect.getOwnPropertyDescriptor(t, k)
+              },
+            },
+          )
+          return {
+            def: define({ data: { n: 0 }, on }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'internal',
+        () => {
+          let armed = false
+          const internal = new Proxy(
+            { IN: sharedPing },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('INTERNAL_LATE')
+                return Reflect.get(t, k, r)
+              },
+              getOwnPropertyDescriptor(t, k) {
+                if (armed) throw new Error('INTERNAL_LATE_DESC')
+                return Reflect.getOwnPropertyDescriptor(t, k)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              on: { PING: sharedRaiseIn },
+              internal,
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'write',
+        () => {
+          let armed = false
+          const write = new Proxy(
+            { work: sharedWork, done: sharedDone },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('WRITE_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { write } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'run',
+        () => {
+          let armed = false
+          const runTbl = new Proxy(
+            { work: sharedWork, done: sharedDone },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('RUN_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { run: runTbl } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'answers',
+        () => {
+          let armed = false
+          const answers = new Proxy(
+            { Q: sharedAnswer },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('ANSWERS_LATE')
+                return Reflect.get(t, k, r)
+              },
+              getOwnPropertyDescriptor(t, k) {
+                if (armed) throw new Error('ANSWERS_LATE_DESC')
+                return Reflect.getOwnPropertyDescriptor(t, k)
+              },
+            },
+          )
+          return {
+            def: define({ data: { n: 0 }, on: { PING: sharedPing }, answers }),
+            arm: () => {
+              armed = true
+            },
+            askAfter: true,
+          }
+        },
+      ],
+      [
+        'holds',
+        () => {
+          let armed = false
+          const holds = new Proxy(
+            { h: { acquire: sharedAcquire, release: sharedRelease } },
+            {
+              ownKeys(t) {
+                if (armed) throw new Error('HOLDS_LATE')
+                return Reflect.ownKeys(t)
+              },
+              get(t, k, r) {
+                if (armed) throw new Error('HOLDS_LATE_GET')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { holds } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'follows',
+        () => {
+          let armed = false
+          const follows = new Proxy(
+            { f: { feature: 'feat', view: 'v', updated: sharedUpdated } },
+            {
+              ownKeys(t) {
+                if (armed) throw new Error('FOLLOWS_LATE')
+                return Reflect.ownKeys(t)
+              },
+              get(t, k, r) {
+                if (armed) throw new Error('FOLLOWS_LATE_GET')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { follows } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'holds.h inner entry',
+        () => {
+          let armed = false
+          const hEntry = new Proxy(
+            { acquire: sharedAcquire, release: sharedRelease },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('HOLD_INNER_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { holds: { h: hEntry } } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'follows.f inner entry',
+        () => {
+          let armed = false
+          const fEntry = new Proxy(
+            { feature: 'feat', view: 'v', updated: sharedUpdated },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('FOLLOW_INNER_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({
+              data: { n: 0 },
+              initial: 'a',
+              states: { a: { on: { PING: sharedMoveB } }, b: { follows: { f: fEntry } } },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'starts.c.state.data inner',
+        () => {
+          let armed = false
+          const childData = new Proxy(
+            { x: 0 },
+            {
+              ownKeys(t) {
+                if (armed) throw new Error('CHILD_DATA_LATE_KEYS')
+                return Reflect.ownKeys(t)
+              },
+              get(t, k, r) {
+                if (armed) throw new Error('CHILD_DATA_LATE_GET')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          const child = define({ data: childData, on: { PING: sharedPing } })
+          return {
+            def: define({
+              data: { n: 0 },
+              on: { PING: sharedPing },
+              starts: {
+                c: {
+                  from: ['n'],
+                  args: (d) => (d.n > 0 ? {} : undefined),
+                  state: child,
+                },
+              },
+            }),
+            arm: () => {
+              armed = true
+            },
+          }
+        },
+      ],
+      [
+        'answers.Q TwoPhase inner entry',
+        () => {
+          let armed = false
+          const tp = new Proxy(
+            { work: sharedWork, done: sharedDone },
+            {
+              get(t, k, r) {
+                if (armed) throw new Error('ANS_TWOPHASE_LATE')
+                return Reflect.get(t, k, r)
+              },
+            },
+          )
+          return {
+            def: define({ data: { n: 0 }, on: { PING: sharedPing }, answers: { Q: tp } }),
+            arm: () => {
+              armed = true
+            },
+            askAfter: true,
+          }
+        },
+      ],
+    ]
+    for (const [label, make] of lateCases) {
+      const pairs = [make(), make()]
+      const sides = [reference, core].map((kernel) => ({
+        kernel,
+        history: new History(kernel),
+        config: kernel.create(),
+      }))
+      const s1 = sides.map((side, idx) => {
+        const s = untouched(() =>
+          execute(side.history, side.kernel, side.config, { at: 1, kind: 'start', ref: 's', state: pairs[idx].def }),
+        )
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(s1[1].outputs, s1[0].outputs, `C-1 late ${label}: start outputs differ`)
+      for (const p of pairs) p.arm()
+      const s2 = sides.map((side) => {
+        const input = pairs[0].askAfter
+          ? { at: 2, kind: 'ask', to: 's', name: 'Q', from: 'q-1', args: {} }
+          : { at: 2, kind: 'event', to: 's', event: { type: 'PING' } }
+        const s = untouched(() => execute(side.history, side.kernel, side.config, input))
+        side.config = s.config
+        return s
+      })
+      deepStrictEqual(s2[1].outputs, s2[0].outputs, `C-1 late ${label}: step 2 outputs differ`)
+      deepStrictEqual(
+        core.snapshot(sides[1].config),
+        reference.snapshot(sides[0].config),
+        `C-1 late ${label}: step 2 snapshots differ`,
+      )
+      ok(typeof reference.size(sides[0].config) === 'number', `C-1 late ${label}: reference.size did not throw`)
+      ok(typeof core.size(sides[1].config) === 'number', `C-1 late ${label}: core.size did not throw`)
+    }
+  }
 })

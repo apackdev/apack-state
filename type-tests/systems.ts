@@ -2,8 +2,21 @@
 // `@ts-expect-error` that fails the build if it compiles. Nothing here runs.
 import { given } from '../contract/index.ts'
 import { type Each, state } from '../door/index.ts'
-import { address, system, windowFrame, type ChildOf, type Port, type Shape, type System } from '../package/index.ts'
-import { connect, fromEvents, waitFor } from '../package/testing.ts'
+import {
+  address,
+  system,
+  windowFrame,
+  type ChildOf,
+  type Handle,
+  type Port,
+  type Shape,
+  type Store,
+  type System,
+} from '../package/index.ts'
+import type * as PkgRoot from '../package/index.ts'
+import type * as PkgVue from '../package/vue.ts'
+import type * as PkgTesting from '../package/testing.ts'
+import { checkStore, connect, defectGuard, fromEvents, waitFor } from '../package/testing.ts'
 
 type App = {
   here: {}
@@ -266,4 +279,192 @@ export const noCommitHook = [
   system({ onDefect: () => {} }),
   // @ts-expect-error a system takes no hook to run after a step commits
   system({ afterTransact() {} }),
+]
+
+// holds: package.called-unbound
+export const loudDefects = [
+  defectGuard(),
+  defectGuard({ expects: (defect) => defect.message.includes('expected') }),
+  defectGuard({
+    // @ts-expect-error `expects` is called unbound
+    expects(this: Bound) {
+      return this.n > 0
+    },
+  }),
+  fromEvents({
+    ...runs,
+    state: kid,
+    events: { INC: () => ({ type: 'INC' }) },
+    expects: (defect) => defect.ref === 'under test',
+  }),
+  fromEvents({
+    ...runs,
+    state: kid,
+    events: { INC: () => ({ type: 'INC' }) },
+    // @ts-expect-error `expects` is called unbound
+    expects(this: Bound) {
+      return this.n > 0
+    },
+  }),
+]
+
+declare const someStore: Store
+const harness = {
+  store: someStore,
+  put: () => {},
+  get: () => undefined,
+  sync: () => {},
+  drain: () => {},
+  crash: () => 0,
+  crashBetweenHandlers: () => {},
+  loseTail: () => {},
+  close: () => {},
+}
+function needsReceiver(this: Bound) {
+  void this.n
+}
+function readsReceiver(this: Bound) {
+  return this.n
+}
+
+// holds: package.called-unbound
+export const storeChecksUnbound = [
+  checkStore({ create: () => harness }),
+  checkStore({
+    // @ts-expect-error `create` is called unbound
+    create(this: Bound) {
+      void this.n
+      return harness
+    },
+  }),
+  // @ts-expect-error `put` is called unbound
+  checkStore({ create: () => ({ ...harness, put: needsReceiver }) }),
+  // @ts-expect-error `get` is called unbound
+  checkStore({ create: () => ({ ...harness, get: readsReceiver }) }),
+  // @ts-expect-error `sync` is called unbound
+  checkStore({ create: () => ({ ...harness, sync: needsReceiver }) }),
+  // @ts-expect-error `drain` is called unbound
+  checkStore({ create: () => ({ ...harness, drain: needsReceiver }) }),
+  // @ts-expect-error `crash` is called unbound
+  checkStore({ create: () => ({ ...harness, crash: readsReceiver }) }),
+  // @ts-expect-error `crashBetweenHandlers` is called unbound
+  checkStore({ create: () => ({ ...harness, crashBetweenHandlers: needsReceiver }) }),
+  // @ts-expect-error `loseTail` is called unbound
+  checkStore({ create: () => ({ ...harness, loseTail: needsReceiver }) }),
+  // @ts-expect-error `close` is called unbound
+  checkStore({ create: () => ({ ...harness, close: needsReceiver }) }),
+]
+
+type Exact<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never
+type SystemKeys =
+  | 'start'
+  | 'startFor'
+  | 'child'
+  | 'at'
+  | 'stop'
+  | 'drain'
+  | 'send'
+  | 'ask'
+  | 'read'
+  | 'snapshot'
+  | 'subscribe'
+  | 'port'
+  | 'attach'
+  | 'peer'
+  | 'idle'
+  | 'settled'
+  | 'close'
+  | 'closed'
+  | 'onClose'
+
+// Nothing a program imports names a run: System, Handle, and package exports stay unchanged.
+// holds: step.named-run
+export const noPublicRunSurface = [
+  true satisfies Exact<keyof System, SystemKeys>,
+  true satisfies Exact<keyof Handle & string, 'ref'>,
+  true satisfies Exact<Extract<keyof typeof PkgRoot, 'shownRun' | 'sendRun' | 'askRun' | 'ShownRun'>, never>,
+  true satisfies Exact<Extract<keyof typeof PkgVue, 'shownRun' | 'sendRun' | 'askRun' | 'ShownRun'>, never>,
+  true satisfies Exact<Extract<keyof typeof PkgTesting, 'shownRun' | 'sendRun' | 'askRun' | 'ShownRun'>, never>,
+  // @ts-expect-error System has no shown or run reader publicly
+  sys.shown,
+  // @ts-expect-error System has no run method publicly
+  sys.run,
+  // @ts-expect-error Handle carries no run field publicly
+  running.run,
+  // @ts-expect-error System.send takes no run argument publicly
+  sys.send(running, { type: 'INC' }, 1),
+  // @ts-expect-error Delivering carries no run field publicly
+  { run: 1 } satisfies PkgRoot.Delivering,
+]
+
+// holds: package.transact-wraps-step
+const legacyOptions = { name: 'editor', transact: <T>(run: () => T): T => run() }
+export const volatileOption = [
+  // @ts-expect-error a shared options object must not silently lose rollback
+  system(legacyOptions),
+  system({ volatile: (run) => run() }),
+  system({
+    // @ts-expect-error `volatile` is called unbound
+    volatile<T>(this: Bound, run: () => T): T {
+      void this.n
+      return run()
+    },
+  }),
+  checkStore({
+    create: () => ({
+      // @ts-expect-error `StoreHarness.volatile` is called unbound
+      volatile<T>(this: Bound, run: () => T): T {
+        void this.n
+        return run()
+      },
+      put: () => {},
+      get: () => undefined,
+    }),
+  }),
+  // @ts-expect-error `transact` was renamed to `volatile` so the caller writes the word
+  system({ transact: (run: () => unknown) => run() }),
+]
+
+// holds: gate.sync-bounds
+export const syncBoundsAndStoreTypes = [
+  system({
+    sync: {
+      turnSteps: 64,
+      softMs: 1_000,
+      hardMs: 30_000,
+      softHeld: 1_024,
+      hardHeld: 16_384,
+    },
+  }),
+  system({ sync: { softMs: 250 } }),
+  // @ts-expect-error unknown sync bound key is refused
+  system({ sync: { unknownBound: 1 } }),
+  // @ts-expect-error sync bound values are numbers
+  system({ sync: { softMs: '1000' } }),
+  {
+    watermark: true,
+    step: (run) => {
+      run((fn) => fn())
+      return { kind: 'committed', commit: 1 }
+    },
+    committed: () => 1,
+    durable: () => 1,
+    watch: () => () => {},
+    sync: (_upTo: number) => {},
+  } satisfies Store,
+  {
+    watermark: true,
+    step: () => ({ kind: 'lost', durable: 0, why: 'tail lost' }),
+    committed: () => 0,
+    durable: () => 0,
+    watch: () => () => {},
+    sync: async (_upTo: number) => {},
+  } satisfies Store,
+  { ...someStore, retries: 2 } satisfies Store,
+  { kind: 'aborted', why: 'write conflict', retryable: true } satisfies PkgRoot.StepEnded,
+  // @ts-expect-error an indeterminate commit cannot opt in to replay
+  { kind: 'unknown', why: 'lost connection', retryable: true } satisfies PkgRoot.StepEnded,
+  // @ts-expect-error StepEnded 'lost' requires a finite durable number and why
+  { kind: 'lost', why: 'missing durable' } satisfies PkgRoot.StepEnded,
+  true satisfies Exact<PkgRoot.CommitFailed['kind'], 'aborted' | 'unknown' | 'lost'>,
 ]

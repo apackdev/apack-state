@@ -9,7 +9,7 @@ It was written from the contract, the design, the claims, the cases and the refe
 | `index.ts` | The configuration, the step, and the five functions of a kernel |
 | `definition.ts` | A definition, checked whole and read into the tables a step looks names up in |
 | `gate.ts` | The gate: the steps that committed, let go as the store says how far it is durable |
-| `value.ts` | What is plain and so read and frozen, what is opaque and left alone, and what is not one value |
+| `value.ts` | What is plain and so read and frozen, and what is refused (non-plain values, cycles, and getters) |
 | `map.ts` | The map every index is: a hash trie that shares what it does not change |
 
 ## What each structure costs
@@ -26,7 +26,7 @@ the log of how many do, never their count.
 | The configuration | Twenty-two bindings, frozen | A step copies the bindings, not what they hold |
 | `running` | A map from address to running state | `log n` to read or change one state |
 | A running state | Its path as levels, its data as one flat record, what a reader is given | `d` to change a level |
-| A level | One entry of a state: its timers, holds, work in flight, write, what was kept under it, and what was given `onExit` | By what it owns |
+| A level | One entry of a state: its timers, holds, work in flight, write, and what was kept under it | By what it owns |
 | A level's `armed` | The timers a handler set, by name and then by key, each with the id of its entry | `log` of its names, then of its keys |
 | A level's `slots` | For each call or keyed load with anything in flight or waiting: how many fly, a line of what waits by its number, and each key's ids | `log` of its names, then of what waits |
 | `work`, `holds`, `timers` | Maps from the number an output named to its entry, which holds its depth | `log n` |
@@ -57,7 +57,6 @@ the log of how many do, never their count.
 | An event or an ask | Its size, to read it through and freeze it. `log n` to find the state, one lookup for what takes it |
 | A handler | Its scope: nothing for the innermost state, the fields above it for an outer one. One entry of a list of where each handler of the step is logged, which a cause is looked up in by its number |
 | A handler's `read` | `log n`: the running state's value is kept made |
-| `onExit` | `d` to change the level, and the list it is given to, copied |
 | A change to data | `f`: the record is copied. The size of the data handed back, which is frozen through. `d + log n` |
 | A move | What the states left own and the states entered declare, and `f`. It freezes nothing. Each exit a state left runs is a handler |
 | An ask made by work | `log n` to find the work. Its chain is read only where the ask is refused for its depth |
@@ -108,9 +107,9 @@ that changes no field a declaration is asked from, and enters no state, reconcil
 - **What is due again goes on a stack.** What was kept is handled before anything queued, so it is pushed where the
   next item is taken from, and nothing queued is moved to make room.
 - **A value is walked without the stack.** Reading a value through and freezing it keep what is still to walk on a
-  list, in the order a walk into each field as it met it would take, so how deep a value goes is no limit on it.
-  Comparing what a declaration was given does the same, and meets each pair of objects once, so two values that
-  hold themselves are compared to an end.
+  list, in the order a walk into each field as it met it would take, so how deep a value goes is no limit on it, and
+  cycles are refused on the way. Comparing what a declaration was given does the same, and meets each pair of objects
+  once, so shared plain subgraphs are compared without re-walking them.
 - **What comes in is frozen once, where it comes in.** What a step is handed, and the data a handler hands back, is
   walked and frozen through there, whether or not its top is frozen and whether or not the change is made. A
   definition was frozen when it was defined. So a move, which only puts such values in their places, walks nothing.

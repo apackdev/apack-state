@@ -1,6 +1,7 @@
 // What a case drives a kernel with: the configuration carried from step to step, a time that moves on, every output
 // kept, and a store of rows with the unit a kernel runs its handlers in. It does nothing an output asks for: a case
 // reads the outputs and says itself what came back.
+import { execute, History } from '../contract/ownership.ts'
 import type {
   AnyEvent,
   Config,
@@ -66,6 +67,7 @@ export const rows = (): Rows => {
 export interface Bench {
   readonly kernel: Kernel
   config: Config
+  history: History
   /** The time the next input is given. It moves on by one with each. */
   now: number
   /** Every output of every step so far. */
@@ -77,16 +79,18 @@ export interface Bench {
   readonly ask: (to: string, name: string, from: string, args?: unknown) => readonly Output[]
   readonly settle: (work: number, outcome?: WorkOutcome) => readonly Output[]
   readonly read: (ref: string) => Value | undefined
+  readonly run: (ref: string) => number | undefined
 }
 
 export const bench = (kernel: Kernel, options: { limits?: Partial<Limits>; unit?: Unit } = {}): Bench => {
   const b: Bench = {
     kernel,
+    history: new History(kernel),
     config: kernel.create(options.limits === undefined ? {} : { limits: options.limits }),
     now: 1,
     all: [],
     step: (input) => {
-      const stepped = kernel.step(b.config, { ...input, at: b.now++ } as Input, options.unit)
+      const stepped = execute(b.history, kernel, b.config, { ...input, at: b.now++ } as Input, options.unit)
       b.config = stepped.config
       b.all.push(...stepped.outputs)
       return stepped.outputs
@@ -98,6 +102,7 @@ export const bench = (kernel: Kernel, options: { limits?: Partial<Limits>; unit?
     ask: (to, name, from, args) => b.step({ kind: 'ask', to, name, from, args }),
     settle: (work, outcome = { ok: true, value: undefined }) => b.step({ kind: 'settled', work, outcome }),
     read: (ref) => kernel.read(b.config, ref),
+    run: (ref) => kernel.run(b.config, ref),
   }
   return b
 }

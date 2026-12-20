@@ -2,7 +2,7 @@
 // and no other: one for each key of a field is given its key first. Each refusal is under the `@ts-expect-error` that
 // fails the build if it compiles. Nothing here runs.
 import { given } from '../contract/index.ts'
-import { state, stateIn } from '../door/index.ts'
+import { state, defineNet } from '../door/index.ts'
 
 type Items = {
   here: {}
@@ -11,7 +11,7 @@ type Items = {
 }
 type S = { data: { ids: string[]; byId: Record<string, string>; rev: number; note: string } }
 const data: S['data'] = { ids: [], byId: {}, rev: 0, note: '' }
-const define = stateIn<Items>()<S>()
+const define = defineNet<Items>().state<S>()
 const plain = state<S>()
 const kid = state<{ given: { id: string } }>()({ data: { id: given } })
 

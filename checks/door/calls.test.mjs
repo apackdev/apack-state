@@ -33,7 +33,13 @@ const asking = (kernel, ports = {}) => {
   const asked = new Set()
   const h = host({
     kernel,
-    store: { watermark: false, unit: (run) => run(), committed: () => 0, durable: () => 0, watch: () => () => {} },
+    store: {
+      watermark: false,
+      step: (run) => (run((u) => u()), { kind: 'committed', commit: 0 }),
+      committed: () => 0,
+      durable: () => 0,
+      watch: () => () => {},
+    },
     clock: { now: () => 0, after: () => () => {} },
     watch: {
       stepped: ({ input, outputs }) => {
@@ -326,7 +332,13 @@ for (const [name, kernel] of kernels) {
     const inputs = []
     const h = host({
       kernel,
-      store: { watermark: false, unit: (run) => run(), committed: () => 0, durable: () => 0, watch: () => () => {} },
+      store: {
+        watermark: false,
+        step: (run) => (run((u) => u()), { kind: 'committed', commit: 0 }),
+        committed: () => 0,
+        durable: () => 0,
+        watch: () => () => {},
+      },
       clock: { now: () => 0, after: () => () => {} },
     })
     h.start(
@@ -418,7 +430,13 @@ for (const [name, kernel] of kernels) {
     const froms = []
     const h = host({
       kernel,
-      store: { watermark: false, unit: (run) => run(), committed: () => 0, durable: () => 0, watch: () => () => {} },
+      store: {
+        watermark: false,
+        step: (run) => (run((u) => u()), { kind: 'committed', commit: 0 }),
+        committed: () => 0,
+        durable: () => 0,
+        watch: () => () => {},
+      },
       clock: { now: () => 0, after: () => () => {} },
       outside: {
         ask: (peer, ask, args, done) => {
@@ -598,7 +616,13 @@ for (const [name, kernel] of kernels) {
     const ended = []
     const h = host({
       kernel,
-      store: { watermark: false, unit: (run) => run(), committed: () => 0, durable: () => 0, watch: () => () => {} },
+      store: {
+        watermark: false,
+        step: (run) => (run((u) => u()), { kind: 'committed', commit: 0 }),
+        committed: () => 0,
+        durable: () => 0,
+        watch: () => () => {},
+      },
       clock: { now: () => 0, after: () => () => {} },
     })
     h.start(

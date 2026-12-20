@@ -14,6 +14,7 @@ import {
   isObjectFreeze,
   isPureTypeNode,
   isStateDefinitionCall,
+  isUntrustedStateBuilderCall,
   members,
   propName,
   real,
@@ -38,12 +39,22 @@ export interface SpreadCache {
   readonly flattened: Map<TS.ObjectLiteralExpression, readonly FlattenedEntry[]>
   /** Each object asked about, and whether it is a state's (`isStateObject`). */
   readonly stateObjects: Map<TS.Node, boolean>
+  /** Memoized existential state-object checks (`mayBeStateObject`). */
+  readonly mayBeState: Map<TS.Node, boolean>
+  /** Memoized existential `states`-table checks (`mayBeStatesTable`). */
+  readonly mayBeTable: Map<TS.Node, boolean>
+  /** Memoized existential container-read checks targeting a state object (`mayBeReadFromContainer(..., false)`). */
+  readonly mayBeStateBox: Map<TS.Node, boolean>
+  /** Memoized existential container-read checks targeting a `states` table (`mayBeReadFromContainer(..., true)`). */
+  readonly mayBeTableBox: Map<TS.Node, boolean>
   /** Each list of names asked about, and the names it holds (`keysOf`). */
   readonly keys: Map<TS.Node, readonly string[] | undefined>
   /** Each table of declarations, and what it does with what it is handed (`tableUses`). */
   readonly written: Map<TableFn, TableUses>
   /** Each binding asked about, and whether nothing gives it another value after it is declared (`isUnassigned`). */
   readonly unassigned: Map<TS.Symbol, boolean>
+  /** Internal probe state used by `untrustedBuilderOf` to test whether untrusted builders were the sole refusal reason. */
+  readonly probeUntrusted?: { builder: TS.Expression | undefined }
 }
 
 export const createSpreadCache = (library: TS.SourceFile | undefined): SpreadCache => ({
@@ -52,6 +63,10 @@ export const createSpreadCache = (library: TS.SourceFile | undefined): SpreadCac
   names: new Map(),
   flattened: new Map(),
   stateObjects: new Map(),
+  mayBeState: new Map(),
+  mayBeTable: new Map(),
+  mayBeStateBox: new Map(),
+  mayBeTableBox: new Map(),
   keys: new Map(),
   written: new Map(),
   unassigned: new Map(),
@@ -183,8 +198,14 @@ const comparesWithoutRunning = (env: GraphEnv, p: TS.BinaryExpression, top: TS.N
  * in (`SpreadCache.library`), where the cache was made knowing it. Any other file may declare a `State` and a `state`
  * of its own, which writes what it is handed.
  */
-const isKernelCall = (env: GraphEnv, call: TS.CallExpression, cache: SpreadCache): boolean =>
-  isStateDefinitionCall(env, call, cache.library)
+const isKernelCall = (env: GraphEnv, call: TS.CallExpression, cache: SpreadCache): boolean => {
+  if (isStateDefinitionCall(env, call, cache.library)) return true
+  if (cache.probeUntrusted && isUntrustedStateBuilderCall(env, call, cache.library)) {
+    cache.probeUntrusted.builder ??= call.expression
+    return true
+  }
+  return false
+}
 
 /** The tables of declarations a builder returns, each entry made by what the table is handed. */
 const TABLES: ReadonlySet<string> = new Set(['starts', 'loads', 'follows', 'calls', 'arms', 'holds'])
@@ -362,6 +383,219 @@ const isStateObjectAt = (env: GraphEnv, cur: TS.Node, cache: SpreadCache, depth:
   return false
 }
 
+const unwrapStateHolder = (env: GraphEnv, node: TS.Node): TS.Node => {
+  const { ts } = env
+  let cur = node
+  for (;;) {
+    const p = cur.parent as TS.Node | undefined
+    if (!p) return cur
+    if (
+      ((ts.isParenthesizedExpression(p) ||
+        ts.isAsExpression(p) ||
+        ts.isTypeAssertionExpression(p) ||
+        ts.isSatisfiesExpression(p) ||
+        ts.isNonNullExpression(p)) &&
+        p.expression === cur) ||
+      (ts.isConditionalExpression(p) && p.condition !== cur) ||
+      (ts.isBinaryExpression(p) &&
+        (p.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+          p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+          p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          (p.operatorToken.kind === ts.SyntaxKind.CommaToken && p.right === cur))) ||
+      (ts.isCallExpression(p) && isObjectFreeze(env, p) && p.arguments[0] === cur)
+    ) {
+      cur = p
+      continue
+    }
+    return cur
+  }
+}
+
+const valueRefsInFile = (env: GraphEnv, decl: TS.VariableDeclaration, cache: SpreadCache): TS.Identifier[] => {
+  const { ts } = env
+  if (!ts.isIdentifier(decl.name)) return []
+  const symbol = env.checker.getSymbolAtLocation(decl.name)
+  return (namesIn(env, decl.getSourceFile(), cache).get(decl.name.text) ?? []).filter(
+    (ref) =>
+      ref !== decl.name &&
+      !isPureTypeNode(ts, ref.parent) &&
+      !ts.isQualifiedName(ref.parent) &&
+      !ts.isTypeQueryNode(ref.parent) &&
+      resolveAlias(env, symbolOfExpr(env, ref)) === symbol,
+  )
+}
+
+interface MayBeWalk {
+  readonly seenState: Set<TS.Node>
+  readonly seenTable: Set<TS.Node>
+  readonly seenStateBox: Set<TS.Node>
+  readonly seenTableBox: Set<TS.Node>
+  hitCycle: boolean
+}
+
+const newMayBeWalk = (): MayBeWalk => ({
+  seenState: new Set(),
+  seenTable: new Set(),
+  seenStateBox: new Set(),
+  seenTableBox: new Set(),
+  hitCycle: false,
+})
+
+/**
+ * Negative-polarity existential check: whether any slot nested arbitrarily deep inside container `node` (through
+ * objects, arrays, spreads, or variables, under static or dynamic keys) may be extracted via one or more property or
+ * element reads and reach a state-object (`asTable === false`) or `states`-table (`asTable === true`) position.
+ */
+const mayBeReadFromContainer = (
+  env: GraphEnv,
+  node: TS.Node,
+  asTable: boolean,
+  cache: SpreadCache,
+  depth: number,
+  walk: MayBeWalk,
+): boolean => {
+  if (depth > DEEPEST) return true
+  const cur = unwrapStateHolder(env, node)
+  const memo = asTable ? cache.mayBeTableBox : cache.mayBeStateBox
+  const known = memo.get(cur)
+  if (known !== undefined) return known
+  const seen = asTable ? walk.seenTableBox : walk.seenStateBox
+  if (seen.has(cur)) {
+    walk.hitCycle = true
+    return false
+  }
+  seen.add(cur)
+  const before = walk.hitCycle
+  let answer = false
+  try {
+    const { ts } = env
+    const p = cur.parent
+    if (p) {
+      if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === cur) {
+        answer =
+          (asTable
+            ? mayBeStatesTable(env, p, cache, depth + 1, walk)
+            : mayBeStateObject(env, p, cache, depth + 1, walk)) ||
+          mayBeReadFromContainer(env, p, asTable, cache, depth + 1, walk)
+      } else if (
+        (ts.isPropertyAssignment(p) && p.initializer === cur) ||
+        (ts.isShorthandPropertyAssignment(p) && p.name === cur) ||
+        ((ts.isSpreadAssignment(p) || ts.isSpreadElement(p)) && p.expression === cur)
+      ) {
+        answer = mayBeReadFromContainer(env, p.parent, asTable, cache, depth + 1, walk)
+      } else if (ts.isArrayLiteralExpression(p)) {
+        answer = mayBeReadFromContainer(env, p, asTable, cache, depth + 1, walk)
+      } else if (ts.isVariableDeclaration(p) && p.initializer === cur && ts.isIdentifier(p.name)) {
+        answer = valueRefsInFile(env, p, cache).some((ref) =>
+          mayBeReadFromContainer(env, ref, asTable, cache, depth + 1, walk),
+        )
+      }
+    }
+  } finally {
+    seen.delete(cur)
+  }
+  if (answer || walk.hitCycle === before) memo.set(cur, answer)
+  return answer
+}
+
+/**
+ * Negative-polarity existential check: whether `node` may reach the `states` table of a state definition (directly,
+ * via dynamic `[sk]`, shorthand `{ states }`, spread `{ ...part }`, nested container reads `outer.inner.s`, or a local
+ * variable `states: wrapped`).
+ */
+const mayBeStatesTable = (
+  env: GraphEnv,
+  node: TS.Node,
+  cache: SpreadCache,
+  depth: number,
+  walk: MayBeWalk,
+): boolean => {
+  if (depth > DEEPEST) return true
+  const cur = unwrapStateHolder(env, node)
+  const known = cache.mayBeTable.get(cur)
+  if (known !== undefined) return known
+  if (walk.seenTable.has(cur)) {
+    walk.hitCycle = true
+    return false
+  }
+  walk.seenTable.add(cur)
+  const before = walk.hitCycle
+  let answer = false
+  try {
+    const { ts } = env
+    const p = cur.parent
+    if (p) {
+      if (ts.isPropertyAssignment(p) && p.initializer === cur) {
+        const k = propName(env, p.name)
+        answer =
+          ((k === 'states' || k === undefined) && mayBeStateObject(env, p.parent, cache, depth + 1, walk)) ||
+          mayBeReadFromContainer(env, p.parent, true, cache, depth + 1, walk)
+      } else if (ts.isShorthandPropertyAssignment(p) && p.name === cur) {
+        answer =
+          (p.name.text === 'states' && mayBeStateObject(env, p.parent, cache, depth + 1, walk)) ||
+          mayBeReadFromContainer(env, p.parent, true, cache, depth + 1, walk)
+      } else if (ts.isArrayLiteralExpression(p)) answer = mayBeReadFromContainer(env, p, true, cache, depth + 1, walk)
+      else if (ts.isSpreadAssignment(p) && p.expression === cur)
+        answer = mayBeStatesTable(env, p.parent, cache, depth + 1, walk)
+      else if (ts.isVariableDeclaration(p) && p.initializer === cur && ts.isIdentifier(p.name))
+        answer = valueRefsInFile(env, p, cache).some((ref) => mayBeStatesTable(env, ref, cache, depth + 1, walk))
+    }
+  } finally {
+    walk.seenTable.delete(cur)
+  }
+  if (answer || walk.hitCycle === before) cache.mayBeTable.set(cur, answer)
+  return answer
+}
+
+/**
+ * Negative-polarity existential check: whether `node` may be passed to a kernel builder as a definition or child
+ * state (even if also referenced elsewhere, wrapped in casts/branches/freeze, held in nested containers
+ * `outer.inner.def` / `arr[0][0]`, or placed via shorthand `states: { a }` or a `states` variable/spread), so
+ * `buildersLeaveAsWritten` must run on it.
+ */
+const mayBeStateObject = (
+  env: GraphEnv,
+  node: TS.Node,
+  cache: SpreadCache,
+  depth: number,
+  walk: MayBeWalk = newMayBeWalk(),
+): boolean => {
+  if (depth > DEEPEST) return true
+  const cur = unwrapStateHolder(env, node)
+  const known = cache.mayBeState.get(cur)
+  if (known !== undefined) return known
+  if (walk.seenState.has(cur)) {
+    walk.hitCycle = true
+    return false
+  }
+  walk.seenState.add(cur)
+  const before = walk.hitCycle
+  let answer = false
+  try {
+    const { ts } = env
+    const p = cur.parent
+    if (p) {
+      if (ts.isCallExpression(p)) answer = p.arguments.includes(cur as TS.Expression) && isKernelCall(env, p, cache)
+      else if (
+        (ts.isPropertyAssignment(p) && p.initializer === cur) ||
+        (ts.isShorthandPropertyAssignment(p) && p.name === cur)
+      ) {
+        answer =
+          mayBeStatesTable(env, p.parent, cache, depth + 1, walk) ||
+          mayBeReadFromContainer(env, p.parent, false, cache, depth + 1, walk)
+      } else if (ts.isArrayLiteralExpression(p)) answer = mayBeReadFromContainer(env, p, false, cache, depth + 1, walk)
+      else if (ts.isSpreadAssignment(p) && p.expression === cur)
+        answer = mayBeStateObject(env, p.parent, cache, depth + 1, walk)
+      else if (ts.isVariableDeclaration(p) && p.initializer === cur && ts.isIdentifier(p.name))
+        answer = valueRefsInFile(env, p, cache).some((ref) => mayBeStateObject(env, ref, cache, depth + 1, walk))
+    }
+  } finally {
+    walk.seenState.delete(cur)
+  }
+  if (answer || walk.hitCycle === before) cache.mayBeState.set(cur, answer)
+  return answer
+}
+
 /** How much of a value the kernel freezes where it is handed it: `undefined` for all, or `'not all'`. */
 type Frozen = 'not all' | undefined
 
@@ -434,7 +668,7 @@ const heldByKernel = (env: GraphEnv, value: TS.Node, cache: SpreadCache, depth: 
     // A state's builders are each called on the object they are written in, which holds what goes inside it.
     if (
       ts.isObjectLiteralExpression(cur) &&
-      isStateObject(env, cur, cache, depth) &&
+      mayBeStateObject(env, cur, cache, depth) &&
       !buildersLeaveAsWritten(env, cur, cache, depth)
     )
       return false
@@ -722,6 +956,39 @@ export const isReadOnlyConst = (
   }
   cache.readOnly.set(decl, answer)
   return answer
+}
+
+/**
+ * If a spread expression was refused as a static object literal solely because it (or a `const` it reads through) was
+ * handed to a mutable/untrusted library state builder (such as a builder held in a TS `namespace` `export const` or
+ * `let`), returns that builder's call expression so the analyser's finding can name the builder rather than blaming
+ * the spread expression alone.
+ */
+export const untrustedBuilderOf = (
+  env: GraphEnv,
+  node: TS.Node | undefined,
+  cache: SpreadCache,
+  depth = 0,
+): TS.Expression | undefined => {
+  if (!node || depth >= DEEPEST) return undefined
+  const probe: { builder: TS.Expression | undefined } = { builder: undefined }
+  const probeCache: SpreadCache = {
+    library: cache.library,
+    readOnly: new Map(),
+    names: cache.names,
+    flattened: new Map(),
+    stateObjects: new Map(),
+    mayBeState: new Map(),
+    mayBeTable: new Map(),
+    mayBeStateBox: new Map(),
+    mayBeTableBox: new Map(),
+    keys: new Map(),
+    written: cache.written,
+    unassigned: cache.unassigned,
+    probeUntrusted: probe,
+  }
+  const resolved = literalOf(env, node, probeCache, depth)
+  return resolved && env.ts.isObjectLiteralExpression(resolved) ? probe.builder : undefined
 }
 
 /**

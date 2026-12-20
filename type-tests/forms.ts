@@ -1,9 +1,9 @@
 // The forms the door takes beside the contract's, and what each is refused, each refusal under the
-// `@ts-expect-error` that fails the build if it compiles: a step on entry, an effect, what work defers, a change
+// `@ts-expect-error` that fails the build if it compiles: a step on entry, a short hold, what work defers, a change
 // written as an edit of a draft, a load that asks, and a state another started, reached by the name and key it was
 // started under. Nothing here runs.
 import { given } from '../contract/index.ts'
-import { state, stateIn, type Each, type Started, type State, type Typed } from '../door/index.ts'
+import { state, defineNet, type Each, type Started, type State, type Typed } from '../door/index.ts'
 import type { Refused } from '../door/shadow.ts'
 import type { ChildOf, HandleOf, System } from '../runtime/index.ts'
 import type { BoundTo } from '../package/vue.ts'
@@ -62,11 +62,26 @@ export const entering = [
       empty: {},
     },
   }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a state has no invariants: invariants were removed from the door
+    invariants: { ok: () => false },
+  }),
   state<Loading, E>()({
     data: { ready: false, count: 0 },
     initial: 'loading',
     states: {
-      // @ts-expect-error an entered gives no function: what is undone as the state is left is its effect's
+      // @ts-expect-error a state has no invariants: invariants were removed from the door
+      loading: { invariants: { ok: () => true } },
+      shown: { data: { since: given } },
+      empty: {},
+    },
+  }),
+  state<Loading, E>()({
+    data: { ready: false, count: 0 },
+    initial: 'loading',
+    states: {
+      // @ts-expect-error an entered gives no function: what is undone as the state is left is in its holds
       loading: { entered: () => () => {} },
       shown: { data: { since: given } },
       empty: {},
@@ -82,7 +97,7 @@ export const entering = [
       empty: {},
     },
   }),
-  stateIn<{ here: {}; peers: {}; views: Record<never, never> }>()<{ data: { n: number } }>()({
+  defineNet<{ here: {}; peers: {}; views: Record<never, never> }>().state<{ data: { n: number } }>()({
     data: { n: 0 },
     // @ts-expect-error nor in a net
     entered: () => () => {},
@@ -104,60 +119,85 @@ export const enteringUnread = state<Loading, E>()({
 type Refusal<T> = T extends Refused<infer W> ? W : 'none'
 declare const watching: ReturnType<typeof state<{ data: { n: number } }, E>>
 type SetupRefused = Refusal<NonNullable<Typed<Loading, '', Loading, E, {}, never>['setup']>>
+type InvariantsRefused = Refusal<NonNullable<Typed<Loading, '', Loading, E, {}, never>['invariants']>>
 type EnteredRefused = Refusal<
   Parameters<typeof watching<{ data: { n: number }; entered: () => () => void }>>[0]['entered']
 >
 export const enteringSaid = [
   (): SetupRefused =>
-    'a state has no setup: what it does as it is entered is its entered, and what it holds outside its effect',
-  (): EnteredRefused => 'an entered gives no function: what is undone as the state is left is given by its effect',
+    'a state has no setup: what it does as it is entered is its entered, and what it holds outside its holds',
+  (): InvariantsRefused => 'a state has no invariants: invariants were removed from the door',
+  (): EnteredRefused => 'an entered gives no function: what is undone as the state is left is given by its holds',
 ]
 
-// ---- An effect ----
-// holds: door.effect-held
+// ---- A short hold ----
+// holds: door.short-hold
 
 type Watching = { data: { topic: string; seen: number } }
 type Seen = { type: 'SEEN'; n: number }
-export const effects = [
+export const shortHolds = [
   state<Watching, E, {}, Seen>()({
     data: { topic: 't', seen: 0 },
     internal: { SEEN: (event) => ({ data: { seen: event.n } }) },
-    effect: ({ data, signal, raise, onExit, defer }) => {
-      const topic: string = data.topic
-      const aborted: boolean = signal.aborted
-      raise({ type: 'SEEN', n: topic.length + Number(aborted) })
-      onExit(() => {})
-      const takeBack: () => void = defer(() => {})
-      takeBack()
-      // What lets go of it may finish later
-      return async () => {}
-    },
+    holds: (hold) => ({
+      watch: hold((data, { signal, report }) => {
+        const topic: string = data.topic
+        const aborted: boolean = signal.aborted
+        report({ type: 'SEEN', n: topic.length + Number(aborted) })
+        // What lets go of it may finish later
+        return async () => {}
+      }),
+      asyncWatch: hold(async (data, { report }) => {
+        report({ type: 'SEEN', n: data.seen })
+        return () => {}
+      }),
+      quiet: hold(() => undefined),
+    }),
   }),
-  state<Watching, E, {}, Seen>()({ data: { topic: 't', seen: 0 }, effect: () => undefined }),
-  state<Watching, E, {}, Seen>()({
-    data: { topic: 't', seen: 0 },
-    // @ts-expect-error an effect raises an event of its state's own
-    effect: ({ raise }) => void raise({ type: 'NOPE' }),
-  }),
-  state<Watching, E, {}, Seen>()({
-    data: { topic: 't', seen: 0 },
-    // @ts-expect-error an effect gives what lets go of it or nothing, and no value
-    effect: () => 5,
-  }),
-  state<Watching, E, {}, Seen>()({
-    data: { topic: 't', seen: 0 },
-    // @ts-expect-error nor is it a promise: it sets up at once, and what it learns later it raises
-    effect: async () => {},
-  }),
-  state<Watching, E, {}, Seen>()({
-    data: { topic: 't', seen: 0 },
-    // @ts-expect-error what is undone is a function
-    effect: ({ onExit }) => void onExit(1),
+  // A hold that needs to tell a peer reports to an internal handler, which tells
+  defineNet<{ here: {}; peers: { shell: { events: { type: 'OPENED'; path: string } } }; views: {} }>({
+    peers: { shell: true },
+  }).state<{ data: { path: string } }, E, {}, { type: 'OPEN_SHELL'; path: string }>()({
+    data: { path: 'a' },
+    internal: { OPEN_SHELL: ({ path }, { tell }) => void tell('shell', { type: 'OPENED', path }) },
+    holds: (hold) => ({
+      watch: hold((data, { report }) => {
+        report({ type: 'OPEN_SHELL', path: data.path })
+        return () => {}
+      }),
+    }),
   }),
   state<Watching, E, {}, Seen>()({
     data: { topic: 't', seen: 0 },
-    // @ts-expect-error an effect changes no field: what it raises does
-    effect: () => ({ data: { seen: 1 } }),
+    holds: (hold) => ({
+      // @ts-expect-error a short hold reports an event of its state's own
+      watch: hold((_data, { report }) => void report({ type: 'NOPE' })),
+    }),
+  }),
+  defineNet<{ here: {}; peers: { shell: { events: { type: 'OPENED'; path: string } } }; views: {} }>({
+    peers: { shell: true },
+  }).state<Watching, E, {}, Seen>()({
+    data: { topic: 't', seen: 0 },
+    holds: (hold) => ({
+      watch: hold((_data, scope) => {
+        // @ts-expect-error a hold's acquire has report and no tell
+        void scope.tell
+      }),
+    }),
+  }),
+  state<Watching, E, {}, Seen>()({
+    data: { topic: 't', seen: 0 },
+    holds: (hold) => ({
+      // @ts-expect-error a short hold gives a cleanup function or nothing, and no value
+      watch: hold(() => 5),
+    }),
+  }),
+  state<Watching, E, {}, Seen>()({
+    data: { topic: 't', seen: 0 },
+    holds: (hold) => ({
+      // @ts-expect-error a short hold changes no field: what it reports does
+      watch: hold(() => ({ data: { seen: 1 } })),
+    }),
   }),
   state<Watching, E, {}, Seen>()({
     data: { topic: 't', seen: 0 },
@@ -167,7 +207,7 @@ export const effects = [
   state<Watching, E, {}, Seen>()({
     data: { topic: 't', seen: 0 },
     on: {
-      // @ts-expect-error nor does it defer: what is undone as a state is left is an effect's
+      // @ts-expect-error nor does it defer: what is undone as a state is left is held in holds
       GO: (_event, { defer }) => void defer(() => {}),
     },
   }),
@@ -232,13 +272,7 @@ type Picking = {
   states: { idle: {}; open: { data: { since: number } }; asking: { given: { why: string } } }
 }
 const picking = { items: [], picked: [], byId: {} }
-type Counting = { data: { count: number; next: () => number } }
 export const drafts = [
-  // A field that is a function is held as it is, so a draft calls it
-  state<Counting, E>()({
-    data: { count: 0, next: () => 1 },
-    on: { GO: () => ({ data: (draft) => void (draft.count = draft.next()) }) },
-  }),
   state<Picking, E>()({
     data: picking,
     initial: 'idle',
@@ -538,7 +572,10 @@ export const exactly = [
       },
     },
   }),
-  stateIn<{ here: {}; peers: {}; views: Record<never, never> }>()<{ data: Ids; starts: { one: typeof plainKid } }>()({
+  defineNet<{ here: {}; peers: {}; views: Record<never, never> }>().state<{
+    data: Ids
+    starts: { one: typeof plainKid }
+  }>()({
     data: { ids: [] },
     // @ts-expect-error nor in a net
     starts: (start) => ({ one: start({ state: plainKid }), two: start({ state: plainKid }) }),
@@ -569,7 +606,7 @@ type Pack = {
   views: Record<never, never>
 }
 export const netted = [
-  stateIn<Pack>()<ParentShape, E, {}, Ready>()({
+  defineNet<Pack>().state<ParentShape, E, {}, Ready>()({
     data: { ids: [] },
     initial: 'closed',
     starts: (start) => ({
@@ -585,7 +622,7 @@ export const netted = [
     },
     states: { closed: {}, open: { starts: (start) => ({ helper: start({ state: helper }) }) } },
   }),
-  stateIn<Pack>()<{ data: { count: number } }>()({
+  defineNet<Pack>().state<{ data: { count: number } }>()({
     data: { count: 0 },
     loads: (load) => ({
       count: load({
@@ -658,7 +695,11 @@ type Files = {
 }
 type Reader = { data: { path: string; text: string; rows: number; read: number } }
 const peers = { shell: true, brain: true } as const
-const reader = stateIn<Files>({ resolve: (name) => `pack/${name}`, peers })<Reader, E, { OPEN: { answer: string } }>()
+const reader = defineNet<Files>({ resolve: (name) => `pack/${name}`, peers }).state<
+  Reader,
+  E,
+  { OPEN: { answer: string } }
+>()
 const text = { path: '', text: '', rows: 0, read: 0 }
 export const asking = [
   reader({
@@ -698,7 +739,7 @@ export const asking = [
     }),
     entered: ({ tell }) => void [tell('shell', { type: 'OPENED', path: '' }), tell('log', { type: 'LINE', line: '' })],
     answers: (answer) => ({
-      OPEN: answer('OPEN', {
+      OPEN: answer({
         prepare: (_args, { tell, data }) => (tell('shell', { type: 'OPENED', path: data.path }), data.path),
         work: (path: string) => path,
         done: (outcome, { tell }) => (tell('shell', { type: 'OPENED', path: '' }), outcome.ok ? outcome.value : ''),
@@ -789,7 +830,7 @@ export const asking = [
   reader({
     data: text,
     answers: (answer) => ({
-      OPEN: answer('OPEN', {
+      OPEN: answer({
         // @ts-expect-error in an answer's prepare as anywhere
         prepare: (_args, { tell }) => (tell('shell', { type: 'CLOSED' }), ''),
         work: (path: string) => path,
@@ -800,7 +841,7 @@ export const asking = [
   reader({
     data: text,
     answers: (answer) => ({
-      OPEN: answer('OPEN', {
+      OPEN: answer({
         work: () => '',
         // @ts-expect-error and in its done
         done: (_outcome, { tell }) => (tell('brain', { type: 'OPENED', path: '' }), ''),
@@ -813,7 +854,7 @@ export const asking = [
 // an ask reports is its progress as `Required` reads it, so marking it optional reports it all the same
 // holds: door.load-asks
 type Paced = { data: Reader['data'] & { ids: readonly string[] }; loads: { one: 'single'; many: 'each' } }
-const paced = stateIn<Files>({ resolve: (name) => `pack/${name}`, peers })<Paced, E>()
+const paced = defineNet<Files>({ resolve: (name) => `pack/${name}`, peers }).state<Paced, E>()
 const pacedData = { ...text, ids: [] }
 export const pacing = [
   paced({
@@ -869,7 +910,7 @@ type Remote = {
   views: Record<never, never>
 }
 const pacedOutside = state<Paced, E>()
-const pacedPeer = stateIn<Remote>({ peers: { remote: true } })<Paced, E>()
+const pacedPeer = defineNet<Remote>({ peers: { remote: true } }).state<Paced, E>()
 export const pacingElsewhere = [
   pacedOutside({
     data: pacedData,
@@ -917,11 +958,11 @@ type Overlap = {
 }
 type Lone = { here: { notes: { events: { type: 'SAVE' } } }; peers: {}; views: Record<never, never> }
 // @ts-expect-error `notes` is a state of the system, so it is no peer, and told by name it is the state
-export const both = stateIn<Lone>({ peers: { notes: true } })<{ data: { n: number } }, { type: 'GO' }>()({
+export const both = defineNet<Lone>({ peers: { notes: true } }).state<{ data: { n: number } }, { type: 'GO' }>()({
   data: { n: 0 },
   on: { GO: (_e, { tell }) => void tell('notes', { type: 'SAVE' }) },
 })
-export const lone = stateIn<Lone>()<{ data: { n: number } }, { type: 'GO' }>()({
+export const lone = defineNet<Lone>().state<{ data: { n: number } }, { type: 'GO' }>()({
   data: { n: 0 },
   on: { GO: (_e, { tell }) => void tell('notes', { type: 'SAVE' }) },
 })
@@ -933,26 +974,26 @@ type WithWindow = {
 const windowAndNotes = { window: true, notes: true } as const
 const just = { window: true } as const
 export const seen: readonly unknown[] = [
-  stateIn<WithWindow>({ peers: just }),
+  defineNet<WithWindow>({ peers: just }).state,
   // @ts-expect-error a value wider than a literal is held to it where the compiler sees the state it names
-  stateIn<WithWindow>({ peers: windowAndNotes }),
+  defineNet<WithWindow>({ peers: windowAndNotes }).state,
   // @ts-expect-error a net with no peers names none, not even as undefined
-  stateIn<Lone>({ peers: { notes: undefined } }),
+  defineNet<Lone>({ peers: { notes: undefined } }).state,
 ]
 export const options: readonly unknown[] = [
-  stateIn<Files>({ peers: { shell: true, brain: true } }),
+  defineNet<Files>({ peers: { shell: true, brain: true } }).state,
   // @ts-expect-error a peer of the net left out is a name that would be told as a state of this system
-  stateIn<Files>({ peers: { shell: true } }),
+  defineNet<Files>({ peers: { shell: true } }).state,
   // @ts-expect-error a name that is no peer of the net
-  stateIn<Files>({ peers: { shell: true, brain: true, other: true } }),
+  defineNet<Files>({ peers: { shell: true, brain: true, other: true } }).state,
   // @ts-expect-error a net with peers is given them
-  stateIn<Files>(),
-  stateIn<Pack>(),
-  stateIn<Pack>({ peers: {} }),
+  defineNet<Files>().state,
+  defineNet<Pack>().state,
+  defineNet<Pack>({ peers: {} }).state,
   // @ts-expect-error a net with no peers names none
-  stateIn<{ here: {}; peers: {}; views: Record<never, never> }>({ peers: { window: true } }),
+  defineNet<{ here: {}; peers: {}; views: Record<never, never> }>({ peers: { window: true } }).state,
   // @ts-expect-error a name that is both a state of the system and a peer of it is neither
-  stateIn<Overlap>({ peers: { shell: true } }),
+  defineNet<Overlap>({ peers: { shell: true } }).state,
 ]
 
 // ---- What every callback is held to, held of these forms as well ----
@@ -978,11 +1019,20 @@ export const formsUnbound = [
   }),
   state<Watching, E, {}, Seen>()({
     data: { topic: 't', seen: 0 },
-    // @ts-expect-error and an effect
-    effect(this: Bound) {
-      void this.a
-      return undefined
-    },
+    holds: (hold) => ({
+      // @ts-expect-error and a short hold
+      watch: hold(function (this: Bound) {
+        void this.a
+        return undefined
+      }),
+      cleanup: hold(
+        // @ts-expect-error and the cleanup a short hold returns
+        () =>
+          function (this: Bound) {
+            void this.a
+          },
+      ),
+    }),
   }),
   state<Watching, E>()({
     data: { topic: 't', seen: 0 },
@@ -1054,7 +1104,7 @@ export const formsUnbound = [
 
 type Listing = { data: { tags: string[]; box: { n: number }; path: string; text: string; rows: number; read: number } }
 const listing = { tags: [], box: { n: 0 }, ...text }
-const lister = stateIn<Files>({ peers })<Listing, E>()
+const lister = defineNet<Files>({ peers }).state<Listing, E>()
 // holds: data.read-only-through
 export const formsRead = [
   state<Loading, E>()({
@@ -1073,16 +1123,20 @@ export const formsRead = [
   }),
   lister({
     data: listing,
-    // @ts-expect-error nor is an effect: a list a field holds is not changed in place
-    effect: ({ data }) => void data.tags.push('t'),
+    holds: (hold) => ({
+      // @ts-expect-error nor is a short hold: a list a field holds is not changed in place
+      watch: hold((data) => void data.tags.push('t')),
+    }),
   }),
   lister({
     data: listing,
-    effect: ({ data }) => {
-      // @ts-expect-error nor a field of an object assigned
-      data.box.n = 1
-      return undefined
-    },
+    holds: (hold) => ({
+      watch: hold((data) => {
+        // @ts-expect-error nor a field of an object assigned
+        data.box.n = 1
+        return undefined
+      }),
+    }),
   }),
   lister({
     data: listing,
@@ -1107,11 +1161,13 @@ export const formsRead = [
       }),
     }),
   }),
-  // What was read is handed on as it is: raised from an effect
-  stateIn<Files>({ peers })<Listing, E, {}, { type: 'TAGGED'; tags: string[] }>()({
+  // What was read is handed on as it is: reported from a short hold
+  defineNet<Files>({ peers }).state<Listing, E, {}, { type: 'TAGGED'; tags: string[] }>()({
     data: listing,
     internal: { TAGGED: (event) => ({ data: { tags: event.tags } }) },
-    effect: ({ data, raise }) => (raise({ type: 'TAGGED', tags: data.tags }), undefined),
+    holds: (hold) => ({
+      watch: hold((data, { report }) => (report({ type: 'TAGGED', tags: data.tags }), undefined)),
+    }),
   }),
 ]
 
@@ -1292,46 +1348,5 @@ export const askingPaced = [
       one: load('files', 'READ', { each: 'ids', args: (key) => ({ path: key }), done: () => {} }),
       many: load('files', 'READ', { each: 'ids', args: (key) => ({ path: key }), done: () => {} }),
     }),
-  }),
-]
-
-// ---- What an effect tells and reports ----
-// holds: door.effect-sends
-
-type Announced = { type: 'ANNOUNCED'; path: string }
-type Announcing = { data: { path: string }; reports: Announced }
-export const effectSends = [
-  // An effect tells whom a handler of its state tells, by the same names, and reports what its shape says it reports
-  reader({
-    data: text,
-    effect: ({ tell, data }) => {
-      tell('shell', { type: 'OPENED', path: data.path })
-      tell({ peer: 'shell' }, { type: 'OPENED', path: data.path })
-      tell('log', { type: 'LINE', line: data.text })
-    },
-  }),
-  state<Announcing>()({
-    data: { path: '' },
-    effect: ({ report, data }) => void report({ type: 'ANNOUNCED', path: data.path }),
-  }),
-  reader({
-    data: text,
-    // @ts-expect-error what it tells a peer is what the peer takes
-    effect: ({ tell }) => void tell('shell', { type: 'OPENED' }),
-  }),
-  reader({
-    data: text,
-    // @ts-expect-error and whom it tells is a name of its net
-    effect: ({ tell }) => void tell('nobody', { type: 'LINE', line: '' }),
-  }),
-  state<Announcing>()({
-    data: { path: '' },
-    // @ts-expect-error what it reports is what its shape says it reports
-    effect: ({ report }) => void report({ type: 'GONE' }),
-  }),
-  state<{ data: { path: string } }>()({
-    data: { path: '' },
-    // @ts-expect-error and one whose shape names nothing reports nothing
-    effect: ({ report }) => void report({ type: 'ANNOUNCED', path: '' }),
   }),
 ]

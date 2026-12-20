@@ -109,7 +109,7 @@ const buildResolver = (
 
   return (fromRef: string, edge: GraphEdge): string | undefined => {
     const target = edge.target
-    if (target === undefined) return undefined
+    if (target === undefined || edge.targetKind === 'unknown') return undefined
     // A peer is the state of that name on the other side of the system: a window's state is wired `surface:<name>`,
     // and the state of the other side is wired by its name alone.
     if (edge.targetKind === 'peer') return matchSingle(fromRef.startsWith('surface:') ? target : `surface:${target}`)
@@ -409,7 +409,7 @@ export function composeGraphs(
       : undefined
     for (const edge of graph.edges ?? []) {
       if (edge.reachable === false) continue
-      if (edge.kind === 'follow' || edge.target === undefined) continue
+      if (edge.kind === 'follow' || edge.target === undefined || edge.targetKind === 'unknown') continue
       if (edge.fromAsk && reachableAsks && !reachableAsks.has(`${edge.fromState}\0${edge.fromAsk}`)) continue
       const toRef = resolveTarget(fromRef, edge)
       if (!toRef) {

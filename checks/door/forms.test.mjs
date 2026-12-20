@@ -1,11 +1,14 @@
 // The forms the door takes and the contract does not, run through a system on every kernel: a load that asks, a
-// change written as an edit of a draft, an effect, what work defers, a step on entry, and a name told or asked the
+// change written as an edit of a draft, a short hold, what work defers, a step on entry, and a name told or asked the
 // same whether it is a state of the system or a peer of it.
 //
 //   node --test 'checks/**/*.test.mjs'
 import { deepStrictEqual as equal, ok, throws } from 'node:assert'
 import { test } from 'node:test'
-import { answered, prepared, state, stateIn } from '../../door/index.ts'
+import { draftsOf } from '../../contract/change.ts'
+import { given } from '../../contract/index.ts'
+import { History } from '../../contract/ownership.ts'
+import { answered, givenOf, prepared, state, defineNet } from '../../door/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
@@ -40,6 +43,55 @@ class Opaque {
   }
 }
 
+test('typed definitions inspect data through its own descriptor, including nested and named states', () => {
+  const net = defineNet()
+  for (const build of [state(), net.define('root')()]) {
+    for (const wrap of [(s) => s, (s) => ({ initial: 'active', states: { active: s } })]) {
+      let reads = 0
+      const inner = {
+        get data() {
+          reads++
+          return { item: 1 }
+        },
+      }
+      throws(() => build(wrap(inner)), { name: 'TypeError', message: /getter/ })
+      equal(reads, 0)
+      const def = build(
+        wrap(
+          new Proxy(
+            { data: { item: 1 } },
+            {
+              get() {
+                throw new Error('ordinary property read')
+              },
+            },
+          ),
+        ),
+      )
+      equal((def.states?.active ?? def).data.item, 1)
+    }
+  }
+})
+
+test('from reports a declaration error when an array trap throws', () => {
+  const build = (from) =>
+    state()({
+      data: { n: 0 },
+      loads: (load) => ({ page: load({ from, args: ({ n }) => n, work() {}, done() {} }) }),
+    })
+  for (const trap of ['getPrototypeOf', 'getOwnPropertyDescriptor']) {
+    const bad = new Proxy(['n'], {
+      [trap]() {
+        throw 'unreadable'
+      },
+    })
+    throws(() => build(bad), { name: 'TypeError', message: /from/ })
+  }
+  const { proxy, revoke } = Proxy.revocable(['n'], {})
+  revoke()
+  throws(() => build(proxy), { name: 'TypeError', message: /from/ })
+})
+
 test('a draft is copied and settled as deep as its data is, without the stack', () => {
   let deep = { leaf: 0 }
   for (let i = 0; i < 100_000; i++) deep = { next: deep }
@@ -61,10 +113,17 @@ test('a draft is copied and settled as deep as its data is, without the stack', 
   equal([depth, at.leaf, data.deep.next.next !== changed.deep.next.next], [100_000, 1, true])
 })
 
-test('a change of a draft is found however it was made, and wherever what changed is held', () => {
+test('a change of a draft is found however it was made, and a value reached twice edits one place alone', () => {
   const shared = { n: 1 }
-  const both = edited({ x: shared, y: { ref: shared } }, (draft) => void (draft.x.n = 2))
-  ok(both.y.ref === both.x && both.x.n === 2, 'what holds a value that changed is changed with it')
+  let seenAtOther = -1
+  const onlyX = edited({ x: shared, y: { ref: shared } }, (draft) => {
+    draft.x.n = 2
+    seenAtOther = draft.y.ref.n
+  })
+  equal(seenAtOther, 1, 'a value reached twice is a value, not a cell: reading the other place sees 1')
+  equal(onlyX, { x: { n: 2 } }, 'an edit through one place of a value reached twice changes that place alone')
+  equal('y' in onlyX, false, 'the other place holding the shared value is untouched and omitted from the delta')
+  equal(shared.n, 1, 'the original shared value is untouched')
   equal(
     edited({ a: 1 }, (draft) => void (draft.b = 2)),
     { b: 2 },
@@ -78,16 +137,25 @@ test('a change of a draft is found however it was made, and wherever what change
   equal([Object.keys(hidden.o), hidden.o.k], [[], 1], 'and a field made unlisted')
 })
 
-test('a draft holds a circle, and shares it where the edit did not touch it', () => {
-  const ring = { name: 'ring' }
-  ring.self = ring
-  const data = { ring, other: { n: 1 } }
-  equal(
-    edited(data, (draft) => void (draft.other.n = 2)),
-    { other: { n: 2 } },
-  )
-  const changed = edited(data, (draft) => void (draft.ring.name = 'changed'))
-  ok(changed.ring.self === changed.ring && changed.ring !== ring && ring.name === 'ring')
+test('a draft edits shared paths independently, keeps untouched siblings by reference, and honours explicit intra-edit aliasing', () => {
+  const shared = { leaf: 1 }
+  const untouched = { keep: [1, 2, 3] }
+  const data = { a: { ref: shared, keep: untouched }, b: { ref: shared } }
+  const changed = edited(data, (draft) => {
+    draft.a.ref.leaf = 2
+  })
+  equal(Object.keys(changed), ['a'], 'only the path edited appears in the delta')
+  equal(changed.a.ref, { leaf: 2 }, 'edited branch has the new value')
+  ok(changed.a.keep === untouched, 'untouched sibling inside edited branch is shared by reference')
+  equal(shared.leaf, 1, 'original shared object is untouched')
+
+  // Explicit intra-edit aliasing shares the edited node across both places
+  const aliased = edited({ a: { n: 1 }, b: { ref: null } }, (draft) => {
+    draft.b.ref = draft.a
+    draft.a.n = 9
+  })
+  equal(aliased, { a: { n: 9 }, b: { ref: { n: 9 } } }, 'explicit intra-edit aliasing reflects subsequent edits')
+  ok(aliased.b.ref === aliased.a, 'explicit intra-edit alias resolves to the same output object')
 })
 
 test('a draft copies what a kernel reads into and holds the rest as it is', () => {
@@ -189,24 +257,54 @@ test('a draft is lazy copy-on-write: untouched subtrees are not copied, reverted
   )
 })
 
-test('a draft propagates cross-edges into cyclic SCCs, unwraps proxies in frozen containers, and handles non-configurable/frozen edits', () => {
-  // Cross-edge into cyclic SCC: a -> c -> a, a -> b -> d (mutated), x -> c
+test('a draft unwraps proxies in frozen containers, handles non-configurable/frozen/detached/reordered edits, and keeps shared paths independent', () => {
+  // Only the kernel opens fresh containers, including those that hold a draft.
+  const history = new History(core)
+  const captured = (input, edit) => {
+    const delta = edited(history.take(input), edit)
+    return history.take(delta, 'data', draftsOf(delta))
+  }
+  // Diamond shared DAG: editing through a.b.d changes only a, leaving x untouched and uncopied
   const d = { v: 1 }
   const b = { d }
-  const c = {}
-  const a = { c, b }
-  c.back = a
-  const x = { ref: c }
-  const cyclic = edited({ a, x }, (draft) => void (draft.a.b.d.v = 2))
-  ok('x' in cyclic, 'cross-edge ancestor into cyclic SCC is included in the change')
-  ok(
-    cyclic.x.ref === cyclic.a.c && cyclic.x.ref.back.b.d.v === 2,
-    'cyclic shared identity is preserved across cross-edges',
-  )
-  equal(d.v, 1, 'original cyclic data is untouched')
+  const x = { ref: d }
+  const dag = edited({ a: { b }, x }, (draft) => void (draft.a.b.d.v = 2))
+  equal('x' in dag, false, 'other alias of shared DAG leaf is untouched and omitted from delta')
+  equal(dag.a.b.d.v, 2, 'edited path has the new value')
+  equal(d.v, 1, 'original DAG leaf is untouched')
+
+  // Detached child edited after parent slot is overwritten or truncated does not overwrite the new slot
+  {
+    const detached = edited({ a: { b: { n: 1 } }, arr: [{ v: 1 }, { v: 2 }] }, (draft) => {
+      const sub = draft.a.b
+      draft.a.b = { fresh: true }
+      sub.n = 99
+      const tail = draft.arr[1]
+      draft.arr.length = 1
+      tail.v = 88
+    })
+    equal(
+      detached,
+      { a: { b: { fresh: true } }, arr: [{ v: 1 }] },
+      'mutating detached/truncated children does not resurrect them',
+    )
+  }
+
+  // Array reverse swapping draft proxies + mutating a swapped element
+  {
+    const rev = edited({ items: [{ id: 1 }, { id: 2 }, { id: 3 }] }, (draft) => {
+      draft.items.reverse()
+      draft.items[0].id = 30
+    })
+    equal(
+      rev,
+      { items: [{ id: 30 }, { id: 2 }, { id: 1 }] },
+      'reversing array of drafts and mutating swapped element matches plain model',
+    )
+  }
 
   // Frozen user container holding a draft proxy unwraps cleanly and does not leak a Proxy
-  const boxed = edited({ a: { n: 1 }, b: null }, (draft) => {
+  const boxed = captured({ a: { n: 1 }, b: null }, (draft) => {
     draft.b = Object.freeze({ box: draft.a })
     draft.a.n = 99
   })
@@ -250,56 +348,170 @@ test('a draft propagates cross-edges into cyclic SCCs, unwraps proxies in frozen
   })
   equal(nestedFrozen, { o: { inner: { v: 2 } } }, 'mutating nested child after freezing parent draft works cleanly')
 
-  // Freezing the root draft preserves cyclic sharing
+  const lockedProp = edited({ o: Object.freeze({ inner: Object.freeze({ v: 1 }) }) }, (draft) => {
+    Object.defineProperty(draft.o, 'inner', { writable: false, configurable: false })
+    draft.o.inner.v = 2
+  })
+  equal(
+    lockedProp,
+    { o: { inner: { v: 2 } } },
+    'locking an unwrapped plain child via defineProperty still allows editing the child',
+  )
+
+  // R1-1: Object.getOwnPropertyDescriptors on a frozen draft array reports writable: true length without Proxy invariant crash
   {
-    const A = {}
-    const L = [A]
-    A.f0 = L
-    const r = edited({ r0: A, r1: L }, (d) => {
+    const frozenArr = Object.freeze([1, 2, 3])
+    let lenDesc
+    const res = edited({ arr: frozenArr, len: 0 }, (draft) => {
+      lenDesc = Object.getOwnPropertyDescriptors(draft.arr).length
+      draft.len = lenDesc.value
+    })
+    equal([res.len, lenDesc.writable, lenDesc.value], [3, true, 3], 'frozen array length descriptor is writable')
+  }
+
+  // R1-2: setter `this` binds to proxy (no dropped edits or leaked proxies), and Object.create(draft.o) writes to child alone
+  {
+    const dropRes = edited({ o: { b: 1 } }, (draft) => {
+      Object.defineProperty(draft.o, 'x', {
+        set(v) {
+          this.b = v
+        },
+        configurable: true,
+        enumerable: true,
+      })
+      draft.o.x = 99
+      delete draft.o.x
+    })
+    equal(dropRes, { o: { b: 99 } }, 'setter write through this is tracked in written and not dropped')
+
+    const leakInput = history.take({ o: { a: { n: 1 }, flag: 0 } })
+    const leakRes = captured(leakInput, (draft) => {
+      Object.defineProperty(draft.o, 'x', {
+        set(v) {
+          this.target = v
+        },
+        configurable: true,
+        enumerable: true,
+      })
+      draft.o.x = { box: draft.o.a }
+      delete draft.o.x
+      draft.o.flag = 1
+    })
+    ok(
+      leakRes.o.target.box === leakInput.o.a,
+      'setter write holding draft proxy unwraps to original without leaking Proxy',
+    )
+    Object.freeze(leakRes.o.target.box)
+
+    let childVal = 0
+    const protoRes = edited({ o: Object.freeze({ k: 1 }) }, (draft) => {
+      const child = Object.create(draft.o)
+      child.k = 2
+      childVal = child.k
+    })
+    equal(
+      [protoRes, childVal],
+      [{}, 2],
+      'writing to Object.create(draft.o) defines on child and leaves draft.o untouched',
+    )
+
+    // R2-1: writing through Object.create(draft.o) onto an accessor on unmaterialized orig refuses instead of invoking setter
+    const accessorOrig = {}
+    let setterCalls = 0
+    Object.defineProperty(accessorOrig, 'g', {
+      get() {
+        return 1
+      },
+      set() {
+        setterCalls++
+      },
+      enumerable: true,
+    })
+    throws(
+      () =>
+        edited({ o: accessorOrig }, (draft) => {
+          const child = Object.create(draft.o)
+          child.g = 2
+        }),
+      /through a getter/,
+      'Object.create(draft.o) write onto unmaterialized orig accessor refuses with getter TypeError',
+    )
+    equal(setterCalls, 0, 'unmaterialized orig setter is never invoked')
+  }
+
+  // R1-3: marking an unwrapped plain child non-writable before freeze/seal/configurable:false still wraps it
+  {
+    const innerOrig = Object.freeze({ v: 1 })
+    const oOrig = Object.freeze({ inner: innerOrig })
+    for (const lock of [
+      (o) => Object.freeze(o),
+      (o) => Object.seal(o),
+      (o) => Object.defineProperty(o, 'inner', { configurable: false }),
+    ]) {
+      const out = edited({ o: oOrig }, (draft) => {
+        Object.defineProperty(draft.o, 'inner', { writable: false })
+        lock(draft.o)
+        draft.o.inner.v = 2
+      })
+      equal(out, { o: { inner: { v: 2 } } }, 'non-writable plain child locked before edit still edits copy')
+      equal(innerOrig.v, 1, 'original inner object stays untouched')
+    }
+  }
+
+  // R1-4: defineProperty creating a new key without value/get/set (e.g. after truncation) records written and does not resurrect
+  {
+    const redefined = edited({ arr1: [1], arr2: [{ n: 1 }] }, (draft) => {
+      draft.arr1.length = 0
+      Object.defineProperty(draft.arr1, '0', { enumerable: true, writable: true, configurable: true })
+      const item = draft.arr2[0]
+      draft.arr2.length = 0
+      Object.defineProperty(draft.arr2, '0', { enumerable: true, writable: true, configurable: true })
+      item.n = 99
+    })
+    equal(
+      redefined,
+      { arr1: [undefined], arr2: [undefined] },
+      'value-less defineProperty records written and detaches truncated child',
+    )
+  }
+
+  // Freezing the root draft after mutating a child keeps only the edited path under Decision 4
+  {
+    const A = { v: 1 }
+    const r = edited({ r0: A, r1: [A] }, (d) => {
       d.r0.z = 1
       Object.freeze(d)
     })
-    ok(r.r0.f0[0] === r.r0 && r.r1 === r.r0.f0 && r.r0.z === 1, 'freezing root draft does not split a cycle')
+    equal(r, { r0: { v: 1, z: 1 } }, 'freezing root draft keeps only edited path under Decision 4')
   }
 
-  // Assigning a draft into itself inside a cycle preserves self identity
-  {
-    const A = {}
-    const B = { f0: A }
-    A.f0 = B
-    const r = edited({ r0: A }, (d) => {
-      d.r0.n = d.r0
-    })
-    ok(r.r0.n === r.r0 && r.r0.f0.f0 === r.r0, 'assigning a draft into itself inside a cycle does not split identity')
-  }
-
-  // Frozen box holding the root draft + freezing a shared child preserves identity across both aliases
+  // Frozen box holding the root draft + freezing an untouched shared sibling leaves the sibling untouched
   {
     const A = { n: 1 }
     const r = edited({ r0: A, r1: A }, (d) => {
       d.r1.z = Object.freeze({ box: d })
       Object.freeze(d.r0)
     })
-    ok(
-      r.r0 === r.r1 && r.r0.z.box.r0 === r.r0 && r.r0.z.box.r1 === r.r0,
-      'frozen box holding root keeps shared identity',
-    )
+    equal('r0' in r, false, 'untouched shared sibling r0 is omitted from delta')
+    // The kernel would reject this cycle. Inspect its resolved edge before capture.
+    const root = draftsOf(r).resolve(r.r1.z.box)
+    ok(root.r1 === r.r1 && root.r0 === A, 'frozen box holding root unwraps both edited r1 and untouched r0')
   }
 
   // Frozen box holding an untouched draft inside an unfrozen array or object resolves to the original input object
   {
-    const input = { r1: { n: 1 } }
-    const inArr = edited(input, (d) => {
+    const input = history.take({ r1: { n: 1 } })
+    const inArr = captured(input, (d) => {
       d.z = [Object.freeze({ box: d.r1 })]
     })
     ok(inArr.z[0].box === input.r1 && Object.isFrozen(inArr.z[0]), 'frozen box inside new array reuses original')
 
-    const inObj = edited(input, (d) => {
+    const inObj = captured(input, (d) => {
       d.z = { w: Object.freeze({ box: d.r1 }) }
     })
     ok(inObj.z.w.box === input.r1 && Object.isFrozen(inObj.z.w), 'frozen box inside new object reuses original')
 
-    const assigned = edited(input, (d) => {
+    const assigned = captured(input, (d) => {
       d.z = {}
       d.z.w = Object.freeze({ box: d.r1 })
     })
@@ -308,366 +520,95 @@ test('a draft propagates cross-edges into cyclic SCCs, unwraps proxies in frozen
       'frozen box assigned onto new object reuses original',
     )
 
-    const nested = edited(input, (d) => {
+    const nested = captured(input, (d) => {
       d.z = [Object.freeze({ w: { box: d.r1 } })]
     })
     ok(
       nested.z[0].w.box === input.r1 && Object.isFrozen(nested.z[0]),
       'draft through mixed frozen/unfrozen containers reuses original',
     )
-
-    const A = {}
-    A.self = A
-    const cyc = edited({ r1: A }, (d) => {
-      d.f1 = [Object.freeze({ box: d.r1 })]
-    })
-    ok(cyc.f1[0].box === A && Object.isFrozen(cyc.f1[0]), 'self-cycle boxed inside new array reuses original')
   }
 })
 
-test('differential fuzz: lazy draft matches eager canonical oracle across 500 seeded cyclic/shared graphs', () => {
-  const isPlain = (v) => {
+test('differential fuzz: per-path draft matches tree-copied plain model across 1000 seeded shared acyclic graphs and shares untouched subtrees', () => {
+  const mulberry32 = (seed) => () => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  const isPlainObj = (v) => {
     if (typeof v !== 'object' || v === null) return false
     const p = Object.getPrototypeOf(v)
-    return p === null || p === Object.prototype || Array.isArray(v)
+    return p === null || p === Object.prototype || (Array.isArray(v) && p === Array.prototype)
   }
-  const emptyLike = (of) => {
-    if (!Array.isArray(of)) return Object.create(Object.getPrototypeOf(of))
-    const e = []
-    e.length = of.length
-    return e
+  // Plain model of Decision 4: deep copy as a tree (a value reached twice becomes two independent values), run edit, freeze.
+  const deepCopyAsTree = (value) => {
+    if (!isPlainObj(value)) return value
+    const out = Array.isArray(value)
+      ? (() => {
+          const arr = []
+          arr.length = value.length
+          return arr
+        })()
+      : Object.create(Object.getPrototypeOf(value))
+    for (const k of Reflect.ownKeys(value)) {
+      if (Array.isArray(value) && k === 'length') continue
+      const d = Reflect.getOwnPropertyDescriptor(value, k)
+      if (!d || !('value' in d)) continue
+      Object.defineProperty(out, k, {
+        value: deepCopyAsTree(d.value),
+        writable: true,
+        enumerable: d.enumerable,
+        configurable: true,
+      })
+    }
+    return out
   }
-  const eagerOracle = (data, edit) => {
-    const copies = new Map([[data, emptyLike(data)]])
-    const q = [data]
-    for (let n = q.pop(); n !== undefined; n = q.pop()) {
-      const c = copies.get(n)
-      for (const k of Reflect.ownKeys(n)) {
-        if (Array.isArray(n) && k === 'length') continue
-        const d = Reflect.getOwnPropertyDescriptor(n, k)
-        if (!d || !('value' in d)) throw new TypeError('getter')
-        if (isPlain(d.value) && !copies.has(d.value)) {
-          copies.set(d.value, emptyLike(d.value))
-          q.push(d.value)
-        }
-        Object.defineProperty(c, k, {
-          value: isPlain(d.value) ? copies.get(d.value) : d.value,
-          writable: true,
-          enumerable: d.enumerable,
-          configurable: true,
-        })
-      }
-    }
-    const draft = copies.get(data)
-    if (edit(draft) !== undefined) throw new TypeError('gives nothing back')
-    const origOf = new Map([...copies].map(([o, c]) => [c, o]))
-    const same = new Map()
-    const holdsSame = (c, o) => {
-      if (Object.getPrototypeOf(c) !== Object.getPrototypeOf(o)) return false
-      if (Array.isArray(c) && c.length !== o.length) return false
-      const kc = Reflect.ownKeys(c).filter((k) => !(Array.isArray(c) && k === 'length'))
-      const ko = Reflect.ownKeys(o).filter((k) => !(Array.isArray(o) && k === 'length'))
-      if (kc.length !== ko.length) return false
-      for (const k of ko) {
-        const do_ = Reflect.getOwnPropertyDescriptor(o, k)
-        const dc = Reflect.getOwnPropertyDescriptor(c, k)
-        if (!dc || !('value' in dc) || dc.enumerable !== do_.enumerable) return false
-        if (Object.is(dc.value, do_.value)) continue
-        if (origOf.get(dc.value) !== do_.value || same.get(dc.value) === false) return false
-      }
-      return true
-    }
-    const holders = new Map()
-    for (const c of copies.values()) {
-      same.set(c, true)
-      for (const k of Reflect.ownKeys(c)) {
-        const v = Reflect.getOwnPropertyDescriptor(c, k)?.value
-        if (!origOf.has(v)) continue
-        const s = holders.get(v) ?? new Set()
-        holders.set(v, s)
-        s.add(c)
-      }
-    }
-    const left = [...copies.values()]
-    for (let c = left.pop(); c !== undefined; c = left.pop()) {
-      if (same.get(c) === false || holdsSame(c, origOf.get(c))) continue
-      same.set(c, false)
-      for (const h of holders.get(c) ?? []) if (same.get(h) === true) left.push(h)
-    }
-    const mapNode = new Map()
-    for (const c of copies.values()) if (same.get(c) === true) mapNode.set(c, origOf.get(c))
-    const seen = new Set([draft])
-    const all = [draft]
-    for (let i = 0; i < all.length; i++) {
-      const n = all[i]
-      for (const k of Reflect.ownKeys(n)) {
-        if (Array.isArray(n) && k === 'length') continue
-        const v = Reflect.getOwnPropertyDescriptor(n, k)?.value
-        if (isPlain(v) && !seen.has(v) && !mapNode.has(v)) {
-          seen.add(v)
-          all.push(v)
-        }
-      }
-    }
-    let grew = true
-    while (grew) {
-      grew = false
-      for (const n of all) {
-        if (mapNode.has(n) || Object.isExtensible(n)) continue
-        for (const k of Reflect.ownKeys(n)) {
-          if (Array.isArray(n) && k === 'length') continue
-          const v = Reflect.getOwnPropertyDescriptor(n, k)?.value
-          if (mapNode.has(v)) {
-            mapNode.set(n, emptyLike(n))
-            grew = true
-            break
-          }
-        }
-      }
-    }
-    const resolve = (v) => mapNode.get(v) ?? v
-    for (const n of all) {
-      if (mapNode.has(n)) {
-        const dst = mapNode.get(n)
-        if (dst !== origOf.get(n)) {
-          for (const k of Reflect.ownKeys(n)) {
-            if (Array.isArray(n) && k === 'length') continue
-            const d = Reflect.getOwnPropertyDescriptor(n, k)
-            if (d && 'value' in d) Object.defineProperty(dst, k, { ...d, value: resolve(d.value) })
-          }
-          if (Object.isFrozen(n)) Object.freeze(dst)
-        }
-      } else {
-        for (const k of Reflect.ownKeys(n)) {
-          if (Array.isArray(n) && k === 'length') continue
-          const d = Reflect.getOwnPropertyDescriptor(n, k)
-          if (d && 'value' in d && mapNode.has(d.value)) {
-            if (d.writable) n[k] = resolve(d.value)
-            else Object.defineProperty(n, k, { ...d, value: resolve(d.value) })
-          }
-        }
-      }
-    }
-    const finalRoot = resolve(draft)
-    const changed = {}
-    const before = new Map(Reflect.ownKeys(data).map((k) => [k, data[k]]))
-    for (const k of before.keys()) if (!Object.hasOwn(finalRoot, k)) throw new TypeError('removed')
-    for (const k of Object.keys(finalRoot)) {
-      if (!before.has(k) || !Object.is(before.get(k), finalRoot[k])) changed[k] = finalRoot[k]
-    }
-    return changed
-  }
-  const mulberry32 = (seed) => () => {
-    seed = (seed + 0x6d2b79f5) | 0
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-  const isomorphic = (a, b, origA, origB) => {
-    const ab = new Map()
-    const ba = new Map()
-    const iA = new Map(origA.map((o, i) => [o, i]))
-    const iB = new Map(origB.map((o, i) => [o, i]))
-    const stack = [[a, b, 'root']]
-    while (stack.length > 0) {
-      const [x, y, path] = stack.pop()
-      if (typeof x !== typeof y) return `${path}: typeof`
-      if (x === null || typeof x !== 'object') {
-        if (!Object.is(x, y)) return `${path}: value`
-        continue
-      }
-      if (!isPlain(x) || !isPlain(y)) {
-        if (x !== y) return `${path}: opaque`
-        continue
-      }
-      if (iA.get(x) !== iB.get(y)) return `${path}: orig sharing`
-      if (ab.has(x)) {
-        if (ab.get(x) !== y) return `${path}: sharing x`
-        continue
-      }
-      if (ba.has(y)) return `${path}: sharing y`
-      ab.set(x, y)
-      ba.set(y, x)
-      if (Array.isArray(x) !== Array.isArray(y) || Object.getPrototypeOf(x) !== Object.getPrototypeOf(y)) {
-        return `${path}: shape`
-      }
-      if (Array.isArray(x) && x.length !== y.length) return `${path}: length`
-      const kx = Reflect.ownKeys(x)
-        .filter((k) => !(Array.isArray(x) && k === 'length'))
-        .sort((u, v) => String(u).localeCompare(String(v)))
-      const ky = Reflect.ownKeys(y)
-        .filter((k) => !(Array.isArray(y) && k === 'length'))
-        .sort((u, v) => String(u).localeCompare(String(v)))
-      if (kx.length !== ky.length) return `${path}: keys`
-      for (let i = 0; i < kx.length; i++) {
-        if (kx[i] !== ky[i]) return `${path}: key name`
-        const dx = Reflect.getOwnPropertyDescriptor(x, kx[i])
-        const dy = Reflect.getOwnPropertyDescriptor(y, ky[i])
-        if (dx.enumerable !== dy.enumerable) return `${path}.${String(kx[i])}: enumerable`
-        stack.push([dx.value, dy.value, `${path}.${String(kx[i])}`])
-      }
-    }
-    return null
-  }
-  const makeWorld = (seed) => {
-    const rng = mulberry32(seed)
-    const pick = (arr) => arr[Math.floor(rng() * arr.length)]
-    const nodeCount = 2 + Math.floor(rng() * 6)
-    const nodes = Array.from({ length: nodeCount }, () => {
-      const k = rng()
-      return k < 0.3 ? [] : k < 0.45 ? Object.create(null) : {}
-    })
-    for (const n of nodes) {
-      const edges = 1 + Math.floor(rng() * 3)
-      for (let e = 0; e < edges; e++) {
-        const val = rng() < 0.65 ? pick(nodes) : rng() < 0.5 ? Math.floor(rng() * 5) : `s${Math.floor(rng() * 3)}`
-        if (Array.isArray(n)) n[e] = val
-        else if (rng() < 0.1)
-          Object.defineProperty(n, `f${e}`, { value: val, enumerable: false, writable: true, configurable: true })
-        else n[`f${e}`] = val
-      }
-    }
-    const root = {}
-    const rootKeys = 1 + Math.floor(rng() * 4)
-    for (let i = 0; i < rootKeys; i++) root[`r${i}`] = rng() < 0.85 ? pick(nodes) : Math.floor(rng() * 4)
-    const ops = Array.from({ length: 1 + Math.floor(rng() * 6) }, () => ({
-      kind: pick([
-        'setPrim',
-        'setAlias',
-        'setFresh',
-        'setFrozenBox',
-        'push',
-        'deleteNested',
-        'freeze',
-        'defineProp',
-        'revert',
-      ]),
-      targetPath: Array.from({ length: Math.floor(rng() * 3) }, (_, p) =>
-        p === 0 ? `r${Math.floor(rng() * rootKeys)}` : pick(['f0', 'f1', '0', '1']),
-      ),
-      srcPath: Array.from({ length: Math.floor(rng() * 3) }, (_, p) =>
-        p === 0 ? `r${Math.floor(rng() * rootKeys)}` : pick(['f0', 'f1', '0', '1']),
-      ),
-      key: pick(['f0', 'f1', 'z', 'n']),
-      val: Math.floor(rng() * 10),
-    }))
-    return { root, nodes: [root, ...nodes], ops }
-  }
-  const atPath = (root, path) => {
-    let cur = root
-    for (const k of path) {
-      if (cur === null || typeof cur !== 'object' || !isPlain(cur)) return undefined
-      cur = cur[k]
-    }
-    return cur !== null && typeof cur === 'object' && isPlain(cur) ? cur : undefined
-  }
-  const applyOps = (ops) => (draft) => {
-    for (const op of ops) {
-      const target = atPath(draft, op.targetPath)
-      if (target === undefined) continue
-      const src = atPath(draft, op.srcPath)
-      try {
-        switch (op.kind) {
-          case 'setPrim':
-            if (!Array.isArray(target)) target[op.key] = op.val
-            else target[0] = op.val
-            break
-          case 'setAlias':
-            if (src !== undefined) {
-              if (!Array.isArray(target)) target[op.key] = src
-              else target[0] = src
-            }
-            break
-          case 'setFresh':
-            if (!Array.isArray(target)) target[op.key] = { fresh: op.val, ref: src ?? null }
-            break
-          case 'setFrozenBox':
-            if (!Array.isArray(target)) target[op.key] = Object.freeze({ box: src ?? draft })
-            break
-          case 'push':
-            if (Array.isArray(target)) target.push(src ?? op.val)
-            break
-          case 'deleteNested':
-            if (target !== draft && !Array.isArray(target)) delete target[op.key]
-            break
-          case 'freeze':
-            Object.freeze(target)
-            break
-          case 'defineProp':
-            if (!Array.isArray(target) && Object.isExtensible(target)) {
-              Object.defineProperty(target, op.key, {
-                value: op.val,
-                enumerable: false,
-                writable: true,
-                configurable: true,
-              })
-            }
-            break
-          case 'revert':
-            if (!Array.isArray(target) && Object.hasOwn(target, op.key)) {
-              const old = target[op.key]
-              target[op.key] = '__tmp__'
-              target[op.key] = old
-            }
-            break
-        }
-      } catch {}
-    }
-  }
-  for (let seed = 1; seed <= 500; seed++) {
-    const wA = makeWorld(seed)
-    const wB = makeWorld(seed)
-    let rA, eA, rB, eB
-    try {
-      rA = edited(wA.root, applyOps(wA.ops))
-    } catch (e) {
-      eA = e
-    }
-    try {
-      rB = eagerOracle(wB.root, applyOps(wB.ops))
-    } catch (e) {
-      eB = e
-    }
-    equal(Boolean(eA), Boolean(eB), `seed ${seed}: throw parity`)
-    if (!eA) {
-      const diff = isomorphic(rA, rB, wA.nodes, wB.nodes)
-      equal(diff, null, `seed ${seed}: ${diff}`)
-    }
-  }
-})
-
-test('differential fuzz: lazy draft matches structuredClone direct-edit model across 1000 seeded graphs', () => {
-  const mulberry32 = (seed) => () => {
-    seed = (seed + 0x6d2b79f5) | 0
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-  const freezeAll = (value, seen = new Set()) => {
-    if (typeof value !== 'object' || value === null || seen.has(value)) return
+  // Some operations introduce cycles. Compare even those edits before kernel validation,
+  // following a draft through the same resolver the kernel uses for an object field.
+  const resolve = (value, drafts) =>
+    drafts && typeof value === 'object' && value !== null ? drafts.resolve(value) : value
+  const freezeAll = (value, drafts, seen = new Set()) => {
+    if (!isPlainObj(value) || seen.has(value)) return
     seen.add(value)
     Object.freeze(value)
-    for (const k of Object.keys(value)) freezeAll(value[k], seen)
-  }
-  const canonicalize = (value) => {
-    const ids = new Map()
-    const encode = (x) => {
-      if (typeof x !== 'object' || x === null) return x
-      if (ids.has(x)) return { $ref: ids.get(x) }
-      const id = ids.size
-      ids.set(x, id)
-      const out = { $id: id, $arr: Array.isArray(x) }
-      for (const k of Object.keys(x)) out[k] = encode(x[k])
-      return out
+    for (const k of Reflect.ownKeys(value)) {
+      if (Array.isArray(value) && k === 'length') continue
+      const d = Reflect.getOwnPropertyDescriptor(value, k)
+      if (d && 'value' in d) freezeAll(resolve(d.value, drafts), drafts, seen)
     }
-    const res = {}
-    for (const k of Object.keys(value)) res[k] = encode(value[k])
-    return JSON.stringify(res)
+  }
+  // Compare two values strictly by value (prototype, array length & holes, own keys, enumerability, nested values),
+  // supporting intra-edit cycles via pair memoization so self-referencing edits never overflow the stack.
+  const sameByValue = (a, b, drafts, seen = new Map()) => {
+    if (Object.is(a, b)) return true
+    if (!isPlainObj(a) || !isPlainObj(b)) return false
+    if (Array.isArray(a) !== Array.isArray(b)) return false
+    if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false
+    if (Array.isArray(a) && a.length !== b.length) return false
+    let paired = seen.get(a)
+    if (paired?.has(b)) return true
+    if (paired === undefined) {
+      paired = new Set()
+      seen.set(a, paired)
+    }
+    paired.add(b)
+    const ka = Reflect.ownKeys(a).filter((k) => !(Array.isArray(a) && k === 'length'))
+    const kb = Reflect.ownKeys(b).filter((k) => !(Array.isArray(b) && k === 'length'))
+    if (ka.length !== kb.length) return false
+    for (const k of ka) {
+      const da = Reflect.getOwnPropertyDescriptor(a, k)
+      const db = Reflect.getOwnPropertyDescriptor(b, k)
+      if (!da || !db || 'value' in da !== 'value' in db || da.enumerable !== db.enumerable) return false
+      if ('value' in da && !sameByValue(resolve(da.value, drafts), db.value, drafts, seen)) return false
+    }
+    return true
   }
   const walkTo = (root, path) => {
     let cur = root
     for (const k of path) {
-      if (typeof cur !== 'object' || cur === null || !(k in cur)) return undefined
+      if (typeof cur !== 'object' || cur === null || !Object.hasOwn(cur, k)) return undefined
       cur = cur[k]
     }
     return cur
@@ -677,71 +618,177 @@ test('differential fuzz: lazy draft matches structuredClone direct-edit model ac
       const at = walkTo(target, op.path)
       if (typeof at !== 'object' || at === null) continue
       const key = Array.isArray(at) ? String(Math.min(op.v % 3, at.length)) : op.key
-      if (op.kind === 'set') at[key] = op.v
-      else if (op.kind === 'alias') {
-        const other = walkTo(target, op.path2)
-        if (other !== undefined) at[key] = other
-      } else if (op.kind === 'push') {
-        if (Array.isArray(at)) at.push(op.v)
-        else at[key] = [op.v]
-      } else if (op.kind === 'freeze') Object.freeze(at)
-      else if (op.kind === 'define') {
-        Object.defineProperty(at, key, { value: op.v, writable: true, enumerable: true, configurable: true })
-      } else if (op.kind === 'box') {
-        at[key] = Object.freeze({ box: walkTo(target, op.path2) })
-      } else if (op.kind === 'arrBox') {
-        at[key] = [Object.freeze({ box: walkTo(target, op.path2) })]
-      } else if (op.kind === 'objBox') {
-        at[key] = { w: Object.freeze({ box: walkTo(target, op.path2) }) }
+      try {
+        switch (op.kind) {
+          case 'set':
+            at[key] = op.v
+            break
+          case 'alias': {
+            const other = walkTo(target, op.path2)
+            if (other !== undefined) at[key] = other
+            break
+          }
+          case 'setFresh':
+            if (!Array.isArray(at)) at[key] = { fresh: op.v, ref: walkTo(target, op.path2) ?? null }
+            break
+          case 'push':
+            if (Array.isArray(at)) at.push(op.v)
+            else at[key] = [op.v]
+            break
+          case 'pop':
+            if (Array.isArray(at) && at.length > 0) at.pop()
+            break
+          case 'reverse':
+            if (Array.isArray(at)) at.reverse()
+            break
+          case 'truncate':
+            if (Array.isArray(at) && at.length > 0) at.length = Math.max(0, at.length - 1)
+            break
+          case 'deleteNested':
+            if (at !== target && !Array.isArray(at)) delete at[key]
+            break
+          case 'freeze':
+            Object.freeze(at)
+            break
+          case 'define':
+            if (!Array.isArray(at) && Object.isExtensible(at)) {
+              Object.defineProperty(at, key, {
+                value: op.v,
+                writable: true,
+                enumerable: at === target ? true : op.enum,
+                configurable: true,
+              })
+            }
+            break
+          case 'setProtoNull':
+            if (at !== target && !Array.isArray(at) && Object.isExtensible(at)) Object.setPrototypeOf(at, null)
+            break
+          case 'revert':
+            if (!Array.isArray(at) && Object.hasOwn(at, key)) {
+              const old = at[key]
+              at[key] = '__tmp__'
+              at[key] = old
+            }
+            break
+          case 'box':
+            at[key] = Object.freeze({ box: walkTo(target, op.path2) })
+            break
+          case 'arrBox':
+            at[key] = [Object.freeze({ box: walkTo(target, op.path2) })]
+            break
+          case 'objBox':
+            at[key] = { w: Object.freeze({ box: walkTo(target, op.path2) }) }
+            break
+        }
+      } catch {
+        // Ignore operations rejected identically by frozen/non-extensible objects in both draft and plain model
       }
     }
   }
-  const kinds = ['set', 'set', 'alias', 'push', 'freeze', 'define', 'box', 'arrBox', 'objBox']
-  const pathKeys = ['r0', 'r1', 'f0', 'f1', 'f2', '0', '1', '2']
-  const srcKeys = ['r0', 'r1', 'f0', 'f1', '0', '1']
+  const kinds = [
+    'set',
+    'set',
+    'set',
+    'alias',
+    'setFresh',
+    'push',
+    'pop',
+    'reverse',
+    'truncate',
+    'deleteNested',
+    'freeze',
+    'define',
+    'setProtoNull',
+    'revert',
+    'box',
+    'arrBox',
+    'objBox',
+  ]
+  const pathKeys = ['r0', 'r1', 'f0', 'f1', '0', '1']
   const propKeys = ['f0', 'f1', 'n', 'z']
+
   for (let seed = 1; seed <= 1000; seed++) {
     const rng = mulberry32(seed)
     const pick = (xs) => xs[Math.floor(rng() * xs.length)]
-    const objs = Array.from({ length: 2 + Math.floor(rng() * 6) }, () => (rng() < 0.25 ? [] : {}))
-    for (const o of objs) {
-      const count = 1 + Math.floor(rng() * 3)
-      for (let j = 0; j < count; j++) {
-        const v = rng() < 0.5 ? pick(objs) : Math.floor(rng() * 10)
-        if (Array.isArray(o)) o.push(v)
-        else o[`f${j}`] = v
-      }
+    // Build a layered acyclic DAG with heavy sharing (layers 0..2 only point to strictly higher layers -> guaranteed acyclic)
+    const leaves = Array.from({ length: 3 }, (_, i) => (rng() < 0.25 ? [i, i + 1] : { v: i }))
+    const mids = Array.from({ length: 3 }, () => {
+      if (rng() < 0.3) return [pick(leaves), pick(leaves)]
+      const o = rng() < 0.2 ? Object.create(null) : {}
+      o.f0 = pick(leaves)
+      o.f1 = rng() < 0.6 ? pick(leaves) : Math.floor(rng() * 10)
+      return o
+    })
+    const untouchedSibling = { sentinel: seed, nested: [1, 2] }
+    const input = {
+      r0: pick(mids),
+      r1: pick(mids),
+      untouched: untouchedSibling,
+      n: 1,
     }
-    const input = { r0: objs[0], r1: pick(objs), n: 1 }
-    const model = structuredClone(input)
+    const model = deepCopyAsTree(input)
     freezeAll(input)
-    const ops = Array.from({ length: 1 + Math.floor(rng() * 4) }, () => ({
+
+    const ops = Array.from({ length: 1 + Math.floor(rng() * 5) }, () => ({
       kind: pick(kinds),
       path: Array.from({ length: Math.floor(rng() * 4) }, () => pick(pathKeys)),
-      path2: Array.from({ length: Math.floor(rng() * 3) }, () => pick(srcKeys)),
+      path2: Array.from({ length: Math.floor(rng() * 3) }, () => pick(pathKeys)),
       v: Math.floor(rng() * 100),
       key: pick(propKeys),
+      enum: rng() < 0.7,
     }))
-    let got, gotErr, want, wantErr
-    try {
-      got = { ...input, ...edited(input, runOps(ops)) }
-    } catch (e) {
-      gotErr = e
-    }
-    try {
-      runOps(ops)(model)
-      want = model
-    } catch (e) {
-      wantErr = e
-    }
-    equal(Boolean(gotErr), Boolean(wantErr), `seed ${seed}: throw parity`)
-    if (!gotErr) {
-      equal(canonicalize(got), canonicalize(want), `seed ${seed}: content and sharing parity`)
-    }
+
+    const delta = edited(input, runOps(ops))
+    runOps(ops)(model)
+    freezeAll(model)
+
+    // 1. Every returned value freezes cleanly (no leaked draft Proxy anywhere)
+    const drafts = draftsOf(delta)
+    freezeAll(delta, drafts)
+    // 2. Untouched top-level field is omitted from delta and keeps original identity
+    equal('untouched' in delta, false, `seed ${seed}: untouched top-level field omitted from delta`)
+    const combined = { ...input, ...delta }
+    ok(combined.untouched === untouchedSibling, `seed ${seed}: untouched top-level field shares original object`)
+    // 3. Exact value equality against tree-copied plain model
+    ok(sameByValue(combined, model, drafts), `seed ${seed}: draft matches tree-copied plain model by value`)
   }
 })
 
 for (const [name, kernel] of kernels) {
+  test(`${name}: answers can read the frozen arguments and work inputs and sort a copy`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    const first = ({ ids }) => {
+      ok(Object.isFrozen(ids))
+      return [...ids].sort()[0]
+    }
+    const s = sys.start(
+      's',
+      state()({
+        answers: (answer) => ({
+          DIRECT: answer({
+            work: first,
+            done: (outcome, { args, input }) => {
+              ok(args === input && Object.isFrozen(args.ids))
+              return outcome.value
+            },
+          }),
+          PREPARED: answer({
+            prepare: (args) => {
+              // prepare can pass arguments to a helper with a mutable signature, but the values stay frozen.
+              throws(() => args.id++, TypeError)
+              throws(() => args.ids.sort(), TypeError)
+              return { ids: [args.id, ...args.ids] }
+            },
+            work: first,
+          }),
+        }),
+      }),
+    )
+    equal(await sys.ask(s, 'DIRECT', { ids: [3, 2] }).outcome, { ok: true, value: 2 })
+    equal(await sys.ask(s, 'PREPARED', { id: 3, ids: [2, 1] }).outcome, { ok: true, value: 1 })
+    equal(defects, [])
+  })
+
   // ---- A load that asks ----
 
   test(`${name}: a load that asks hands done how the ask ended, and asks again when what it asks with changes`, async (t) => {
@@ -749,7 +796,7 @@ for (const [name, kernel] of kernels) {
     const files = state()({
       data: { asked: [] },
       answers: (answer) => ({
-        READ: answer('READ', {
+        READ: answer({
           prepare: (args, { refuse }) => {
             if (args.path === 'gone') throw refuse('missing', 'no such file', { path: args.path })
             return args
@@ -1107,7 +1154,7 @@ for (const [name, kernel] of kernels) {
     const seen = []
     backend.sys.start('brain', answering(seen))
     window.sys.attach(backend.sys.port)
-    const asker = stateIn({ peers: { brain: true } })()({
+    const asker = defineNet({ peers: { brain: true } }).state()({
       data: { ended: [] },
       loads: (load) => ({
         asked: load({
@@ -1135,7 +1182,7 @@ for (const [name, kernel] of kernels) {
       if (bare === 'nobody') throw new Error('no feature is called nobody')
       return bare
     }
-    const loads = stateIn({ resolve: refusing })()({
+    const loads = defineNet({ resolve: refusing }).state()({
       data: { ended: {} },
       loads: (load) => ({
         refused: load('nobody', 'READ', {
@@ -1166,7 +1213,7 @@ for (const [name, kernel] of kernels) {
       'brain',
       state()({
         answers: (answer) => ({
-          SURFACE: answer('SURFACE', {
+          SURFACE: answer({
             work: (args, { progress }) => (progress(1), { for: args.surface }),
             done: (outcome) => outcome.value,
           }),
@@ -1174,7 +1221,7 @@ for (const [name, kernel] of kernels) {
       }),
     )
     window.sys.attach(backend.sys.port)
-    const surface = stateIn({ peers: { brain: true } })()({
+    const surface = defineNet({ peers: { brain: true } }).state()({
       data: { named: null, asPeer: null, heard: [] },
       loads: (load) => ({
         named: load('brain', 'SURFACE', {
@@ -1205,7 +1252,7 @@ for (const [name, kernel] of kernels) {
     const asked = []
     const slow = state()({
       answers: (answer) => ({
-        WAIT: answer('WAIT', {
+        WAIT: answer({
           work: (_input, { signal }) => (asked.push(signal), gate.promise),
           done: (outcome) => outcome.value,
         }),
@@ -1237,14 +1284,17 @@ for (const [name, kernel] of kernels) {
 
   // ---- A change written as an edit of a draft ----
 
-  test(`${name}: a draft's edit is the change, sharing what it did not touch and holding what is opaque as it is`, async (t) => {
+  test(`${name}: a draft's edit is the change, sharing what it did not touch and refusing non-plain state data`, async (t) => {
     const { sys, defects } = make(t, kernel)
-    const opaque = new Opaque(1)
+    throws(
+      () => state()({ data: { handle: new Opaque(1) } }),
+      /not plain data/,
+      'non-plain class instance in state data is refused by define',
+    )
     const runs = state()({
       data: {
         runs: { a: { status: 'running', steps: [1, 2] }, b: { status: 'running', steps: [3] } },
         other: { kept: [1] },
-        handle: opaque,
         n: 0,
       },
       on: {
@@ -1256,7 +1306,6 @@ for (const [name, kernel] of kernels) {
           },
         }),
         NOTHING: () => ({ data: () => {} }),
-        TOUCH: () => ({ data: (draft) => void (draft.handle.n = 2) }),
       },
     })
     const s = sys.start('runs', runs)
@@ -1269,19 +1318,12 @@ for (const [name, kernel] of kernels) {
     equal(after.n, 1)
     ok(after.runs.b === before.runs.b, 'a part the edit did not touch is the very value it was')
     ok(after.other === before.other, 'and so is a field it did not touch')
-    ok(after.handle === opaque, 'what is opaque is held as it is, never copied')
     ok(Object.isFrozen(after.runs.a.steps), 'what the edit made is frozen once it is the state’s')
     ok(Object.isFrozen(before.runs.a.steps) && before.runs.a.steps.length === 2, 'and what was read is unchanged')
 
     sys.send(s, { type: 'NOTHING' })
     await sys.settled()
     ok(sys.read(s).data.runs === after.runs, 'an edit that changes nothing changes nothing')
-    sys.send(s, { type: 'TOUCH' })
-    await sys.settled()
-    ok(
-      sys.read(s).data.handle === opaque && opaque.n === 2,
-      'an opaque value changed in place is the program’s to keep',
-    )
     equal(defects, [])
   })
 
@@ -1367,7 +1409,7 @@ for (const [name, kernel] of kernels) {
         entered: ({ raise }) => void raise({ type: 'RAISED' }),
         answers: (answer) => ({
           NOW: () => answered(1, { data: add('answered') }),
-          SLOW: answer('SLOW', {
+          SLOW: answer({
             prepare: () => prepared(2, { data: add('prepared') }),
             work: (input) => input,
             done: (outcome) => answered(outcome.value, { data: add('done') }),
@@ -1403,11 +1445,13 @@ for (const [name, kernel] of kernels) {
         on: { GO: () => ({ data: (draft) => void (draft.n = 1) }) },
       }),
     )
+    const before = sys.read(s).data
+    ok(before.deep !== deep)
     sys.send(s, { type: 'GO' })
     await sys.settled()
     const after = sys.read(s).data
     equal(after.n, 1)
-    ok(after.deep === deep, 'the deep field it did not touch is the very value it was')
+    ok(after.deep === before.deep, 'the deep field it did not touch is the very value it was')
     equal(defects, [])
   })
 
@@ -1438,16 +1482,22 @@ for (const [name, kernel] of kernels) {
     sys.send(s, { type: 'NEXT' })
     await sys.settled()
     const after = sys.read(s).data
-    equal([after.b.n, after.a === after.b], [7, true], 'a later edit changes it, and what shares it with it')
+    equal(
+      [after.b.n, after.a.n, after.a === after.b],
+      [7, 1, false],
+      'a later edit changes b alone and leaves a as it was (a value reached twice is a value, not a cell)',
+    )
     equal(defects.length, 1)
   })
 
-  // ---- An effect ----
+  // ---- A short hold ----
 
-  test(`${name}: an effect runs once the entering step has left, raises to its state, and is undone last first`, async (t) => {
+  test(`${name}: a short hold runs once the entering step has left, reports to its state, aborts its signal, and runs its cleanup on exit`, async (t) => {
     const { sys, defects } = make(t, kernel)
     const did = []
     let push
+    let watchSignal
+    let watchAborts = 0
     const s = sys.start(
       's',
       state()({
@@ -1457,15 +1507,23 @@ for (const [name, kernel] of kernels) {
         states: {
           open: {
             data: { tag: 'o' },
-            effect: ({ data, raise, onExit, defer, signal }) => {
-              did.push(['effect', data.root, data.tag])
-              push = (what) => raise({ type: 'CHANGED', what })
-              onExit(() => did.push('onExit', signal.aborted))
-              const takeBack = defer(() => did.push('never'))
-              defer(() => did.push('defer'))
-              takeBack()
-              return () => did.push('returned')
-            },
+            holds: (hold) => ({
+              watch: hold((data, { report, signal }) => {
+                watchSignal = signal
+                signal.addEventListener('abort', () => {
+                  watchAborts += 1
+                  did.push('watch-aborted')
+                })
+                did.push(['hold', data.root, data.tag, signal.aborted])
+                push = (what) => report({ type: 'CHANGED', what })
+                return () => did.push('released')
+              }),
+              asyncWatch: hold(async (data) => {
+                await Promise.resolve()
+                did.push(['async', data.tag])
+                return () => did.push('async-released')
+              }),
+            }),
             on: { CHANGED: (event, { data }) => ({ data: { seen: [...data.seen, event.what] } }) },
           },
           closed: {},
@@ -1473,61 +1531,306 @@ for (const [name, kernel] of kernels) {
       }),
     )
     await sys.settled()
-    equal(did, [['effect', 'r', 'o']], 'it runs with the data the state was entered with')
+    equal(
+      did,
+      [
+        ['hold', 'r', 'o', false],
+        ['async', 'o'],
+      ],
+      'it runs with the data the state was entered with',
+    )
+    equal(watchSignal.aborted, false, 'signal stays live after acquire lands')
     push('a')
     push('b')
     await sys.settled()
-    equal(sys.read(s).data.seen, ['a', 'b'], 'what it raises is handled by the state, in order')
+    equal(sys.read(s).data.seen, ['a', 'b'], 'what it reports is handled by the state, in order')
     sys.send(s, { type: 'CLOSE' })
     await sys.settled()
+    equal(watchSignal.aborted, true, 'leaving aborts the short hold signal')
+    equal(watchAborts, 1, 'signal aborts once on exit')
+    ok(did.indexOf('watch-aborted') < did.indexOf('released'), 'signal aborts before returned cleanup runs')
     equal(
-      did.slice(1),
-      ['returned', 'defer', 'onExit', true],
-      'leaving undoes it, what it gave first and the rest last first',
+      did.slice(2).sort(),
+      ['async-released', 'released', 'watch-aborted'],
+      'leaving aborts signal and runs each returned cleanup',
     )
     push('c')
     await sys.settled()
-    equal(sys.read(s).data.seen, ['a', 'b'], 'and what it raises after reaches nothing')
+    equal(sys.read(s).data.seen, ['a', 'b'], 'and what it reports after reaches nothing')
     equal(defects, [])
   })
 
-  test(`${name}: an effect that throws has what it set up undone, and is a defect`, async (t) => {
+  test(`${name}: a short hold aborts its signal once on exit, close, throw, rejection, in-flight exit, and abort-only teardown`, async (t) => {
+    // 1. close() aborts signal once before returned cleanup, and abort-only (no returned cleanup) runs on exit & close
+    {
+      const { sys, defects } = make(t, kernel)
+      const order = []
+      let closeSignal
+      let abortOnlyExitSignal
+      let abortOnlyCloseSignal
+      let closeAborts = 0
+      let exitOnlyAborts = 0
+      let closeOnlyAborts = 0
+      const s = sys.start(
+        's',
+        state()({
+          initial: 'open',
+          on: { LEAVE: () => ({ at: 'closed' }) },
+          states: {
+            open: {
+              holds: (hold) => ({
+                abortOnlyExit: hold((_d, { signal }) => {
+                  abortOnlyExitSignal = signal
+                  signal.addEventListener('abort', () => {
+                    exitOnlyAborts += 1
+                    order.push('exit-only-aborted')
+                  })
+                }),
+              }),
+            },
+            closed: {},
+          },
+        }),
+      )
+      sys.start(
+        'stays',
+        state()({
+          holds: (hold) => ({
+            withCleanup: hold((_d, { signal }) => {
+              closeSignal = signal
+              signal.addEventListener('abort', () => {
+                closeAborts += 1
+                order.push('close-aborted')
+              })
+              return () => void order.push('close-cleanup')
+            }),
+            abortOnlyClose: hold((_d, { signal }) => {
+              abortOnlyCloseSignal = signal
+              signal.addEventListener('abort', () => {
+                closeOnlyAborts += 1
+                order.push('close-only-aborted')
+              })
+            }),
+          }),
+        }),
+      )
+      await sys.settled()
+      equal([abortOnlyExitSignal.aborted, closeSignal.aborted, abortOnlyCloseSignal.aborted], [false, false, false])
+      sys.send(s, { type: 'LEAVE' })
+      await sys.settled()
+      equal([abortOnlyExitSignal.aborted, exitOnlyAborts], [true, 1], 'abort-only short hold aborts once on exit')
+      sys.close()
+      await sys.settled()
+      equal(
+        [closeSignal.aborted, closeAborts, abortOnlyCloseSignal.aborted, closeOnlyAborts],
+        [true, 1, true, 1],
+        'close() aborts active short holds once each',
+      )
+      ok(order.indexOf('close-aborted') < order.indexOf('close-cleanup'), 'close() aborts before returned cleanup')
+      equal(defects, [])
+    }
+
+    // 2. sync throw and async rejection each abort the signal once (undoing abort listeners) and raise one defect
+    {
+      const { sys, defects } = make(t, kernel)
+      let syncSignal
+      let asyncSignal
+      let syncAborts = 0
+      let asyncAborts = 0
+      const undone = []
+      sys.start(
+        's',
+        state()({
+          holds: (hold) => ({
+            syncThrow: hold((_d, { signal }) => {
+              syncSignal = signal
+              signal.addEventListener('abort', () => {
+                syncAborts += 1
+                undone.push('sync')
+              })
+              throw new Error('sync fail partway')
+            }),
+            asyncReject: hold(async (_d, { signal }) => {
+              asyncSignal = signal
+              signal.addEventListener('abort', () => {
+                asyncAborts += 1
+                undone.push('async')
+              })
+              await Promise.resolve()
+              throw new Error('async fail partway')
+            }),
+          }),
+        }),
+      )
+      await sys.settled()
+      equal([syncSignal.aborted, syncAborts], [true, 1], 'sync throw aborts signal once')
+      equal([asyncSignal.aborted, asyncAborts], [true, 1], 'async rejection aborts signal once')
+      equal(undone.sort(), ['async', 'sync'])
+      equal(defects.length, 2, defects.join('; '))
+      ok(
+        defects.some((m) => /sync fail partway/.test(m)),
+        defects.join('; '),
+      )
+      ok(
+        defects.some((m) => /async fail partway/.test(m)),
+        defects.join('; '),
+      )
+    }
+
+    // 3. async short hold left while still acquiring aborts once (never twice) and still runs its returned cleanup
+    {
+      const { sys, defects } = make(t, kernel)
+      const gate = later()
+      const events = []
+      let inFlightSignal
+      let inFlightAborts = 0
+      const s = sys.start(
+        's',
+        state()({
+          initial: 'open',
+          on: { LEAVE: () => ({ at: 'closed' }) },
+          states: {
+            open: {
+              holds: (hold) => ({
+                slow: hold(async (_d, { signal }) => {
+                  inFlightSignal = signal
+                  signal.addEventListener('abort', () => {
+                    inFlightAborts += 1
+                    events.push('aborted')
+                  })
+                  await gate.promise
+                  return () => void events.push('cleanup')
+                }),
+              }),
+            },
+            closed: {},
+          },
+        }),
+      )
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      equal(inFlightSignal.aborted, false)
+      sys.send(s, { type: 'LEAVE' })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      equal([inFlightSignal.aborted, inFlightAborts], [true, 1], 'leaving while acquiring aborts immediately')
+      gate.resolve()
+      await sys.settled()
+      equal(inFlightAborts, 1, 'resolving after in-flight exit does not abort a second time')
+      equal(events, ['aborted', 'cleanup'])
+      equal(defects, [])
+    }
+
+    // 4. short hold whose acquire starts after the host signal already aborted sees signal.aborted === true immediately
+    {
+      const queued = []
+      const calls = (_what, _id, job, landed) => {
+        queued.push(() => {
+          let gave
+          try {
+            gave = job()
+          } catch (error) {
+            landed({ ok: false, error })
+            return
+          }
+          void Promise.resolve(gave).then(
+            (value) => landed({ ok: true, value }),
+            (error) => landed({ ok: false, error }),
+          )
+        })
+      }
+      const { sys, defects } = make(t, kernel, { calls })
+      let seenAbortedOnEntry
+      let cleaned = 0
+      const s = sys.start(
+        's',
+        state()({
+          initial: 'open',
+          on: { LEAVE: () => ({ at: 'closed' }) },
+          states: {
+            open: {
+              holds: (hold) => ({
+                late: hold((_d, { signal }) => {
+                  seenAbortedOnEntry = signal.aborted
+                  return () => {
+                    cleaned += 1
+                  }
+                }),
+              }),
+            },
+            closed: {},
+          },
+        }),
+      )
+      // Leave before the queued acquire ever starts so hostSignal is already aborted on entry
+      sys.send(s, { type: 'LEAVE' })
+      while (queued.length > 0) {
+        const next = queued.shift()
+        next()
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+      await sys.settled()
+      equal(seenAbortedOnEntry, true, 'short hold receives an already-aborted signal when left before acquire starts')
+      equal(cleaned, 1, 'cleanup still runs when late acquire returns one')
+      equal(defects, [])
+    }
+  })
+
+  test(`${name}: a short hold that throws or returns a non-function is a defect`, async (t) => {
     const { sys, defects } = make(t, kernel)
-    const did = []
+    let badSyncSig
+    let badAsyncSig
+    let badThenSig
+    // oxlint-disable-next-line unicorn/no-thenable
+    const badThen = Object.defineProperty({}, 'then', {
+      get() {
+        throw new Error('short hold then threw')
+      },
+    })
     sys.start(
-      's',
+      's1',
       state()({
-        effect: ({ onExit }) => {
-          onExit(() => did.push('undone'))
-          throw new Error('could not subscribe')
-        },
+        holds: (hold) => ({
+          throwsSync: hold(() => {
+            throw new Error('could not subscribe')
+          }),
+          throwsAsync: hold(async () => {
+            await Promise.resolve()
+            throw new Error('async subscribe failed')
+          }),
+          badReturn: hold((_d, { signal }) => {
+            badSyncSig = signal
+            return 5
+          }),
+          badAsyncReturn: hold(async (_d, { signal }) => {
+            badAsyncSig = signal
+            return 42
+          }),
+          badThenReturn: hold((_d, { signal }) => {
+            badThenSig = signal
+            return badThen
+          }),
+        }),
       }),
     )
     await sys.settled()
-    equal(did, ['undone'])
-    equal(defects.length, 1)
-    ok(/could not subscribe/.test(defects[0]), defects[0])
-  })
-
-  test(`${name}: an effect that gives what is no function is a defect, and a hold under its name is refused`, async (t) => {
-    const { sys, defects } = make(t, kernel)
-    sys.start('s', state()({ effect: () => 5 }))
-    await sys.settled()
-    equal(defects.length, 1)
-    ok(/gives what lets go of it/.test(defects[0]), defects[0])
-    throws(
-      () =>
-        state()({
-          effect: () => undefined,
-          holds: (hold) => ({ '@apackdev/state/effect': hold({ acquire: () => 1, release: () => {} }) }),
-        }),
-      /which is the name of its effect/,
+    equal(defects.length, 5, defects.join('; '))
+    ok(
+      defects.some((m) => /could not subscribe/.test(m)),
+      defects.join('; '),
     )
+    ok(
+      defects.some((m) => /async subscribe failed/.test(m)),
+      defects.join('; '),
+    )
+    ok(
+      defects.some((m) => /short hold then threw/.test(m)),
+      defects.join('; '),
+    )
+    equal(defects.filter((m) => /gives what lets go of it/.test(m)).length, 2, defects.join('; '))
+    equal([badSyncSig.aborted, badAsyncSig.aborted, badThenSig.aborted], [true, true, true])
   })
 
-  test(`${name}: a cleanup of an effect that throws is a defect, once every other has run`, async (t) => {
+  test(`${name}: a short hold cleanup that throws is a defect`, async (t) => {
     const { sys, defects } = make(t, kernel)
-    const did = []
     const s = sys.start(
       's',
       state()({
@@ -1535,15 +1838,11 @@ for (const [name, kernel] of kernels) {
         on: { OFF: () => ({ at: 'off' }) },
         states: {
           on: {
-            effect: ({ onExit }) => {
-              onExit(() => did.push('first set up'))
-              onExit(() => {
-                throw new Error('could not unsubscribe')
-              })
-              onExit(() => {
+            holds: (hold) => ({
+              watch: hold(() => () => {
                 throw new Error('could not close')
-              })
-            },
+              }),
+            }),
           },
           off: {},
         },
@@ -1552,31 +1851,72 @@ for (const [name, kernel] of kernels) {
     await sys.settled()
     sys.send(s, { type: 'OFF' })
     await sys.settled()
-    equal([sys.read(s).at, did], ['off', ['first set up']])
+    equal(sys.read(s).at, 'off')
     equal(defects.length, 1, defects.join('; '))
-    ok(/could not close/.test(defects[0]), `the first to throw is the one said: ${defects[0]}`)
+    ok(/could not close/.test(defects[0]), defects[0])
   })
 
-  test(`${name}: an effect tells by its state's names and reports to its starter, each in a step of its own`, async (t) => {
+  test(`${name}: a short hold returning undefined (sync or async) enters and leaves cleanly with zero defects`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    const ran = []
+    const s = sys.start(
+      's',
+      state()({
+        initial: 'on',
+        on: { OFF: () => ({ at: 'off' }) },
+        states: {
+          on: {
+            holds: (hold) => ({
+              syncEmpty: hold(() => {
+                ran.push('sync')
+                return undefined
+              }),
+              asyncEmpty: hold(async () => {
+                await Promise.resolve()
+                ran.push('async')
+                return undefined
+              }),
+            }),
+          },
+          off: {},
+        },
+      }),
+    )
+    await sys.settled()
+    equal([...ran].sort(), ['async', 'sync'])
+    sys.send(s, { type: 'OFF' })
+    await sys.settled()
+    equal(sys.read(s).at, 'off')
+    equal(defects, [], 'short holds returning undefined raise no defects on acquire or release')
+  })
+
+  test(`${name}: a short hold reports to an internal handler which tells by its state's names and reports to its starter`, async (t) => {
     const { sys, defects } = make(t, kernel)
     const heard = []
     sys.peer('pack/shell', (event) => void heard.push(`peer ${event.type} ${event.path}`))
     sys.start('pack/log', state()({ on: { LINE: (event) => void heard.push(`log ${event.line}`) } }))
-    let send
-    const kid = stateIn({ resolve: (bare) => `pack/${bare}`, peers: { shell: true } })()({
+    let push
+    const kid = defineNet({ resolve: (bare) => `pack/${bare}`, peers: { shell: true } }).state()({
       data: { path: 'p', noted: false },
       initial: 'open',
       on: { CLOSE: () => ({ at: 'closed' }) },
       states: {
         open: {
-          internal: { NOTED: (_, { data }) => ({ data: { ...data, noted: true } }) },
-          effect: ({ data, tell, report, raise }) => {
-            send = { tell, report }
-            tell('shell', { type: 'OPENED', path: data.path })
-            tell('log', { type: 'LINE', line: data.path })
-            report({ type: 'READY', path: data.path })
-            raise({ type: 'NOTED' })
+          internal: {
+            RELAY: ({ path }, { data, tell, report }) => {
+              tell('shell', { type: 'OPENED', path })
+              tell('log', { type: 'LINE', line: path })
+              report({ type: 'READY', path })
+              return { data: { ...data, noted: true } }
+            },
           },
+          holds: (hold) => ({
+            watch: hold((data, { report }) => {
+              push = (path) => report({ type: 'RELAY', path })
+              report({ type: 'RELAY', path: data.path })
+              return () => {}
+            }),
+          }),
         },
         closed: {},
       },
@@ -1597,26 +1937,30 @@ for (const [name, kernel] of kernels) {
     )
     equal(sys.read(parent).data.ready, ['p'], 'and its starter is reported to')
     const child = sys.child(parent, 'kid')
-    equal(sys.read(child).data.noted, true, 'and its state keeps the internal handlers it declares')
-    sys.send(child, { type: '@apackdev/state/effect open', to: 'log', event: { type: 'LINE', line: 'outside' } })
-    await sys.settled()
-    equal(heard.length, 2, 'what is sent from outside under the type it sends with is not it')
+    equal(sys.read(child).data.noted, true, 'and its state handles the internal event')
     sys.send(child, { type: 'CLOSE' })
     await sys.settled()
-    send.tell('shell', { type: 'OPENED', path: 'late' })
-    send.tell('log', { type: 'LINE', line: 'late' })
-    send.report({ type: 'READY', path: 'late' })
+    push('late')
     await sys.settled()
-    equal(heard.length, 2, 'what it tells once its state is left reaches nobody')
-    equal(sys.read(parent).data.ready, ['p'], 'nor what it reports')
+    equal(heard.length, 2, 'what it reports once its state is left reaches nobody')
+    equal(sys.read(parent).data.ready, ['p'], 'nor what it reports to its starter')
     equal(defects, [])
   })
 
-  test(`${name}: what an effect sends with is the door's, and a handler of it is refused`, () => {
-    throws(
-      () => state()({ effect: () => {}, internal: { '@apackdev/state/effect ': () => {} } }),
-      /handles @apackdev\/state\/effect , which is what its effect sends with/,
+  test(`${name}: givenOf() returns the contract given symbol and preserves null-prototype data`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    equal(givenOf(), given, 'givenOf() returns the contract given symbol directly')
+    const nullProto = Object.assign(Object.create(null), { id: givenOf(), n: 1 })
+    const s = sys.start(
+      's',
+      state()({
+        data: nullProto,
+      }),
+      { id: 'abc' },
     )
+    await sys.settled()
+    equal(sys.read(s).data, { id: 'abc', n: 1 })
+    equal(defects, [])
   })
 
   // ---- What work defers ----
@@ -1747,7 +2091,7 @@ for (const [name, kernel] of kernels) {
         },
         loads: (load) => ({ l: load({ work: deferring('load'), done: () => {} }) }),
         answers: (answer) => ({
-          SLOW: answer('SLOW', { work: deferring('answer'), done: (outcome) => outcome.value }),
+          SLOW: answer({ work: deferring('answer'), done: (outcome) => outcome.value }),
         }),
       }),
     )
@@ -1755,6 +2099,38 @@ for (const [name, kernel] of kernels) {
     await sys.settled()
     equal([...did].sort(), ['answer', 'load', 'write'])
     equal(defects, [])
+  })
+
+  test(`${name}: work reports the original defect even when its message cannot be read`, async (t) => {
+    const reported = [],
+      faults = []
+    const { sys } = make(t, kernel, { onDefect: (d) => reported.push(d), onFault: (err) => faults.push(err) })
+    const errors = [
+      Object.create(null),
+      Object.defineProperty(new Error(), 'message', {
+        get() {
+          throw new Error('getter')
+        },
+      }),
+    ]
+    sys.start(
+      's',
+      state()({
+        run: {
+          work: (_, { defect }) => {
+            for (const error of errors) defect(error)
+          },
+          done: () => {},
+        },
+      }),
+    )
+    await sys.settled()
+    equal(reported.length, errors.length)
+    reported.forEach((d, i) => {
+      ok(d.error === errors[i])
+      ok(d.message.includes('the work of s failed outside its outcome'))
+    })
+    equal(faults, [])
   })
 
   test(`${name}: a cleanup that throws as its work is dropped is a defect, once every other has run`, async (t) => {
@@ -1831,6 +2207,93 @@ for (const [name, kernel] of kernels) {
     equal(did, ['late'], 'and it ran once')
   })
 
+  test(`${name}: a deferred cleanup resolving to an object whose then getter throws fails the work`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    let ended
+    // oxlint-disable-next-line unicorn/no-thenable
+    const throwingThen = Object.defineProperty({}, 'then', {
+      get() {
+        throw new Error('nested then threw')
+      },
+    })
+    sys.start(
+      's',
+      state()({
+        run: (run) =>
+          run({
+            work: (_input, { defer }) => {
+              defer(() => ({
+                // oxlint-disable-next-line unicorn/no-thenable
+                then: (resolve) => {
+                  queueMicrotask(() => resolve(throwingThen))
+                },
+              }))
+              return 'ok'
+            },
+            done: (outcome) => {
+              ended = outcome
+            },
+          }),
+      }),
+    )
+    await sys.settled()
+    equal(ended.ok, false)
+    ok(/nested then threw/.test(ended.failure.message), ended.failure.message)
+    equal(defects, [])
+  })
+
+  test(`${name}: a defer called after its work has settled runs at once in order, reports rejections as defects, and does not hold settled or idle`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    const order = []
+    let leakedDefer
+    const firstGate = later()
+    const unhandled = []
+    const onUnhandled = (reason) => unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+    t.after(() => process.off('unhandledRejection', onUnhandled))
+    sys.start(
+      's',
+      state()({
+        run: (run) =>
+          run({
+            work: (_input, { defer }) => {
+              leakedDefer = defer
+              return 'done'
+            },
+            done: () => {},
+          }),
+      }),
+    )
+    await sys.settled()
+    equal(sys.idle(), true)
+
+    leakedDefer(async () => {
+      order.push('first-start')
+      await firstGate.promise
+      order.push('first-end')
+    })
+    leakedDefer(() => {
+      order.push('second')
+    })
+    leakedDefer(async () => {
+      order.push('third-reject')
+      throw new Error('late reject')
+    })
+
+    equal(order, ['first-start'], 'first late cleanup started at once; later ones queue behind it')
+    equal(sys.idle(), true, 'a post-settlement defer does not hold idle false')
+    await sys.settled()
+    equal(order, ['first-start'], 'settled() resolves without waiting for post-settlement defer')
+
+    firstGate.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    await sys.settled()
+    equal(order, ['first-start', 'first-end', 'second', 'third-reject'])
+    equal(defects.length, 1, defects.join('; '))
+    ok(/late reject/.test(defects[0]), defects[0])
+    equal(unhandled, [], 'no unhandled rejection from a rejecting post-settlement defer')
+  })
+
   // ---- A step on entry ----
 
   test(`${name}: entered runs inside the move that enters its state, and its move is made once all is entered`, async (t) => {
@@ -1890,9 +2353,13 @@ for (const [name, kernel] of kernels) {
     equal([sys.read(s).at, ran], ['c', ['b']])
   })
 
-  test(`${name}: a state has no setup, and an entered that gives a function fails the step that entered it`, async (t) => {
+  test(`${name}: a state has no setup, effect or invariants, and an entered that gives a function fails the step that entered it`, async (t) => {
     throws(() => state()({ setup: () => {} }), /has a setup: what it does as it is entered is its entered/)
     throws(() => state()({ initial: 'a', states: { a: { setup: undefined } } }), /the state at 'a' has a setup/)
+    throws(() => state()({ effect: () => {} }), /has an effect: what it holds outside is its holds/)
+    throws(() => state()({ initial: 'a', states: { a: { effect: undefined } } }), /the state at 'a' has an effect/)
+    throws(() => state()({ invariants: { ok: () => true } }), /has invariants: invariants were removed from the door/)
+    throws(() => state()({ initial: 'a', states: { a: { invariants: undefined } } }), /the state at 'a' has invariants/)
     const { sys, defects } = make(t, kernel)
     const s = sys.start(
       's',
@@ -1906,7 +2373,7 @@ for (const [name, kernel] of kernels) {
     await sys.settled()
     equal(sys.read(s).at, 'a', 'the move is not made')
     equal(defects.length, 1)
-    ok(/the entered of the state at 'b' gives a function: .* given by its effect/.test(defects[0]), defects[0])
+    ok(/the entered of the state at 'b' gives a function: .* given by its holds/.test(defects[0]), defects[0])
   })
 
   test(`${name}: a step is given no onExit: what its state does as it is left is its exit`, async (t) => {
@@ -1999,7 +2466,7 @@ for (const [name, kernel] of kernels) {
     const { sys, defects } = make(t, kernel)
     const s = sys.start(
       's',
-      stateIn()()({
+      defineNet().state()({
         data: { got: [] },
         initial: 'a',
         calls: ({ each }) => ({
@@ -2047,7 +2514,7 @@ for (const [name, kernel] of kernels) {
     const read = []
     const echo = state()({
       answers: (answer) => ({
-        ECHO: answer('ECHO', {
+        ECHO: answer({
           work: async (args, { progress }) => (progress(1), args.of),
           done: (outcome) => (outcome.ok ? outcome.value : undefined),
         }),
@@ -2106,18 +2573,14 @@ for (const [name, kernel] of kernels) {
             entered: function () {
               mark('a step on entry', this)
             },
-            effect: function ({ defer, onExit }) {
-              mark('an effect', this)
-              defer(function () {
-                mark('what an effect defers', this)
-              })
-              onExit(function () {
-                mark('what an effect undoes on exit', this)
-              })
-              return function () {
-                mark('what an effect gives', this)
-              }
-            },
+            holds: (hold) => ({
+              watch: hold(function () {
+                mark('a short hold', this)
+                return function () {
+                  mark('what a short hold gives', this)
+                }
+              }),
+            }),
           },
           closed: {},
         },
@@ -2138,10 +2601,8 @@ for (const [name, kernel] of kernels) {
           'what one for each key makes its arguments with',
           'what work defers',
           'a step on entry',
-          'an effect',
-          'what an effect defers',
-          'what an effect undoes on exit',
-          'what an effect gives',
+          'a short hold',
+          'what a short hold gives',
         ].map((what) => [what, 'unbound']),
       ),
       'each ran, and each with no this',
@@ -2167,7 +2628,7 @@ for (const [name, kernel] of kernels) {
     )
     const s = window.sys.start(
       'pack/notes',
-      stateIn({ resolve: (bare) => `pack/${bare}`, peers: { shell: true, brain: true } })()({
+      defineNet({ resolve: (bare) => `pack/${bare}`, peers: { shell: true, brain: true } }).state()({
         data: { counted: null },
         on: { GO: (_event, { tell }) => (tell('shell', { type: 'HELLO' }), tell('log', { type: 'LINE' })) },
         loads: (load) => ({
@@ -2196,7 +2657,7 @@ for (const [name, kernel] of kernels) {
       )
       const s = sys.start(
         'page',
-        stateIn({ peers: { notes: listed } })()({
+        defineNet({ peers: { notes: listed } }).state()({
           data: {},
           on: { GO: (_e, { tell }) => void tell('notes', { type: 'SAVE' }) },
         }),
@@ -2216,7 +2677,7 @@ for (const [name, kernel] of kernels) {
     const notes = state()({ data: {} })
     // What a definition is given may be wider than the compiler saw, as a value made elsewhere is
     const wider = { window: true, notes: true }
-    const page = stateIn({ peers: wider })()({ data: {} })
+    const page = defineNet({ peers: wider }).state()({ data: {} })
     sys.start('notes', notes)
     throws(() => sys.start('page', page), /page says notes is a peer, and notes is a state of this system/)
     equal(sys.read({ ref: 'page' }), undefined, 'and the definition that names it is not started')
@@ -2233,7 +2694,7 @@ for (const [name, kernel] of kernels) {
 
     const third = make(t, kernel).sys
     third.start('pack/log', notes)
-    const resolved = stateIn({ resolve: (bare) => `pack/${bare}`, peers: { log: true } })()({ data: {} })
+    const resolved = defineNet({ resolve: (bare) => `pack/${bare}`, peers: { log: true } }).state()({ data: {} })
     throws(
       () => third.start('pack/page', resolved),
       /pack\/page says pack\/log is a peer/,
@@ -2244,7 +2705,7 @@ for (const [name, kernel] of kernels) {
   test(`${name}: a definition that names its own address as a peer is not started`, (t) => {
     const { sys } = make(t, kernel)
     throws(
-      () => sys.start('page', stateIn({ peers: { page: true } })()({ data: {} })),
+      () => sys.start('page', defineNet({ peers: { page: true } }).state()({ data: {} })),
       /page says page is a peer, and page is a state of this system/,
     )
     equal(sys.read({ ref: 'page' }), undefined)
@@ -2262,7 +2723,7 @@ for (const [name, kernel] of kernels) {
     }
     sys.attach(port)
     sys.start('notes', state()({ data: {}, on: { SAVE: () => void told.push('the state notes') } }))
-    const kid = stateIn({ peers: { notes: true } })()({
+    const kid = defineNet({ peers: { notes: true } }).state()({
       data: {},
       // Told in the very step that started it, before anything could stop it
       entered: ({ tell }) => void tell('notes', { type: 'SAVE' }),
@@ -2292,8 +2753,8 @@ for (const [name, kernel] of kernels) {
 
   test(`${name}: no state is started under a name a running state another started says is a peer`, async (t) => {
     const { sys, defects } = make(t, kernel)
-    const inner = stateIn({ peers: { x: true } })()({ data: {} })
-    const kid = stateIn({ peers: { y: true } })()({
+    const inner = defineNet({ peers: { x: true } }).state()({ data: {} })
+    const kid = defineNet({ peers: { y: true } }).state()({
       data: {},
       initial: 'on',
       states: { on: { starts: (start) => ({ inner: start({ state: inner }) }) } },
@@ -2324,7 +2785,7 @@ for (const [name, kernel] of kernels) {
   test(`${name}: what a state another started names is read from what the state on its starter's path starts`, async (t) => {
     const { sys, defects } = make(t, kernel)
     const quiet = state()({ data: {} })
-    const loud = stateIn({ peers: { x: true } })()({ data: {} })
+    const loud = defineNet({ peers: { x: true } }).state()({ data: {} })
     const parent = sys.start(
       'parent',
       state()({
@@ -2347,7 +2808,7 @@ for (const [name, kernel] of kernels) {
   test(`${name}: a state started for an empty key is found by its address, and what it starts with it`, async (t) => {
     const { sys, defects } = make(t, kernel)
     sys.start('notes', state()({ data: {} }))
-    const grand = stateIn({ peers: { notes: true } })()({ data: {} })
+    const grand = defineNet({ peers: { notes: true } }).state()({ data: {} })
     const kid = state()({ data: {}, starts: (start) => ({ grand: start({ state: grand }) }) })
     const parent = sys.start(
       'p',
@@ -2371,7 +2832,7 @@ for (const [name, kernel] of kernels) {
       log: (step) => void (step.began === 'stop' && logs.push(Object.keys(step.changed).sort().join(','))),
     })
     sys.start('notes', state()({ data: {} }))
-    const bad = stateIn({ peers: { notes: true } })()({ data: {} })
+    const bad = defineNet({ peers: { notes: true } }).state()({ data: {} })
     const two = (tellQ) =>
       state()({
         data: {},
@@ -2394,8 +2855,8 @@ for (const [name, kernel] of kernels) {
     sys.start('a', state()({ data: {} }))
     sys.stop({ ref: 'a' })
     await sys.settled()
-    const d = stateIn({ peers: { z: true } })()({ data: {} })
-    const c = stateIn({ peers: { x: true } })()({ data: {}, starts: (start) => ({ d: start({ state: d }) }) })
+    const d = defineNet({ peers: { z: true } }).state()({ data: {} })
+    const c = defineNet({ peers: { x: true } }).state()({ data: {}, starts: (start) => ({ d: start({ state: d }) }) })
     sys.start('a/b', state()({ data: {}, starts: (start) => ({ c: start({ state: c }) }) }))
     await sys.settled()
     throws(() => sys.start('x', state()({ data: {} })), /a\/b\/c says x is a peer/)

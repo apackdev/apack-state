@@ -1,6 +1,6 @@
-// States built through aliases of the door (`hostState`, an inline `stateIn<Net>()`, and a bare `state()` whose shape
+// States built through aliases of the door (`hostState`, an inline `defineNet<Net>().state`, and a bare `state()` whose shape
 // is inferred), each found by the type it resolves to, a `State<...>`.
-import { stateIn, state } from '../../../package/index.ts'
+import { defineNet, state } from '../../../package/index.ts'
 
 type HostNet = {
   here: { 'host/settings': { events: { type: 'RELOAD' }; asks: { GET: { args: {}; answer: string } } } }
@@ -8,7 +8,7 @@ type HostNet = {
   views: {}
 }
 
-const hostState = stateIn<HostNet>()
+const hostState = defineNet<HostNet>().state
 
 type SettingsShape = {
   data: { theme: string }
@@ -26,7 +26,7 @@ export const settings = hostState<SettingsShape, { type: 'SAVE' }, { GET: { args
 })
 
 type InlineShape = { data: { n: number } }
-export const inlineNet = stateIn<HostNet>()<InlineShape, { type: 'PING' }>()({
+export const inlineNet = defineNet<HostNet>().state<InlineShape, { type: 'PING' }>()({
   data: { n: 0 },
   on: {
     PING: (_, { tell }) => {

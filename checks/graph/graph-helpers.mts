@@ -37,7 +37,7 @@ export const graph = (...args: string[]): { out: string; err: string; status: nu
 export const runCli = (...args: string[]): { out: string; err: string; status: number } => runGraphCli(args)
 
 /** What every source a check writes is given, first: what it defines states with. */
-export const PRELUDE = `import { answered, given, prepared, state, stateIn } from '${door}'\n`
+export const PRELUDE = `import { answered, given, prepared, state, defineNet } from '${door}'\n`
 
 /** A source as a file of its own, with the files it is written `beside`, for as long as `read` takes. */
 export const written = <T,>(source: string, beside: Record<string, string>, read: (file: string) => T): T => {

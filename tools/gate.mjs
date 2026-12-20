@@ -20,7 +20,9 @@ const needs = open(LEDGER, held, stage)
 if (needs.length === 0) {
   console.log(`Stage ${stage}, ${title}: every need is held`)
 } else {
-  for (const { id, kind, stage: by } of needs) console.log(`${id}: no ${kind} (needed by stage ${by})`)
+  for (const { id, kind, stage: by, why } of needs) {
+    console.log(`${id}: no ${kind} (needed by stage ${by})${why ? ` — ${why}` : ''}`)
+  }
   console.log(`Stage ${stage}, ${title}: ${needs.length} needs are open`)
   process.exit(1)
 }

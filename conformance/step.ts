@@ -1,4 +1,5 @@
 // A step: a function of the configuration and one input, whole or not at all.
+import { execute, History } from '../contract/ownership.ts'
 import {
   answered,
   define,
@@ -61,8 +62,10 @@ export const step: readonly Case[] = [
       for (const [what, event] of Object.entries(inputs)) {
         const input: Body = { kind: 'event', to: 's', event }
         const before = b.config
+        const history = b.history.fork()
         const once = b.step(input)
         b.config = before
+        b.history = history
         const twice = b.step(input)
         equal(logOf(once)?.handled[0]?.outcome, 'threw', `${what}: a handler that writes to it fails`)
         equal(logOf(twice)?.handled, logOf(once)?.handled, `${what}: and the same input again does the same`)
@@ -104,10 +107,11 @@ export const step: readonly Case[] = [
 
       // Played once to learn the identifiers its later inputs name
       const inputs: Input[] = []
+      const recording = new History(kernel)
       let config = kernel.create()
       const play = (input: Input): readonly Output[] => {
         inputs.push(input)
-        const stepped = kernel.step(config, input)
+        const stepped = execute(recording, kernel, config, input)
         config = stepped.config
         return stepped.outputs
       }
@@ -120,11 +124,11 @@ export const step: readonly Case[] = [
       play({ kind: 'expired', at: 7, timer })
       play({ kind: 'stop', at: 8 })
 
-      const rest = (from: Config, index: number): unknown => {
+      const rest = (history: History, from: Config, index: number): unknown => {
         const outputs: (readonly Output[])[] = []
         let at = from
         for (const input of inputs.slice(index)) {
-          const stepped = kernel.step(at, input)
+          const stepped = execute(history, kernel, at, input)
           outputs.push(stepped.outputs)
           at = stepped.config
         }
@@ -132,11 +136,15 @@ export const step: readonly Case[] = [
       }
 
       const given: Config[] = []
+      const history = new History(kernel)
+      const versions: History[] = []
       const first: (readonly Output[])[] = []
       let at = kernel.create()
       inputs.forEach((input, index) => {
-        const once = kernel.step(at, input)
-        const again = kernel.step(at, input)
+        versions.push(history.fork())
+        const branch = history.fork()
+        const once = execute(history, kernel, at, input)
+        const again = execute(branch, kernel, at, input)
         equal(again.outputs, once.outputs, `input ${index + 1} gives the same outputs a second time`)
         equal(
           kernel.snapshot(again.config),
@@ -144,8 +152,8 @@ export const step: readonly Case[] = [
           `input ${index + 1} gives the same states a second time`,
         )
         equal(
-          rest(again.config, index + 1),
-          rest(once.config, index + 1),
+          rest(branch, again.config, index + 1),
+          rest(history.fork(), once.config, index + 1),
           `what follows input ${index + 1} is the same from either configuration`,
         )
         given.push(at)
@@ -155,7 +163,7 @@ export const step: readonly Case[] = [
       ok(first.flat().length > 12, 'the program made outputs to compare')
       inputs.forEach((input, index) => {
         equal(
-          kernel.step(given[index] as Config, input).outputs,
+          execute(versions[index]!, kernel, given[index] as Config, input).outputs,
           first[index],
           `the configuration input ${index + 1} was given is as it was`,
         )
@@ -471,6 +479,7 @@ export const step: readonly Case[] = [
         { kind: 'event', to: 'nowhere', event: { type: 'ANY' } },
         { kind: 'event', to: 's', event: { type: 'UNHANDLED' } },
         { kind: 'expired', timer: 9999 },
+        { kind: 'landed', work: 9999 },
         { kind: 'settled', work: 9999, outcome: { ok: true, value: undefined } },
         { kind: 'acquired', hold: 9999, outcome: { ok: true } },
         { kind: 'released', hold, outcome: { ok: true } },
@@ -565,10 +574,16 @@ export const step: readonly Case[] = [
         },
         states: {
           a: {
-            setup: ({ onExit }) => {
-              onExit(cleanup('one'))
-              onExit(cleanup('two'))
-              onExit(cleanup('three'))
+            initial: 'mid',
+            exit: cleanup('one'),
+            states: {
+              mid: {
+                initial: 'leaf',
+                exit: cleanup('two'),
+                states: {
+                  leaf: { exit: cleanup('three') },
+                },
+              },
             },
           },
           b: {},
@@ -580,7 +595,7 @@ export const step: readonly Case[] = [
       equal(
         [logOf(moved)?.status, logOf(moved)?.handled.length, ran, b.read('s')?.at, of(moved, 'defect')],
         ['committed', 4, ['three', 'two', 'one'], 'b', []],
-        'three onExits under a budget of 3: the move is not halted partway, and runs each of them whole, as a handler',
+        'three exits under a budget of 3: the move is not halted partway, and runs each of them whole, as a handler',
       )
       b.event('s', 'BACK')
       ran.length = 0
@@ -595,6 +610,191 @@ export const step: readonly Case[] = [
         ],
         'and once they have spent it, what the move said is not begun, and the defect counts what ran',
       )
+    },
+  },
+
+  // holds: step.named-run
+  {
+    name: 'an event or ask naming a run is taken only by that run, never by a restarted state, a restarted child, or an invalid run',
+    run: (kernel) => {
+      const counter = define({
+        data: { n: 0, tag: '' },
+        initial: 'a',
+        states: {
+          a: { on: { MOVE: () => ({ at: 'b' }) } },
+          b: { on: { BACK: () => ({ at: 'a' }) } },
+        },
+        on: { INC: (_event, { data }) => ({ data: { n: (data['n'] as number) + 1 } }) },
+        answers: { GET: (_args, { data }) => data['n'] },
+      })
+      const parent = define({
+        data: { tag: 'first' },
+        starts: {
+          kid: {
+            from: ['tag'],
+            args: (data) => ({ tag: data['tag'] }),
+            state: counter,
+          },
+        },
+        on: { RETAG: (event) => ({ data: { tag: (event as unknown as { readonly tag: string }).tag } }) },
+      })
+
+      const b = bench(kernel)
+      equal(b.run('s'), undefined, 'nothing running has no run')
+      b.start('s', counter)
+      const run1 = b.run('s')
+      ok(typeof run1 === 'number' && run1 > 0, 'a started state has a positive run number')
+      ok(!('run' in (b.read('s') ?? {})), 'Value itself is unchanged and carries no run field')
+
+      // Moving between own states keeps the same run
+      b.event('s', 'MOVE')
+      equal(b.run('s'), run1, 'moving between own states keeps the run')
+      const hitAfterMove = b.step({ kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+      equal(logOf(hitAfterMove)?.handled.length, 1, 'event naming the run is taken after a move')
+      equal(b.read('s')?.data['n'], 1, 'counter incremented by named-run event')
+      const askAfterMove = b.step({ kind: 'ask', to: 's', name: 'GET', args: {}, from: 'a1', run: run1 })
+      equal(answersTo(askAfterMove, 'a1'), [{ ok: true, value: 1 }], 'ask naming the run is answered after a move')
+
+      // Stopped: naming run1 says the run has ended (not "nothing runs there")
+      b.stop('s')
+      equal(b.run('s'), undefined, 'a stopped state has no run')
+      const evStopped = b.step({ kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+      const evStoppedTrace = only(evStopped, 'trace')
+      equal(evStoppedTrace.about, 'ignored', 'named-run event to stopped state is ignored')
+      equal(
+        evStoppedTrace.line,
+        's: the run named for INC has ended',
+        'named-run event to stopped state names the ended run, not nothing runs there',
+      )
+      equal(of(evStopped, 'log'), [], 'ignored named-run event logs no step')
+      const askStopped = b.step({ kind: 'ask', to: 's', name: 'GET', args: {}, from: 'a2', run: run1 })
+      equal(
+        answersTo(askStopped, 'a2'),
+        [{ ok: false, failure: { kind: 'unavailable', message: 'the run named at s to answer GET has ended' } }],
+        'named-run ask to stopped state fails unavailable naming the ended run',
+      )
+
+      // Started again at the same address: a new run; run1 reaches nothing, by-place reaches run2
+      b.start('s', counter)
+      const run2 = b.run('s')
+      ok(typeof run2 === 'number' && run2 !== run1, 'a state started again gets another run')
+      const evOld = b.step({ kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+      equal(
+        only(evOld, 'trace'),
+        { kind: 'trace', about: 'ignored', line: 's: the run named for INC has ended' },
+        'stale named-run event emits ignored trace naming the ended run',
+      )
+      equal(of(evOld, 'log'), [], 'stale named-run event takes no step')
+      equal(b.read('s')?.data['n'], 0, 'the new run was untouched by the old run event')
+      const askOld = b.step({ kind: 'ask', to: 's', name: 'GET', args: {}, from: 'a3', run: run1 })
+      equal(
+        answersTo(askOld, 'a3'),
+        [{ ok: false, failure: { kind: 'unavailable', message: 'the run named at s to answer GET has ended' } }],
+        'stale named-run ask fails unavailable naming the ended run',
+      )
+      equal(of(askOld, 'defect'), [], 'ended run ask is not a defect')
+
+      // By place (no run) reaches run2
+      b.event('s', 'INC')
+      equal(b.read('s')?.data['n'], 1, 'an event by place reaches the new run')
+      equal(
+        answersTo(b.ask('s', 'GET', 'a4', {}), 'a4'),
+        [{ ok: true, value: 1 }],
+        'an ask by place reaches the new run',
+      )
+
+      // Invalid run values (NaN, negative, text, null, object, symbol, hostile toPrimitive) reach nothing with no defect
+      const hostileRun = {
+        [Symbol.toPrimitive]() {
+          throw new Error('must not coerce run')
+        },
+      }
+      const badRuns: unknown[] = [Number.NaN, -1, '1', null, {}, Symbol('run'), hostileRun]
+      for (let i = 0; i < badRuns.length; i++) {
+        const badRun = badRuns[i]
+        const badEv = b.step({ kind: 'event', to: 's', event: { type: 'INC' }, run: badRun as number })
+        equal(
+          only(badEv, 'trace'),
+          { kind: 'trace', about: 'ignored', line: 's: the run named for INC has ended' },
+          `bad run #${i} event emits ignored trace`,
+        )
+        equal(of(badEv, 'defect'), [], `bad run #${i} event raises no defect`)
+        equal(of(badEv, 'log'), [], `bad run #${i} event takes no step`)
+        const badAsk = b.step({
+          kind: 'ask',
+          to: 's',
+          name: 'GET',
+          args: {},
+          from: `bad-${i}`,
+          run: badRun as number,
+        })
+        equal(
+          answersTo(badAsk, `bad-${i}`),
+          [{ ok: false, failure: { kind: 'unavailable', message: 'the run named at s to answer GET has ended' } }],
+          `bad run #${i} ask fails unavailable`,
+        )
+        equal(of(badAsk, 'defect'), [], `bad run #${i} ask raises no defect`)
+      }
+      equal(b.read('s')?.data['n'], 1, 'none of the invalid runs ran a handler')
+
+      // Child begun again with other arguments is another run
+      b.start('p', parent)
+      const kidRun1 = b.run('p/kid')
+      ok(typeof kidRun1 === 'number' && kidRun1 > 0, 'started child has a positive run number')
+      b.event('p', { type: 'RETAG', tag: 'second' } as AnyEvent)
+      const kidRun2 = b.run('p/kid')
+      ok(typeof kidRun2 === 'number' && kidRun2 !== kidRun1, 'a child begun again with other args gets another run')
+      const staleKidEv = b.step({ kind: 'event', to: 'p/kid', event: { type: 'INC' }, run: kidRun1 })
+      equal(
+        only(staleKidEv, 'trace'),
+        {
+          kind: 'trace',
+          about: 'ignored',
+          line: 'p/kid: the run named for INC has ended',
+        },
+        'event naming the old child run emits ignored trace',
+      )
+      equal(b.read('p/kid')?.data['n'], 0, 'the restarted child did not take the old run event')
+      b.step({ kind: 'event', to: 'p/kid', event: { type: 'INC' }, run: kidRun2 })
+      equal(b.read('p/kid')?.data['n'], 1, 'the restarted child takes an event naming its new run')
+    },
+  },
+
+  // holds: step.named-run
+  {
+    name: 'a postponed event naming a run is handled after a move in that run, and never by a later run after stop',
+    run: (kernel) => {
+      const def = define({
+        data: { n: 0 },
+        initial: 'busy',
+        states: {
+          busy: {
+            postpones: ['INC'],
+            on: { READY: () => ({ at: 'ready' }) },
+          },
+          ready: {
+            on: { INC: (_event, { data }) => ({ data: { n: (data['n'] as number) + 1 } }) },
+          },
+        },
+      })
+      const b = bench(kernel)
+      b.start('s', def)
+      const run1 = b.run('s')!
+      // Postponed in busy, then moved to ready within the same run -> handled
+      b.step({ kind: 'event', to: 's', event: { type: 'INC' }, run: run1 })
+      equal(b.read('s')?.data['n'], 0, 'postponed event has not run while in busy')
+      b.event('s', 'READY')
+      equal(b.read('s')?.data['n'], 1, 'postponed event naming the run runs when its own run leaves busy')
+
+      // Now restart in busy, postpone an event naming run2, stop, start run3, move run3 to ready -> never handled
+      b.stop('s')
+      b.start('s', def)
+      const run2 = b.run('s')!
+      b.step({ kind: 'event', to: 's', event: { type: 'INC' }, run: run2 })
+      b.stop('s')
+      b.start('s', def)
+      b.event('s', 'READY')
+      equal(b.read('s')?.data['n'], 0, 'postponed event from a stopped run is never handled by a later run')
     },
   },
 ]

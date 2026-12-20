@@ -4,7 +4,7 @@
 // in apack's `packages/default-setup/src/features`. The fields, rows and answers are cut to what the rule reads: what
 // `args` gives, which fields a change gives and whether it may leave one out, and where a move goes; what a handler
 // tells, reports or calls besides is left out, as is a field no change here gives.
-import { stateIn } from '../door/index.ts'
+import { defineNet } from '../door/index.ts'
 
 type Rows = readonly string[]
 type Net = {
@@ -66,7 +66,7 @@ type Net = {
     }
   }
 }
-const inNet = stateIn<Net>()
+const inNet = defineNet<Net>().state
 
 /** What the door's runner hands a case: the rows, or how its read ended, of one delivery. */
 export interface ApackCase {

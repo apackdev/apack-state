@@ -1,9 +1,10 @@
 // Type tests for `@apackdev/state/vue-router`: zero-cast structural inference against real `vue-router` 4 and
 // `@apackdev/state/vue`'s `Bound<V, E, S>` (including `Read<E>` events, optional `equal`, and nullable child states).
+import type { Ref } from 'vue'
 import type { RouteLocationRaw, Router } from 'vue-router'
 import { given, state, type Each } from '../package/index.ts'
 import { vueBinding } from '../package/vue.ts'
-import { useRouteSync } from '../package/vue-router.ts'
+import { useRouteSync, type RouteSyncBound } from '../package/vue-router.ts'
 
 type Panel = 'chat' | 'diff'
 type ThreadsShape = {
@@ -41,7 +42,8 @@ declare const router: Router
 
 const bound = binding.useState('threads')
 
-// Real vue-router 4 + vueBinding infer Route, To, Slice, and discriminated-union Event with zero casts and optional `equal`
+// holds: package.vue-router-sync
+// Real vue-router 4 + vueBinding (with async Bound.send) infer Route, To, Slice, and Event with zero casts
 export const realRouterZeroCast: () => void = useRouteSync(router, bound, {
   readRoute: (loc) => ({
     id: typeof loc.params.id === 'string' ? loc.params.id : null,
@@ -91,7 +93,36 @@ export const zeroArgMode: () => void = useRouteSync(router, bound, {
   mode: () => 'replace',
 })
 
-// Refusals: wrong event, wrong field, wrong mode, wrong location, bound `this`
+// holds: package.vue-router-sync
+// Custom async and sync RouteSyncBound doubles both satisfy RouteSyncBound
+export const customBounds = (
+  stateRef: Readonly<Ref<string | null>>,
+  asyncBound: RouteSyncBound<string | null, string | null>,
+): readonly (() => void)[] => {
+  const syncBound: RouteSyncBound<string | null, string | null> = {
+    state: stateRef,
+    send: (_id) => {},
+  }
+  const promiseBound: RouteSyncBound<string | null, string | null> = {
+    state: stateRef,
+    send: async (_id) => {},
+  }
+  const spec = {
+    readRoute: (loc: { readonly params: { readonly id?: string | string[] } }) =>
+      typeof loc.params.id === 'string' ? loc.params.id : null,
+    readState: (v: string | null) => v,
+    toEvent: (id: string | null) => id,
+    toLocation: (id: string | null): RouteLocationRaw => (id ? `/threads/${id}` : '/threads'),
+  }
+  return [
+    useRouteSync(router, syncBound, spec),
+    useRouteSync(router, promiseBound, spec),
+    useRouteSync(router, asyncBound, spec),
+  ]
+}
+
+// holds: package.vue-router-sync
+// Refusals: wrong event, wrong field, wrong mode, wrong location, bound `this` on every spec callback
 export const refusals = () => {
   useRouteSync(router, bound, {
     readRoute: (loc) => (typeof loc.params.id === 'string' ? loc.params.id : null),
@@ -135,4 +166,79 @@ export const refusals = () => {
     toEvent: () => ({ type: 'OPEN', id: 'x', panel: 'chat' }),
     toLocation: (id) => (id ? `/threads/${id}` : '/threads'),
   })
+
+  useRouteSync(router, bound, {
+    readRoute: (loc) => (typeof loc.params.id === 'string' ? loc.params.id : null),
+    // @ts-expect-error readState is `this: void`
+    readState(this: { readonly x: number }, v) {
+      return v.data.selectedId ?? String(this.x)
+    },
+    toEvent: () => ({ type: 'OPEN', id: 'x', panel: 'chat' }),
+    toLocation: (id) => (id ? `/threads/${id}` : '/threads'),
+  })
+
+  useRouteSync(router, bound, {
+    readRoute: (loc) => (typeof loc.params.id === 'string' ? loc.params.id : null),
+    readState: (v) => v.data.selectedId,
+    // @ts-expect-error equal is `this: void`
+    equal(this: { readonly x: number }, a, b) {
+      return a === b && this.x > 0
+    },
+    toEvent: () => ({ type: 'OPEN', id: 'x', panel: 'chat' }),
+    toLocation: (id) => (id ? `/threads/${id}` : '/threads'),
+  })
+
+  useRouteSync(router, bound, {
+    readRoute: (loc) => (typeof loc.params.id === 'string' ? loc.params.id : null),
+    readState: (v) => v.data.selectedId,
+    // @ts-expect-error toEvent is `this: void`
+    toEvent(this: { readonly x: number }) {
+      return { type: 'OPEN' as const, id: String(this.x), panel: 'chat' as const }
+    },
+    toLocation: (id) => (id ? `/threads/${id}` : '/threads'),
+  })
+
+  useRouteSync(router, bound, {
+    readRoute: (loc) => (typeof loc.params.id === 'string' ? loc.params.id : null),
+    readState: (v) => v.data.selectedId,
+    toEvent: () => ({ type: 'OPEN', id: 'x', panel: 'chat' }),
+    // @ts-expect-error toLocation is `this: void`
+    toLocation(this: { readonly x: number }, id) {
+      return id ? `/threads/${id}/${this.x}` : '/threads'
+    },
+  })
+
+  useRouteSync(router, bound, {
+    readRoute: (loc) => (typeof loc.params.id === 'string' ? loc.params.id : null),
+    readState: (v) => v.data.selectedId,
+    toEvent: () => ({ type: 'OPEN', id: 'x', panel: 'chat' }),
+    toLocation: (id) => (id ? `/threads/${id}` : '/threads'),
+    // @ts-expect-error mode is `this: void`
+    mode(this: { readonly x: number }) {
+      return this.x > 0 ? 'push' : 'replace'
+    },
+  })
+
+  useRouteSync(router, bound, {
+    readRoute: (loc) => (typeof loc.params.id === 'string' ? loc.params.id : null),
+    readState: (v) => v.data.selectedId,
+    toEvent: () => ({ type: 'OPEN', id: 'x', panel: 'chat' }),
+    toLocation: (id) => (id ? `/threads/${id}` : '/threads'),
+    // @ts-expect-error onError is `this: void`
+    onError(this: { readonly x: number }) {
+      void this.x
+    },
+  })
 }
+
+// holds: package.vue-router-sync
+export const arrayQuery = useRouteSync(router, bound, {
+  readRoute: (loc) => (typeof loc.params.id === 'string' ? loc.params.id : null),
+  readState: (v) => v.data.selectedId,
+  toEvent: (id) => ({ type: 'ROUTE_SYNCED', id, panel: 'chat', tags: [] }),
+  toLocation: () => ({ path: '/threads', query: { tag: ['a', 'b'] } }),
+  onError: (_error, takeOver) => {
+    takeOver()
+    void router.push('/other')
+  },
+})

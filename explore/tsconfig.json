@@ -1,0 +1,28 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../dist/explore"
+  },
+  "include": ["*.ts"],
+  "references": [
+    {
+      "path": "../contract"
+    },
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../door"
+    },
+    {
+      "path": "../host"
+    },
+    {
+      "path": "../runtime"
+    },
+    {
+      "path": "../sim"
+    }
+  ]
+}

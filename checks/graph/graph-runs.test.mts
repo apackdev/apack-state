@@ -1,5 +1,5 @@
 // What a run of a function the analyser reads where it is written can do, read from how it is written: a handler, an
-// answer and what it awaits once that settles, an `entered`, an `exit`, what an effect gives `onExit` and a function
+// answer and its prepare/done, an `entered`, an `exit`, and a function
 // `initial`. A `return` no run ends at makes no move, a statement no run reaches tells and arms nothing, and a branch
 // a condition's type decides is not taken is not read. Each handler is run on the kernel as well, which goes where the
 // graph says.
@@ -74,23 +74,21 @@ ${body}
   },
 })
 `
-/** A state that answers `X` by awaiting work, whose `then` is the body given. */
-const awaiting = (then: string, failed = 'undefined'): string => `${BESIDE}
+/** A state with a two-phase answer `X`, whose `done` is the body given. */
+const twoPhase = (done: string): string => `${BESIDE}
 type Asks = { X: { args: {}; answer: string } }
 type Net = { here: { svc: { events: never; asks: Asks } }; peers: {}; views: {} }
 type Shape = { states: { idle: {}; x: {}; y: {} } }
-export const asked = stateIn<Net>()<Shape, never, Asks>()({
+export const asked = defineNet<Net>().state<Shape, never, Asks>()({
   initial: 'idle',
-  answers: {
-    X: (_, { awaits }) =>
-      awaits(
-        async () => 1,
-        () => {
-${then}
-        },
-        ${failed},
-      ),
-  },
+  answers: (answer) => ({
+    X: answer({
+      work: async () => 1,
+      done: (outcome) => {
+${done}
+      },
+    }),
+  }),
   states: { idle: {}, x: {}, y: {} },
 })
 `
@@ -421,27 +419,26 @@ export const s = state<Shape>()({
   ],
   // holds: graph.runs-read
   [
-    'what an answer awaits returns only where a run of its then or its failed ends',
+    'a two-phase answer done returns only where a run of it ends',
     () => {
       const x = `answered('a', { at: 'x' } as const)`
       const y = `answered('b', { at: 'y' } as const)`
-      for (const [then, failed, to, never] of [
-        [`return ${x}\nreturn ${y}`, 'undefined', 'x', 'y'],
-        [`try { return ${x} } finally { return ${y} }`, 'undefined', 'y', 'x'],
-        [`if (true) return ${x}\nreturn ${y}`, 'undefined', 'x', 'y'],
-        [`return ${x}`, `() => {\nreturn ${x}\nreturn ${y} }`, 'x', 'y'],
-        [`return ${x}`, 'settle', 'x', 'y'],
+      for (const [done, to, never] of [
+        [`return ${x}\nreturn ${y}`, 'x', 'y'],
+        [`try { return ${x} } finally { return ${y} }`, 'y', 'x'],
+        [`if (true) return ${x}\nreturn ${y}`, 'x', 'y'],
+        [`if (outcome.ok) return ${x}\nreturn settle()`, 'x', 'y'],
       ] as const) {
-        const graph = only(awaiting(then, failed))
-        strictEqual(graph.complete, true, `${then}: ${messages(graph).join('; ')}`)
-        deepStrictEqual(moves(graph), [`X (answering) → ${to}`], then)
-        deepStrictEqual(dead(messages(graph)), [`${never} is never entered`], then)
+        const graph = only(twoPhase(done))
+        strictEqual(graph.complete, true, `${done}: ${messages(graph).join('; ')}`)
+        deepStrictEqual(moves(graph), [`X (answering) → ${to}`], done)
+        deepStrictEqual(dead(messages(graph)), [`${never} is never entered`], done)
       }
     },
   ],
   // holds: graph.runs-read
   [
-    'a statement no run reaches tells and arms nothing, in a handler, an entered, an exit and what an effect gives onExit',
+    'a statement no run reaches tells and arms nothing, in a handler, an entered, and an exit',
     () => {
       const graph = only(`${BESIDE}
 type Net = {
@@ -450,7 +447,7 @@ type Net = {
   views: {}
 }
 type Shape = { arms: { t: 'single' }; states: { a: {}; b: {} } }
-export const s = stateIn<Net>({ peers: { audit: true, far: true } })<Shape, { type: 'GO' }>()({
+export const s = defineNet<Net>({ peers: { audit: true, far: true } }).state<Shape, { type: 'GO' }>()({
   initial: 'a',
   arms: ({ single }) => ({ t: single({ after: 5, expired: () => {} }) }),
   entered: ({ tell }) => {
@@ -467,12 +464,6 @@ export const s = stateIn<Net>({ peers: { audit: true, far: true } })<Shape, { ty
       exit: ({ tell }) => {
         throw new Error('left')
         tell({ peer: 'far' }, { type: 'LOG' })
-      },
-      effect: ({ tell, onExit }) => {
-        onExit(() => {
-          return
-          tell({ peer: 'far' }, { type: 'LOG' })
-        })
       },
       on: {
         GO: (_, { arm, tell }) => {
@@ -560,7 +551,7 @@ export const s = stateIn<Net>({ peers: { audit: true, far: true } })<Shape, { ty
   ],
   // holds: graph.sure-throw-makes-nothing
   [
-    "every other function run in a step that never returns makes nothing too: an exit, a timer's expired, a call's done, an answer and its prepare and done; an effect runs outside any step, and an async exit, which the door refuses, throws nothing as it runs, so what each does is made",
+    "every other function run in a step that never returns makes nothing too: an exit, a timer's expired, a call's done, an answer and its prepare and done; a hold runs outside any step, and an async exit, which the door refuses, throws nothing as it runs, so what each does is made",
     async () => {
       const program = (written: Record<string, string>): string => `
 type Shape = { calls: { x: 'single'; w: 'single' }; arms: { t: 'single' }; states: { idle: {}; got: {} } }
@@ -571,7 +562,7 @@ export const g = state<Shape, { type: 'GO' }, { GET: { args: {}; answer: number 
   internal: { UP: () => {} },
   states: {
     idle: {
-      on: { GO: (_, { call, arm }) => { call('w'); arm('t'); return { at: 'got' } } },${written['exit'] ? `\n      exit: ${written['exit']},` : ''}${written['effect'] ? `\n      effect: ${written['effect']},` : ''}${written['answers'] ? `\n      answers: ${written['answers']},` : ''}
+      on: { GO: (_, { call, arm }) => { call('w'); arm('t'); return { at: 'got' } } },${written['exit'] ? `\n      exit: ${written['exit']},` : ''}${written['holds'] ? `\n      holds: ${written['holds']},` : ''}${written['answers'] ? `\n      answers: ${written['answers']},` : ''}
     },
     got: {},
   },
@@ -587,14 +578,14 @@ export const g = state<Shape, { type: 'GO' }, { GET: { args: {}; answer: number 
         [
           'prepare',
           (end) => ({
-            answers: `(answer) => ({ GET: answer('GET', { prepare: (_, { call }) => { call('x'); ${end} }, work: async () => 1, done: () => 1 }) })`,
+            answers: `(answer) => ({ GET: answer({ prepare: (_, { call }) => { call('x'); ${end} }, work: async () => 1, done: () => 1 }) })`,
           }),
           'return prepared({})',
         ],
         [
           'answer done',
           (end) => ({
-            answers: `(answer) => ({ GET: answer('GET', { work: async () => 1, done: (_, { call }) => { call('x'); ${end} } }) })`,
+            answers: `(answer) => ({ GET: answer({ work: async () => 1, done: (_, { call }) => { call('x'); ${end} } }) })`,
           }),
           'return 1',
         ],
@@ -622,10 +613,12 @@ export const g = state<Shape, { type: 'GO' }, { GET: { args: {}; answer: number 
         deepStrictEqual(runs.core, runs.reference, end)
         strictEqual(runs.reference.filter((each) => each === 'launch').length, ran ? 2 : 1, runs.reference.join('; '))
       }
-      // What an effect raises before it throws is raised.
-      const effect = program({ effect: `({ raise }) => { raise({ type: 'UP' }); ${throws} }` })
-      deepStrictEqual(typeErrorsIn(effect), [], effect)
-      deepStrictEqual(graphsIn(effect)[0]!.selfEvents, ['UP'])
+      // What a short hold reports before it throws is reported.
+      const held = program({
+        holds: `(hold) => ({ h: hold((_, { report }) => { report({ type: 'UP' }); ${throws} }) })`,
+      })
+      deepStrictEqual(typeErrorsIn(held), [], held)
+      deepStrictEqual(graphsIn(held)[0]!.selfEvents, ['UP'])
       // An async exit returns its throw as a promise, which a kernel drops, so what it calls is called. The door's
       // type refuses one, so only a program that lies writes it, and its call is read as made.
       // A step given by name is not read where it is written, so what it calls is not read, and it may call any call.
@@ -841,7 +834,7 @@ export const g = state<Shape, never, Asks>()({
 `
       const plain = (end: string): string => `{ GET: (_, { call, refuse, data }) => { call('x'); ${end} } }`
       const prepared = (end: string, done = "arm('t'); return answered(1, { at: 'got' })"): string =>
-        `(answer) => ({ GET: answer('GET', { prepare: (_, { call, refuse, data, awaits }) => { call('x'); ${end} }, work: async (_, { ask }) => { await ask('other', 'PING', {}); return 1 }, done: (_, { arm, refuse }) => { ${done} } }) })`
+        `(answer) => ({ GET: answer({ prepare: (_, { call, refuse, data, forward }) => { call('x'); ${end} }, work: async (_, { ask }) => { await ask('other', 'PING', {}); return 1 }, done: (_, { arm, refuse }) => { ${done} } }) })`
       const refused = "return refuse('no', 'never')"
       // What answers, whether the graph reads it as calling `x`, launching its work and arming `t` once that settles,
       // and what each kernel does as it is asked: the work it launches and how it answers.
@@ -861,7 +854,7 @@ export const g = state<Shape, never, Asks>()({
         [prepared('if (data.k) return answered(1); return'), true, true, ['launch', 'launch']],
         [prepared("return answered(refuse('no', 'kept'))"), true, false, ['launch', 'refused no']],
         [prepared('return answered(1)'), true, false, ['launch', 'answered']],
-        [prepared('return awaits(async () => 2, () => 1)'), true, false, ['launch', 'launch']],
+        [prepared("return forward('other')"), true, false, ['launch', 'launch']],
         [prepared(`if (data.k) ${refused}; return answered(1)`), true, false, ['launch', 'answered']],
       ]
       for (const [answer, calls, works, ran] of forms) {

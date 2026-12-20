@@ -1,12 +1,12 @@
 // A real store for the checks: SQLite in a file, in write-ahead mode with `synchronous = NORMAL`, where a commit
-// returns before it is durable and a checkpoint makes it so. A step is one transaction, each handler a savepoint in
-// it, and the store says how far it is durable after each checkpoint, which it runs a little after a commit.
+// returns before it is durable and a checkpoint makes it so when the host asks via `sync(upTo)` (never on a timer of
+// its own). A step is one transaction, each handler a savepoint in it.
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-export const sqliteStore = ({ checkpointAfter = 5 } = {}) => {
+export const sqliteStore = ({ holdSync = false } = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'apack-state-real-'))
   const db = new DatabaseSync(join(dir, 'store.db'))
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0')
@@ -15,17 +15,16 @@ export const sqliteStore = ({ checkpointAfter = 5 } = {}) => {
     'INSERT INTO rows (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
   )
   const one = db.prepare('SELECT value FROM rows WHERE key = ?')
-  let open = false
-  let wrote = false
+  let onWrite
   let commit = 0
   let durable = 0
   let told
-  let timer
+  let syncCalls = 0
   let closed = false
-  const checkpoint = () => {
-    timer = undefined
+  let nextFault
+  const checkpoint = (target = commit) => {
     if (closed) return
-    const upTo = commit
+    const upTo = Math.min(target, commit)
     db.exec('PRAGMA wal_checkpoint(FULL)')
     if (upTo <= durable) return
     durable = upTo
@@ -33,31 +32,71 @@ export const sqliteStore = ({ checkpointAfter = 5 } = {}) => {
   }
   return {
     watermark: true,
-    unit: (run) => {
-      if (!open) db.exec('BEGIN')
-      open = true
-      const was = wrote
-      db.exec('SAVEPOINT handler')
+    step: (run) => {
+      const fault = nextFault
+      nextFault = undefined
+      let wrote = false
+      let open = true
+      db.exec('BEGIN')
+      onWrite = () => {
+        wrote = true
+      }
       try {
-        const gave = run()
-        db.exec('RELEASE handler')
-        return gave
+        let tainted
+        run((inner) => {
+          if (tainted !== undefined) throw tainted.why
+          const was = wrote
+          db.exec('SAVEPOINT handler')
+          try {
+            const gave = inner()
+            db.exec('RELEASE handler')
+            return gave
+          } catch (error) {
+            try {
+              db.exec('ROLLBACK TO handler; RELEASE handler')
+              wrote = was
+            } catch (rollbackError) {
+              tainted ??= { why: rollbackError }
+              throw rollbackError
+            }
+            throw error
+          }
+        })
+        if (tainted !== undefined) {
+          db.exec('ROLLBACK')
+          open = false
+          return { kind: 'unknown', why: tainted.why }
+        }
+        if (fault?.when === 'before') {
+          db.exec('ROLLBACK')
+          open = false
+          if (fault.mode === 'throw') throw fault.error
+          return { kind: fault.mode, why: fault.error }
+        }
+        db.exec('COMMIT')
+        open = false
+        if (wrote) {
+          commit += 1
+        }
+        if (fault?.when === 'after') {
+          if (fault.mode === 'throw') throw fault.error
+          return { kind: fault.mode, why: fault.error }
+        }
+        return { kind: 'committed', commit }
       } catch (error) {
-        db.exec('ROLLBACK TO handler; RELEASE handler')
-        wrote = was
+        if (open) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            // already rolled back
+          }
+        }
         throw error
+      } finally {
+        onWrite = undefined
       }
     },
-    committed: () => {
-      if (open) db.exec('COMMIT')
-      open = false
-      if (wrote) {
-        commit += 1
-        timer ??= setTimeout(checkpoint, checkpointAfter)
-      }
-      wrote = false
-      return commit
-    },
+    committed: () => commit,
     durable: () => durable,
     watch: (tell) => {
       told = tell
@@ -65,22 +104,31 @@ export const sqliteStore = ({ checkpointAfter = 5 } = {}) => {
         told = undefined
       }
     },
+    sync: (upTo) => {
+      syncCalls += 1
+      if (holdSync) return
+      const target = typeof upTo === 'number' && Number.isFinite(upTo) ? upTo : commit
+      queueMicrotask(() => checkpoint(target))
+    },
+    syncCount: () => syncCalls,
     put: (key, value) => {
       write.run(key, JSON.stringify(value))
-      wrote = true
+      onWrite?.()
     },
     get: (key) => {
       const row = one.get(key)
       return row === undefined ? undefined : JSON.parse(row.value)
     },
+    /** Injects a fault on the next step (`when: 'before' | 'after'`, `mode: 'aborted' | 'unknown' | 'throw'`). */
+    failNext: (fault) => {
+      nextFault = fault
+    },
     /** Makes all it was given durable now, as a store that is flushed as it closes is. */
     flush: () => {
-      if (timer !== undefined) clearTimeout(timer)
-      checkpoint()
+      checkpoint(commit)
     },
     close: () => {
       closed = true
-      if (timer !== undefined) clearTimeout(timer)
       db.close()
       rmSync(dir, { recursive: true, force: true })
     },

@@ -27,6 +27,53 @@ const kid: Def = {
 export const reconcile: readonly Case[] = [
   // holds: reconcile.follows-data
   {
+    name: 'each captures a dense list once before asking for any child arguments',
+    run: (kernel) => {
+      const check = (keys: string[], expected: string[]) => {
+        const asked: string[] = []
+        const b = bench(kernel)
+        const out = b.start(
+          'p',
+          define({
+            starts: {
+              kid: {
+                each: () => keys,
+                args: (_data, key) => {
+                  asked.push(key!)
+                  return {}
+                },
+                state: define({}),
+              },
+            },
+          }),
+        )
+        equal(asked, expected, 'all keys are validated before args')
+        equal(running(b), ['p', ...expected.map((key) => 'p/kid/' + key)], 'only validated keys can start')
+        equal(of(out, 'defect').length, expected.length ? 0 : 1, 'malformed keys report one defect')
+      }
+      let reads = 0
+      check(
+        new Proxy(['x'], {
+          get(target, prop) {
+            if (prop === '0') return ++reads === 1 ? 'x' : 42
+            if (prop === 'forEach' || prop === 'some' || prop === 'flatMap' || prop === Symbol.iterator)
+              throw new Error('borrowed an array method')
+            return Reflect.get(target, prop)
+          },
+        }),
+        ['x'],
+      )
+      equal(reads, 0, 'no array entry is read through a get trap')
+      check(Object.assign(['x'], { flatMap: undefined }) as unknown as string[], ['x'])
+      check(['x', 'x'], [])
+      const sparse = ['x']
+      sparse.length = 2
+      check(sparse, [])
+    },
+  },
+
+  // holds: reconcile.follows-data
+  {
     name: 'the states a state starts are the ones its data asks for: started with it, and as its data changes',
     run: (kernel) => {
       const parent = define({
@@ -212,7 +259,11 @@ export const reconcile: readonly Case[] = [
         [[['a', [{ id: 1 }]]], ['updated s rows ok'], 1],
         'rows are handed to updated in a step, with the key they are for',
       )
-      ok(Object.isFrozen(rows) && Object.isFrozen(rows[0]), 'frozen through, as any input is')
+      ok(!Object.isFrozen(rows) && !Object.isFrozen(rows[0]), 'the producer still owns the rows')
+      rows[0]!.id++
+      const received = (seen[0] as [string, typeof rows])[1]
+      ok(Object.isFrozen(received) && Object.isFrozen(received[0]), 'the handler saw a frozen snapshot')
+      equal(received, [{ id: 1 }], 'later edits did not change the snapshot')
 
       const more = b.event('s', { type: 'SET', keys: ['a', 'b', 'none'] } as AnyEvent)
       equal(

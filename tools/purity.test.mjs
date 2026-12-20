@@ -13,7 +13,7 @@ import { ROOT } from './tree.mjs'
 // One line for each thing a step may not reach, and what the linter says of it
 const REACHES = {
   'export const now = () => Date.now()': 'reads no clock',
-  'export const later = () => Promise.resolve(1)': 'nothing in this layer awaits',
+  'export const later = () => Promise.resolve(1)': 'nothing in this layer waits asynchronously',
   'export const draw = () => Math.random()': 'draws no number',
   'export const wait = async () => {}': 'no-async-await',
 }
