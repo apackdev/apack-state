@@ -172,6 +172,8 @@ type LocalDrafts = ReadonlyMap<object, { readonly orig: object }>
 // Only the selected result can supply previously inspected control fields.
 // A separate call, throw or bare return cannot discover them by looking
 // up a source object encountered in an earlier edit.
+// Otherwise, discarding a direct call, editing its source and returning
+// that source would commit the discarded call's reading.
 interface Continuation {
   control?: Header | undefined
   envelope?: Header | undefined
@@ -321,6 +323,9 @@ export interface Composition {
 // Allocate before filling so aliases and repairable cycles share a single
 // destination. Reuse a caller's earlier row unless a locked link actually
 // needs replacing. The walk returns children before their parents.
+// This is the caller's editable result. Borrowing a fresh input row would
+// let a discarded edit change its source. Trusting this pass at commit
+// would miss a getter installed by the caller. See docs/plans/row-18/decisions.md.
 function buildEdit(graph: EditNode[], copies: WeakMap<object, object>, group: Drafts, records: Observations) {
   const changes = group.changes!
   const copied = (value: unknown) =>

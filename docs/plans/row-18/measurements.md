@@ -1,5 +1,104 @@
 # What ownership costs
 
+Start with the [decisions and counterexamples](decisions.md). The results immediately below cover
+the two display changes in [PR 291](https://github.com/spankyed/apack-state/pull/291). Later sections
+preserve the earlier implementation trials, including the alternatives to the selected cache.
+
+## Display costs and remaining tradeoffs
+
+**Keep both display changes.** At `a47a11b9` direct sends with a mounted reader used 6.2% more CPU
+than the baseline, above both controls in all six orders. At `785d1dc9` that result no longer repeated.
+The [host](../../../checks/differential/host.test.mjs) saves a map on a single address. The
+[Vue binding](../../../checks/package/vue-reader-cost.test.mjs) saves two enumerations when only
+a field has been read. Both tests failed on both kernels before the changes.
+
+### One counter beside 10,000 stored rows
+
+These are local core results at `785d1dc9` on Node 24.16.0 and Vue 3.5.13. Direct and bound sends have
+one mounted binding and no application watcher. Host has the binding imported but no reader.
+Two fresh exports of `634de9ed` served as controls. Each row uses all six checkout orders.
+Each percentage is the median paired change from the midpoint of that order's two controls.
+The gap is their median absolute difference divided by their midpoint within each order.
+
+| Path | Elapsed | Control gap | Total CPU | Control gap | CPU above both |
+|---|---:|---:|---:|---:|---:|
+| Kernel | −6.7% | 4.1% | +2.8% | 4.0% | 5/6 |
+| Host | −4.0% | 1.4% | +2.9% | 1.3% | 5/6 |
+| Direct | −7.9% | 2.1% | −2.0% | 1.7% | 1/6 |
+| Bound | −20.1% | 1.5% | −14.4% | 0.8% | 0/6 |
+
+**The host result deserved a separate check.** Neither display change should benefit an unread state.
+In eight balanced orders running only the host, CPU was −0.1% versus the baseline and −1.3% versus
+`a47a11b9`. The controls differed by 2.7%. The new head saved 0.450 µs on the main thread but used
+0.441 µs more on other threads per update versus the baseline. The earlier head used 0.444 µs more
+on other threads. Process CPU less main-thread CPU includes work other than garbage collection.
+
+Adding a synchronous watcher on the counter gave −7.9% elapsed and −2.2% CPU for direct sends versus
+the baseline. Watching the key list too gave −4.1% elapsed and +1.5% CPU. Once observed, keys still
+need comparing. These checks used two opposite orders and give less precise estimates.
+
+### Short-lived records and retained memory
+
+An instrumented copy of `785d1dc9` tracked 10,000 updates on each kernel, with and without a mounted
+field watcher. After five turns with forced collection, all observed events, patches, their tokens,
+cells and snapshots, and staged publications were gone. Each mounted run kept one current display and
+one cache entry. The host alone created neither. This measures turnover in a running system.
+
+An earlier diagnostic omitted registration of new single-object sources. In one trace the host's
+parallel work collecting young objects fell from 0.458 to 0.011 µs per send. That variant violates
+[identity across sends](decisions.md#which-snapshot-to-reuse). It helps explain a cost but cannot
+serve as a viable baseline. Keep tracing and forced collection separate from timing runs.
+
+Live sources and pinned checkpoints are different. At `a47a11b9` a live, emptied list retained about
+0.64 MB until resubmission. Holding one checkpoint through 100,000 further captures retained about
+36.8 MB on either kernel. See [retention](#what-stays-live) and [versions](#versions-and-delayed-publication).
+
+### Earlier costs that the display changes do not target
+
+These measurements compare `a47a11b9` with `634de9ed`. They were not rerun at `785d1dc9`.
+Times are elapsed per send. Fresh 20,000-row events use a dedicated six-order repeat. Other rows
+use the midpoint of two process medians in opposite orders.
+
+| Workload | Core baseline → PR | Reference baseline → PR |
+|---|---:|---:|
+| Direct resend of 10,000 editable rows | 7.99 µs → 10.31 ms | 14.67 µs → 10.66 ms |
+| Bound resend of 10,000 editable rows | 6.53 → 11.85 ms | 5.94 → 11.78 ms |
+| Direct resend of 10,000 stored rows | 7.69 → 11.63 µs | 14.01 → 16.20 µs |
+| Bound resend of 10,000 stored rows | 7.23 ms → 14.19 µs | 6.20 ms → 12.76 µs |
+| Direct send of 20,000 fresh rows | 18.91 → 23.16 ms | 18.55 → 22.90 ms |
+| Bound send of 20,000 fresh rows | 34.30 → 19.61 ms | 35.29 → 22.02 ms |
+| Composed draft, edit through a frozen alias | 21.86 → 31.15 µs | 25.11 → 34.61 µs |
+| Composed draft, 1,000 fresh rows | 1.39 → 3.41 ms | 1.40 → 3.71 ms |
+| Ordinary draft, 1,000 fresh rows | 1.36 → 0.99 ms | 1.37 → 1.17 ms |
+
+The baseline froze the source on first use. An editable source requires a fresh inspection. A bound
+send now resolves mirrors in the same walk. A directly composed draft also has to expose an editable
+intermediate result. None of those requirements establishes the minimum time an implementation needs.
+
+A separate four-change experiment combined both display changes with editable-copy and draft shortcuts.
+It reduced fresh composition by 11% on core and 19% on reference relative to its own `a47a11b9` runs,
+still 1.86× and 2.14× the baseline respectively. The replay variant failed an inherited-property probe.
+These figures cannot establish the gain from any single shortcut. See the
+[rejected and deferred approaches](decisions.md#deferred-optimizations).
+
+### Repeating the display comparison
+
+Use [separate processes](#comparing-checkouts) and [matching dependencies](#reproducing-the-comparison).
+The checked-in `steady` mode times kernel and host. The longer four-path comparison used a temporary
+copy of [the driver](../../../tools/ownership-bench.mjs) at `785d1dc9` with these changes.
+
+1. Keep only `core` in the outer kernel loop. For `steady`, select `['kernel', 'host', 'direct', 'bound']`
+   in that order. For the host-only repeat select `['host']` and record `process.threadCpuUsage()` too.
+2. Check `env.data().n === count * 12` after each path. The five warmup batches and seven measured
+   batches of 25,000 increments must all land. Use the median measured batch per process.
+3. Run the three exports sequentially in all six permutations. For the host repeat add `a47a11b9` as
+   the third export before the new head. Number the four exports from 0. Use the orders 0132 and 0213
+   and add offsets 0, 2, 3 and 1 in turn to each digit, modulo four.
+4. For active readers, select only `['direct']`. Watch `bound.state.value.data.n` with `flush: 'sync'`
+   and check the last value.
+   Repeat with a second sync watcher of `Reflect.ownKeys(bound.state.value.data)`. Run baseline,
+   previous and new head, then reverse. The shorter `field-mounted` mode below uses different batches.
+
 ## Comparing checkouts
 
 Run the benchmark drivers from this checkout, with the same installed dependencies available
@@ -130,7 +229,7 @@ list now. Identity reuse requires inspecting it again, even after a one-row edit
 back took 7 µs direct and 21 µs bound. For a large unchanged value that is already in state, passing
 the read value or sending an identifier avoids the new cost.
 
-Use weak source keys with strong last snapshots. In the version trials, updating one source 300,000
+Use weak source keys with strong last snapshots for ordinary sources. Updating one source 300,000
 times on core took about 167 ms with a strong last snapshot and 205 ms with a weak one. The weak version
 can reclaim an old copy earlier if the caller clears a large list and keeps the empty list without
 sending it again. The [retention trial](#what-stays-live) shows this cost. An explicit replay checkpoint
@@ -530,7 +629,9 @@ On the final core run, the strong policy retained 640 kB with an emptied source.
 Resubmitting the empty source released that tree on both kernels. Weak snapshots released it earlier.
 The weak control has a cost at each write and can make the engine retain many targets until a turn ends.
 An earlier implementation with a weak reference per change hit V8's limit on distinct targets in one
-synchronous turn during differential testing. The selected cells need no weak reference per capture.
+synchronous turn during differential testing. Ordinary cells avoid a weak reference per write.
+Editable copies and delayed alternatives use weak values so an edit chain can release superseded rows.
+The [identity rules](decisions.md#what-stays-alive) explain why a collected edit still counts.
 
 ## Retained direct copies
 

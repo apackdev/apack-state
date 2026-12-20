@@ -38,6 +38,7 @@ dependency.
 | Read | For |
 |---|---|
 | [docs/design.md](docs/design.md) | What the kernel is, what a step takes from outside, and what is still open |
+| [Snapshot ownership decisions](docs/plans/row-18/decisions.md) | Why the runtime copies outside data, preserves identity and checks editable results again, with costs and regression cases |
 | [docs/claims.md](docs/claims.md) | Everything it claims, and what holds each so far |
 | [docs/paper/state-system-programming.md](docs/paper/state-system-programming.md) | The model it implements |
 

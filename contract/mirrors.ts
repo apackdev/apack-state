@@ -356,7 +356,8 @@ export function captureField(source: object, key: PropertyKey): PropertyDescript
   return view ? through(view, () => Reflect.getOwnPropertyDescriptor(source, key)) : discover(source, key)
 }
 
-// Use the ordinary capture path until the first binding creates a mirror.
+// The binding installs direct capture at import. Registration can happen inside an
+// ongoing capture, so the first reader must join the observations reserved at entry.
 export function registerMirror(view: object, read: (track: boolean) => object, parent = false): void {
   // A state or group and its child mirrors can all occur in the same event.
   // The plain walk and a child lookup must use the same parent descriptor.

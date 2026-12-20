@@ -1,4 +1,5 @@
 // Private protocol between the host and a kernel. No mark, version or lookup table is part of a public value.
+// See docs/plans/row-18/decisions.md for the identity, replay and retention tradeoffs.
 import type { Config, Input, Kernel, Stepped, Unit, Value } from './index.ts'
 import {
   captureField,
@@ -506,6 +507,8 @@ class Editable extends Container {
 // Keep their insertions from repeatedly resizing a table full of long-lived rows.
 // The first encounter selects storage only. A later capture can put the same
 // source anywhere, so always look in both tables before allocating a token.
+// Even an event the handler ignores can be the intervening edit in
+// ADD(x), INSPECT(x), REMOVE(x). Its short lifetime cannot justify a miss.
 class SourceIndex {
   // Compatible installations share this pair of operations. Only the
   // fresh plain copies made by the direct builder receive private fields.
@@ -701,8 +704,9 @@ export function failedRead(root: string, open: readonly Sample[], cause: unknown
 // outgoing edges, then apply the saved changes backwards, reversing each edge in place.
 // No current version holds a previous one. Even a pinned checkpoint cannot pin a source.
 // Each weak source key points to one cell. Undo stores the cell, never the source.
-// Ordinary sources need no WeakRef per capture. A turn can contain millions of distinct sources,
-// which some engines would have to keep alive until the turn ends.
+// Ordinary cells keep the latest snapshot strongly. An emptied but still live source can
+// retain its last tree until resubmission. A WeakRef per write would instead keep every
+// new target until the end of this turn, which can contain millions of distinct sources.
 type Snapshot = object
 interface Cell {
   permanent?: boolean
@@ -860,7 +864,9 @@ function rememberObservation(table: Entries, token: Token, cell: Cell, log: Undo
   cell.permanent ||= !log
   if (log && !cell.permanent) {
     // A discarded attempt or unreachable replay branch must not keep
-    // the entire chain alive. Undo is the only way it can return.
+    // the entire chain alive. Undo is the only way it can return. Anchor
+    // now because the first fork may happen after this write but before
+    // abort. A flag read from the undo array can also hit an inherited getter.
     let keep = cell.replay?.deref()
     if (!keep) cell.replay = new WeakRef((keep = {}))
     log[log.length - 1]!.anchor = keep
@@ -1163,7 +1169,8 @@ export function rememberEdit(copy: object, node: EditNode): void {
   // An older installation may have provisioned two separate weak maps.
   if (edits !== identities.edits) identities.set(copy, token)
   const source = identity(node.source)
-  // A proxy may report keys in an order a plain copy cannot have.
+  // Even two keys can change order. A proxy array can report ['tag', 'length'],
+  // but the copy puts length first. Saving the input order would detach an unchanged copy.
   // The walk is finished with its arrays. Keep scalar fields verbatim
   // and replace all object references with stamps before retaining them.
   const keys = node.keys.length <= 1 ? node.keys : Reflect.ownKeys(copy)

@@ -1088,12 +1088,10 @@ export const host = outsideHandler((ports: Ports): Host => {
     )
   }
 
-  /**
-   * What a reader is given for what a kernel reads: the value it was given before for the same state, while that
-   * state holds the same data at the same place with the same in flight, so a state no step changed reads as the same
-   * value whichever kernel runs it. A kernel may hand two states one data object, so each is kept by its data and
-   * then its name, and so for no longer than that data is.
-   */
+  // Stabilise reads across kernels. A data object usually has one address, so keep that
+  // view inline and pay for a map only on sharing. A live data key can retain a view per
+  // address. Data identity alone would mix states or hide moves, pending work and timers.
+  // Run targeting and source history are separate. See docs/plans/row-18/decisions.md.
   interface FirstView {
     readonly ref: string
     value: Value
@@ -1416,6 +1414,8 @@ export const host = outsideHandler((ports: Ports): Host => {
         outstanding.settlement = input
         // Retire all unanswered local asks in a single step. Only the kernel
         // knows which replies have already committed but are still held.
+        // This can cost a store step even if all replies committed. Waiting
+        // for settlement could let a postponed ask run after its owner left.
         if (asked) take({ kind: 'landed', work: input.work })
         return
       }

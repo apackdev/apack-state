@@ -973,9 +973,9 @@ wraps a `Kernel` gains `run` with it, `checks/differential/host.test.mjs` among 
 This is the next row after 17 and precedes the apack migration. It includes the Vue form fix. The paper and
 building the design of row 11 do not gate this row.
 
-The [implementation measurements](row-18/measurements.md) compare the two cache policies, the baseline and
-copying afresh. They include the one-field check, the cost of resending outside data and the memory kept
-by explicit replay checkpoints.
+The [decision record](row-18/decisions.md) explains the choices made in #291, alternatives that failed
+and what a future optimization must preserve. The [measurements](row-18/measurements.md) cover the
+one-field check, repeated outside sends, composition and memory retained by live sources and replay.
 
 ### Before writing code
 

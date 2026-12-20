@@ -226,6 +226,9 @@ container yields to an own `__v_raw` key — readers of one address through the 
 two systems joined as a backend and its window are, and runs of events drawn from a seed). The package
 is built by `tsc -b` and holds the layers a program runs, and none a check does.
 
+The [ownership decisions](plans/row-18/decisions.md) explain which values can be reused, which have
+to be read again and why the host and Vue keep different records.
+
 A Vue form holding plain data can be sent directly. For example, after
 `const form = ref({ name: 'b', tags: ['x'] })`, call `bound.send({ type: 'SAVE', v: form.value })`.
 Even if the event waits for another step, editing `form.value.tags` afterwards leaves the saved tags alone.
@@ -323,8 +326,9 @@ runtime cannot verify the original target.
 A component test can provide just `read`, `send` and `subscribe`. Add `at` if the component calls
 `child`. When all three identifying methods
 are wrapped or supplied by a stand-in, Vue reads through the wrapper and updates on its notifications.
-Sends go by address. Forward the handle unchanged to keep capture isolated from Vue tracking, including
-when forwarding later. A synchronous forwarder may also copy the address if it passes the original event.
+Sends go by address. A synchronous forwarder can rebuild both the address and event while runtime
+capture stays isolated from Vue tracking. To preserve that isolation after returning, forward the
+original handle. This alone gives a stand-in no knowledge of the displayed run.
 The binding does not suppress tracking in the provider's own code or in subscribers.
 A replacement run can receive a delayed click, and route synchronization has no
 host receipt for the exact step that handled a send.
@@ -344,6 +348,11 @@ a read, the newer value for each affected address takes precedence. A single add
 Joint changes use one notification for the common address root, or for the system across roots.
 Each address remembers up to four joint signals so recurring groups can notify just their own readers.
 Computed fields whose values stay the same keep their readers from running again.
+
+For native reads, the binding starts comparing data keys when a reader first observes them, including
+through deep tracking. The first reader gets the current order. Later changes to order or membership
+invalidate that observation for the rest of this mirror's life. Projections and stand-ins can run traps
+during enumeration, so they compare from the beginning. Pending and armed tables keep their own checks.
 
 Application keys such as `__v_skip` and `__v_isRef` keep their values. Vue reads these names to
 decide whether to traverse a container. When a value would stop traversal, the binding tracks the
@@ -734,10 +743,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   `release`, a handler that is no function.
 - **Progress.** The host takes a snapshot on each call. Set `p.n` to 1, 2 and 3 in turn and call
   `progress(p)` each time. The asker sees 1, 2 and 3, even in one frame. Work can keep editing `p`.
-  A batch of what work reported is one input. An answer's goes to its asker as an output and is no
-  step; a state's own work's runs the `progress` its `write` or `run` declares, once for each update, in one step.
+  Each batch is one input. Answer progress reaches the asker as an output without a logged step.
+  For a state's own work, the `progress` handler declared on its `write` or `run` runs once per
+  update in the batch's step.
   A handler of progress that drops the work ends the batch. The host captures a result as it lands,
-  then waits for every progress step with outputs to leave the durability gate before settling the work.
+  then waits for every progress batch with outputs to leave the durability gate before settling the work.
   A log, subscriber, synchronous Vue watcher or ask progress callback can cancel the work while those
   outputs leave. The host processes their inputs and delivers any resulting abort before settlement.
   This covers synchronous and asynchronous work, including a final batch flushed at landing.
@@ -745,16 +755,18 @@ Settled in it, each a claim in [claims.md](claims.md):
   Stopping the answering state abandons the ask and skips `done`. Calling `gone()` gives up the
   answer, and `done` still runs once if the answering state remains active. Both abort the signal
   when cancellation leaves the durability gate, or at close if cancellation is still held.
-  Past the limit on steps, or once the work has settled
-  or was dropped, it is ignored. Each update is a handler run and counts against the step's budget: a batch that
-  would pass it halts the step, and the rest of the batch is dropped with what the step had queued.
+  Progress is ignored past the limit on steps or once the work has settled or was dropped.
+  Each progress handler counts against the step's budget. Exceeding it halts the step and drops
+  the rest of the batch along with what the step queued.
 - **An ask made by work** belongs to that work (`by`). As soon as the work returns a result to the host,
   it gives up its outstanding asks. The host refuses queued asks and any later use of the saved `ask`,
   including local, root and peer targets. An unanswered ask ends as `abandoned`. A postponed ask leaves
   its queue and an answering job receives an abort. An answer already committed keeps its place in the
   durability gate. Dropping work also gives up its asks.
   When progress delays settlement, the host can send `landed` separately to retire outstanding asks
-  before that progress releases a postponed request. The later `settled` delivers the outcome to `done`.
+  before that progress releases a postponed request. This can cost an extra store step even if every
+  answer already committed. Only the kernel can distinguish those held replies from unfinished asks.
+  The later `settled` delivers the outcome to `done` if the answering state is still active.
 - **Depth.** An ask made by the work of an answer is one deeper than the ask that work answers. At `limits.asks`
   deep the next is failed, as a defect that names the cycle from the ask it comes back to, or the whole chain.
 - **What only a host does is held on a host.** A kernel is a function: it queues no input, calls nothing back and
@@ -1995,16 +2007,17 @@ Each was the owner's to decide, was needed to go on, and can be reversed:
 - **Rows a view hands as it is followed are rows of it.**
 - **The package's kernel is `core/`**, in one line of `package/index.ts`. The reference stays the kernel the cases
   and the differentials hold `core/` to.
-- **The host settles what a reader is given, so every kernel gives the same reads.** A kernel may hand out a new
-  value each time it is read, or one data object across a move; the reference and `core/` differ in both. The host
-  gives the value it gave before while the state has neither moved nor changed its data, and another once it has,
-  whether or not another state holds the same data object. A snapshot lists its states by name, in the one order
-  an object can keep them in: array indices first, as numbers, then the rest in code-unit order. A kernel is then
-  free in how it keeps a value, and what a component compares by identity changes only when the state does.
-- **Vue publishes a whole step before ordinary subscribers run.** The binding stages the running status, run
-  number and data of every changed address before updating reactive versions together. A synchronous watcher
-  reading a parent and child sees the same step even through cached computed fields. A reader of an unchanged
-  field keeps its previous value without running again.
+- **The host stabilises reads across kernels.** A kernel can construct a value on every read or keep a data
+  object across a move. For each address sharing that object the host reuses its view while the destination,
+  pending work and armed timers still match. The first address needs no map. A snapshot lists array indices
+  first in numeric order, then the remaining names in code-unit order. The kernels can represent values
+  differently while components see the same changes in identity.
+- **Each installation of the Vue binding publishes a whole step before ordinary subscribers run.**
+  It stages the running status, run number and data of every changed address before updating reactive
+  versions together. A synchronous watcher reading a parent and child sees the same step even through
+  cached computed fields. A reader of an unchanged
+  field keeps its previous value without running again. Watchers spanning separate installations can see
+  those installations publish in turn.
 - **A system is made for a kernel**, `runtime(kernel)`, which is given a clock; the package's `system` is
   `runtime(core)` on the real clock unless it is given one.
 - **What is told to a name no peer has goes to every system attached**, and with none attached it is a defect.

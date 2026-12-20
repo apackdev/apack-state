@@ -823,7 +823,9 @@ cannot limit the memory used by a history attached to every configuration.
 
 #### Cost and implementation choices
 
-[Row 18 measurements](../plans/row-18/measurements.md) give the implementation results for the design below.
+**Implementation in #291.** The [decision record](../plans/row-18/decisions.md) explains why row 18 chose
+Baker's rerooting, strong last snapshots for ordinary sources and weak values for editable copies.
+The [measurements](../plans/row-18/measurements.md) compare the alternatives considered below.
 
 Every handoff of mutable outside data must inspect the whole reachable outside graph, even for the same
 10,000 rows sent repeatedly. On the baseline, direct sends skipped almost all that work after the first freeze.
@@ -848,7 +850,8 @@ An old checkpoint can keep all the differences since it alive. Dropping one inte
 free them. Switching distant branches costs work proportional to the differences traversed. Benchmark both
 costs and keep source keys weak even in undo records. A collected prior snapshot must restore a miss on undo,
 never a different branch's value. The [audit](../plans/row-18/audit.md#history-and-replay) separates reported
-prototype results from required kernel measurements. The representation remains open.
+prototype results from required kernel measurements. The contract allows other representations with the
+same observable behaviour.
 
 Row 18 measures full systems on both kernels. A repeatable loss on a one-field step stops the work for review.
 If repeated events or retained memory cost too much, show the alternatives and the tradeoffs. Freezing handler

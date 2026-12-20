@@ -8,20 +8,20 @@
 //
 // A component reads and sends. It does not ask: an ask is work with an owner, and a component is not one.
 //
-// Each running state is mirrored a field at a time over the kernel's own frozen snapshot: on each publication the
-// binding stages every mirror and run before notifying Vue once. The revision counters are plain
+// Each binding installation stages its own mirrors and runs before notifying Vue once.
+// A sync watcher spanning installations can see them publish in turn. The revision counters are plain
 // so sending inside an effect never tracks them. Lazy per-field `computed` slots (held via `WeakRef` + `FinalizationRegistry` so
 // unsubscribed slots and dynamic keys are collected once readers unmount) compare values by identity (`Object.is`).
-// That guarantees:
+// For native readers within one installation this gives:
 // - zero torn snapshots and zero duplicate runs even for `{ flush: 'sync' }` watchers reading multiple fields or `within`,
 // - zero needless runs of `watchEffect` or `computed` reading untouched fields (or sending without reading state),
 // - exact kernel key order (`Reflect.ownKeys`) on `data`, `pending`, `armed`, and their per-key tables,
 // - identity-stable read-only mirror proxies for the outer snapshot containers (`state.value`, `data`, `pending`,
 //   `armed`, and per-key `pending`/`armed` tables) whose field values are handed out as the kernel froze them, never
-//   copied and never deep-proxied; `Bound.send` resolves mirrors as the host captures the event,
-//   leaving editable form values with the sender. `toRaw(bound.state.value)`
-//   always returns the frozen kernel snapshot (and its `.data`, `.pending`, `.armed` objects) for raw `System.send`
-//   or `structuredClone`. In a per-key table, use `Object.hasOwn(table, id)` or `id in table` for arbitrary IDs.
+//   copied and never deep-proxied. `Bound.send` resolves mirrors as the host captures the event,
+//   leaving editable form values with the sender. For native reads, `toRaw(bound.state.value)` gives the frozen
+//   snapshot for `System.send` or `structuredClone`. A projected reader exposes its provider's displayed value.
+//   In a per-key table, use `Object.hasOwn(table, id)` or `id in table` for arbitrary IDs.
 //   Absent `__v_isReadonly`, `__v_isShallow` and `__v_raw` read as Vue flags. An active `__v_raw` ID makes
 //   `toRaw(table)` return true. In that case read the table through `toRaw(bound.state.value)`.
 //   Whole-state or whole-data watches use `{ deep: true }` or a field getter (shallow `watch(bound.state, cb)` fires only on start,
@@ -486,8 +486,9 @@ const makeMirror = (now: Value, { version, system }: Entry): Mirror => {
     current: now,
     version,
     view: undefined as unknown as Value,
-    // Until a reader observes the key list, a native snapshot has no
-    // previous order to invalidate. Keep provider observations unchanged.
+    // Until keysSlot runs there is no observed order to invalidate. The first
+    // read (including deep tracking) enables comparison for this mirror's life.
+    // Skipping enumeration on providers could skip a trap or change when it throws.
     dataKeysVer: system.ops && !system.views ? undefined : 0,
     pendingKeysVer: 0,
     armedKeysVer: 0,

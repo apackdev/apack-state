@@ -402,7 +402,8 @@ function finishNodes(
   }
 
   // Step 2: Link touched drafts held by other drafts. A newly assigned container can also hide a draft proxy,
-  // including inside a frozen field. Leave that container closed until the kernel captures the whole result.
+  // including inside a frozen field. Leave it closed until a direct caller needs its editable copy or the
+  // kernel captures the surviving fields. An ordinary move can still discard it without inspecting it.
   const draftHolders = new Map<DraftNode, Set<DraftNode>>()
   const linkHolder = (child: DraftNode, holder: DraftNode): void => {
     let set = draftHolders.get(child)
@@ -430,7 +431,9 @@ function finishNodes(
     }
   }
 
-  // Step 3: Prune reverted edits via optimistic fixed-point over `touchedDrafts` alone (O(|touchedDrafts| + |touched keys|)).
+  // Step 3: Prune reverted edits over touched nodes. Compare all own keys of a copied container.
+  // The write set alone misses order after delete/reinsert, descriptor changes and edits reached
+  // through another alias. Propagate each difference to its holders without descending into unchanged rows.
   const same = new Map<DraftNode, boolean>()
   for (const node of touchedDrafts) same.set(node, true)
 
