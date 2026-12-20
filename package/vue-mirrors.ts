@@ -1,34 +1,45 @@
 import { effectScope, isRef, ReactiveEffect } from 'vue'
+import type { Adapter } from '../contract/ownership.ts'
 
-/** Maps any reactive mirror proxy back to its current frozen kernel object for sends and route projections. */
-export const mirrorRaw = new WeakMap<object, (track: boolean) => object>()
-export const mirrorKey = Symbol('mirror')
+import { directCapture, mirrors, rawOf } from '../contract/mirrors.ts'
 
-// Even enumerating the keys of a reactive array subscribes the surrounding effect.
-// Isolate that bookkeeping, then release its dependencies even if a proxy throws.
-const untracked = <T>(read: () => T): T => {
-  const scope = effectScope(true)
+// Keep at most one empty effect per installation. Construct it outside the
+// caller's scope, but run the read in that scope so a watcher created in a
+// proxy trap still belongs to its caller.
+const empty = () => undefined
+const reader = () => effectScope(true).run(() => new ReactiveEffect<unknown>(empty))!
+let idle: ReactiveEffect<unknown> | undefined
+
+// Even enumerating the keys of a reactive array subscribes the surrounding
+// effect. Nested reads must never borrow the effect currently running.
+export const untracked = <T>(read: () => T): T => {
+  const effect = idle ?? reader()
+  idle = undefined
+  const initial = 'flags' in effect ? effect.flags : undefined
+  const before = mirrors.effect
+  mirrors.effect = effect
+  effect.fn = read
   try {
-    return scope.run(() => new ReactiveEffect(read).run())!
+    return effect.run() as T
   } finally {
-    scope.stop()
+    mirrors.effect = before
+    effect.fn = empty
+    // A trap can stop its own subscriber, which also clears its dependencies.
+    // Reuse only a still-active, empty Vue 3.5 effect. Unknown layouts and
+    // reads that registered any cleanup go through Vue's normal disposal.
+    if (
+      !idle &&
+      typeof initial === 'number' &&
+      'flags' in effect &&
+      effect.flags === initial &&
+      'deps' in effect &&
+      effect.deps === undefined &&
+      'cleanup' in effect &&
+      effect.cleanup === undefined
+    )
+      idle = effect
+    else effect.stop()
   }
-}
-
-// Vue wrappers forward property descriptors, even with a user field called __v_raw. A private
-// descriptor lets us find our own mirrors without asking an arbitrary event proxy for Vue metadata.
-const rawOf = (value: unknown, track: boolean): object | undefined => {
-  if (value === null || typeof value !== 'object') return undefined
-  const direct = mirrorRaw.get(value)
-  if (direct) return direct(track)
-  let key: unknown
-  try {
-    key = Object.getOwnPropertyDescriptor(value, mirrorKey)?.value
-  } catch {
-    // Proxies may refuse unknown symbols. Their own event fields are still checked below.
-    return undefined
-  }
-  return key !== null && typeof key === 'object' ? mirrorRaw.get(key)?.(track) : undefined
 }
 
 /**
@@ -90,81 +101,5 @@ export const routeProjection = <V, S>(value: V, select: (value: V) => S): S => {
   return Object.defineProperties(copy, fields) as S
 }
 
-/**
- * Looking for mirrors must never subscribe the sender.
- * Replace mirrors by their frozen snapshots, copying only containers on a path to a mirror. A field sent next to
- * its containing snapshot must still be the very same field. Follow reverse edges so all paths through a shared
- * container are copied together, even in a cyclic payload (which the kernel will refuse).
- */
-export const unwrapMirrors = (root: unknown): unknown => {
-  if (root === null || typeof root !== 'object') return root
-  return untracked(() => unwrapEvent(root))
-}
-
-interface Container {
-  readonly source: object
-  readonly proto: object | null
-  readonly array: boolean
-  readonly fields: PropertyDescriptorMap
-}
-
-// A proxy can report an impossible length. Defining that length on the copy would
-// throw or silently truncate it. Leave the original array to kernel validation.
-const copyableLength = (length: unknown, keys: readonly PropertyKey[]): boolean => {
-  if (typeof length !== 'number' || !Number.isInteger(length) || length < 0 || length > 0xffffffff) return false
-  return !keys.some((key) => {
-    if (typeof key !== 'string') return false
-    const index = Number(key)
-    return index >= length && index < 0xffffffff && Number.isInteger(index) && String(index) === key
-  })
-}
-
-const unwrapEvent = (root: object): object => {
-  const parents = new Map<object, Container[]>([[root, []]])
-  const copies = new Map<object, object>()
-  for (const value of parents.keys()) {
-    let parent: Container
-    try {
-      const proto = Object.getPrototypeOf(value) as object | null
-      const array = Array.isArray(value)
-      if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) continue
-      const raw = array ? undefined : rawOf(value, false)
-      if (raw !== undefined) {
-        copies.set(value, raw)
-        continue
-      }
-      // Capture all descriptors before indexing any children. A proxy may refuse the next lookup.
-      parent = { source: value, proto, array, fields: Object.getOwnPropertyDescriptors(value) }
-    } catch {
-      // Leave this branch to kernel validation. Its siblings can still contain mirrors.
-      continue
-    }
-    const keys = Reflect.ownKeys(parent.fields)
-    if (parent.array && !copyableLength(parent.fields.length!.value, keys)) continue
-    for (const key of keys) {
-      const child: unknown = parent.fields[key]!.value
-      if (child === null || typeof child !== 'object') continue
-      const incoming = parents.get(child)
-      if (incoming === undefined) parents.set(child, [parent])
-      else incoming.push(parent)
-    }
-  }
-
-  const changed: Container[] = []
-  for (const child of copies.keys()) {
-    for (const parent of parents.get(child)!) {
-      if (copies.has(parent.source)) continue
-      copies.set(parent.source, parent.array ? [] : Object.create(parent.proto))
-      changed.push(parent)
-    }
-  }
-  for (const { source, fields } of changed) {
-    for (const key of Reflect.ownKeys(fields)) {
-      const desc = fields[key]!
-      const child: unknown = desc.value
-      if (child !== null && typeof child === 'object') desc.value = copies.get(child) ?? child
-    }
-    Object.defineProperties(copies.get(source)!, fields)
-  }
-  return copies.get(root) ?? root
-}
+// The binding also isolates the capture walk from the sender's dependencies.
+export const eventCapture: Adapter = { ...directCapture, untracked }

@@ -1,6 +1,6 @@
 # Row 18 audit before implementation
 
-**Merging pull request 265 adopts decision 10 and lets row 18 start.** Each system reuses the last snapshot
+**Pull request 265 adopted decision 10.** Each system reuses the last snapshot
 of an unchanged source while the snapshot remains strongly reachable. Every successful capture counts, including
 one whose result is discarded. Refusing a graph leaves the whole history unchanged.
 
@@ -12,7 +12,7 @@ current version with the execution input. Keeping old versions on every configur
 deliveries and convert `RESET_APP` to an ask. Copying the original payload breaks the eight existing
 permission lookups and two surface reply tests. A queued event or an ask without a delivery can see the
 outer request's scope. The [consumer inventory](identity.md) records the replacements and tests. These changes
-belong to the migration. The runtime work can proceed independently once decision 10 is adopted.
+belong to the migration. The runtime work can proceed independently.
 
 | Audit at the two pinned revisions | Result |
 |---|---|
@@ -236,6 +236,6 @@ been frozen by the first send. This isolates repeated sends. Measure fresh event
 | Core | 20,000 | 0.017 (0.014–0.032) | 12.024 (11.882–12.680) |
 | Reference | 20,000 | 0.022 (0.019–0.030) | 12.226 (11.938–13.057) |
 
-The direct path skips verified objects today. The binding still walks the outside graph. After the change
-a mutable outside graph must be inspected on both paths. An owned graph can still be skipped. These timings
-establish neither the proposed cost nor a speedup. No candidate kernel or migration has been built.
+The baseline direct path skipped verified objects while the binding still walked the outside graph.
+Both paths now inspect a mutable outside graph. An owned graph can still be skipped.
+The [paired measurements](measurements.md) compare the implementation with this baseline.

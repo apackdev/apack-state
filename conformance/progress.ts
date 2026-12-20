@@ -219,6 +219,27 @@ export const progress: readonly Case[] = [
       )
       equal(of(b.settle(nested), 'answer'), [], 'what the aborted work gives then answers nobody')
 
+      // Progress can still be awaiting publication when the work lands.
+      const landed = only(b.ask('asks', 'GO', 'waits'), 'launch').work
+      const active = only(askBy(b, landed, 'slow', 'PING', 'active'), 'launch').work
+      askBy(b, landed, 'keeps', 'PING', 'kept')
+      const retired = b.step({ kind: 'landed', work: landed })
+      equal(of(retired, 'abort'), [{ kind: 'abort', id: active }], 'landing aborts the nested work')
+      equal(
+        ['active', 'kept', 'waits'].map((from) => answersTo(retired, from).map(kindOf)),
+        [['abandoned'], ['abandoned'], []],
+        'landing gives up the asks but does not run done',
+      )
+      equal(b.step({ kind: 'landed', work: landed }), [], 'landing is idempotent')
+      equal(of(progressed(b, landed, 1), 'progress').length, 1, 'queued progress is still owed')
+      equal(
+        kindOf(answersTo(askBy(b, landed, 'slow', 'PING', 'after'), 'after')[0]),
+        'abandoned',
+        'landed work cannot ask',
+      )
+      equal(kindOf(answersTo(b.settle(landed), 'waits')[0]), 'ok', 'settling delivers done as usual')
+      equal(of(b.settle(active), 'answer'), [], 'a late result has no asker')
+
       // The work is dropped
       const second = only(b.ask('asks', 'GO', 'y'), 'launch').work
       const under = only(askBy(b, second, 'slow', 'PING', 'second'), 'launch').work

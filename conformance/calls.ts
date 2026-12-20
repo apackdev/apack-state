@@ -125,14 +125,17 @@ export const calls: readonly Case[] = [
       const go = b.event('s', carrying('GO', input))
       equal(launched(go), [{ input: { path: '/a' }, n: 1 }], 'its args is given the input and the data the change left')
       ok(Object.isFrozen(launched(go)[0]), 'and what it gives the work is frozen')
-      ok(Object.isFrozen(input), 'and what it was called with is frozen')
+      ok(!Object.isFrozen(input), 'the caller keeps the input')
+      input.path = '/edited'
+      equal(launched(go), [{ input: { path: '/a' }, n: 1 }], 'later edits do not reach work')
       equal(seen, ['after'], 'what the handler raised was handled in the same step')
       equal(pending(b, 'save'), true, 'a reader sees it in flight')
       equal(only(go, 'launch').fn, work, 'its work is what it declares')
 
       equal(launched(b.event('s', carrying('BARE', 7))), [7], 'without args its work is given what it was called with')
-      b.event('s', 'FRESH')
-      equal(seen.at(-1), true, 'and what a handler makes and calls with is frozen as it is called')
+      const fresh = b.event('s', 'FRESH')
+      equal(seen.at(-1), false, 'what a handler calls with remains writable')
+      ok(Object.isFrozen(only(fresh, 'launch').input), 'its snapshot is frozen at the call')
 
       const away = b.event('s', 'AWAY')
       equal(

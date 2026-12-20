@@ -1,4 +1,5 @@
 // What a program imports: the door it writes states through, and the system that runs them.
+import { outsideHandler } from '../contract/change.ts'
 import { core } from '../core/index.ts'
 import type { Net, NetArgsDeclared } from '../door/index.ts'
 import {
@@ -190,42 +191,40 @@ const made = runtime(core)
  * is named, with the fix: the refusal is what `this` must be, since the net is named by the type argument alone, its
  * options may be left out, and a bound on `N` that named it would be one `N` is circular in.
  */
-export const system: <N extends Net = never>(this: NetArgsDeclared<N>, options?: Options) => System<N> = <
-  N extends Net = never,
->(
-  options: Options = {},
-): System<N> => {
-  checkTransactionOption(options)
-  const {
-    calls: _calls,
-    onDefect: givenDefect,
-    onFault: givenFault,
-    ...rest
-  } = options as Options & {
-    readonly calls?: unknown
-  }
-  void _calls
-  const onFault = (error: unknown, what: string): void => {
-    if (givenFault === undefined) {
-      reportFault(error, what)
-      return
+export const system: <N extends Net = never>(this: NetArgsDeclared<N>, options?: Options) => System<N> = outsideHandler(
+  <N extends Net = never>(options: Options = {}): System<N> => {
+    checkTransactionOption(options)
+    const {
+      calls: _calls,
+      onDefect: givenDefect,
+      onFault: givenFault,
+      ...rest
+    } = options as Options & {
+      readonly calls?: unknown
     }
-    try {
-      givenFault(error, what)
-    } catch (thrown) {
-      reportFault(thrown, 'onFault')
+    void _calls
+    const onFault = (error: unknown, what: string): void => {
+      if (givenFault === undefined) {
+        reportFault(error, what)
+        return
+      }
+      try {
+        givenFault(error, what)
+      } catch (thrown) {
+        reportFault(thrown, 'onFault')
+      }
     }
-  }
-  const onDefect = (defect: Defect): void => {
-    if (givenDefect === undefined) {
-      reportDefect(defect)
-      return
+    const onDefect = (defect: Defect): void => {
+      if (givenDefect === undefined) {
+        reportDefect(defect)
+        return
+      }
+      try {
+        givenDefect(defect)
+      } catch (thrown) {
+        onFault(thrown, 'onDefect')
+      }
     }
-    try {
-      givenDefect(defect)
-    } catch (thrown) {
-      onFault(thrown, 'onDefect')
-    }
-  }
-  return made<N>({ ...rest, clock: options.clock ?? realClock, onDefect, onFault })
-}
+    return made<N>({ ...rest, clock: options.clock ?? realClock, onDefect, onFault })
+  },
+)

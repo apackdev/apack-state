@@ -7,6 +7,8 @@
 //
 // This is the untyped door. The typed one, where a state's events, asks and data are checked, is built over it.
 
+import { type Header, headerField, kindOf, remember } from './ownership.ts'
+
 // ---- Values ----
 
 export type Time = number
@@ -173,6 +175,21 @@ const ANSWERED: unique symbol = Symbol.for('@apackdev/state/answered')
 const PREPARED: unique symbol = Symbol.for('@apackdev/state/prepared')
 const FORWARDED: unique symbol = Symbol.for('@apackdev/state/forwarded')
 
+// Only frozen helpers keep their meaning by construction. A refusal is an editable Error,
+// so check its current prototype chain and own mark, even for one we created.
+// State definitions and their helpers can come from different installed copies of the package.
+const registry = (name: string): WeakSet<object> => {
+  const key = Symbol.for('@apackdev/state/built/' + name)
+  const shared = globalThis as Record<symbol, WeakSet<object>>
+  return (shared[key] ??= new WeakSet())
+}
+const answers = registry('answered')
+const preparations = registry('prepared')
+function marked<T extends object>(set: WeakSet<object>, value: T): T {
+  set.add(value)
+  return Object.freeze(value)
+}
+
 /** An answer of no, with the kind the ask declares. Thrown, it takes the step back; kept, it does not. */
 export class Refusal extends Error {
   readonly [REFUSAL] = true
@@ -186,13 +203,44 @@ export class Refusal extends Error {
   }
 }
 
-/**
- * Whether a value is a refusal: an `Error` that carries a refusal's mark. What carries the mark and is no `Error` is
- * none, so every value this accepts is an `Error`, and it narrows to one.
- */
+// A wrapped refusal can inherit through a change already inspected by the
+// door. Use its recorded links wherever the two prototype chains meet.
+export function markedRefusal(
+  result: Header,
+  change?: Header,
+  control?: object,
+  fields?: WeakMap<object, Header>,
+): Refusal | 'cycle' | undefined {
+  let base = result.proto
+  // Ordinary arrays need no record of inherited controls.
+  if (base === Array.prototype && Object.getPrototypeOf(base) === Object.prototype) return
+  // Links from an earlier direct call are observations, not a cycle on this walk.
+  const seen = result.inherited && new Set<object>()
+  while (base !== null && base !== Object.prototype) {
+    // A tagged parent was already established to be a plain object.
+    if (base === control) return
+    if (base === Error.prototype) {
+      if (headerField(result, REFUSAL)?.value === true) return result.source as Refusal
+      return
+    }
+    if (base === result.source || (seen ?? result.inherited)?.has(base)) return 'cycle'
+    seen?.add(base)
+    const known: Header | undefined =
+      result.inherited?.get(base) ??
+      (base === change?.source ? change : change?.inherited?.get(base)) ??
+      fields?.get(base)
+    const link: Header = known ?? { source: base, proto: Object.getPrototypeOf(base), enumeration: undefined }
+    // The wrapper or an ancestor may itself occur in refusal or change data.
+    // Keep new links on this result, never on a reusable change.
+    ;(result.inherited ??= new Map()).set(base, link)
+    base = link.proto
+  }
+}
+
 export const isRefusal = (value: unknown): value is Refusal => {
+  if (typeof value !== 'object' || value === null) return false
   try {
-    return value instanceof Error && REFUSAL in value
+    return markedRefusal({ source: value, proto: Object.getPrototypeOf(value), enumeration: undefined }) === value
   } catch {
     return false
   }
@@ -209,10 +257,11 @@ export interface Answered {
  * The answer and, beside it, a change. `answered(refuse(...), next)` is a refusal that keeps its step: the change,
  * the rows and what was said stand, and the answer is no.
  */
-export const answered = (answer: unknown, next?: Next): Answered => Object.freeze({ [ANSWERED]: true, answer, next })
+export const answered = (answer: unknown, next?: Next): Answered =>
+  marked(answers, { [ANSWERED]: true as const, answer, next })
 
 export const isAnswered = (value: unknown): value is Answered =>
-  typeof value === 'object' && value !== null && ANSWERED in value
+  typeof value === 'object' && value !== null && answers.has(value)
 
 /** What `prepare` hands its work, with the change to make beside it. */
 export interface Prepared {
@@ -222,10 +271,25 @@ export interface Prepared {
 }
 
 /** What work is given and, beside it, a change made in the step the ask arrived in. */
-export const prepared = (input: unknown, next?: Next): Prepared => Object.freeze({ [PREPARED]: true, input, next })
+export const prepared = (input: unknown, next?: Next): Prepared =>
+  marked(preparations, { [PREPARED]: true as const, input, next })
 
 export const isPrepared = (value: unknown): value is Prepared =>
-  typeof value === 'object' && value !== null && PREPARED in value
+  typeof value === 'object' && value !== null && preparations.has(value)
+
+// Preserve an immediate back edge in the public copy itself. A caller may
+// replace it. A spread that keeps it must still fail without reopening the
+// original helper or treating an unrelated payload as a continuation.
+export function cyclicHelper(answer: boolean, next?: Next): Answered | Prepared {
+  if (answer) {
+    const copy = { [ANSWERED]: true as const, answer: undefined as unknown, next }
+    copy.answer = copy
+    return marked(answers, copy)
+  }
+  const copy = { [PREPARED]: true as const, input: undefined as unknown, next }
+  copy.input = copy
+  return marked(preparations, copy)
+}
 
 export interface AnswerScope extends StepScope {
   readonly refuse: (kind: string, message: string, data?: Data) => Refusal
@@ -538,40 +602,7 @@ export interface Def {
   readonly loads?: Readonly<Record<string, Loads>>
 }
 
-/**
- * Whether an object is plain data: a plain object (`Object.prototype` or `Object.create(null)`) or a plain array
- * (`Array.isArray` with `Array.prototype`). A null-prototype object is plain data; any class instance (including an
- * `Array` subclass), built-in object (`Map`, `Set`, `Date`, `Error`, `RegExp`, `Promise`, typed arrays / buffers), or
- * object from another realm is not.
- */
-const isPlain = (value: object): boolean => {
-  if (ArrayBuffer.isView(value)) return false
-  const proto: unknown = Object.getPrototypeOf(value)
-  return Array.isArray(value) ? proto === Array.prototype : proto === null || proto === Object.prototype
-}
-
 const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/
-
-const kindOf = (value: object, proto: unknown): string => {
-  if (proto === Object.prototype || proto === null) {
-    if (ArrayBuffer.isView(value)) return 'ArrayBufferView'
-    if (Array.isArray(value)) return 'Array'
-  }
-  if (typeof proto === 'object' && proto !== null) {
-    try {
-      const ctor = Object.getOwnPropertyDescriptor(proto, 'constructor')
-      if (ctor !== undefined && 'value' in ctor && typeof ctor.value === 'function') {
-        const named = Object.getOwnPropertyDescriptor(ctor.value, 'name')
-        if (named !== undefined && 'value' in named && typeof named.value === 'string' && named.value.length > 0) {
-          return named.value
-        }
-      }
-    } catch {
-      return 'non-plain object'
-    }
-  }
-  return 'non-plain object'
-}
 
 interface PlainFrame {
   readonly value: object
@@ -620,14 +651,6 @@ const safeCheckPlain = (value: object, what: string, open?: readonly PlainFrame[
   return array
 }
 
-const isExtensible = (value: object): boolean => {
-  try {
-    return Object.isExtensible(value)
-  } catch {
-    return true
-  }
-}
-
 const errorText = (error: unknown): string => {
   try {
     if (error instanceof Error) {
@@ -660,14 +683,6 @@ const descriptorOf = (value: object, key: PropertyKey, where: string): PropertyD
   }
 }
 
-const safePlainFlag = (value: object, where: string): boolean => {
-  try {
-    return isPlain(value)
-  } catch (error) {
-    throw new TypeError(`${where} could not be read: ${errorText(error)}, so it could change after it was defined`)
-  }
-}
-
 /** A hole can still supply a different name on every read after freezing. Require an own value at each index. */
 const readNames = (array: object, what: string, copy?: string[]): void => {
   const length: unknown = descriptorOf(array, 'length', what)?.value
@@ -689,114 +704,215 @@ export const copyNames = (value: unknown, what: string): readonly string[] | und
   return Object.freeze(names)
 }
 
-/**
- * Checks iteratively that a definition's `data` table holds only plain data with no getters and no cycles. Shared
- * acyclic references are allowed, and `given` (a symbol) is allowed as a required-field mark. When `frozen` is true
- * (after `freezeThrough`), also requires every visited object/array to be non-extensible with non-configurable,
- * non-writable properties so a Proxy that lied during `freezeThrough` cannot remain unfrozen.
- */
-const checkPlainData = (value: unknown, what: string, frozen: boolean, names = false): void => {
-  if (typeof value === 'function') throw new TypeError(`${what} is not plain data (function)`)
-  if (typeof value !== 'object' || value === null) return
-  const rootArray = safeCheckPlain(value, what)
-  if (rootArray && names) readNames(value, what)
-  if (frozen && isExtensible(value))
-    throw new TypeError(`${what} could not be frozen, so it could change after it was defined`)
-  const seen = new Set<object>([value])
-  const onStack = new Set<object>([value])
-  const open: PlainFrame[] = [{ value, array: rootArray, keys: ownKeysOf(value, what), next: 0 }]
-  while (open.length > 0) {
-    const top = open[open.length - 1] as PlainFrame
-    if (top.next === top.keys.length) {
-      open.pop()
-      onStack.delete(top.value)
+// Executable declarations can be recursive and contain functions. Detach all of their plain
+// containers together so an extra route to a default can never freeze or retain its source.
+// Only a state's own data enters a plain-data graph. A handler, answer or child
+// can itself be named "data". Follow nested definitions through states and starts.
+type Position = 'state' | 'states' | 'starts' | 'start' | 'declaration' | 'data'
+function positionOf(parent: Position, key: PropertyKey): Position {
+  if (parent === 'states' || (parent === 'start' && key === 'state')) return 'state'
+  if (parent === 'starts') return 'start'
+  if (parent === 'state' && (key === 'states' || key === 'starts' || key === 'data')) return key
+  return 'declaration'
+}
+
+interface Declaration extends PlainFrame {
+  readonly position: Position
+  readonly copy: Record<PropertyKey, unknown>
+  readonly fields?: (PropertyDescriptor | undefined)[]
+  also?: Set<Position>
+  finished?: boolean
+  length?: number
+}
+
+// The typed door validates the completed declarations, then the wrapped definition.
+// Both can use exactly the same detached defaults.
+const detachedDefaults = new WeakSet<object>()
+
+function detach<D extends Def>(def: D): D {
+  const copies = new Map<object, object>()
+  // A table may appear under a declaration before it appears as a default. Save its
+  // descriptors until we know whether the hidden and symbol keys belong to data too.
+  const declarations = new Map<object, Declaration>()
+  const stack: Declaration[] = []
+  const activeData = new Set<object>()
+  // A bad value can inherit from an earlier default, a declaration, or an
+  // open ancestor. Naming its type must not ask that source for a second read.
+  function diagnosticField(source: object, key: string): PropertyDescriptor | undefined {
+    const copy = copies.get(source)
+    if (!copy) return Object.getOwnPropertyDescriptor(source, key)
+    const frame = declarations.get(source) ?? stack.find((entry) => entry.value === source)
+    if (!frame) return Object.getOwnPropertyDescriptor(copy, key)
+    const index = frame.keys.indexOf(key)
+    if (index < 0) return
+    if (frame.fields && index < frame.fields.length) return frame.fields[index]
+    return Object.getOwnPropertyDescriptor(index < frame.next ? copy : source, key)
+  }
+  function location(): string {
+    const path = pathOf(stack)
+    if (path === 'data') return "the definition's data"
+    if (path.startsWith('data[')) return "the definition's data at " + path.slice(4)
+    if (path.startsWith('data.')) return "the definition's data at " + path.slice(5)
+    return path ? 'the definition at ' + path : 'the definition'
+  }
+  function visit(value: unknown, position: Position): unknown {
+    const data = position === 'data'
+    if (data && typeof value === 'function') throw new TypeError(location() + ' is not plain data (function)')
+    // A built declaration may contain executable handlers. In a data position
+    // validate it before proceeding to the next sibling, like any other value.
+    if (typeof value !== 'object' || value === null || detachedDefaults.has(value)) return value
+    if (defined(value)) {
+      if (data) checkPlainData(value, location(), false, true)
+      return value
+    }
+    if (data && activeData.has(value)) throw new TypeError(location() + ' holds itself, so it is not plain data')
+    const prior = copies.get(value)
+    if (prior) {
+      const table = declarations.get(value)
+      if (table && data) {
+        if (!table.finished) throw new TypeError(location() + ' holds itself, so it is not plain data')
+        declarations.delete(value)
+        activeData.add(value)
+        stack.push({ ...table, next: 0, position })
+      } else if (
+        table?.finished &&
+        position !== 'declaration' &&
+        table.position !== position &&
+        !table.also?.has(position)
+      ) {
+        // An alias can precede its use as a state. Replay the saved fields once
+        // per distinct position, without asking the source for a second read.
+        table.also ??= new Set()
+        table.also.add(position)
+        stack.push({ ...table, next: 0, position })
+      }
+      return prior
+    }
+    let proto: object | null
+    let array: boolean
+    try {
+      proto = Object.getPrototypeOf(value)
+      array = Array.isArray(value)
+    } catch {
+      throw new TypeError(location() + ' is not plain data (non-plain object)')
+    }
+    if (ArrayBuffer.isView(value) || (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null))
+      throw new TypeError(location() + ' is not plain data (' + kindOf(value, proto, diagnosticField) + ')')
+    const copy = array ? [] : Object.create(proto)
+    copies.set(value, copy)
+    let keys: PropertyKey[]
+    try {
+      keys = Reflect.ownKeys(value)
+    } catch (error) {
+      throw new TypeError(location() + ' could not be read: ' + errorText(error) + ', so it is not plain data')
+    }
+    const frame: Declaration = {
+      value,
+      copy,
+      array,
+      keys,
+      next: 0,
+      position,
+      ...(data ? {} : { fields: [] }),
+    }
+    if (data) activeData.add(value)
+    else declarations.set(value, frame)
+    stack.push(frame)
+    return copy
+  }
+  const result = visit(def, 'state') as D
+  while (stack.length) {
+    const frame = stack[stack.length - 1]!
+    if (frame.next === frame.keys.length) {
+      stack.pop()
+      if (frame.array) {
+        if (frame.length === undefined) throw new TypeError(location() + ' has an invalid array length')
+        if ((frame.copy['length'] as number) > frame.length)
+          throw new TypeError(location() + ' has an array length that does not cover its own indices')
+        frame.copy['length'] = frame.length
+      }
+      if (frame.position === 'data') {
+        activeData.delete(frame.value)
+        remember(frame.copy, frame.value)
+        Object.freeze(frame.copy)
+      } else frame.finished = true
       continue
     }
-    const key = top.keys[top.next++] as PropertyKey
-    const here = `${what} at ${pathOf(open)}`
-    const held = descriptorOf(top.value, key, here)
-    if (held === undefined) continue
-    if (!('value' in held))
-      throw new TypeError(`${here} reads ${String(key)} through a getter, so it could change after it was defined`)
-    if (frozen && (held.configurable || held.writable))
-      throw new TypeError(`${here} could not be frozen, so it could change after it was defined`)
-    const inner: unknown = held.value
-    if (typeof inner === 'function') throw new TypeError(`${here} is not plain data (function)`)
-    if (typeof inner !== 'object' || inner === null) continue
-    if (onStack.has(inner)) throw new TypeError(`${here} holds itself, so it is not plain data`)
-    if (seen.has(inner)) continue
-    const innerArray = safeCheckPlain(inner, what, open)
-    if (frozen && isExtensible(inner))
-      throw new TypeError(`${here} could not be frozen, so it could change after it was defined`)
-    seen.add(inner)
-    onStack.add(inner)
-    open.push({ value: inner, array: innerArray, keys: ownKeysOf(inner, here), next: 0 })
+    const key = frame.keys[frame.next++]!
+    let held: PropertyDescriptor | undefined
+    if (frame.fields && frame.next <= frame.fields.length) held = frame.fields[frame.next - 1]
+    else {
+      try {
+        held = Reflect.getOwnPropertyDescriptor(frame.value, key)
+      } catch (error) {
+        throw new TypeError(location() + ' could not be read: ' + errorText(error) + ', so it is not plain data')
+      }
+      frame.fields?.push(held)
+    }
+    if (!held) continue
+    if (!('value' in held)) throw new TypeError(location() + ' reads ' + String(key) + ' through a getter')
+    if (frame.array && key === 'length') {
+      const length: unknown = held.value
+      if (typeof length === 'number' && Object.is(length >>> 0, length) && !held.enumerable) frame.length = length
+    } else if (frame.position === 'data' || frame.array) {
+      // Materialize array indices now so the length check sees them, including
+      // on a malformed declaration array the kernel will diagnose at startup.
+      Object.defineProperty(frame.copy, key, {
+        value: visit(held.value, frame.position === 'data' ? 'data' : positionOf(frame.position, key)),
+        enumerable: !!held.enumerable,
+      })
+    } else if (held.enumerable && typeof key === 'string') visit(held.value, positionOf(frame.position, key))
   }
+  for (const frame of declarations.values()) {
+    if (frame.array) {
+      remember(frame.copy, frame.value)
+      Object.freeze(frame.copy)
+      continue
+    }
+    for (const [i, key] of frame.keys.entries()) {
+      const held = frame.fields![i]
+      if (held?.enumerable && typeof key === 'string')
+        Object.defineProperty(frame.copy, key, { value: copies.get(held.value) ?? held.value, enumerable: true })
+    }
+    remember(frame.copy, frame.value)
+    Object.freeze(frame.copy)
+  }
+  return result
 }
 
-/** Throws for a getter anywhere in a value's plain objects and arrays, having changed nothing. */
-const readThrough = (value: unknown, seen: Set<object>): void => {
-  if (typeof value !== 'object' || value === null || seen.has(value) || !safePlainFlag(value, 'a definition')) return
-  seen.add(value)
-  for (const key of ownKeysOf(value, 'a definition')) {
-    const held = descriptorOf(value, key, 'a definition')
-    if (held === undefined) continue
-    if (!('value' in held))
-      throw new TypeError(`a definition reads ${String(key)} through a getter, so it could change after it was defined`)
-    readThrough(held.value, seen)
+/** The detached graph is inert. Only the data positions forbid cycles and executable entries. */
+const checkPlainData = (value: unknown, what: string, names = false, nested = false): void => {
+  if (typeof value === 'function') throw new TypeError(what + ' is not plain data (function)')
+  if (typeof value !== 'object' || value === null) return
+  if (Array.isArray(value) && names) readNames(value, what)
+  if (detachedDefaults.has(value)) return
+  const where = () => {
+    const path = pathOf(open)
+    return what + (nested ? (path.startsWith('[') ? '' : '.') : ' at ') + path
   }
-}
-
-const freezeThrough = (value: unknown, seen: Set<object>): void => {
-  if (typeof value !== 'object' || value === null || seen.has(value) || !safePlainFlag(value, 'a definition')) return
-  seen.add(value)
-  try {
-    Object.freeze(value)
-  } catch (error) {
-    throw new TypeError(
-      `a definition could not be frozen: ${errorText(error)}, so it could change after it was defined`,
-    )
+  const active = new Set<object>([value])
+  const done = new Set<object>()
+  const open: PlainFrame[] = [{ value, array: Array.isArray(value), keys: Reflect.ownKeys(value), next: 0 }]
+  while (open.length) {
+    const frame = open[open.length - 1]!
+    if (frame.next === frame.keys.length) {
+      active.delete(frame.value)
+      done.add(frame.value)
+      open.pop()
+      continue
+    }
+    const child = (frame.value as Record<PropertyKey, unknown>)[frame.keys[frame.next++]!]
+    if (typeof child === 'function') throw new TypeError(where() + ' is not plain data (function)')
+    if (typeof child !== 'object' || child === null || done.has(child)) continue
+    if (active.has(child)) throw new TypeError(where() + ' holds itself, so it is not plain data')
+    active.add(child)
+    open.push({ value: child, array: Array.isArray(child), keys: Reflect.ownKeys(child), next: 0 })
   }
-  for (const key of ownKeysOf(value, 'a definition')) {
-    const held = descriptorOf(value, key, 'a definition')
-    if (held === undefined) continue
-    // Once it is frozen a value cannot say of a key what is not so, so one that hid a getter until now is found
-    if (!('value' in held))
-      throw new TypeError(`a definition reads ${String(key)} through a getter, so it could change after it was defined`)
-    freezeThrough(held.value, seen)
-  }
+  detachedDefaults.add(value)
 }
 
 /** The tables of a definition whose entries are tables themselves. */
 const NESTED = ['answers', 'arms', 'calls', 'holds', 'starts', 'follows', 'loads'] as const
-const TABLES = ['on', 'internal', 'write', 'run', ...NESTED] as const
-
-/**
- * Refuses a table a definition could not be given once through: one that is not a plain object, which freezing
- * does not reach, and one with a field read through a getter, which may answer differently each time. When `frozen` is
- * true, also refuses any table left unfrozen by a Proxy that lied during `freezeThrough`.
- */
-const settle = (value: unknown, what: string, frozen: boolean): void => {
-  if (typeof value !== 'object' || value === null) return
-  let ok: boolean
-  try {
-    ok = isPlain(value)
-  } catch {
-    ok = false
-  }
-  if (!ok) throw new TypeError(`${what} is not a plain object, so it could change after it was defined`)
-  if (frozen && isExtensible(value))
-    throw new TypeError(`${what} could not be frozen, so it could change after it was defined`)
-  for (const key of ownKeysOf(value, what)) {
-    const held = descriptorOf(value, key, what)
-    if (held === undefined) continue
-    if (!('value' in held))
-      throw new TypeError(`${what} reads ${String(key)} through a getter, so it could change after it was defined`)
-    if (frozen && (held.configurable || held.writable))
-      throw new TypeError(`${what} could not be frozen, so it could change after it was defined`)
-  }
-}
-
 const ownEntries = (value: object, what: string): [string, unknown][] => {
   const out: [string, unknown][] = []
   for (const key of ownKeysOf(value, what)) {
@@ -807,35 +923,31 @@ const ownEntries = (value: object, what: string): [string, unknown][] => {
   return out
 }
 
-const settleDef = (def: unknown, what: string, seen: Set<object>, frozen: boolean): void => {
+const settleDef = (def: unknown, what: string, seen: Set<object>): void => {
   if (typeof def !== 'object' || def === null || seen.has(def)) return
   seen.add(def)
-  settle(def, what, frozen)
   const ownOf = (key: string, table: object = def, where = what): unknown => {
     const held = descriptorOf(table, key, where)
     return held !== undefined && held.enumerable ? held.value : undefined
   }
-  for (const key of TABLES) settle(ownOf(key), `${what}'s ${key}`, frozen)
-  checkPlainData(ownOf('data'), `${what}'s data`, frozen)
-  checkPlainData(ownOf('postpones'), `${what}'s postpones`, frozen, true)
+  checkPlainData(ownOf('data'), `${what}'s data`)
+  checkPlainData(ownOf('postpones'), `${what}'s postpones`, true)
   for (const key of NESTED) {
     const entries = ownOf(key)
     if (typeof entries !== 'object' || entries === null) continue
     for (const [name, entry] of ownEntries(entries, `${what}'s ${key}`)) {
       const where = `${what}'s ${key} ${name}`
-      settle(entry, where, frozen)
       if (typeof entry !== 'object' || entry === null) continue
       if (key === 'starts' || key === 'follows' || key === 'loads')
-        checkPlainData(ownOf('from', entry, where), `${where} from`, frozen, true)
-      if (key === 'loads') checkPlainData(ownOf('every', entry, where), `${where} every`, frozen)
+        checkPlainData(ownOf('from', entry, where), `${where} from`, true)
+      if (key === 'loads') checkPlainData(ownOf('every', entry, where), `${where} every`)
       // A state it starts is a definition of its own, settled as this one is
-      if (key === 'starts') settleDef(ownOf('state', entry, where), where, seen, frozen)
+      if (key === 'starts') settleDef(ownOf('state', entry, where), where, seen)
     }
   }
   const states = ownOf('states')
-  settle(states, `${what}'s states`, frozen)
   if (typeof states !== 'object' || states === null) return
-  for (const [name, state] of ownEntries(states, `${what}'s states`)) settleDef(state, `${what}.${name}`, seen, frozen)
+  for (const [name, state] of ownEntries(states, `${what}'s states`)) settleDef(state, `${what}.${name}`, seen)
 }
 
 const DEFINED: unique symbol = Symbol.for('@apackdev/state/defined')
@@ -852,15 +964,11 @@ const built = (): WeakSet<object> => {
  * not built here, which `defined` tells.
  */
 export const define = <D extends Def>(def: D): D => {
-  // All of it is read before any of it is frozen, so a definition that is refused is left as it was
-  settleDef(def, 'the definition', new Set(), false)
-  readThrough(def, new Set())
-  freezeThrough(def, new Set())
-  // Re-check tables and data after freezing (requiring every visited object to be frozen) so a lying Proxy cannot
-  // dodge `freezeThrough` or reveal a non-plain value or cycle only after freezing
-  settleDef(def, 'the definition', new Set(), true)
-  if (typeof def === 'object' && def !== null) built().add(def)
-  return def
+  if (defined(def)) return def
+  const copy = detach(def)
+  settleDef(copy, 'the definition', new Set())
+  if (typeof copy === 'object' && copy !== null) built().add(copy)
+  return copy
 }
 
 /** Whether `define` built this definition. */
@@ -962,7 +1070,12 @@ export type Input = {
     | { readonly kind: 'asker-gone'; readonly from: string }
     /** Work a `launch` named reported these updates, in this order. */
     | { readonly kind: 'progress'; readonly work: number; readonly updates: readonly unknown[] }
-    /** Work a `launch` named has ended. */
+    /**
+     * Optional before `settled` while final progress still awaits publication. Retire the work's asks
+     * and refuse later asks from it. Its queued progress and eventual outcome can still be delivered.
+     */
+    | { readonly kind: 'landed'; readonly work: number }
+    /** Work a `launch` named has ended. Also retires its asks if no separate `landed` was needed. */
     | { readonly kind: 'settled'; readonly work: number; readonly outcome: WorkOutcome }
     | { readonly kind: 'expired'; readonly timer: number }
     /** An `acquire` has ended. */
@@ -1123,6 +1236,8 @@ export interface Config {
 }
 
 export interface Stepped {
+  /** Work whose outcome this step gave up. Aborting its signal alone need not give up its outcome. */
+  readonly discarded?: readonly number[]
   readonly config: Config
   readonly outputs: readonly Output[]
 }

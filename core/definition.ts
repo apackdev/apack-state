@@ -6,6 +6,8 @@
 // has the table above as its prototype. A name is then found on the innermost state that declares it, which is the
 // order the contract gives, and a state costs only its own declarations to read.
 import type { Arm, Call, Data, Declared, Def, Hold, Loads, Run, Value, Write } from '../contract/index.ts'
+import { own, type Captured, type OwnedValue } from '../contract/ownership.ts'
+import { reader } from './capture.ts'
 import { table } from './value.ts'
 
 /** What takes an event or an ask on a path: a state that postpones it, or the innermost handler of it. */
@@ -303,6 +305,9 @@ const build = (
   if (called !== undefined) return called
 
   const defaults = decl(def, 'data') ?? NO_DATA
+  // The definition holds detached defaults. Size counts the live fields in state data once, even
+  // where the history imported a separate snapshot of the same default.
+  compiledDefs.add(defaults)
   const fields = Object.keys(defaults)
   const declares = chained(above?.declares)
   for (const field of fields) {
@@ -482,15 +487,16 @@ const flightOf = (root: Node): Flight => {
  * What a reader is shown of a definition where nothing is in flight: tables with no prototype, made anew for each
  * state started, so that no two states, and no two names, are shown one object. It costs by the names declared.
  */
-export const nothingOf = (flight: Flight): Pick<Value, 'pending' | 'armed'> => {
-  const table = (sorts: Table<Sort>): Readonly<Record<string, never>> => {
-    const shown: Record<string, unknown> = Object.create(null)
+export const nothingOf = (flight: Flight): Pick<OwnedValue, 'pending' | 'armed'> => {
+  const table = (sorts: Table<Sort>): OwnedValue['pending'] => {
+    const shown: Record<string, Captured<Value['pending'][string]>> = Object.create(null)
     for (const name of Object.keys(sorts)) {
-      shown[name] = sorts[name] === 'many' ? 0 : sorts[name] === 'each' ? Object.freeze(Object.create(null)) : false
+      shown[name] = sorts[name] === 'many' ? 0 : sorts[name] === 'each' ? own(reader, Object.create(null)) : false
     }
-    return Object.freeze(shown) as Readonly<Record<string, never>>
+    return own(reader, shown)
   }
-  return { pending: table(flight.pending), armed: table(flight.armed) }
+  // Only pending calls can be many.
+  return { pending: table(flight.pending), armed: table(flight.armed) as OwnedValue['armed'] }
 }
 
 /** Snapshot copies of definitions read once at `start`, skipped by `sizeOf` just like `defined(def)`. */

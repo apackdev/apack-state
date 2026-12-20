@@ -6,7 +6,7 @@ import { equal, ok } from './expect.ts'
 export const kept: readonly Case[] = [
   // holds: step.keeps-what-is-live
   {
-    name: 'size skips a revoked proxy and keeps counting the rest of the configuration',
+    name: 'revoking a source leaves both the stored fields and their size unchanged',
     run: (kernel) => {
       const b = bench(kernel)
       const { proxy, revoke } = Proxy.revocable({ n: 1 }, {})
@@ -14,7 +14,8 @@ export const kept: readonly Case[] = [
       ok(b.read('s') !== undefined, 'the state started with the proxy')
       const before = kernel.size(b.config)
       revoke()
-      equal(kernel.size(b.config), before - 1, 'only the unreadable field is lost')
+      equal(kernel.size(b.config), before, 'no field becomes unreadable')
+      equal(b.read('s')?.data['proxy'], { n: 1 }, 'the field survived revocation')
 
       let skip = false
       const partial = new Proxy(
@@ -30,7 +31,8 @@ export const kept: readonly Case[] = [
       other.start('other', define({ data: { partial } }))
       const full = kernel.size(other.config)
       skip = true
-      equal(kernel.size(other.config), full - 1, 'a throwing descriptor leaves its readable siblings counted')
+      equal(kernel.size(other.config), full, 'the descriptor cannot affect size')
+      equal(other.read('other')?.data['partial'], { blocked: 1, readable: { x: 1, y: 2 } }, 'the fields survived')
     },
   },
 

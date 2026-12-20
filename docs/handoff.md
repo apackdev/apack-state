@@ -143,7 +143,8 @@ Each is in `docs/design.md` with its reason. The ones most worth a second look:
   `Object.create(null)`). Any getter, non-plain object (`Map`, `Set`, `Date`, bytes, `Error`, `RegExp`, `Promise`,
   function, class instance), or cycle is refused at any depth, naming the path.
 - What is no input is a defect, and `step` does not throw for it. Work that does not say how it ended failed; an
-  acquire or a release that does not say it failed is taken to have gone well, so what may be held is released.
+  ambiguous acquisition or release counts as success in the kernel. The host releases every readable handle,
+  including an explicit `undefined`. If the scheduler lost the handle, the host reports a possible leak once.
 - A handler that raises or tells what is no event has failed.
 - An ask made by work is answered `abandoned` when that work ends or is dropped.
 - A loss at the gate is measured against the last step that left, not what the store said after the gate closed.

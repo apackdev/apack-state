@@ -11,6 +11,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import v8 from 'node:v8'
 import vm from 'node:vm'
+import { History } from '../../contract/ownership.ts'
 import { workErrors } from '../work-errors.mjs'
 import {
   computed,
@@ -939,9 +940,13 @@ test('unmounting a child reader does not retain replaced field values while anot
   const putBig = async () => {
     const big = { payload: 'x'.repeat(1024) }
     await sys.send(h, { type: 'SET', big })
-    return new WeakRef(big)
+    const stored = sys.read(h).data.big
+    ok(stored !== big)
+    return { source: new WeakRef(big), wrBig: new WeakRef(stored) }
   }
-  const wrBig = await putBig()
+  const { source, wrBig } = await putBig()
+  equal(await stillHeld([source]), 0, 'keeping the field does not retain the source')
+  equal(await stillHeld([wrBig]), 1, 'the state holds its snapshot')
 
   const root = setup(() => {
     const b = useState('h')
@@ -2083,11 +2088,30 @@ test('the host keeps nothing for what has ended: the delivery of an answered ask
     deliver: (_delivery, run) => run(),
     frame: () => {},
   })
+  const sources = []
   const working = framed.start(
     's',
-    saving(true, (update) => (updates.push(new WeakRef(update)), update)),
+    saving(true, (update) => (sources.push(new WeakRef(update)), update)),
   )
-  let asks = Array.from({ length: 10 }, (_, n) => asked(framed, working, n))
+  // Observe only the owned progress objects queued for a frame, without retaining calls or arguments.
+  const observe = History.prototype.observe
+  History.prototype.observe = function (value, path, adapter) {
+    const resolve = observe.call(this, value, path, adapter)
+    if (!path.startsWith('progress[')) return resolve
+    return (history) => {
+      const snapshot = resolve(history)
+      updates.push(new WeakRef(snapshot))
+      return snapshot
+    }
+  }
+  let asks
+  try {
+    asks = Array.from({ length: 10 }, (_, n) => asked(framed, working, n))
+    await turn()
+  } finally {
+    History.prototype.observe = observe
+  }
+  equal(await stillHeld(sources), 0, 'buffering progress does not keep the source')
   const closers = []
   const listen = () => {
     const told = () => {}
@@ -4018,7 +4042,7 @@ test('emitted declarations enforce strict Error identity under the required lib:
 })
 
 // holds: data.plain-values
-test('system.send with hostile Proxy event never throws synchronously and reports a defect on both kernels', async (t) => {
+test('system.send inspects event descriptors without invoking a hostile get on either kernel', async (t) => {
   const box = state()({
     data: { n: 0 },
     on: {
@@ -4060,10 +4084,9 @@ test('system.send with hostile Proxy event never throws synchronously and report
     t.after(() => sys.close())
     const h = sys.start('box', box)
 
-    // 1. Named running handle with 1st-read throwing event Proxy: does not throw synchronously; kernel refuses cleanly
     await sys.send(h, makeFirstTypeThrow())
-    equal(defects.length, 1, `${kname}: send to running handle with throwing type Proxy emits one defect`)
-    ok(defects[0].includes('an input was not taken'), `${kname}: send refusal uses kernel input wording: ${defects[0]}`)
+    equal(defects, [], `${kname}: the event descriptor is usable even if ordinary reads throw`)
+    equal(sys.read(h)?.data.n, 1)
 
     // 2. Named running handle with 2nd-read throwing event Proxy: runtime does not read event.type eagerly, so kernel delivers cleanly
     defects.length = 0
@@ -4071,10 +4094,20 @@ test('system.send with hostile Proxy event never throws synchronously and report
     equal(defects, [], `${kname}: send to running handle does not trigger 2nd type read`)
     equal(sys.read(h)?.data.n, 1, `${kname}: event was delivered to running handle`)
 
-    // 3. Unnamed handle with 1st-read throwing event Proxy: runtime catches typeOf error and emits unnamed defect
+    // Unknown addresses also use descriptors, with a fallback when there is no data property.
     defects.length = 0
     await sys.send(sys.at('ghost'), makeFirstTypeThrow())
     equal(defects.length, 1, `${kname}: send to unnamed handle with throwing type Proxy emits one defect`)
+    ok(defects[0].includes('ghost was sent PING, and no state was ever started there or could be'))
+    defects.length = 0
+    let getters = 0
+    await sys.send(sys.at('ghost'), {
+      get type() {
+        getters++
+        return 'PING'
+      },
+    })
+    equal(getters, 0)
     ok(
       defects[0].includes('ghost was sent an event, and no state was ever started there or could be'),
       `${kname}: unnamed send falls back to "an event": ${defects[0]}`,
@@ -4107,7 +4140,7 @@ test('system.send with hostile Proxy event never throws synchronously and report
       )
       defects.length = 0
       await sys.send(sys.at('ghost'), flipEvent)
-      equal(typeReads, 1, `${kname}: unnamed send (${label}) reads event.type once`)
+      equal(typeReads, 0, `${kname}: unnamed send (${label}) avoids the get trap`)
       equal(defects.length, 1, `${kname}: unnamed send (${label}) emits one defect without throwing`)
       ok(
         defects[0].includes('ghost was sent PING, and no state was ever started there or could be'),
@@ -4143,12 +4176,12 @@ test('system.send with hostile Proxy event never throws synchronously and report
     equal(peerFaults, [], `${kname}: outside.peer emits no fault for 2nd-read throwing event Proxy`)
     equal(peerDefects.length, 2, `${kname}: outside.peer emits both expected defects`)
     ok(
-      peerDefects[0].includes('missing-peer was told an event, and nothing has that name'),
-      `${kname}: unknown peer defect falls back to "an event": ${peerDefects[0]}`,
+      peerDefects[0].includes('missing-peer was told PING, and nothing has that name'),
+      `${kname}: unknown peer defect names the captured type: ${peerDefects[0]}`,
     )
     ok(
-      peerDefects[1].includes('other was told an event as a peer, and other is a state of this system'),
-      `${kname}: colliding peer defect falls back to "an event": ${peerDefects[1]}`,
+      peerDefects[1].includes('other was told PING as a peer, and other is a state of this system'),
+      `${kname}: colliding peer defect names the captured type: ${peerDefects[1]}`,
     )
   }
 })

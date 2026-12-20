@@ -7,9 +7,12 @@ export interface Delivery {
   batchEnd?: Value | undefined
 }
 
-// Match the next synchronous dispatch on this reader, even when a decorator wraps its promise.
-// Consume before calling out so a reentrant user send never inherits the route's receipt.
-const observing = new WeakMap<object, Delivery>()
+// Match the next synchronous dispatch on this reader, even when a decorator wraps its
+// promise or the router and binding come from different installations. Consume before
+// calling out so a reentrant user send never inherits the route's receipt.
+const protocol = Symbol.for('@apackdev/state/vue/delivery/1')
+const shared = globalThis as { [protocol]?: WeakMap<object, Delivery> }
+const observing = (shared[protocol] ??= new WeakMap<object, Delivery>())
 
 export const observeDelivery = <T>(reader: object, receipt: Delivery, send: () => T): T => {
   const outer = observing.get(reader)

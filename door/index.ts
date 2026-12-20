@@ -23,7 +23,10 @@ import {
   type WorkFailure,
   type WorkScope,
 } from '../contract/index.ts'
-import { askLoad, forms } from './forms.ts'
+import { executing, decorate, compositionKey, standalone, outsideHandler } from '../contract/change.ts'
+import { refusedName } from '../contract/result.ts'
+import { workEntry, wrapWork } from '../contract/work.ts'
+import { askLoad, deferring, forms, pendingWork } from './forms.ts'
 import {
   standing,
   type ArgsGiven,
@@ -2517,17 +2520,27 @@ const BUILDERS: Readonly<Record<string, (...given: readonly never[]) => unknown>
  * names the children the states above it start.
  */
 const plain = (typed: Table, along: readonly string[] = []): Def => {
-  const def: Record<string, unknown> = { ...typed }
-  for (const [key, build] of Object.entries(BUILDERS)) {
-    if (typeof typed[key] === 'function') def[key] = (typed[key] as (build: unknown) => unknown)(build)
+  // A builder or a declaration getter can change a table shared by several substates.
+  // Give it the author's receiver. Only the completed declaration goes to define.
+  const def: Record<string, unknown> = Object.create(null)
+  for (const key of Reflect.ownKeys(typed)) {
+    if (typeof key !== 'string') continue
+    const field = Object.getOwnPropertyDescriptor(typed, key)
+    if (!field?.enumerable) continue
+    if ('value' in field) def[key] = field.value
+    else if (key === 'data') throw new TypeError('the definition reads data through a getter')
+    else def[key] = field.get?.call(typed)
   }
+  const build = (key: string, argument: unknown): void => {
+    const builder = def[key]
+    if (typeof builder === 'function') def[key] = Reflect.apply(builder, typed, [argument])
+  }
+  for (const [key, argument] of Object.entries(BUILDERS)) build(key, argument)
   const starts = def['starts']
   const here = starts !== null && typeof starts === 'object' ? [...along, ...Object.keys(starts)] : along
-  if (typeof typed['calls'] === 'function') {
-    def['calls'] = (typed['calls'] as (build: unknown) => unknown)(callsAlong(here))
-  }
-  if (typeof typed['arms'] === 'function') def['arms'] = (typed['arms'] as (build: unknown) => unknown)(ARMS)
-  const states = typed['states'] as Readonly<Record<string, Table>> | undefined
+  if (typeof def['calls'] === 'function') build('calls', callsAlong(here))
+  build('arms', ARMS)
+  const states = def['states'] as Readonly<Record<string, Table>> | undefined
   if (states !== undefined) {
     def['states'] = Object.fromEntries(Object.keys(states).map((name) => [name, plain(states[name] ?? {}, here)]))
   }
@@ -2548,7 +2561,10 @@ const through = (
 ): Def => {
   const { worked = same, followed = same } = options
   /** A handler whose scope is the argument at `at`. */
-  const step = (fn: unknown, at: number): unknown => (typeof fn === 'function' ? scoped(fn as Fn, at) : fn)
+  const step = (fn: unknown, at: number): unknown => {
+    if (typeof fn !== 'function') return fn
+    return decorate(fn as Fn, (original) => scoped(original, at))
+  }
   const work = (fn: unknown): unknown => (typeof fn === 'function' ? worked(fn as Fn) : fn)
   /** Each entry of a table, with the handlers under `steps` given their scope at the place each names. */
   const each = (table: unknown, steps: Readonly<Record<string, number>>, more?: (entry: Table) => Table): unknown => {
@@ -2665,6 +2681,11 @@ const whom = (
   return (typeof started?.value === 'string' ? started.value : to) as never
 }
 
+// Check before the adapter opens a target or invokes the net resolver.
+const requireScope = (invocation: object): void => {
+  if (!executing(invocation)) throw new Error('a scope was used after the handler it was given to had returned')
+}
+
 /**
  * Compiles a definition in a single pass for the kernel: wraps `child`/`tell`/`read`/`forward` and work's `ask`
  * (resolving names once in a net, `door.resolved-once`), and adapts key-first `call`/`arm` arguments when any call
@@ -2697,6 +2718,8 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
     (fn: Fn, at: number): Fn =>
     (...given: unknown[]): unknown => {
       const scope = given[at] as StepScope & Partial<AnswerScopePlain>
+      const current = compositionKey()
+      const invocation = current ?? {}
       // A name that is refused has failed the handler, whether or not the handler caught it
       let refused: { readonly error: unknown } | undefined
       const named = (name: string): string => {
@@ -2704,20 +2727,29 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
           return resolving(name)
         } catch (error) {
           refused ??= { error }
+          refusedName(invocation, error)
           throw error
         }
       }
       const adapted: Record<string, unknown> = {
         ...scope,
-        tell: (to: string | Peer | Pick<Started, 'started'>, event: AnyEvent) =>
-          scope.tell(whom(to, named, peers, net), event),
+        tell: (to: string | Peer | Pick<Started, 'started'>, event: AnyEvent) => {
+          requireScope(invocation)
+          return scope.tell(whom(to, named, peers, net), event)
+        },
         child: (name: string, key?: string) => Object.freeze({ started: scope.child(name, key) }),
         // Text read is an address, which no name is resolved to
-        read: (to: unknown) => scope.read(address(to)),
+        read: (to: unknown) => {
+          requireScope(invocation)
+          return scope.read(address(to))
+        },
         ...(scope.forward === undefined
           ? {}
           : {
-              forward: (to: unknown) => (scope.forward as AnswerScopePlain['forward'])(whom(to, named, peers, net)),
+              forward: (to: unknown) => {
+                requireScope(invocation)
+                return (scope.forward as AnswerScopePlain['forward'])(whom(to, named, peers, net))
+              },
             }),
         ...(adaptKinds
           ? {
@@ -2740,16 +2772,15 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
           : {}),
       }
       given[at] = adapted
-      const gave = fn(...given)
+      const gave = current ? fn(...given) : standalone(invocation, fn, given)
       if (refused !== undefined) throw refused.error
       return gave
     }
 
   /** Work, given a way to ask that resolves whom it asks. */
-  const work =
-    (fn: Fn): Fn =>
-    (input: unknown, scope: unknown): unknown => {
-      const given = scope as WorkScope
+  const work = (fn: Fn): Fn => {
+    const invoke = workEntry(fn) ?? deferring(fn)
+    return wrapWork((input, given, holdFailure) => {
       // A name that is refused has failed the work, whether or not the work caught it, as it fails a handler
       let refused: { readonly error: unknown } | undefined
       const named = (name: string): string => {
@@ -2761,20 +2792,20 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
         }
       }
       // What it asks with is handed on as it was given, so arguments left out are left out, and `{}` is asked with
-      const ask = (
-        to: unknown,
-        name: string,
-        ...rest: [args?: unknown, progress?: (updates: readonly unknown[]) => void]
-      ): PromiseLike<unknown> => given.ask(whom(to, named, peers, net), name, ...rest)
+      const ask = outsideHandler(
+        (to: unknown, name: string, ...rest: [args?: unknown, progress?: (updates: readonly unknown[]) => void]) =>
+          given.ask(whom(to, named, peers, net), name, ...rest),
+      )
       const failing = <T>(gave: T): T => {
         if (refused !== undefined) throw refused.error
         return gave
       }
-      const gave = fn(input, { ...given, ask })
-      const later = gave !== null && typeof gave === 'object' && typeof (gave as Table)['then'] === 'function'
+      const gave = invoke(input, { ...given, ask }, holdFailure)
+      if (gave.kind === 'value') return failing(gave)
       // What work gave to be awaited is handed on with its failure, so that nothing it rejects with is left unheard
-      return later ? (gave as PromiseLike<unknown>).then(failing) : failing(gave)
-    }
+      return pendingWork(gave.pending.then(failing))
+    })
+  }
 
   return through(def, scoped, {
     worked: work,

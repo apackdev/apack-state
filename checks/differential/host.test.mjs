@@ -691,6 +691,33 @@ for (const [name, kernel] of kernels) {
     )
   })
 
+  test(`${name}: a snapshot needs an address map only when states share data`, (t) => {
+    const { store, clock } = sim({ later: () => {}, clock: { now: () => 0, after: () => () => {} } })
+    const data = Object.freeze({ n: 0 })
+    const shared = {
+      ...kernel,
+      read: (config, ref) => Object.freeze({ ...kernel.read(config, ref), data }),
+    }
+    const h = host({ kernel: shared, store, clock })
+    t.after(() => h.close('done'))
+    const state = define({ data })
+    for (const ref of ['s', 't', 'u']) h.start(ref, state)
+
+    // Count allocations only during synchronous reads, outside the steps themselves.
+    const maps = t.mock.method(globalThis, 'Map')
+    const first = h.read('s')
+    const alone = maps.mock.callCount()
+    const second = h.read('t')
+    const sharedCount = maps.mock.callCount()
+    const third = h.read('u')
+    const again = [h.read('u'), h.read('t'), h.read('s')]
+    const total = maps.mock.callCount()
+    maps.mock.restore()
+    equal([alone, sharedCount, total], [0, 1, 1])
+    ok(first !== second && first !== third && second !== third)
+    ok(again[0] === third && again[1] === second && again[2] === first)
+  })
+
   // holds: publish.reads-are-stable
   test(`${name}: a state that moves reads as another value though its kernel keeps its data`, () => {
     // A kernel may hand out one data object for as long as the fields hold what they did, a move included

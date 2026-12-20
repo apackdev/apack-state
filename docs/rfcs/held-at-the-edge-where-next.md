@@ -1,7 +1,8 @@
 # Held at the edge: where apack-state and the paper go next
 
-The owner adopted decisions 1 to 9 on 2026-12-10. Decision 10 is proposed in pull request 265, revised
-2026-12-17 after the [compatibility audit](../plans/row-18/audit.md). Merging it adopts decision 10 and opens row 18.
+The owner adopted decisions 1 to 9 on 2026-12-10.
+The merge of [pull request 265](https://github.com/spankyed/apack-state/pull/265) adopted decision 10
+after the [compatibility audit](../plans/row-18/audit.md).
 [Section 12](#12-what-was-decided) lists the decisions and what each costs.
 
 Everything under "Measured" was run for this document on `master` at `5e1a62d`, on Node 24.16.0.
@@ -657,7 +658,7 @@ in `runtime/index.ts`; `package/vue.ts`; and by a second reader `reference/index
 
 ### 5.8. A kernel holds only what it made
 
-**Decision 10, proposed.** A sender keeps the right to edit its form. A reader gets a frozen snapshot of what
+**Decision 10, adopted.** A sender keeps the right to edit its form. A reader gets a frozen snapshot of what
 the sender handed over. The same system reuses the latest snapshot while it remains strongly reachable
 and its source is unchanged. This also applies to defaults, work, progress and everything a handler gives back.
 
@@ -742,11 +743,48 @@ cause a miss. It can never make an earlier version current again.
   old default. Distinct systems can use the same definition independently.
 - An owned value read from the system and sent back keeps its identity. A different kernel copies it.
 
+#### Direct calls and copies
+
+The guarantee above concerns the identity of an observed source. A direct call to a typed handler also
+preserves a known relationship when it returns an editable copy of a row. This compatibility rule applies
+only to copies the door itself makes. A spread or an independently constructed equal row has its own identity.
+
+- Each direct call and each independent return starts a new observation. Discarding an edit
+  that copied a source at 1 cannot make a fresh answer of the source at 2 return 1. A retained
+  helper and its original change finish the same observation. Keep one read of each control on
+  that path, including inherited fields and failures. Any number of wrappers can forward the
+  pair of payload and change, including by spreading the helper. A second explicit call, a new change with
+  the same prototype or an independently returned or thrown payload gets a fresh reading.
+  Validate edits to public copies at handover. A failed read belongs to the field that retained
+  it. A successful alias cannot hide that failure, and replacing the field permits repair.
+- Resolve a saved draft reference to its completed row at each handover. A handler can raise,
+  tell, report or start a call with the row and then change it again. Each receiver keeps the
+  contents at that call, with one snapshot for all aliases. Read a still-open draft as it stands.
+  A descriptor trap during capture has no authority to use the handler's scope.
+- Each handover checks the actual returned contents. On first submission an unchanged copy can
+  follow its source through several direct calls. Use the nearest observation on this branch at
+  handover, including observations made after the copy was built. A successful observation of the
+  copy then gives it its own history. An edit submitted on its own cannot rewind the source.
+- Related rows in the same graph use the same incoming history. Among those with the same origin,
+  matching versions share a snapshot in either field order. A direct observation determines the
+  source's next version. Until then, live delayed revisions can match a later submission.
+  Several conflicting revisions in one handover cannot pick a winner by traversal order.
+- A definition records the relationship of each unchanged copy when it detaches the data.
+  Entry considers the selected fields of a state together. A default may establish the first
+  identity for a source or match a live revision. It cannot choose between, add to or erase
+  earlier revisions, even if the system has only seen the source through copies.
+  With no earlier observation, several different defaults for one source stay eligible.
+  The next direct observation selects the matching version, if any, and retires the others.
+  A discarded direct call has no effect on that choice. This applies at every depth, including
+  when different child references resolve to the same stored row.
+- A transparent view follows its actual target at each level, including nested projected children.
+  Once a view diverges, restoring its fields cannot undo that observation.
+
 The original outside object and the stored snapshot are different. Compare a value read back or use a domain
 identifier where one exists. A weak table keyed by the caller's object also misses. In apack, seven asks will
 read authority from their own trusted delivery and `RESET_APP` will become an ask. A plain event or an ask
 without its own delivery can see another request's scope. The [permission changes](../plans/row-18/identity.md)
-must be proved before apack migrates. Merging this proposal adopts decision 10 and lets row 18 start.
+must be proved before apack migrates.
 
 #### Where the history travels
 
@@ -783,11 +821,15 @@ same versions and restore the original one on replay. The
 [host audit](../plans/row-18/audit.md#how-long-the-host-holds-a-configuration) explains why durability bounds
 cannot limit the memory used by a history attached to every configuration.
 
-#### Cost and the open implementation question
+#### Cost and implementation choices
+
+**Implementation in #291.** The [decision record](../plans/row-18/decisions.md) explains why row 18 chose
+Baker's rerooting, strong last snapshots for ordinary sources and weak values for editable copies.
+The [measurements](../plans/row-18/measurements.md) compare the alternatives considered below.
 
 Every handoff of mutable outside data must inspect the whole reachable outside graph, even for the same
-10,000 rows sent repeatedly. Today's direct send can skip almost all that work after the first freeze.
-With the proposed rule **reuse can save allocation**. Checking an owned subtree still costs one identity
+10,000 rows sent repeatedly. On the baseline, direct sends skipped almost all that work after the first freeze.
+With the new rule **reuse can save allocation**. Checking an owned subtree still costs one identity
 lookup. Returning a kept list or touching an unrelated field must do no work proportional to its size.
 
 Aim for time linear in distinct outside nodes and their own keys and edges, with temporary space linear in the
@@ -808,7 +850,8 @@ An old checkpoint can keep all the differences since it alive. Dropping one inte
 free them. Switching distant branches costs work proportional to the differences traversed. Benchmark both
 costs and keep source keys weak even in undo records. A collected prior snapshot must restore a miss on undo,
 never a different branch's value. The [audit](../plans/row-18/audit.md#history-and-replay) separates reported
-prototype results from required kernel measurements. The representation remains open.
+prototype results from required kernel measurements. The contract allows other representations with the
+same observable behaviour.
 
 Row 18 measures full systems on both kernels. A repeatable loss on a one-field step stops the work for review.
 If repeated events or retained memory cost too much, show the alternatives and the tradeoffs. Freezing handler
@@ -1394,7 +1437,7 @@ Two that are merged, which reviews of this document asked about:
 
 ## 12. What was decided
 
-Decisions 1 to 9 were taken on 2026-12-10. Decision 10 awaits adoption. Decisions 2 and 4 to 7 are what the
+Decisions 1 to 9 were taken on 2026-12-10. Decision 10 was adopted in #265. Decisions 2 and 4 to 7 are what the
 four RFCs (pull requests 241 to 244) converged on the same day.
 A later review widened decision 4 after finding that refusing a cycle was not enough. Agents of one lineage
 wrote the four RFCs. Their agreement still needs independent review.
@@ -1438,7 +1481,7 @@ wrote the four RFCs. Their agreement still needs independent review.
    5.7](#57-a-click-reaches-the-state-it-was-shown-or-nothing) has the rule. It costs one optional field on two
    inputs, one reader and one claim, and changes the meaning of nothing that exists. Taken 2026-12-10, after the other
    eight.
-10. **Proposed. A kernel holds only what it made.** Capture a frozen snapshot or a refusal at handover. The
+10. **A kernel holds only what it made.** Capture a frozen snapshot or a refusal at handover. The
     source stays editable. Reuse the last snapshot of an unchanged source in this system while the snapshot is
     strongly reachable. History travels with the execution input so replay sees the same version. Outside data
     must be read in full each time. The stored value is distinct from its source.
@@ -1591,9 +1634,9 @@ step's prefix.
   nested 20,000 deep were accepted, and an object from another realm was refused. Repeat these in row 18.
 
 **Update, 2026-12-17.** The [row 18 audit](../plans/row-18/audit.md) separates observations on `4d5a51db`
-and apack `1b6afd41` from proposed behaviour. It supersedes the earlier counts for 5.8. No candidate
-implementation has been measured in a running kernel. Row 18 must verify replay and measure repeated handoffs
-and retained memory. apack must verify its request permissions through the real bus before it migrates.
+and apack `1b6afd41` from the adopted behaviour. It supersedes the earlier counts for 5.8.
+The [implementation report](../plans/row-18/measurements.md) covers replay, repeated handovers and retention
+on running systems. apack must verify its request permissions through the real bus before it migrates.
 
 ## Appendix A: the programs
 

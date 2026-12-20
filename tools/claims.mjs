@@ -104,13 +104,13 @@ export const CLAIMS = [
   // ---- A step ----
   {
     id: 'step.input-frozen',
-    says: 'What an input hands a handler, an event, an ask’s arguments, what a start gives, what work gave or reported and how an acquire or a release ended, what a handler raises or tells, and what an ask answers, is plain data with no cycle and is frozen through before anything sees it, so no handler makes the input it was given another input. Freezing reaches plain objects (including null-prototype objects) and plain arrays through every own key, listed or not, text or symbol, and calls no getter. A value that reads a key through a getter, holds a non-plain object or function (such as a Map, Set, Date, bytes, Error, RegExp, Promise, or class instance), or holds itself in a cycle, at any depth, is taken nowhere and the refusal names the path: a definition holding one in its data is not defined, a change or answer holding one is refused, an event, an ask or a start holding one is a defect that runs no handler, the ask answered that it failed, and work that ended with one has failed, while an acquire or a release that does not say it failed is taken to have gone well, whatever else it says, so that what may be held is released. A value that says a key is a field and reads it through a getter is found once it is frozen, when it can no longer say so. What is not taken is left as it was, none of it frozen. An input’s own fields are each read once and through no getter, and an input that reads one through a getter is a defect and nothing else.',
+    says: 'What an input hands a handler, an event, an ask’s arguments, what a start gives, what work gave or reported and how an acquire or a release ended, what a handler raises or tells, and what an ask answers, is plain data with no cycle and is frozen through before anything sees it, so no handler makes the input it was given another input. Freezing reaches plain objects (including null-prototype objects) and plain arrays through every own key, listed or not, text or symbol, and calls no getter. A value that reads a key through a getter, holds a non-plain object or function (such as a Map, Set, Date, bytes, Error, RegExp, Promise, or class instance), or holds itself in a cycle, at any depth, is taken nowhere and the refusal names the path: a definition holding one in its data is not defined, a change or answer holding one is refused, an event, an ask or a start holding one is a defect that runs no handler, the ask answered that it failed, and work that ended with one has failed, while an acquire or a release that does not say it failed is taken to have gone well, so the kernel requests release for what may be held. The first observed descriptors decide what the snapshot holds. The caller keeps the source unchanged on success and failure. An input’s own fields are each read once and through no getter, and an input that reads one through a getter is a defect and nothing else.',
     from: 'review of pull request 192; held-at-the-edge RFC §5.3',
     needs: BEHAVIOUR,
   },
   {
     id: 'step.function',
-    says: 'A step is a function of the configuration and one input: given the same two, it gives the same new configuration and the same list of outputs, and it never throws, whatever it is handed: what is no input, one that is not a plain object, is of no kind or does not say what its kind must, is a defect and gives back the configuration it was given, and work that ended without saying how has failed.',
+    says: 'A step is a function of the configuration and one input: given the same two, it gives the same new configuration and the same list of outputs with the same sharing relationships. The private execution input includes its capture history version. The step returns its successor, leaving the original available for replay. The step never throws, whatever it is handed: what is no input, one that is not a plain object, is of no kind or does not say what its kind must, is a defect and gives back the configuration it was given, and work that ended without saying how has failed.',
     from: `${RFC} §11 rule 1; held-at-the-edge RFC §5.3`,
     needs: BEHAVIOUR,
   },
@@ -122,13 +122,13 @@ export const CLAIMS = [
   },
   {
     id: 'step.takes-only-its-input',
-    says: 'A step reads no clock, makes no identifier from outside and draws no random number. The time is in its input, and every identifier it makes follows from the configuration.',
+    says: 'A step reads no clock, makes no identifier from outside and draws no random number. The time and the capture history at execution are in its input, and every identifier it makes follows from the configuration.',
     from: `${RFC} §11.2 rule 1; docs/design.md, What a step takes from outside`,
     needs: BEHAVIOUR,
   },
   {
     id: 'step.keeps-what-is-live',
-    says: 'What a configuration keeps is bounded by what is live. A state entered and left any number of times, with the timers it set, the work it launched, what it kept, held and started, and the asks it answered, all settled, keeps no more once it is left than after it was left once, and no more than before it was entered. Each kernel says how much a configuration keeps (`size`).',
+    says: 'What a configuration keeps is bounded by what is live. Capture history stays outside configurations and published values. A state entered and left any number of times, with the timers it set, the work it launched, what it kept, held and started, and the asks it answered, all settled, keeps no more once it is left than after it was left once, and no more than before it was entered. Each kernel says how much a configuration keeps (`size`).',
     from: 'review of pull request 217',
     needs: { conformance: 1 },
   },
@@ -320,8 +320,14 @@ export const CLAIMS = [
     needs: TYPES,
   },
   {
+    id: 'data.owned',
+    says: 'At handover the kernel takes an immutable snapshot or a refusal with its path and reason. Neither changes with the source, which stays the caller’s. Each system reuses the last snapshot of the same unchanged source while that snapshot remains strongly reachable. An edited node replaces the changed path and preserves unchanged children. Separate equal sources stay distinct. Every successful capture counts, even if discarded. A refusal changes no history. Owned values pass through by identity.',
+    from: 'held-at-the-edge RFC §5.8, decision 10',
+    needs: { conformance: 1, package: 1 },
+  },
+  {
     id: 'data.frozen',
-    says: 'Every plain object and array in a state’s data is frozen through, from before anything sees it, whether or not its top was frozen already. What a handler returns as data is the kernel’s from then on: it is frozen whether or not the change is made, and a change that is refused is never made.',
+    says: 'Every plain object and array in a state’s data is frozen through, from before anything sees it, whether or not its top was frozen already. The kernel freezes its snapshot of a handler result even when it discards the change. The handler keeps its original. A refused change is never made.',
     from: `${GUARANTEES}, Cycle and deadlock boundaries`,
     needs: BEHAVIOUR,
   },
@@ -333,15 +339,15 @@ export const CLAIMS = [
   },
   {
     id: 'data.plain-values',
-    says: 'A value kept by a kernel is plain data with no cycle: null, undefined, booleans, numbers, text, plain arrays and plain objects (including null-prototype objects). A Map, a Set, a Date, bytes, an Error, a function, an instance of a class or a cycle is refused at any depth in state data, events, ask arguments, answers and work results, naming the path and leaving the step unkept (and a definition holding one in its data is not defined). A plain value reached twice without holding itself is kept as the same frozen object. Every kernel entry (`define`, `send`/event, `reported`, `start` definition and `given`, `progress` updates, `settled`, `acquired`, `released`, `raise`, `tell` and `report`) handles hostile or late-throwing Proxies without letting a raw error leave `define`, `step` or `send`: a Proxy that throws while being read or frozen at entry is refused cleanly (throwing a `TypeError` from `define` or emitting a defect from `step`), while one that passes entry and throws only on later re-reads is either never re-read by kernel bookkeeping (e.g., an event’s `type` read once at entry, so the event is delivered and stored with no defect) or fails its handler cleanly with a defect. The door’s types refuse concrete non-plain kinds on string/number-keyed properties up to depth 16 (depth 0 = declared root, depth 16 = 16 nested property/array hops; deeper positions, symbol-keyed properties, unresolved type parameters, and unions or intersections of an unconstrained type parameter with a non-plain type such as `T | Date`, `T | Map<string, number> | null`, `(T | Date)[]`, `T & { d: Date }`, and ask `args: T | Date` are checked at run time). Under the required `lib: es2022` floor, strict identity refuses `Error` and built-ins with the exact `Error` shape (`TypeError`, `RangeError`, `EvalError`, `SyntaxError`, `ReferenceError`, `URIError`, and mutable `{ name: string; message: string; stack?: string; cause?: unknown }`), leaving `AggregateError`, `DOMException`, subclasses with extra fields, `Error & { ... }`, `Readonly<Error>`, `Partial<Error>`, and `{ name; message; stack? }` records to compile (with runtime prototype checks refusing actual Error instances). The host normalises whatever work threw into plain data. It clones acyclic plain values into fresh plain objects so no lying Proxy enters the kernel and makes at most one direct host read of each error field per normalised error. It captures the summary, name, message, code and normalised cause before trying the stack at each level. Native formatting may invoke getters again, causing side effects or a different stack header.',
+    says: 'A value kept by a kernel is plain data with no cycle: null, undefined, booleans, numbers, text, plain arrays and plain objects (including null-prototype objects). A Map, a Set, a Date, bytes, an Error, a function, an instance of a class or a cycle is refused at any depth in state data, events, ask arguments, answers and work results, naming the path and leaving the step unkept (and a definition holding one in its data is not defined). A plain value reached twice without holding itself is kept as the same frozen object. At every handover, a throwing inspection or invalid descriptor is refused at its first observation. A definition throws a TypeError and a step reports a defect. A proxy that would change only on a second inspection or on freezing contributes only its observed plain fields. The door’s types refuse concrete non-plain kinds on string/number-keyed properties up to depth 16 (depth 0 = declared root, depth 16 = 16 nested property/array hops; deeper positions, symbol-keyed properties, unresolved type parameters, and unions or intersections of an unconstrained type parameter with a non-plain type such as `T | Date`, `T | Map<string, number> | null`, `(T | Date)[]`, `T & { d: Date }`, and ask `args: T | Date` are checked at run time). Under the required `lib: es2022` floor, strict identity refuses `Error` and built-ins with the exact `Error` shape (`TypeError`, `RangeError`, `EvalError`, `SyntaxError`, `ReferenceError`, `URIError`, and mutable `{ name: string; message: string; stack?: string; cause?: unknown }`), leaving `AggregateError`, `DOMException`, subclasses with extra fields, `Error & { ... }`, `Readonly<Error>`, `Partial<Error>`, and `{ name; message; stack? }` records to compile (with runtime prototype checks refusing actual Error instances). The host normalises whatever work threw into plain data. It clones acyclic plain values into fresh plain objects so no lying Proxy enters the kernel and makes at most one direct host read of each error field per normalised error. It captures the summary, name, message, code and normalised cause before trying the stack at each level. Native formatting may invoke getters again, causing side effects or a different stack header.',
     from: 'held-at-the-edge RFC §5.3, decisions 3 and 4',
     needs: { ...BEHAVIOUR, ...TYPES, ...PACKAGE },
   },
   {
     id: 'data.checked-once',
-    says: 'A value is walked for plainness and frozen once when it first enters a kernel, and a value the kernel has already frozen is skipped by that walk when it re-enters: its `getPrototypeOf`, `ownKeys`, and `getOwnPropertyDescriptor` traps are called identically on first entry in both kernels, zero additional times when the frozen value re-enters nested inside another event, change, ask, or answer, and with zero additional `ownKeys` or `getOwnPropertyDescriptor` calls (and identical prototype checks from top-level structural guards such as `isRefusal`) when returned at the top level of an answer. A Proxy that is honest until accepted and frozen, and later throws when a handler reads it, is not caught at entry; instead the handler throws and is rolled back with a defect.',
+    says: 'Each handover inspects each outside object once, even on a repeat send. It takes the prototype, the own keys, then each descriptor, descending as it goes. Shared occurrences reuse the completed result, including a change also present in the answer or prepared input. An owned subtree needs only an identity check, even at the root. No source accessor, iterator or then probe runs to inspect data, and later reads cannot reach the source.',
     from: 'held-at-the-edge RFC §5.3',
-    needs: BEHAVIOUR,
+    needs: { ...BEHAVIOUR, ...PACKAGE },
   },
   {
     id: 'data.read-only-through',
@@ -393,7 +399,7 @@ export const CLAIMS = [
   },
   {
     id: 'data.definition-frozen',
-    says: 'A definition is frozen through as it is built, and a write to it afterwards throws. A table that freezing does not settle is not defined: one that is not a plain object, and one that reads a field through a getter, in its tables or anywhere in its data, or holds a non-plain value or a cycle in its data, and one `define` throws for is left as it was. A kernel starts only what `define` built.',
+    says: 'A built definition and its detached defaults are immutable. A getter, invalid declaration table, non-plain default or cycle in data refuses the definition with a TypeError. Building it leaves the caller’s data alone. Starting it does not revisit that data. A kernel starts only what `define` built.',
     from: `${GUARANTEES}, Cycle and deadlock boundaries; held-at-the-edge RFC §5.3`,
     needs: { ...BEHAVIOUR, ...PACKAGE },
   },
@@ -475,7 +481,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.ask-ends-with-it',
-    says: 'An ask made by work is given up when the work ends or is dropped: its work is aborted, it is taken from what is kept, and it is answered as abandoned, since work that was dropped may be running yet and awaiting it. An ask by work that has already ended is answered the same way.',
+    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress.',
     from: `${RFC} §2.4`,
     needs: BEHAVIOUR,
   },
@@ -499,7 +505,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.progress-in-order',
-    says: 'Progress from work is handed over in the order it was reported and before the work’s `done`, and progress reported after the work settled or was dropped is ignored.',
+    says: 'Progress from work is handed over in the order it was reported. The host waits for every progress step with outputs to leave and for any cancellation from its synchronous listeners to take effect before settling the work. Progress reported after the work settled or was dropped is ignored.',
     from: `${GUARANTEES}, Atomicity and delivery`,
     needs: BEHAVIOUR,
   },
@@ -894,7 +900,7 @@ export const CLAIMS = [
   },
   {
     id: 'gate.closed-gives-back',
-    says: 'When the gate halts or is stopped, the runtime gives back what it has outside with no step: every signal is aborted, everything acquired that no release that left has given back is released once its acquire has ended, and every timer is taken back, whether or not a step that was dropped had asked for it.',
+    says: 'When the gate halts or is stopped, the runtime gives back what it has outside with no step: every signal is aborted, every remaining acquisition with a readable handle is released once it lands, and every timer is taken back, whether or not a step that was dropped had asked for it. A readable handle includes an explicit `undefined`. A missing or unreadable handle after a successful or ambiguous acquisition causes one defect naming the hold and the possible leak. The host skips user release and acknowledges any release requested by the kernel.',
     from: 'review of pull request 194',
     needs: { differential: 4, real: 5 },
   },
@@ -1045,7 +1051,7 @@ export const CLAIMS = [
   },
   {
     id: 'host.progress-once-a-frame',
-    says: 'Given a frame, one is asked for at a time, and what each piece of work reports before it comes is one input, its updates in the order reported, taken when the frame comes; what settles hands over what it reported first, and what is aborted reports nothing more, what it had reported for the frame included. A frame that cannot be asked for is a fault, and what was reported is handed over at once. Without a frame, each update is an input of its own.',
+    says: 'Given a frame, one is asked for at a time, and what each piece of work reports before it comes is one input, its updates in the order reported, taken when the frame comes; what settles hands over what it reported first, and what is aborted reports nothing more, what it had reported for the frame included. A frame that cannot be asked for is a fault, and what was reported is handed over at once. Without a frame, each update is an input of its own. The final batch reaches the asker before settlement, including for asynchronous work. A stop or departure from that callback can still abort the work.',
     from: PARITY,
     needs: HOSTED,
   },
@@ -1109,7 +1115,7 @@ export const CLAIMS = [
   },
   {
     id: 'door.draft-edits',
-    says: 'Wherever a handler gives a change it may give an edit of a draft instead, `{ data: (draft) => { … } }`, alone or with a move into a state that needs nothing given. The door presents the plain parts of the data as lazy per-path copy-on-write drafts, runs the edit and gives the kernel the fields it changed, each sharing every part the edit did not touch with the value it had, at any depth and without the stack. A value reached twice is a value, not a cell: an edit through one place changes that place alone and leaves the other place as it was (matching a tree-copied plain model by value). An edit that gives something back or removes a field fails its handler. A draft’s fields are typed writable, so a list that was read, which is not, is not assigned into one, though it may be given as a field’s value beside it: a change takes what was read. An object that was read may be assigned, as a read-only object goes wherever a writable one does; it is frozen, so changing it in that edit fails the handler, and a later edit is handed a copy.',
+    says: 'Wherever a handler gives a change it may give an edit of a draft instead, `{ data: (draft) => { … } }`, alone or with a move into a state that needs nothing given. The door presents the plain parts of the data as lazy per-path copy-on-write drafts, runs the edit and gives the kernel the fields it changed, each sharing every part the edit did not touch with the value it had, at any depth and without the stack. A value reached twice is a value, not a cell: an edit through one place changes that place alone and leaves the other place as it was (matching a tree-copied plain model by value). A directly called handler finishes its own draft before returning. Changed rows are plain and editable, including through explicit aliases. Unchanged branches stay frozen. A direct call can inspect a newly assigned container once, even if discarded. A literal move can skip discarded draft values. A computed destination runs once after capture of every changed field and filters only the assignments to state. A raw handler can forward a saved patch with its original destination. Caller-added fields are validated against the final destination. Capture validates the edited copy independently. Returning the original change reuses the draft result before those edits. An edit that gives something back or removes a field fails its handler. A draft’s fields are typed writable, so a list that was read, which is not, is not assigned into one, though it may be given as a field’s value beside it: a change takes what was read. An object that was read may be assigned, as a read-only object goes wherever a writable one does; it is frozen, so changing it in that edit fails the handler, and a later edit is handed a copy.',
     from: `${API}, data; held-at-the-edge RFC §7, decision 4`,
     needs: { ...TYPES, exemplar: 2, ...PACKAGE },
   },
@@ -1133,13 +1139,13 @@ export const CLAIMS = [
   },
   {
     id: 'door.cleanup-waited',
-    says: 'When a drain resolves, every cleanup registered while work was running or draining has settled: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work.',
+    says: 'When a drain resolves, every cleanup registered while work was running or draining has settled: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work. If delivery loses its consumer, the host reports the cleanup failure once.',
     from: 'held-at-the-edge execution plan, row 7',
     needs: { real: 5 },
   },
   {
     id: 'door.work-defers',
-    says: 'Work is given `defer(fn)`: what it defers runs one after another, last first, each awaited before the next, and once, when the work ends or is dropped, whichever is first, and `defer` gives a way to take it back. A cleanup that throws or rejects fails the work once every other has settled; one that throws or rejects as the work is dropped, when nothing hears how it ends, is reported as a defect of its state with no unhandled rejection.',
+    says: 'Work is given `defer(fn)`: what it defers runs one after another, last first, each awaited before the next, and once, when the work ends or is dropped, whichever is first, and `defer` gives a way to take it back. A failing cleanup fails the work once all cleanups settle. An active `done` can still receive that failure after `gone()` aborts the signal. If the outcome is dropped, the failure becomes one defect of the state, with no unhandled rejection.',
     from: `${API}, work; held-at-the-edge execution plan, row 7`,
     needs: { ...TYPES, exemplar: 2 },
   },
@@ -1299,7 +1305,7 @@ export const CLAIMS = [
   },
   {
     id: 'package.binding-per-field',
-    says: 'The Vue binding publishes running status, identity and data of changed addresses together before ordinary subscribers run. The first projection checks for a change of snapshot or run before attaching a reader. Keyed pending and armed tables track `Object.hasOwn` and `in` for all IDs. Absent `__v_raw`, `__v_isReadonly` and `__v_isShallow` expose Vue flags. `toRaw(table)` returns the frozen table unless `__v_raw` is active. The parent snapshot always contains the frozen table. Deep watchers keep following application keys named `__v_skip` or `__v_isRef`. Reading a flag that stops Vue traversal can also track sibling changes. Otherwise a component reading a state tracks each field of its data, its path, and what it has pending or armed separately, so a step that replaces other fields does not re-run what read only unchanged ones; `Bound.send` returns the promise `System.send` gives, rejecting on failure of its own commit and resolving on closure even without confirmation. While preparing an event, the binding replaces live views with frozen snapshots without reading accessors or tracking dependencies in the sender. An object that refuses inspection goes to the kernel unchanged. Accessible siblings still get their snapshots.',
+    says: 'Each Vue installation publishes running status, identity and data of changed addresses together before ordinary subscribers run. A projection or effect failure leaves the other installations free to publish. The host receives the first failure. The first projection checks for a change of snapshot or run before attaching a reader. Keyed pending and armed tables track `Object.hasOwn` and `in` for all IDs. Absent `__v_raw`, `__v_isReadonly` and `__v_isShallow` expose Vue flags. `toRaw(table)` returns the frozen table unless `__v_raw` is active. The parent snapshot always contains the frozen table. Deep watchers keep following application keys named `__v_skip` or `__v_isRef`. Reading a flag that stops Vue traversal can also track sibling changes. Otherwise a component reading a state tracks each field of its data, its path, and what it has pending or armed separately, so a step that replaces other fields does not re-run what read only unchanged ones; `Bound.send` returns the promise `System.send` gives, rejecting on failure of its own commit and resolving on closure even without confirmation. While preparing an event, the binding replaces live views with frozen snapshots without reading accessors or tracking dependencies in the sender. Direct sends, bound sends and handler results resolve mirrors in the same pass as capture. A direct or bound send uses the first revision it observes of each mirror across its root, data and keyed tables. Nested sends observe independently. A provider can transform or repeat a send synchronously, or forward the original handle later. A handle queued in state in the same realm keeps its system, address and displayed run. Only capture is isolated. Provider and subscriber reads remain reactive, even after a nested send or a throw. On the tested Vue 3.5 versions, a plain counter update needs no new tracking effects or scopes after warmup. An original runtime send from the same installation needs no forwarding key. Enumerable inherited snapshot fields participate in deep watches. A raw projection and a transparent wrapper of its display share one observation in either order. A transparent wrapper forwarding keys and descriptors follows the mirror even with a separate target. A wrapper that projects different fields keeps its own identity history in that system. A failed inspection is delivered in turn. Unchanged live values do not wake watchers or rerun child arguments.',
     from: 'held-at-the-edge RFC, section 7',
     needs: { package: 6, types: 6 },
   },

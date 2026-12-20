@@ -16,6 +16,7 @@ import { host } from './host.ts'
 import { kept } from './kept.ts'
 import { log } from './log.ts'
 import { observed } from './observed.ts'
+import { owned } from './owned.ts'
 import { path } from './path.ts'
 import { postpone } from './postpone.ts'
 import { progress } from './progress.ts'
@@ -35,6 +36,7 @@ export const cases: readonly Case[] = [
   ...path,
   ...data,
   ...observed,
+  ...owned,
   ...work,
   ...asks,
   ...refusals,

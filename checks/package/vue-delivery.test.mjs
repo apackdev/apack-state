@@ -8,7 +8,18 @@ import { reference } from '../../reference/index.ts'
 import { vueBinding } from '../../package/vue.ts'
 import { useRouteSync } from '../../package/vue-router.ts'
 import { createRouter, createMemoryHistory } from 'vue-router'
-import { computed, createApp, effectScope, reactive, readonly, shallowReactive, ref, watch, watchSyncEffect } from 'vue'
+import {
+  computed,
+  createApp,
+  effectScope,
+  reactive,
+  readonly,
+  shallowReactive,
+  shallowReadonly,
+  ref,
+  watch,
+  watchSyncEffect,
+} from 'vue'
 
 function mount(t, sys, source) {
   const app = createApp({ render: () => null })
@@ -507,9 +518,49 @@ for (const [name, make] of [
   ['core', system],
   ['reference', runtime(reference)],
 ]) {
+  test(`${name}: forwarding proxies and Vue wrappers keep the displayed snapshot's identity`, async (t) => {
+    const sys = make({ clock: manualClock() })
+    t.after(() => sys.close())
+    const received = []
+    const h = sys.start(
+      's',
+      state()({
+        data: { __v_raw: '', n: 1 },
+        on: { SAVE: (event) => void received.push(event) },
+      }),
+    )
+    const bound = mount(t, sys, h)
+    const shown = bound.state.value
+    const before = sys.read(h)
+    for (const wrap of [readonly, shallowReadonly, shallowReactive, (v) => new Proxy(v, {})]) {
+      const data = wrap(shown.data)
+      const calls = []
+      const plain = new Proxy(
+        { n: 2 },
+        {
+          ownKeys(target) {
+            Reflect.ownKeys(shown.data)
+            return Reflect.ownKeys(target)
+          },
+          getOwnPropertyDescriptor(target, key) {
+            if (typeof key === 'string') calls.push(key)
+            return Reflect.getOwnPropertyDescriptor(target, key)
+          },
+        },
+      )
+      await bound.send({ type: 'SAVE', view: wrap(shown), data, alias: [data, shown.data], plain })
+      const event = received.at(-1)
+      assert.equal(event.view, before)
+      assert.equal(event.data, before.data)
+      assert.equal(event.alias[0], event.alias[1])
+      assert.deepEqual(event.plain, { n: 2 })
+      assert.deepEqual(calls, ['n'])
+    }
+  })
+
   for (const trap of ['ownKeys', 'getPrototypeOf', 'getOwnPropertyDescriptor']) {
     // holds: package.binding-per-field
-    test(`${name}: a previously accepted payload refusing ${trap} preserves its identity beside a live mirror`, async (t) => {
+    test(`${name}: a source refusing ${trap} is checked again but its snapshot is reused beside a live mirror`, async (t) => {
       const defects = [],
         received = []
       const sys = make({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
@@ -541,8 +592,11 @@ for (const [name, make] of [
           },
         },
       )
-      // The kernel has already inspected and frozen this subtree, so it can accept it again by identity.
       await sys.send(h, { type: 'SAVE', payload })
+      const first = received[0].payload
+      assert.notEqual(first, payload)
+      await bound.send({ type: 'SAVE', payload, snapshot })
+      assert.equal(received[1].payload, first)
       locked = true
       await sys.send(h, { type: 'SAVE', payload })
       const sends = []
@@ -554,9 +608,16 @@ for (const [name, make] of [
       await sends[0]
       incidental.value++
       assert.equal(sends.length, 1)
-      assert.deepEqual(defects, [])
+      assert.equal(received.length, 2)
+      assert.equal(defects.length, 2)
+      for (const message of defects)
+        assert.match(
+          message,
+          trap === 'getPrototypeOf' ? /event\.payload.*non-plain object/ : /event\.payload.*cannot inspect again/,
+        )
+      await bound.send({ type: 'SAVE', payload: first, snapshot })
       assert.equal(received.length, 3)
-      assert.equal(received[2].payload, payload)
+      assert.equal(received[2].payload, first)
       assert.equal(received[2].snapshot, sys.read(h).data)
     })
   }
@@ -750,7 +811,8 @@ test('event unwrapping preserves shared plain values', async (t) => {
   assert.equal(received.branches[0], received.branches[1])
   assert.equal(received.branches[0].snapshot, received.snapshot)
   assert.equal(received.branches[0].obj, obj)
-  assert.equal(received.untouched, untouched)
+  assert.notEqual(received.untouched, untouched)
+  assert.equal(received.untouched.obj, obj)
   assert.equal(shared.snapshot, snapshot)
 })
 

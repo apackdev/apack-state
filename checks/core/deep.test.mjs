@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import vm from 'node:vm'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
-import { freeze, Refused } from '../../core/value.ts'
+import { History, CaptureError as Refused } from '../../contract/ownership.ts'
 import { reference } from '../../reference/index.ts'
 
 const DEEP = 200_000
@@ -239,7 +239,9 @@ test('shared plain args are compared structurally, while cyclic or non-plain arg
   ok(mapOut.some((o) => o.kind === 'defect' && o.message.includes('v.m') && o.message.includes('Map')))
 })
 
-test('freeze skips plain values it already froze and verified, while still walking externally frozen shells', () => {
+test('capture checks outside objects once each time and skips returned snapshots', () => {
+  const history = new History(core)
+  const take = (value) => history.take(value)
   let looks = 0
   const tracked = new Proxy(
     { a: 1, b: { c: 2 } },
@@ -250,22 +252,21 @@ test('freeze skips plain values it already froze and verified, while still walki
       },
     },
   )
-  freeze(tracked)
-  ok(looks > 0 && Object.isFrozen(tracked) && Object.isFrozen(tracked.b))
-  const afterFirst = looks
-
-  // Re-freezing the verified value directly or inside a new outer container skips walking it again
-  freeze(tracked)
-  freeze({ reused: tracked })
-  deepStrictEqual(looks, afterFirst, 'verified-frozen subgraph is skipped in O(1)')
-
-  // An externally frozen shell whose child is not frozen must still be walked
+  const taken = take(tracked)
+  deepStrictEqual(looks, 2)
+  ok(Object.isFrozen(taken) && Object.isFrozen(taken.b))
+  ok(!Object.isFrozen(tracked) && !Object.isFrozen(tracked.b))
+  ok(take(tracked) === taken)
+  deepStrictEqual(looks, 4, 'a repeat send observes the source again')
+  ok(take(taken) === taken && take({ reused: taken }).reused === taken)
+  deepStrictEqual(looks, 4, 'owned subtrees are skipped')
   const inner = { mutable: 1 }
   const shell = Object.freeze({ inner })
-  freeze(shell)
-  ok(Object.isFrozen(inner), 'unfrozen child inside an externally frozen shell is frozen')
+  const copy = take(shell)
+  inner.mutable = 2
+  ok(Object.isFrozen(copy.inner) && copy.inner.mutable === 1)
+  ok(!Object.isFrozen(inner))
 
-  // A Proxy that hides a getter on the first look is refused and never cached as verified
   let trapCount = 0
   const dataDesc = { value: 1, writable: true, enumerable: true, configurable: true }
   const liarTarget = Object.defineProperty({ ok: 1 }, 'sneaky', { get: () => 2, enumerable: true, configurable: true })
@@ -275,11 +276,11 @@ test('freeze skips plain values it already froze and verified, while still walki
       return Reflect.getOwnPropertyDescriptor(target, key)
     },
   })
-  throws(() => freeze(liar), Refused)
-  throws(() => freeze(liar), Refused)
+  deepStrictEqual(take(liar), { ok: 1, sneaky: 1 })
+  throws(() => take(liar), Refused)
 })
 
-test('a lying Proxy revealing nested getters on pass 2 is refused in the same DFS order as the reference', () => {
+test('only observed getters are refused, in depth-first order on both kernels', () => {
   const getter = (name) => Object.defineProperty({}, name, { get: () => 1, enumerable: true })
   const makeLying = (target) => {
     let looks = 0
@@ -319,18 +320,18 @@ test('a lying Proxy revealing nested getters on pass 2 is refused in the same DF
     const inner = liesOnce(addGetter({}, 'innerKey'), 'innerKey')
     return liesOnce(addGetter({ x: inner }, 'topKey'), 'topKey')
   }
-  deepStrictEqual(defectOf(core, case1), defectOf(reference, case1), 'first lying-Proxy case matches reference')
-  ok(defectOf(core, case1)?.includes('reads deeper through a getter'))
-  deepStrictEqual(defectOf(core, case2), defectOf(reference, case2), 'nested lying-Proxy case matches reference')
-  ok(defectOf(core, case2)?.includes('reads hiddenDeep through a getter'))
-  deepStrictEqual(defectOf(core, case3), defectOf(reference, case3), 'pass-1-seen lying child matches reference')
-  ok(defectOf(core, case3)?.includes('reads innerKey through a getter'))
+  for (const kernel of [core, reference]) {
+    for (const make of [case1, case2, case3]) deepStrictEqual(defectOf(kernel, make), undefined)
+    const revealed = { first: { under: getter('deeper') }, second: getter('shallower') }
+    ok(defectOf(kernel, () => revealed)?.includes('reads deeper through a getter'))
+  }
 })
 
-test('freeze() called directly without a root label formats root and nested paths cleanly', () => {
+test('capture without a root label formats root and nested paths cleanly', () => {
+  const history = new History(core)
   const messageOf = (value) => {
     try {
-      freeze(value)
+      history.take(value)
       return ''
     } catch (error) {
       return error instanceof Error ? error.message : String(error)

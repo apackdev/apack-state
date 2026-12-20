@@ -1,0 +1,21 @@
+// A system, a host and the capabilities handed to jobs are collections of
+// entry points. Install them as a whole, before a caller can supply arguments
+// (even destructuring a handle can invoke its getter). Only use this on our
+// own fresh method tables. External methods keep their receiver and are read
+// lazily on the far side of the boundary.
+import { outsideHandler } from './change.ts'
+
+// Keep forwarded methods intact. In particular the runtime and its host
+// share one subscribe function, which distinguishes a binding from a facade.
+const installed = new WeakSet<object>()
+
+export function entryPoints<T extends object>(methods: T): T {
+  for (const key of Object.keys(methods) as (keyof T)[]) {
+    const member = methods[key]
+    if (typeof member !== 'function' || installed.has(member)) continue
+    const entry = outsideHandler(member as (...args: never[]) => unknown)
+    installed.add(entry)
+    methods[key] = entry as T[keyof T]
+  }
+  return methods
+}

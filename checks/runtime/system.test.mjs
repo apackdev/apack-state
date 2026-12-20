@@ -686,6 +686,115 @@ for (const [name, kernel] of kernels) {
     equal([sys.read(s)?.at, defects], ['b', []], 'with nothing else to say')
   })
 
+  for (const batch of [false, true]) {
+    test(`${name}: the default scheduler captures a sync return before progress runs, batch=${batch}`, async (t) => {
+      const { sys, defects } = make(t, kernel, batch ? { frame: () => {} } : {})
+      const item = { n: 1 }
+      const trace = []
+      const ref = sys.start(
+        's',
+        state()({
+          answers: (answer) => ({
+            SAVE: answer({
+              work: (_, { progress }) => {
+                progress(1)
+                trace.push('return ' + item.n)
+                return item
+              },
+              done: (o) => {
+                trace.push('done')
+                return o.value
+              },
+            }),
+          }),
+        }),
+      )
+      const answer = sys.ask(ref, 'SAVE', {}, () => {
+        trace.push('progress')
+        item.n++
+      })
+      trace.push('caller')
+      const result = await answer
+      equal(trace, batch ? ['return 1', 'caller', 'progress', 'done'] : ['return 1', 'progress', 'caller', 'done'])
+      equal(result, { ok: true, value: { n: 1 } })
+      ok(Object.isFrozen(result.value))
+      equal(item.n, 2)
+      equal(defects, [])
+    })
+  }
+
+  for (const rebuilds of [0, 1, 2]) {
+    test(`${name}: the door and default scheduler share one then check per work return (depth ${rebuilds + 1})`, async (t) => {
+      const { sys, defects } = make(t, kernel)
+      let reads = 0
+      const cleanups = []
+      const value = new Proxy(
+        { n: 1 },
+        {
+          get(target, key) {
+            if (key !== 'then') return Reflect.get(target, key)
+            if (++reads === 1) return undefined
+            if (reads > 2) throw new Error('re-read then')
+            return function (resolve) {
+              resolve(this === value ? 'resolved' : 'wrong receiver')
+            }
+          },
+        },
+      )
+      let def = state()({
+        answers: (answer) => ({
+          GET: answer({
+            work: (_, { defer }) => {
+              defer(() => cleanups.push(reads))
+              return value
+            },
+          }),
+        }),
+      })
+      for (let i = 0; i < rebuilds; i++) def = state()({ ...def })
+      const h = sys.start('s', def)
+      equal(await sys.ask(h, 'GET'), { ok: true, value: { n: 1 } })
+      equal(reads, 1)
+      equal(cleanups, [1])
+      equal(await sys.ask(h, 'GET'), { ok: true, value: 'resolved' })
+      equal(reads, 2)
+      equal(cleanups, [1, 2])
+      equal(defects, [])
+    })
+  }
+
+  test(`${name}: work calling another definition can turn its return into a thenable`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    const cleanups = []
+    const inner = state()({
+      answers: (answer) => ({
+        GET: answer({
+          work: (_, { defer }) => {
+            defer(() => cleanups.push('inner'))
+            return { n: 1 }
+          },
+        }),
+      }),
+    })
+    const outer = state()({
+      answers: (answer) => ({
+        GET: answer({
+          work(input, scope) {
+            scope.defer(() => cleanups.push('outer'))
+            const value = inner.answers.GET.work(input, scope)
+            // oxlint-disable-next-line unicorn/no-thenable
+            value.then = (resolve) => resolve('converted')
+            return value
+          },
+        }),
+      }),
+    })
+    const h = sys.start('s', outer)
+    equal(await sys.ask(h, 'GET'), { ok: true, value: 'converted' })
+    equal(cleanups, ['inner', 'outer'])
+    equal(defects, [])
+  })
+
   test(`${name}: runtime passes calls to the host so work and holds land only when the schedule says`, async (t) => {
     const queued = []
     const schedule = {
