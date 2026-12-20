@@ -804,7 +804,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   the source to 2 and return the source. The answer is 2. A new getter instead fails the answer
   without running the getter. Calling the same handler explicitly a second time also sees the edit.
   Returning its original helper finishes the most recent call without running its draft again.
-  An answer beside a continued change still reads its own new data.
+  An answer beside a continued change still reads its own new data. A discarded change or
+  its prototype returned alone as answer data or work input gets a fresh reading too.
+  In `answered(item, item)`, forwarding the original payload alone continues its one reading.
   A plain change can pass its table through unopened. If a later edit opens one of its children,
   returning the table reuses that reading along the original path. Reusing an already inspected
   prototype for the final change also continues its inherited control fields. To change the

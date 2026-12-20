@@ -418,6 +418,44 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           ['failed', 1, 1, 0, 0],
         )
       })
+  for (const phase of ['answer', 'prepare', 'done'])
+    for (const from of ['change', 'inherited'])
+      for (const field of ['value', 'getter'])
+        test(name + ' / bare ' + phase + ' after discarding ' + from + ' / ' + field, async (t) => {
+          const defects = []
+          const sys = runtime(kernel)({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
+          t.after(() => sys.close())
+          const data = { n: 0 }
+          const source = { data: { n: 1 } }
+          const inner = state()({ data, on: { GO: () => (from === 'change' ? source : Object.create(source)) } })
+          let reads = 0
+          const inputs = []
+          function run(_, s) {
+            inner.on.GO({ type: 'GO' }, s)
+            if (field === 'value') source.data = { n: 2 }
+            else
+              Object.defineProperty(source, 'data', {
+                get() {
+                  reads++
+                  return { n: 2 }
+                },
+              })
+            return source
+          }
+          function work(input) {
+            inputs.push(input)
+            return input
+          }
+          const GO = phase === 'answer' ? run : { [phase]: run, work }
+          const h = sys.start('doc', state()({ data, answers: { GO } }))
+          const reply = await sys.ask(h, 'GO')
+          assert.equal(sys.read(h).data.n, 0)
+          assert.equal(reads, 0)
+          if (phase === 'prepare') assert.deepEqual(inputs, field === 'getter' ? [] : [{ data: { n: 2 } }])
+          if (field === 'getter') assert.deepEqual([reply.failure?.kind, defects.length], ['failed', 1])
+          else assert.deepEqual([reply.value, defects], [{ data: { n: 2 } }, []])
+        })
+
   for (const from of ['change', 'tag', 'inherited'])
     for (const via of ['nested', 'answer', 'getter'])
       test(name + ' / fresh ' + via + ' of previous ' + from, async (t) => {

@@ -36,6 +36,8 @@ type Settle = (next: unknown, editing: Editing) => Change
 interface Pending {
   // Only for a helper rebuilt by direct composition in this invocation.
   controls?: WeakMap<object, { value: object; control: object; fields?: Composition['fields'] }>
+  // In answered(item, item) the caller can forward the payload alone.
+  sharedPayloads?: WeakMap<object, Header>
   // A spread loses the helper, but its next (or the payload alone when
   // there is no change) can still identify the result being finished.
   continuations?: WeakMap<
@@ -133,11 +135,11 @@ function readResult(
   // Inspect the same source the graph walk will use. A direct mirror may
   // represent a user projection whose descriptors are observable.
   if (value === parent) throw invalid(field, [], 'holds itself, so it is not plain data')
-  // Inside answered(), a former plain envelope is just data unless its
-  // own change is being continued. A declared refusal is still a control.
+  // A former plain change or its prototype is fresh data here, even for
+  // a bare answer. Only a continued result can carry that earlier reading.
   const known = drafts?.control?.(value)
   const previous =
-    (!parent || (known && known.proto !== Object.prototype && known.proto !== null) ? known : undefined) ??
+    (known && known.proto !== Object.prototype && known.proto !== null ? known : undefined) ??
     drafts?.header?.(value) ??
     (change?.envelope.source === value ? change.envelope : change?.envelope.inherited?.get(value))
   if (previous?.unreadable) throw invalid(field, [], previous.unreadable)
@@ -218,6 +220,8 @@ export function composedResult(
   // The helper is fresh, but its payload and change still descend from
   // the original. A back edge must fail before observing the source again.
   if (call) {
+    if (direct.envelope && payload === direct.envelope.source)
+      (call.sharedPayloads ??= new WeakMap()).set(direct.envelope.source, direct.envelope)
     // Returning the original reuses its own inspection. Returning the
     // editable copy inspects its change anew. Both share the same ancestor.
     const anchor = next ?? payload
@@ -308,7 +312,10 @@ function settleResult(
   call: Pending,
   root: Def,
 ): Result {
-  const observed = typeof raw === 'object' && raw !== null ? call.controls?.get(raw) : undefined
+  const source = typeof raw === 'object' && raw !== null ? raw : undefined
+  const observed = source && call.controls?.get(source)
+  const shared = source && call.sharedPayloads?.get(source)
+  if (shared) resumeControls(key, undefined, shared)
   const result: Result =
     observed && (field === 'prepared' || !isPrepared(observed.value))
       ? observed
