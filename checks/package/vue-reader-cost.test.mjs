@@ -6,7 +6,13 @@ import { fileURLToPath } from 'node:url'
 import v8 from 'node:v8'
 import vm from 'node:vm'
 import { onEffectCleanup } from '@vue/reactivity'
-import { effectScope, ref, watchSyncEffect } from 'vue'
+import { createApp, effectScope, ref, watchSyncEffect } from 'vue'
+import { core } from '../../core/index.ts'
+import { reference } from '../../reference/index.ts'
+import { runtime } from '../../runtime/index.ts'
+import { state } from '../../package/index.ts'
+import { manualClock } from '../../package/testing.ts'
+import { vueBinding } from '../../package/vue.ts'
 import { untracked } from '../../package/vue-mirrors.ts'
 
 // holds: package.binding-per-field
@@ -110,3 +116,49 @@ test('an idle reader cannot retain the previous callback or its data', async () 
     assert.equal(previous.deref(), undefined)
   }
 })
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ' / field readers skip key scans until a reader asks for keys', async (t) => {
+    const sys = runtime(kernel)({ clock: manualClock() })
+    t.after(() => sys.close())
+    const def = state()({
+      data: { n: 0 },
+      initial: 'idle',
+      on: { INC: (_, { data }) => ({ data: { n: data.n + 1 } }) },
+      states: {
+        idle: { on: { GO: () => ({ at: 'busy' }) } },
+        busy: { data: { left: 1, right: 2 }, on: { SWAP: () => ({ at: 'swapped' }) } },
+        swapped: { data: { right: 2, left: 1 }, on: { BACK: () => ({ at: 'idle' }) } },
+      },
+    })
+    const h = sys.start('s', def)
+    const scope = effectScope()
+    t.after(() => scope.stop())
+    const app = createApp({})
+    const { provide, useState } = vueBinding()
+    provide(app, sys)
+    const bound = scope.run(() => app.runWithContext(() => useState('s')))
+    const data = bound.state.value.data
+    const seen = []
+    scope.run(() => watchSyncEffect(() => void seen.push(data.n)))
+
+    const previous = sys.read(h).data
+    const keys = t.mock.method(Reflect, 'ownKeys')
+    const sent = sys.send(h, { type: 'INC' })
+    keys.mock.restore()
+    await sent
+    const current = sys.read(h).data
+    const scans = keys.mock.calls.filter(({ arguments: [value] }) => value === previous || value === current)
+    assert.equal(scans.length, 0, 'a field update should not enumerate the old or new data')
+
+    await bound.send({ type: 'GO' })
+    const orders = []
+    scope.run(() => watchSyncEffect(() => void orders.push(Reflect.ownKeys(data))))
+    await sys.send(h, { type: 'INC' })
+    await bound.send({ type: 'SWAP' })
+    await bound.send({ type: 'BACK' })
+    await sys.send(h, { type: 'GO' })
+    assert.deepEqual(orders, [['n', 'left', 'right'], ['n', 'right', 'left'], ['n'], ['n', 'left', 'right']])
+    assert.deepEqual(seen, [0, 1, 2])
+  })
+}

@@ -191,7 +191,7 @@ interface Mirror {
   current: Value
   readonly version: ComputedRef<number>
   readonly view: Value
-  dataKeysVer: number
+  dataKeysVer: number | undefined
   pendingKeysVer: number
   armedKeysVer: number
   readonly pendingEach: Map<string, EachTracker>
@@ -481,12 +481,14 @@ const makeGroupView = (
   ) as Readonly<Record<string, Pending | Armed>>
 }
 
-const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
+const makeMirror = (now: Value, { version, system }: Entry): Mirror => {
   const mirror: Mirror = {
     current: now,
     version,
     view: undefined as unknown as Value,
-    dataKeysVer: 0,
+    // Until a reader observes the key list, a native snapshot has no
+    // previous order to invalidate. Keep provider observations unchanged.
+    dataKeysVer: system.ops && !system.views ? undefined : 0,
     pendingKeysVer: 0,
     armedKeysVer: 0,
     pendingEach: new Map(),
@@ -504,7 +506,7 @@ const makeMirror = (now: Value, version: ComputedRef<number>): Mirror => {
   const dataView = makeTracked(
     mirror,
     (mode) => containerAt(revision(mirror, mode), 'data', mode),
-    () => mirror.dataKeysVer,
+    () => (mirror.dataKeysVer ??= 0),
     'data',
   )
   const pendingView = makeGroupView(mirror, 'pending', () => mirror.pendingKeysVer, mirror.pendingEach)
@@ -593,7 +595,8 @@ const syncEachKeys = (
 const syncMirror = (mirror: Mirror, now: Value): void => {
   const prev = mirror.current
   if (prev === now) return
-  if (prev.data !== now.data && keysDiffer(prev.data, now.data)) mirror.dataKeysVer += 1
+  if (mirror.dataKeysVer !== undefined && prev.data !== now.data && keysDiffer(prev.data, now.data))
+    mirror.dataKeysVer += 1
   if (prev.pending !== now.pending) {
     if (keysDiffer(prev.pending, now.pending)) mirror.pendingKeysVer += 1
     syncEachKeys(prev.pending, now.pending, mirror.pendingEach)
@@ -673,7 +676,7 @@ const entryFor = (system: Binding, now: Value | undefined, mine: Boxes, ref: str
     mirror: undefined,
     readers: new Set(),
   }
-  if (now !== undefined) entry.mirror = makeMirror(now, entry.version)
+  if (now !== undefined) entry.mirror = makeMirror(now, entry)
   return entry
 }
 
@@ -709,7 +712,7 @@ const syncEntry = (found: Entry, now: Value | undefined, run: number | undefined
     found.mirror?.stop()
     found.mirror = undefined
   } else {
-    if (found.mirror === undefined) found.mirror = makeMirror(now, found.version)
+    if (found.mirror === undefined) found.mirror = makeMirror(now, found)
     else syncMirror(found.mirror, now)
     for (const reader of found.readers) {
       reader.run = run

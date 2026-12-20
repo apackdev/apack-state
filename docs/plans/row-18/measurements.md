@@ -39,6 +39,17 @@ four counts to zero. Reactive input, cleanup and nested reads can still require 
 The test checks the counts independently of machine speed. A separate check confirms that an
 ordinary binding can deliver the displayed run without allocating a forwarding key.
 
+Two further checks count work on the display path, independently of timing. The
+[host test](../../../checks/differential/host.test.mjs) reads three addresses with the same data
+object. The first needs no address map. The second allocates one and the third reuses it.
+Each address still returns its own stable value.
+
+The [Vue reader test](../../../checks/package/vue-reader-cost.test.mjs) watches one field and
+counts enumerations of the old and new data during a direct send. A native binding skips both
+until a reader first asks for the keys. A watcher that starts later sees their current order,
+then tracks reordering, removal and addition. Changing a field value alone leaves that watcher
+quiet. Projected readers and stand-ins keep comparing keys from the first publication.
+
 ## Direct handler composition
 
 Set `base` to the path to a master checkout, as in [the baseline setup](#reproducing-the-comparison).
