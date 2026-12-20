@@ -7,6 +7,7 @@ import { core } from '../../core/index.ts'
 import { state } from '../../door/index.ts'
 import { CommitFailed, host } from '../../host/index.ts'
 import { reference } from '../../reference/index.ts'
+import { runtime } from '../../runtime/index.ts'
 import { sim } from '../../sim/index.ts'
 
 const conflict = new Error('WRITE_CONFLICT')
@@ -166,52 +167,59 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     },
   )
 
-  // holds: step.replays-on-conflict
-  test(name + ': roll back identity history before retry, but keep observations queued by the store', async () => {
-    const store = direct()
-    let pending,
-      armed = false
-    const item = { n: 1 }
-    const seen = []
-    const h = host({
-      kernel,
-      clock,
-      store: {
-        ...store,
-        step(run) {
-          if (!armed) return store.step(run)
-          armed = false
-          item.n = 2
-          store.failNext(retry)
-          const result = store.step(run)
-          item.n = 3
-          pending = h.send('s', { type: 'SEE', item })
-          item.n = 1
-          return result
+  for (const phase of ['before', 'after']) {
+    // holds: step.replays-on-conflict
+    test(name + ': identity of a send queued ' + phase + ' the first kernel execution on retry', async () => {
+      const store = direct()
+      let pending,
+        armed = false
+      const item = { n: 1 }
+      const seen = []
+      const h = host({
+        kernel,
+        clock,
+        store: {
+          ...store,
+          step(run) {
+            if (!armed) return store.step(run)
+            armed = false
+            let result = retry
+            if (phase === 'after') {
+              item.n = 2
+              store.failNext(retry)
+              result = store.step(run)
+            }
+            item.n = 3
+            pending = h.send('s', { type: 'SEE', item })
+            item.n = 1
+            return result
+          },
         },
-      },
+      })
+      h.start(
+        's',
+        define({
+          data: { item: null },
+          on: {
+            STORE: () => ({ data: { item } }),
+            SEE: (e) => void seen.push(e.item),
+          },
+        }),
+      )
+      await h.send('s', { type: 'STORE' })
+      const old = h.read('s').data.item
+      armed = true
+      await h.send('s', { type: 'STORE' })
+      await pending
+      // Before execution SEE advances history first. Once execution starts, SEE waits for STORE.
+      equal(h.read('s').data.item, { n: 1 })
+      equal(h.read('s').data.item === old, phase === 'after')
+      equal(seen, [{ n: 3 }])
+      item.n = 3
+      await h.send('s', { type: 'SEE', item })
+      equal(seen[0] === seen[1], phase === 'after')
     })
-    h.start(
-      's',
-      define({
-        data: { item: null },
-        on: {
-          STORE: () => ({ data: { item } }),
-          SEE: (e) => void seen.push(e.item),
-        },
-      }),
-    )
-    await h.send('s', { type: 'STORE' })
-    const old = h.read('s').data.item
-    armed = true
-    await h.send('s', { type: 'STORE' })
-    await pending
-    same(h.read('s').data.item, old)
-    equal(seen, [{ n: 3 }])
-    item.n = 3
-    await h.send('s', { type: 'SEE', item })
-    same(seen[0], seen[1])
-  })
+  }
 
   // holds: step.replays-on-conflict
   test(name + ': only a definite retryable abort spends the bounded budget', async () => {
@@ -382,6 +390,189 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           mode === 'durable' ? 'unconfirmed' : 'lost',
         ],
       )
+    }
+  })
+
+  for (const timing of ['policy', 'commit read', 'lookup', 'before run', 'bad watermark']) {
+    // holds: step.replays-on-conflict
+    test(name + ': do not resolve a rolled-back send when stopped during retry ' + timing, async () => {
+      let tell,
+        active = false,
+        attempts = 0,
+        visits = 0
+      const closed = [],
+        rows = []
+      let pending
+      const store = {
+        watermark: true,
+        watch(w) {
+          tell = w
+          return () => {}
+        },
+        committed() {
+          if (attempts === 1 && timing === 'commit read') tell.lost(0, 'disk gone')
+          return rows.length
+        },
+        durable: () => rows.length,
+        get retries() {
+          if (timing === 'policy') tell.lost(0, 'disk gone')
+          return 1
+        },
+        get step() {
+          if (attempts === 1 && timing === 'lookup') tell.lost(0, 'disk gone')
+          if (attempts === 1 && timing === 'bad watermark') tell.durable(9)
+          return (run) => {
+            pending = []
+            if (active && ++attempts === 2 && timing === 'before run') tell.lost(0, 'disk gone')
+            run((f) => f())
+            if (attempts === 1) {
+              pending = []
+              return retry
+            }
+            rows.push(...pending)
+            return { kind: 'committed', commit: rows.length }
+          }
+        },
+      }
+      const sys = runtime(kernel)({ clock, store, onDefect() {} })
+      sys.onClose((why) => closed.push(why.split(':')[0]))
+      const a = sys.start(
+        's',
+        state()({
+          data: { n: 0 },
+          on: {
+            GO() {
+              visits++
+              pending.push('GO')
+              return { data: { n: 1 } }
+            },
+          },
+        }),
+      )
+      active = true
+      const sent = sys.send(a, { type: 'GO' })
+      equal([visits, rows, sys.read(a).data.n, closed], [1, [], 0, [timing === 'bad watermark' ? 'unknown' : 'lost']])
+      await rejects(sent, failure('aborted', conflict))
+    })
+  }
+
+  test(name + ': an insert that loses to a competing writer and only reads on retry did not write', async () => {
+    const store = direct()
+    const writes = []
+    let armed = false
+    const h = host({
+      kernel,
+      clock,
+      store: {
+        ...store,
+        step(run) {
+          if (!armed) return store.step(run)
+          armed = false
+          store.failNext(retry)
+          const aborted = store.step(run)
+          store.commitBeside('item', 'other')
+          return aborted
+        },
+      },
+      watch: {
+        stepped({ input, wrote }) {
+          if (input.kind === 'event') writes.push(wrote)
+        },
+      },
+    })
+    h.start(
+      's',
+      define({
+        on: {
+          ADD() {
+            if (store.get('item') === undefined) store.put('item', 'self')
+          },
+          WRITE: () => {
+            store.put('second', 'self')
+          },
+        },
+      }),
+    )
+    armed = true
+    await h.send('s', { type: 'ADD' })
+    equal(store.get('item'), 'other')
+    armed = true
+    await h.send('s', { type: 'WRITE' })
+    equal(writes, [false, true])
+  })
+
+  test(name + ': reading an older snapshot does not count as a write', async () => {
+    const store = direct()
+    const writes = []
+    const h = host({
+      kernel,
+      clock,
+      store: {
+        ...store,
+        step(run) {
+          run((f) => f())
+          return { kind: 'committed', commit: 0 }
+        },
+      },
+      watch: { stepped: ({ wrote }) => writes.push(wrote) },
+    })
+    h.start('s', define({ on: { READ() {} } }))
+    store.commitBeside('item', 'other')
+    await h.send('s', { type: 'READ' })
+    equal(writes, [false, false])
+  })
+
+  test(name + ': a stopped retry keeps only the last rollback until another attempt runs', async () => {
+    for (const mode of ['skip', 'run', 'unknown', 'throw', 'lost', 'malformed']) {
+      const store = direct()
+      const latest = new Error('second rollback')
+      const later = new Error('third attempt')
+      let told,
+        attempts = 0,
+        visits = 0
+      const h = host({
+        kernel,
+        clock,
+        store: {
+          ...store,
+          watermark: true,
+          watch(w) {
+            told = w
+            return store.watch(w)
+          },
+          step(run) {
+            if (++attempts === 1) return store.step(run)
+            if (attempts <= 3) {
+              store.failNext(attempts === 2 ? retry : { ...retry, why: latest })
+              return store.step(run)
+            }
+            if (mode === 'run') run((f) => f())
+            else told.lost(0, 'disk gone')
+            if (mode === 'throw') throw later
+            if (mode === 'unknown') return { kind: 'unknown', why: later }
+            if (mode === 'lost') return { kind: 'lost', why: later, durable: 0 }
+            return { kind: 'committed', commit: mode === 'malformed' ? NaN : 0 }
+          },
+        },
+      })
+      h.start(
+        's',
+        define({
+          data: { n: 0 },
+          on: {
+            GO() {
+              if (++visits === 3) told.lost(0, 'disk gone')
+              return { data: { n: visits } }
+            },
+          },
+        }),
+      )
+      const sent = h.send('s', { type: 'GO' })
+      if (mode === 'skip') await rejects(sent, failure('aborted', latest))
+      else if (mode === 'run') await sent
+      else if (mode === 'malformed') await rejects(sent, { kind: 'unknown' })
+      else await rejects(sent, failure(mode === 'lost' ? 'lost' : 'unknown', later))
+      equal([visits, attempts, h.closed()], [mode === 'run' ? 3 : 2, 4, true])
     }
   })
 

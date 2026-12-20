@@ -174,6 +174,8 @@ export interface Watch {
     readonly input: Body
     readonly outputs: readonly Output[]
     readonly commit: number
+    /** Whether the commit advanced from the reading just before the successful attempt.
+     * A concurrent writer inside that interval cannot be distinguished by commit numbers alone. */
     readonly wrote: boolean
   }) => void
   /** An output is leaving, before it is done. */
@@ -2042,7 +2044,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       ties.delete(input) && (input.kind === 'event' || input.kind === 'ask')
         ? (input.origin as Tie | undefined)
         : undefined
-    let before: number | undefined
+    let before = 0
     let stepped: ReturnType<Kernel['step']> | undefined
     let ended: StepEnded | undefined
     if (closed === undefined) {
@@ -2063,6 +2065,9 @@ export const host = outsideHandler((ports: Ports): Host => {
           : input.kind === 'settled'
             ? working.get(input.work)
             : undefined
+      // A stop can skip a replacement transaction even when the store returns a commit for
+      // its empty callback. Keep the last confirmed rollback until execution actually begins.
+      let retryAbort: StepEnded | undefined
       try {
         inStep = true
         before = readCommit()
@@ -2077,6 +2082,7 @@ export const host = outsideHandler((ports: Ports): Host => {
             // intact for the kernel's descriptor-based diagnostic.
             next ??= (input.kind === undefined ? input : { ...input, at: clock.now() }) as Input
             if (storeStopped()) return undefined
+            retryAbort = undefined
             const result = handovers.step(config, next, (run) => {
               checkUnit()
               return unit(
@@ -2106,7 +2112,12 @@ export const host = outsideHandler((ports: Ports): Host => {
         let remaining: number | undefined
         for (;;) {
           const step = store.step
-          if (storeStopped()) return
+          if (storeStopped()) {
+            if (!ended) return
+            break
+          }
+          retryAbort = ended
+          ended = undefined
           stepped = undefined
           const result = transaction(step, attempt)
           if (result === null || typeof result !== 'object') break
@@ -2129,7 +2140,9 @@ export const host = outsideHandler((ports: Ports): Host => {
           if (!remaining || storeStopped()) break
           remaining--
           handovers.retry()
-          ended = undefined
+          // A competing writer may have advanced the store since the aborted attempt.
+          before = readCommit()
+          if (storeStopped()) break
         }
       } catch (error) {
         ended = { kind: 'unknown', why: error }
@@ -2137,7 +2150,10 @@ export const host = outsideHandler((ports: Ports): Host => {
         handovers.finish(stepped !== undefined && ended?.kind === 'committed' && Number.isFinite(ended.commit))
         inStep = false
       }
-      if (stepped === undefined && ended?.kind === 'committed' && storeStopped()) return
+      if (stepped === undefined && ended?.kind === 'committed' && storeStopped()) {
+        if (!retryAbort) return
+        if (Number.isFinite(ended.commit)) ended = retryAbort
+      }
     }
     const waiter = awaited.get(input)
     awaited.delete(input)
@@ -2200,7 +2216,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (watermark && goneBy > durable) open.set(input.from, { goneBy })
       else open.delete(input.from)
     }
-    watch.stepped?.({ input, outputs: stepped.outputs, commit, wrote: commit !== before })
+    watch.stepped?.({ input, outputs: stepped.outputs, commit, wrote: commit > before })
     if (taken !== undefined && input.kind === 'start') {
       const changed = stepped.outputs.find((one) => one.kind === 'publish')
       const started = changed?.kind === 'publish' && changed.changed.includes(input.ref)

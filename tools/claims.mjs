@@ -170,7 +170,7 @@ export const CLAIMS = [
   },
   {
     id: 'step.replays-on-conflict',
-    says: 'Only an explicit retryable abort of the whole transaction allows a fresh attempt. The host keeps the configuration, captured input, time, delivery and original history. It publishes only the committed attempt. The store can allow zero to 32 retries, defaulting to three. Exhaustion follows the ordinary abort path. A throw, unknown outcome or loss never authorizes a retry.',
+    says: 'Only an explicit retryable abort of the whole transaction allows a fresh attempt. The host keeps the configuration, captured input and delivery. The first kernel execution fixes the timestamp and starting identity history for replay. Only the committed attempt publishes. If the store stops before a retry runs, an empty commit cannot erase the previous abort. The store can allow zero to 32 retries, defaulting to three. Exhaustion follows the ordinary abort path. A throw, unknown outcome or loss never authorizes a retry.',
     from: `${RFC} §11.1`,
     needs: HOSTED,
   },

@@ -484,18 +484,32 @@ Retrying then could write the same row twice. A throw, a failed rollback with an
 an ordinary abort and a loss all follow their usual failure paths. An error code alone never permits replay.
 
 The host tries again synchronously in the same turn. Each attempt gets a new transaction and its own
-single-use callback. The configuration, captured input, time, delivery and execution history stay fixed.
-Only the winning attempt advances the history and sends its outputs to the durability gate. A send made
-during an attempt keeps the contents observed at that call and waits for the final verdict to resolve
-its identity. The host can retry `prepare` or `done` without repeating the work between them.
+single-use callback. The configuration, captured input and delivery stay fixed. The host stamps the input
+when the kernel first runs and reuses that time on replay. Only the winning attempt sends outputs to the
+durability gate. The host can retry `prepare` or `done` without repeating the work between them.
+
+Every send captures its contents at the call. Until the first kernel execution, sends can advance identity
+history in admission order, even inside a transaction that aborts before calling `run`. Once execution
+begins, the host keeps that starting history for every replay. Later sends, including those between
+attempts, wait for the final verdict to resolve identity. Only the committed attempt's changes to history
+survive.
+
+Each attempt starts with a fresh commit-number read. The test observer's `wrote` flag compares the
+successful attempt's commit with that reading. A competing commit between attempts does not count.
+A commit by another writer within the successful attempt's interval is indistinguishable from a local
+write by commit numbers alone.
+
 Handlers can run more than once. Keep writes inside the transaction and use declared outputs for effects
 such as telling a peer. The host cannot undo a direct call to another system.
 
 `Store.retries` counts extra attempts, defaulting to three. The host reads it once on the first retryable
 abort. Because each retry blocks the turn, the limit must be an integer from 0 to 32. Zero or an invalid
 limit disables retries. On exhaustion the last abort closes the system under the usual store failure rules.
-An awaited send rejects with `CommitFailed` carrying the final cause. Earlier confirmed steps can still
-leave in order, and unanswered asks end as `unconfirmed`.
+An awaited send rejects with `CommitFailed` carrying the final cause. If loss or an impossible watermark
+prevents the next execution, the send still rejects with the last confirmed abort, even if the store
+commits an empty transaction. The report determines how the host closes. An explicit later failure or
+uncertain outcome takes precedence for the send. Earlier confirmed steps can still leave in order,
+and unanswered asks end as `unconfirmed` on exhaustion.
 
 ### Route synchronization
 
