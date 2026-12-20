@@ -175,14 +175,14 @@ const ANSWERED: unique symbol = Symbol.for('@apackdev/state/answered')
 const PREPARED: unique symbol = Symbol.for('@apackdev/state/prepared')
 const FORWARDED: unique symbol = Symbol.for('@apackdev/state/forwarded')
 
-// Recognise constructed results without probing the prototype or symbols of arbitrary caller data.
+// Only frozen helpers keep their meaning by construction. A refusal is an editable Error,
+// so check its current prototype chain and own mark, even for one we created.
 // State definitions and their helpers can come from different installed copies of the package.
 const registry = (name: string): WeakSet<object> => {
   const key = Symbol.for('@apackdev/state/built/' + name)
   const shared = globalThis as Record<symbol, WeakSet<object>>
   return (shared[key] ??= new WeakSet())
 }
-const refusals = registry('refusal')
 const answers = registry('answered')
 const preparations = registry('prepared')
 function marked<T extends object>(set: WeakSet<object>, value: T): T {
@@ -197,14 +197,11 @@ export class Refusal extends Error {
   readonly data: Data | undefined
   constructor(kind: string, message: string, data?: Data) {
     super(message)
-    refusals.add(this)
     this.name = 'Refusal'
     this.kind = kind
     this.data = data
   }
 }
-
-export const isBuiltRefusal = (value: object): value is Refusal => refusals.has(value)
 
 // A wrapped refusal can inherit through a change already inspected by the
 // door. Use its recorded links wherever the two prototype chains meet.
@@ -242,9 +239,8 @@ export function markedRefusal(
 
 export const isRefusal = (value: unknown): value is Refusal => {
   if (typeof value !== 'object' || value === null) return false
-  if (isBuiltRefusal(value)) return true
   try {
-    return value instanceof Error && Object.getOwnPropertyDescriptor(value, REFUSAL)?.value === true
+    return markedRefusal({ source: value, proto: Object.getPrototypeOf(value), enumeration: undefined }) === value
   } catch {
     return false
   }

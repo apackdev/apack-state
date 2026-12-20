@@ -809,6 +809,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   A direct call returns a fresh ordinary change with the draft applied, including in `next.data`.
   A changed row is a fresh plain object. For example, after `d.alias = { row: d.row }` and
   `d.row.n++`, both references point to the same editable row, even through a frozen container.
+  Assigning a saved draft reference to a field in a later edit links it to the returned row.
+  In a caller-created container, such as `{ row: saved }`, the link resolves at handover.
+  Make further edits through the returned row. Returning the original change instead discards
+  edits to its public copy, including edits through an alias.
   Unchanged rows and their children keep the state's frozen identity. A write to one throws.
   Replace the child on a changed parent to edit that branch. Only a reference to the caller's
   own open draft can still be a live draft when the inner call returns.
@@ -856,7 +860,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   Only the change's own enumerable fields spread. An absent field leaves
   an earlier field alone, while an explicit `undefined` replaces it. The outer answer, `prepare`
   or `done` decides which draft fields survive a move. The same applies when a handler spreads
-  another handler's change and changes the destination. Spreading the fields of `data` itself
+  another handler's change and changes the destination. A raw handler that forwards a typed patch
+  to its original destination still drops the fields the move leaves behind. The running
+  definition decides which fields survive, even if the inner handler declares fewer. A new field added
+  by the caller is checked. Cancelling the move keeps the local edits. Spreading the fields of `data` itself
   creates an explicit update, so each field must be valid. Merging several edits from one invocation
   preserves references to their edited rows, even inside another object. Ordinary kernel execution
   skips fields discarded by a move without inspecting their values.
@@ -865,6 +872,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   even when `INSPECT` stored nothing. If only another system saw the edit, removal succeeds. A refusal
   anywhere in the graph also leaves the whole history unchanged, including children already visited.
   [Both tables](plans/held-at-the-edge-execution.md#identity-outcomes) apply to direct and bound sends.
+- **A draft can throw a refusal.** If the draft increments a row, then throws a refusal carrying
+  that row, the recipient sees the increment and the state stays unchanged. Attached and detached
+  rows in the refusal share the same finished edits. A getter, cycle or non-plain value in that
+  payload fails the ask with a defect at the offending field. An unrelated discarded field stays closed.
 - **A refusal waits its turn.** Send `{ type: 'SAVE', v: { bad: new Map() } }` during publication, then
   replace `bad` with a string. The defect still names `event.v.bad` and `Map`. A good value edited to
   become bad likewise arrives as first observed. A send from a proxy trap completes its own observation
@@ -1140,7 +1151,9 @@ contract's definition back, having checked it. The shape says the fields of each
 - **`isRefusal` is a guard**: it says its value is a `Refusal`, which is an `Error`, and so narrows what was caught.
   That is sound because it takes only an `Error` that carries the mark: a value that carries it and is no `Error` is
   no refusal, and the conformance suite holds every value it takes to be one. Legacy returned `boolean` and so
-  narrowed nothing; a guard is what lets a `catch` read a refusal's `kind` without a cast.
+  narrowed nothing. The guard lets a `catch` read a refusal's `kind` without a cast. The guard and
+  the kernel both check the current prototype chain and own mark, even on a refusal made by the system.
+  Deleting the mark or replacing it with a getter disqualifies the value without invoking the getter.
 - **`prepare` and `args` are synchronous**, as a handler is, whatever type the ask's answer has. So is what
   `answered(...)` and `prepared(...)` are given: a promise in either does not compile.
   A promise is a value whose `then` is a function. A field named `then` that holds anything else is data, and

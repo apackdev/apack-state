@@ -243,6 +243,9 @@ export const edited = (
             configurable: true,
           })
         }
+        // A reference saved by an earlier edit follows the row returned
+        // to the caller, even if this edit reads it before final capture.
+        if (typeof value === 'object' && value !== null) value = targets.get(value)?.completed ?? value
         const copy = materialize(node)
         const own = Reflect.getOwnPropertyDescriptor(copy, prop)
         if (own !== undefined && 'value' in own) {
@@ -309,7 +312,22 @@ export const edited = (
   }
 
   const rootNode = wrap(data, undefined, undefined, shell)
-  const gave = edit(rootNode.proxy)
+  let gave: unknown
+  try {
+    gave = edit(rootNode.proxy)
+  } catch (error) {
+    // A refusal may refer to any draft node, including one since detached
+    // from the root. Finish its graph without extracting a state change.
+    if (scopeKey && mutatedNodes.size) {
+      try {
+        finishNodes(mutatedNodes, byProxy, targets)
+      } catch {
+        // A standalone caller can supply arbitrary data. Its traps must
+        // never replace the exception the edit itself threw.
+      }
+    }
+    throw error
+  }
   if (gave !== undefined) {
     throw new TypeError('a draft is changed in place, and what changes it gives nothing back: give the field instead')
   }
@@ -337,6 +355,31 @@ export const edited = (
     }
   }
 
+  finishNodes(mutatedNodes, byProxy, targets)
+  const finalRoot = targets.get(rootNode.proxy)!.value
+  if (finalRoot === data) return changed
+  const before = new Map((rootOwn ?? ownValues(data)).map(([key, value]) => [key, value]))
+  for (const key of before.keys()) {
+    if (!Object.hasOwn(finalRoot, key)) {
+      throw new TypeError(`a draft removed ${String(key)}, and a field is never removed`)
+    }
+  }
+  for (const key of Object.keys(finalRoot)) {
+    const desc = Reflect.getOwnPropertyDescriptor(finalRoot, key)!
+    // Leave an accessor for the kernel to reject in field order. A move may yet drop this field.
+    if (!('value' in desc)) Object.defineProperty(changed, key, { ...desc, configurable: true })
+    else if (!before.has(key) || !Object.is(before.get(key), desc.value)) put(changed, key, desc.value, true)
+  }
+  return changed
+}
+
+// Finish only touched paths. The same targets serve a normal return and
+// a thrown refusal. Neither needs to walk newly assigned containers here.
+function finishNodes(
+  mutatedNodes: Set<DraftNode>,
+  byProxy: Map<object, DraftNode>,
+  targets: ReturnType<typeof registerDrafts>,
+): void {
   // Step 1: Build the touched draft subgraph by walking attached parent pointers from every mutated node up to root.
   // Untouched subtrees of `data` are never opened or walked.
   const touchedDrafts = new Set<DraftNode>()
@@ -408,7 +451,10 @@ export const edited = (
     const origOwn = ownValues(orig)
     if (copyKeys.length !== origOwn.length) return false
     const written = node.written!
+    // Key order is observable even if every deleted field was restored.
+    let index = 0
     for (const [key, origVal, enumerable] of origOwn) {
+      if (copyKeys[index++] !== key) return false
       const now = Reflect.getOwnPropertyDescriptor(copy, key)
       if (now === undefined || !('value' in now) || now.enumerable !== enumerable) return false
       if (!written.has(key)) {
@@ -440,7 +486,7 @@ export const edited = (
   for (const node of touchedDrafts) {
     if (same.get(node) === false) changedNodes.add(node)
   }
-  if (changedNodes.size === 0) return changed
+  if (changedNodes.size === 0) return
 
   // Step 4: Allocate at most one output object for every changed DraftNode.
   const outDraft = new Map<DraftNode, Table>()
@@ -530,20 +576,4 @@ export const edited = (
       else if (!Object.isExtensible(rep)) Object.preventExtensions(dst)
     }
   }
-
-  // Step 6: Extract top-level changed fields from `finalRoot`
-  const finalRoot = outDraft.get(rootNode) ?? data
-  const before = new Map((rootOwn ?? ownValues(data)).map(([key, value]) => [key, value]))
-  for (const key of before.keys()) {
-    if (!Object.hasOwn(finalRoot, key)) {
-      throw new TypeError(`a draft removed ${String(key)}, and a field is never removed`)
-    }
-  }
-  for (const key of Object.keys(finalRoot)) {
-    const desc = Reflect.getOwnPropertyDescriptor(finalRoot, key)!
-    // Leave an accessor for the kernel to reject in field order. A move may yet drop this field.
-    if (!('value' in desc)) Object.defineProperty(changed, key, { ...desc, configurable: true })
-    else if (!before.has(key) || !Object.is(before.get(key), resolve(desc.value))) put(changed, key, desc.value, true)
-  }
-  return changed
 }

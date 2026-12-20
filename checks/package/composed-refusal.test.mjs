@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
-import { state, answered } from '../../package/index.ts'
+import { state, answered, isRefusal } from '../../package/index.ts'
 import { manualClock } from '../../package/testing.ts'
 
 for (const [name, kernel] of Object.entries({ core, reference })) {
@@ -13,6 +13,77 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       const sys = runtime(kernel)({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
       t.after(() => sys.close())
       await run(sys, defects)
+    })
+
+  for (const lost of ['prototype', 'mark', 'mark replaced by getter'])
+    for (const via of ['throw', 'return', 'kept', 'composed'])
+      check(`a refusal that lost its ${lost} via ${via}`, async (sys, defects) => {
+        const data = { n: 0 }
+        let reads = 0
+        let guards
+        const inner = state()({
+          data,
+          answers: {
+            GET(_, s) {
+              const r = s.refuse('denied', 'no')
+              const mark = Symbol.for('@apackdev/state/refusal')
+              if (lost === 'prototype') {
+                Object.setPrototypeOf(r, Object.prototype)
+                // With the engine's lazy stack accessor removed this is plain data.
+                delete r.stack
+              } else if (lost === 'mark') delete r[mark]
+              else
+                Object.defineProperty(r, mark, {
+                  get() {
+                    reads++
+                    return true
+                  },
+                })
+              guards = [isRefusal(r), isRefusal(new Proxy(r, {}))]
+              if (via === 'throw') throw r
+              if (via === 'return') return r
+              return answered(r, { data: (d) => void d.n++ })
+            },
+          },
+        })
+        const h = sys.start(
+          's',
+          via === 'composed' ? state()({ data, answers: { GET: (args, s) => inner.answers.GET(args, s) } }) : inner,
+        )
+        const reply = await sys.ask(h, 'GET')
+        const plain = lost === 'prototype' && via !== 'throw'
+        assert.deepEqual(guards, [false, false])
+        assert.equal(reads, 0)
+        assert.equal(reply.ok, plain)
+        assert.equal(plain ? reply.value.kind : reply.failure.kind, plain ? 'denied' : 'failed')
+        assert.equal(sys.read(h).data.n, plain && via !== 'return' ? 1 : 0)
+        assert.equal(defects.length, plain ? 0 : 1)
+      })
+
+  for (const via of ['throw', 'return', 'kept', 'composed'])
+    check('a constructed refusal observes its replacement prototype once via ' + via, async (sys, defects) => {
+      const data = { n: 0 }
+      let reads = 0
+      const link = new Proxy(Object.create(Error.prototype), {
+        getPrototypeOf: () => (++reads === 1 ? Error.prototype : Object.prototype),
+      })
+      const inner = state()({
+        data,
+        answers: {
+          GET(_, s) {
+            const r = Object.setPrototypeOf(s.refuse('denied', 'no'), link)
+            if (via === 'throw') throw r
+            if (via === 'return') return r
+            return answered(r, { data: (d) => void d.n++ })
+          },
+        },
+      })
+      const h = sys.start(
+        's',
+        via === 'composed' ? state()({ data, answers: { GET: (args, s) => inner.answers.GET(args, s) } }) : inner,
+      )
+      const reply = await sys.ask(h, 'GET')
+      assert.deepEqual([reply.failure?.kind, reads, defects], ['denied', 1, []])
     })
 
   check('returning the original declared refusal preserves its draft change', async (sys, defects) => {

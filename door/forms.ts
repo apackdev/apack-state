@@ -7,7 +7,7 @@
 //   `entered: (scope) => ...`    a `setup`, whose change may be a draft's edit
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
-import { define, type Data, type Def, type Next, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
+import { define, type Data, type Def, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { composedResult, withEdits, type Editing } from '../contract/result.ts'
 import {
   handler,
@@ -16,7 +16,6 @@ import {
   inspectingResult,
   outsideHandler,
   runEdit,
-  draftTable,
   type Composition,
   finalChange,
   directChange,
@@ -198,26 +197,11 @@ const deferredBox = <T>(): DeferredBox<T> => {
   return { thenable, resolve, checked, reject }
 }
 
-/** The fields the states on `path` declare, read from the definition at `root`. */
-const fieldsAlong = (root: Def, path: string): ReadonlySet<string> => {
-  const fields = new Set<string>(Object.keys(root.data ?? {}))
-  let at: Def | undefined = root
-  for (const name of path === '' ? [] : path.split('.')) {
-    at = at?.states?.[name]
-    for (const field of Object.keys(at?.data ?? {})) fields.add(field)
-  }
-  return fields
-}
-
-/**
- * A change, with a draft's edit made into the fields it changed. In a move, a field of a state the move leaves is
- * edited before it is left, so it is left out. What is no change with an edit is handed on as it is, for the kernel
- * to judge.
- */
+// Resolve the edit once. Only the definition running the final handler
+// knows which fields are local to the state the move leaves.
 const settleNext = (
   gave: unknown,
   data: Data,
-  root: Def,
   scopeKey: object,
   editing?: Editing | { parent?: object; direct: Composition },
 ) => {
@@ -232,14 +216,12 @@ const settleNext = (
       scopeKey,
       composition?.direct,
     )
-  } else if (!draftTable(change.data)) return change
-  const target: unknown = Object.getOwnPropertyDescriptor(change, 'at')?.value
-  change.keep(typeof target === 'string' ? fieldsAlong(root, target) : undefined)
+  }
   return change
 }
 
 type EditScope = { data: Data }
-const answerStep = (fn: unknown, root: Def, field: 'answer' | 'prepared' = 'answer'): unknown => {
+const answerStep = (fn: unknown, field: 'answer' | 'prepared' = 'answer'): unknown => {
   if (typeof fn !== 'function') return fn
   const run = forStep(fn as Fn, field)
   return handler(
@@ -248,22 +230,20 @@ const answerStep = (fn: unknown, root: Def, field: 'answer' | 'prepared' = 'answ
       const data = scope.data
       const gave = (fn as Fn)(value, scope)
       return inspectingResult(() =>
-        composedResult(key, gave, field, (next, parent, direct) =>
-          settleNext(next, data, root, key, { parent, direct }),
-        ),
+        composedResult(key, gave, field, (next, parent, direct) => settleNext(next, data, key, { parent, direct })),
       )
     },
     (value: unknown, scope: EditScope) => {
       const key = compositionKey()!
       const data = scope.data
-      return withEdits(key, run(value, scope), (next, editing) => settleNext(next, data, root, key, editing) as Next)
+      return withEdits(key, run(value, scope), (next, editing) => settleNext(next, data, key, editing))
     },
     field,
   )
 }
 
 /** A handler whose scope is the argument at `at`, whose change may be a draft's edit. */
-const step = (fn: unknown, at: number, root: Def): unknown => {
+const step = (fn: unknown, at: number): unknown => {
   if (typeof fn !== 'function') return fn
   const run = forStep(fn as Fn)
   const invoke = (given: unknown[], direct: boolean) => {
@@ -273,9 +253,9 @@ const step = (fn: unknown, at: number, root: Def): unknown => {
     const gave = (direct ? (fn as Fn) : run)(...given)
     if (typeof gave !== 'object' || gave === null) return gave
     return inspectingResult(() => {
-      if (!direct) return settleNext(gave, data, root, key)
+      if (!direct) return settleNext(gave, data, key)
       const composition: Composition = {}
-      return settleNext(gave, data, root, key, { direct: composition }).plain(key, composition)
+      return settleNext(gave, data, key, { direct: composition }).plain(key, composition)
     })
   }
   return handler(
@@ -712,13 +692,13 @@ const shortHold = (acquire: Fn): Table => ({
   },
 })
 
-/** What the door adds to a state at `path` and the states inside it, under the root `root`. */
-const formsOf = (typed: Table, path: string, root: Def): Table => {
+/** What the door adds to a state at `path` and the states inside it, including their handlers. */
+const formsOf = (typed: Table, path: string): Table => {
   const made: Record<string, unknown> = { ...typed }
   const handlers = (key: string): void => {
     const table = typed[key]
     if (table === null || typeof table !== 'object') return
-    made[key] = Object.fromEntries(Object.entries(table as Table).map(([type, fn]) => [type, step(fn, 1, root)]))
+    made[key] = Object.fromEntries(Object.entries(table as Table).map(([type, fn]) => [type, step(fn, 1)]))
   }
   handlers('on')
   handlers('internal')
@@ -747,22 +727,22 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
       }
       return gave
     }
-    made['setup'] = step(entering, 0, root)
+    made['setup'] = step(entering, 0)
   }
 
   const answers = typed['answers']
   if (answers !== null && typeof answers === 'object') {
     made['answers'] = Object.fromEntries(
       Object.entries(answers as Table).map(([name, entry]) => {
-        if (typeof entry === 'function') return [name, answerStep(entry, root)]
+        if (typeof entry === 'function') return [name, answerStep(entry)]
         if (entry === null || typeof entry !== 'object') return [name, entry]
         const phases = entry as Table
         return [
           name,
           {
             ...phases,
-            ...('prepare' in phases ? { prepare: answerStep(phases['prepare'], root, 'prepared') } : {}),
-            ...('done' in phases ? { done: answerStep(phases['done'], root) } : {}),
+            ...('prepare' in phases ? { prepare: answerStep(phases['prepare'], 'prepared') } : {}),
+            ...('done' in phases ? { done: answerStep(phases['done']) } : {}),
           },
         ]
       }),
@@ -783,7 +763,7 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
   const one = (entry: unknown, steps: Readonly<Record<string, number>>): unknown => {
     if (entry === null || typeof entry !== 'object') return entry
     const own: Record<string, unknown> = { ...(entry as Table) }
-    for (const [key, at] of Object.entries(steps)) if (key in own) own[key] = step(own[key], at, root)
+    for (const [key, at] of Object.entries(steps)) if (key in own) own[key] = step(own[key], at)
     return own
   }
   entries('arms', { expired: 0 })
@@ -799,7 +779,7 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
       Object.entries(states as Table).map(([name, state]) => [
         name,
         state !== null && typeof state === 'object'
-          ? formsOf(state as Table, path === '' ? name : `${path}.${name}`, root)
+          ? formsOf(state as Table, path === '' ? name : `${path}.${name}`)
           : state,
       ]),
     )
@@ -809,10 +789,7 @@ const formsOf = (typed: Table, path: string, root: Def): Table => {
 
 /** A definition with every form the door takes written as the contract's. */
 export const forms = (def: Def): Def => {
-  // Draft filtering may need the declared fields long after a start. Its closure must
-  // never need to enumerate the caller's (possibly revoked) default data again.
-  const declarations = define(def)
-  return formsOf(declarations as Table, '', declarations) as Def
+  return formsOf(define(def) as Table, '') as Def
 }
 
 /**

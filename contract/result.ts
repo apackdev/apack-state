@@ -1,15 +1,6 @@
 // The payload and the change beside it form one plain graph. Save any header
 // read while distinguishing an envelope from ordinary data for that same walk.
-import {
-  answered,
-  prepared,
-  isAnswered,
-  isPrepared,
-  isBuiltRefusal,
-  markedRefusal,
-  type Next,
-  Refusal,
-} from './index.ts'
+import { answered, prepared, isAnswered, isPrepared, markedRefusal, type Def, type Next, Refusal } from './index.ts'
 import { captureField, captureMirrors, mirrors } from './mirrors.ts'
 import {
   draftsOf,
@@ -18,6 +9,7 @@ import {
   refuseChange,
   rememberOriginal,
   runEdit,
+  selectMove,
   unpack,
   type Change,
   type Composition,
@@ -37,7 +29,7 @@ import {
 
 // Keep the change normalizer on this invocation, never on returned data.
 export type Editing = (run: () => unknown) => unknown
-type Settle = (next: unknown, editing: Editing) => Next
+type Settle = (next: unknown, editing: Editing) => Change
 interface Pending {
   // Only for a helper rebuilt by direct composition in this invocation.
   controls?: WeakMap<object, { value: object; control: object }>
@@ -137,7 +129,6 @@ function readResult(
     (change?.envelope.source === value ? change.envelope : change?.envelope.inherited?.get(value))
   if (previous?.unreadable) throw invalid(field, [], previous.unreadable)
   if (history?.has(value)) return parent || Array.isArray(value) ? { value } : (control(value, field) ?? { value })
-  if (isBuiltRefusal(value)) return { value, refusal: value }
   if (!parent && isAnswered(value)) return { value, control: value }
   if (!parent && isPrepared(value)) return field === 'prepared' ? { value, control: value } : { value }
   let proto: object | null
@@ -198,13 +189,11 @@ export function composedResult(
     const completed = copy(payload)
     const drafts = draftsOf(key)
     const header = drafts?.header?.(payload)
-    if (header?.unreadable) return completed
-    const refusal = isBuiltRefusal(payload)
-      ? payload
-      : header && markedRefusal(header, original?.envelope, control, drafts)
-    if (header?.inherited) rememberOriginal(key, header)
+    if (!header || header.unreadable) return completed
+    const refusal = markedRefusal(header, original?.envelope, control, drafts)
+    if (header.inherited) rememberOriginal(key, header)
     if (!refusal || refusal === 'cycle') return completed
-    return refusalCopy(refusal, header, copy)
+    return refusalCopy(header, copy)
   }
   const copy = isAnswered(value) ? answered(finish(value.answer), next) : prepared(finish(value.input), next)
   // The helper is fresh, but its payload and change still descend from
@@ -222,15 +211,33 @@ export function composedResult(
 
 export type FinishResult = (run: () => unknown, field: 'answer' | 'prepared') => Result
 
-// A fresh wrapper can carry fields observed by an earlier edit. Keep the
-// inspection on a unique throw, never on an exception the caller can reuse.
+function refusalCopy(header: Header, copyData: (value: unknown) => unknown): Refusal {
+  const copy = new Refusal('', '')
+  for (const name of ['kind', 'message', 'data']) {
+    const field = headerField(header, name)
+    if (!field) Reflect.deleteProperty(copy, name)
+    else if (name === 'data' && 'value' in field)
+      Object.defineProperty(copy, name, { ...field, value: copyData(field.value) })
+    else Object.defineProperty(copy, name, field)
+  }
+  return copy
+}
+
+// A returned refusal has already been inspected. A thrown error can carry
+// fields observed by a draft. Preserve either set of observations on a
+// unique throw, never on an exception the caller can reuse.
 const rollingBack = new WeakMap<object, { error: object; adapter: Handover }>()
+export function rollback(error: object, adapter?: Handover): object {
+  if (!adapter) return error
+  const thrown = {}
+  rollingBack.set(thrown, { error, adapter })
+  return thrown
+}
+
 function rollbackThrown(key: object, error: unknown): unknown {
   const drafts = draftsOf(key)
   if (!drafts || typeof error !== 'object' || error === null) return error
-  const thrown = {}
-  rollingBack.set(thrown, { error, adapter: new Handover(undefined, undefined, drafts) })
-  return thrown
+  return rollback(error, new Handover(undefined, undefined, drafts))
 }
 
 // Keep the observation token inside the kernel. The store's transaction
@@ -253,10 +260,16 @@ function invoke(key: object, call: Pending, run: () => unknown): unknown {
   return raw
 }
 
-export function resultOf(history: History, key: object, run: () => unknown, field: 'answer' | 'prepared'): Result {
+export function resultOf(
+  history: History,
+  key: object,
+  run: () => unknown,
+  field: 'answer' | 'prepared',
+  root: Def,
+): Result {
   const call: Pending = {}
   const raw = invoke(key, call, run)
-  return inspectingResult(() => settleResult(history, key, raw, field, call))
+  return inspectingResult(() => settleResult(history, key, raw, field, call, root))
 }
 
 function settleResult(
@@ -265,6 +278,7 @@ function settleResult(
   raw: unknown,
   field: 'answer' | 'prepared',
   call: Pending,
+  root: Def,
 ): Result {
   const observed = typeof raw === 'object' && raw !== null ? call.controls?.get(raw) : undefined
   const result: Result =
@@ -276,35 +290,14 @@ function settleResult(
   // by the plain walk, never executed as a change.
   if ((isAnswered(value) || (field === 'prepared' && isPrepared(value))) && value.next !== undefined) {
     const change = finalChange(key, value.next, !!call.settle, result.control)
-    if (call.settle) {
-      const next = call.settle(change, (edit) => invoke(key, call, () => runEdit(key, edit)))
-      result.change = unpack(next)
-    } else result.change = unpack(change)
+    const next = call.settle ? call.settle(change, (edit) => invoke(key, call, () => runEdit(key, edit))) : change
+    result.change = unpack(selectMove(key, next, root, !!call.settle))
   }
   // The last edit can itself compose a handler. Hand over its observations
   // after settlement, even if all that survives is the answer payload.
   const drafts = draftsOf(key)
   if (drafts) result.adapter = new Handover(result.adapter?.result, undefined, drafts)
   return result
-}
-
-export function rollback(refusal: Refusal, adapter?: Handover): Refusal {
-  if (isBuiltRefusal(refusal) && !adapter?.drafts) return refusal
-  const copy = refusalCopy(refusal, adapter?.header(refusal))
-  if (adapter) rollingBack.set(copy, { error: copy, adapter })
-  return copy
-}
-
-function refusalCopy(refusal: Refusal, header?: Header, copyData?: (value: unknown) => unknown): Refusal {
-  const copy = new Refusal('', '')
-  for (const name of ['kind', 'message', 'data']) {
-    const field = header ? headerField(header, name) : Object.getOwnPropertyDescriptor(refusal, name)
-    if (!field) Reflect.deleteProperty(copy, name)
-    else if (name === 'data' && copyData && 'value' in field)
-      Object.defineProperty(copy, name, { ...field, value: copyData(field.value) })
-    else Object.defineProperty(copy, name, field)
-  }
-  return copy
 }
 
 export interface CaughtRefusal {
@@ -322,7 +315,6 @@ export function caught(thrown: unknown): { error: unknown; declared?: CaughtRefu
   const adapter = saved?.adapter
   const previous = adapter?.header(error)
   if (previous?.unreadable) return { error: invalid('refusal', [], previous.unreadable) }
-  if (isBuiltRefusal(error)) return { error, declared: { refusal: error, adapter } }
   try {
     const header: Header = previous ?? { source: error, proto: Object.getPrototypeOf(error), enumeration: undefined }
     const refusal = markedRefusal(header, undefined, undefined, adapter?.drafts)

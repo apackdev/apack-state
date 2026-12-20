@@ -1,3 +1,4 @@
+import type { Def } from './index.ts'
 import { captureField, captureMirrors, mirrorRaw, mirrors, resumeMirrors } from './mirrors.ts'
 import {
   CaptureError,
@@ -142,12 +143,16 @@ class Drafts implements Adapter {
   // Keep only the original sources. Public copies can be freely changed.
   originals?: WeakMap<object, Header>
   // A null entry identifies a public node that may still be edited.
-  changes?: WeakMap<object, { change: Change; draft: boolean } | null> | undefined
+  changes?: WeakMap<object, { change: Change; draft: boolean; local?: ReadonlyMap<object, unknown> } | null> | undefined
+  // A raw wrapper can forward a typed patch but cannot infer its destination
+  // fields. Only fields already present in that patch can be discarded.
+  moves?: WeakMap<object, { at: string; fields: Set<string> }>
   header(source: object): Header | undefined {
     return this.originals?.get(source)
   }
   resolve(value: object): object {
-    return this.targets.get(value)?.value ?? value
+    const target = this.targets.get(value)
+    return target?.completed ?? target?.value ?? value
   }
   untracked<T>(run: () => T): T {
     return run()
@@ -303,7 +308,13 @@ function editable(key: object, group: Drafts, { local, owned }: NonNullable<Comp
     // kernel. A frozen row still keeps the identity of its actual owner.
     keep: (source) =>
       !!owned?.(source) || mirrorRaw.has(source) || outer(source) || copies.has(source) || !!ownerOf(source),
-    resolve: (value) => (outer(value) ? (group.targets.get(value)?.completed ?? value) : group.resolve(value)),
+    resolve: (value) => {
+      const target = group.targets.get(value)
+      if (!target) return value
+      // A payload and its patch both enter through the same private graph.
+      // A saved reference from a previous call follows the public row.
+      return local.has(value) ? target.value : (target.completed ?? value)
+    },
     untracked: (read) => read(),
   }
   // Older callers of the shared change class enter this copy with a live scope.
@@ -412,19 +423,25 @@ class Inspected {
       else Object.defineProperty(out, 'data', { ...data, configurable: true })
     }
     if (key) {
-      const changes = (drafts.get(key)!.changes ??= new WeakMap())
+      const group = drafts.get(key)!
+      const changes = (group.changes ??= new WeakMap())
+      if (direct.draft && typeof at?.value === 'string' && draftTable(data?.value)) {
+        const fields = new Set(Object.keys(data.value))
+        ;(group.moves ??= new WeakMap()).set(data.value, { at: at.value, fields })
+      }
       changes.set(out, null)
       // A spread can lose the helper while keeping the original change.
       // Never associate its caller's edits with that original identity.
       if (!changes.has(this.#header.source)) {
-        const draft = direct.draft !== undefined
-        changes.set(this.#header.source, { change: this, draft })
+        changes.set(
+          this.#header.source,
+          direct.draft ? { change: this, draft: true, local: direct.draft.local } : { change: this, draft: false },
+        )
       }
     }
     return out
   }
-  // The last typed wrapper decides which fields survive. Until the kernel
-  // takes the change, a caller may still spread it or select another target.
+  // Only the final destination can decide which fields survive.
   keep(fields: ReadonlySet<string> | undefined): void {
     this.#kept = fields
   }
@@ -484,6 +501,17 @@ export function endComposition(key: object): void {
   }
 }
 
+/** The fields the states on `path` declare, read from the definition at `root`. */
+const fieldsAlong = (root: Def, path: string): Set<string> => {
+  const fields = new Set<string>(Object.keys(root.data ?? {}))
+  let at: Def | undefined = root
+  for (const name of path === '' ? [] : path.split('.')) {
+    at = at?.states?.[name]
+    for (const field of Object.keys(at?.data ?? {})) fields.add(field)
+  }
+  return fields
+}
+
 // Only the final return may reuse a completed edit. Direct calls still
 // produce independent copies, and raw handlers cannot return a draft.
 export function finalChange(key: object, value: unknown, typed: boolean, parent?: object): Change {
@@ -492,14 +520,37 @@ export function finalChange(key: object, value: unknown, typed: boolean, parent?
   if (!entry) return inspect(value, parent, group)
   if (value === parent) throw invalid('next', [], 'holds itself, so it is not plain data')
   if (!typed && entry.draft) throw invalid('data', [], 'is not plain data (function)')
+  // Returning the original explicitly discards the public edits to this
+  // draft. Saved references from other completed calls still follow theirs.
+  if (entry.local) complete(group!, entry.local)
   return entry.change
 }
 
-// A raw event can spread a typed edit into a new data table. Hand over
-// that invocation's draft aliases without granting permission to run edits.
-export function composedChange<T>(key: object, next: T): T {
-  if (typeof next !== 'object' || !next || Change.known(next) || !drafts.has(key)) return next
-  return inspectingResult(() => finalChange(key, next, false)) as T
+// Use the active definition for both installed and forwarded moves. A
+// direct call can come from a definition with a different set of fields.
+export function selectMove(key: object, change: Change, root: Def, typed: boolean): Change {
+  if (!draftTable(change.data)) return change
+  const at: unknown = Object.getOwnPropertyDescriptor(change, 'at')?.value
+  if (typeof at !== 'string') return change
+  if (typed) change.keep(fieldsAlong(root, at))
+  else {
+    // In a raw handler only the original patch can drop fields. A spread
+    // of its data and any newly added keys are explicit updates.
+    const move = drafts.get(key)?.moves?.get(change.data)
+    if (move?.at === at) {
+      const kept = fieldsAlong(root, at)
+      for (const field of Object.keys(change.data)) if (!move.fields.has(field)) kept.add(field)
+      change.keep(kept)
+    }
+  }
+  return change
+}
+
+export function composedChange<T>(key: object, next: T, root: Def): T {
+  if (typeof next !== 'object' || !next) return next
+  if (Change.known(next)) return selectMove(key, next, root, true) as T
+  if (!drafts.has(key)) return next
+  return inspectingResult(() => selectMove(key, finalChange(key, next, false), root, false)) as T
 }
 
 export function unpack(raw: unknown): Change {

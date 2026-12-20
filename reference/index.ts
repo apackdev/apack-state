@@ -1798,9 +1798,9 @@ function within<T>(
   const invocation = scope.raise
   beginComposition(invocation)
   try {
-    const made = body(scope, answering, (run, field) => resultOf(w.history, invocation, run, field))
+    const made = body(scope, answering, (run, field) => resultOf(w.history, invocation, run, field, r.def))
     if (broke !== undefined) throw broke.error
-    return purpose.asked ? made : composedChange(invocation, made)
+    return purpose.asked ? made : composedChange(invocation, made, r.def)
   } finally {
     endComposition(invocation)
   }
