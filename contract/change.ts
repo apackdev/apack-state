@@ -61,7 +61,7 @@ export function beginComposition(key: object): void {
   calls.push(key)
 }
 export function compositionKey(): object | undefined {
-  return calls[calls.length - 1]
+  return calls.length === 0 ? undefined : calls[calls.length - 1]
 }
 
 // Older doors and kernels share this inspection signal. They can still

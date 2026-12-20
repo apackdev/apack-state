@@ -503,3 +503,26 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.equal(cancelled, 0)
   })
 }
+
+test('a read outside a handler ignores inherited properties beyond the invocation stack', (t) => {
+  const sys = system({ clock: manualClock() })
+  t.after(() => sys.close())
+  const h = sys.start('doc', state()({ data: { n: 1 } }))
+  const old = Object.getOwnPropertyDescriptor(Array.prototype, '-1')
+  let touches = 0
+  let value
+  try {
+    Object.defineProperty(Array.prototype, '-1', {
+      configurable: true,
+      get() {
+        touches++
+        return undefined
+      },
+    })
+    value = sys.read(h)
+  } finally {
+    if (old) Object.defineProperty(Array.prototype, '-1', old)
+    else Reflect.deleteProperty(Array.prototype, '-1')
+  }
+  assert.deepEqual([value.data.n, touches], [1, 0])
+})
