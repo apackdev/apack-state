@@ -12,6 +12,7 @@ import {
   rememberEdit,
   type EditReader,
   type EditNode,
+  type Fields,
   type Adapter,
   type Captured,
   type Header,
@@ -186,6 +187,7 @@ interface CompletedChange {
 
 // Most directly composed drafts change one field and never move.
 type DraftFields = string | ReadonlySet<string>
+type DraftMove = { at: string | WeakSet<() => unknown>; fields: DraftFields }
 
 class Drafts implements Adapter {
   readonly targets = new WeakMap<object, Target>()
@@ -212,10 +214,10 @@ class Drafts implements Adapter {
   }
   // A null entry identifies a public node that may still be edited.
   changes?: WeakMap<object, CompletedChange | null> | undefined
-  // Field names follow the editable table, even if a later handler supplies
-  // the destination. Raw forwarding is limited to the original move and call.
+  // Raw handlers may forward the original move. A typed handler can also
+  // choose a new destination or supply one for a patch that had none.
   originalFields?: WeakMap<object, DraftFields>
-  moves?: WeakMap<object, { at: string; fields: Set<string> }>
+  moves?: WeakMap<object, DraftMove>
   header(source: object): Header | undefined {
     const edge = this.resumed?.get(source)
     if (edge) return edge
@@ -246,9 +248,13 @@ class Drafts implements Adapter {
 const DRAFTS = Symbol.for('@apackdev/state/drafts/v6')
 const shared = globalThis as { [DRAFTS]?: WeakMap<object, Drafts> }
 const drafts = (shared[DRAFTS] ??= new WeakMap<object, Drafts>())
-// A retained public table keeps only the names its draft produced. Keeping
-// the private patch instead would retain the invocation's draft graph.
-const finished = Object.assign(new Drafts(), { originalFields: new WeakMap<object, DraftFields>() })
+// A saved table must still identify its own move after its handler returns.
+// Keep names and a path or weak getter identity, never the private draft,
+// the definition, or the scope captured by a destination getter.
+const finished = Object.assign(new Drafts(), {
+  originalFields: new WeakMap<object, DraftFields>(),
+  moves: new WeakMap<object, DraftMove>(),
+})
 
 // The door constructs both private patches and the editable tables it
 // returns. Attach their group directly without any public keys. As with
@@ -611,11 +617,10 @@ class Inspected {
         const table = data.value as object
         new DraftPatch(table, finished)
         const names = Object.keys(table)
-        if (typeof at?.value === 'string') {
-          const fields = new Set(names)
-          ;(group.moves ??= new WeakMap()).set(table, { at: at.value, fields })
-          finished.originalFields.set(table, fields)
-        } else finished.originalFields.set(table, names.length === 1 ? names[0]! : new Set(names))
+        const fields = names.length === 1 ? names[0]! : new Set(names)
+        if (at?.get) finished.moves.set(table, { at: new WeakSet([at.get]), fields })
+        else if (typeof at?.value === 'string') finished.moves.set(table, { at: at.value, fields })
+        else finished.originalFields.set(table, fields)
       }
       if (!at && data.enumerable && data.writable) out = { data: data.value as unknown }
       else Object.defineProperty(out, 'data', { ...data, configurable: true })
@@ -732,31 +737,57 @@ export function finalChange(
   return entry.change
 }
 
-// Use the active definition for both installed and forwarded moves. A
-// direct call can come from a definition with a different set of fields.
-export function selectMove(key: object, change: Change, root: Def, typed: boolean): Change {
-  if (!draftTable(change.data)) return change
-  const at: unknown = Object.getOwnPropertyDescriptor(change, 'at')?.value
-  if (typeof at !== 'string') return change
-  const move = drafts.get(key)?.moves?.get(change.data)
-  if (!typed && move?.at !== at) return change
+// A caller's additions are explicit updates. The kernel must validate
+// them even when the move leaves a state declaring the same name.
+function keepFields(root: Def, at: string, data: object, original: DraftFields | undefined): Set<string> {
   const kept = fieldsAlong(root, at)
-  // A caller's additions are explicit updates. Pass them to the kernel for
-  // validation even when the move leaves a state declaring the same name.
-  const original = move?.fields ?? DraftPatch.of(change.data)?.originalFields?.get(change.data)
   if (original !== undefined) {
-    for (const field of Object.keys(change.data)) {
+    for (const field of Object.keys(data)) {
       if (typeof original === 'string' ? original !== field : !original.has(field)) kept.add(field)
     }
   }
-  change.keep(kept)
+  return kept
+}
+
+// Only the selected change needs its running definition, and only until
+// capture. A getter can still cancel a move or edit its source.
+const computed = new WeakMap<Change, { root: Def; original: DraftFields | undefined }>()
+
+export function selectMove(key: object, change: Change, root: Def, typed: boolean): Change {
+  if (!draftTable(change.data)) return change
+  const at = Object.getOwnPropertyDescriptor(change, 'at')
+  if (!at || (!at.get && typeof at.value !== 'string')) return change
+  const patch = DraftPatch.of(change.data)!
+  // An earlier compatible installation recorded the move on the call.
+  const move = patch.moves?.get(change.data) ?? drafts.get(key)?.moves?.get(change.data)
+  const original = move?.fields ?? patch.originalFields?.get(change.data)
+  if (at.get) {
+    if (typed || (move && typeof move.at !== 'string' && move.at.has(at.get))) {
+      computed.set(change, { root, original })
+    }
+  } else if (typed || move?.at === at.value) {
+    change.keep(keepFields(root, at.value as string, change.data, original))
+  }
   return change
+}
+
+// Both kernels read the destination once, after capturing the entire graph.
+// Filter only the assignments. An answer or prepared input can be the very
+// same table and must keep all its fields and shared children.
+export function assignments(change: Change, at: unknown, data: Fields): Fields {
+  if (typeof at !== 'string') return data
+  const plan = computed.get(change)
+  if (!plan) return data
+  const kept = keepFields(plan.root, at, data, plan.original)
+  const selected: Fields = Object.create(null)
+  for (const key of Object.keys(data)) if (kept.has(key)) selected[key] = data[key]
+  return selected
 }
 
 export function composedChange<T>(key: object, next: T, root: Def): T {
   if (typeof next !== 'object' || !next) return next
   if (Change.known(next)) return selectMove(key, next, root, true) as T
-  if (!drafts.has(key)) return next
+  // A raw handler may return a patch from an earlier or standalone call.
   return inspectingResult(() => selectMove(key, finalChange(key, next, false), root, false)) as T
 }
 
@@ -840,9 +871,16 @@ function readChange(next: object, parent?: object, group?: Drafts, fresh = false
   if ((data && !('value' in data)) || (at && !('value' in at) && !at.get)) throw new CaptureError(badChange)
   // A spread can force the destination inside another handler. Guard it
   // here even when an older installation supplied the shared Change class.
-  if (at?.get) {
-    const get = at.get
-    at = { ...at, get: () => inspectingResult(() => Reflect.apply(get, next, [])) }
+  const get = at?.get
+  if (get) at = { ...at, get: () => inspectingResult(() => Reflect.apply(get, next, [])) }
+  const change = new Change(header, at, data?.value, data?.enumerable, group)
+  // Wrapping the original getter to close its scope preserves forwarding
+  // rights. A replacement getter supplied by a raw caller does not.
+  if (get && draftTable(change.data)) {
+    const original = DraftPatch.of(change.data)?.moves?.get(change.data)?.at
+    if (original && typeof original !== 'string' && original.has(get)) {
+      original.add(Object.getOwnPropertyDescriptor(change, 'at')!.get!)
+    }
   }
-  return new Change(header, at, data?.value, data?.enumerable, group)
+  return change
 }

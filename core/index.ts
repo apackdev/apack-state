@@ -80,6 +80,7 @@ import {
   type FinishResult,
 } from '../contract/result.ts'
 import {
+  assignments,
   beginComposition,
   captureEmission,
   composedChange,
@@ -1226,16 +1227,17 @@ interface Taken {
   readonly give: Fields
 }
 
-const readChange = (at: unknown, data: Checked): Taken => {
+const readChange = (change: Envelope, data: Checked): Taken => {
+  const at = change.at
   if (data !== undefined && !table(data)) throw new Refused('the data of a change is its fields')
-  return { at, give: data === undefined ? DECLARED_NO_ARGS : (data as Fields) }
+  return { at, give: data === undefined ? DECLARED_NO_ARGS : assignments(change, at, data as Fields) }
 }
 
 const changeOf = (w: Working, next: Next | void): Taken | undefined => {
   if (next === undefined) return undefined
   const change = unpack(next)
   const data = w.history.take(change.data, 'data', change.access())
-  return readChange(change.at, data)
+  return readChange(change, data)
 }
 
 /** Makes the change a handler returned, or throws `Refused` having made none of it. */
@@ -2010,7 +2012,7 @@ const beside = (
     change.access(adapter),
     parent,
   )
-  return { value: pair[name], change: readChange(change.at, pair.data) }
+  return { value: pair[name], change: readChange(change, pair.data) }
 }
 
 // The exception itself is a control object. A user can still have replaced any of its fields.

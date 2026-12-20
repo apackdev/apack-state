@@ -810,7 +810,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   This also applies if the acquisition completes during shutdown or after close.
   Table builders run before this handover. A computed destination (`get at()`) is executable too. It
   runs once after the handler scope closes and the change data has been captured. A getter on `data`
-  or inside it is refused without being called.
+  or inside it is refused without being called. With a literal destination the kernel can skip draft
+  fields the move discards. With a computed destination every changed field must pass capture first,
+  since the getter can return `undefined` and keep the current state. A failed capture skips the getter.
+  The destination filters only the fields applied to state. An answer or prepared input sharing the
+  draft table keeps its full snapshot, even if the getter edits the original table.
 - **Compare snapshots with snapshots.** After `ADD(x)` the item in state is distinct from the outside `x`.
   Compare a value read back from the state or use a domain identifier. A weak table keyed by `x` misses
   when queried with its snapshot. Two distinct equal sources remain distinct. An owned value sent back
@@ -942,16 +946,17 @@ Settled in it, each a claim in [claims.md](claims.md):
   Only the change's own enumerable fields spread. An absent field leaves
   an earlier field alone, while an explicit `undefined` replaces it. The outer answer, `prepare`
   or `done` decides which draft fields survive a move. The same applies when a handler spreads
-  another handler's change and changes the destination. A raw handler that forwards a typed patch
-  to its original destination still drops the fields the move leaves behind. The running
-  definition decides which fields survive, even if the inner handler declares fewer. Only fields the
-  draft produced can be dropped. If the caller adds `next.data.count`, the destination must declare
-  `count` or the change fails before any prepared work starts. This holds even when a later handler
+  another handler's change and changes the destination. A raw handler can forward a typed patch
+  immediately or save it for a later call. It drops departing fields only with the original path or
+  the original destination getter. Spreading a computed change evaluates the getter and replaces it
+  with a path. A raw caller can preserve the getter by returning the change unchanged or copying its
+  descriptors. The running definition decides which fields survive, even if the inner handler declares
+  fewer. Only fields the draft produced can be dropped. If the caller adds `next.data.count`, the destination
+  must declare `count` or the change fails before any prepared work starts. This holds even when a later handler
   chooses the destination or returns a saved patch. Cancelling the move keeps the local edits.
-  Spreading the fields of `data` itself
-  creates an explicit update, so each field must be valid. Merging several edits from one invocation
-  preserves references to their edited rows, even inside another object. Ordinary kernel execution
-  skips fields discarded by a move without inspecting their values.
+  Spreading the fields of `data` itself creates an explicit update, so each field must be valid.
+  Merging several edits from one invocation preserves references to their edited rows, even inside
+  another object.
 - **Every successful capture counts.** A handler filtering by `!==` in `REMOVE(x)` removes an unchanged
   item added by `ADD(x)`. Edit `x`, send `INSPECT(x)`, then restore it before `REMOVE(x)` and the item stays,
   even when `INSPECT` stored nothing. If only another system saw the edit, removal succeeds. A refusal

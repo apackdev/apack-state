@@ -131,7 +131,7 @@ See [progress](../../../checks/package/progress-order.test.mjs),
 
 ## An editable result is another boundary
 
-An ordinary handler can leave a field closed when a move discards it. A caller invoking a handler
+With a literal destination, capture can skip a discarded draft field. A caller invoking a handler
 directly can read, edit, forward or discard its result. The draft runs once. The caller receives finished
 data, which may require inspecting a newly assigned container even if the caller later discards it.
 Both kernels keep independent traversals. The [editable builder](../../../contract/change.ts) shares
@@ -145,6 +145,17 @@ field observations with them so prototypes, descriptors, aliases and refusal ord
 | Discards the helper, edits the source and returns the source independently | Read it again, including any newly installed getter. A cache keyed only by source or invocation would give stale data. |
 | Forwards the same payload and patch through another handler | Keep their observations together. An unreadable retained field still fails at its own path. Replacing it permits repair. |
 | Returns an editable copy after installing a getter, cycle or `Map` | Validate the graph actually returned. Refuse before committing the change or launching work. A repair before return can succeed. |
+
+A [saved move](../../../checks/package/draft-saved-move.test.mjs) can outlive the handler that made it.
+The table keeps its field names and original destination. Getter identity is weak so keeping just the
+table cannot retain the handler scope. A raw caller can forward that move. A typed caller can also
+choose a new destination. Both must validate fields added by the caller.
+
+A [computed destination](../../../checks/package/draft-destination.test.mjs) can cancel a move or
+mutate the data. Reading it early would let that mutation change the snapshot. Capture all changed
+fields first, read the getter once, then select the assignments from the captured values. An invalid
+field therefore fails before the getter runs, even if the move would have dropped it. Filtering the
+assignments separately preserves an answer that shares the table.
 
 Control meaning depends on position. A spread `answered` can still answer. Only `prepare` consumes
 `prepared` as a control. Nested payloads remain data. A declared refusal can carry the finished state of a
