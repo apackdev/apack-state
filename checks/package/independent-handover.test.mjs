@@ -14,6 +14,137 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       t.after(() => sys.close())
       await run(sys, defects)
     })
+  for (const kind of ['plain', 'draft'])
+    for (const choose of ['first', 'second'])
+      check('two original helpers with one change / ' + kind + ' / ' + choose, async (sys, defects) => {
+        const data = { n: 0 }
+        let runs = 0
+        const next =
+          kind === 'plain'
+            ? { data: { n: 1 } }
+            : {
+                data(d) {
+                  d.n = ++runs
+                },
+              }
+        const helpers = { first: answered('first', next), second: answered('second', next) }
+        const inner = state()({ data, answers: { GO: ({ which }) => helpers[which] } })
+        const h = sys.start(
+          's',
+          state()({
+            data,
+            answers: {
+              GO(_, s) {
+                const first = inner.answers.GO({ which: 'first' }, s)
+                if (kind === 'plain') next.data = { n: 2 }
+                const second = inner.answers.GO({ which: 'second' }, s)
+                assert.deepEqual([first.next.data.n, second.next.data.n], [1, 2])
+                return helpers[choose]
+              },
+            },
+          }),
+        )
+        const reply = await sys.ask(h, 'GO')
+        assert.deepEqual(
+          [reply.value, sys.read(h).data.n, runs, defects],
+          [choose, choose === 'first' ? 1 : 2, kind === 'draft' ? 2 : 0, []],
+        )
+      })
+
+  for (const via of ['event', 'answer'])
+    check('a replacement payload reads the original change independently / ' + via, async (sys, defects) => {
+      const data = { n: 0 },
+        item = { data: { n: 1 } }
+      const inner = state()({ data, on: { GO: () => item }, answers: { GO: () => answered(1, item) } })
+      const h = sys.start(
+        's',
+        state()({
+          data,
+          answers: {
+            GO(_, s) {
+              const copy = via === 'event' ? inner.on.GO({}, s) : inner.answers.GO({}, s).next
+              item.data = { n: 2 }
+              return answered({ item }, copy)
+            },
+          },
+        }),
+      )
+      const reply = await sys.ask(h, 'GO')
+      assert.deepEqual([reply.value?.item.data.n, sys.read(h).data.n, defects], [2, 1, []])
+    })
+
+  for (const via of ['answer', 'change', 'prototype'])
+    check('a result header cannot override a retained failed edge / ' + via, async (sys, defects) => {
+      let reads = 0
+      const item = new Proxy(
+        { data: { n: 1 } },
+        {
+          ownKeys(target) {
+            if (++reads === 1) throw Error('failed')
+            return Reflect.ownKeys(target)
+          },
+        },
+      )
+      const data = { n: 0, row: null }
+      const inner = state()({
+        data,
+        on: {
+          GO: () => ({
+            data(d) {
+              d.row = item
+            },
+          }),
+        },
+      })
+      const h = sys.start(
+        's',
+        state()({
+          data,
+          answers: {
+            GO(_, s) {
+              const change = inner.on.GO({}, s)
+              if (via === 'answer') return answered(item, change)
+              return answered(change.data, via === 'change' ? item : Object.create(item))
+            },
+          },
+        }),
+      )
+      const reply = await sys.ask(h, 'GO')
+      assert.deepEqual([reply.failure?.kind, sys.read(h).data, defects.length], ['failed', data, 1])
+      assert.match(defects[0], via === 'answer' ? /data.row/ : /answer.row/)
+    })
+  for (const phase of ['answer', 'prepare'])
+    for (const via of ['copy', 'original', 'spread'])
+      check('a forwarded helper keeps its inherited controls / ' + phase + ' / ' + via, async (sys, defects) => {
+        let reads = 0
+        const proto = new Proxy(
+          { data: { n: 0 } },
+          {
+            getOwnPropertyDescriptor(t, k) {
+              const d = Reflect.getOwnPropertyDescriptor(t, k)
+              if (k === 'data') d.value = { n: ++reads }
+              return d
+            },
+          },
+        )
+        const data = { n: 0 }
+        const helper = (phase === 'answer' ? answered : prepared)(proto, Object.create(proto))
+        const inner = state()({
+          data,
+          answers: { GO: phase === 'answer' ? () => helper : { prepare: () => helper, work: (x) => x } },
+        })
+        const go = (x, s) => {
+          const copy = phase === 'answer' ? inner.answers.GO(x, s) : inner.answers.GO.prepare(x, s)
+          return via === 'original' ? helper : via === 'spread' ? { ...copy } : copy
+        }
+        const h = sys.start(
+          's',
+          state()({ data, answers: { GO: phase === 'answer' ? go : { prepare: go, work: (x) => x } } }),
+        )
+        const reply = await sys.ask(h, 'GO')
+        assert.deepEqual([reply.value?.data.n, sys.read(h).data.n, reads, defects], [1, 1, 1, []])
+      })
+
   for (const cycle of [false, true])
     check('a new helper keeps no discarded control, initial cycle=' + cycle, async (sys, defects) => {
       const payload = { n: 1 }

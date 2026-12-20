@@ -803,7 +803,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   gets a fresh reading. Suppose a direct edit copies a local row at 1. Discard that result, set
   the source to 2 and return the source. The answer is 2. A new getter instead fails the answer
   without running the getter. Calling the same handler explicitly a second time also sees the edit.
-  Returning its original helper finishes the most recent call without running its draft again.
+  Returning an original helper finishes that helper’s most recent call without running its draft
+  again. Two helpers can use the same change and still keep the results of their own calls.
   An answer beside a continued change still reads its own new data. A discarded change or
   its prototype returned alone as answer data or work input gets a fresh reading too.
   In `answered(item, item)`, the answer and change share one reading. Returning just the
@@ -823,11 +824,13 @@ Settled in it, each a claim in [claims.md](claims.md):
   The host, runtime and work scopes install their methods together, before any argument is
   inspected. Store registration and binding providers cross the same boundary. A store reporting
   durability or loss also runs outside its caller, including the check of `committed()` before
-  publication. A timer leaves the armed table on arrival even when its input must wait.
+  publication. A timer leaves the host’s timer table on arrival even when its input must wait,
+  including when a clock fires before returning its cancellation function.
   A thenable can settle synchronously in a different handler. Resolving, rejecting, following
   another thenable, notifying an immediate listener and draining cleanup on abort all suspend
   that handler. Typed and raw work, acquisition and release share this rule. The host keeps
   each then call in its own promise job. A direct call can follow synchronous links immediately.
+  A thenable that removes its `then` method can resolve to itself as a plain value or handle.
   The tools check uses TypeScript declarations to flag unguarded calls and callbacks at these
   interfaces. Tests exercise synchronous reentry, including calls through dynamic providers.
   Only the currently executing handler or its explicit draft body may use the scope. Check this before

@@ -661,7 +661,12 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       const r = await sys.ask(h, 'GET')
       assert.deepEqual(defects, [])
       assert.equal((r.value.item ?? r.value).data.n, 1)
-      assert.deepEqual([keys, prototypes, fields], kind === 'bare shared' ? [2, 2, 2] : [1, 1, 1])
+      // Returning an event's copied change beside a newly supplied
+      // answer starts an independent reading of the outside item too.
+      assert.deepEqual(
+        [keys, prototypes, fields],
+        kind === 'bare shared' || kind === 'event change' ? [2, 2, 2] : [1, 1, 1],
+      )
     })
 
   check('discarding a rebuilt definition cannot enable a raw edit', async (sys) => {

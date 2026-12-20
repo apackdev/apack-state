@@ -59,6 +59,7 @@ export function plainContainer(source: object, proto: object | null, header?: He
 export interface Adapter {
   resume?(): void
   resumePayload?(control: Header): void
+  readonly resumed?: WeakMap<object, Header>
   header?(value: object): Header | undefined
   keys?(value: object): Enumeration
   resolve(value: object, from?: object, key?: PropertyKey): object
@@ -82,6 +83,10 @@ export class Handover implements Adapter {
     if (this.result?.observed) resumeMirrors(this.result.observed)
   }
   header(value: object): Header | undefined {
+    // A freshly inspected root can also occur at a previously failed edge.
+    // Once the walk reaches that edge, the retained failure takes precedence.
+    const edge = this.drafts?.resumed?.get(value)
+    if (edge) return edge
     if (this.envelope?.source === value) return this.envelope
     if (this.result?.source === value) return this.result
     return this.envelope?.inherited?.get(value) ?? this.result?.inherited?.get(value) ?? this.drafts?.header?.(value)

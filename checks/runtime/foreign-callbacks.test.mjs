@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { createApp, effectScope } from 'vue'
+import { vueBinding } from '../../package/vue.ts'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { state, system } from '../../package/index.ts'
@@ -199,6 +201,96 @@ for (const [name, mk] of Object.entries({ core: runtime(core), reference: runtim
     )
   }
 
+  for (const kind of ['raw', 'typed', 'acquire'])
+    check('a thenable becomes its own value / ' + kind, async (sys, defects) => {
+      let calls = 0
+      const handle = {
+        ready: true,
+        // oxlint-disable-next-line unicorn/no-thenable -- the job completes as an ordinary object
+        then(resolve) {
+          calls++
+          delete this.then
+          resolve(this)
+        },
+      }
+      if (kind === 'acquire') {
+        const releases = []
+        const h = sys.start(
+          'h',
+          state()({
+            holds: (hold) => ({
+              session: hold({
+                acquire: () => handle,
+                release: (value) => {
+                  releases.push(value)
+                },
+              }),
+            }),
+          }),
+        )
+        await sys.settled()
+        await sys.stop(h)
+        assert.equal(releases.length, 1)
+        assert.equal(releases[0], handle)
+      } else {
+        const build = kind === 'raw' ? define : state()
+        const h = sys.start('s', build({ answers: { GET: { work: () => handle } } }))
+        assert.deepEqual(await sys.ask(h, 'GET'), { ok: true, value: { ready: true } })
+      }
+      assert.deepEqual([calls, defects], [1, []])
+    })
+
+  for (const via of ['stand-in', 'decorator'])
+    check('a Vue ' + via + ' cannot use a mounting handler from read or data', async (sys, defects) => {
+      const app = createApp({})
+      const { provide, useState } = vueBinding()
+      const scope = effectScope()
+      const attempts = []
+      const doc = sys.start('doc', state()({ data: { n: 1 } }))
+      let attempt
+      const provider = {
+        ...(via === 'decorator' ? sys : { send: async () => {}, subscribe: () => () => {} }),
+        read() {
+          attempt('read')
+          const value = sys.read(doc)
+          return {
+            ...value,
+            get data() {
+              attempt('get')
+              return value.data
+            },
+          }
+        },
+      }
+      provide(app, provider)
+      try {
+        const h = sys.start(
+          'caller',
+          state()({
+            data: { seen: [] },
+            on: {
+              GO(_, s) {
+                attempt = (label) => {
+                  attempts.push(label)
+                  try {
+                    s.raise({ type: 'HIT', label })
+                  } catch {}
+                }
+                scope.run(() => app.runWithContext(() => useState('doc')))
+                s.raise({ type: 'HIT', label: 'restored' })
+              },
+            },
+            internal: { HIT: ({ label }, { data }) => ({ data: { seen: [...data.seen, label] } }) },
+          }),
+        )
+        await sys.send(h, { type: 'GO' })
+        assert.ok(attempts.includes('read') && attempts.includes('get'))
+        assert.deepEqual([sys.read(h).data.seen, defects], [['restored'], []])
+      } finally {
+        scope.stop()
+      }
+    })
+
   check('isolate options before reading clock or store', async (sys, defects) => {
     const h = sys.start(
       'outer',
@@ -337,6 +429,41 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
 }
 
 for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ' / a zero timer can fire before its clock returns a cancellation', () => {
+    let cancelled = 0
+    const sys = runtime(kernel)({
+      clock: {
+        now: () => 0,
+        after(ms, fire) {
+          assert.equal(ms, 0)
+          fire()
+          return () => {
+            cancelled++
+          }
+        },
+      },
+    })
+    try {
+      const h = sys.start(
+        'timer',
+        state()({
+          initial: 'armed',
+          states: {
+            armed: {
+              entered: ({ arm }) => arm('timer'),
+              arms: { timer: { after: 0, expired: () => ({ at: 'done' }) } },
+            },
+            done: {},
+          },
+        }),
+      )
+      assert.equal(sys.read(h).at, 'done')
+    } finally {
+      sys.close()
+    }
+    assert.equal(cancelled, 0)
+  })
+
   test(name + ' / a timer fired during a handler is retired before that handler disarms it', async (t) => {
     let fire
     let cancelled = 0

@@ -69,10 +69,12 @@ export const adopt = outsideHandler(
       const resolve = outsideHandler((value: unknown): void => {
         if (done) return
         done = true
-        if (seen.has(value)) return onRejected(new TypeError('Chaining cycle detected'))
         const next = inspectThenable(value)
         if (next.kind === 'threw') return onRejected(next.error)
         if (next.kind === 'value') return onFulfilled(next.value)
+        // A task can remove its then method and resolve to its own handle.
+        // Only another callable link can close a cycle.
+        if (seen.has(next.target)) return onRejected(new TypeError('Chaining cycle detected'))
         seen.add(next.target)
         if (later) later(() => adopt(next.target, next.fn, onFulfilled, onRejected, seen, later))
         else if (calling) pending = next

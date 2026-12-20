@@ -1647,17 +1647,19 @@ export const host = outsideHandler((ports: Ports): Host => {
       }
       case 'timer': {
         const timer = output.timer
-        timers.set(
-          timer,
-          // A firing retires its timer immediately, even if the step that
-          // receives it must wait behind an input that disarms it.
-          clock.after(output.after, () =>
-            turn(
-              () => take({ kind: 'expired', timer }),
-              () => timers.delete(timer),
-            ),
+        // A clock can fire a zero timer before returning its cancellation.
+        // Retire it on arrival even when its input has to wait in the queue.
+        let fired = false
+        const cancel = clock.after(output.after, () =>
+          turn(
+            () => take({ kind: 'expired', timer }),
+            () => {
+              fired = true
+              timers.delete(timer)
+            },
           ),
         )
+        if (!fired) timers.set(timer, cancel)
         break
       }
       case 'untimer': {

@@ -311,9 +311,19 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     const chains = Array.from({ length: 12 }, (_, seed) => longChain(kernel, seed))
     for (const limit of [64, 128, 192]) {
       const released = chains.flatMap((chain) => chain.prepare(limit))
-      await turn()
-      gc()
-      for (const ref of released) assert.equal(ref.deref(), undefined, 'released before depth ' + limit)
+      // A collection already in progress can retain the old rows. A successful
+      // deref also pins the row for this turn, so yield before each retry.
+      for (let attempt = 0; attempt < 8; attempt++) {
+        await turn()
+        gc()
+        if (released.every((ref) => ref.deref() === undefined)) break
+      }
+      for (const [i, ref] of released.entries())
+        assert.equal(
+          ref.deref(),
+          undefined,
+          `seed ${Math.floor(i / 2)} ${i % 2 ? 'child' : 'row'} before depth ${limit}`,
+        )
       for (const chain of chains) chain.resume(limit)
     }
   })

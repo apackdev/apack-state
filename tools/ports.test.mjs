@@ -39,6 +39,23 @@ function check(compiler, files) {
     const fn = checker.getResolvedSignature(n)?.getDeclaration()
     return fn && ts.isFunctionDeclaration(fn) && (fn.name?.text === 'outsideHandler' || fn.name?.text === 'entryPoints')
   }
+  // A function returned directly by a protected factory runs after the factory
+  // has restored its caller. It must cross a boundary of its own.
+  const enclosingBoundary = (node) =>
+    ts.findAncestor(node.parent, (n) => {
+      if (!ts.isArrowFunction(n) && !ts.isFunctionExpression(n)) return boundary(n)
+      let parent = n.parent
+      while (
+        ts.isParenthesizedExpression(parent) ||
+        ts.isAsExpression(parent) ||
+        ts.isTypeAssertionExpression(parent) ||
+        ts.isNonNullExpression(parent) ||
+        ts.isSatisfiesExpression(parent) ||
+        ts.isConditionalExpression(parent)
+      )
+        parent = parent.parent
+      return ts.isReturnStatement(parent) || ts.isArrowFunction(parent) ? 'quit' : false
+    })
   // .call and .apply preserve an external receiver (notably the store).
   // Check the external signature and the arguments it actually receives.
   const invocation = (node) => {
@@ -75,6 +92,8 @@ function check(compiler, files) {
     if (ts.isBinaryExpression(arg) && arg.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
       return guarded(arg.left, seen) && guarded(arg.right, seen)
     if (ts.isArrowFunction(arg)) {
+      // Initializers and destructuring can run user code before the body.
+      if (arg.parameters.some((p) => p.initializer || !ts.isIdentifier(p.name))) return false
       // A no-op, or a thunk that directly enters a guarded turn.
       return ts.isBlock(arg.body)
         ? arg.body.statements.length === 0
@@ -97,7 +116,7 @@ function check(compiler, files) {
         const [sig, args] = invocation(node)
         const port = owner(sig)
         if (external.has(port) && !ts.isParameter(sig.getDeclaration().parent)) {
-          if (!ts.findAncestor(node, boundary)) fail(node, port + ' called outside the boundary')
+          if (!enclosingBoundary(node)) fail(node, port + ' called outside the boundary')
           sig.getParameters().forEach((parameter, i) => {
             if (args && !args[i]) return
             const expected = checker.getTypeOfSymbolAtLocation(parameter, node).getNonNullableType()
@@ -121,7 +140,7 @@ const options = {
   module: ts.ModuleKind.NodeNext,
 }
 test('foreign calls, callbacks and exported capabilities cross the handler boundary', () => {
-  const files = ['contract/work.ts', 'host/index.ts', 'runtime/index.ts', 'package/index.ts']
+  const files = ['contract/work.ts', 'host/index.ts', 'runtime/index.ts', 'package/index.ts', 'package/vue.ts']
   assert.deepEqual(check(ts.createProgram(files, options), files), [])
 })
 
@@ -149,7 +168,17 @@ test('detects bare entry points, extracted port methods and escaped callbacks', 
       Reflect.apply(store.step, store, [escaped])
       store.step.apply(store, [escaped])
       now()
+      const safeNow = protect(() => now())
+      after(1, (_time = now()) => {})
+      after(1, (_time = now()) => safeNow())
+      store.step(({ name }) => {})
+      after(1, protect((_time = now()) => {}))
+      return () => now()
     })
+    protect(() => () => now())
+    protect(() => (function () { return now() }))
+    protect(() => protect(() => now()))
+    protect(() => store.watermark ? protect(now) : (() => now()) as typeof now)
   `
       : read(name)
   const problems = check(ts.createProgram([file], options, host), [file])
@@ -161,5 +190,12 @@ test('detects bare entry points, extracted port methods and escaped callbacks', 
     file + ':14 Store.run needs outsideHandler',
     file + ':16 Store.run needs outsideHandler',
     file + ':17 Store.run needs outsideHandler',
+    file + ':20 Clock.run needs outsideHandler',
+    file + ':21 Clock.run needs outsideHandler',
+    file + ':22 Store.run needs outsideHandler',
+    file + ':24 Clock called outside the boundary',
+    file + ':26 Clock called outside the boundary',
+    file + ':27 Clock called outside the boundary',
+    file + ':29 Clock called outside the boundary',
   ])
 })

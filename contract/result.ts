@@ -43,7 +43,10 @@ export type Editing = (run: () => unknown) => unknown
 type Settle = (next: unknown, editing: Editing) => Change
 interface Pending {
   // Only for a helper rebuilt by direct composition in this invocation.
-  controls?: WeakMap<object, { value: object; control: object; fields?: Composition['fields'] }>
+  controls?: WeakMap<
+    object,
+    { value: object; control: object; original?: Composition['original']; fields?: Composition['fields'] }
+  >
   // A spread can retain the change the door made. An external payload
   // can also occur in a new helper and cannot identify a continuation.
   continuations?: WeakMap<
@@ -236,7 +239,8 @@ export function composedResult(
     seen.set(copy, { value: copy, control: payload === control ? copy : control })
     // The latest explicit call owns the original. A copy passed through
     // another direct handler must still be inspected for caller edits.
-    if (tagged.control === control) seen.set(control, { value, control, fields: direct.fields })
+    if (tagged.control === control)
+      seen.set(control, { value, control, original: direct.original, fields: direct.fields })
   }
   return copy
 }
@@ -328,7 +332,7 @@ function settleResult(
   // A preparation returned as the final answer is data. Its next is inspected
   // by the plain walk, never executed as a change.
   if ((isAnswered(value) || (field === 'prepared' && isPrepared(value))) && value.next !== undefined) {
-    const change = finalChange(key, value.next, !!call.settle, result.control)
+    const change = finalChange(key, value.next, !!call.settle, result.control, observed?.original)
     const next = call.settle
       ? call.settle(change, (edit) => {
           return invoke(key, call, () => runEdit(key, edit))

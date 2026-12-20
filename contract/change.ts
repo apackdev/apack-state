@@ -177,6 +177,11 @@ interface Continuation {
   envelope?: Header | undefined
 }
 
+interface CompletedChange {
+  change: Change
+  local?: LocalDrafts
+}
+
 class Drafts implements Adapter {
   readonly targets = new WeakMap<object, Target>()
   completed?: Completed
@@ -201,16 +206,17 @@ class Drafts implements Adapter {
     ;(this.branches ??= new WeakMap()).set(root, fields)
   }
   // A null entry identifies a public node that may still be edited.
-  changes?: WeakMap<object, { change: Change; draft: boolean; local?: LocalDrafts } | null> | undefined
-  envelopes?: WeakMap<object, Header>
+  changes?: WeakMap<object, CompletedChange | null> | undefined
   // A raw wrapper can forward a typed patch but cannot infer its destination
   // fields. Only fields already present in that patch can be discarded.
   moves?: WeakMap<object, { at: string; fields: Set<string> }>
   header(source: object): Header | undefined {
+    const edge = this.resumed?.get(source)
+    if (edge) return edge
     const selected = this.selected
     if (selected?.envelope?.source === source) return selected.envelope
     if (selected?.control?.source === source) return selected.control
-    return this.resumed?.get(source) ?? this.branches?.get(source)?.get(source)
+    return selected?.envelope?.inherited?.get(source) ?? this.branches?.get(source)?.get(source)
   }
   resolve(value: object, from?: object, key?: PropertyKey): object {
     const target = this.targets.get(value)
@@ -304,6 +310,7 @@ export function registerDrafts(data: object, key?: object): WeakMap<object, Targ
 export interface Composition {
   // A private scalar patch the door just made. Never supplied by an application.
   scalar?: object
+  original?: CompletedChange
   draft?: { local: LocalDrafts; owned: ((value: object) => boolean) | undefined }
   copy?: (value: unknown) => unknown
   fields?: Observations
@@ -593,15 +600,12 @@ class Inspected {
         const fields = new Set(Object.keys(data.value))
         ;(group.moves ??= new WeakMap()).set(data.value, { at: at.value, fields })
       }
-      ;(group.envelopes ??= new WeakMap()).set(out, this.#header)
       changes.set(out, null)
       // A spread can lose the helper while keeping the original change.
       // Never associate its caller's edits with that original identity.
       if (changes.get(this.#header.source) !== null) {
-        changes.set(
-          this.#header.source,
-          direct.draft ? { change: this, draft: true, local: direct.draft.local } : { change: this, draft: false },
-        )
+        direct.original = direct.draft ? { change: this, local: direct.draft.local } : { change: this }
+        changes.set(this.#header.source, direct.original)
       }
     }
     return out
@@ -685,18 +689,20 @@ const fieldsAlong = (root: Def, path: string): Set<string> => {
 
 // Only the final return may reuse a completed edit. Direct calls still
 // produce independent copies, and raw handlers cannot return a draft.
-export function finalChange(key: object, value: unknown, typed: boolean, parent?: object): Change {
+export function finalChange(
+  key: object,
+  value: unknown,
+  typed: boolean,
+  parent?: object,
+  original?: CompletedChange,
+): Change {
   const group = drafts.get(key)
-  const entry = typeof value === 'object' && value !== null ? group?.changes?.get(value) : undefined
-  if (!entry) {
-    if (group?.envelopes && !group.selected && typeof value === 'object' && value !== null) {
-      const envelope = group.envelopes.get(value)
-      if (envelope) group.selected = { envelope }
-    }
-    return inspect(value, parent, group)
-  }
+  // Two different helpers can use the same change. A retained helper knows
+  // which call finished its draft. A bare change selects its latest call.
+  const entry = original ?? (typeof value === 'object' && value !== null ? group?.changes?.get(value) : undefined)
+  if (!entry) return inspect(value, parent, group)
   if (value === parent) throw invalid('next', [], 'holds itself, so it is not plain data')
-  if (!typed && entry.draft) throw invalid('data', [], 'is not plain data (function)')
+  if (!typed && entry.local) throw invalid('data', [], 'is not plain data (function)')
   // Returning the original explicitly discards the public edits to this
   // draft. Saved references from other completed calls still follow theirs.
   if (entry.local) complete(group!, entry.local)

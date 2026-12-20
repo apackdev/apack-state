@@ -44,6 +44,8 @@ import {
   type MaybeRefOrGetter,
   type ShallowRef,
 } from 'vue'
+import { outsideHandler } from '../contract/change.ts'
+import { entryPoints } from '../contract/ports.ts'
 import type { AnyEvent, Armed, Pending, Value } from '../contract/index.ts'
 import type { AnyState, Asks, Read, Shape, State } from '../door/index.ts'
 import {
@@ -131,7 +133,7 @@ const asValue = (raw: Partial<Value> | undefined): Value | undefined => {
 
 // A provider owns its projection. The same raw snapshot can have different views in
 // different apps, and a pending route send needs the view of its own committed step.
-const readValue = (system: Binding, ref: string, previous?: Value): Value | undefined => {
+const readValue = outsideHandler((system: Binding, ref: string, previous?: Value): Value | undefined => {
   const { ops, views } = system
   if (!ops) return asValue(system.read({ ref }))
   let snapshot = ops.read(ref)
@@ -155,7 +157,7 @@ const readValue = (system: Binding, ref: string, previous?: Value): Value | unde
     return view
   }
   throw new Error(`A Vue projection keeps changing ${ref} during its first read`)
-}
+})
 
 // An already disposed scope has no live reader to prepare the projection for it.
 const capture = (system: Binding, ref: string) => ({
@@ -793,7 +795,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     childRef: () => string = () => target().ref,
   ): Bound<unknown, AnyEvent> => ({
     state,
-    send: (event) => {
+    send: outsideHandler((event: AnyEvent) => {
       const delivery = takeDelivery(state)
       const { ref, run } = target()
       if (!system.ops) return sendByAddress(system, ref, event as never, eventCapture)
@@ -807,8 +809,8 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
         if (value) delivery.published = { ...receipt, value }
         else delete delivery.published
       })
-    },
-    child: ((name: string, key?: string) => {
+    }),
+    child: outsideHandler((name: string, key?: string) => {
       if (!system.at) throw new Error('Bound.child requires the provided system to implement at(ref)')
       return system.at(address(childRef(), name, key))
     }) as ChildOf<Shape>,
@@ -870,7 +872,7 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     // on re-entrant redirects). `Bound.send` peeks `resolved.value` without subscribing the sender, switches this
     // binding if the address moved, and reads its staged run (or last shown run while stopped / after dispose).
     // A reader mounted by the address getter still belongs to the caller's scope.
-    const resolved = computed(() => toValue(source).ref)
+    const resolved = computed(outsideHandler(() => toValue(source).ref))
     // A source can return to an address while its replacement is still behind the durability gate.
     // Remember run numbers for this reader only, without keeping inactive boxes or snapshots alive.
     const previousRuns = new Map<string, number>()
@@ -975,10 +977,10 @@ export const vueBinding = <Top extends Readonly<Record<string, AnyState>>>(resol
     )
   }
 
-  return {
+  return entryPoints({
     /** Each app sees its own read projection. Stand-ins send by address and need at only for child. */
     provide: <Source extends BindingSource>(app: App, system: Source): void =>
       void app.provide(SYSTEM, forBinding(toRaw(system))),
     useState,
-  }
+  })
 }
