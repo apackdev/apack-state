@@ -245,6 +245,108 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     })
   }
   for (const phase of ['event', 'answer', 'prepare', 'done']) {
+    for (const outer of ['typed', 'raw'])
+      for (const move of ['inner', 'outer'])
+        for (const field of ['other', 'temp']) {
+          const title = ['a move validates caller-added fields', outer, phase, move, field].join(' / ')
+          check(title, async ({ sys, defects }) => {
+            const shape = { data: { n: 0 }, initial: 'a', states: { a: { data: { temp: 0 } }, b: {} } }
+            const inner = state()({
+              ...shape,
+              on: { GO: () => ({ ...(move === 'inner' ? { at: 'b' } : {}), data: (d) => void d.n++ }) },
+            })
+            const run = (e, s) => {
+              const next = inner.on.GO(e, s)
+              if (move === 'outer') next.at = 'b'
+              next.data[field] = 1
+              if (phase === 'event') return next
+              return phase === 'prepare' ? prepared(7, next) : answered(7, next)
+            }
+            let launches = 0
+            const def = handlerDef(shape, phase, run)
+            if (phase === 'prepare' || phase === 'done') def.answers.GO.work = () => ++launches
+            const h = sys.start('doc', outer === 'typed' ? state()(def) : define(def))
+            const reply = phase === 'event' ? await sys.send(h, { type: 'GO' }) : await sys.ask(h, 'GO')
+            const { at, data } = sys.read(h)
+            assert.deepEqual([at, data, launches], ['a', { n: 0, temp: 0 }, phase === 'done' ? 1 : 0])
+            if (phase !== 'event') assert.equal(reply.ok, false)
+            assert.equal(defects.length, 1)
+            assert.match(defects[0], new RegExp('field ' + field))
+          })
+        }
+  }
+
+  check(
+    'a move drops draft locals and keeps a caller addition declared at the destination',
+    async ({ sys, defects }) => {
+      const shape = { initial: 'a', states: { a: { data: { temp: 0 } }, b: { data: { count: 0 } } } }
+      const base = state()({ ...shape, on: { GO: () => ({ data: (d) => void d.temp++ }) } })
+      const h = sys.start(
+        'doc',
+        state()({
+          ...shape,
+          on: {
+            GO(e, s) {
+              const next = base.on.GO(e, s)
+              next.data.count = 7
+              return { at: 'b', data: Object.freeze(next.data) }
+            },
+          },
+        }),
+      )
+      await sys.send(h, { type: 'GO' })
+      assert.deepEqual(defects, [])
+      assert.deepEqual([sys.read(h).at, sys.read(h).data], ['b', { count: 7 }])
+    },
+  )
+
+  check('a retained draft patch keeps its original fields through a second handler', async ({ sys, defects }) => {
+    const shape = { data: { n: 0 }, initial: 'a', states: { a: { data: { temp: 0 } }, b: {} } }
+    const base = state()({
+      ...shape,
+      on: {
+        GO: () => ({
+          data(d) {
+            d.n++
+            d.temp++
+          },
+        }),
+      },
+    })
+    let reads = 0
+    const middle = state()({
+      ...shape,
+      on: {
+        GO(e, s) {
+          const next = base.on.GO(e, s)
+          Object.defineProperty(next.data, 'other', { enumerable: true, get: () => ++reads })
+          return { ...next, at: 'b' }
+        },
+      },
+    })
+    let saved
+    const h = sys.start(
+      'doc',
+      state()({
+        ...shape,
+        on: {
+          SAVE(e, s) {
+            saved = middle.on.GO(e, s)
+          },
+          GO: () => saved,
+        },
+      }),
+    )
+    await sys.send(h, { type: 'SAVE' })
+    assert.deepEqual(defects, [])
+    await sys.send(h, { type: 'GO' })
+    assert.equal(reads, 0)
+    assert.equal(defects.length, 1)
+    assert.match(defects[0], /other/)
+    assert.equal(sys.read(h).at, 'a')
+  })
+
+  for (const phase of ['event', 'answer', 'prepare', 'done']) {
     for (const via of ['installed', 'forwarded'])
       check('a move keeps fields declared by the outer state / ' + phase + ' / ' + via, async ({ sys, defects }) => {
         const shape = { data: { n: 0 }, initial: 'a', states: { a: { data: { temp: 0 } }, b: {} } }

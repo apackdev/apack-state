@@ -944,8 +944,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   or `done` decides which draft fields survive a move. The same applies when a handler spreads
   another handler's change and changes the destination. A raw handler that forwards a typed patch
   to its original destination still drops the fields the move leaves behind. The running
-  definition decides which fields survive, even if the inner handler declares fewer. A new field added
-  by the caller is checked. Cancelling the move keeps the local edits. Spreading the fields of `data` itself
+  definition decides which fields survive, even if the inner handler declares fewer. Only fields the
+  draft produced can be dropped. If the caller adds `next.data.count`, the destination must declare
+  `count` or the change fails before any prepared work starts. This holds even when a later handler
+  chooses the destination or returns a saved patch. Cancelling the move keeps the local edits.
+  Spreading the fields of `data` itself
   creates an explicit update, so each field must be valid. Merging several edits from one invocation
   preserves references to their edited rows, even inside another object. Ordinary kernel execution
   skips fields discarded by a move without inspecting their values.
