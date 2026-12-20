@@ -523,7 +523,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
   })
 
   test(name + ': a stopped retry keeps only the last rollback until another attempt runs', async () => {
-    for (const mode of ['skip', 'run', 'unknown', 'throw', 'lost', 'malformed']) {
+    for (const mode of ['skip', 'early abort', 'run', 'unknown', 'throw', 'lost', 'malformed']) {
       const store = direct()
       const latest = new Error('second rollback')
       const later = new Error('third attempt')
@@ -542,6 +542,8 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           },
           step(run) {
             if (++attempts === 1) return store.step(run)
+            // A second rollback can happen at BEGIN, without invoking the kernel.
+            if (attempts === 3 && mode === 'early abort') return { ...retry, why: latest }
             if (attempts <= 3) {
               store.failNext(attempts === 2 ? retry : { ...retry, why: latest })
               return store.step(run)
@@ -568,11 +570,12 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         }),
       )
       const sent = h.send('s', { type: 'GO' })
-      if (mode === 'skip') await rejects(sent, failure('aborted', latest))
+      if (mode === 'skip' || mode === 'early abort') await rejects(sent, failure('aborted', latest))
       else if (mode === 'run') await sent
       else if (mode === 'malformed') await rejects(sent, { kind: 'unknown' })
       else await rejects(sent, failure(mode === 'lost' ? 'lost' : 'unknown', later))
-      equal([visits, attempts, h.closed()], [mode === 'run' ? 3 : 2, 4, true])
+      const expected = mode === 'run' ? 3 : mode === 'early abort' ? 1 : 2
+      equal([visits, attempts, h.closed()], [expected, 4, true])
     }
   })
 
