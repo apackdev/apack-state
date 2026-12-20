@@ -170,9 +170,9 @@ export const CLAIMS = [
   },
   {
     id: 'step.replays-on-conflict',
-    says: 'A step whose commit is refused for a write conflict is run again from the same configuration and input, and nothing of the refused run is observed.',
+    says: 'Only an explicit retryable abort of the whole transaction allows a fresh attempt. The host keeps the configuration, captured input and delivery. The first kernel execution fixes the timestamp and starting identity history for replay. Only the committed attempt publishes. If the store stops before a retry runs, an empty commit cannot erase the previous abort. The store can allow zero to 32 retries, defaulting to three. Exhaustion follows the ordinary abort path. A throw, unknown outcome or loss never authorizes a retry.',
     from: `${RFC} §11.1`,
-    proposed: 'Follows from the three rules; nobody has decided it is in the first build.',
+    needs: HOSTED,
   },
 
   // ---- Handlers ----
@@ -1039,7 +1039,7 @@ export const CLAIMS = [
 
   {
     id: 'host.delivery-wraps-its-steps',
-    says: 'A step an ask given a delivery begins, and each step the settling of its answer’s work begins, is run inside that delivery by `deliver`, and run once whether `deliver` runs it, throws before or after it, runs it twice or never: what an answer reads of its delivery as it prepares is what it reads as its work is done. A step nothing delivered began is run in no delivery. The work of a kept ask is done in its own ask’s delivery, and its `prepare` in that of the input whose step released it.',
+    says: 'A step an ask given a delivery begins, and each step the settling of its answer’s work begins, is run inside that delivery by `deliver`, once per attempt whether `deliver` runs it, throws before or after it, runs it twice or never: what an answer reads of its delivery as it prepares is what it reads as its work is done. A step nothing delivered began is run in no delivery. The work of a kept ask is done in its own ask’s delivery, and its `prepare` in that of the input whose step released it.',
     from: PARITY,
     needs: HOSTED,
   },
@@ -1335,7 +1335,7 @@ export const CLAIMS = [
   },
   {
     id: 'host.store-runs-step',
-    says: 'The store runs each whole step through one `step` operation that gives back `committed` with its number, `aborted`, or `unknown`, while `committed()` only reads. A throw from any member of the store is `unknown`. Both `aborted` and `unknown` leave the configuration as it was before the step with none of its outputs leaving, report one defect naming the step and reason, close the system through the gate’s `stop` input at the last known durable number so every open ask ends `unconfirmed` and `onClose` begins with `aborted: ` or `unknown: `, take no input afterwards, reject an awaited `send` with `CommitFailed` carrying `kind` and `cause`, notify a failed `start`’s `taken` callback with `false` while still returning its handle, and produce no unhandled rejection for unawaited steps.',
+    says: 'The store runs each attempt of a whole step through one `step` operation that gives back `committed` with its number, `aborted`, `lost` or `unknown`, while `committed()` only reads. A throw from any member of the store is `unknown`. A final `aborted` and an `unknown` both leave the configuration as it was before the step with none of its outputs leaving, report one defect naming the step and reason, close the system through the gate’s `stop` input at the last known durable number so every open ask ends `unconfirmed` and `onClose` begins with `aborted: ` or `unknown: `, take no input afterwards, reject an awaited `send` with `CommitFailed` carrying `kind` and `cause`, notify a failed `start`’s `taken` callback with `false` while still returning its handle, and produce no unhandled rejection for unawaited steps.',
     from: 'held-at-the-edge RFC §5.1',
     needs: { ...HOSTED, ...PACKAGE },
   },

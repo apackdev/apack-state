@@ -55,7 +55,8 @@ export interface StoreTold {
 /** How a store's `step` ended: committed with its number, definitely rolled back (`aborted`), indeterminate (`unknown`), or tail lost (`lost`). */
 export type StepEnded =
   | { readonly kind: 'committed'; readonly commit: number }
-  | { readonly kind: 'aborted'; readonly why: unknown }
+  /** Only the store can certify a write conflict after rolling back the entire step. */
+  | { readonly kind: 'aborted'; readonly why: unknown; readonly retryable?: boolean }
   | { readonly kind: 'unknown'; readonly why: unknown }
   | { readonly kind: 'lost'; readonly durable: number; readonly why: unknown }
 
@@ -77,9 +78,12 @@ export interface Store {
   readonly watermark: boolean
   /**
    * Runs one whole step, handing it `unit` for each handler nested inside the step's transaction, and says how the
-   * step ended. A throw from `step` (or any other member of the store) is treated as `unknown`.
+   * step ended. Return a retryable abort only after the whole transaction rolled back and a fresh
+   * snapshot may succeed. A throw (even after commit) is treated as unknown and never retried.
    */
   readonly step: (run: (unit: Unit) => void) => StepEnded
+  /** Extra attempts per retryable abort sequence. Defaults to 3. An integer from 0 to 32, otherwise disabled. */
+  readonly retries?: number | undefined
   /** The number of its last commit. Only reads; never commits or alters a transaction. */
   readonly committed: () => number
   /** How far it is durable now. */
@@ -170,6 +174,8 @@ export interface Watch {
     readonly input: Body
     readonly outputs: readonly Output[]
     readonly commit: number
+    /** Whether the commit advanced from the reading just before the successful attempt.
+     * A concurrent writer inside that interval cannot be distinguished by commit numbers alone. */
     readonly wrote: boolean
   }) => void
   /** An output is leaving, before it is done. */
@@ -446,6 +452,9 @@ const safeReason = (value: unknown): string => {
   }
   return safeText(value)
 }
+
+// Retries block the host synchronously. Keep even a misconfigured store bounded.
+const retryLimit = (limit = 3): number => (Number.isInteger(limit) && limit >= 0 && limit <= 32 ? limit : 0)
 
 const hasOutput = (outputs: readonly Output[]): boolean =>
   outputs.some((output) => output.kind !== 'log' && output.kind !== 'ended')
@@ -1129,14 +1138,28 @@ export const host = outsideHandler((ports: Ports): Host => {
     })
 
   /**
-   * Runs a step within what began it, where something did: once, whether `deliver` runs it, runs it twice, throws,
-   * or never runs it at all. A step never throws, so what it gave is all there is to keep.
+   * Runs each attempt within what began it, where something did: once, whether `deliver` runs it, runs it twice, throws,
+   * or never runs it at all. A port (such as the clock) may throw before the kernel runs.
+   * Remember that failure too, so a retained delivery cannot enter an expired transaction.
    */
   const within = <T>(begun: Delivered | undefined, run: () => T): T => {
     const deliver = ports.deliver
     if (begun === undefined || deliver === undefined) return run()
-    let stepped: { readonly value: T } | undefined
-    const once = (): T => (stepped ??= { value: run() }).value
+    let entered = false
+    let result: { ok: true; value: T } | { ok: false; error: unknown } | undefined
+    const once = (): T => {
+      if (!result) {
+        if (entered) throw new Error('this delivery is already running')
+        entered = true
+        try {
+          result = { ok: true, value: run() }
+        } catch (error) {
+          result = { ok: false, error }
+        }
+      }
+      if (!result.ok) throw result.error
+      return result.value
+    }
     safe('deliver', () => deliver(begun.delivery, outsideHandler(once)))
     return once()
   }
@@ -1997,12 +2020,31 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (storeStopped()) throw new Error('the store stopped during a step')
   }
 
+  // A transaction callback belongs to one attempt. A retained callback must not be
+  // able to run a handler in a later transaction or advance its provisional history.
+  const transaction = (step: Store['step'], run: (unit: Unit) => void): StepEnded => {
+    let pending: typeof run | undefined = run
+    try {
+      return step.call(
+        store,
+        outsideHandler((unit) => {
+          const invoke = pending
+          if (!invoke) throw new Error('a store step can run only once, inside its transaction')
+          pending = undefined
+          invoke(unit)
+        }),
+      )
+    } finally {
+      pending = undefined
+    }
+  }
+
   const take = (input: Body): void => {
     const from =
       ties.delete(input) && (input.kind === 'event' || input.kind === 'ask')
         ? (input.origin as Tie | undefined)
         : undefined
-    let before: number | undefined
+    let before = 0
     let stepped: ReturnType<Kernel['step']> | undefined
     let ended: StepEnded | undefined
     if (closed === undefined) {
@@ -2023,54 +2065,95 @@ export const host = outsideHandler((ports: Ports): Host => {
           : input.kind === 'settled'
             ? working.get(input.work)
             : undefined
+      // A stop can skip a replacement transaction even when the store returns a commit for
+      // its empty callback. Keep the last confirmed rollback until execution actually begins.
+      let retryAbort: StepEnded | undefined
       try {
         inStep = true
         before = readCommit()
         if (storeStopped()) return
-        const step = store.step
-        if (storeStopped()) return
-        ended = step.call(
-          store,
-          outsideHandler((unit) => {
-            // Opening the transaction, wrapping delivery or reading the clock can all call out.
-            if (storeStopped()) return
-            stepped = within(begun, () => {
-              if (storeStopped()) return undefined
-              const at = clock.now()
-              // Leave malformed envelopes intact for the kernel's descriptor-based diagnostic.
-              const next = (input.kind === undefined ? input : { ...input, at }) as Input
-              if (storeStopped()) return undefined
-              const result = handovers.step(config, next, (run) => {
-                checkUnit()
-                return unit(
-                  outsideHandler(() => {
-                    checkUnit()
-                    return run()
-                  }),
-                )
-              })
-              // A done handler heard the failure even if the store now loses or
-              // aborts this step. A skipped unit logs the attempt but discards
-              // the outcome. Keep its fallback, just as for work dropped earlier.
-              if (
-                input.kind === 'settled' &&
-                cleanups.has(input.work) &&
-                !discarded.has(input.work) &&
-                !result.discarded?.includes(input.work) &&
-                result.outputs.some((one) => one.kind === 'log')
+        let next: Input | undefined
+        const attempt = (unit: Unit): void => {
+          // Opening the transaction, wrapping delivery or reading the clock can all call out.
+          if (storeStopped()) return
+          stepped = within(begun, () => {
+            if (storeStopped()) return undefined
+            // Stamp only the first execution, inside its delivery. Leave malformed envelopes
+            // intact for the kernel's descriptor-based diagnostic.
+            next ??= (input.kind === undefined ? input : { ...input, at: clock.now() }) as Input
+            if (storeStopped()) return undefined
+            retryAbort = undefined
+            const result = handovers.step(config, next, (run) => {
+              checkUnit()
+              return unit(
+                outsideHandler(() => {
+                  checkUnit()
+                  return run()
+                }),
               )
-                cleanups.delete(input.work)
-              return storeStopped() ? undefined : result
             })
-          }),
-        )
+            // A done handler heard the failure even if the store now loses or
+            // aborts this step. A skipped unit logs the attempt but discards
+            // the outcome. Keep its fallback, just as for work dropped earlier.
+            if (
+              input.kind === 'settled' &&
+              cleanups.has(input.work) &&
+              !discarded.has(input.work) &&
+              !result.discarded?.includes(input.work) &&
+              result.outputs.some((one) => one.kind === 'log')
+            )
+              cleanups.delete(input.work)
+            return storeStopped() ? undefined : result
+          })
+        }
+
+        // A rejected transaction is the only safe retry boundary. A throw could be a
+        // failure to read back a successful commit. Nothing after this loop can retry.
+        let remaining: number | undefined
+        for (;;) {
+          const step = store.step
+          if (storeStopped()) {
+            if (!ended) return
+            break
+          }
+          retryAbort = ended
+          ended = undefined
+          stepped = undefined
+          const result = transaction(step, attempt)
+          if (result === null || typeof result !== 'object') break
+          const kind = result.kind
+          if (kind === 'committed') {
+            ended = { kind, commit: result.commit }
+            break
+          }
+          if (kind === 'lost') {
+            ended = { kind, durable: result.durable, why: result.why }
+            break
+          }
+          if (kind !== 'aborted' && kind !== 'unknown') break
+          ended = { kind, why: result.why }
+          // The verdict and policy can have accessors that report loss. Check again
+          // after each one before touching the store or opening a new transaction.
+          if (kind === 'unknown' || storeStopped() || result.retryable !== true) break
+          if (storeStopped()) break
+          remaining ??= retryLimit(store.retries)
+          if (!remaining || storeStopped()) break
+          remaining--
+          handovers.retry()
+          // A competing writer may have advanced the store since the aborted attempt.
+          before = readCommit()
+          if (storeStopped()) break
+        }
       } catch (error) {
         ended = { kind: 'unknown', why: error }
       } finally {
         handovers.finish(stepped !== undefined && ended?.kind === 'committed' && Number.isFinite(ended.commit))
         inStep = false
       }
-      if (stepped === undefined && ended?.kind === 'committed' && storeStopped()) return
+      if (stepped === undefined && ended?.kind === 'committed' && storeStopped()) {
+        if (!retryAbort) return
+        if (Number.isFinite(ended.commit)) ended = retryAbort
+      }
     }
     const waiter = awaited.get(input)
     awaited.delete(input)
@@ -2080,7 +2163,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (taken !== undefined) safe('taken', () => taken(false))
       return released(waiter)
     }
-    if (ended === null || typeof ended !== 'object') {
+    if (ended === undefined) {
       return failCommit('unknown', new Error('the store gave back no step outcome'), input, waiter, taken)
     }
     if (ended.kind === 'lost') {
@@ -2133,7 +2216,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (watermark && goneBy > durable) open.set(input.from, { goneBy })
       else open.delete(input.from)
     }
-    watch.stepped?.({ input, outputs: stepped.outputs, commit, wrote: commit !== before })
+    watch.stepped?.({ input, outputs: stepped.outputs, commit, wrote: commit > before })
     if (taken !== undefined && input.kind === 'start') {
       const changed = stepped.outputs.find((one) => one.kind === 'publish')
       const started = changed?.kind === 'publish' && changed.changed.includes(input.ref)

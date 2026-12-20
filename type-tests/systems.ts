@@ -460,6 +460,10 @@ export const syncBoundsAndStoreTypes = [
     watch: () => () => {},
     sync: async (_upTo: number) => {},
   } satisfies Store,
+  { ...someStore, retries: 2 } satisfies Store,
+  { kind: 'aborted', why: 'write conflict', retryable: true } satisfies PkgRoot.StepEnded,
+  // @ts-expect-error an indeterminate commit cannot opt in to replay
+  { kind: 'unknown', why: 'lost connection', retryable: true } satisfies PkgRoot.StepEnded,
   // @ts-expect-error StepEnded 'lost' requires a finite durable number and why
   { kind: 'lost', why: 'missing durable' } satisfies PkgRoot.StepEnded,
   true satisfies Exact<PkgRoot.CommitFailed['kind'], 'aborted' | 'unknown' | 'lost'>,

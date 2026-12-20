@@ -471,6 +471,46 @@ A loop, and the only code that awaits:
 3. Give the step's outputs and the commit's number to the gate.
 4. Do what the gate lets go. What that brings back, work settling, a timer expiring, is an input.
 
+### Retrying a write conflict
+
+A store can ask the host to retry a step by returning `{ kind: 'aborted', why, retryable: true }` from
+`Store.step`. This certifies that the entire transaction rolled back and a fresh snapshot may succeed.
+A handler's savepoint covers only that handler. If a conflict occurs there, the adapter must remember it,
+roll back the outer transaction including earlier handlers, and only then return the retryable abort.
+[The SQLite test](../checks/real/sqlite-conflict.test.mjs) shows this with two concurrent writers.
+
+A throw can happen after the database committed, for example while reading back its commit number.
+Retrying then could write the same row twice. A throw, a failed rollback with an uncertain outcome,
+an ordinary abort and a loss all follow their usual failure paths. An error code alone never permits replay.
+
+The host tries again synchronously in the same turn. Each attempt gets a new transaction and its own
+single-use callback. The configuration, captured input and delivery stay fixed. The host stamps the input
+when the kernel first runs and reuses that time on replay. Only the winning attempt sends outputs to the
+durability gate. The host can retry `prepare` or `done` without repeating the work between them.
+
+Every send captures its contents at the call. Until the first kernel execution, sends can advance identity
+history in admission order, even inside a transaction that aborts before calling `run`. Once execution
+begins, the host keeps that starting history for every replay. Later sends, including those between
+attempts, wait for the final verdict to resolve identity. Only the committed attempt's changes to history
+survive.
+
+Each attempt starts with a fresh commit-number read. The test observer's `wrote` flag compares the
+successful attempt's commit with that reading. A competing commit between attempts does not count.
+A commit by another writer within the successful attempt's interval is indistinguishable from a local
+write by commit numbers alone.
+
+Handlers can run more than once. Keep writes inside the transaction and use declared outputs for effects
+such as telling a peer. The host cannot undo a direct call to another system.
+
+`Store.retries` counts extra attempts, defaulting to three. The host reads it once on the first retryable
+abort. Because each retry blocks the turn, the limit must be an integer from 0 to 32. Zero or an invalid
+limit disables retries. On exhaustion the last abort closes the system under the usual store failure rules.
+An awaited send rejects with `CommitFailed` carrying the final cause. If loss or an impossible watermark
+prevents the next execution, the send still rejects with the last confirmed abort, even if the store
+commits an empty transaction. The report determines how the host closes. An explicit later failure or
+uncertain outcome takes precedence for the send. Earlier confirmed steps can still leave in order,
+and unanswered asks end as `unconfirmed` on exhaustion.
+
 ### Route synchronization
 
 Use one `useRouteSync` per router in component setup or after the router is ready. Independent pushes in one
@@ -1102,7 +1142,7 @@ Settled in it, each a claim in [claims.md](claims.md):
 - **A store's unit is not believed.** A handler fails as one that threw where its unit throws by itself, keeps the
   handler's throw to itself, returns without running the handler, or runs it twice: `run` runs the handler on its
   first call alone, and a second call throws. A call after the unit has returned throws and runs nothing, since it
-  is outside every step. A store that retries calls its unit afresh, from a new step.
+  is outside every step. A retry gives every handler a fresh unit in a new transaction.
 - **A two-phase answer's `done` is handed what its work was given** (`answer.done-input`): `scope.input` holds what
   `prepare` returned (unwrapped from `prepared`), or the ask's `args` where there is no `prepare`, frozen and stored
   on the work entry in the configuration. The ask's declared argument type reaches `prepare` unchanged.
@@ -2144,7 +2184,7 @@ Each was the owner's to decide, was needed to go on, and can be reversed:
 Three things the RFC decides as the direction and does not schedule. Each is a `proposed` claim, which needs no
 evidence until somebody decides it is built:
 
-- a step replayed after a write conflict, and a system started from the rows a crash left (RFC section 11.1);
+- a system started from the rows a crash left (RFC section 11.1);
 - a state that holds the launches under its parent while it is active (section 11.3);
 - a paused schedule that owes one run for each trigger (section 11.4).
 

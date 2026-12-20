@@ -219,6 +219,12 @@ export class Handovers {
     return execute(this.current, this.kernel, config, input, unit, true)
   }
 
+  // Undo only this attempt. A reentrant send already has its contents, but resolving
+  // its identity now would change the history that the next attempt starts from.
+  retry(): void {
+    if (this.active) this.current.finish(false)
+  }
+
   finish(committed: boolean): void {
     if (!this.active) return
     this.current.finish(committed)

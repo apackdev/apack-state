@@ -89,7 +89,7 @@ export interface Kept {
 
 /** How a case tells the simulated store to end its next step. */
 export type NextStepFault =
-  | { readonly kind: 'aborted'; readonly why: unknown }
+  | Extract<StepEnded, { kind: 'aborted' }>
   | { readonly kind: 'unknown'; readonly why: unknown }
   | { readonly kind: 'throw'; readonly error: unknown; readonly when?: 'before' | 'after' }
   | { readonly kind: 'crash-between-handlers'; readonly after?: number }
@@ -370,7 +370,7 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
         if (fault.kind === 'aborted') {
           rows = beforeRows
           dirty = beforeDirty
-          return { kind: 'aborted', why: fault.why }
+          return fault
         }
         if (fault.kind === 'unknown') {
           dirty = false

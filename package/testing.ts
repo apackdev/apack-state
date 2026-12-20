@@ -508,6 +508,9 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
     return {
       store: {
         watermark: rawStore.watermark,
+        get retries() {
+          return rawStore.retries
+        },
         step: (run) => {
           beforeStep?.()
           return checkedStep(rawStore, run, violations)
@@ -752,6 +755,9 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
 
     const observedStore: Store = {
       watermark: rawStore.watermark,
+      get retries() {
+        return rawStore.retries
+      },
       step: (run) => checkedStep(rawStore, run, stepViolations),
       committed: () => rawStore.committed(),
       durable: () => {
@@ -841,6 +847,9 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
           ? undefined
           : {
               watermark: rawStore.watermark,
+              get retries() {
+                return rawStore.retries
+              },
               step: (run) => {
                 activeN = undefined
                 const ended = checkedStep(rawStore, run, violations)
@@ -962,6 +971,9 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
         ? undefined
         : {
             watermark: rawStore.watermark,
+            get retries() {
+              return rawStore.retries
+            },
             step: (run) => {
               activeKey = undefined
               const ended = checkedStep(rawStore, run, stepViolations)
