@@ -1,6 +1,16 @@
 // The payload and the change beside it form one plain graph. Save any header
 // read while distinguishing an envelope from ordinary data for that same walk.
-import { answered, prepared, isAnswered, isPrepared, markedRefusal, type Def, type Next, Refusal } from './index.ts'
+import {
+  answered,
+  prepared,
+  isAnswered,
+  isPrepared,
+  markedRefusal,
+  refusalHeader,
+  type Def,
+  type Next,
+  Refusal,
+} from './index.ts'
 import { captureField, captureMirrors, mirrors } from './mirrors.ts'
 import {
   draftsOf,
@@ -137,9 +147,8 @@ function readResult(
   if (value === parent) throw invalid(field, [], 'holds itself, so it is not plain data')
   // A former plain change or its prototype is fresh data here, even for
   // a bare answer. Only a continued result can carry that earlier reading.
-  const known = drafts?.control?.(value)
   const previous =
-    (known && known.proto !== Object.prototype && known.proto !== null ? known : undefined) ??
+    refusalHeader(drafts, value) ??
     drafts?.header?.(value) ??
     (change?.envelope.source === value ? change.envelope : change?.envelope.inherited?.get(value))
   if (previous?.unreadable) throw invalid(field, [], previous.unreadable)
@@ -368,7 +377,7 @@ export function caught(thrown: unknown): { error: unknown; declared?: CaughtRefu
   if (saved) rollingBack.delete(thrown)
   const error = saved?.error ?? thrown
   const adapter = saved?.adapter
-  const previous = adapter?.drafts?.control?.(error) ?? adapter?.header(error)
+  const previous = refusalHeader(adapter?.drafts, error) ?? adapter?.header(error)
   if (previous?.unreadable) return { error: invalid('refusal', [], previous.unreadable) }
   try {
     const header: Header = previous ?? { source: error, proto: Object.getPrototypeOf(error), enumeration: undefined }

@@ -419,19 +419,20 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         )
       })
   for (const phase of ['answer', 'prepare', 'done'])
-    for (const from of ['change', 'inherited'])
+    for (const from of ['change', 'inherited', 'repaired prototype'])
       for (const field of ['value', 'getter'])
         test(name + ' / bare ' + phase + ' after discarding ' + from + ' / ' + field, async (t) => {
           const defects = []
           const sys = runtime(kernel)({ clock: manualClock(), onDefect: (d) => defects.push(d.message) })
           t.after(() => sys.close())
           const data = { n: 0 }
-          const source = { data: { n: 1 } }
-          const inner = state()({ data, on: { GO: () => (from === 'change' ? source : Object.create(source)) } })
+          const source = from === 'repaired prototype' ? Object.create({ data: { n: 1 } }) : { data: { n: 1 } }
+          const inner = state()({ data, on: { GO: () => (from === 'inherited' ? Object.create(source) : source) } })
           let reads = 0
           const inputs = []
           function run(_, s) {
             inner.on.GO({ type: 'GO' }, s)
+            if (from === 'repaired prototype') Object.setPrototypeOf(source, Object.prototype)
             if (field === 'value') source.data = { n: 2 }
             else
               Object.defineProperty(source, 'data', {

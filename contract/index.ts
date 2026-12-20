@@ -203,6 +203,16 @@ export class Refusal extends Error {
   }
 }
 
+// A refusal can first appear as a change. Only continue that observation
+// if it included the mark. Never open a discarded object to look for it.
+export function refusalHeader(drafts: Adapter | undefined, value: object): Header | undefined {
+  const header = drafts?.control?.(value)
+  if (!header) return
+  const keys = header.enumeration
+  if (header.partial?.get(REFUSAL)?.value === true) return header
+  if (keys && header.fields?.[(Array.isArray(keys) ? keys : keys.keys).indexOf(REFUSAL)]?.value === true) return header
+}
+
 // A wrapped refusal can inherit through a change already inspected by the
 // door. Use its recorded links wherever the two prototype chains meet.
 export function markedRefusal(
