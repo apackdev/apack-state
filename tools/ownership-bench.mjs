@@ -7,6 +7,11 @@
 // node --expose-gc tools/ownership-bench.mjs live .
 // node --expose-gc tools/ownership-bench.mjs counts /path/to/baseline .
 // node --expose-gc tools/ownership-bench.mjs history .
+// Separate processes keep a binding import or a first mount from affecting the other cases.
+// for mode in field-bare field-imported field-mounted effects-imported effects-mounted; do
+//   node --expose-gc tools/ownership-bench.mjs "$mode" /path/to/baseline .
+//   node --expose-gc tools/ownership-bench.mjs "$mode" . /path/to/baseline
+// done
 // See docs/plans/row-18/measurements.md for controls. This prints JSON lines, with no absolute timing gate.
 import assert from 'node:assert/strict'
 import { Session } from 'node:inspector/promises'
@@ -16,7 +21,9 @@ import { pathToFileURL } from 'node:url'
 import { emit, isolated } from './bench-checkouts.mjs'
 
 const [mode, ...roots] = process.argv.slice(2)
-const field = mode === 'field' || mode === 'steady'
+const unmounted = ['steady', 'field-bare', 'field-imported', 'effects-imported'].includes(mode)
+const mounted = ['field-mounted', 'effects-mounted'].includes(mode)
+const field = mode === 'field' || unmounted || mounted
 assert.ok(
   global.gc && roots.length && (field || ['time', 'space', 'live', 'counts', 'history', 'defaults'].includes(mode)),
 )
@@ -28,8 +35,10 @@ const checkout = async (root) => {
   const { core } = await read('core/index')
   const { reference } = await read('reference/index')
   const { manualClock } = await read('package/testing')
-  const { vueBinding } = await read('package/vue')
   const { bench } = await read('conformance/bench')
+  const build = { read, core, reference, state, given, runtime, manualClock, bench, root }
+  if (mode === 'field-bare') return build
+  const { vueBinding } = await read('package/vue')
   const { createApp, effectScope, version, watch } = await import('vue')
   const mount = (sys, name) => {
     const scope = effectScope(),
@@ -40,7 +49,7 @@ const checkout = async (root) => {
     return { scope, bound }
   }
 
-  return { read, core, reference, state, given, runtime, manualClock, mount, watch, version, bench, root }
+  return { ...build, mount, watch, version }
 }
 const rows = (length = 10_000) => Array.from({ length }, (_, id) => ({ id }))
 const collect = async () => {
@@ -51,7 +60,7 @@ const collect = async () => {
   return process.memoryUsage().heapUsed
 }
 
-// One reader, including on the direct send path. 'host' bypasses Vue altogether.
+// One reader on direct and bound. The host has no reader but can still run an imported binding's hooks.
 const environment = (build, kernel, path, store) => {
   const { state, runtime, manualClock, mount } = build
   const defects = []
@@ -202,8 +211,35 @@ const space = async (run, n) => {
   return { peak: peak - start, live, allocated: Math.round(bytes / n) }
 }
 
+// Count distinct instances first run after warmup. Reusing a warm instance adds nothing.
+// Patch Vue only in the separate, untimed effects modes.
+const effects = async (task) => {
+  const { ReactiveEffect, EffectScope } = await import('vue')
+  const observe = (type) => {
+    const seen = new Set()
+    const { run } = type.prototype
+    type.prototype.run = function (...args) {
+      seen.add(this)
+      return run.apply(this, args)
+    }
+    return { seen, restore: () => (type.prototype.run = run) }
+  }
+  const effects = observe(ReactiveEffect)
+  const scopes = observe(EffectScope)
+  try {
+    await batch(task, 10)
+    const initialEffects = effects.seen.size
+    const initialScopes = scopes.seen.size
+    const count = 100
+    await batch(task, count)
+    return { count, effects: effects.seen.size - initialEffects, scopes: scopes.seen.size - initialScopes }
+  } finally {
+    effects.restore()
+    scopes.restore()
+  }
+}
+
 const run = async (build, kernel, path) => {
-  if (mode === 'steady' && (path === 'direct' || path === 'bound')) return
   const { root } = build
   const env = environment(build, kernel, path)
   const tasks = await workloads(env)
@@ -229,6 +265,10 @@ const run = async (build, kernel, path) => {
     if (['direct', 'bound'].includes(path) && ['load', 'batch'].includes(name)) continue
     const task = tasks[name]
     if (!task) continue
+    if (mode.startsWith('effects-')) {
+      emit({ root, kernel, path, name, ...(await effects(task)) })
+      continue
+    }
     await batch(task, field ? 5 * count : 2 * count)
     if (mode === 'space') {
       emit({ root, kernel, path, name, ...(await space(task, count)) })
@@ -676,7 +716,12 @@ await isolated(roots, async (root) => {
       for (const path of ['direct', 'bound']) await counts(build, kernel, path)
       await delayed(build, kernel)
     } else {
-      for (const path of ['kernel', 'host', 'direct', 'bound']) await run(build, kernel, path)
+      const paths = unmounted
+        ? ['kernel', 'host']
+        : mounted
+          ? ['direct', 'bound']
+          : ['kernel', 'host', 'direct', 'bound']
+      for (const path of paths) await run(build, kernel, path)
       if (mode === 'space') await retention(build, kernel)
     }
   }
