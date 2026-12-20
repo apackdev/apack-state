@@ -1094,16 +1094,25 @@ export const host = outsideHandler((ports: Ports): Host => {
    * value whichever kernel runs it. A kernel may hand two states one data object, so each is kept by its data and
    * then its name, and so for no longer than that data is.
    */
-  const shownAs = new WeakMap<Data, Map<string, Value>>()
+  interface FirstView {
+    readonly ref: string
+    value: Value
+    others: Map<string, Value> | undefined
+  }
+  const shownAs = new WeakMap<Data, FirstView>()
   function same(ref: string, value: Value): Value
   function same(ref: string, value: Value | undefined): Value | undefined
   function same(ref: string, value: Value | undefined): Value | undefined {
     if (value === undefined) return undefined
-    let states = shownAs.get(value.data)
-    if (states === undefined) shownAs.set(value.data, (states = new Map()))
-    const last = states.get(ref)
+    const first = shownAs.get(value.data)
+    if (!first) {
+      shownAs.set(value.data, { ref, value, others: undefined })
+      return value
+    }
+    const last = first.ref === ref ? first.value : first.others?.get(ref)
     if (last !== undefined && last.at === value.at && sameFlight(last, value)) return last
-    states.set(ref, value)
+    if (first.ref === ref) first.value = value
+    else (first.others ??= new Map()).set(ref, value)
     return value
   }
 
