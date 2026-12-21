@@ -87,7 +87,7 @@ export type StartedName<S> = [keyof AllStarts<S>] extends [never] ? string : key
  */
 export type ChildKey<S, K extends string> =
   | (string extends K ? (string extends keyof AllStarts<S> ? never : []) : never)
-  | ([keyof AllStarts<S>] extends [never] ? [key?: string] : StartKey<AllStarts<S>[K & keyof AllStarts<S>]>)
+  | ([keyof AllStarts<S>] extends [never] ? [key?: string | undefined] : StartKey<AllStarts<S>[K & keyof AllStarts<S>]>)
 
 /**
  * The handle of the state started under `K`: what the shape says runs there, or any state where it says nothing. It
@@ -670,8 +670,10 @@ export const sendRun = (
   delivery?: Delivery,
   adapter?: Adapter,
 ): Promise<void> => {
-  const { ops } = system
-  if (!ops) throw new Error('sendRun requires a system made by runtime()')
+  // An older provider can share the Vue injection key and expose ops without understanding
+  // our target mark. Forwarding to it would turn a click for one run into an address-only send.
+  const ops = runOps.get(system)
+  if (!ops) throw new Error('sendRun requires a system made by runtime() with a compatible Vue binding')
   return forward(system, { ref }, event, adapter, ops, run, delivery)
 }
 
