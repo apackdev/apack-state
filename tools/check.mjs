@@ -139,6 +139,7 @@ await graph()
 
 if (failed.length > 0) {
   console.error(`\n${failed.length} of the checks failed: ${failed.join(', ')}`)
-  process.exit(1)
+  // CI pipes stderr. Give it time to flush the failing cases at the end of a long report.
+  process.exitCode = 1
 }
 if (skipped.length > 0) console.log(`\n${skipped.join(' and ')} did not run: \`npm run check -- --all\` runs them`)
