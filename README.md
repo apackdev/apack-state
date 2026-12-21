@@ -2,10 +2,10 @@
 
 The state primitive [apack](https://github.com/spankyed/apack) is built on, as the package `@apackdev/state`.
 
-**`master` holds the new kernel, `core/`, and the package runs it.** The reference beside it is what `core/` is held
-to, input by input. The kernel apack installs today is on
-the [`legacy`](https://github.com/spankyed/apack-state/tree/legacy) branch, which takes fixes for defects and is what
-each `pkg-<commit>` release is packed from.
+**`master` runs the redesigned kernel in `core/`.** The independent reference checks its behavior input by input.
+[Legacy](https://github.com/spankyed/apack-state/tree/legacy) maintains the earlier kernel for existing users.
+Each branch can publish its own tested tarball as a GitHub prerelease named `pkg-<commit>`.
+The pinned commit determines which kernel an application installs.
 
 ## What is being built
 
@@ -19,21 +19,12 @@ A kernel that keeps three rules, which the settled writes RFC on `legacy` (`docs
    durable.
 3. **Work is a function.** A value in, a value out.
 
-## It is built without the old kernel's source
+## How the design is checked
 
-Nothing of `legacy`'s `src/kernel.ts` is read, copied or imported here. The kernel is written from what it has to
-hold, in this order:
-
-1. The claims, what a step takes from outside, and a reference: the contract as the simplest program that meets it.
-2. Exemplars: each thing apack needs of it, written the way apack would write it and run on the reference.
-3. Models of each protocol, small enough that every state is visited.
-4. The kernel, and a simulated host to run it on from a seed.
-5. The runtime that drives it over a real store, clock and transport.
-6. apack moves in one change.
-
-The old kernel is compared from its own branch: `legacy` installs what `master` publishes of its contract and runs it
-against itself, and keeps the list of where the two differ. `master` never holds the old kernel, as source or as a
-dependency.
+The [contract](docs/design.md) defines what states and steps mean. The reference implements that contract
+directly. The production kernel has its own execution and storage. Conformance cases run against both,
+and differential tests compare them step by step. Models check small protocols exhaustively. The simulated
+host varies schedules and the runtime tests cover real ports, including SQLite.
 
 | Read | For |
 |---|---|
@@ -56,24 +47,20 @@ it.
 | `type-tests/` | Programs that must not compile through the door, each beside one that must |
 | `exemplars/` | What apack does today, written on the door and run by a small host |
 | `checks/` | What runs them: `checks/reference/` the cases and `checks/exemplars/` the exemplars, on the reference |
-| `tools/` | The ledger of claims, and the checks on the tree |
+| `core/` | The kernel installed by the package |
+| `host/`, `sim/`, `runtime/` | The host, simulated ports and runtime systems |
+| `package/`, `explore/`, `graph/` | Public API, Vue bindings, schedule exploration and static analysis |
+| `models/` | Exhaustive checks of small protocols |
+| `tools/` | The ledger of claims and the checks on the tree |
+
+## Verification
 
 ```bash
 npm ci
+npm run check -- --all
+npm run package:smoke
 ```
 
-```bash
-npm run check
-```
-
-runs everything CI runs.
-
-```bash
-npm run gate -- 1
-```
-
-says what a stage's gate still needs.
-
-What is not rewritten, the inspector, the Vue binding and the testing kit, is brought across from `legacy` once the
-contract it sits on exists, each in a commit that names the commit it came from. The graph analyser,
-`@apackdev/state/graph`, reads the rewrite's definitions ([design](docs/design.md#the-graph-analyser)).
+CI checks every stage through stage 6. For a local documentation-only change, `npm run check` skips
+conformance and graph tests. The separate package check installs the actual tarball in clean consumers.
+See [the migration notes](docs/handoff.md#current-authoring-api) for current type names and child handles.

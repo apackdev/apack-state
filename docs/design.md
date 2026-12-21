@@ -1901,12 +1901,10 @@ What it does not read yet, each where it would go:
   out (a call, for `write` and `run`), a return of nothing, or no return; one a run of which can reach the end of its
   body, which returns nothing, as the door's type refuses; and one no run of which returns, because it always throws,
   calls what is typed `never` on every run or loops for ever.
-- **The forms the door has not got**, one place each: `entered`, an entry of the switch in
-  `declarations()` and of `STATE_KEYS`; `forward` as an answer that only passes an ask on, a branch of the
-  pass-through nudge (`passThroughSlot`); and the ask form of a load, `load(to, ASK, options)`, which is read already.
-  `read(ref)` reads another running state and reaches nothing.
-- **What a load's `every` says and the advisory on a handler that cancels many calls**, which legacy had: `every` is
-  a value and moves nothing, so a load's line does not show it, and a handler may cancel any number of calls unsaid.
+
+The analyser reads `entered` and the ask form of a load. A load's `every` is a value and adds no move.
+The analyser advises when a handler cancels many calls. Its pass-through advisory checks event handlers
+that forward to a child. A `read(ref)` adds no delivery edge.
 
 apack's two validators run on it from a copy, outside this repository, of `validate-graphs.ts` and
 `validate-machine-handlers.ts`, over fixtures in the rewrite's forms that mirror the validators' own cases:

@@ -247,6 +247,6 @@ Invalid, out-of-range, or stale `choices` (when the scenario has changed) throw 
 - `package.json` exports `./explore` pointing to `./dist/explore/index.js` and `./dist/explore/index.d.ts`, ships
   `dist/sim/**` and `dist/explore/**` in `files`, and declares `"@apackdev/orderings": "^0.1.0"` as an optional peer
   dependency alongside `vue` and `typescript`.
-- `tools/package-smoke.mjs` verifies the packed tarball in three consumers: bare (no optional peers; `@apackdev/state`
-  and `@apackdev/state/testing` run and compile, and `@apackdev/orderings` is absent), explore (with
-  `@apackdev/orderings` and without `vue`), and full (with both `vue` and `@apackdev/orderings`).
+- `tools/package-smoke.mjs` checks a bare consumer with no optional peers, an explore consumer with
+  `@apackdev/orderings` and without `vue`, and a full consumer with all peers, including TypeScript for the
+  graph API and the installed CLI.
