@@ -276,8 +276,6 @@ interface Target {
 type Availability = Extract<Output, { kind: 'availability' }>
 interface Selection {
   readonly slot: number
-  /** Reports from the acquire stay attached to this generation through in-place updates. */
-  readonly origin?: readonly number[] | undefined
   readonly revision: number
   readonly dependencies?: readonly unknown[]
   readonly target?: Target | undefined
@@ -288,7 +286,9 @@ interface Selection {
   readonly retiring?: boolean
   readonly left?: boolean
   readonly blocked?: boolean
-  readonly failure?: { readonly phase: 'acquire' | 'release' | 'update'; readonly cause: WorkFailure } | undefined
+  readonly failure?:
+    | { readonly phase: 'acquire' | 'release' | 'update'; readonly input?: Captured; readonly cause: WorkFailure }
+    | undefined
   readonly status?: Availability['status']
   /** Index of the output reserved at entry, consumed in this step's selection pass. */
   readonly reservation?: number | undefined
@@ -303,6 +303,11 @@ interface HoldEntry {
   readonly name: string
   /** `leaving`: its state was left while it was being acquired, so it is released when that ends. */
   readonly status: 'acquiring' | 'held' | 'leaving' | 'releasing' | 'updating' | 'vacant'
+  /** Entry-only holds also carry the cause of their acquisition. */
+  readonly origin?: readonly number[] | undefined
+  /** Only an update can delay issuing subsequent releases on this exit. */
+  readonly waiting?: boolean | undefined
+  readonly nextRelease?: number | undefined
   readonly changing?: Selection
   readonly hold: Hold
   /** When it came to be held, among everything kept in order; 0 until then. */
@@ -367,6 +372,7 @@ interface Owner {
 
 /** One thing a declaration asks for, under one key: `at` is its place among the keys its `each` gave. */
 interface Wanted {
+  readonly origin?: readonly number[] | undefined
   readonly key: string | undefined
   readonly args: Captured
   readonly at: number
@@ -403,6 +409,11 @@ interface Decl {
   /** The depth of the state that declares it, and which of that state's declarations it is. */
   readonly depth: number
   readonly index: number
+  /** A child starts after the event queue drains, sometimes even in a later step. */
+  readonly origin?: readonly number[] | undefined
+  readonly edits?: PMap<readonly number[]> | undefined
+  /** A removed child can wait through further evaluations before its exit runs. */
+  readonly removals?: PMap<readonly number[]> | undefined
   /** What the fields it is asked from held when it was last asked, or `undefined` before it has been. */
   readonly values: readonly unknown[] | undefined
   /** The keys it was last asked under, in the order its `each` gave them. */
@@ -813,7 +824,14 @@ const endKept = (w: Working, ref: string, kept: PMap<Item>, why: string): void =
  * the state under it ends. It costs by what the entry owns. The state is still on its path while this runs, so that work
  * which is dropped finds the asks it made where they are kept.
  */
-function leave(w: Working, ref: string, depth: number, stopping: boolean, gaveUp: string[]): void {
+function leave(
+  w: Working,
+  ref: string,
+  depth: number,
+  stopping: boolean,
+  gaveUp: string[],
+  order: { tail?: number },
+): void {
   let level = must(current(w, ref).levels[depth])
   // What it declared ends with it, and the states it started first: they are inside it
   for (const place of level.decls) {
@@ -828,8 +846,8 @@ function leave(w: Working, ref: string, depth: number, stopping: boolean, gaveUp
           continue
         }
         const child = current(w, must(must(get(declared.live, id)).ref))
-        if (stopping) stopState(w, child, gaveUp)
-        else stopAlone(w, child)
+        if (stopping) stopState(w, child, gaveUp, order)
+        else stopAlone(w, child, order)
       }
     }
     w.s.decls = drop(w.s.decls, place)
@@ -885,14 +903,38 @@ function leave(w: Working, ref: string, depth: number, stopping: boolean, gaveUp
     const holds = level.holds.filter(Boolean).map((id) => must(get(w.s.holds, id)))
     if (holds.length > 1)
       holds.sort((a, b) => a.since - b.since || (a.changing?.slot ?? a.id) - (b.changing?.slot ?? b.id))
-    for (const hold of holds) {
+    for (let hold of holds) {
+      // Link just the suffix blocked behind an update. No sibling waits
+      // for release completion, and separate exits have separate lists.
+      if (hold.status === 'updating' || (hold.status === 'held' && order.tail !== undefined)) {
+        const slot = hold.changing?.slot ?? hold.id
+        if (order.tail !== undefined) {
+          const prior = must(get(w.s.holds, order.tail))
+          w.s.holds = put(w.s.holds, order.tail, { ...prior, nextRelease: slot })
+          hold = { ...hold, waiting: true }
+        }
+        order.tail = slot
+      }
       if (hold.changing) {
         depart(w, hold, hold.changing)
         continue
       }
       if (hold.status === 'held') {
-        w.out.push({ kind: 'release', hold: hold.id, fn: hold.hold.release })
-        w.s.holds = put(w.s.holds, hold.id, { ...hold, status: 'releasing' })
+        if (hold.waiting) {
+          // Revoke entry-only reports immediately, even though release must wait.
+          w.out.push({
+            kind: 'availability',
+            slot: hold.id,
+            hold: hold.id,
+            revision: 1,
+            status: 'left',
+            retiring: true,
+          })
+          w.s.holds = put(w.s.holds, hold.id, hold)
+        } else {
+          w.out.push({ kind: 'release', hold: hold.id, fn: hold.hold.release })
+          w.s.holds = put(w.s.holds, hold.id, { ...hold, status: 'releasing' })
+        }
         w.s.busy++
       } else if (begunHere(w, hold.id)) {
         // One this step began to acquire is never acquired, and is owed nothing
@@ -1005,7 +1047,8 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
       where,
       name,
       status: 'acquiring',
-      ...(dynamic ? { changing: { slot: id, revision: 0, reservation: w.out.length, origin: w.tracing } } : {}),
+      ...(w.tracing && { origin: w.tracing }),
+      ...(dynamic ? { changing: { slot: id, revision: 0, reservation: w.out.length } } : {}),
       hold,
       since: 0,
       line: r.line,
@@ -1057,13 +1100,14 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
   }
 
   // What it declares to follow from its data is asked once the step has handled everything
-  const decls = node.declared.map((_declared, index) => {
+  const decls = node.declared.map((declared, index) => {
     const place = ++w.s.order
     w.s.decls = put(w.s.decls, place, {
       place,
       ref,
       depth,
       index,
+      ...(declared.kind === 'starts' && w.tracing && { origin: w.tracing }),
       values: undefined,
       asked: NO_KEYS,
       wanted: empty(),
@@ -1103,7 +1147,15 @@ const wrote = (w: Working, r: Running, fields: readonly string[], keep: number, 
       const level = must(r.levels[depth])
       if (hold) {
         if (!Object.is(r.data[field], next[field])) markHold(w, must(level.holds[index]), field)
-      } else w.s.dirty = put(w.s.dirty, must(level.decls[index]), true)
+      } else {
+        const place = must(level.decls[index])
+        w.s.dirty = put(w.s.dirty, place, true)
+        if (must(level.node.declared[index]).kind === 'starts' && !Object.is(r.data[field], next[field])) {
+          const decl = must(get(w.s.decls, place))
+          if (w.tracing || decl.edits)
+            setDecl(w, place, { edits: put(decl.edits ?? empty<readonly number[]>(), field, w.tracing ?? []) })
+        }
+      }
     }
   }
 }
@@ -1166,7 +1218,8 @@ const place = (w: Working, r: Running, root: Node, keep: number, target: readonl
   // The states left are taken down while they are still on the path, innermost first. Dropping work may end asks
   // kept under a state that stays, so the path is put together from what is there once that is done
   const gaveUp: string[] = []
-  for (let depth = r.levels.length - 1; depth > keep; depth--) leave(w, r.ref, depth, false, gaveUp)
+  const order = {}
+  for (let depth = r.levels.length - 1; depth > keep; depth--) leave(w, r.ref, depth, false, gaveUp, order)
   const stays = get(w.s.running, r.ref) ?? r
   const levels = [...stays.levels.slice(0, keep + 1), ...entered]
   // What is in flight is shown as it was until the step ends, when what may have changed is made anew
@@ -2253,7 +2306,7 @@ const keep = (w: Working, r: Running, depth: number, queued: Queued): void => {
 // Check both at intake and when an event comes out of postponement.
 const reporting = (w: Working, id: number, operation?: number): HoldEntry | undefined => {
   const h = generation(w, id)
-  if (!h || h.changing?.retiring || !['acquiring', 'held', 'updating'].includes(h.status)) return undefined
+  if (!h || h.waiting || h.changing?.retiring || !['acquiring', 'held', 'updating'].includes(h.status)) return undefined
   if (operation === undefined) return h
   const s = h.changing
   if (!s || !(s.report === operation || (h.status === 'updating' && s.flight?.id === operation && !s.flight.cancelled)))
@@ -2676,6 +2729,32 @@ const markHold = (w: Working, slot: number, field?: string): void => {
   w.s.affected = put(w.s.affected, slot, put(traces, field, w.tracing ?? []))
 }
 
+// Only a slot that is still entered can be selected again. Slots are never reused.
+// Carry through intermediate holds, but do not retain every entry since startup.
+const causesOf = (
+  w: Working,
+  origin: readonly number[] | undefined,
+  from: readonly string[],
+  edits: PMap<readonly number[]> | undefined,
+  before: readonly unknown[] | undefined,
+  values: readonly unknown[],
+): Set<number> => {
+  const causes = new Set<number>()
+  const add = (ids: readonly number[] | undefined) => {
+    if (!ids) return
+    for (const id of ids) {
+      const live = get(w.s.holds, id)?.changing
+      if (live && !live.left) causes.add(id)
+    }
+  }
+  if (!before) add(origin)
+  if (edits)
+    from.forEach((field, i) => {
+      if (!before || !Object.is(before[i], values[i])) add(get(edits, field))
+    })
+  return causes
+}
+
 const generation = (w: Working, id: number): HoldEntry | undefined => {
   const entry = get(w.s.holds, get(w.s.generations, id) ?? id)
   return entry?.id === id ? entry : undefined
@@ -2699,8 +2778,10 @@ const depart = (w: Working, h: HoldEntry, s: Selection): void => {
   else {
     let status = h.status
     if (status === 'held') {
-      status = 'releasing'
-      w.out.push({ kind: 'release', hold: h.id, fn: h.hold.release })
+      if (!h.waiting) {
+        status = 'releasing'
+        w.out.push({ kind: 'release', hold: h.id, fn: h.hold.release })
+      }
       w.s.busy++
     } else if (status === 'acquiring' && !s.retiring) w.out.push({ kind: 'abort', id: h.id })
     w.s.holds = put(w.s.holds, slot, { ...h, status, changing: { slot, revision, left: true, retiring: true, flight } })
@@ -2737,17 +2818,15 @@ const chooseHold = (w: Working, h: HoldEntry, s: Selection): Selection => {
   }
   if (s.target && (Object.is(input, s.target.input) || same(input, s.target.input))) return { ...s, dependencies }
   const edits = get(w.s.affected, s.slot)
-  const causes = new Set<number>(before ? undefined : s.origin)
-  if (edits && edits !== true)
-    from.forEach((field, i) => {
-      if (!before || !Object.is(before[i], dependencies[i])) for (const id of get(edits, field) ?? []) causes.add(id)
-    })
+  const causes = causesOf(w, h.origin, from, edits === true ? undefined : edits, before, dependencies)
   if (causes.has(s.slot)) {
     defect(w, feedback(h.where, h.name, from), { ref: h.ref, inStep: true })
     return invalid
   }
   const target = { revision, input, because: [...causes, s.slot] }
-  return { ...invalid, target, failure: s.blocked ? s.failure : undefined }
+  // Invalidation consumes a revision but does not select a different valid target.
+  const failure = s.blocked || (s.failure && same(input, s.failure.input)) ? s.failure : undefined
+  return { ...invalid, target, failure }
 }
 
 // Consume only this step's affected declarations. An initial acquisition keeps its entry position
@@ -2764,7 +2843,7 @@ const reconcileHolds = (w: Working): void => {
 const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
   let s = chooseHold(w, h, previous)
   const { slot, revision, target, applied, reservation, flight } = s
-  let { id, status, since } = h
+  let { id, status, since, origin } = h
   const wanted = target && !s.blocked && !s.failure ? target : undefined
   let availability: Availability['status'] = wanted && !w.refusing ? 'pending' : 'failed'
   let supersede: number | undefined
@@ -2788,7 +2867,8 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
       } as const
       if (reservation === undefined) w.out.push(call)
       else w.out[reservation] = call
-      s = { ...s, retiring: false, origin: wanted.because, flight: { id, target: wanted, cancelled: false } }
+      origin = wanted.because
+      s = { ...s, retiring: false, flight: { id, target: wanted, cancelled: false } }
     } else if (reservation !== undefined) {
       w.withdrawn.push(id)
       w.s.busy--
@@ -2822,7 +2902,7 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
     }
   }
   if (s !== previous || status !== h.status || previous.status !== availability) {
-    w.s.holds = put(w.s.holds, slot, { ...h, id, since, status, changing: { ...s, status: availability } })
+    w.s.holds = put(w.s.holds, slot, { ...h, id, since, status, origin, changing: { ...s, status: availability } })
   }
   if (
     id !== h.id ||
@@ -2846,13 +2926,28 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
 // Retain the slot across physical landings. Install the new obligation before a callback can exit.
 const landed = (w: Working, h: HoldEntry, s: Selection, status: 'vacant' | 'held'): void => {
   if (s.left && status === 'held') {
-    // Transfer the in-flight debt straight to release. Its level no longer exists.
-    w.out.push({ kind: 'release', hold: h.id, fn: h.hold.release })
-    w.s.holds = put(w.s.holds, s.slot, {
+    // Transfer the in-flight debt to release. A later update may have
+    // settled first. Issue each ready successor until the next live update.
+    let item: HoldEntry = {
       ...h,
-      status: 'releasing',
+      status: 'held',
       changing: { slot: s.slot, revision: s.revision, left: true, retiring: true },
-    })
+    }
+    if (item.waiting) {
+      w.s.holds = put(w.s.holds, s.slot, item)
+      return
+    }
+    for (;;) {
+      const slot = item.changing?.slot ?? item.id
+      if (item.status === 'updating') {
+        w.s.holds = put(w.s.holds, slot, { ...item, waiting: undefined })
+        break
+      }
+      w.out.push({ kind: 'release', hold: item.id, fn: item.hold.release })
+      w.s.holds = put(w.s.holds, slot, { ...item, status: 'releasing', waiting: undefined, nextRelease: undefined })
+      if (item.nextRelease === undefined) break
+      item = must(get(w.s.holds, item.nextRelease))
+    }
     return
   }
   w.s.busy--
@@ -2889,7 +2984,8 @@ const obtained = (
         ...s,
         blocked,
         retiring: false,
-        failure: current || blocked || (retire && !obsolete) ? { phase: 'acquire', cause } : undefined,
+        failure:
+          current || blocked || (retire && !obsolete) ? { phase: 'acquire', input: target.input, cause } : undefined,
       },
       'vacant',
     )
@@ -2932,7 +3028,8 @@ const updated = (
       ...s,
       blocked,
       retiring: !!(s.left || current || blocked),
-      failure: current || blocked || (retire && !cancelled) ? { phase: 'update', cause } : undefined,
+      failure:
+        current || blocked || (retire && !cancelled) ? { phase: 'update', input: target.input, cause } : undefined,
       applied: skipped ? s.applied : success ? target : undefined,
       report: success ? operation : undefined,
     },
@@ -3019,6 +3116,7 @@ const acquired = (
       }),
     })
   }
+  w.tracing = hold.origin
   tellHold(w, hold, failed)
 }
 
@@ -3060,7 +3158,7 @@ const reported = (w: Working, id: number, event: AnyEvent, type: string, operati
   const hold = reporting(w, id, operation)
   if (hold === undefined || w.refusing) return
   const s = hold.changing
-  const tracing = operation === undefined ? s?.origin : (s?.flight?.target ?? s?.applied)?.because
+  const tracing = operation === undefined ? hold.origin : (s?.flight?.target ?? s?.applied)?.because
   w.back.push({ ref: hold.ref, item: { kind: 'event', event, type, inside: true, hold: id, operation, tracing } })
 }
 
@@ -3190,8 +3288,8 @@ const startTop = (
  * Stops one running state: leaves every state on its path, innermost first, and what it started with them. What
  * is given up is added to `gaveUp`.
  */
-function stopState(w: Working, r: Running, gaveUp: string[]): void {
-  for (let depth = r.levels.length - 1; depth >= 0; depth--) leave(w, r.ref, depth, true, gaveUp)
+function stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: number } = {}): void {
+  for (let depth = r.levels.length - 1; depth >= 0; depth--) leave(w, r.ref, depth, true, gaveUp, order)
   endKept(w, r.ref, current(w, r.ref).kept, 'the state it was kept under was left')
   w.s.running = drop(w.s.running, r.ref)
   if (r.starter === undefined) {
@@ -3235,9 +3333,9 @@ const stopping = (
 }
 
 /** Stops a state its starter no longer asks for, while the starter goes on: a stop of its own, said when it ends. */
-function stopAlone(w: Working, r: Running): void {
+function stopAlone(w: Working, r: Running, order: { tail?: number } = {}): void {
   const gaveUp: string[] = []
-  stopState(w, r, gaveUp)
+  stopState(w, r, gaveUp, order)
   stopping(w, r.ref, [r], gaveUp, true)
 }
 
@@ -3407,7 +3505,8 @@ const keysOfEach = (w: Working, source: readonly string[]): string[] => {
 const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl => {
   const { r, declaration, where } = declarationOf(w, d)
   const values = declaration.from.map((field) => r.data[field])
-  if (!again && d.values !== undefined && values.every((value, at) => Object.is(value, d.values?.[at]))) return d
+  if (!again && d.values !== undefined && values.every((value, at) => Object.is(value, d.values?.[at])))
+    return d.edits ? setDecl(w, d.place, { edits: undefined }) : d
   // All it has is looked at against what it now asks for
   todo(w, d.place)
   const { each } = declaration.declared
@@ -3416,17 +3515,44 @@ const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl 
     const keys = each === undefined ? [undefined] : keysOfEach(w, each(data))
     const asked: (string | undefined)[] = []
     let wanted = empty<Wanted>()
+    const starts = declaration.kind === 'starts'
+    const causes =
+      starts && (d.origin || d.edits) ? causesOf(w, d.origin, declaration.from, d.edits, d.values, values) : undefined
+    const origin = causes?.size ? [...causes] : undefined
     keys.forEach((key: string | undefined) => {
       const item = askFor(w, declaration, data, key)
       if (item === undefined) return
-      wanted = put(wanted, keyOf(key), { ...item, at: asked.length })
+      // Another child can trigger a fresh evaluation before this one
+      // restarts. Equal arguments keep the cause of this key's request.
+      const prior = starts ? get(d.wanted, keyOf(key)) : undefined
+      const by = prior && (prior.origin || origin) && same(prior.args, item.args) ? prior.origin : origin
+      wanted = put(wanted, keyOf(key), { ...item, at: asked.length, ...(by && { origin: by }) })
       asked.push(key)
     })
-    return setDecl(w, d.place, { values, asked, wanted, begun: 0 })
+    const selection = { values, asked, wanted, begun: 0 }
+    if (causes || d.removals) {
+      let removals = d.removals
+      // A later evaluation can restore this key or leave its removal
+      // pending while changing a sibling. Only a new removal gets a cause.
+      if (removals) for (const key of asked) removals = drop(removals, keyOf(key))
+      if (origin)
+        for (const key of d.asked) {
+          const k = keyOf(key)
+          if (!get(wanted, k) && get(d.keys, k) !== undefined)
+            removals = put(removals ?? empty<readonly number[]>(), k, origin)
+        }
+      return setDecl(w, d.place, {
+        ...selection,
+        origin: undefined,
+        edits: undefined,
+        removals: removals?.size ? removals : undefined,
+      })
+    }
+    return setDecl(w, d.place, selection)
   } catch (error) {
     unasked(w, d, declaration, where, error)
     threw?.()
-    return setDecl(w, d.place, { values })
+    return setDecl(w, d.place, { values, edits: undefined })
   }
 }
 
@@ -3521,6 +3647,7 @@ const begin = (w: Working, d: Decl, item: Wanted): void => {
     const ref = childRef(d.ref, declaration.name, key)
     // What a state starts was read with it, so a state that is started is not read again
     const root = taken(w, ref, r.owner) ?? must(declaration.child?.node)
+    w.tracing = item.origin
     const run = start(w, ref, root, args as Fields, r, r.owner)
     // One that could not be started is not asked for again until what it is asked from changes
     if (run === undefined)
@@ -3544,8 +3671,11 @@ const begin = (w: Working, d: Decl, item: Wanted): void => {
 /** Ends one thing a declaration has live: stops the state, stops following the view, or drops the read. */
 const end = (w: Working, d: Decl, live: Live): void => {
   const { level, declaration } = declarationOf(w, d)
-  if (declaration.kind === 'starts') stopAlone(w, current(w, must(live.ref)))
-  else if (declaration.kind === 'follows') {
+  if (declaration.kind === 'starts') {
+    const replacement = get(d.wanted, keyOf(live.key))
+    w.tracing = replacement ? replacement.origin : d.removals && get(d.removals, keyOf(live.key))
+    stopAlone(w, current(w, must(live.ref)))
+  } else if (declaration.kind === 'follows') {
     w.out.push({ kind: 'unfollow', follow: live.id })
     w.s.follows = drop(w.s.follows, live.id)
   } else {
@@ -3566,7 +3696,14 @@ const end = (w: Working, d: Decl, live: Live): void => {
     if (waiting !== undefined) unwait(w, d.ref, d.depth, declaration.name, [waiting])
   }
   const now = must(get(w.s.decls, d.place))
-  setDecl(w, d.place, { live: drop(now.live, live.id), keys: drop(now.keys, keyOf(live.key)), begun: 0 })
+  const key = keyOf(live.key)
+  const removals = now.removals && drop(now.removals, key)
+  setDecl(w, d.place, {
+    live: drop(now.live, live.id),
+    keys: drop(now.keys, key),
+    begun: 0,
+    ...(now.removals && { removals: removals?.size ? removals : undefined }),
+  })
   if (declaration.kind === 'loads') fill(w, d.ref, d.depth, level.entry, 'load', declaration.name)
 }
 

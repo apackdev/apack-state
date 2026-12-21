@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm'
 import { runtime } from '../../runtime/index.ts'
 import { deepStrictEqual as equal, ok } from 'node:assert'
 import { bench, of, only } from '../../conformance/bench.ts'
-import { define } from '../../contract/index.ts'
+import { define, given } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 
@@ -367,4 +367,275 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     equal(releases, 33)
     await live(0)
   })
+}
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  const moving = { ...methods, from: ['key'], args: (d) => d.key }
+  for (const delivery of ['acquired', 'failed', 'report']) {
+    test(name + ': entry-only ' + delivery + ' keeps the cause that entered its state', () => {
+      const b = bench(kernel)
+      const change = () => ({ at: 'idle', data: { key: 1 } })
+      const state = define({
+        data: { key: 0 },
+        initial: 'idle',
+        holds: { parent: { ...moving, acquired: () => ({ at: 'active' }) } },
+        states: {
+          idle: {},
+          active: {
+            holds: { bridge: { ...methods, acquired: delivery === 'acquired' ? change : undefined, failed: change } },
+            internal: { EDIT: change },
+          },
+        },
+        on: { OTHER: () => ({ data: { key: 2 } }) },
+      })
+      const parent = only(b.start('s', state), 'acquire')
+      const bridge = only(b.step(inputOf(parent)), 'acquire')
+      let next = b.step(inputOf(bridge, delivery === 'failed' ? failed : success))
+      if (delivery === 'report') next = b.step({ kind: 'reported', hold: bridge.hold, event: { type: 'EDIT' } })
+      ok(only(next, 'defect').message.includes('circle'))
+      equal(
+        of(next, 'release').some((x) => x.hold === parent.hold),
+        false,
+      )
+      equal(only(b.event('s', 'OTHER'), 'release').hold, parent.hold)
+    })
+  }
+  for (const declaration of ['entry', 'field'])
+    for (const independent of [false, true]) {
+      test(
+        name +
+          ': a postponed event cannot ' +
+          (independent ? 'invent' : 'erase') +
+          ' the cause of a child start by ' +
+          declaration,
+        () => {
+          const b = bench(kernel)
+          const kid = define({ holds: { child: { ...methods, acquired: ({ tell }) => tell('s', { type: 'EDIT' }) } } })
+          const open = () => ({ at: 'active', data: { open: true } })
+          const state = define({
+            data: { key: 0, open: false },
+            initial: 'idle',
+            holds: { parent: { ...moving, acquired: independent ? undefined : open } },
+            states: {
+              idle: { postpones: ['NOISE'] },
+              active: declaration === 'entry' ? { starts: { kid: { state: kid } } } : {},
+            },
+            ...(declaration === 'field' && {
+              starts: { kid: { state: kid, from: ['open'], args: (d) => (d.open ? {} : null) } },
+            }),
+            on: { NOISE() {}, OPEN: open, EDIT: () => ({ data: { key: 1 } }) },
+          })
+          const parent = only(b.start('s', state), 'acquire')
+          if (independent) {
+            b.step(inputOf(parent))
+            b.step({ kind: 'reported', hold: parent.hold, event: { type: 'NOISE' } })
+          } else b.event('s', 'NOISE')
+          const child = only(independent ? b.event('s', 'OPEN') : b.step(inputOf(parent)), 'acquire')
+          const next = b.step(inputOf(child))
+          equal(
+            of(next, 'defect').map((x) => x.message.includes('circle')),
+            independent ? [] : [true],
+          )
+          equal(
+            of(next, 'release').map((x) => x.hold),
+            independent ? [parent.hold] : [],
+          )
+        },
+      )
+    }
+  for (const keyed of [false, true]) {
+    test(name + ': a second evaluation preserves an unchanged pending child request, keyed=' + keyed, () => {
+      const b = bench(kernel)
+      const kid = define({
+        data: { version: given },
+        holds: {
+          bridge: {
+            ...methods,
+            acquired: ({ tell, data }) => {
+              if (data.version === 1) tell('s', { type: 'EDIT' })
+            },
+          },
+        },
+      })
+      const state = define({
+        data: { key: 0, version: 0, extra: false, noise: 0 },
+        initial: 'idle',
+        holds: { parent: { ...moving, acquired: () => ({ at: 'active', data: { version: 1 } }) } },
+        states: { idle: { postpones: ['EXTRA'] }, active: {} },
+        starts: {
+          kid: {
+            state: kid,
+            from: ['version', 'noise'],
+            ...(keyed && { each: () => ['a', 'b'] }),
+            args: (d, key) => ({ version: key === 'b' ? d.noise : d.version }),
+          },
+          other: {
+            state: define({ setup: ({ tell }) => tell('s', { type: 'NOISE' }) }),
+            from: ['extra'],
+            args: (d) => (d.extra ? {} : null),
+          },
+        },
+        on: {
+          EXTRA: () => ({ data: { extra: true } }),
+          NOISE: () => ({ data: { noise: 2 } }),
+          EDIT: () => ({ data: { key: 1 } }),
+        },
+      })
+      const [parent, ...children] = of(b.start('s', state), 'acquire')
+      for (const child of children) b.step(inputOf(child))
+      b.event('s', 'EXTRA')
+      const changed = b.step(inputOf(parent))
+      equal(b.read('s').data.noise, 2)
+      const replacement = of(changed, 'acquire')[0]
+      const output = b.step(inputOf(replacement))
+      ok(only(output, 'defect').message.includes('circle'))
+      equal(of(output, 'release'), [])
+    })
+  }
+  for (const independent of [false, true]) {
+    test(name + ': a second evaluation preserves a pending child removal, independent=' + independent, () => {
+      const b = bench(kernel)
+      const remove = () => ({ at: 'active', data: { open: false } })
+      const state = define({
+        data: { key: 0, open: true, extra: false, noise: 0 },
+        initial: 'idle',
+        holds: { parent: { ...moving, acquired: independent ? undefined : remove } },
+        states: { idle: { postpones: ['EXTRA'] }, active: {} },
+        starts: {
+          kid: {
+            state: define({
+              data: { id: given },
+              exit: ({ tell, data }) => {
+                if (data.id === 'a') tell('s', { type: 'EDIT' })
+              },
+            }),
+            from: ['open', 'noise'],
+            each: (d) => (d.open ? ['a', 'b'] : ['b']),
+            args: (d, key) => ({ id: key === 'a' ? 'a' : d.noise }),
+          },
+          other: {
+            state: define({ setup: ({ tell }) => tell('s', { type: 'NOISE' }) }),
+            from: ['extra'],
+            args: (d) => (d.extra ? {} : null),
+          },
+        },
+        on: {
+          REMOVE: remove,
+          EXTRA: () => ({ data: { extra: true } }),
+          NOISE: () => ({ data: { noise: 1 } }),
+          EDIT: () => ({ data: { key: 1 } }),
+        },
+      })
+      const parent = only(b.start('s', state), 'acquire')
+      // Starting the other child changes b before a exits. Reverse the two
+      // causes to check that b can neither erase nor invent a circle for a.
+      if (independent) {
+        b.step(inputOf(parent))
+        b.step({ kind: 'reported', hold: parent.hold, event: { type: 'EXTRA' } })
+      } else b.event('s', 'EXTRA')
+      const output = independent ? b.event('s', 'REMOVE') : b.step(inputOf(parent))
+      equal(b.read('s').data, { key: 1, open: false, extra: true, noise: 1 })
+      equal(
+        of(output, 'defect').map((x) => x.message.includes('circle')),
+        independent ? [] : [true],
+      )
+      equal(
+        of(output, 'release').map((x) => x.hold),
+        independent ? [parent.hold] : [],
+      )
+    })
+  }
+  test(name + ': a live watcher retains no chain of departed slots', () => {
+    const b = bench(kernel)
+    const side = (at) => ({ holds: { watch: moving }, internal: { NEXT: () => ({ at }) } })
+    let next = b.start('s', define({ data: { key: 0 }, initial: 'a', states: { a: side('b'), b: side('a') } }))
+    let size
+    for (let i = 0; i <= 256; i++) {
+      for (const op of of(next, 'release')) b.step(inputOf(op))
+      const op = only(next, 'acquire')
+      b.step(inputOf(op))
+      ok(kernel.idle(b.config))
+      if (i === 32) size = kernel.size(b.config)
+      if (i === 256) equal(kernel.size(b.config), size)
+      next = b.step({ kind: 'reported', hold: op.hold, event: { type: 'NEXT' } })
+    }
+    equal(of(b.all, 'defect'), [])
+  })
+  for (const action of ['acquire', 'update']) {
+    test(name + ': invalid selection cannot retry the same failed ' + action + ' target', () => {
+      const b = bench(kernel)
+      const state = define({
+        data: { key: action === 'acquire' ? 'B' : 'A' },
+        holds: {
+          h: { ...moving, args: (d) => (d.key === '!' ? new Map() : { value: d.key }), update() {}, failed() {} },
+        },
+        on: { EDIT: (e) => ({ data: { key: e.key } }) },
+      })
+      const change = (key) => b.event('s', { type: 'EDIT', key })
+      const op = only(b.start('s', state), 'acquire')
+      if (action === 'acquire') b.step(inputOf(op, failed))
+      else {
+        b.step(inputOf(op))
+        const release = only(b.step(inputOf(only(change('B'), 'update'), failed)), 'release')
+        b.step(inputOf(release))
+      }
+      only(change('!'), 'defect')
+      const again = change('B')
+      equal(calls(again), [])
+      equal(only(again, 'availability').status, 'failed')
+      equal(only(change('C'), 'acquire').input, { value: 'C' })
+    })
+  }
+  // holds: held.released-in-order
+  for (const reverse of [false, true])
+    for (const nested of [false, true]) {
+      test(
+        name +
+          ': exit orders releases across updates, ' +
+          (nested ? 'nested' : 'siblings') +
+          ', ' +
+          (reverse ? 'last' : 'first') +
+          ' update lands first',
+        () => {
+          const b = bench(kernel)
+          const item = { ...moving, update() {} }
+          const rest = { last: item, static: methods }
+          const state = define({
+            data: { key: 0 },
+            holds: nested ? rest : { first: item, ...rest },
+            ...(nested && { initial: 'in', states: { in: { holds: { first: item } } } }),
+            on: { EDIT: () => ({ data: { key: 1 } }) },
+          })
+          const opened = of(b.start('s', state), 'acquire')
+          const [first, last, plain] = nested ? [opened[2], opened[0], opened[1]] : opened
+          for (const call of opened) b.step(inputOf(call))
+          const updates = of(b.event('s', 'EDIT'), 'update')
+          const settle = (op, skip) =>
+            b.step(
+              inputOf(
+                updates.find((x) => x.hold === op.hold),
+                skip ? failed : success,
+                skip ? { skipped: true } : {},
+              ),
+            )
+          const exit = b.stop()
+          equal(of(exit, 'release'), [])
+          const early = settle(reverse ? last : first, true)
+          equal(
+            of(early, 'release').map((x) => x.hold),
+            reverse ? [] : [first.hold],
+          )
+          const late = settle(reverse ? first : last, false)
+          const releases = of([...early, ...late], 'release')
+          equal(
+            releases.map((x) => x.hold),
+            [first.hold, last.hold, plain.hold],
+          )
+          for (const call of releases.reverse()) b.step(inputOf(call))
+          equal(of(b.all, 'defect'), [])
+          only(b.all, 'stopped')
+          ok(kernel.idle(b.config))
+        },
+      )
+    }
 }

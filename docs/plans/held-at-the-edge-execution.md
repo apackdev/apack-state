@@ -1274,8 +1274,10 @@ until row 22 supplies the bounded path. No borrow API yet.
   reports. Preserve handle recovery in `data.plain-values` while requiring explicit success before
   granting access or replacing an instance. Cover the adapter error code `HOLD_RELEASE_UNCONFIRMED`.
   Prove restoration after a started update and fresh acquisition once retirement begins. Check
-  feedback across delayed release and reacquisition and a later independent change. Distinguish
-  handler rollback from store abort for capture history.
+  feedback through entry-only holds, delayed release and children started after postponement.
+  Exercise an independent edit too. Bound retained causes under repeated exits. Land simultaneous
+  updates in both orders during stop. Confirm that invalidation cannot retry failed arguments.
+  Distinguish handler rollback from store abort for capture history.
 - Rewrite [open-files.ts](../../exemplars/open-files.ts) using the [watcher case](../held-finished.md#open-files).
   Compare current apack code to the exemplar. Exercise a real filesystem adapter as well as the model.
   Delay arming beyond `add()`, miss a write, then rearm after a same-path replacement. Order all

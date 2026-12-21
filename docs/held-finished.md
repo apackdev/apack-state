@@ -152,7 +152,10 @@ returning `undefined` owes one `release(undefined)`. A missing result must never
 5. Preserve debt for any live handle and operation through exit. Keep busy, idle and owner accounting
    consistent with existing work. A clean failure awaiting new arguments has no live resource to drain.
    Keep the innermost-first exit order, declaration order for aborting acquisitions and acquisition
-   order for giving back live handles. A blocked borrower can delay completion of its own release.
+   order for giving back live handles. If an update still owns the next handle, retire every
+   generation on exit but withhold later releases on that exit until the update settles or skips.
+   Issue the ready releases in order without waiting for each to complete. Independent exits do
+   not share this queue. A blocked borrower can delay completion of its own release.
 
 ### When a step runs out of budget
 
@@ -185,6 +188,12 @@ postponed reports. Test A's `acquired` changing B, then B releasing, reacquiring
 Record the cause when a lifecycle call reports. If an update reports an edit to its own inputs,
 delaying delivery until after success cannot turn that edit into an independent change. Diagnose
 the cycle before launching another update. Block grants as for invalid selection until recovery.
+Carry the initiating cause through entry-only holds, including short holds. A child started during
+reconciliation inherits the cause of entry and the last actual edits to its changed dependencies.
+A pending child keeps its cause per key across evaluations that return equal arguments, even
+when another child changes. An unrelated postponed event can neither add nor erase that cause.
+Only still-entered slots can
+participate in another selection. Drop departed identifiers as the chain advances.
 An independent later input starts a new chain. The [file watcher](#open-files) illustrates why
 the distinction depends on what caused the change, even when an update is in flight.
 A halt or step limit must still admit teardown and late settlements.
@@ -229,6 +238,11 @@ must converge from that state. If the adapter cannot restore arbitrary partial c
 | Current update fails | Revoke access, record the failed target and retire the possibly altered instance. Only confirmed teardown and a later distinct target allow a new acquisition. |
 | Superseded update settles after cancellation | Suppress the obsolete application failure. Restore the latest target or finish retirement. Observe all promise rejections. |
 | Release fails, an acquire result is unreadable, or the generation's teardown or superseded update times out | Record uncertainty separately. Refuse grants and automatic retries on this slot, even on a later argument change. Keep responsibility for late results. |
+
+A distinct target requires structurally different valid arguments. A failed B followed by an
+invalid selection and another B stays failed. A valid C permits retry after confirmed cleanup.
+This is independent of revision numbers. Returning to a healthy A after invalidation still gets
+a fresh revision so a stale waiter cannot claim the new selection.
 
 Deliver current acquisition and update failures to `failed`, or emit a defect if absent. Always report
 a release failure, including during replacement. If the state is active and waiting for a replacement,

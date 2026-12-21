@@ -749,7 +749,7 @@ export const CLAIMS = [
   // ---- What a state holds ----
   {
     id: 'held.follows-fields',
-    says: 'A changing hold selects only from its named fields, once on entry and once per changed dependency tuple at the end of a publishing step, even a halted one. Equal arguments preserve a valid target. Invalid selections and causal cycles revoke readiness until independent recovery.',
+    says: 'A changing hold selects only from its named fields, once on entry and once per changed dependency tuple at the end of a publishing step, even a halted one. Equal arguments preserve a valid target. Invalid selections and causal cycles revoke readiness until independent recovery. Feedback through entry-only holds and child starts retains its initiating cause.',
     from: 'docs/held-finished.md, Computing one decision per affected hold',
     needs: { ...BEHAVIOUR, types: 2, exemplar: 2, real: 5 },
   },
@@ -761,7 +761,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.confirmed-handoff',
-    says: 'Replacement waits for published, confirmed release. Uncertain ownership blocks automatic replacement for this declaration until exit. Late or repeated settlements cannot pay a different debt.',
+    says: 'Replacement waits for published, confirmed release. Uncertain ownership blocks automatic replacement for this declaration until exit. Late or repeated settlements cannot pay a different debt. A clean failure requires different valid arguments before retry.',
     from: 'docs/held-finished.md, Failure and recovery',
     needs: PROTOCOL,
   },
@@ -779,7 +779,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.released-in-order',
-    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held.',
+    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. An outstanding update delays later release instructions on the same exit until it settles or skips.',
     from: 'review of pull request 195',
     needs: BEHAVIOUR,
   },

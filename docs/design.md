@@ -725,12 +725,15 @@ Settled in it, each a claim in [claims.md](claims.md):
 - **The host owns the handle.** An argument may be `undefined`. Construct sockets and other non-plain objects
   in `acquire`. The kernel knows only the slot, generation, selection, operation and plain outcome.
   The host installs published availability and revocations before any observer sees that step.
-  A clean failure waits for a different target. Uncertain setup or teardown blocks that slot until exit.
+  A clean failure waits for structurally different valid arguments. Invalid selections do not enable
+  a retry. Uncertain setup or teardown blocks that slot until exit.
   If an adapter cannot unwind partial setup, throw with `code: 'HOLD_RELEASE_UNCONFIRMED'`.
 - **Reports are internal events.** The `report` passed to `acquire` lasts until generation retirement.
   An update can report only while running. Delivery checks ownership again after postponement.
   A report from a successful update can still be handled for that applied revision. A callback or report
   feeding its own selection, directly or through other holds, revokes availability and reports one defect.
+  This includes entry-only holds and children begun after postponed events run. Only the actual
+  triggering edits and entry contribute to the cause. A departed slot cannot be selected again.
   An independent edit can recover. See [the watcher example](../exemplars/open-files.ts) for how an
   external hint requests a separate stat without directly changing the files being watched.
 - **A state with a write is left only by the write's `done`.** Until the write settles, any other move out of the
@@ -792,7 +795,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   at stage 4 and the real one at stage 5, not by a case of the suite, which could only be vacuous.
 - **The order holds are given back in.** Leaving a state aborts what it was still acquiring, in the order declared,
   then releases what it holds, in the order each came to be held. States are left innermost first, so across states
-  what was entered last is given back first.
+  what was entered last is given back first. An outstanding update delays its own release and later
+  release instructions on that exit. Retirement is immediate. Once the update settles or skips, issue
+  each ready release in order without waiting for earlier releases to complete.
 - **Limits.** The budget is looked at before each handler a step begins, from its queue or a batch of progress,
   and a move's exits run whole. A step that has a handler to begin once it has run `budget` handlers is halted, and
   its defect says how many it ran. The exits a move runs count against the budget, but a move is not halted partway,
