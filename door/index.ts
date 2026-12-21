@@ -7,6 +7,7 @@ import {
   type AskFailure,
   type AnyEvent,
   answered as answeredPlain,
+  builderTable,
   define,
   detached,
   type Def,
@@ -2351,7 +2352,7 @@ const same = <T>(entry: T): T => entry
 const load = (...given: readonly unknown[]): unknown => {
   const ask = given.length >= 3 && typeof given[1] === 'string'
   const options = ask ? given[2] : given[0]
-  if (!isTable(options)) return options
+  if (!builderTable(options, 'the load options table')) return options
   return standing(ask ? askLoad(given[0], given[1] as string, options) : options, 'named')
 }
 /** The fields of options that hold something: an option written as `undefined` is one not given. */
@@ -2366,7 +2367,7 @@ const timer =
   (each: boolean) =>
   (options?: unknown): unknown => {
     if (options === undefined) return each ? { each: true, expired: nothingMore } : { expired: nothingMore }
-    if (!isTable(options)) return options
+    if (!builderTable(options, 'the timer options table')) return options
     const made = { expired: nothingMore, ...present(options) }
     return each ? { ...made, each: true } : made
   }
@@ -2420,7 +2421,7 @@ const calling =
     const own = built.length < 2
     const aimed = !own && typeof built[0] === 'function'
     const options = own ? built[0] : built[2]
-    if (!isTable(options)) return options
+    if (!builderTable(options, 'the call options table')) return options
     const { args, work, progress, done, ...policy } = options
     // Given the key first for an `each`, then what it was called with where it was called with anything. Where its
     // `args` is no function, left out or written `undefined`, an ask called with nothing asks with `{}`, as every
@@ -2510,8 +2511,8 @@ const BUILDERS: Readonly<Record<string, (...given: readonly never[]) => unknown>
   holds: same,
   write: same,
   run: same,
-  starts: (entry: unknown) => (isTable(entry) ? standing(entry, 'whole') : entry),
-  follows: (entry: unknown) => (isTable(entry) ? standing(entry, 'named') : entry),
+  starts: (entry: unknown) => (builderTable(entry, 'the start options table') ? standing(entry, 'whole') : entry),
+  follows: (entry: unknown) => (builderTable(entry, 'the follow options table') ? standing(entry, 'named') : entry),
   loads: load,
 }
 
@@ -2541,11 +2542,11 @@ const plain = (typed: Table, along: readonly string[] = []): Def => {
   if (typeof def['calls'] === 'function') build('calls', callsAlong(here))
   build('arms', ARMS)
   const states = def['states']
-  if (isTable(states)) {
+  if (builderTable(states, 'the states table')) {
     def['states'] = Object.fromEntries(
       Object.keys(states).map((name) => {
         const inner = states[name]
-        return [name, isTable(inner) ? plain(inner, here) : inner]
+        return [name, builderTable(inner, `the state '${name}'`) ? plain(inner, here) : inner]
       }),
     )
   }
@@ -2629,7 +2630,10 @@ const requireScope = (invocation: object): void => {
  * or keyed timer is declared. Each handler invocation allocates one flat scope object.
  */
 const buildState = (def: Table, resolve: ((name: string) => string) | undefined, peers: ReadonlySet<string>): Def => {
-  if (Array.isArray(def)) return define(def as Def)
+  if (!builderTable(def, 'the definition')) {
+    if (Array.isArray(def)) return define(def as Def)
+    throw new TypeError('the definition is not a table')
+  }
   // Handlers share the call and timer kinds collected as their definition is lowered.
   const each = new Set<string>()
   const keyed = new Set<string>()

@@ -630,27 +630,23 @@ const pathOf = (open: readonly PlainFrame[]): string => {
   return out
 }
 
-const safeCheckPlain = (value: object, what: string, open?: readonly PlainFrame[]): boolean => {
-  let ok: boolean
-  let array = false
-  let proto: unknown
+// A builder must validate a container before copying fields or positions would hide its prototype.
+const containerKind = (value: object, what: string): 'array' | 'table' => {
+  let proto: object | null
   try {
     proto = Object.getPrototypeOf(value)
-    array = Array.isArray(value)
-    ok =
-      !ArrayBuffer.isView(value) && (array ? proto === Array.prototype : proto === null || proto === Object.prototype)
+    if (Array.isArray(value)) {
+      if (proto === Array.prototype) return 'array'
+    } else if (!ArrayBuffer.isView(value) && (proto === null || proto === Object.prototype)) return 'table'
   } catch {
-    throw new TypeError(
-      `${open !== undefined ? `${what} at ${pathOf(open)}` : what} is not plain data (non-plain object)`,
-    )
+    throw new TypeError(`${what} is not plain data (non-plain object)`)
   }
-  if (!ok) {
-    throw new TypeError(
-      `${open !== undefined ? `${what} at ${pathOf(open)}` : what} is not plain data (${kindOf(value, proto)})`,
-    )
-  }
-  return array
+  throw new TypeError(`${what} is not plain data (${kindOf(value, proto)})`)
 }
+
+/** Leave arrays and scalars intact for the kernel to diagnose where a table belongs. */
+export const builderTable = (value: unknown, what: string): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && containerKind(value, what) === 'table'
 
 const errorText = (error: unknown): string => {
   try {
@@ -699,7 +695,7 @@ const readNames = (array: object, what: string, copy?: string[]): void => {
 
 /** Copy a declaration's names before the door adds an each field. Leave non-lists for the kernel to refuse. */
 export const copyNames = (value: unknown, what: string): readonly string[] | undefined => {
-  if (typeof value !== 'object' || value === null || !safeCheckPlain(value, what)) return undefined
+  if (typeof value !== 'object' || value === null || containerKind(value, what) !== 'array') return undefined
   const names: string[] = []
   readNames(value, what, names)
   return Object.freeze(names)

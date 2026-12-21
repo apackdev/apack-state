@@ -97,6 +97,97 @@ test('a bad nested form is refused before the net resolves any follows', () => {
   equal(names, [])
 })
 
+test('state and option builders reject non-plain objects before they can become empty declarations', () => {
+  const places = {
+    root: (value) => value,
+    states: (value) => ({ initial: 'inner', states: value }),
+    inner: (value) => ({ initial: 'inner', states: { inner: value } }),
+    timer: (value) => ({ arms: ({ single }) => ({ t: single(value) }) }),
+    keyed: (value) => ({ arms: ({ each }) => ({ t: each(value) }) }),
+    call: (value) => ({ calls: ({ single }) => ({ c: single(value) }) }),
+    ask: (value) => ({ calls: ({ each }) => ({ c: each('svc', 'GET', value) }) }),
+    start: (value) => ({ starts: (start) => ({ c: start(value) }) }),
+    follow: (value) => ({ follows: (follow) => ({ v: follow(value) }) }),
+    load: (value) => ({ loads: (load) => ({ l: load(value) }) }),
+    query: (value) => ({ loads: (load) => ({ l: load('svc', 'GET', value) }) }),
+  }
+  for (const build of [state(), defineNet().state()]) {
+    for (const [where, wrap] of Object.entries(places)) {
+      for (const value of [new Map(), new Date(), Promise.resolve({}), new Opaque(1)]) {
+        const error = { name: 'TypeError', message: new RegExp('not plain data .*' + value.constructor.name) }
+        throws(() => build(wrap(value)), error, where)
+      }
+    }
+  }
+})
+
+test('a builder never reads fields or asks again for the prototype of an invalid option', () => {
+  const reads = []
+  const option = new Proxy(new Map(), {
+    getPrototypeOf(target) {
+      reads.push('prototype')
+      return Reflect.getPrototypeOf(target)
+    },
+    ownKeys() {
+      reads.push('keys')
+      return []
+    },
+  })
+  throws(() => state()({ arms: ({ single }) => ({ t: single(option) }) }), /Map/)
+  equal(reads, ['prototype'])
+  const unreadable = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        throw 'unreadable'
+      },
+    },
+  )
+  throws(() => state()({ initial: 'a', states: { a: unreadable } }), {
+    name: 'TypeError',
+    message: /state 'a'.*non-plain object/,
+  })
+  const view = Object.setPrototypeOf(new Uint8Array(2), null)
+  throws(() => state()({ arms: ({ single }) => ({ t: single(view) }) }), /timer.*ArrayBufferView/)
+})
+
+test('each builder call observes the options at that call', () => {
+  const options = { after: 1 }
+  const def = state()({
+    arms: ({ single }) => {
+      const first = single(options)
+      options.after = 2
+      return { first, second: single(options) }
+    },
+  })
+  equal([def.arms.first.after, def.arms.second.after], [1, 2])
+  Object.setPrototypeOf(options, Date.prototype)
+  throws(() => state()({ arms: ({ single }) => ({ t: single(options) }) }), /timer.*Date/)
+})
+
+test('plain and null-prototype declarations keep the author as the getter and builder receiver', () => {
+  for (const prototype of [Object.prototype, null]) {
+    const receivers = []
+    const inner = Object.setPrototypeOf(
+      {
+        get arms() {
+          receivers.push(this)
+          return function ({ single }) {
+            receivers.push(this)
+            return { t: single(Object.assign(Object.create(prototype), { after: 3 })) }
+          }
+        },
+      },
+      prototype,
+    )
+    const states = Object.assign(Object.create(prototype), { inner })
+    const def = state()(Object.assign(Object.create(prototype), { initial: 'inner', states }))
+    equal(def.states.inner.arms.t.after, 3)
+    equal(receivers.length, 2)
+    ok(receivers.every((receiver) => receiver === inner))
+  }
+})
+
 test('typed definitions inspect data through its own descriptor, including nested and named states', () => {
   const net = defineNet()
   for (const build of [state(), net.define('root')()]) {
