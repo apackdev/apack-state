@@ -8,9 +8,19 @@ import { host } from './host.ts'
 
 type Signature = { inode: number; mtimeMs: number; size: number } | null
 type Watched = Record<string, number>
-type File = { openedAs: string; request: number; signature?: Signature; failure?: string; changed: boolean }
+// Each OPEN captures a distinct plain object. Reusing this definition in a second
+// owner cannot join or cancel the first owner's scan, even at the same path and revision.
+type Opening = { path: string }
+type File = {
+  opening: Opening
+  openedAs: string
+  request: number
+  signature?: Signature
+  failure?: string
+  changed: boolean
+}
 type Files = Record<string, File>
-type Ticket = { path: string; revision: number; request: number }
+type Ticket = { opening: Opening; revision: number; request: number }
 type Sample = { signature: Signature } | { failure: string }
 
 interface Watcher {
@@ -48,44 +58,52 @@ const synchronize = (watcher: Watcher, armed: (path: string, revision: number) =
   }
 }
 
+// Even a null-prototype object or throwing conversion must not hide a teardown failure.
+const describe = (error: unknown): string => {
+  try {
+    return String(error)
+  } catch {
+    return 'an unreadable error'
+  }
+}
+
 // Only work joins the physical reads. A new request during a stat needs a *later* sample. All such
 // requests share one trailing scan. Closing forgets both and settles callers without waiting on disk.
 const scans = (disk: Disk) => {
   type Result = Promise<Sample | undefined>
   type Batch = { revision: number; active: Result; trailing?: Result; cancel: () => void }
-  const pending = new Map<string, Batch>()
+  const pending = new WeakMap<Opening, Batch>()
   const sample = async (path: string): Promise<Sample> => {
     try {
       return { signature: await disk.stat(path) }
     } catch (error) {
-      return { failure: String(error) }
+      return { failure: describe(error) }
     }
   }
-  const forget = ({ path, revision }: Pick<Ticket, 'path' | 'revision'>) => {
-    const batch = pending.get(path)
-    if (batch?.revision !== revision) return
-    pending.delete(path)
-    batch.cancel()
+  const forget = (opening: Opening) => {
+    const batch = pending.get(opening)
+    pending.delete(opening)
+    batch?.cancel()
   }
   const read = (ticket: Ticket): Result => {
-    const { path, revision } = ticket
-    const batch = pending.get(path)
+    const { opening, revision } = ticket
+    const batch = pending.get(opening)
     if (batch) {
       if (batch.revision > revision) return Promise.resolve(undefined)
       if (batch.revision === revision) {
         return (batch.trailing ??= batch.active.then((result) => result && read(ticket)))
       }
-      forget({ path, revision: batch.revision })
+      forget(opening)
     }
     let cancel!: () => void
     const closed = new Promise<undefined>((done) => {
       cancel = () => done(undefined)
     })
-    const active = Promise.race([sample(path), closed]).then((result) => {
-      if (pending.get(path)?.active === active) pending.delete(path)
+    const active = Promise.race([sample(opening.path), closed]).then((result) => {
+      if (pending.get(opening)?.active === active) pending.delete(opening)
       return result
     })
-    pending.set(path, { revision, active, cancel })
+    pending.set(opening, { revision, active, cancel })
     return active
   }
   return { read, forget }
@@ -94,7 +112,7 @@ const scans = (disk: Disk) => {
 type Change = { path: string; changeType: 'add' | 'change' | 'unlink'; mtimeMs: number }
 type Shape = {
   data: { next: number; watched: Watched; files: Files; watchFailure: string | null }
-  calls: { read: { each: Ticket }; forget: { many: Pick<Ticket, 'path' | 'revision'> } }
+  calls: { read: { each: Ticket }; forget: { many: Opening } }
   reports: { type: 'FILE_CHANGED'; change: Change }
 }
 type Events =
@@ -113,7 +131,7 @@ const issue = (data: Read<Shape['data']>, paths = Object.keys(data.watched)) => 
     const file = files[path]!
     const request = file.request + 1
     files[path] = { ...file, request }
-    return { path, request, revision: data.watched[path]! }
+    return { opening: file.opening, request, revision: data.watched[path]! }
   })
   return { tickets, files }
 }
@@ -141,7 +159,7 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
             try {
               await watcher.close()
             } catch (error) {
-              throw Object.assign(new Error(`${String(cause)}. Cleanup failed with ${String(error)}`, { cause }), {
+              throw Object.assign(new Error(`${describe(cause)}. Cleanup failed with ${describe(error)}`, { cause }), {
                 code: 'HOLD_RELEASE_UNCONFIRMED',
               })
             }
@@ -160,12 +178,13 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
         const file = data.files[path]
         if (file) return { data: { files: { ...data.files, [path]: { ...file, openedAs } } } }
         const revision = data.next + 1
-        call('read', path, { path, revision, request: 1 })
+        const opening = { path }
+        call('read', path, { opening, revision, request: 1 })
         return {
           data: {
             next: revision,
             watched: { ...data.watched, [path]: revision },
-            files: { ...data.files, [path]: { openedAs, request: 1, changed: false } },
+            files: { ...data.files, [path]: { opening, openedAs, request: 1, changed: false } },
           },
         }
       },
@@ -173,9 +192,9 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
         const path = disk.resolve(name)
         const { [path]: revision, ...watched } = data.watched
         if (revision === undefined) return
-        const { [path]: _closed, ...files } = data.files
+        const { [path]: closed, ...files } = data.files
         cancel('read', path)
-        call('forget', { path, revision })
+        call('forget', closed!.opening)
         return { data: { watched, files } }
       },
       REOPEN: ({ path }, { raise }) => {
@@ -184,7 +203,7 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
       },
       CHECK_ALL: (_event, { data, call }) => {
         const { tickets, files } = issue(data)
-        for (const ticket of tickets) call('read', ticket.path, ticket)
+        for (const ticket of tickets) call('read', ticket.opening.path, ticket)
         return { data: { files } }
       },
     },
@@ -221,9 +240,10 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
         call('read', path, tickets[0]!)
         return { data: { files } }
       },
-      SAMPLED: ({ ticket: { path, request, revision }, result }, { data, report, now }) => {
+      SAMPLED: ({ ticket: { opening, request, revision }, result }, { data, report, now }) => {
+        const { path } = opening
         const file = data.files[path]
-        if (data.watched[path] !== revision || file?.request !== request) return
+        if (data.watched[path] !== revision || file?.opening !== opening || file.request !== request) return
         if ('failure' in result)
           return { data: { files: { ...data.files, [path]: { ...file, failure: result.failure } } } }
         const { signature: before, openedAs } = file
@@ -233,7 +253,10 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
           (before?.inode !== signature?.inode ||
             before?.mtimeMs !== signature?.mtimeMs ||
             before?.size !== signature?.size)
-        const files = { ...data.files, [path]: { openedAs, request, signature, changed: changed || file.changed } }
+        const files = {
+          ...data.files,
+          [path]: { opening, openedAs, request, signature, changed: changed || file.changed },
+        }
         if (!changed) return { data: { files } }
         report({
           type: 'FILE_CHANGED',

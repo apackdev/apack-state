@@ -62,6 +62,9 @@ At apack `1b6afd4107`, `code/be/services/open-file-watcher.ts` reaches through a
 and unwatch paths. The previous example watched one directory and filtered notifications in state.
 [The new version](../../exemplars/open-files.ts) names the paths and their watch revisions in data.
 The adapter knows when coverage is effective and performs a post-arm read to close the observation gap.
+Every opening gets a plain object shared by its tickets. The scan adapter keys pending reads by
+that object, so two owners of one definition can close the same path independently. This uses
+[the existing handover identity guarantee](row-18/decisions.md#which-snapshot-to-reuse).
 The state checks both the opening revision and the order of requests across single and batch reads.
 This keeps stale samples from triggering a badge or rearming a closed path. Application migration and
 deadline trials are separate work.

@@ -51,6 +51,67 @@ for (const [label, start] of [
   ['reference', runtime(reference)],
   ['core (package)', system],
 ]) {
+  test(`${label} closing a path in one owner cannot cancel another owner's check of the same path`, async (t) => {
+    const sys = start({ clock })
+    t.after(() => sys.close())
+    const blocked = Promise.withResolvers()
+    const reading = Promise.withResolvers()
+    let late = false
+    const def = openFiles(
+      {
+        ...inert,
+        stat: () => {
+          if (!late) return signature(1)
+          reading.resolve()
+          return blocked.promise
+        },
+      },
+      [a],
+    )
+    const first = sys.start('first', def)
+    await sys.settled()
+    const second = sys.start('second', def)
+    await sys.settled()
+    late = true
+    const check = sys.ask(second, 'CHECK')
+    await reading.promise
+    await sys.send(first, { type: 'CLOSE', path: a })
+    blocked.resolve(signature(2))
+    ok((await check).ok)
+    await sys.settled()
+    equal(sys.read(first).data.files, {})
+    equal(sys.read(second).data.files[a].signature, signature(2))
+  })
+
+  test(`${label} an unprintable failure cannot permit reacquisition after failed setup cleanup`, async (t) => {
+    let attempts = 0
+    const seen = editor(
+      t,
+      start,
+      {
+        ...inert,
+        stat: () => signature(1),
+        watch: () => {
+          attempts++
+          return {
+            ...inert.watch(),
+            async add() {
+              throw Error('failed to arm')
+            },
+            async close() {
+              throw Object.create(null)
+            },
+          }
+        },
+      },
+      [a],
+    )
+    await seen.sys.settled()
+    await seen.send('CLOSE', a)
+    await seen.sys.settled()
+    equal(attempts, 1)
+    match(seen.data().watchFailure, /Cleanup failed/)
+  })
   // holds: held.follows-fields
   test(
     `${label} detects a missed write after arming, then follows the replacement inode`,
