@@ -7,7 +7,9 @@ import {
   type AskFailure,
   type AnyEvent,
   answered as answeredPlain,
+  builderTable,
   define,
+  detached,
   type Def,
   type Forwarded,
   given as contractGiven,
@@ -23,10 +25,10 @@ import {
   type WorkFailure,
   type WorkScope,
 } from '../contract/index.ts'
-import { executing, decorate, compositionKey, standalone, outsideHandler } from '../contract/change.ts'
+import { executing, compositionKey, standalone, outsideHandler } from '../contract/change.ts'
 import { refusedName } from '../contract/result.ts'
 import { workEntry, wrapWork } from '../contract/work.ts'
-import { askLoad, deferring, forms, pendingWork } from './forms.ts'
+import { askLoad, deferring, forms, isTable, pendingWork } from './forms.ts'
 import {
   standing,
   type ArgsGiven,
@@ -2347,13 +2349,12 @@ type Table = Readonly<Record<string, unknown>>
 const same = <T>(entry: T): T => entry
 
 /** A load as it is written: its own work, or whom it asks, the ask's name and the rest. */
-const load = (...given: readonly unknown[]): unknown =>
-  standing(
-    (given.length >= 3 && typeof given[1] === 'string'
-      ? askLoad(given[0], given[1], given[2] as Table)
-      : given[0]) as Table,
-    'named',
-  )
+const load = (...given: readonly unknown[]): unknown => {
+  const ask = given.length >= 3 && typeof given[1] === 'string'
+  const options = ask ? given[2] : given[0]
+  if (!builderTable(options, 'the load options table')) return options
+  return standing(ask ? askLoad(given[0], given[1] as string, options) : options, 'named')
+}
 /** The fields of options that hold something: an option written as `undefined` is one not given. */
 const present = (options: Table): Table =>
   Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined))
@@ -2366,8 +2367,8 @@ const timer =
   (each: boolean) =>
   (options?: unknown): unknown => {
     if (options === undefined) return each ? { each: true, expired: nothingMore } : { expired: nothingMore }
-    if (options === null || typeof options !== 'object') return options
-    const made = { expired: nothingMore, ...present(options as Table) }
+    if (!builderTable(options, 'the timer options table')) return options
+    const made = { expired: nothingMore, ...present(options) }
     return each ? { ...made, each: true } : made
   }
 
@@ -2420,8 +2421,8 @@ const calling =
     const own = built.length < 2
     const aimed = !own && typeof built[0] === 'function'
     const options = own ? built[0] : built[2]
-    if (options === null || typeof options !== 'object') return options
-    const { args, work, progress, done, ...policy } = options as Table
+    if (!builderTable(options, 'the call options table')) return options
+    const { args, work, progress, done, ...policy } = options
     // Given the key first for an `each`, then what it was called with where it was called with anything. Where its
     // `args` is no function, left out or written `undefined`, an ask called with nothing asks with `{}`, as every
     // form that has none does, and its own work is given nothing. What is neither is handed on as it is, for a
@@ -2455,7 +2456,7 @@ const calling =
             ),
     }
     if (typeof made['args'] === 'function' && aimed) TARGETED.add(made['args'])
-    if (typeof progress === 'function') made['progress'] = unboxed(progress as Fn)
+    if (progress !== undefined) made['progress'] = typeof progress === 'function' ? unboxed(progress as Fn) : progress
     if (typeof done === 'function') {
       // An ask's work gives how the ask ended, which is what its `done` is given; work that failed is a failure of it
       const ended = (outcome: unknown, scope: unknown): unknown => {
@@ -2510,8 +2511,8 @@ const BUILDERS: Readonly<Record<string, (...given: readonly never[]) => unknown>
   holds: same,
   write: same,
   run: same,
-  starts: (entry: Readonly<Record<string, unknown>>) => standing(entry, 'whole'),
-  follows: (entry: Readonly<Record<string, unknown>>) => standing(entry, 'named'),
+  starts: (entry: unknown) => (builderTable(entry, 'the start options table') ? standing(entry, 'whole') : entry),
+  follows: (entry: unknown) => (builderTable(entry, 'the follow options table') ? standing(entry, 'named') : entry),
   loads: load,
 }
 
@@ -2521,7 +2522,7 @@ const BUILDERS: Readonly<Record<string, (...given: readonly never[]) => unknown>
  */
 const plain = (typed: Table, along: readonly string[] = []): Def => {
   // A builder or a declaration getter can change a table shared by several substates.
-  // Give it the author's receiver. Only the completed declaration goes to define.
+  // Give it the author's receiver. Only detach the completed declaration.
   const def: Record<string, unknown> = Object.create(null)
   for (const key of Reflect.ownKeys(typed)) {
     if (typeof key !== 'string') continue
@@ -2537,77 +2538,19 @@ const plain = (typed: Table, along: readonly string[] = []): Def => {
   }
   for (const [key, argument] of Object.entries(BUILDERS)) build(key, argument)
   const starts = def['starts']
-  const here = starts !== null && typeof starts === 'object' ? [...along, ...Object.keys(starts)] : along
+  const here = isTable(starts) ? [...along, ...Object.keys(starts)] : along
   if (typeof def['calls'] === 'function') build('calls', callsAlong(here))
   build('arms', ARMS)
-  const states = def['states'] as Readonly<Record<string, Table>> | undefined
-  if (states !== undefined) {
-    def['states'] = Object.fromEntries(Object.keys(states).map((name) => [name, plain(states[name] ?? {}, here)]))
+  const states = def['states']
+  if (builderTable(states, 'the states table')) {
+    def['states'] = Object.fromEntries(
+      Object.keys(states).map((name) => {
+        const inner = states[name]
+        return [name, builderTable(inner, `the state '${name}'`) ? plain(inner, here) : inner]
+      }),
+    )
   }
   return def as Def
-}
-
-/**
- * The same definition, with each handler wrapped once by `scoped` (receiving its scope index `at`), each work made by
- * `worked`, and each follow by `followed`.
- */
-const through = (
-  def: Def,
-  scoped: (fn: Fn, at: number) => Fn,
-  options: {
-    readonly worked?: (fn: Fn) => Fn
-    readonly followed?: (follow: Table) => Table
-  } = {},
-): Def => {
-  const { worked = same, followed = same } = options
-  /** A handler whose scope is the argument at `at`. */
-  const step = (fn: unknown, at: number): unknown => {
-    if (typeof fn !== 'function') return fn
-    return decorate(fn as Fn, (original) => scoped(original, at))
-  }
-  const work = (fn: unknown): unknown => (typeof fn === 'function' ? worked(fn as Fn) : fn)
-  /** Each entry of a table, with the handlers under `steps` given their scope at the place each names. */
-  const each = (table: unknown, steps: Readonly<Record<string, number>>, more?: (entry: Table) => Table): unknown => {
-    if (table === null || typeof table !== 'object') return table
-    return Object.fromEntries(Object.entries(table as Table).map(([name, entry]) => [name, one(entry, steps, more)]))
-  }
-  const one = (entry: unknown, steps: Readonly<Record<string, number>>, more?: (entry: Table) => Table): unknown => {
-    if (entry === null || typeof entry !== 'object') return entry
-    const made: Record<string, unknown> = { ...(entry as Table) }
-    for (const [key, at] of Object.entries(steps)) if (key in made) made[key] = step(made[key], at)
-    if ('work' in made) made['work'] = work(made['work'])
-    return more === undefined ? made : more(made)
-  }
-  const state = (typed: Table): Table => {
-    const made: Record<string, unknown> = { ...typed }
-    for (const key of ['on', 'internal']) {
-      const table = typed[key]
-      if (table !== null && typeof table === 'object') {
-        made[key] = Object.fromEntries(Object.entries(table as Table).map(([type, fn]) => [type, step(fn, 1)]))
-      }
-    }
-    const answers = typed['answers']
-    if (answers !== null && typeof answers === 'object') {
-      made['answers'] = Object.fromEntries(
-        Object.entries(answers as Table).map(([name, entry]) => [
-          name,
-          typeof entry === 'function' ? step(entry, 1) : one(entry, { prepare: 1, done: 1 }),
-        ]),
-      )
-    }
-    made['arms'] = each(typed['arms'], { expired: 0 })
-    made['calls'] = each(typed['calls'], { progress: 1, done: 1 })
-    made['holds'] = each(typed['holds'], { acquired: 0, failed: 1 })
-    for (const key of ['write', 'run']) made[key] = one(typed[key], { progress: 1, done: 1 })
-    made['follows'] = each(typed['follows'], { updated: 1 }, followed)
-    made['loads'] = each(typed['loads'], { progress: 1, done: 1 })
-    made['setup'] = step(typed['setup'], 0)
-    made['exit'] = step(typed['exit'], 0)
-    made['states'] = each(typed['states'], {}, state)
-    for (const key of Object.keys(made)) if (made[key] === undefined && !(key in typed)) delete made[key]
-    return made
-  }
-  return state(def as Table) as Def
 }
 
 /**
@@ -2625,12 +2568,7 @@ export const state =
       ArgsDeclared<S, A, never, D> &
       EnteredUndoesNothing<D>,
   ): State<S, E, A, ArgsRefused<S, A, never, DefinedStarts<D>>> =>
-    define(handedOn(forms(plain(def as Table)), undefined, NO_PEERS)) as State<
-      S,
-      E,
-      A,
-      ArgsRefused<S, A, never, DefinedStarts<D>>
-    >
+    buildState(def as Table, undefined, NO_PEERS) as State<S, E, A, ArgsRefused<S, A, never, DefinedStarts<D>>>
 
 /** The peers of a definition that says nothing of its net: none, so text is an address and nothing is a peer by name. */
 const NO_PEERS: ReadonlySet<string> = new Set()
@@ -2687,28 +2625,32 @@ const requireScope = (invocation: object): void => {
 }
 
 /**
- * Compiles a definition in a single pass for the kernel: wraps `child`/`tell`/`read`/`forward` and work's `ask`
+ * Adapts the handlers of a definition in one pass. Wraps `child`/`tell`/`read`/`forward` and work's `ask`
  * (resolving names once in a net, `door.resolved-once`), and adapts key-first `call`/`arm` arguments when any call
  * or keyed timer is declared. Each handler invocation allocates one flat scope object.
  */
-const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, peers: ReadonlySet<string>): Def => {
-  // Scan once for call/timer kinds declared anywhere in the tree
+const buildState = (def: Table, resolve: ((name: string) => string) | undefined, peers: ReadonlySet<string>): Def => {
+  if (!builderTable(def, 'the definition')) {
+    if (Array.isArray(def)) return define(def as Def)
+    throw new TypeError('the definition is not a table')
+  }
+  // Handlers share the call and timer kinds collected as their definition is lowered.
   const each = new Set<string>()
   const keyed = new Set<string>()
   // A call whose ask works out whom it asks is handed the address of the state that calls it
   const aimed = new Set<string>()
-  let calls = false
-  const readKinds = (node: Def): void => {
-    for (const [name, entry] of Object.entries(node.calls ?? {})) {
-      calls = true
-      if (entry?.kind === 'each') each.add(name)
-      if (typeof entry?.args === 'function' && TARGETED.has(entry.args)) aimed.add(name)
+  let adaptKinds = false
+  const declare = (key: 'calls' | 'arms', name: string, options: Table): void => {
+    if (key === 'arms') {
+      if (options['each'] !== true) return
+      keyed.add(name)
+    } else {
+      if (options['kind'] === 'each') each.add(name)
+      const args = options['args']
+      if (typeof args === 'function' && TARGETED.has(args)) aimed.add(name)
     }
-    for (const [name, entry] of Object.entries(node.arms ?? {})) if (entry?.each === true) keyed.add(name)
-    for (const inner of Object.values(node.states ?? {})) readKinds(inner)
+    adaptKinds = true
   }
-  readKinds(def)
-  const adaptKinds = calls || keyed.size > 0
 
   const resolving = resolve ?? ((name: string): string => name)
   // A definition in a net is given how it names; one with none is given nothing, and its text is an address
@@ -2807,15 +2749,8 @@ const handedOn = (def: Def, resolve: ((name: string) => string) | undefined, pee
     })
   }
 
-  return through(def, scoped, {
-    worked: work,
-    ...(resolve === undefined
-      ? {}
-      : {
-          followed: (follow: Table) =>
-            typeof follow['feature'] === 'string' ? { ...follow, feature: resolve(follow['feature']) } : follow,
-        }),
-  })
+  const declarations = detached(plain(def))
+  return define(forms(declarations, { scoped, work, resolve, declare }))
 }
 
 /**
@@ -2859,8 +2794,7 @@ const buildInNet = <N extends Net>(
     peers: resolvedPeers,
     resolve,
     build: (def: Table) => {
-      const made = forms(plain(def))
-      const built = define(handedOn(made, resolve, peerSet))
+      const built = buildState(def, resolve, peerSet)
       peersListed.set(built, resolvedPeers)
       return built
     },

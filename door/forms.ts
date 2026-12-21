@@ -7,10 +7,11 @@
 //   `entered: (scope) => ...`    a `setup`, whose change may be a draft's edit
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
-import { define, type Data, type Def, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
+import { type Data, type Def, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { composedResult, withEdits, type Editing } from '../contract/result.ts'
 import {
   handler,
+  decorate,
   forStep,
   compositionKey,
   inspectingResult,
@@ -642,104 +643,126 @@ const shortHold = (acquire: Fn): Table => ({
   },
 })
 
-/** What the door adds to a state at `path` and the states inside it, including their handlers. */
-const formsOf = (typed: Table, path: string): Table => {
-  const made: Record<string, unknown> = { ...typed }
-  const handlers = (key: string): void => {
-    const table = typed[key]
-    if (table === null || typeof table !== 'object') return
-    made[key] = Object.fromEntries(Object.entries(table as Table).map(([type, fn]) => [type, step(fn, 1)]))
-  }
-  handlers('on')
-  handlers('internal')
+// Keep malformed tables and options intact for the kernel to diagnose.
+export const isTable = (value: unknown): value is Table =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
 
-  if ('setup' in typed) {
-    throw new TypeError(
-      `the state at '${path}' has a setup: what it does as it is entered is its entered, and what it holds outside its holds`,
-    )
-  }
-  if ('effect' in typed) {
-    throw new TypeError(`the state at '${path}' has an effect: what it holds outside is its holds`)
-  }
-  if ('invariants' in typed) {
-    throw new TypeError(`the state at '${path}' has invariants: invariants were removed from the door`)
-  }
-  const entered = typed['entered']
-  if (entered !== undefined) {
-    delete made['entered']
-    if (typeof entered !== 'function') throw new TypeError(`the state at '${path}' is entered with what is no function`)
-    const entering = (scope: unknown): unknown => {
-      const gave = (entered as Fn)(scope)
-      if (typeof gave === 'function') {
-        throw new TypeError(
-          `the entered of the state at '${path}' gives a function: what is undone as the state is left is given by its holds`,
-        )
-      }
-      return gave
-    }
-    made['setup'] = step(entering, 0)
-  }
+type Transform = (value: unknown) => unknown
 
-  const answers = typed['answers']
-  if (answers !== null && typeof answers === 'object') {
-    made['answers'] = Object.fromEntries(
-      Object.entries(answers as Table).map(([name, entry]) => {
-        if (typeof entry === 'function') return [name, answerStep(entry)]
-        if (entry === null || typeof entry !== 'object') return [name, entry]
-        const phases = entry as Table
-        return [
-          name,
-          {
-            ...phases,
-            ...('prepare' in phases ? { prepare: answerStep(phases['prepare'], 'prepared') } : {}),
-            ...('done' in phases ? { done: answerStep(phases['done']) } : {}),
-          },
-        ]
-      }),
-    )
+/** Only the named options are executable in this kind of declaration. */
+const entry = (options: Readonly<Record<string, Transform>>): Transform => {
+  const fields = Object.entries(options)
+  return (raw) => {
+    if (!isTable(raw)) return raw
+    const made = { ...raw }
+    for (const [key, transform] of fields) if (Object.hasOwn(made, key)) made[key] = transform(made[key])
+    return made
   }
-
-  /** Each entry of a table, with its handlers' changes made plain. */
-  const entries = (key: string, steps: Readonly<Record<string, number>>): void => {
-    const table = typed[key]
-    if (table === null || typeof table !== 'object') return
-    made[key] = Object.fromEntries(
-      Object.entries(table as Table).map(([name, entry]) => [
-        name,
-        key === 'holds' && typeof entry === 'function' ? shortHold(entry as Fn) : one(entry, steps),
-      ]),
-    )
-  }
-  const one = (entry: unknown, steps: Readonly<Record<string, number>>): unknown => {
-    if (entry === null || typeof entry !== 'object') return entry
-    const own: Record<string, unknown> = { ...(entry as Table) }
-    for (const [key, at] of Object.entries(steps)) if (key in own) own[key] = step(own[key], at)
-    return own
-  }
-  entries('arms', { expired: 0 })
-  entries('calls', { progress: 1, done: 1 })
-  entries('holds', { acquired: 0, failed: 1 })
-  entries('follows', { updated: 1 })
-  entries('loads', { progress: 1, done: 1 })
-  for (const key of ['write', 'run']) if (key in typed) made[key] = one(typed[key], { progress: 1, done: 1 })
-
-  const states = typed['states']
-  if (states !== null && typeof states === 'object') {
-    made['states'] = Object.fromEntries(
-      Object.entries(states as Table).map(([name, state]) => [
-        name,
-        state !== null && typeof state === 'object'
-          ? formsOf(state as Table, path === '' ? name : `${path}.${name}`)
-          : state,
-      ]),
-    )
-  }
-  return made
 }
 
-/** A definition with every form the door takes written as the contract's. */
-export const forms = (def: Def): Def => {
-  return formsOf(define(def) as Table, '') as Def
+interface Adapters {
+  readonly scoped: (fn: Fn, at: number) => Fn
+  readonly work: (fn: Fn) => Fn
+  readonly resolve: ((name: string) => string) | undefined
+  readonly declare: (key: 'calls' | 'arms', name: string, options: Table) => void
+}
+
+/** Lower the detached declarations once. Scope decoration surrounds both the direct and kernel entry points. */
+export const forms = (def: Def, { scoped, work, resolve, declare }: Adapters): Def => {
+  const scope = (fn: unknown, at: number): unknown =>
+    typeof fn === 'function' ? decorate(fn as Fn, (original) => scoped(original, at)) : fn
+  const change =
+    (at: number): Transform =>
+    (fn) =>
+      scope(step(fn, at), at)
+  const answer = (fn: unknown) => scope(answerStep(fn), 1)
+  const prepare = (fn: unknown) => scope(answerStep(fn, 'prepared'), 1)
+  const outside = (fn: unknown) => (typeof fn === 'function' ? work(fn as Fn) : fn)
+  const scopeOnly = change(0)
+  const withValue = change(1)
+  const phases = entry({ prepare, done: answer, work: outside })
+  const task = entry({ progress: withValue, done: withValue, work: outside })
+  const timer = entry({ expired: scopeOnly })
+  const hold = entry({ acquired: scopeOnly, failed: withValue })
+  const follow = entry({ updated: withValue })
+  const follows: Record<string, unknown>[] = []
+
+  const state = (typed: Table, path: string): Table => {
+    if ('setup' in typed) {
+      throw new TypeError(
+        `the state at '${path}' has a setup: what it does as it is entered is its entered, and what it holds outside its holds`,
+      )
+    }
+    if ('effect' in typed) {
+      throw new TypeError(`the state at '${path}' has an effect: what it holds outside is its holds`)
+    }
+    if ('invariants' in typed) {
+      throw new TypeError(`the state at '${path}' has invariants: invariants were removed from the door`)
+    }
+    const made = { ...typed }
+    const entered = typed['entered']
+    if (entered !== undefined) {
+      delete made['entered']
+      if (typeof entered !== 'function')
+        throw new TypeError(`the state at '${path}' is entered with what is no function`)
+      const entering = (scope: unknown): unknown => {
+        const gave = (entered as Fn)(scope)
+        if (typeof gave === 'function') {
+          throw new TypeError(
+            `the entered of the state at '${path}' gives a function: what is undone as the state is left is given by its holds`,
+          )
+        }
+        return gave
+      }
+      made['setup'] = scopeOnly(entering)
+    }
+
+    if (Object.hasOwn(typed, 'exit')) made['exit'] = scope(typed['exit'], 0)
+
+    const named = (key: string, transform: (raw: unknown, name: string) => unknown): void => {
+      const table = typed[key]
+      if (!isTable(table)) return
+      made[key] = Object.fromEntries(Object.entries(table).map(([name, raw]) => [name, transform(raw, name)]))
+    }
+    named('on', withValue)
+    named('internal', withValue)
+    named('answers', (raw) => (typeof raw === 'function' ? answer(raw) : phases(raw)))
+    named('arms', (raw, name) => {
+      if (isTable(raw)) declare('arms', name, raw)
+      return timer(raw)
+    })
+    named('calls', (raw, name) => {
+      if (isTable(raw)) declare('calls', name, raw)
+      return task(raw)
+    })
+    named('holds', (raw) => (typeof raw === 'function' ? shortHold(raw as Fn) : hold(raw)))
+    named('follows', (raw) => {
+      const next = follow(raw)
+      if (resolve && isTable(next)) follows.push(next)
+      return next
+    })
+    named('loads', task)
+    for (const key of ['write', 'run']) if (Object.hasOwn(typed, key)) made[key] = task(typed[key])
+    const states = typed['states']
+    if (isTable(states)) {
+      const children: [string, unknown][] = []
+      for (const [name, child] of Object.entries(states)) {
+        children.push([name, isTable(child) ? state(child, path === '' ? name : `${path}.${name}`) : child])
+      }
+      made['states'] = Object.fromEntries(children)
+    }
+    return made
+  }
+
+  const lowered = state(def as Table, '')
+  // A resolver is user code. Run it in declaration order only after every form passed validation.
+  if (resolve) {
+    for (const next of follows) {
+      const feature = next['feature']
+      if (typeof feature === 'string') next['feature'] = resolve(feature)
+    }
+  }
+  return lowered as Def
 }
 
 /**

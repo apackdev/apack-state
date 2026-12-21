@@ -1057,6 +1057,23 @@ Settled in it, each a claim in [claims.md](claims.md):
   getter, in its tables or anywhere in its data. A kernel starts only what `define` built, which `defined` tells; a
   definition frozen by hand is refused. Keep the value `define` returns. Its declarations and default data
   are detached from the caller’s containers.
+  The typed door checks state declarations and builder options before it copies their fields. Use an
+  object literal or a table with a null prototype. A Map used as a substate or a Date passed to a timer
+  builder fails at construction, before its fields could disappear. Class instances also need converting
+  to plain tables. Declaration builders still receive the author's object as `this`. Each call checks the
+  options as they are at that call, so the author can edit and reuse them. The completed declaration is
+  detached in a separate pass.
+- **Both kernels read the same frozen declarations.** On first use, the contract builds private tables
+  of enumerable names with no inherited entries. This leaves the public value intact even when a declaration
+  also appears in data with hidden fields. A shared child or recursive start points to the same tables.
+  Within one walk, siblings reuse a list or table when its source and interpretation agree. For example,
+  two states that postpone the same list of events share one indexed copy. A table used for both data and
+  child starts needs two views because only the latter resolves child definitions. The temporary lookups
+  are discarded after the walk.
+  The tables stay available while their definition lives. A shared child alone cannot keep its parent alive
+  unless the child itself refers to that parent.
+  Each kernel checks the declarations at the requested address on every top-level start. Core builds its
+  own indexes and the reference scans the tables. Runs and diagnostics belong to each start.
 - **What is no input is a defect.** One that is not a plain object, is of no kind, or does not say what its kind must
   (where an event goes and the event itself, a table whose `type` is text; which work settled; who asks) takes no step
   and gives back the configuration it was given. `step` does not throw for it. Work that ended without saying how has
@@ -1203,6 +1220,11 @@ kernel is given the fields the edit changed.
 
 `door/index.ts` is what a pack writes a state through: `state<Shape, Events, Asks, Input>()(definition)` gives the
 contract's definition back, having checked it. The shape says the fields of each state and which of them are given.
+
+Builders finish before the door detaches their declarations. Then one pass adapts the handlers, wraps work
+and collects call and timer kinds across the whole tree. Follow names are resolved in order once every form
+has passed that check. Only the finished definition is registered for startup. The graph analyser and the
+door are tested together for each handler's scope position and each option that runs work.
 
 - **A handler reads and writes the fields of its own path.** A move into a state must give the fields that state
   marks `given`, and a field of a state the handler is not in does not compile.
