@@ -58,6 +58,7 @@ export const watching = state<S, never, {}, Report>()({
     once: hold({ args: ({ files, revision, note }) => [files, revision, note], ...existing }),
     empty: hold({ from: [], args: ({ files, note }) => [files, note], ...existing }),
     noInput: hold({ from: [], ...existing }),
+    noValue: hold({ from: ['revision'], args: () => {}, acquire: (_input: void) => 1, release: () => {} }),
     union: hold({
       from: either,
       args: (data) => {
@@ -81,6 +82,10 @@ export const watching = state<S, never, {}, Report>()({
     hidden: hold({ from: ['local'], args: () => 0, ...existing }),
     // @ts-expect-error a changing selector must be synchronous
     async: hold({ from: ['files'], args: async () => 0, ...existing }),
+    // @ts-expect-error a void acquire input cannot hide an async selector
+    asyncVoid: hold({ from: ['revision'], args: async () => 1, acquire: (_v: void) => 1, update() {}, release() {} }),
+    // @ts-expect-error an explicitly void selector must also be synchronous
+    asyncExplicit: hold<void, number, readonly ['revision']>({ from: ['revision'], args: async () => 1, ...existing }),
     // @ts-expect-error an update needs a dependency
     noFrom: hold({ args: () => 0, ...existing, update: () => {} }),
     // @ts-expect-error an empty list cannot change

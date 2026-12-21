@@ -1247,9 +1247,11 @@ until row 22 supplies the bounded path. No borrow API yet.
 - Extend full holds with typed `from` and `update(held, args, scope)`. Give acquire a generation
   retirement signal. Add the update job and matching completion to the contract, host, runtime call
   scheduler, simulated ports and testing surface. Register options and scopes in the existing forms
-  and graph tables. Verify dependencies and report edges. Add no new top-level form.
+  and graph tables. Verify dependencies and report edges, including literal keys, aliases, copied
+  scopes, ambiguous calls and lookalike handles. Add no new top-level form.
 - Restrict changing selectors to their named fields. Test an undeclared read through both the typed
-  and raw doors. Preserve full entry-only input and capture through the existing ownership operation.
+  and raw doors. Reject asynchronous selectors even for a `void` input. Preserve full entry-only
+  input and capture through the existing ownership operation.
   Test rollback, same-step withdrawal and replay. Finalize affected holds after a budget halt with
   no later user input. With budget two, select B, raise a call for B and raise again. Check the
   published revision, stale A waiters in the model, withheld publication and a later return to A.
@@ -1261,6 +1263,8 @@ until row 22 supplies the bounded path. No borrow API yet.
   A port throwing after starting async acquire must never lose a late handle. Update malformed
   scheduler cases and `data.plain-values` to preserve the result the host actually observed. A valid
   release control must also return its receipt. Separate simulated port faults from adapter failures.
+  Include a callable resolution cycle, close or loss before a cleanup diagnostic publishes,
+  reporting during a failed acquisition and retained scheduler callbacks after cleanup.
 - With B waiting for A, inject an invalid release receipt before invocation. Report one port fault.
   The host must release A once, ignore the late job and start B only after publishing confirmed
   success. Repeat with a failed fallback and with a bad first receipt after invocation. In both
@@ -1283,6 +1287,8 @@ until row 22 supplies the bounded path. No borrow API yet.
   Delay arming beyond `add()`, miss a write, then rearm after a same-path replacement. Order all
   stat sources. Force `CHECK_ALL` to apply 2 before `CHECK` returns 1 on the same inode. Observe only
   2, then silence on an unchanged check. Cover close, failure, a decreasing mtime and a bounded rescan.
+  Delay the initial stat through a replacement hint, fail the initial stat, queue a read behind
+  close and reject an obsolete update after it changes physical coverage.
 - On one watcher generation, confirm two external inode replacements, the second during rearming.
   Expect one revision advance per confirmed change, no circle defect and no extra update from duplicate
   hints or an unchanged stat. Then have `update` report an edit to its own inputs. Test immediate

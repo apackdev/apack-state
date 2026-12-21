@@ -72,6 +72,8 @@ The adapter owns coordination inside its handle. The runtime never holds a lock 
   named declaration is a full hold, that its awaited acquire result matches and that `update`, `release`
   and `use` receive the same type. Preserve the handle type through the hold builder's result so this
   check can actually be made. Plain-data checks apply to arguments, reports and work results only.
+  A selector must be synchronous even if acquire explicitly declares its input as `void`.
+  A selector returning no value is valid. A promise resolving to no value is still asynchronous.
 - Short holds and unlisted full holds still require no extra shape annotations. A short hold is always
   private. Keep its cleanup inaccessible even through an untyped call. An unlisted full hold has no
   typed borrow name. A raw full hold can be borrowed by its declared name. Type erasure supplies no
@@ -89,8 +91,10 @@ The adapter owns coordination inside its handle. The runtime never holds a lock 
   started states, missing names, invalid updates and all work positions. Test the packed declarations
   with TypeScript 5.7, 6 and 7. Keep the existing form count. Register the scope of `update` at parameter
   index 2 and the new scope members in [the forms checker](../tools/forms.mjs). The graph reads `from`
-  dependencies and report edges in both acquire and update. Extend its tables, dependency collection
-  and parity tests only as required for holds.
+  dependencies and report edges in both acquire and update. Follow the scope parameter through
+  literal keys, constant aliases, destructuring, type assertions and simple copies. A handle's own
+  `report` method does not establish an edge. Mark ambiguous calls through mutable, bound or
+  conditional aliases uncertain so they cannot support a false unused-event warning.
 
 ## What travels where
 

@@ -225,6 +225,173 @@ export const g = state<S, never, {}, { type: 'READY' } | { type: 'CHANGED' }>()(
   ],
   // holds: graph.reaches
   [
+    'hold reports follow const aliases and literal keys, excluding methods on the held value',
+    () => {
+      const [g] = compiled(`
+type S = { data: { revision: number } }
+type Event = { type: 'READY' } | { type: 'CHANGED' } | { type: 'SYNCED' } | { type: 'COPIED' }
+type Reporter = { report(event: Event): void }
+export const watch = state<S, Event>()({
+  data: { revision: 0 },
+  holds: (hold) => ({
+    watcher: hold({
+      from: ['revision'],
+      args: (data) => data.revision,
+      acquire: (input, scope) => {
+        const notify = scope.report
+        notify({ type: 'READY' })
+        const copy = { ...scope }
+        copy.report({ type: 'COPIED' })
+        return { signal: input, report(_event: { type: 'LOCAL' }) {} }
+      },
+      update(this: void, held, _input, scope: Reporter) {
+        scope['report']({ type: 'CHANGED' })
+        const alias = scope
+        const send = alias['report']
+        const notify = send
+        notify({ type: 'SYNCED' })
+        held.report({ type: 'LOCAL' })
+        const other = { ...held, ask() {} }
+        other.report({ type: 'LOCAL' })
+        let local: typeof held.report
+        local = held.report
+        const copied = { send: held.report }
+        copied.send({ type: 'LOCAL' })
+        local({ type: 'LOCAL' })
+      },
+      release: () => {},
+    }),
+  }),
+  on: { READY: () => undefined, CHANGED: () => undefined, SYNCED: () => undefined, COPIED: () => undefined },
+})`)
+      strictEqual(g!.complete, true)
+      deepStrictEqual(g!.selfEvents, ['READY', 'COPIED', 'CHANGED', 'SYNCED'])
+      deepStrictEqual(g!.reportedEvents ?? [], [])
+      deepStrictEqual(composeGraphs([g!], { unused: true }).findings, [])
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'structurally typed hold scopes retain reports through spreads, rest bindings and assertions',
+    () => {
+      const [g] = compiled(`
+type Event = { type: 'SPREAD' } | { type: 'REST' } | { type: 'NARROWED' } | { type: 'ALIAS' } | { type: 'LOCAL' }
+type Reporter = { signal: { readonly aborted: boolean }; report(event: Event): void }
+export const watch = state<{ data: { n: number } }, Event>()({
+  data: { n: 1 },
+  holds: (hold) => ({
+    watcher: hold({
+      from: ['n'],
+      args: (data) => data.n,
+      acquire: (_n, scope: Reporter) => {
+        const copy = { ...scope, label: 'watcher' }
+        copy.report({ type: 'SPREAD' })
+        const { label, ...rest } = copy
+        rest.report({ type: 'REST' })
+        return { ...scope, report(_event: Event) {} }
+      },
+      update: (held, _n, scope) => {
+        const narrowed = scope as Reporter
+        narrowed.report({ type: 'NARROWED' })
+        const { ...copy } = narrowed
+        const send = copy['report']
+        const { report: notify } = Object.freeze({ report: send as Reporter['report'] })
+        notify({ type: 'ALIAS' })
+        const unrelated: Reporter = held
+        unrelated.report({ type: 'LOCAL' })
+        const override = { ...scope, report(_event: { type: 'LOCAL' }) {} }
+        override.report({ type: 'LOCAL' })
+      },
+      release: () => {},
+    }),
+  }),
+  on: { SPREAD() {}, REST() {}, NARROWED() {}, ALIAS() {} },
+})`)
+      strictEqual(g!.complete, true)
+      deepStrictEqual(g!.selfEvents, ['SPREAD', 'REST', 'NARROWED', 'ALIAS'])
+      deepStrictEqual(g!.reportedEvents ?? [], [])
+      deepStrictEqual(composeGraphs([g!], { unused: true }).findings, [])
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'uncertain hold report aliases cannot justify an unused event finding',
+    () => {
+      const variants = [
+        'const post = Math.random() ? scope.report : () => {}; post(event)',
+        'let post = scope.report; post(event)',
+        'const post = scope.report.bind(scope); post(event)',
+        'let post: typeof scope.report; post = scope.report; post(event)',
+        'let post: typeof scope.report = () => {}; post = scope.report; post(event)',
+        'const post = scope.report.bind(scope, event); post()',
+        'const copied = { send: scope.report }; copied.send(event)',
+        'const pass = (send: typeof scope.report) => send(event); pass(scope.report)',
+      ]
+      const graphs = compiled(
+        variants
+          .map(
+            (alias, i) => `
+export const watcher${i} = state<{ data: { n: number } }, { type: 'CHANGED' }>()({
+  data: { n: 1 },
+  holds: (hold) => ({
+    watcher: hold({
+      from: ['n'],
+      args: (d) => d.n,
+      acquire: (n) => n,
+      update: (_held, _n, scope) => {
+        const event = { type: 'CHANGED' } as const
+        ${alias}
+      },
+      release: () => {},
+    }),
+  }),
+  on: { CHANGED() {} },
+})`,
+          )
+          .join('\n'),
+      )
+      strictEqual(graphs.length, variants.length)
+      for (const graph of graphs) {
+        strictEqual(graph.complete, false, graph.title)
+        strictEqual(
+          graph.findings.some((finding) => finding.kind === 'uncertain' && finding.message.includes('report')),
+          true,
+        )
+        deepStrictEqual(composeGraphs([graph], { unused: true }).findings, [])
+      }
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'a named acquire, update and short hold report to their own state',
+    () => {
+      const [g] = compiled(`
+type Event = { type: 'OPEN' } | { type: 'SYNC' } | { type: 'SHORT' }
+type Reporter = { report(event: Event): void }
+const acquire = (n: number, scope: Reporter) => {
+  scope.report({ type: 'OPEN' })
+  return n
+}
+const external = (_held: unknown, _n: unknown, scope: Reporter) => scope.report({ type: 'SYNC' })
+function short(_data: unknown, { report }: Reporter) {
+  report({ type: 'SHORT' })
+}
+export const watch = state<{ data: { n: number } }, Event>()({
+  data: { n: 1 },
+  holds: (hold) => ({
+    resource: hold({ from: ['n'], args: (d) => d.n, acquire, update: external, release() {} }),
+    listener: hold(short),
+  }),
+  on: { OPEN() {}, SYNC() {}, SHORT() {} },
+})`)
+      strictEqual(g!.complete, true)
+      deepStrictEqual(g!.selfEvents, ['OPEN', 'SYNC', 'SHORT'])
+      deepStrictEqual(g!.reportedEvents ?? [], [])
+      deepStrictEqual(composeGraphs([g!], { unused: true }).findings, [])
+    },
+  ],
+  // holds: graph.reaches
+  [
     "a short hold runs outside any step and moves nothing: what it reports is the state's own, and what it reports the state handles, wherever its handler moves",
     () => {
       const [g] = compiled(`

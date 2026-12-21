@@ -1315,6 +1315,10 @@ type ShortHold<R, H extends string, E extends AnyEvent, I extends AnyEvent> = (
   scope: HoldScope<E, I>,
 ) => ((this: void) => unknown) | void | PromiseLike<((this: void) => unknown) | void>
 
+// TypeScript lets a callback returning anything satisfy () => void. Include undefined explicitly
+// for void inputs so a selector returning a promise is checked even when acquire ignores its input.
+type HoldInput<T> = Settled<T> | (void extends T ? undefined : never)
+
 type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = {
   <Held = unknown>(
     hold:
@@ -1330,7 +1334,7 @@ type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = 
       /** Select again on changes to these fields. An empty list selects once on entry. */
       readonly from?: From
       /** A part of a step: what it makes of the data is what acquiring is given. */
-      readonly args: (this: void, data: HoldGiven<DataAt<R, H>, From>) => Settled<In>
+      readonly args: (this: void, data: HoldGiven<DataAt<R, H>, From>) => HoldInput<In>
       /** Reconfigure in place. Without this, changed arguments replace the resource. */
       readonly update?: (
         this: void,

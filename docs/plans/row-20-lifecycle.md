@@ -48,7 +48,10 @@ separately delay entry, acknowledgement and durability.
 [A seeded comparison](../../checks/differential/changing-holds.test.mjs)
 runs 160 schedules with two declarations, duplicate landings and skips, comparing every output and idle
 decision. With forced GC, 32 replacements keep only the last handle and retirement signal. Neither
-remains after stop.
+remains after stop. Keeping completed scheduler callbacks alive also leaves no operation signals
+or released handles reachable. After 256 alternating exits triggered by reports, the measured
+configuration size stayed at 185 in core and 69 in reference. The feedback cases separately
+exercise live ancestors through entry-only holds and deferred child starts.
 
 Reproduce the targeted checks with the following commands in addition to the full check.
 
@@ -94,16 +97,16 @@ calls. An affected edit makes one of each. The reference deliberately scans to c
 
 | Edit | Other holds | Core | Reference |
 |---|---:|---:|---:|
-| Unrelated | 1 | 10.08 | 10.82 |
-| Unrelated | 100 | 7.66 | 32.40 |
-| Unrelated | 1,000 | 10.82 | 167.08 |
-| Selected | 1 | 16.60 | 16.48 |
-| Selected | 100 | 16.02 | 46.28 |
-| Selected | 1,000 | 14.22 | 227.62 |
-| Selected with 100 owned entries | 1 | 13.38 | 22.27 |
-| Selected with 100 fresh entries | 1 | 48.63 | 63.30 |
-| Selected with 1,000 owned entries | 1 | 18.74 | 20.68 |
-| Selected with 1,000 fresh entries | 1 | 277.75 | 341.12 |
+| Unrelated | 1 | 6.82 | 9.66 |
+| Unrelated | 100 | 7.26 | 39.64 |
+| Unrelated | 1,000 | 7.71 | 220.86 |
+| Selected | 1 | 12.49 | 16.95 |
+| Selected | 100 | 13.15 | 51.63 |
+| Selected | 1,000 | 13.51 | 266.21 |
+| Selected with 100 owned entries | 1 | 15.35 | 17.48 |
+| Selected with 100 fresh entries | 1 | 36.77 | 48.63 |
+| Selected with 1,000 owned entries | 1 | 15.56 | 17.56 |
+| Selected with 1,000 fresh entries | 1 | 241.87 | 250.54 |
 
 The selector in the fresh cases allocates a new list. Its contents must be captured every time.
 Keep a selection in data when it can be reused. The driver prints all seven timings and checks
@@ -111,13 +114,14 @@ counts independently of elapsed time.
 
 Short one-field samples were noisy in both directions. To investigate, we ran
 `node --expose-gc tools/ownership-bench.mjs steady BASE . . BASE` with 25,000 edits per sample,
-14 samples per checkout and no holds. The core kernel median went from 4.45 to 4.10 µs and its
-host from 5.61 to 5.39. The reference went from 7.54 to 7.12 and its host from 8.30 to 7.82.
-These runs show no sustained regression on this control. They do not establish a speedup.
+14 samples per checkout and no holds. The core kernel median went from 3.42 to 3.44 µs and its
+host from 4.43 to 4.41. The reference went from 5.42 to 5.49 and its host from 6.97 to 7.17.
+The largest shift here was 0.20 µs on the reference host. Compare operation counts separately
+from these timings. One run cannot resolve small performance differences.
 
 With the full type-test file list, `--noEmit --extendedDiagnostics` and the same compiler settings
-as the check, instantiations grew from 3,129,851 to 3,142,613 on TypeScript 5.7.3, from 2,145,952
-to 2,156,909 on 6.0.3 and from 2,355,523 to 2,374,293 on 7.0.2. These counts include the new cases.
+as the check, instantiations grew from 3,129,851 to 3,142,974 on TypeScript 5.7.3, from 2,145,952
+to 2,157,176 on 6.0.3 and from 2,355,523 to 2,374,589 on 7.0.2. These counts include the new cases.
 
 ## Minimal failures
 

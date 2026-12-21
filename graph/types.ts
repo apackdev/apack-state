@@ -161,7 +161,10 @@ export const isScopeReceiver = (env: GraphEnv, expr: TS.Node): boolean => {
   return Boolean(t?.getProperty('tell') && t?.getProperty('raise') && t?.getProperty('arm') && t?.getProperty('child'))
 }
 
-const isWorkScopeReceiver = (env: GraphEnv, expr: TS.Node): boolean => {
+// Only step scopes report to a starter. A resource with signal and ask is not such a scope.
+const hasScopeMember = (env: GraphEnv, expr: TS.Node, key: string): boolean => {
+  if (isScopeReceiver(env, expr)) return true
+  if (key === 'report') return false
   const t = env.checker.getTypeAtLocation(expr)
   return Boolean(t.getProperty('signal') && t.getProperty('ask'))
 }
@@ -186,7 +189,7 @@ export const memberOf = (env: GraphEnv, expr: TS.Node, among: ReadonlySet<string
           ? decl.propertyName.text
           : decl.propertyName.getText()
         : expr.text
-      if (among.has(key) && (isScopeReceiver(env, decl.parent) || isWorkScopeReceiver(env, decl.parent))) return key
+      if (among.has(key) && hasScopeMember(env, decl.parent, key)) return key
     } else if (!sym?.declarations?.length && among.has(expr.text)) {
       return expr.text
     }
@@ -194,7 +197,7 @@ export const memberOf = (env: GraphEnv, expr: TS.Node, among: ReadonlySet<string
   if (
     ts.isPropertyAccessExpression(expr) &&
     among.has(expr.name.text) &&
-    (isScopeReceiver(env, expr.expression) || isWorkScopeReceiver(env, expr.expression))
+    hasScopeMember(env, expr.expression, expr.name.text)
   )
     return expr.name.text
   return undefined
