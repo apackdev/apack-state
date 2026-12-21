@@ -509,9 +509,13 @@ that reading, each as a claim with a model first.
 
 ### 5.6. The contract in one place
 
-Sections 5.1 to 5.5 say each of these where it arises. An outside review asked for them side by side. What is in
-the tables was read in the source and in existing cases, and checked by a second reader against the source. It
-was not run for this section.
+The original tables brought sections 5.1 to 5.5 together. Two readers checked the source and existing
+cases. They did not run them for this section.
+
+**Proposed change in row 22.** The teardown deadlines and abandonment reports below describe
+[section 6.4](#64-what-is-held-finished). Today, on an open system, stop and drain wait for settlement
+without a cleanup deadline. After close, `settled()` can likewise wait indefinitely. The existing cases
+do not establish the proposed bounds.
 
 **A step passes four points, and they are not one.** It is *evaluated*: the kernel gives a new configuration
 and a list of outputs. It is *committed*: the store has taken its rows. It is *durable*: the store says the
