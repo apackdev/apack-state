@@ -1059,7 +1059,10 @@ test('callbacks are invoked unbound (this === undefined), async post-conditions/
   )
 
   // 3. run.traces, run.works, and run.holds expose real runtime observations (kills no-op/empty mutants).
+  const acquisitions = new Set()
   const observed = await everyOrder(({ system, schedule, traces, works, holds }) => {
+    let acquired = 0,
+      released = 0
     const s = state()({
       data: { value: '' },
       initial: 'active',
@@ -1067,8 +1070,8 @@ test('callbacks are invoked unbound (this === undefined), async post-conditions/
         active: {
           holds: {
             res: {
-              acquire: () => 'handle',
-              release: () => {},
+              acquire: () => (acquired++, 'handle'),
+              release: () => void released++,
             },
           },
           run: (run) =>
@@ -1099,13 +1102,16 @@ test('callbacks are invoked unbound (this === undefined), async post-conditions/
       }
       strictEqual(holds.size, 1, 'run.holds recorded the acquired/released hold')
       for (const kept of holds.values()) {
-        strictEqual(kept.acquired, true)
-        strictEqual(kept.released, true)
+        acquisitions.add(acquired)
+        strictEqual(acquired, released)
+        strictEqual(kept.acquired, acquired === 1)
+        strictEqual(kept.released, released === 1)
         strictEqual(kept.owed, false)
       }
     }
   })
   strictEqual(observed.complete, true)
+  ok(acquisitions.has(0) && acquisitions.has(1) && acquisitions.size === 2)
 })
 
 // holds: package.explore-one-system

@@ -28,6 +28,7 @@ export const models: readonly Model[] = [
   { name: 'a write holds its state until its done has run, whatever tries to leave it and whenever', run: write },
   // holds: held.declared
   // holds: held.release-is-awaited
+  // holds: held.operation-owner
   { name: 'what a state holds is acquired once it is entered, released once it is left, and waited for', run: held },
   // holds: answer.ends-once
   // holds: answer.done-while-active

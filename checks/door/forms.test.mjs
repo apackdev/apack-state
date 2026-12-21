@@ -1864,7 +1864,7 @@ for (const [name, kernel] of kernels) {
       equal(defects, [])
     }
 
-    // 4. short hold whose acquire starts after the host signal already aborted sees signal.aborted === true immediately
+    // 4. Leaving before invocation revokes the queued job, even if the scheduler runs it later.
     {
       const queued = []
       const calls = (_what, _id, job, landed) => {
@@ -1883,7 +1883,7 @@ for (const [name, kernel] of kernels) {
         })
       }
       const { sys, defects } = make(t, kernel, { calls })
-      let seenAbortedOnEntry
+      let invoked = 0
       let cleaned = 0
       const s = sys.start(
         's',
@@ -1893,8 +1893,8 @@ for (const [name, kernel] of kernels) {
           states: {
             open: {
               holds: (hold) => ({
-                late: hold((_d, { signal }) => {
-                  seenAbortedOnEntry = signal.aborted
+                late: hold(() => {
+                  invoked += 1
                   return () => {
                     cleaned += 1
                   }
@@ -1905,16 +1905,17 @@ for (const [name, kernel] of kernels) {
           },
         }),
       )
-      // Leave before the queued acquire ever starts so hostSignal is already aborted on entry
+      equal(queued.length, 1)
       sys.send(s, { type: 'LEAVE' })
+      const skipped = await Promise.race([sys.settled().then(() => true), new Promise((r) => setImmediate(r, false))])
       while (queued.length > 0) {
         const next = queued.shift()
         next()
         await new Promise((resolve) => setTimeout(resolve, 0))
       }
       await sys.settled()
-      equal(seenAbortedOnEntry, true, 'short hold receives an already-aborted signal when left before acquire starts')
-      equal(cleaned, 1, 'cleanup still runs when late acquire returns one')
+      equal([invoked, cleaned], [0, 0], 'an obsolete job cannot enter the adapter or create a cleanup')
+      equal(skipped, true, 'the host settles before the queued job runs')
       equal(defects, [])
     }
   })

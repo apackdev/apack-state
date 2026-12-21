@@ -1079,8 +1079,8 @@ export type Input = {
     /** Work a `launch` named has ended. Also retires its asks if no separate `landed` was needed. */
     | { readonly kind: 'settled'; readonly work: number; readonly outcome: WorkOutcome }
     | { readonly kind: 'expired'; readonly timer: number }
-    /** An `acquire` has ended. */
-    | { readonly kind: 'acquired'; readonly hold: number; readonly outcome: Settled }
+    /** An acquire has ended. On skip or port failure, retire silently and return any actual handle. */
+    | { readonly kind: 'acquired'; readonly hold: number; readonly outcome: Settled; readonly retire?: true }
     /** What is being acquired, or is held, reported an event. */
     | { readonly kind: 'reported'; readonly hold: number; readonly event: AnyEvent }
     /** A `release` has ended. */

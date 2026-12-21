@@ -30,6 +30,7 @@ import type { Adapter } from '../contract/ownership.ts'
 import { adopt, inspectThenable, workEntry, type WorkReturn } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { mirrors, suspendMirrors } from '../contract/mirrors.ts'
+import { resourceCall, type ResourceCall, type Simulation } from './resource.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
 
 /** An input without its time, which the host reads from its clock. */
@@ -111,6 +112,8 @@ export type Landed = { readonly ok: true; readonly value: unknown } | { readonly
 /**
  * Calls what is outside the kernel: a piece of work, an acquire or a release. `job` is run once, and `landed` is
  * told once, with what it gave when that was there to give. A port chooses when each of the two happens.
+ * For acquire and release the job returns an opaque receipt, possibly asynchronously. Pass the receipt
+ * unchanged as a successful landing even on adapter failure. The host observes the actual adapter result.
  */
 export type Calls = (
   what: 'work' | 'acquire' | 'release',
@@ -276,7 +279,7 @@ export interface Host {
       readonly run?: number
     },
   ) => Asking
-  /** Hands the kernel an input as it is: now, or once the outputs that are leaving have left. */
+  /** Hands the kernel an input. Only a scheduled operation can complete a resource call on a live host. */
   readonly input: (input: Body) => void
   /** What a reader sees: the configuration of the last step that left. */
   readonly read: (ref: string) => Value | undefined
@@ -679,12 +682,11 @@ interface Delivered {
 
 /** What is held outside for one `acquire`. */
 interface Holding {
+  readonly simulation: Simulation
   readonly release: (held: unknown) => unknown
-  /** Whether its acquire has ended, and gave something to give back. */
-  state: 'acquiring' | 'held' | 'failed' | 'missing'
-  kept: unknown
-  /** Whether a release that left has given it back, or is doing so. */
-  released: boolean
+  operation?: ResourceCall
+  /** A box distinguishes a real undefined from no handle. */
+  handle?: { value: unknown }
 }
 
 export const host = outsideHandler((ports: Ports): Host => {
@@ -837,13 +839,18 @@ export const host = outsideHandler((ports: Ports): Host => {
     })
   }
 
-  const resourceLanding = (kind: 'acquire' | 'release', hold: number, control: Control<Landed>) =>
-    landingOf(control, {
-      kind,
-      defect: (error) =>
+  const portFault = (kind: 'acquire' | 'release', hold: number) =>
+    outsideHandler((error: unknown, threw: boolean) => {
+      if (threw)
+        safe('calls', () => {
+          throw error
+        })
+      else
         safe('defect', () =>
-          outside.defect?.({ message: `invalid ${kind} result for hold ${hold}: ${safeReason(error)}` }),
-        ),
+          outside.defect?.({
+            message: `invalid ${kind} acknowledgement for hold ${hold}: ${safeReason(error)}`,
+          }),
+        )
     })
 
   const clearSyncTimers = (): void => {
@@ -1068,18 +1075,48 @@ export const host = outsideHandler((ports: Ports): Host => {
   }
 
   const giveBack = (hold: number, holding: Holding): void => {
-    if (holding.released || holding.state !== 'held') return
-    holding.released = true
-    landing += 1
-    calls(
+    if (holding.operation || !holding.handle) return
+    const { release } = holding
+    live.delete(hold)
+    landing++
+    holding.operation = resourceCall(
       'release',
       hold,
-      () => {
-        const { release, kept } = holding
-        return unchecked(release(kept))
-      },
-      () => land(() => {}),
+      dispatch,
+      holding.simulation,
+      () => release(holding.handle!.value),
+      () => closed !== undefined,
+      () => {},
+      (actual, confirmed) =>
+        land(() => {
+          holdings.delete(hold)
+          delete holding.handle
+          delete holding.operation
+          if (closed !== undefined) {
+            if (!actual.ok)
+              safe('defect', () =>
+                outside.defect?.({
+                  message: `releasing hold ${hold} after close failed: ${safeReason(actual.error)}`,
+                }),
+              )
+            return
+          }
+          reserve((control) => {
+            const unconfirmed = !confirmed()
+            return {
+              kind: 'released',
+              hold,
+              outcome: !actual.ok
+                ? failed(actual.error, control)
+                : unconfirmed
+                  ? { ok: false, failure: { kind: 'failed', message: 'release acknowledgement unconfirmed' } }
+                  : { ok: true },
+            }
+          }, actual)
+        }),
+      portFault('release', hold),
     )
+    holding.operation.start()
   }
 
   // Stabilise reads across kernels. A data object usually has one address, so keep that
@@ -1216,7 +1253,10 @@ export const host = outsideHandler((ports: Ports): Host => {
     for (const stop of views.values()) safe('view', stop)
     views.clear()
     caused.clear()
-    for (const [hold, holding] of holdings) giveBack(hold, holding)
+    for (const [hold, holding] of holdings) {
+      if (holding.operation) holding.operation.takeOver()
+      else giveBack(hold, holding)
+    }
     for (const to of open.keys()) end(to, { ok: false, failure: { kind, message: why } })
     open.clear()
     for (const table of [stops, drains]) {
@@ -1536,80 +1576,58 @@ export const host = outsideHandler((ports: Ports): Host => {
         const controller = new AbortController()
         const signal = controller.signal
         const { hold, fn } = output
-        const holding: Holding = { release: output.release, state: 'acquiring', kept: undefined, released: false }
+        const holding: Holding = { release: output.release, simulation: {} }
         signals.set(hold, controller)
         holdings.set(hold, holding)
         live.add(hold)
-        landing += 1
-        calls(
+        landing++
+        holding.operation = resourceCall(
           'acquire',
           hold,
+          dispatch,
+          holding.simulation,
           () =>
-            unchecked(
-              fn(
-                output.input,
-                entryPoints<HoldScope>({
-                  signal,
-                  report: (event) => {
-                    if (live.has(hold)) send({ kind: 'reported', hold, event })
-                  },
-                }),
-              ),
+            fn(
+              output.input,
+              entryPoints<HoldScope>({
+                signal,
+                report: (event) => {
+                  if (live.has(hold)) send({ kind: 'reported', hold, event })
+                },
+              }),
             ),
-          (raw) =>
-            land(() =>
+          () => closed !== undefined,
+          () => {
+            live.delete(hold)
+            abort(controller)
+          },
+          (actual, confirmed) =>
+            land(() => {
+              delete holding.operation
+              signals.delete(hold)
+              if (!actual.ok) live.delete(hold)
+              if (actual.ok) holding.handle = { value: actual.value }
+              else holdings.delete(hold)
+              if (closed !== undefined) return giveBack(hold, holding)
               reserve((control) => {
-                const how = resourceLanding('acquire', hold, control)
-                signals.delete(hold)
-                const missing = how.missingHandle
-                if (missing) {
-                  holding.state = 'missing'
-                  safe('defect', () =>
-                    outside.defect?.({
-                      message: `invalid acquire result for hold ${hold}: no handle to release, resource may have leaked (${safeReason(missing.error)})`,
-                    }),
-                  )
-                } else {
-                  holding.state = how.ok ? 'held' : 'failed'
-                  if (how.ok) holding.kept = how.value
+                const retire = !confirmed()
+                if (retire) live.delete(hold)
+                return {
+                  kind: 'acquired',
+                  hold,
+                  outcome: actual.ok ? { ok: true } : failed(actual.error, control),
+                  ...(retire && { retire: true as const }),
                 }
-                // A gate that closed while this was being acquired asked for nothing, so it is given back here
-                if (closed !== undefined) giveBack(hold, holding)
-                return { kind: 'acquired', hold, outcome: how.ok ? { ok: true } : failed(how.error, control) }
-              }, raw),
-            ),
+              }, actual)
+            }),
+          portFault('acquire', hold),
         )
+        holding.operation.start()
         break
       }
       case 'release': {
-        const hold = output.hold
-        const holding = holdings.get(hold)
-        live.delete(hold)
-        if (holding?.state === 'missing') {
-          // Acknowledge the kernel's release so stops and drains can complete.
-          // The scheduler lost the handle, so no user release can safely run.
-          holdings.delete(hold)
-          send({ kind: 'released', hold, outcome: { ok: true } })
-          break
-        }
-        if (holding !== undefined) holding.released = true
-        landing += 1
-        calls(
-          'release',
-          hold,
-          () => {
-            const { fn } = output
-            return unchecked(fn(holding?.kept))
-          },
-          (raw) =>
-            land(() =>
-              reserve((control) => {
-                const how = resourceLanding('release', hold, control)
-                holdings.delete(hold)
-                return { kind: 'released', hold, outcome: how.ok ? { ok: true } : failed(how.error, control) }
-              }, raw),
-            ),
-        )
+        const holding = holdings.get(output.hold)
+        if (holding) giveBack(output.hold, holding)
         break
       }
       case 'abort': {
@@ -1757,6 +1775,15 @@ export const host = outsideHandler((ports: Ports): Host => {
           const leftStep = leaving.shift()
           published++
           if (!atHeldBound(syncBounds.softHeld)) softCountTripped = false
+          // A subscriber, log hook or abort listener can try to run another queued job.
+          // Revoke every departing hold in this batch before any of those callbacks.
+          if (holdings.size)
+            for (const item of output.outputs) {
+              if (item.kind === 'abort' && holdings.has(item.id)) {
+                live.delete(item.id)
+                holdings.get(item.id)?.operation?.skip()
+              } else if (item.kind === 'release') live.delete(item.hold)
+            }
           const log = output.outputs.find((one) => one.kind === 'log')
           const step = log?.kind === 'log' ? log.step : undefined
           if (step !== undefined) {
@@ -2375,6 +2402,14 @@ export const host = outsideHandler((ports: Ports): Host => {
       const nested = admissions.length !== 0
       namedInput(raw, () => {
         const input = envelope(kernel, raw, safeReason)
+        if (input.kind === 'acquired' || input.kind === 'released') {
+          safe('defect', () =>
+            outside.defect?.({
+              message: `only the host can acknowledge ${input.kind} for hold ${input.hold}`,
+            }),
+          )
+          return undefined
+        }
         const claim = () => {
           if (input.kind !== 'ask') {
             markGone(input)

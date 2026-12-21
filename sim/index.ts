@@ -18,6 +18,7 @@
 //   each armed on its own schedule lane so every interleaving is explored and replayable.
 import type { Schedule } from '@apackdev/orderings'
 import type { Unit } from '../contract/index.ts'
+import { simulateResource } from '../host/resource.ts'
 import type { Calls, Clock, StepEnded, Store, StoreTold } from '../host/index.ts'
 
 export type StoreStepFault = 'aborted' | 'unknown' | 'throw-before' | 'throw-after'
@@ -547,6 +548,27 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
     const flown: Flown = { ran: false, ended: false }
     if (what === 'work') works.set(id, flown)
     const kept: Kept = holds.get(id) ?? { acquired: false, released: false, owed: false }
+    const resource = simulateResource(job)
+    if (resource) {
+      // These hooks stay with the holding. On close the host can claim
+      // release without dispatching a second job through this scheduler.
+      resource.begin = (kind) => {
+        if (kind === 'acquire') {
+          const error = acquireFault
+          acquireFault = undefined
+          return error
+        }
+        kept.released = true
+        kept.owed = true
+        const error = releaseFault
+        releaseFault = undefined
+        return error
+      }
+      resource.ended = (kind, success) => {
+        if (kind === 'acquire') kept.acquired = success
+        kept.owed = false
+      }
+    }
     if (what !== 'work') {
       holds.set(id, kept)
       kept.owed = true
@@ -554,8 +576,8 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
     const lands = (how: Parameters<typeof landed>[0]): void =>
       schedule.later(mine, () => {
         flown.ended = true
-        if (what === 'acquire') kept.acquired = how.ok
-        if (what !== 'work') kept.owed = false
+        if (!resource && what === 'acquire') kept.acquired = how.ok
+        if (!resource && what !== 'work') kept.owed = false
         landed(how)
       })
     schedule.later(mine, () => {
@@ -567,11 +589,11 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
           workFault = undefined
           if (fault.mode === 'throw') throw fault.error
           gave = Promise.reject(fault.error)
-        } else if (what === 'acquire' && acquireFault !== undefined) {
+        } else if (!resource && what === 'acquire' && acquireFault !== undefined) {
           const error = acquireFault
           acquireFault = undefined
           throw error
-        } else if (what === 'release' && releaseFault !== undefined) {
+        } else if (!resource && what === 'release' && releaseFault !== undefined) {
           const error = releaseFault
           releaseFault = undefined
           kept.released = true

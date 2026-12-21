@@ -710,8 +710,9 @@ Settled in it, each a claim in [claims.md](claims.md):
 
 - **What is kept** is kept under the parent of the state that postpones it, the run itself for the root, and ends
   when that parent is left: an ask as `unavailable`, an event as a trace. How many one parent keeps is bounded.
-- **What is held** is `acquiring`, then `held`, then `releasing`. A state left while one is being acquired has the
-  acquire aborted and what it gives released. The value held stays with the runtime: the kernel knows it by a number.
+- **What is held** is `acquiring`, then `held`, then `releasing`. Leaving before invocation skips acquisition,
+  including a short hold. A running acquire is aborted and whatever it gives back is released.
+  The runtime holds the value. The kernel knows it by a number.
   A hold’s `args` is synchronous and returns plain data (no thenables, non-plain values, or cycles); construct
   non-plain values such as `URL`s, sockets, or handles inside `acquire` instead.
 - **What is held reports through the `report` its `acquire` is given.** Each event reported arrives as an input,
@@ -805,11 +806,16 @@ Settled in it, each a claim in [claims.md](claims.md):
   its own return. Delivery still follows progress in the usual microtask. A promise or an injected scheduler
   hands a value over when it delivers it. A scheduler can supply `ok`, `value` and `error` as own
   or inherited data properties. The host never calls their getters. Acquisition handles remain opaque.
-  A scheduler must include a readable `value` on a successful acquisition, even for `undefined`.
-  An explicit `ok: false` rules out release. If the status is unreadable, the host reports a
-  defect and still gives back any readable handle. With no readable handle the host reports a
-  possible leak once, identifying the hold. It acknowledges the release without calling user code.
-  This also applies if the acquisition completes during shutdown or after close.
+  A resource job returns a private receipt or a promise of it, including on adapter failure.
+  The scheduler must acknowledge that receipt with `{ ok: true, value: receipt }`. Only the host
+  observes the actual handle. Even `undefined` owes a release when the adapter returned it.
+  A port fault before acquisition revokes entry. After invocation it aborts the acquire and the host
+  awaits its actual settlement. A `retire` input flag suppresses application handlers and requests a
+  release only if a handle was obtained. The release still waits for publication. If the scheduler
+  fails before invoking release, the host claims it directly. Once started, release is never retried.
+  Close takes responsibility for pending calls and any late handle without another kernel step.
+  The low-level host input rejects synthetic `acquired` and `released` messages. Replay them against
+  the kernel directly. See [the lifecycle model](plans/row-20-lifecycle.md) for the bounds checked.
   Table builders run before this handover. A computed destination (`get at()`) is executable too. It
   runs once after the handler scope closes and the change data has been captured. A getter on `data`
   or inside it is refused without being called. With a literal destination the kernel can skip draft

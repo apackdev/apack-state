@@ -12,10 +12,10 @@ kind’s suite exports where it has a suite, and in a file the kind’s project 
 
 | Stage | Is | Needs | Held |
 |---|---|---|---|
-| 1 | The contract and the reference | 109 | 109 |
+| 1 | The contract and the reference | 110 | 110 |
 | 2 | Exemplars and the typed door | 65 | 65 |
-| 3 | Models | 25 | 25 |
-| 4 | The kernel and the simulated host | 117 | 117 |
+| 3 | Models | 26 | 26 |
+| 4 | The kernel and the simulated host | 118 | 118 |
 | 5 | The runtime | 58 | 58 |
 | 6 | apack moves | 35 | 35 |
 
@@ -190,7 +190,8 @@ kind’s suite exports where it has a suite, and in a file the kind’s project 
 
 | Claim | Says | From | Evidence |
 |---|---|---|---|
-| `held.declared` | What a state holds outside the kernel is declared on it as an acquire and a release. It is acquired after the step that enters the state commits, unless that step has also left it, and released when the state is left. Its `args`, where given, runs synchronously and returns plain data with no cycles and nothing that could be awaited: one that throws, returns a thenable, or returns a non-plain value or cycle is reported as a defect and the hold is not acquired. | settled-writes RFC §11.2, what is left 1 | conformance, by stage 1: `conformance/held.ts`<br>model, by stage 3: `models/index.ts`<br>differential, by stage 4: `checks/differential/kernel.test.mjs`<br>exemplar, by stage 2: `exemplars/index.ts` |
+| `held.operation-owner` | Each acquire and release invokes its adapter at most once and pays its debt once. Exit revokes queued acquisition, including a short hold. The host observes actual settlement independently of port acknowledgement and retains responsibility for late handles even after a port fault. | held-at-the-edge RFC §6.4, docs/held-finished.md, Who can start and finish a call | conformance, by stage 1: `conformance/held.ts`<br>model, by stage 3: `models/index.ts`<br>differential, by stage 4: `checks/differential/host-ownership.test.mjs`, `checks/differential/host-resource.test.mjs` |
+| `held.declared` | What a state holds outside the kernel is declared on it as an acquire and a release. It is acquired after the step that enters the state commits, unless it has been left before invocation, and released when the state is left. Its `args`, where given, runs synchronously and returns plain data with no cycles and nothing that could be awaited: one that throws, returns a thenable, or returns a non-plain value or cycle is reported as a defect and the hold is not acquired. | settled-writes RFC §11.2, what is left 1 | conformance, by stage 1: `conformance/held.ts`<br>model, by stage 3: `models/index.ts`<br>differential, by stage 4: `checks/differential/kernel.test.mjs`<br>exemplar, by stage 2: `exemplars/index.ts` |
 | `held.released-in-order` | Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. | review of pull request 195 | conformance, by stage 1: `conformance/held.ts`<br>differential, by stage 4: `checks/differential/kernel.test.mjs` |
 | `held.release-is-awaited` | A release is awaited, and whatever waits for its state to be gone waits for it. | settled-writes RFC §2.6, §11.1 | conformance, by stage 1: `conformance/held.ts`<br>model, by stage 3: `models/index.ts`<br>differential, by stage 4: `checks/differential/kernel.test.mjs` |
 | `held.reports-while-held` | What a state holds reports events to it from when its acquire begins until the state is left. Each is handled as an event the state raised, and is judged when its turn comes: one reported after the state was left takes no step, and one that was kept is dropped if the state has been left by the time it is handled. | docs/design.md, What the contract has so far | conformance, by stage 1: `conformance/held.ts`<br>differential, by stage 4: `checks/differential/kernel.test.mjs` |

@@ -6,6 +6,36 @@ import { equal, ok } from './expect.ts'
 const OK = { ok: true } as const
 
 export const held: readonly Case[] = [
+  // holds: held.operation-owner
+  {
+    name: 'a quarantined acquire returns any handle once without publishing a successful acquisition',
+    run: (kernel) => {
+      const told: string[] = []
+      const state = define({
+        holds: {
+          h: {
+            acquire: () => undefined,
+            release: () => {},
+            acquired: () => void told.push('acquired'),
+            failed: () => void told.push('failed'),
+          },
+        },
+      })
+      for (const ok of [true, false]) {
+        const b = bench(kernel)
+        const hold = only(b.start('s', state), 'acquire').hold
+        const outcome = ok ? OK : ({ ok: false, failure: { kind: 'failed', message: 'skipped' } } as const)
+        const input = { kind: 'acquired', hold, outcome, retire: true } as const
+        equal(of(b.step(input), 'release').length, ok ? 1 : 0, 'release depends on the actual result')
+        equal(of(b.step(input), 'release'), [], 'late repeat is ignored')
+        const stopped = b.stop('s')
+        equal(of(stopped, 'release'), [], 'exit cannot repeat the release')
+        equal(of(stopped, 'stopped').length, ok ? 0 : 1, 'a stop waits for exactly one obligation')
+        if (ok) only(b.step({ kind: 'released', hold, outcome: OK }), 'stopped')
+        equal(told, [], 'no adapter handler on a port fault or a skip')
+      }
+    },
+  },
   // holds: held.declared
   // holds: step.withdraws-what-it-ends
   {

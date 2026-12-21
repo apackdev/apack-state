@@ -2466,13 +2466,13 @@ const expired = (w: Working, id: number): void => {
   )
 }
 
-const acquired = (w: Working, id: number, failed: WorkFailure | undefined): void => {
+const acquired = (w: Working, id: number, failed: WorkFailure | undefined, retire = false): void => {
   const hold = w.cfg.holds.find((hold) => hold.id === id)
   if (hold === undefined || (hold.status !== 'acquiring' && hold.status !== 'leaving')) return
   const others = w.cfg.holds.filter((other) => other !== hold)
 
-  if (hold.status === 'leaving') {
-    // Its state has gone: what was acquired is released, and what was not is owed nothing
+  if (hold.status === 'leaving' || retire) {
+    // A skipped or quarantined job, like a departed state, cannot run a lifecycle handler.
     if (failed === undefined) {
       w.cfg = { ...w.cfg, holds: [...others, { ...hold, status: 'releasing' }] }
       w.out.push({ kind: 'release', hold: id, fn: hold.release })
@@ -3274,7 +3274,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
   landed: { work: count },
   settled: { work: count },
   expired: { timer: count },
-  acquired: { hold: count },
+  acquired: { hold: count, retire: (value) => value === undefined || value === true },
   reported: { hold: count },
   released: { hold: count },
 }
@@ -3500,7 +3500,7 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
       expired(w, input.timer)
       break
     case 'acquired':
-      acquired(w, input.hold, input.outcome.ok ? undefined : input.outcome.failure)
+      acquired(w, input.hold, input.outcome.ok ? undefined : input.outcome.failure, input.retire)
       break
     case 'reported':
       reported(w, input.hold, input.event, must(eventType))

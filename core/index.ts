@@ -2602,12 +2602,21 @@ const expired = (w: Working, id: number): void => {
   )
 }
 
-const acquired = (w: Working, id: number, failed: WorkFailure | undefined): void => {
+const acquired = (w: Working, id: number, failed: WorkFailure | undefined, retire = false): void => {
   const hold = get(w.s.holds, id)
   if (hold === undefined || (hold.status !== 'acquiring' && hold.status !== 'leaving')) return
 
-  if (hold.status === 'leaving') {
-    // Its state has gone: what was acquired is released, and what was not is owed nothing
+  if (retire && hold.status === 'acquiring') {
+    // A port fault may retire the hold while its declaring level is still live.
+    // Keep release debt on the run, but never abort or release this hold again on exit.
+    const r = current(w, hold.ref)
+    const level = must(r.levels[hold.depth])
+    setRunning(w, {
+      ...r,
+      levels: withLevel(r.levels, hold.depth, { ...level, holds: level.holds.filter((other) => other !== id) }),
+    })
+  }
+  if (hold.status === 'leaving' || retire) {
     if (failed === undefined) {
       w.s.holds = put(w.s.holds, id, { ...hold, status: 'releasing' })
       w.out.push({ kind: 'release', hold: id, fn: hold.hold.release })
@@ -3684,7 +3693,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
   landed: { work: count },
   settled: { work: count },
   expired: { timer: count },
-  acquired: { hold: count },
+  acquired: { hold: count, retire: (value) => value === undefined || value === true },
   reported: { hold: count },
   released: { hold: count },
 })
@@ -3955,7 +3964,7 @@ const advance = (
       expired(w, input.timer)
       break
     case 'acquired':
-      acquired(w, input.hold, input.outcome.ok ? undefined : input.outcome.failure)
+      acquired(w, input.hold, input.outcome.ok ? undefined : input.outcome.failure, input.retire)
       break
     case 'reported':
       reported(w, input.hold, input.event, must(eventType))

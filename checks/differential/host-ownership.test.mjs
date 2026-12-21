@@ -46,6 +46,43 @@ const duringPublication = (h, run) => {
 }
 
 for (const [name, kernel] of Object.entries({ core, reference })) {
+  // holds: held.operation-owner
+  test(name + ': the host owns a late acquire when its port throws after entry', async (t) => {
+    const pending = Promise.withResolvers()
+    const handle = {}
+    const returned = []
+    const fault = new Error('after invocation')
+    let late
+    const h = make(kernel, {
+      calls(kind, _id, job, landed) {
+        const value = job()
+        if (kind === 'acquire') {
+          late = async () => landed({ ok: true, value: await value })
+          throw fault
+        }
+        landed({ ok: true, value })
+      },
+    })
+    t.after(() => h.close('done'))
+    h.start(
+      's',
+      define({
+        holds: {
+          h: {
+            acquire: () => pending.promise,
+            release: (value) => void returned.push(value),
+          },
+        },
+      }),
+    )
+    pending.resolve(handle)
+    await late()
+    await h.settled()
+    equal(h.faults, [fault])
+    equal(returned.length, 1)
+    same(returned[0], handle)
+  })
+
   for (const key of ['from', 'progress', 'caused', 'run', 'delivery'])
     for (const sameName of [true, false])
       test(
@@ -910,7 +947,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         outside: { defect: (d) => defects.push(d.message) },
         calls: (what, _id, job, landed) => {
           const value = job()
-          const result = what === 'acquire' ? acquired(value) : Object.create({ ok: true })
+          const result = what === 'acquire' ? acquired(value) : Object.create({ ok: true, value })
           landed(result)
           landed(result)
         },
@@ -931,9 +968,10 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       )
       await h.stop()
       same(reads, 0)
-      same(releases.length, field === 'failed' ? 0 : 1)
-      if (field !== 'failed') same(releases[0], resource)
+      same(releases.length, 1)
+      same(releases[0], resource)
       if (field === 'unknown') match(defects[0], /ok.*getter/)
+      else if (field === 'failed') match(defects[0], /error.*getter/)
       else equal(defects, [])
       equal(h.faults, [])
     })

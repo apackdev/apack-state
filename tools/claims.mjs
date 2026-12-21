@@ -748,8 +748,14 @@ export const CLAIMS = [
 
   // ---- What a state holds ----
   {
+    id: 'held.operation-owner',
+    says: 'Each acquire and release invokes its adapter at most once and pays its debt once. Exit revokes queued acquisition, including a short hold. The host observes actual settlement independently of port acknowledgement and retains responsibility for late handles even after a port fault.',
+    from: 'held-at-the-edge RFC §6.4, docs/held-finished.md, Who can start and finish a call',
+    needs: PROTOCOL,
+  },
+  {
     id: 'held.declared',
-    says: 'What a state holds outside the kernel is declared on it as an acquire and a release. It is acquired after the step that enters the state commits, unless that step has also left it, and released when the state is left. Its `args`, where given, runs synchronously and returns plain data with no cycles and nothing that could be awaited: one that throws, returns a thenable, or returns a non-plain value or cycle is reported as a defect and the hold is not acquired.',
+    says: 'What a state holds outside the kernel is declared on it as an acquire and a release. It is acquired after the step that enters the state commits, unless it has been left before invocation, and released when the state is left. Its `args`, where given, runs synchronously and returns plain data with no cycles and nothing that could be awaited: one that throws, returns a thenable, or returns a non-plain value or cycle is reported as a defect and the hold is not acquired.',
     from: `${RFC} §11.2, what is left 1`,
     needs: { ...PROTOCOL, exemplar: 2 },
   },

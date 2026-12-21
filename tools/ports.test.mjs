@@ -140,7 +140,14 @@ const options = {
   module: ts.ModuleKind.NodeNext,
 }
 test('foreign calls, callbacks and exported capabilities cross the handler boundary', () => {
-  const files = ['contract/work.ts', 'host/index.ts', 'runtime/index.ts', 'package/index.ts', 'package/vue.ts']
+  const files = [
+    'contract/work.ts',
+    'host/index.ts',
+    'host/resource.ts',
+    'runtime/index.ts',
+    'package/index.ts',
+    'package/vue.ts',
+  ]
   assert.deepEqual(check(ts.createProgram(files, options), files), [])
 })
 
