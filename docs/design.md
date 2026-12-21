@@ -1945,16 +1945,18 @@ apack's two validators run on it from a copy, outside this repository, of `valid
   handler rules each option `STATE_KEYS` says runs in a step or is a function of the state's data, and nothing it says
   runs outside one. Its message still names `scope.broadcast`, which the rewrite has not got; no case reads it.
 
+## Designed and awaiting implementation
+
+[Resource lifetimes](held-finished.md) specifies when a live hold follows its inputs, how work borrows
+a resource and how long teardown waits. The
+[implementation rows](plans/held-at-the-edge-execution.md#19-resource-lifetimes) track the remaining work.
+The contract above describes the current runtime.
+
 ## Open
 
 Decided by nobody yet. The exemplars are where each is settled: an exemplar that is awkward to write is a finding
 about one of these.
 
-- **Changing what a live held thing does, without releasing it.** apack's watcher has paths added and removed while
-  it runs, by a handler that reaches the handle. `open-files.ts` filters what is reported in a step instead, which
-  watches more than it needs. Whether a change to what `args` reads releases and acquires again is the same question.
-- **How a held value reaches the work that needs it.** The value stays with the runtime and no exemplar needed it
-  yet.
 - **A handler above a state has to give that state's given fields** whenever it moves, since the door cannot tell
   whether the move enters the state or stays in it.
 - **Timer names are plain strings at the door**, where the names in `postpones` are checked.
