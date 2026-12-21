@@ -24,17 +24,20 @@ type Table = Record<string, unknown>
 // diagnose at the address being started, including arrays where a table belongs.
 const table = (value: unknown): value is Table => typeof value === 'object' && value !== null && !Array.isArray(value)
 
-const fields = (source: unknown, read?: (value: unknown, key: string) => unknown): unknown => {
-  if (!table(source)) return source
-  const out: Table = Object.create(null)
-  for (const key of Object.keys(source)) out[key] = read ? read(source[key], key) : source[key]
-  return Object.freeze(out)
+// A table can also appear in data, where its values must stay untouched. Give each
+// interpretation its own lookup, local to this walk so it cannot retain a graph.
+const tables = (read?: (value: unknown, key: string) => unknown) => {
+  let seen: Map<Table, Table> | undefined
+  return (source: unknown): unknown => {
+    if (!table(source)) return source
+    const prior = seen?.get(source)
+    if (prior) return prior
+    const out: Table = Object.create(null)
+    for (const key of Object.keys(source)) out[key] = read ? read(source[key], key) : source[key]
+    ;(seen ??= new Map()).set(source, out)
+    return Object.freeze(out)
+  }
 }
-
-// A declaration can also be an array in data, with its own iterator or 'every'.
-// define has checked that each position is present and readable.
-const list = (source: unknown): unknown =>
-  Array.isArray(source) ? Object.freeze(Array.from({ length: source.length }, (_, i) => source[i])) : source
 
 /** Called only for roots admitted by defined(). Neither addresses nor validation results are shared. */
 export function declarationsOf(root: Def): Def {
@@ -49,26 +52,39 @@ export function declarationsOf(root: Def): Def {
     building.set(source, out)
     return out as Def
   }
+  // Lists in data can have their own iterator or 'every'. Only share the
+  // indexed copy across declarations, leaving the public list alone.
+  let lists: Map<unknown[], readonly unknown[]> | undefined
+  function list(source: unknown): unknown {
+    if (!Array.isArray(source)) return source
+    const prior = lists?.get(source)
+    if (prior) return prior
+    const copy = Object.freeze(Array.from({ length: source.length }, (_, i) => source[i]))
+    ;(lists ??= new Map()).set(source, copy)
+    return copy
+  }
+  const flat = tables()
+  const children = tables(state)
+  const entries = tables(flat)
+  const from = (held: unknown, field: string) => (field === 'from' ? list(held) : held)
+  const starts = tables(tables((held, field) => (field === 'state' ? state(held) : from(held, field))))
+  const follows = tables(tables(from))
+  const loads = tables(tables((held, field) => (field === 'every' ? flat(held) : from(held, field))))
   const result = state(root)
   // Map iteration includes states discovered along the way. Queue each
   // shell once, even when a child starts its parent or itself.
   for (const [source, out] of building) {
     for (const key of Object.keys(source)) {
       const value = source[key]
-      if (key === 'states') out[key] = fields(value, state)
+      if (key === 'states') out[key] = children(value)
       else if (key === 'postpones') out[key] = list(value)
       else if (key === 'data' || key === 'on' || key === 'internal' || key === 'write' || key === 'run')
-        out[key] = fields(value)
-      else if (entryTables.includes(key)) {
-        out[key] = fields(value, (entry) =>
-          fields(entry, (held, field) => {
-            if (key === 'starts' && field === 'state') return state(held)
-            if (field === 'from' && (key === 'starts' || key === 'follows' || key === 'loads')) return list(held)
-            if (key === 'loads' && field === 'every') return fields(held)
-            return held
-          }),
-        )
-      } else out[key] = value
+        out[key] = flat(value)
+      else if (key === 'starts') out[key] = starts(value)
+      else if (key === 'follows') out[key] = follows(value)
+      else if (key === 'loads') out[key] = loads(value)
+      else if (entryTables.includes(key)) out[key] = entries(value)
+      else out[key] = value
     }
     Object.freeze(out)
   }

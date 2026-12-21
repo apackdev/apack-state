@@ -45,6 +45,32 @@ test('both kernels use the same declarations across starts, with independent run
   for (const value of sources) assert.ok((reads.get(value) ?? 0) <= 1, 'repeated declaration walk')
 })
 
+test('siblings reuse declaration tables and lists only where their fields have the same meaning', () => {
+  const names = Object.assign(['editor'], { every: 0 })
+  const child = { data: { n: 1 } }
+  const shared = { editor: { state: child, from: names } }
+  const sibling = () => ({ data: shared, postpones: names, starts: shared })
+  const root = define({ initial: 'a', states: { a: sibling(), b: sibling() } })
+  for (const kernel of [core, reference]) {
+    const run = bench(kernel)
+    assert.deepEqual(of(run.start('x', root), 'defect'), [])
+    assert.equal(run.read('x/editor').data.n, 1)
+  }
+  const { a, b } = declarationsOf(root).states
+
+  assert.notEqual(a, b)
+  assert.equal(a.postpones, b.postpones)
+  assert.equal(a.data, b.data)
+  assert.equal(a.starts, b.starts)
+  assert.notEqual(a.data, a.starts)
+  assert.equal(a.data.editor, root.states.a.data.editor)
+  assert.equal(a.data.editor.from.every, 0)
+  assert.equal(a.starts.editor.from, a.postpones)
+  assert.equal(a.postpones.every, Array.prototype.every)
+  assert.equal(a.starts.editor.state, declarationsOf(root.states.a.starts.editor.state))
+  for (const value of [a.data, a.starts, a.starts.editor, a.postpones]) assert.ok(Object.isFrozen(value))
+})
+
 for (const [name, kernel] of Object.entries({ core, reference })) {
   test(name + ' checks invalid declarations at each start with the right address', () => {
     const missing = define({ initial: 'a', states: {} })

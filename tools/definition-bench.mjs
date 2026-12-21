@@ -1,6 +1,7 @@
 // node --expose-gc tools/definition-bench.mjs [--smoke] /path/to/master .
 // Repeat with the checkouts reversed. Wall and CPU are microseconds per operation.
 // Retained bytes per root include its children, with one live configuration and no logs.
+// The shared-list case measures the bytes added to an already built definition after its run is discarded.
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import { setImmediate as turn } from 'node:timers/promises'
@@ -143,4 +144,36 @@ await isolated(roots, async (root) => {
       })
     }
   }
+
+  // A repeated list should cost one normalized list per definition. Include
+  // first-start time and the private view left behind after all runs go away.
+  const postpones = Array.from({ length: 256 }, (_, i) => 'LATER' + i)
+  const pages = Array.from({ length: 100 }, (_, i) => 'p' + i)
+  const data = { n: 0 }
+  const shared = { initial: 'p0', states: table(pages, () => ({ data, postpones })) }
+  const { core } = await read('core')
+  const config = core.create()
+  const make = (count) => Array.from({ length: count }, () => define(shared))
+  const start = (state) => core.step(config, { kind: 'start', ref: 's', state, at: 1 })
+  const meta = { root, name: 'shared-list', kernel: 'core' }
+  const count = smoke ? 2 : 32
+  await measure(
+    { ...meta, phase: 'first' },
+    count,
+    timed(
+      (n) => {
+        const defs = make(n)
+        return (i) => start(defs[i])
+      },
+      (last) => assert.equal(core.read(last.config, 's').at, 'p0'),
+    ),
+  )
+  await measure({ ...meta, phase: 'view' }, count, async (n) => {
+    const defs = make(n)
+    const before = await collect()
+    for (const def of defs) start(def)
+    const bytes = ((await collect()) - before) / n
+    for (const def of defs) assert.equal(def.states.p0.postpones, def.states.p99.postpones)
+    return { bytes }
+  })
 })
