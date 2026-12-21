@@ -3608,7 +3608,11 @@ type CallsKey<S>`,
           'readonly on?: unknown',
           `readonly on?: unknown
   readonly holds?:
-    | ((hold: (opts: { readonly acquire: () => void; readonly release: () => void }) => Built<'hold'>) => Readonly<Record<string, Built<'hold'> | ((data: unknown, scope: { readonly signal: AbortSignal; readonly sneakyHoldRetVerb: () => void }) => void)>>)
+    | ((hold: (opts: {
+        readonly acquire: (input: unknown, scope: { readonly signal: AbortSignal; readonly sneakyAcquireVerb: () => void }) => void
+        readonly update?: (held: unknown, input: unknown, scope: { readonly signal: AbortSignal; readonly sneakyUpdateVerb: () => void }) => void
+        readonly release: () => void
+      }) => Built<'hold'>) => Readonly<Record<string, Built<'hold'> | ((data: unknown, scope: { readonly signal: AbortSignal; readonly sneakyHoldRetVerb: () => void }) => void)>>)
     | Readonly<Record<string, Built<'hold'> | Pick<HoldPick, 'acquire' | 'release' | 'sneakyHoldPickOpt'> | ((data: unknown, scope: { readonly signal: AbortSignal; readonly sneakyDirectShortVerb: () => void }) => void)>>`,
         ),
     },
@@ -3619,16 +3623,18 @@ type CallsKey<S>`,
         is: 'Holds resources',
         exemplar: 'one.ts',
         case: 'one',
-        options: ['acquire', 'release'],
+        options: ['acquire', 'update', 'release'],
         cell: null,
         graph: { reads: false, note: 'not read in mini test' },
       },
     },
-    { ...miniScopes, HoldScope: ['signal'] },
+    { ...miniScopes, HoldScope: ['signal'], AcquireScope: ['signal'] },
   )
   for (const expected of [
     "door scope 'HoldScope' in door/index.ts has unledgered member 'sneakyHoldRetVerb'",
     "door scope 'HoldScope' in door/index.ts has unledgered member 'sneakyDirectShortVerb'",
+    "door scope 'AcquireScope' in door/index.ts has unledgered member 'sneakyAcquireVerb'",
+    "door scope 'HoldScope' in door/index.ts has unledgered member 'sneakyUpdateVerb'",
     "form 'holds' in door/index.ts accepts unledgered entry option 'sneakyHoldPickOpt'",
   ]) {
     ok(

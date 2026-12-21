@@ -1,0 +1,744 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { define } from '../../contract/index.ts'
+import { core } from '../../core/index.ts'
+import { host } from '../../host/index.ts'
+import { reference } from '../../reference/index.ts'
+import { sim } from '../../sim/index.ts'
+
+const clock = { now: () => 0, after: () => () => {} }
+const changing = (methods, on = {}) =>
+  define({
+    data: { selected: 'A' },
+    holds: { item: { from: ['selected'], args: (d) => d.selected, ...methods } },
+    on: { SET: ({ value }) => ({ data: { selected: value } }), ...on },
+  })
+
+const choose = (h, value) => h.send('s', { type: 'SET', value })
+const acknowledge = (receipt, landed) => landed({ ok: true, value: receipt })
+const make = (kernel, t, ports) => {
+  const { store } = sim({ clock, later() {} })
+  const h = host({ kernel, clock, store, ...ports })
+  t.after(() => h.close('test ended'))
+  return h
+}
+
+// One new commit per input. The effects of release and of its acknowledgement
+// must leave in separate publications, even if the fallback runs synchronously.
+function delayed() {
+  let commit = 0,
+    through = 0,
+    notify
+  return {
+    store: {
+      watermark: true,
+      step: (run) => (run((unit) => unit()), { kind: 'committed', commit: ++commit }),
+      committed: () => commit,
+      durable: () => through,
+      watch: (told) => {
+        notify = told
+        return () => {}
+      },
+    },
+    publish: () => notify.durable((through = commit)),
+  }
+}
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  // holds: held.confirmed-handoff
+  for (const mode of ['fallback', 'failed fallback', 'already invoked']) {
+    test(name + ': replacement waits for published release, invalid receipt ' + mode, async (t) => {
+      const gate = delayed()
+      const calls = [],
+        defects = [],
+        failures = [],
+        outcomes = []
+      let late, retiring
+      const h = make(kernel, t, {
+        store: gate.store,
+        outside: { defect: ({ message }) => defects.push(message) },
+        watch: {
+          stepped: ({ input }) => {
+            if (input.kind === 'released') outcomes.push(input.outcome.ok)
+          },
+        },
+        calls(kind, _id, job, landed) {
+          if (kind === 'acquire' || late) return acknowledge(job(), landed)
+          const value = mode === 'already invoked' ? job() : undefined
+          late = () => {
+            acknowledge(value ?? job(), landed)
+            landed({ ok: false, error: Error('again') })
+          }
+          acknowledge(Symbol('wrong'), landed)
+        },
+      })
+      h.start(
+        's',
+        changing({
+          acquire(value, scope) {
+            retiring = scope.retiring
+            calls.push('acquire ' + value)
+            return value
+          },
+          release(value) {
+            calls.push('release ' + value)
+            assert.equal(retiring.aborted, true)
+            if (mode === 'failed fallback') throw Error('cannot close')
+          },
+          failed: (failure) => void failures.push(failure),
+        }),
+      )
+      gate.publish()
+      gate.publish()
+      const edited = choose(h, 'B')
+      assert.deepEqual(calls, ['acquire A'])
+      assert.equal(retiring.aborted, false)
+      gate.publish()
+      await edited
+      late()
+      assert.deepEqual(calls, ['acquire A', 'release A'])
+      assert.deepEqual(outcomes, [mode === 'fallback'])
+      assert.equal(defects.filter((text) => text.includes('invalid release acknowledgement')).length, 1)
+      gate.publish()
+      gate.publish()
+      await h.settled()
+      assert.deepEqual(
+        calls,
+        mode === 'fallback' ? ['acquire A', 'release A', 'acquire B'] : ['acquire A', 'release A'],
+      )
+      assert.equal(failures.length, mode === 'fallback' ? 0 : 1)
+      if (mode !== 'fallback') {
+        const again = choose(h, 'C')
+        gate.publish()
+        await again
+        await h.settled()
+        assert.deepEqual(calls, ['acquire A', 'release A'])
+      }
+      assert.deepEqual(h.faults, [])
+    })
+  }
+
+  // holds: held.operation-owner
+  for (const phase of ['before', 'after', 'acknowledged']) {
+    for (const target of ['acquire', 'update', 'release']) {
+      test(name + ': scheduler throws ' + phase + ' ' + target + ', late callbacks are harmless', async (t) => {
+        const seen = [],
+          ended = []
+        const thrown = Error('scheduler')
+        let late
+        const h = make(kernel, t, {
+          calls(kind, _id, job, landed) {
+            if (kind !== target) return acknowledge(job(), landed)
+            late = () => acknowledge(job(), landed)
+            if (phase === 'before') throw thrown
+            const value = job()
+            job()
+            if (phase === 'acknowledged') acknowledge(value, landed)
+            throw thrown
+          },
+          watch: {
+            stepped: ({ input }) => {
+              if (input.kind === target + 'd') ended.push(input)
+            },
+          },
+        })
+        h.start(
+          's',
+          changing({
+            acquire: () => void seen.push('acquire'),
+            update: () => void seen.push('update'),
+            release: () => void seen.push('release'),
+          }),
+        )
+        await h.settled()
+        if (target === 'update') await choose(h, 'B')
+        if (target === 'release') await h.stop()
+        late()
+        await h.settled()
+        assert.deepEqual(h.faults, [thrown])
+        assert.equal(ended.length, 1)
+        assert.equal(seen.filter((kind) => kind === target).length, phase === 'before' && target !== 'release' ? 0 : 1)
+        if (target !== 'release') {
+          assert.equal(!!ended[0].retire, phase !== 'acknowledged')
+          assert.equal(!!ended[0].skipped, phase === 'before')
+        } else assert.equal(ended[0].outcome.ok, phase !== 'after')
+        await h.stop()
+        assert.equal(seen.filter((kind) => kind === 'release').length, seen.includes('acquire') ? 1 : 0)
+      })
+    }
+  }
+
+  // holds: held.serial-updates
+  test(name + ': a queued update is revoked before log reentry even when the port never lands it', async (t) => {
+    const calls = [],
+      ended = []
+    let late, onLog
+    const h = make(kernel, t, {
+      outside: { log: () => onLog?.() },
+      watch: {
+        stepped: ({ input }) => {
+          if (input.kind === 'updated') ended.push(input.skipped)
+        },
+      },
+      calls(kind, _id, job, landed) {
+        if (kind === 'update' && !late) late = () => acknowledge(job(), landed)
+        else acknowledge(job(), landed)
+      },
+    })
+    h.start(
+      's',
+      changing({
+        acquire: () => 1,
+        update: (_, value) => void calls.push(value),
+        release() {},
+      }),
+    )
+    await choose(h, 'B')
+    assert.equal(h.idle(), false)
+    onLog = late
+    await choose(h, 'A')
+    await h.settled()
+    assert.deepEqual([ended, calls], [[true], []])
+    await choose(h, 'C')
+    await h.settled()
+    assert.deepEqual([ended, calls, h.faults], [[true, undefined], ['C'], []])
+  })
+
+  for (const result of ['resolved', 'rejected']) {
+    for (const ending of ['close', 'bad receipt', 'port throws']) {
+      test(name + ': ' + ending + ' joins a running update, ' + result + ' late, before teardown', async (t) => {
+        const pending = Promise.withResolvers()
+        const seen = []
+        let generation,
+          operation,
+          late,
+          reads = 0
+        const h = make(kernel, t, {
+          calls(kind, _id, job, landed) {
+            const receipt = job()
+            if (kind !== 'update') return acknowledge(receipt, landed)
+            late = async () => acknowledge(await receipt, landed)
+            job()
+            if (ending === 'bad receipt') acknowledge(receipt, landed)
+            if (ending === 'port throws') throw Error('after entry')
+          },
+        })
+        h.start(
+          's',
+          changing({
+            acquire(value, { retiring }) {
+              generation = retiring
+              seen.push('acquire ' + value)
+              return undefined
+            },
+            update(handle, value, { signal }) {
+              assert.equal(handle, undefined)
+              operation = signal
+              seen.push('update ' + value)
+              // oxlint-disable-next-line unicorn/no-thenable -- observe adapter assimilation
+              return Object.defineProperty({}, 'then', {
+                get() {
+                  reads++
+                  return (ok, fail) => pending.promise.then(ok, fail)
+                },
+              })
+            },
+            release(handle) {
+              assert.equal(handle, undefined)
+              seen.push('release')
+            },
+          }),
+        )
+        await choose(h, 'B')
+        if (ending === 'close') h.close('done')
+        else await choose(h, 'C')
+        assert.deepEqual([operation.aborted, generation.aborted], [true, true])
+        assert.deepEqual(seen, ['acquire A', 'update B'])
+        if (result === 'resolved') pending.resolve()
+        else pending.reject(Error('adapter'))
+        await late()
+        await late()
+        await h.settled()
+        if (!h.closed()) await choose(h, 'D')
+        assert.deepEqual(seen, ['acquire A', 'update B', 'release'])
+        assert.equal(reads, 1)
+        assert.equal(h.faults.length, ending === 'port throws' ? 1 : 0)
+      })
+    }
+  }
+
+  test(name + ': update reports expire at actual settlement, acquire reports at generation retirement', async (t) => {
+    const heard = [],
+      events = []
+    let fromAcquire, fromUpdate, land
+    const h = make(kernel, t, {
+      calls(kind, _id, job, landed) {
+        const receipt = job()
+        if (kind !== 'update') return acknowledge(receipt, landed)
+        land = () => acknowledge(receipt, landed)
+      },
+      watch: {
+        stepped: ({ input }) => {
+          if (input.kind === 'reported') events.push(input.event.value)
+        },
+      },
+    })
+    const report = (fn, value) => fn({ type: 'HEAR', value })
+    h.start(
+      's',
+      changing(
+        {
+          acquire(_, { report, retiring }) {
+            fromAcquire = report
+            retiring.addEventListener('abort', () => report({ type: 'HEAR', value: 'retiring' }))
+          },
+          update(_, value, scope) {
+            fromUpdate = scope.report
+            report(fromUpdate, value)
+          },
+          release() {},
+        },
+        { HEAR: ({ value }) => void heard.push(value) },
+      ),
+    )
+    await choose(h, 'B')
+    report(fromUpdate, 'before receipt')
+    land()
+    report(fromUpdate, 'after receipt')
+    report(fromAcquire, 'live')
+    await h.stop()
+    report(fromAcquire, 'gone')
+    assert.deepEqual(events, ['B', 'live'])
+    assert.deepEqual(heard, events)
+    assert.deepEqual(h.faults, [])
+  })
+}
+
+// holds: held.operation-owner
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  for (const fault of ['update-throws', 'update-invalid-receipt', 'update-early-receipt', 'none']) {
+    test(name + ': simulated update, ' + fault + ', separates adapter from scheduler failure', async (t) => {
+      const tasks = [],
+        lanes = new Set(),
+        calls = [],
+        failed = [],
+        defects = []
+      const s = sim(
+        {
+          clock,
+          later(lane, run) {
+            tasks.push(run)
+            if (lane.label.startsWith('hold ')) lanes.add(lane)
+          },
+        },
+        fault === 'none' ? {} : { faults: { calls: [fault] } },
+      )
+      const h = make(kernel, t, { ...s, outside: { defect: (d) => void defects.push(d.message) } })
+      const flush = async () => {
+        while (tasks.length) {
+          tasks.shift()()
+          await Promise.resolve()
+        }
+        await h.settled()
+      }
+      h.start(
+        's',
+        changing({
+          acquire: () => void calls.push('acquire'),
+          update: () => void calls.push('update'),
+          failed: (f) => void failed.push(f),
+          release: () => void calls.push('release'),
+        }),
+      )
+      await flush()
+      await choose(h, 'B')
+      await flush()
+      const stopping = h.stop()
+      await flush()
+      await stopping
+      assert.equal(lanes.size, 1)
+      assert.deepEqual(
+        s.holdCalls.map(({ kind, ran, ended }) => [kind, ran, ended]),
+        [
+          ['acquire', true, true],
+          ['update', fault !== 'update-early-receipt', true],
+          ['release', true, true],
+        ],
+      )
+      assert.deepEqual(
+        calls,
+        fault === 'update-throws' || fault === 'update-early-receipt'
+          ? ['acquire', 'release']
+          : ['acquire', 'update', 'release'],
+      )
+      if (fault === 'update-throws') assert.match(failed[0].message, /simulated update threw/)
+      assert.equal(
+        defects.filter((text) => text.includes('invalid update acknowledgement')).length,
+        fault.endsWith('receipt') ? 1 : 0,
+      )
+      assert.deepEqual(h.faults, [])
+    })
+  }
+}
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  // holds: held.follows-fields
+  for (const publish of [true, false]) {
+    test(
+      name + ': halted revision stays behind the watermark until ' + (publish ? 'publication' : 'close'),
+      async (t) => {
+        const gate = delayed()
+        const seen = [],
+          observers = [],
+          steps = []
+        let slot
+        const observe = (where) => {
+          const decision = h.availability(slot)
+          observers.push([where, decision?.revision, decision?.status, h.read('s')?.data.selected])
+        }
+        const h = make(kernel, t, {
+          store: gate.store,
+          limits: { budget: 2 },
+          watch: {
+            stepped: ({ outputs }) => {
+              const next = outputs.find((out) => out.kind === 'availability')
+              if (next) slot = next.slot
+            },
+            leaves: (out) => {
+              if (out.kind === 'launch') observe('leaves')
+            },
+          },
+          outside: {
+            log(step) {
+              steps.push(step.status)
+              if (step.status === 'halted') observe('log')
+            },
+          },
+          calls: (_kind, _id, job, landed) => acknowledge(job(), landed),
+        })
+        h.start(
+          's',
+          define({
+            data: { selected: 'A' },
+            holds: {
+              file: {
+                from: ['selected'],
+                args: (d) => d.selected,
+                acquire: (value) => void seen.push('acquire ' + value),
+                update: (_, value) => void seen.push('update ' + value),
+                release: () => void seen.push('release'),
+              },
+            },
+            calls: {
+              run: {
+                kind: 'single',
+                args: (_, data) => data.selected,
+                work(value) {
+                  observe('work')
+                  seen.push('work ' + value)
+                },
+              },
+            },
+            on: {
+              CHANGE: (_, { raise }) => {
+                raise({ type: 'STAGE' })
+                return { data: { selected: 'B' } }
+              },
+              BACK: () => ({ data: { selected: 'A' } }),
+            },
+            internal: {
+              STAGE: (_, { call, raise }) => {
+                call('run')
+                raise({ type: 'TOO_MUCH' })
+              },
+              TOO_MUCH: () => void seen.push('unexpected third handler'),
+            },
+          }),
+        )
+        gate.publish()
+        gate.publish()
+        const changed = h.send('s', { type: 'CHANGE' })
+        assert.equal(h.ahead('s').data.selected, 'B')
+        observe('unpublished')
+        assert.deepEqual(observers.shift(), ['unpublished', 1, 'ready', 'A'])
+        assert.deepEqual(seen, ['acquire A'])
+        if (!publish) {
+          h.close('unpublished')
+          await changed
+          await h.settled()
+          assert.deepEqual(seen, ['acquire A', 'release'])
+          assert.deepEqual(observers, [])
+          assert.equal(h.availability(slot), undefined)
+          return
+        }
+        gate.publish()
+        await changed
+        assert.deepEqual(
+          observers,
+          ['log', 'leaves', 'work'].map((where) => [where, 2, 'pending', 'B']),
+        )
+        assert.deepEqual(seen, ['acquire A', 'work B', 'update B'])
+        assert.equal(steps.at(-1), 'halted')
+        assert.equal(h.availability(slot).status, 'pending')
+        gate.publish()
+        await h.settled()
+        assert.equal(h.availability(slot).status, 'ready')
+        const back = h.send('s', { type: 'BACK' })
+        gate.publish()
+        await back
+        gate.publish()
+        await h.settled()
+        assert.equal(h.availability(slot).revision, 3)
+        assert.equal(seen.at(-1), 'update A')
+        const stop = h.stop()
+        gate.publish()
+        gate.publish()
+        await stop
+        assert.equal(h.availability(slot), undefined)
+        assert.deepEqual(h.faults, [])
+      },
+    )
+  }
+
+  // holds: held.confirmed-handoff
+  for (const mode of [
+    'clean',
+    'nested rejection',
+    'unconfirmed',
+    'unreadable',
+    'nested unreadable',
+    'deep unreadable',
+    'promise unreadable',
+    'nested promise unreadable',
+  ]) {
+    test(name + ': only a clean setup failure can acquire a later target, ' + mode, async (t) => {
+      const calls = [],
+        failures = []
+      const clean = mode === 'clean' || mode === 'nested rejection'
+      let reads = 0
+      // oxlint-disable-next-line unicorn/no-thenable -- model third-party promise resolution
+      const wrap = (value) => ({ then: (resolve) => resolve(value) })
+      const h = make(kernel, t)
+      h.start(
+        's',
+        changing({
+          acquire(value) {
+            calls.push(value)
+            if (value !== 'A') return
+            if (mode === 'clean') throw Error('failed safely')
+            // oxlint-disable-next-line unicorn/no-thenable -- a real rejection remains an adapter failure
+            if (mode === 'nested rejection') return wrap({ then: (_, reject) => reject(Error('failed safely')) })
+            if (mode === 'unconfirmed')
+              throw Object.assign(Error('could not unwind'), { code: 'HOLD_RELEASE_UNCONFIRMED' })
+            // oxlint-disable-next-line unicorn/no-thenable -- unknown result, do not infer a handle
+            const native = mode.includes('promise')
+            const handle = Object.defineProperty(native ? Promise.resolve({}) : {}, native ? 'constructor' : 'then', {
+              get() {
+                reads++
+                throw Error('unreadable')
+              },
+            })
+            if (mode === 'deep unreadable') return wrap(wrap(wrap(handle)))
+            return mode.startsWith('nested') ? wrap(handle) : handle
+          },
+          failed: (failure) => void failures.push(failure),
+          release: () => void calls.push('release'),
+        }),
+      )
+      await h.settled()
+      await choose(h, 'B')
+      await h.settled()
+      await h.stop()
+      assert.deepEqual(calls, clean ? ['A', 'B', 'release'] : ['A'])
+      assert.equal(failures.length, 1)
+      if (!clean) assert.equal(failures[0].error.code, 'HOLD_RELEASE_UNCONFIRMED')
+      if (mode.endsWith('unreadable')) {
+        assert.equal(reads, 1)
+        assert.equal(failures[0].error.cause.message, 'unreadable')
+      }
+    })
+  }
+}
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  // holds: held.operation-owner
+  for (const target of ['acquire', 'update']) {
+    test(name + ': a scheduler fault before ' + target + ' entry fails only the current target', async (t) => {
+      const seen = []
+      let late
+      const h = make(kernel, t, {
+        calls(kind, _id, job, landed) {
+          if (kind !== target || late) return acknowledge(job(), landed)
+          late = () => acknowledge(job(), landed)
+          throw Error('dispatch failed')
+        },
+      })
+      h.start(
+        's',
+        changing({
+          acquire(value, { retiring }) {
+            seen.push('acquire ' + value)
+            retiring.addEventListener('abort', () => seen.push('retiring'))
+          },
+          update: (_, value) => void seen.push('update ' + value),
+          failed: () => void seen.push('unexpected adapter error'),
+          release: () => void seen.push('release'),
+        }),
+      )
+      if (target === 'update') await choose(h, 'B')
+      late()
+      await h.settled()
+      const expected = target === 'update' ? ['acquire A'] : []
+      assert.deepEqual(seen, expected)
+      await choose(h, 'C')
+      await h.settled()
+      await h.stop()
+      assert.deepEqual(seen, [...expected, target + ' C', 'retiring', 'release'])
+      assert.equal(h.faults.length, 1)
+    })
+  }
+
+  // holds: held.confirmed-handoff
+  for (const operation of ['acquire', 'update', 'release']) {
+    test(name + ': unknown commit on ' + operation + ' landing transfers only physical cleanup', async (t) => {
+      const { store } = sim({ clock, later() {} })
+      const seen = []
+      let late
+      const h = make(kernel, t, {
+        store,
+        calls(kind, _id, job, landed) {
+          const value = job()
+          if (kind !== operation) return acknowledge(value, landed)
+          late = () => acknowledge(value, landed)
+        },
+      })
+      h.start(
+        's',
+        changing({
+          acquire: (value) => void seen.push('acquire ' + value),
+          ...(operation === 'update' && { update: (_, value) => void seen.push('update ' + value) }),
+          release: () => void seen.push('release'),
+        }),
+      )
+      if (operation !== 'acquire') await choose(h, 'B')
+      store.failNext({ kind: 'unknown', why: 'lost reply' })
+      late()
+      late()
+      await h.settled()
+      assert.equal(h.closed(), true)
+      assert.deepEqual(seen, ['acquire A', ...(operation === 'update' ? ['update B'] : []), 'release'])
+    })
+  }
+
+  // holds: held.serial-updates
+  for (const mode of ['queued acquire', 'running acquire', 'awaiting update receipt', 'awaiting replacement release']) {
+    test(name + ': A to B to A during ' + mode + ' joins exactly the invoked calls', async (t) => {
+      const seen = []
+      let resume, generation, running
+      const h = make(kernel, t, {
+        calls(kind, _id, job, landed) {
+          if (resume || !mode.includes(kind)) return acknowledge(job(), landed)
+          if (mode === 'queued acquire') resume = () => acknowledge(job(), landed)
+          else {
+            const receipt = job()
+            resume = () => acknowledge(receipt, landed)
+          }
+        },
+      })
+      h.start(
+        's',
+        changing({
+          acquire(value, scope) {
+            seen.push('acquire ' + value)
+            generation = scope.retiring
+            return value
+          },
+          acquired: () => void seen.push('acquired'),
+          ...(!mode.includes('replacement') && {
+            update(_, value, scope) {
+              seen.push('update ' + value)
+              running = scope.signal
+            },
+          }),
+          release: (value) => void seen.push('release ' + value),
+        }),
+      )
+      await choose(h, 'B')
+      await choose(h, 'A')
+      if (mode === 'queued acquire') {
+        // The first A skipped at B's publication. B's acquisition and the
+        // update back to A can both finish before the scheduler returns.
+        assert.deepEqual(seen, ['acquire B', 'acquired', 'update A'])
+      } else if (mode === 'running acquire') assert.deepEqual(seen, ['acquire A'])
+      else if (mode === 'awaiting update receipt') {
+        assert.equal(running.aborted, true)
+        assert.deepEqual(seen, ['acquire A', 'acquired', 'update B'])
+      } else assert.deepEqual(seen, ['acquire A', 'acquired', 'release A'])
+      assert.equal(generation.aborted, mode.includes('replacement'))
+      resume()
+      resume()
+      await h.settled()
+      await h.stop()
+      const expected = {
+        'queued acquire': ['acquire B', 'acquired', 'update A', 'release B'],
+        'running acquire': ['acquire A', 'acquired', 'release A'],
+        'awaiting update receipt': ['acquire A', 'acquired', 'update B', 'update A', 'release A'],
+        'awaiting replacement release': ['acquire A', 'acquired', 'release A', 'acquire A', 'acquired', 'release A'],
+      }
+      assert.deepEqual(seen, expected[mode])
+      assert.deepEqual(h.faults, [])
+    })
+  }
+}
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  // holds: held.confirmed-handoff
+  for (const mode of ['throw', 'reject']) {
+    test(name + ': capture a setup ' + mode + ' once before the scheduler receives its receipt', async (t) => {
+      let code = 'HOLD_RELEASE_UNCONFIRMED',
+        reads = 0,
+        acknowledgeLater
+      const calls = [],
+        failures = []
+      const error = Object.defineProperty(Error('uncertain teardown'), 'code', {
+        get() {
+          reads++
+          return code
+        },
+      })
+      const h = make(kernel, t, {
+        calls(kind, _id, job, landed) {
+          const receipt = job()
+          if (kind !== 'acquire' || acknowledgeLater) return acknowledge(receipt, landed)
+          acknowledgeLater = async () => {
+            const value = await receipt
+            code = 'ordinary failure'
+            error.message = 'modified'
+            acknowledge(value, landed)
+            acknowledge(value, landed)
+          }
+        },
+      })
+      h.start(
+        's',
+        changing({
+          acquire(value) {
+            calls.push(value)
+            if (value !== 'A') return
+            if (mode === 'reject') return Promise.reject(error)
+            throw error
+          },
+          failed: (failure) => void failures.push([failure.message, failure.error.code]),
+          release: () => void calls.push('release'),
+        }),
+      )
+      await acknowledgeLater()
+      await choose(h, 'B')
+      await h.settled()
+      await h.stop()
+      assert.deepEqual(calls, ['A'])
+      assert.equal(reads, 1)
+      assert.deepEqual(failures, [['uncertain teardown', 'HOLD_RELEASE_UNCONFIRMED']])
+    })
+  }
+}

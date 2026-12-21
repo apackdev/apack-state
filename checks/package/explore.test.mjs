@@ -1422,3 +1422,37 @@ test('the ready clock reports the earliest deadline, preserving registration ord
     ['#1 first', '#1 second', '#1 later'],
   )
 })
+
+test('explore tracks individual operations on one hold and detects pending updates', async () => {
+  const scenario =
+    (pending) =>
+    ({ system, schedule, holdCalls, holds }) => {
+      const instance = system.start(
+        'h',
+        state()({
+          data: { path: 'A' },
+          holds: (hold) => ({
+            watcher: hold({
+              from: ['path'],
+              args: ({ path }) => path,
+              acquire: () => 1,
+              update: () => (pending ? new Promise(() => {}) : undefined),
+              release() {},
+            }),
+          }),
+          on: { MOVE: () => ({ data: { path: 'B' } }) },
+        }),
+      )
+      schedule.does('user', ['move', () => void system.send(instance, { type: 'MOVE' })])
+      return () => {
+        ok(holdCalls.every((call) => call.ended))
+        for (const call of holdCalls) strictEqual(holds.get(call.hold).owed, false)
+      }
+    }
+  const result = await explore(scenario(true))
+  strictEqual(result.complete, false)
+  ok(result.failure?.error.message.includes('hold #'))
+  const repeated = await replay(scenario(true), result.failure.choices)
+  strictEqual(repeated.error?.message, result.failure.error.message)
+  await everyOrder(scenario(false))
+})

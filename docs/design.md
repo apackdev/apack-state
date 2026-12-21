@@ -64,14 +64,14 @@ One thing that happened, with the time it happened at. The kinds:
 |---|---|
 | The host | start a state, stop one or all, drain an owner, an event, an ask, an ask given up |
 | Another system | an event, an ask, an answer, an asker gone, a peer connected or gone |
-| What the kernel launched | work landed or settled, a batch of progress, an acquire or a release settled, a view's update, a timer expired |
+| What the kernel launched | work landed or settled, a batch of progress, an acquire, update or release settled, a view's update, a timer expired |
 
 ## An output
 
 One thing for the runtime to do, once the step that made it may leave:
 
 - launch a piece of work, or abort one's signal;
-- acquire something, or release it;
+- acquire, update or release something, and publish the availability of a changing hold,
 - set a timer, or take one back;
 - follow a view, or stop following it;
 - send another system an event, an ask, an answer, or that an ask was given up;
@@ -649,7 +649,7 @@ Against the kernel on `legacy`:
 | **Goes** | An `async` handler, and the scopes it was given after an `await`. `outside` and `sleep`. Acquiring something outside in `setup` and giving it back in `onExit`, which a `holds` entry does. A step's `onExit`, which its state's `exit` does. `invariants`, which no state in apack declares |
 | **Stays** | `on`, `internal`, `answers`, `calls` with `call` and `cancel`, `starts`, `follows`, `loads`, `arms` (one to a name or one to a key), and an answer written `{ prepare?, work, done? }` |
 | **Changes** | `setup` is written `entered` at the door, and may move. A call is launched once its handler has returned, and undone with a handler that fails. `prepare` is a step with all a step may do. `done` runs whenever the answering state is active. A refusal is kept when it is returned as `answered(refuse(...))`. `run` is standing work, declared, with its cleanup in its own `finally` |
-| **New** | `postpones` on a state. What a state holds, declared as an acquire and a release or as a short hold function. A write of a state's own, declared on a state that is left only by its `done`. A drain of an owner. `exit` on a state. An answer that is `forward`ed (as plain data). A two-phase answer's `done` receives `scope.input`. A log that says what caused each handler, where it came from, since when its work ran, and what the step sent. At the door: a load that asks, a change written as an edit of a draft, `entered`, `defineNet`, `givenOf`, what a state starts in its shape, and a peer told by its name |
+| **New** | `postpones` on a state. What a state holds, declared as an acquire and a release, an optional in-place update or a short hold function. A write of a state's own, declared on a state that is left only by its `done`. A drain of an owner. `exit` on a state. An answer that is `forward`ed (as plain data). A two-phase answer's `done` receives `scope.input`. A log that says what caused each handler, where it came from, since when its work ran, and what the step sent. At the door: a load that asks, a change written as an edit of a draft, `entered`, `defineNet`, `givenOf`, what a state starts in its shape, and a peer told by its name |
 
 ### Legacy's scope, member by member
 
@@ -700,7 +700,7 @@ A state declares:
 | `postpones` | Names kept while the state is active |
 | `arms` | Timers a handler may set, one to a name, or with `each` one to a key |
 | `calls` | Work a handler may call by name, each `{ kind, whenPending?, concurrency?, args?, work, progress?, done? }`: a `single` one at a time, an `each` one at a time for each key, a `many` as many as are called |
-| `holds` | What it holds outside, each `{ args?, acquire, release, acquired?, failed? }`. `acquire` is given a `report` |
+| `holds` | What it holds outside, each `{ from?, args?, acquire, update?, release, acquired?, failed? }`. `acquire` is given a `report` |
 | `write` | A write of its own, `{ args?, work, done }`, launched when it is entered |
 | `run` | Standing work, `{ args?, work, done? }`, dropped when it is left |
 | `setup` | What it raises, tells, arms and calls as it is entered, inside the move that enters it, and the change it gives |
@@ -710,15 +710,29 @@ Settled in it, each a claim in [claims.md](claims.md):
 
 - **What is kept** is kept under the parent of the state that postpones it, the run itself for the root, and ends
   when that parent is left: an ask as `unavailable`, an event as a trace. How many one parent keeps is bounded.
-- **What is held** is `acquiring`, then `held`, then `releasing`. Leaving before invocation skips acquisition,
-  including a short hold. A running acquire is aborted and whatever it gives back is released.
-  The runtime holds the value. The kernel knows it by a number.
-  A hold’s `args` is synchronous and returns plain data (no thenables, non-plain values, or cycles); construct
-  non-plain values such as `URL`s, sockets, or handles inside `acquire` instead.
-- **What is held reports through the `report` its `acquire` is given.** Each event reported arrives as an input,
-  `reported`, and is taken as an event its state raised, so `internal` handles it. One reported after the state was
-  left, or past the limit on steps, takes no step. One that was kept is judged again when it is handled, and
-  is dropped if its state has been left by then.
+- **An entry-only hold** selects its arguments once. A short hold and a full hold with missing or empty
+  `from` are entry-only. Leaving before scheduler invocation withdraws the acquisition. Leaving during
+  acquisition signals cancellation and waits for release of any handle obtained.
+- **A changing hold** requires `args` and a nonempty `from`. The selector receives exactly these fields.
+  An undeclared read is a defect. The selector runs on entry and when the final tuple of named values
+  changes by `Object.is`. It runs once per affected step after all handlers, even on a budget halt.
+  Its argument is captured as plain data. Structurally equal arguments keep the same target.
+- **Updates are serial.** With `update(handle, args, scope)`, an in-flight acquisition can finish and catch up.
+  A newer change skips a queued update or aborts a running one. Wait for settlement before the next call.
+  Only a skipped call is known to have made no change. A started one can require restoration even on A → B → A.
+  Without `update` the old generation retires. After retirement begins, even A requires a fresh acquisition
+  and a confirmed release first. State exit never starts a replacement.
+- **The host owns the handle.** An argument may be `undefined`. Construct sockets and other non-plain objects
+  in `acquire`. The kernel knows only the slot, generation, selection, operation and plain outcome.
+  The host installs published availability and revocations before any observer sees that step.
+  A clean failure waits for a different target. Uncertain setup or teardown blocks that slot until exit.
+  If an adapter cannot unwind partial setup, throw with `code: 'HOLD_RELEASE_UNCONFIRMED'`.
+- **Reports are internal events.** The `report` passed to `acquire` lasts until generation retirement.
+  An update can report only while running. Delivery checks ownership again after postponement.
+  A report from a successful update can still be handled for that applied revision. A callback or report
+  feeding its own selection, directly or through other holds, revokes availability and reports one defect.
+  An independent edit can recover. See [the watcher example](../exemplars/open-files.ts) for how an
+  external hint requests a separate stat without directly changing the files being watched.
 - **A state with a write is left only by the write's `done`.** Until the write settles, any other move out of the
   state is refused, entering it again included. A stop is not refused: it gives the write up, and says so when it
   has finished.
@@ -809,14 +823,15 @@ Settled in it, each a claim in [claims.md](claims.md):
   A resource job returns a private receipt or a promise of it, including on adapter failure.
   The scheduler must acknowledge that receipt with `{ ok: true, value: receipt }`. Only the host
   observes the actual handle. Even `undefined` owes a release when the adapter returned it.
-  A port fault before acquisition revokes entry. After invocation it aborts the acquire and the host
+  A port fault before acquisition or update revokes entry and fails the selected target. A later
+  distinct target can retry. After invocation it quarantines the generation and the host
   awaits its actual settlement. A `retire` input flag suppresses application handlers and requests a
   release only if a handle was obtained. The release still waits for publication. If the scheduler
   fails before invoking release, the host claims it directly. Once started, release is never retried.
   A bad acknowledgement after release starts leaves handoff unconfirmed even on adapter success.
   The host diagnoses the port fault once. A separate adapter failure is still reported.
   Close takes responsibility for pending calls and any late handle without another kernel step.
-  The low-level host input rejects synthetic `acquired` and `released` messages. Replay them against
+  The low-level host input rejects synthetic `acquired`, `updated` and `released` messages. Replay them against
   the kernel directly. See [the lifecycle model](plans/row-20-lifecycle.md) for the bounds checked.
   Table builders run before this handover. A computed destination (`get at()`) is executable too. It
   runs once after the handler scope closes and the change data has been captured. A getter on `data`
@@ -1459,6 +1474,11 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   read-only object goes wherever a writable one does, and it is frozen: changing it in that edit fails the handler,
   and the next edit is handed a copy. Each callback of these forms is called unbound, is handed data it cannot write,
   and a load that asks is given the fields its `from` names, as every other load is.
+- **Full holds get two cancellation scopes.** An update receives a signal for that call. Acquisition
+  also gets `retiring` for the generation, so a watcher can stay live across canceled updates.
+  A full hold can keep one handle up to date or release and replace it. See
+  [the lifetime protocol](held-finished.md#lifecycle-protocol). Borrowing and teardown deadlines
+  remain planned work.
 - **A short hold is a function in `holds`**: `hold((data, { signal, report }) => cleanup)` compiles into a contract
   `Hold` whose `args` hands the state's data, whose `acquire` checks that the sync or async return is a cleanup
   function or `undefined`, and whose `release` aborts its signal once, then calls that cleanup and returns its result
@@ -1980,7 +2000,7 @@ Each was the owner's to decide, was needed to go on, and can be reversed:
 - **When the gate closes, the runtime cleans up outside by itself**, with no step, and `acquire` carries `release`.
 - **Review settled these in the reference**: a path has one write; a write whose `done` fails is over; every start
   is a step; what a handler is handed is frozen; a `prepare` that answers at once may move.
-- **What is held reports through `report`**, given to `acquire`.
+- **What is held reports through `report`**, given to `acquire` and `update`.
 - **`@apackdev/orderings` is a development dependency, installed from its release** by the tarball's address, as apack
   installs what other repositories supply. It is the one library a layer sees, and only `models/` sees it.
 - **A state its starter stopped says `ended`**, a stop naming it is a defect that has finished, and `idle` does not

@@ -8,6 +8,7 @@ import {
   type AnyEvent,
   answered as answeredPlain,
   builderTable,
+  type Cancellation,
   define,
   detached,
   type Def,
@@ -35,6 +36,7 @@ import {
   type StartGiven,
   type Asking,
   type Circling,
+  type HoldGiven,
   type KeyOf,
   type KeysField,
   type Nameable,
@@ -1288,14 +1290,20 @@ type Step<R, H extends string, E extends AnyEvent, I extends AnyEvent> = (
   scope: Scope<R, H, E, I>,
 ) => Next<R, H> | void
 
+interface HoldScope<E extends AnyEvent, I extends AnyEvent> {
+  readonly signal: Dropped
+  readonly report: (event: Read<E | I>) => void
+}
+
+interface AcquireScope<E extends AnyEvent, I extends AnyEvent> extends HoldScope<E, I> {
+  /** Aborted when this instance retires, even if acquisition finished long ago. */
+  readonly retiring: Dropped extends Cancellation ? Dropped : Cancellation
+}
+
 interface HoldOptions<R, H extends string, E extends AnyEvent, I extends AnyEvent, In, Held> {
   /** Work, given also a way for what it holds to report an event to its state. */
-  readonly acquire: (
-    this: void,
-    input: In,
-    scope: { readonly signal: Dropped; readonly report: (event: Read<E | I>) => void },
-  ) => Held | PromiseLike<Held>
-  readonly release: (this: void, held: NoInfer<Held>) => unknown
+  readonly acquire: (this: void, input: In, scope: AcquireScope<E, I>) => Held | PromiseLike<Held>
+  readonly release: (this: void, held: NoInfer<Awaited<Held>>) => unknown
   readonly acquired?: Step<R, H, E, I>
   readonly failed?: (this: void, failure: WorkFailure, scope: Scope<R, H, E, I>) => Next<R, H> | void
 }
@@ -1304,18 +1312,33 @@ interface HoldOptions<R, H extends string, E extends AnyEvent, I extends AnyEven
 type ShortHold<R, H extends string, E extends AnyEvent, I extends AnyEvent> = (
   this: void,
   data: Read<DataAt<R, H>>,
-  scope: { readonly signal: Dropped; readonly report: (event: Read<E | I>) => void },
+  scope: HoldScope<E, I>,
 ) => ((this: void) => unknown) | void | PromiseLike<((this: void) => unknown) | void>
 
 type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = {
   <Held = unknown>(
-    hold: ShortHold<R, H, E, I> | (HoldOptions<R, H, E, I, undefined, Held> & { readonly args?: undefined }),
+    hold:
+      | ShortHold<R, H, E, I>
+      | (HoldOptions<R, H, E, I, undefined, Held> & {
+          readonly from?: readonly [] | undefined
+          readonly args?: undefined
+          readonly update?: undefined
+        }),
   ): Built<'hold'>
-  <In = undefined, Held = unknown>(
+  <In = undefined, Held = unknown, const From extends readonly (keyof DataAt<R, H> & string)[] | undefined = undefined>(
     hold: HoldOptions<R, H, E, I, In, Held> & {
+      /** Select again on changes to these fields. An empty list selects once on entry. */
+      readonly from?: From
       /** A part of a step: what it makes of the data is what acquiring is given. */
-      readonly args: (this: void, data: Read<DataAt<R, H>>) => Settled<In>
-    },
+      readonly args: (this: void, data: HoldGiven<DataAt<R, H>, From>) => Settled<In>
+      /** Reconfigure in place. Without this, changed arguments replace the resource. */
+      readonly update?: (
+        this: void,
+        held: NoInfer<Awaited<Held>>,
+        input: NoInfer<In>,
+        scope: HoldScope<E, I>,
+      ) => unknown
+    } & ([From] extends [readonly [string, ...string[]]] ? { readonly from: From } : { readonly update?: undefined }),
   ): Built<'hold'>
 }
 

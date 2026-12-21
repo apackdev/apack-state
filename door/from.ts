@@ -111,6 +111,13 @@ type Shared<From, Named> = Named extends string ? ([Lacks<From, Named>] extends 
  */
 type SurelyFrom<From> = Shared<From, Listed<From>>
 
+/** An entry-only hold reads the whole state. A changing hold can rely only on fields in every possible list. */
+export type HoldGiven<D, From> = 0 extends 1 & From
+  ? Named<D, never>
+  : [From] extends [readonly [] | undefined]
+    ? Read<D>
+    : Named<D, SurelyFrom<From> & string>
+
 /**
  * The fields a declaration is surely asked from, as its types say: what `from` names for certain. A declaration for
  * each key, `Many` naming the field it is declared for, has none here: a change that sets a field it is asked from may

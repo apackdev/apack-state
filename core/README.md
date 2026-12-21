@@ -43,7 +43,7 @@ the log of how many do, never their count.
 | `dirty` | The declarations that may not be as their data asks, each whole or by the keys that may differ | `log n` |
 | `follows` | The declaration each view that is followed belongs to, by the follow's id | `log n` |
 | `reloads` | The reloads a halted step did not get to, for the next step | Their number |
-| `busy` | A count of work not settled and holds being acquired or released | Nothing: `idle` reads it |
+| `busy` | A count of work not settled and holds being acquired, updated or released | Nothing: `idle` reads it |
 | A definition | A tree of nodes with tables chained to the parent's, and the states it starts read with it | Its size, once for each `start` input |
 | The gate | The steps held, as a map by their place in the order they committed | `log` of how many are held |
 
@@ -61,7 +61,7 @@ the log of how many do, never their count.
 | A move | What the states left own and the states entered declare, and `f`. It freezes nothing. Each exit a state left runs is a handler |
 | An ask made by work | `log n` to find the work. Its chain is read only where the ask is refused for its depth |
 | `progress` | `log n` for an answer's. A handler for each update of a state's own, and `log n` before each |
-| `settled`, `expired`, `acquired`, `reported`, `released` | `log n` to find the entry, `d` to cross it off its level |
+| `settled`, `expired`, `acquired`, `updated`, `reported`, `released` | `log n` to find the entry, `d` to cross it off its level |
 | A kept event or ask | `log` of what its parent keeps, which `limits.keep` bounds |
 | What was kept becoming due | What is kept under that run, sorted |
 | `asker-gone` | What that asker is owed, sorted: no other asker is looked at |
@@ -134,6 +134,12 @@ that changes no field a declaration is asked from, and enters no state, reconcil
   the declarations asked from the fields it wrote, found through a table chained like the others, a reload marks
   its own under the key it names, and a circle marks its own whole. A step reconciles the marked ones in the
   order they came to be, which is the order the reference finds them in by looking at all of them.
+- **Changing holds share the field index.** Each affected slot is visited once in slot order, including
+  at a handler budget halt. The cost is the readers of the written fields, sorting the affected slots,
+  comparing their dependency tuples and, only for changed tuples, selecting and capturing arguments.
+  An operation landing visits its own slot. Keep the applied input, the pending operation and the last
+  requested input. Slot numbers survive replacement. A separate map routes subsequent generation ids
+  to the slot so an old completion or postponed report cannot affect the new owner.
 - **What a declaration has live is under its key and under its id.** What comes back names an id and what the
   data asks for names a key, so each finds its own without the declaration's other keys being looked at.
 - **A state a state starts was read with it.** A definition and every definition it starts are checked and read

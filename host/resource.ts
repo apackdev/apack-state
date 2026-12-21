@@ -1,11 +1,16 @@
 // The host owns the adapter's actual result. The port can delay invocation and
 // acknowledge that result, but never supplies a handle or decides success.
 import { outsideHandler } from '../contract/change.ts'
-import { adopt, inspectThenable } from '../contract/work.ts'
+import type { Settled } from '../contract/index.ts'
+import { adopt, inspectThenable, type Then } from '../contract/work.ts'
 import { landingOf } from './handover.ts'
 import type { Calls, Landed } from './index.ts'
 
+type ResourceResult = Extract<Landed, { ok: true }> | Extract<Settled, { ok: false }>
+
+export type ResourceKind = 'acquire' | 'update' | 'release'
 export interface ResourceCall {
+  readonly id: number
   start: () => void
   skip: () => void
   takeOver: () => void
@@ -14,8 +19,8 @@ export interface ResourceCall {
 // The simulator can inject an adapter throw at entry and observe whether a
 // queued job was skipped. Neither the receipt nor the handle escapes here.
 export interface Simulation {
-  begin?: (kind: 'acquire' | 'release') => Error | undefined
-  ended?: (kind: 'acquire' | 'release', success: boolean) => void
+  begin?: (kind: ResourceKind) => Error | undefined
+  ended?: (kind: ResourceKind, success: boolean) => void
 }
 const simulations = new WeakMap<() => unknown, Simulation>()
 export function simulateResource(job: () => unknown): Simulation | undefined {
@@ -23,19 +28,22 @@ export function simulateResource(job: () => unknown): Simulation | undefined {
 }
 
 export function resourceCall(
-  kind: 'acquire' | 'release',
+  kind: ResourceKind,
+  hold: number,
   id: number,
   dispatch: Calls | undefined,
   simulation: Simulation,
-  adapter: (() => unknown) | undefined,
+  adapter: ((running: () => boolean) => unknown) | undefined,
   closed: () => boolean,
   abort: () => void,
-  finish: ((actual: Landed, confirmed: () => boolean) => void) | undefined,
+  capture: (result: Extract<Landed, { ok: false }>) => Extract<Settled, { ok: false }>,
+  finish: ((actual: ResourceResult, confirmed: () => boolean, skipped: boolean) => void) | undefined,
   fault: (error: unknown, threw: boolean) => void,
 ): ResourceCall {
   const receipt = Symbol()
   let started = false
-  let actual: Landed | undefined
+  let actual: ResourceResult | undefined
+  let settled = false
   let takeover = false
   let ended = false
   let broken = false
@@ -51,13 +59,25 @@ export function resourceCall(
     adapter = undefined
     finish = undefined
     simulation.ended?.(kind, value.ok)
-    done(value, confirm ?? (() => direct || (!broken && started)))
+    done(value, confirm ?? (() => direct || !broken), !started)
   }
 
   function settle(result: Landed) {
-    actual = result
+    // Formatting a failure can reenter through its getters. End reports first
+    // and keep the normalized failure private until its receipt is acknowledged.
+    settled = true
+    actual = result.ok ? result : capture(result)
     complete()
     return receipt
+  }
+
+  // A failure to observe a potential handle leaves setup uncertain at any
+  // depth. A custom thenable can also throw to express an ordinary rejection.
+  function unreadable(cause: unknown, method?: Then) {
+    if (kind !== 'acquire' || (method !== undefined && method !== Promise.prototype.then)) return cause
+    return Object.assign(new Error(`unreadable acquire result for hold ${hold}`, { cause }), {
+      code: 'HOLD_RELEASE_UNCONFIRMED',
+    })
   }
 
   const enter = outsideHandler(() => {
@@ -67,9 +87,9 @@ export function resourceCall(
     try {
       const injected = simulation.begin?.(kind)
       if (injected) throw injected
-      const read = inspectThenable(invoke())
+      const read = inspectThenable(invoke(() => !settled && !takeover))
       if (read.kind === 'value') return settle({ ok: true, value: read.value })
-      if (read.kind === 'threw') return settle({ ok: false, error: read.error })
+      if (read.kind === 'threw') return settle({ ok: false, error: unreadable(read.error) })
       // Only the receipt travels through promise resolution. Install both
       // observers now, even if the port throws as soon as the job returns.
       return new Promise<symbol>((resolve) => {
@@ -79,13 +99,13 @@ export function resourceCall(
           try {
             Reflect.apply(read.fn, read.target, [success, failure])
           } catch (error) {
-            failure(error)
+            failure(unreadable(error))
           }
         } else {
           const later = (run: () => void) => {
             void Promise.resolve().then(run)
           }
-          later(() => adopt(read.target, read.fn, success, failure, undefined, later))
+          later(() => adopt(read.target, read.fn, success, failure, undefined, later, unreadable))
         }
       })
     } catch (error) {
@@ -99,9 +119,9 @@ export function resourceCall(
   })
 
   function skip() {
-    if (kind !== 'acquire' || started || ended) return
+    if (kind === 'release' || started || ended) return
     takeover = true
-    settle({ ok: false, error: 'acquire skipped' })
+    settle({ ok: false, error: kind + ' skipped' })
   }
 
   function takeOver() {
@@ -120,7 +140,7 @@ export function resourceCall(
     // Revoke the scheduler's entry before calling a single listener.
     if (!ended) {
       takeover = true
-      if (kind === 'acquire' && started) abort()
+      if (kind !== 'release' && started) abort()
       takeOver()
     }
     fault(error, threw)
@@ -134,7 +154,7 @@ export function resourceCall(
     complete(() => {
       const result = landingOf({ parent: packet })
       if (result.ok && result.value === receipt) return true
-      if (kind === 'acquire') abort()
+      if (kind !== 'release') abort()
       fail(result.ok ? new Error('invalid receipt') : result.error, false)
       return false
     })
@@ -145,7 +165,7 @@ export function resourceCall(
     if (dispatch) {
       simulations.set(job, simulation)
       try {
-        dispatch(kind, id, job, landed)
+        dispatch(kind, hold, job, landed)
       } catch (error) {
         fail(error, true)
       }
@@ -155,5 +175,5 @@ export function resourceCall(
     }
   })
 
-  return { start, skip, takeOver }
+  return { id, start, skip, takeOver }
 }

@@ -136,6 +136,7 @@ export const observeBody = (
       return field('updates', input.updates, 'progress')
     case 'settled':
     case 'acquired':
+    case 'updated':
     case 'released':
       return field('outcome', input.outcome)
   }

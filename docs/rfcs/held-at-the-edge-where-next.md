@@ -1147,7 +1147,8 @@ What I would change, each with an exemplar converted in the same change:
 A state owns the lifetime of a resource. The host owns the resource itself. A step decides what should
 exist using only plain data. The [detailed design](../held-finished.md) specifies the protocol and the
 [execution plan](../plans/held-at-the-edge-execution.md#19-resource-lifetimes) separates the design from
-three implementation rows. The following is the contract to build.
+three implementation rows. [Row 20](../plans/row-20-lifecycle.md) covers changing declarations and
+their lifecycle. Borrowing in work and bounded teardown are the next two rows.
 
 **Declare what changes.** A short hold or a hold without dependencies takes input once on entry.
 A changing hold names its dependencies in `from`. Give `args` only those fields and diagnose undeclared

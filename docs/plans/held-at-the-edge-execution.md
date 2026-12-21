@@ -75,7 +75,7 @@ Stop, and report the question with what was found, when:
 | 17 | A click reaches the state it was shown | 1, 9 | `contract/`, `reference/`, `core/`, `conformance/`, `host/`, `runtime/`, `package/`, `type-tests/` |
 | 18 | A kernel holds only what it made | 1 to 17 merged, decision 10 adopted by merging 265 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `runtime/`, `package/`, `conformance/`, `type-tests/`, `exemplars/`, `docs/` |
 | 19 | Resource lifetimes, revised design | Rows 11 and 18, PRs 293 and 294 | `docs/` only |
-| 20 | Reconcile held resources | 19 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `sim/`, `runtime/`, `package/`, `graph/`, `tools/` |
+| 20 | Reconcile held resources | 19 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `sim/`, `runtime/`, `explore/`, `package/`, `graph/`, `tools/` |
 | 21 | Borrow a resource in work | 20 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `sim/`, `runtime/`, `package/`, `tools/` |
 | 22 | Bound teardown and verify migration readiness | 21 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `sim/`, `runtime/`, `package/`, `tools/` |
 
@@ -1237,7 +1237,10 @@ borrower and deadline comparisons to the model.
 
 ## 20. Reconcile held resources
 
-**PR 2.** Implement [dependency selection](../held-finished.md#computing-one-decision-per-affected-hold)
+**PR 2.** The implementation is split for review. PR 296 covers the model and scheduler ownership.
+Its follow-up adds changing holds and the watcher. [Evidence and limits](row-20-lifecycle.md) cover both.
+
+Implement [dependency selection](../held-finished.md#computing-one-decision-per-affected-hold)
 and the [lifecycle protocol](../held-finished.md#lifecycle-protocol). Keep waiting for real settlement
 until row 22 supplies the bounded path. No borrow API yet.
 

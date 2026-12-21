@@ -2,8 +2,9 @@
 
 **Design for [RFC §6.4](rfcs/held-at-the-edge-where-next.md#64-what-is-held-finished).**
 [Row 19](plans/held-at-the-edge-execution.md#19-resource-lifetimes) settles the design. Rows 20–22 build it.
-The examples below show the proposed API. [Today's runtime](design.md) still acquires on entry and releases
-on exit. Its handles already live in the host.
+[Row 20](plans/row-20-lifecycle.md) implements changing holds, serial updates and confirmed replacement.
+[Today's runtime](design.md) keeps handles in the host. Borrowing and bounded teardown remain design for
+rows 21 and 22. The examples using `use` and `Shape.holds` describe those later rows.
 
 A file watcher needs to change what it watches without losing events. A Git operation needs to borrow
 the repository it was prepared for, even if the user switches projects while it waits. These problems
@@ -102,7 +103,9 @@ Four identities separate the decisions that can go stale.
 | Generation | Once per attempt to acquire a physical instance | Late landings and reports belong to exactly one instance. An in-place update keeps the generation. |
 | Operation | Once per lifecycle call, including each update | Authorize one invocation and match its completion even when the generation stays the same. |
 
-All ids come from rollback-safe kernel state. Authors name a hold, never an id.
+All ids come from rollback-safe kernel state. Authors name a hold, never an id. In row 20 the first
+generation shares the slot number. Acquire and release each occur at most once per generation, so their
+operation keys are the kind and generation together. Repeated updates get their own operation numbers.
 
 **Kernel.** Give each slot one transition function in each kernel. Keep declaration references, ownership,
 ordering, desired revision and captured arguments, applied revision when known, outstanding operation
@@ -587,6 +590,8 @@ Use one sequence per open path across the initial stat, `FS_EVENT`, `CHECK`, `CH
 post-arm stat. A full check requests one read for each open path. It needs no borrowed watcher.
 Never use modification time as a sequence number.
 
+[The executable example](../exemplars/open-files.ts) uses one ticket per path for both single and
+batch reads. [The real tests](../checks/real/open-files.test.mjs) include a filesystem-backed adapter.
 The listener installed by `acquire` reports `FS_EVENT` as a hint to read the path. The hint alone
 never edits `watched`. A fresh stat from a separate work completion can confirm a new inode and
 advance that path's watch revision once, even during rearming. Duplicate hints and an unchanged

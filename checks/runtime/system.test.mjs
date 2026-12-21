@@ -1228,3 +1228,71 @@ for (const [name, kernel] of kernels) {
     equal(defects, [], 'no defects when registering grandchild peer under live parent')
   })
 }
+
+for (const [name, kernel] of kernels) {
+  for (const end of ['restore', 'drain']) {
+    test(name + ': ' + end + ' joins a partially applied update and retires the generation once', async (t) => {
+      const { sys, defects } = make(t, kernel)
+      const pending = Promise.withResolvers()
+      const seen = []
+      let retiring, updating, report
+      const held = new Map()
+      const owner = sys.startFor(
+        'pack',
+        'owner',
+        state()({
+          data: { target: 'A' },
+          holds: (hold) => ({
+            watcher: hold({
+              from: ['target'],
+              args: (d) => d.target,
+              acquire(target, scope) {
+                retiring = scope.retiring
+                retiring.addEventListener('abort', () => seen.push('retiring'))
+                held.set('target', target)
+                return held
+              },
+              update(handle, target, scope) {
+                seen.push([this, handle === held, handle.get('target'), target])
+                if (target === 'B') {
+                  updating = scope.signal
+                  report = scope.report
+                  updating.addEventListener('abort', () => report({ type: 'STALE' }))
+                  handle.set('target', 'partial')
+                  return pending.promise
+                }
+                handle.set('target', target)
+              },
+              acquired: () => void seen.push('ready'),
+              failed: () => void seen.push('unexpected failure'),
+              release: (handle) => void seen.push(['release', handle.get('target')]),
+            }),
+          }),
+          on: {
+            SET: ({ target }) => ({ data: { target } }),
+            STALE: () => void seen.push('stale'),
+          },
+        }),
+      )
+      await sys.settled()
+      await sys.send(owner, { type: 'SET', target: 'B' })
+      const drain = end === 'drain' ? sys.drain('pack') : undefined
+      if (!drain) await sys.send(owner, { type: 'SET', target: 'A' })
+      equal([updating.aborted, retiring.aborted], [true, !!drain])
+      report({ type: 'STALE' })
+      equal(held.get('target'), 'partial')
+      equal(seen, ['ready', [undefined, true, 'A', 'B'], ...(drain ? ['retiring'] : [])])
+      pending.reject(Error('cancelled after partial mutation'))
+      await sys.settled()
+      equal(await (drain ?? sys.drain('pack')), [])
+      equal(seen, [
+        'ready',
+        [undefined, true, 'A', 'B'],
+        ...(drain ? [] : [[undefined, true, 'partial', 'A']]),
+        'retiring',
+        ['release', drain ? 'partial' : 'A'],
+      ])
+      equal(defects, [])
+    })
+  }
+}

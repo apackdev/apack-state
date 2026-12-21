@@ -1,10 +1,9 @@
 # Row 20 lifecycle model and operation ownership
 
-This is the first part of [row 20](held-at-the-edge-execution.md#20-reconcile-held-resources).
-The [design](../held-finished.md) covers more than this implementation. Both kernels now account
-for skipped or quarantined acquisitions. The host retains the result of each invocation until
-the scheduler acknowledges it or the host takes responsibility. The rest of row 20 remains open,
-including changing selectors, updates, feedback, replacement and the watcher trial.
+[Row 20](held-at-the-edge-execution.md#20-reconcile-held-resources) has two reviewable parts.
+PR 296 introduced the model and made the host responsible for scheduler acknowledgements and late
+acquisitions. Its follow-up implements changing holds, feedback, replacement and the watcher.
+[The design](../held-finished.md) also describes the next two rows.
 Borrowing and teardown budgets appear only in the model.
 
 ## Reproduce
@@ -38,6 +37,79 @@ The model contains no real timer, interpreter, file watcher or work API. Deadlin
 work cancellation, report causality, general fairness and heap retention are outside these bounds.
 The [comparison against both kernels](../../checks/differential/host-resource.test.mjs) covers
 release ownership and receipt faults. No production comparison is claimed for future features.
+
+## Production comparisons
+
+[The driver](../../models/changing.ts) compares the next operation, arguments and readiness with the
+independent model at every publication. The 810 schedules per kernel cover two reconciliation policies,
+zero to two selections in each of four intervals and either no failure or one of four fault positions.
+Here every issued operation starts. [The host cases](../../checks/differential/host-updates.test.mjs)
+separately delay entry, acknowledgement and durability.
+[A seeded comparison](../../checks/differential/changing-holds.test.mjs)
+runs 160 schedules with two declarations, duplicate landings and skips, comparing every output and idle
+decision. With forced GC, 32 replacements keep only the last handle and retirement signal. Neither
+remains after stop.
+
+Reproduce the targeted checks with the following commands in addition to the full check.
+
+```sh
+node --expose-gc --test checks/differential/{changing-holds,host-updates}.test.mjs checks/real/open-files.test.mjs
+npm run package:smoke
+node --expose-gc tools/holds-bench.mjs /path/to/base .
+```
+
+At apack `1b6afd4107`, `code/be/services/open-file-watcher.ts` reaches through a module map to add
+and unwatch paths. The previous example watched one directory and filtered notifications in state.
+[The new version](../../exemplars/open-files.ts) names the paths and their watch revisions in data.
+The adapter knows when coverage is effective and performs a post-arm read to close the observation gap.
+The state checks both the opening revision and the order of requests across single and batch reads.
+This keeps stale samples from triggering a badge or rearming a closed path. Application migration and
+deadline trials are separate work.
+
+### What would break these guarantees
+
+Three changes to a disposable reference checkout each failed the corresponding named conformance case.
+
+| Claim | Change | Observed failure |
+|---|---|---|
+| `held.follows-fields` | Keep the old target on a budget halt | Missing update for B |
+| `held.serial-updates` | Treat a superseded mutation as a skip | No restoration of A |
+| `held.confirmed-handoff` | Accept a malformed release as confirmation | Unexpected acquisition |
+
+## Cost of a changing declaration
+
+On Node 24.16.0 the following are median microseconds per edit from seven samples in separate
+processes for base `1e7af99e` and this implementation. The first update stays in flight through
+the edit loop. No extra operation is issued. One settlement then requests exactly the last input.
+Configuration size stays constant after warm-up. Unrelated edits make zero selector and capture
+calls. An affected edit makes one of each. The reference deliberately scans to check the core index.
+
+| Edit | Other holds | Core | Reference |
+|---|---:|---:|---:|
+| Unrelated | 1 | 10.08 | 10.82 |
+| Unrelated | 100 | 7.66 | 32.40 |
+| Unrelated | 1,000 | 10.82 | 167.08 |
+| Selected | 1 | 16.60 | 16.48 |
+| Selected | 100 | 16.02 | 46.28 |
+| Selected | 1,000 | 14.22 | 227.62 |
+| Selected with 100 owned entries | 1 | 13.38 | 22.27 |
+| Selected with 100 fresh entries | 1 | 48.63 | 63.30 |
+| Selected with 1,000 owned entries | 1 | 18.74 | 20.68 |
+| Selected with 1,000 fresh entries | 1 | 277.75 | 341.12 |
+
+The selector in the fresh cases allocates a new list. Its contents must be captured every time.
+Keep a selection in data when it can be reused. The driver prints all seven timings and checks
+counts independently of elapsed time.
+
+Short one-field samples were noisy in both directions. To investigate, we ran
+`node --expose-gc tools/ownership-bench.mjs steady BASE . . BASE` with 25,000 edits per sample,
+14 samples per checkout and no holds. The core kernel median went from 4.45 to 4.10 µs and its
+host from 5.61 to 5.39. The reference went from 7.54 to 7.12 and its host from 8.30 to 7.82.
+These runs show no sustained regression on this control. They do not establish a speedup.
+
+With the full type-test file list, `--noEmit --extendedDiagnostics` and the same compiler settings
+as the check, instantiations grew from 3,129,851 to 3,142,613 on TypeScript 5.7.3, from 2,145,952
+to 2,156,909 on 6.0.3 and from 2,355,523 to 2,374,293 on 7.0.2. These counts include the new cases.
 
 ## Minimal failures
 

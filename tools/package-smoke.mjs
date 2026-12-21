@@ -77,6 +77,27 @@ export const literalAnswers = state<{}, never, {
 export const inferredData = { id: givenOf<string>(), count: 0 }
 type Inferred = InferShape<{ data: typeof inferredData }>
 export const inferred = state<Inferred>()({ data: inferredData })
+export const watcher = state<{ data: { path: string; note: string } }>()({
+  data: { path: '', note: '' },
+  holds: (hold) => ({
+    watch: hold({
+      from: ['path'],
+      args: (data) => {
+        // @ts-expect-error note is absent from this selector
+        void data.note
+        return data.path
+      },
+      acquire: async (path, { retiring }) => {
+        const signal: AbortSignal = retiring
+        const close = () => signal.removeEventListener('abort', close)
+        retiring.addEventListener('abort', close, { once: true })
+        return { path, close }
+      },
+      update: (handle, path, { signal }) => { if (!signal.aborted) handle.path = path.toUpperCase() },
+      release: (handle) => handle.close(),
+    }),
+  }),
+})
 export const told = net.state<{ data: { kid: Started | null } }, { type: 'GO' }>()({
   data: { kid: null },
   on: { GO: (_event, { tell }) => tell('log', { type: 'LINE', line: '' }) },

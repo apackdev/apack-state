@@ -13,19 +13,23 @@
 // - Clock.after: timer registration is in-process (`setTimeout` cannot fail for finite waits; `package/` chunks long
 //   waits). Its failure modes are `lateTimers` (cancelled timer still fires), `duplicate-expiry` (timer callback
 //   fires twice on separate lanes), and `cancel-throws` (the returned cancel function throws when called).
-// - Calls: the runner itself upholds the port contract ("`job` runs once, `landed` is told once"); external jobs
-//   fail by throwing synchronously or rejecting (`work-throws`, `work-rejects`, `acquire-throws`, `release-throws`),
-//   each armed on its own schedule lane so every interleaving is explored and replayable.
+// - Calls: distinguish work and adapter failures from faults in a resource job's scheduler. The former return
+//   real receipts. An early or invalid receipt instead tests host ownership, including direct release on failure.
 import type { Schedule } from '@apackdev/orderings'
 import type { Unit } from '../contract/index.ts'
-import { simulateResource } from '../host/resource.ts'
+import { simulateResource, type ResourceKind } from '../host/resource.ts'
 import type { Calls, Clock, StepEnded, Store, StoreTold } from '../host/index.ts'
 
 export type StoreStepFault = 'aborted' | 'unknown' | 'throw-before' | 'throw-after'
 export type StoreMemberFault = StoreStepFault | 'throw-committed' | 'throw-durable' | 'throw-watch'
 export type WatchFault = 'duplicate' | 'out-of-order' | 'both'
 export type ClockFault = 'cancel-throws' | 'duplicate-expiry'
-export type CallsFault = 'work-throws' | 'work-rejects' | 'acquire-throws' | 'release-throws'
+export type CallsFault =
+  | 'work-throws'
+  | 'work-rejects'
+  | `${ResourceKind}-throws`
+  | `${ResourceKind}-early-receipt`
+  | `${ResourceKind}-invalid-receipt`
 
 /**
  * Schedule-driven port faults. Every armable fault schedules one task on its own lane so the schedule chooses when
@@ -80,11 +84,17 @@ export interface Flown {
   ended: boolean
 }
 
+/** One operation on a generation. A revoked queued job ends without running. */
+export interface HoldCall extends Flown {
+  readonly hold: number
+  readonly kind: ResourceKind
+}
+
 /** What happened to something held. */
 export interface Kept {
   acquired: boolean
   released: boolean
-  /** Whether its acquire or its release is on its way. */
+  /** Whether its acquire, update or release is on its way. */
   owed: boolean
 }
 
@@ -141,6 +151,7 @@ export interface Sim {
   readonly calls: Calls
   readonly works: ReadonlyMap<number, Flown>
   readonly holds: ReadonlyMap<number, Kept>
+  readonly holdCalls: readonly HoldCall[]
 }
 
 export const sim = (schedule: Schedule, options: Options = {}): Sim => {
@@ -179,11 +190,11 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
   let watchThrow: Error | undefined
   let cancelFault: Error | undefined
   let workFault: { readonly mode: 'throw' | 'reject'; readonly error: Error } | undefined
-  let acquireFault: Error | undefined
-  let releaseFault: Error | undefined
+  const armed = new Set<CallsFault>()
 
   const works = new Map<number, Flown>()
   const holds = new Map<number, Kept>()
+  const holdCalls: HoldCall[] = []
   const lanes = new Map<string, { readonly label: string }>()
   /** One lane for each thing that keeps its order: a piece of work, something held, the store. */
   const lane = (label: string): { readonly label: string } => {
@@ -239,15 +250,10 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
       workFault = { mode: 'reject', error: new Error('simulated work rejected') }
     })
   }
-  if (callsFaults.has('acquire-throws')) {
-    schedule.later(lane('fault calls acquire-throws'), () => {
-      acquireFault = new Error('simulated acquire threw')
-    })
-  }
-  if (callsFaults.has('release-throws')) {
-    schedule.later(lane('fault calls release-throws'), () => {
-      releaseFault = new Error('simulated release threw')
-    })
+  for (const fault of callsFaults) {
+    if (fault !== 'work-throws' && fault !== 'work-rejects') {
+      schedule.later(lane(`fault calls ${fault}`), () => void armed.add(fault))
+    }
   }
 
   const unit: Unit = (run) => {
@@ -549,39 +555,45 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
     if (what === 'work') works.set(id, flown)
     const kept: Kept = holds.get(id) ?? { acquired: false, released: false, owed: false }
     const resource = simulateResource(job)
-    if (resource) {
-      // These hooks stay with the holding. On close the host can claim
-      // release without dispatching a second job through this scheduler.
-      resource.begin = (kind) => {
-        if (kind === 'acquire') {
-          const error = acquireFault
-          acquireFault = undefined
-          return error
-        }
-        kept.released = true
-        kept.owed = true
-        const error = releaseFault
-        releaseFault = undefined
-        return error
-      }
-      resource.ended = (kind, success) => {
-        if (kind === 'acquire') kept.acquired = success
-        kept.owed = false
-      }
-    }
-    if (what !== 'work') {
-      holds.set(id, kept)
+    const issue = (kind: ResourceKind): HoldCall => {
+      const operation = { kind, hold: id, ran: false, ended: false }
+      holdCalls.push(operation)
       kept.owed = true
+      return operation
+    }
+    let current = what === 'work' ? undefined : issue(what)
+    if (current) holds.set(id, kept)
+    const begin = (kind: ResourceKind) => {
+      // Close can claim a new release directly, using this generation's
+      // previous hooks. Reuse an already issued release when it was queued.
+      if (!current || current.ended) current = issue(kind)
+      current.ran = true
+      if (kind === 'release') kept.released = true
+      return armed.delete(`${kind}-throws`) ? new Error(`simulated ${kind} threw`) : undefined
+    }
+    const ended = (kind: ResourceKind, success: boolean) => {
+      if (kind === 'acquire') kept.acquired = success
+      kept.owed = false
+      current!.ended = true
+    }
+    if (resource) {
+      resource.begin = begin
+      resource.ended = ended
     }
     const lands = (how: Parameters<typeof landed>[0]): void =>
       schedule.later(mine, () => {
         flown.ended = true
-        if (!resource && what === 'acquire') kept.acquired = how.ok
-        if (!resource && what !== 'work') kept.owed = false
+        if (what !== 'work') {
+          if (!resource) ended(what, how.ok)
+          else if (!current!.ended && armed.delete(`${what}-invalid-receipt`))
+            return landed({ ok: true, value: undefined })
+        }
         landed(how)
       })
     schedule.later(mine, () => {
       flown.ran = true
+      if (what !== 'work' && resource && !current!.ended && armed.delete(`${what}-early-receipt`))
+        landed({ ok: true, value: undefined })
       let gave: unknown
       try {
         if (what === 'work' && workFault !== undefined) {
@@ -589,24 +601,17 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
           workFault = undefined
           if (fault.mode === 'throw') throw fault.error
           gave = Promise.reject(fault.error)
-        } else if (!resource && what === 'acquire' && acquireFault !== undefined) {
-          const error = acquireFault
-          acquireFault = undefined
-          throw error
-        } else if (!resource && what === 'release' && releaseFault !== undefined) {
-          const error = releaseFault
-          releaseFault = undefined
-          kept.released = true
-          throw error
         } else {
+          if (what !== 'work' && !resource) {
+            const failure = begin(what)
+            if (failure) throw failure
+          }
           gave = job()
         }
       } catch (error) {
-        if (what === 'release') kept.released = true
         lands({ ok: false, error })
         return
       }
-      if (what === 'release') kept.released = true
       void Promise.resolve(gave).then(
         (value) => lands({ ok: true, value }),
         (error: unknown) => lands({ ok: false, error }),
@@ -614,7 +619,7 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
     })
   }
 
-  return { store, clock, calls, works, holds }
+  return { store, clock, calls, works, holds, holdCalls }
 }
 
 export interface SimTransactOptions {

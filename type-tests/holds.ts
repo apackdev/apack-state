@@ -1,0 +1,113 @@
+// A changing hold gets its declared fields. An entry-only hold reads all visible data once.
+import type { Hold } from '../contract/index.ts'
+import { state } from '../door/index.ts'
+
+type S = { data: { files: string[]; revision: number; note: string }; states: { active: { data: { local: boolean } } } }
+type Report = { type: 'CHANGED'; count: number }
+interface Watcher {
+  sync(files: readonly string[], revision: number): Promise<void>
+  close(): void
+}
+declare const open: (files: readonly string[]) => Promise<Watcher>
+declare const wide: readonly ('files' | 'note')[]
+declare const either: readonly ['files', 'note'] | readonly ['revision', 'files']
+declare const maybe: readonly [] | readonly ['revision']
+const existing = { acquire: () => 1, release: (_held: number) => {} }
+
+// holds: held.follows-fields
+export const watching = state<S, never, {}, Report>()({
+  data: { files: [], revision: 0, note: '' },
+  initial: 'active',
+  holds: (hold) => ({
+    watcher: hold({
+      from: ['files', 'revision'],
+      args: (data) => {
+        // @ts-expect-error an unlisted sibling is invisible
+        void data.note
+        // @ts-expect-error a selected field is still read-only
+        data.files.push('other')
+        return { ...data }
+      },
+      acquire: (input, { signal, retiring, report }) => {
+        const stop = () => report({ type: 'CHANGED', count: input.files.length })
+        if (!signal.aborted) retiring.addEventListener('abort', stop, { once: true })
+        retiring.removeEventListener('abort', stop)
+        return open(input.files)
+      },
+      update: (watcher, input, scope) => {
+        if (scope.signal.aborted) return
+        // @ts-expect-error only acquire receives the generation's retirement signal
+        void scope.retiring
+        // @ts-expect-error a hold cannot launch work
+        void scope.call
+        // @ts-expect-error what update reports is an event the state accepts
+        scope.report({ type: 'OTHER' })
+        scope.report({ type: 'CHANGED', count: input.files.length })
+        return watcher.sync(input.files, input.revision)
+      },
+      release: (watcher) => watcher.close(),
+    }),
+    replace: hold({ from: ['revision'], args: (data) => data.revision, ...existing }),
+    explicit: hold({
+      from: ['files'],
+      args: () => undefined,
+      acquire: (input) => input satisfies undefined,
+      update: (held, input) => [held satisfies undefined, input satisfies undefined],
+      release: (held) => held satisfies undefined,
+    }),
+    once: hold({ args: ({ files, revision, note }) => [files, revision, note], ...existing }),
+    empty: hold({ from: [], args: ({ files, note }) => [files, note], ...existing }),
+    noInput: hold({ from: [], ...existing }),
+    union: hold({
+      from: either,
+      args: (data) => {
+        // @ts-expect-error only one of the possible tuples includes note
+        void data.note
+        return data.files
+      },
+      acquire: open,
+      update: (watcher, files) => watcher.sync(files, 0),
+      release: (watcher) => watcher.close(),
+    }),
+    array: hold({
+      from: wide,
+      // @ts-expect-error a list of unknown length need not contain files
+      args: (data) => data.files,
+      ...existing,
+    }),
+    // @ts-expect-error a changing hold must select an input
+    missing: hold({ from: ['revision'], ...existing }),
+    // @ts-expect-error a field visible only in a child is unknown here
+    hidden: hold({ from: ['local'], args: () => 0, ...existing }),
+    // @ts-expect-error a changing selector must be synchronous
+    async: hold({ from: ['files'], args: async () => 0, ...existing }),
+    // @ts-expect-error an update needs a dependency
+    noFrom: hold({ args: () => 0, ...existing, update: () => {} }),
+    // @ts-expect-error an empty list cannot change
+    noFields: hold({ from: [], args: () => 0, ...existing, update: () => {} }),
+    // @ts-expect-error the declaration may be entry-only
+    uncertain: hold({ from: maybe, args: () => 0, ...existing, update: () => {} }),
+    // @ts-expect-error update receives the awaited handle
+    wrongHandle: hold({ from: ['files'], args: () => 1, ...existing, update: (_held: string) => {} }),
+    // @ts-expect-error update receives the selected arguments
+    wrongArgs: hold({ from: ['files'], args: () => 1, ...existing, update: (_held, _input: string) => {} }),
+  }),
+  states: {
+    active: {
+      data: { local: true },
+      holds: (hold) => ({
+        child: hold({ from: ['revision', 'local'], args: ({ revision, local }) => [revision, local], ...existing }),
+      }),
+    },
+  },
+})
+
+// The raw contract also promises listeners without a DOM library.
+export const raw: Hold = {
+  acquire: (_, { retiring }) => {
+    const stop = () => {}
+    retiring.addEventListener('abort', stop, { once: true })
+    retiring.removeEventListener('abort', stop)
+  },
+  release: () => {},
+}

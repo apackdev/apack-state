@@ -179,7 +179,12 @@ const runOn = (def: G) => {
         )
       if (output.kind === 'acquire')
         later(
-          () => output.fn(output.input, { signal: { aborted: false }, report: () => {} }),
+          () =>
+            output.fn(output.input, {
+              signal: { aborted: false },
+              retiring: new AbortController().signal,
+              report: () => {},
+            }),
           () => ({ kind: 'acquired', hold: output.hold, outcome: { ok: true }, at: 0 }),
           (error) => ({ kind: 'acquired', hold: output.hold, outcome: failed(error), at: 0 }),
         )

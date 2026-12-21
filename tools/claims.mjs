@@ -104,7 +104,7 @@ export const CLAIMS = [
   // ---- A step ----
   {
     id: 'step.input-frozen',
-    says: 'What an input hands a handler, an event, an ask’s arguments, what a start gives, what work gave or reported and how an acquire or a release ended, what a handler raises or tells, and what an ask answers, is plain data with no cycle and is frozen through before anything sees it, so no handler makes the input it was given another input. Freezing reaches plain objects (including null-prototype objects) and plain arrays through every own key, listed or not, text or symbol, and calls no getter. A value that reads a key through a getter, holds a non-plain object or function (such as a Map, Set, Date, bytes, Error, RegExp, Promise, or class instance), or holds itself in a cycle, at any depth, is taken nowhere and the refusal names the path: a definition holding one in its data is not defined, a change or answer holding one is refused, an event, an ask or a start holding one is a defect that runs no handler, the ask answered that it failed, and work that ended with one has failed, while an acquire or a release that does not say it failed is taken to have gone well, so the kernel requests release for what may be held. The first observed descriptors decide what the snapshot holds. The caller keeps the source unchanged on success and failure. An input’s own fields are each read once and through no getter, and an input that reads one through a getter is a defect and nothing else.',
+    says: 'What an input hands a handler, an event, an ask’s arguments, what a start gives, what work gave or reported and how an acquire, update or release ended, what a handler raises or tells, and what an ask answers, is plain data with no cycle and is frozen through before anything sees it, so no handler makes the input it was given another input. Freezing reaches plain objects (including null-prototype objects) and plain arrays through every own key, listed or not, text or symbol, and calls no getter. A value that reads a key through a getter, holds a non-plain object or function (such as a Map, Set, Date, bytes, Error, RegExp, Promise, or class instance), or holds itself in a cycle, at any depth, is taken nowhere and the refusal names the path: a definition holding one in its data is not defined, a change or answer holding one is refused, an event, an ask or a start holding one is a defect that runs no handler, the ask answered that it failed, and work that ended with one has failed, while a malformed acquisition that does not say it failed preserves the obligation to return a possible handle. A malformed outcome cannot authorize a changing hold or confirm handoff. The first observed descriptors decide what the snapshot holds. The caller keeps the source unchanged on success and failure. An input’s own fields are each read once and through no getter, and an input that reads one through a getter is a defect and nothing else.',
     from: 'review of pull request 192; held-at-the-edge RFC §5.3',
     needs: BEHAVIOUR,
   },
@@ -339,7 +339,7 @@ export const CLAIMS = [
   },
   {
     id: 'data.plain-values',
-    says: 'A value kept by a kernel is plain data with no cycle: null, undefined, booleans, numbers, text, plain arrays and plain objects (including null-prototype objects). A Map, a Set, a Date, bytes, an Error, a function, an instance of a class or a cycle is refused at any depth in state data, events, ask arguments, answers and work results, naming the path and leaving the step unkept (and a definition holding one in its data is not defined). A plain value reached twice without holding itself is kept as the same frozen object. At every handover, a throwing inspection or invalid descriptor is refused at its first observation. A definition throws a TypeError and a step reports a defect. A proxy that would change only on a second inspection or on freezing contributes only its observed plain fields. The door’s types refuse concrete non-plain kinds on string/number-keyed properties up to depth 16 (depth 0 = declared root, depth 16 = 16 nested property/array hops; deeper positions, symbol-keyed properties, unresolved type parameters, and unions or intersections of an unconstrained type parameter with a non-plain type such as `T | Date`, `T | Map<string, number> | null`, `(T | Date)[]`, `T & { d: Date }`, and ask `args: T | Date` are checked at run time). Under the required `lib: es2022` floor, strict identity refuses `Error` and built-ins with the exact `Error` shape (`TypeError`, `RangeError`, `EvalError`, `SyntaxError`, `ReferenceError`, `URIError`, and mutable `{ name: string; message: string; stack?: string; cause?: unknown }`), leaving `AggregateError`, `DOMException`, subclasses with extra fields, `Error & { ... }`, `Readonly<Error>`, `Partial<Error>`, and `{ name; message; stack? }` records to compile (with runtime prototype checks refusing actual Error instances). The host normalises whatever work threw into plain data. It clones acyclic plain values into fresh plain objects so no lying Proxy enters the kernel and makes at most one direct host read of each error field per normalised error. It captures the summary, name, message, code and normalised cause before trying the stack at each level. Native formatting may invoke getters again, causing side effects or a different stack header.',
+    says: 'A value kept by a kernel is plain data with no cycle: null, undefined, booleans, numbers, text, plain arrays and plain objects (including null-prototype objects). A Map, a Set, a Date, bytes, an Error, a function, an instance of a class or a cycle is refused at any depth in state data, events, ask arguments, answers and work results, naming the path and leaving the step unkept (and a definition holding one in its data is not defined). A plain value reached twice without holding itself is kept as the same frozen object. At every handover, a throwing inspection or invalid descriptor is refused at its first observation. A definition throws a TypeError and a step reports a defect. A proxy that would change only on a second inspection or on freezing contributes only its observed plain fields. The door’s types refuse concrete non-plain kinds on string/number-keyed properties up to depth 16 (depth 0 = declared root, depth 16 = 16 nested property/array hops; deeper positions, symbol-keyed properties, unresolved type parameters, and unions or intersections of an unconstrained type parameter with a non-plain type such as `T | Date`, `T | Map<string, number> | null`, `(T | Date)[]`, `T & { d: Date }`, and ask `args: T | Date` are checked at run time). Under the required `lib: es2022` floor, strict identity refuses `Error` and built-ins with the exact `Error` shape (`TypeError`, `RangeError`, `EvalError`, `SyntaxError`, `ReferenceError`, `URIError`, and mutable `{ name: string; message: string; stack?: string; cause?: unknown }`), leaving `AggregateError`, `DOMException`, subclasses with extra fields, `Error & { ... }`, `Readonly<Error>`, `Partial<Error>`, and `{ name; message; stack? }` records to compile (with runtime prototype checks refusing actual Error instances). Handles stay outside the data boundary. The host observes actual adapter settlement and requires a matching scheduler receipt. A malformed acknowledgement cannot manufacture success or discard an obtained handle. The host normalises whatever work threw into plain data. It clones acyclic plain values into fresh plain objects so no lying Proxy enters the kernel and makes at most one direct host read of each error field per normalised error. It captures the summary, name, message, code and normalised cause before trying the stack at each level. Native formatting may invoke getters again, causing side effects or a different stack header.',
     from: 'held-at-the-edge RFC §5.3, decisions 3 and 4',
     needs: { ...BEHAVIOUR, ...TYPES, ...PACKAGE },
   },
@@ -748,14 +748,32 @@ export const CLAIMS = [
 
   // ---- What a state holds ----
   {
+    id: 'held.follows-fields',
+    says: 'A changing hold selects only from its named fields, once on entry and once per changed dependency tuple at the end of a publishing step, even a halted one. Equal arguments preserve a valid target. Invalid selections and causal cycles revoke readiness until independent recovery.',
+    from: 'docs/held-finished.md, Computing one decision per affected hold',
+    needs: { ...BEHAVIOUR, types: 2, exemplar: 2, real: 5 },
+  },
+  {
+    id: 'held.serial-updates',
+    says: 'One generation has at most one acquire, update or release in progress. Supersession retains the latest target. A skipped update keeps its baseline. A started superseded update requires restoration, even back to the same arguments.',
+    from: 'docs/held-finished.md, From desired state to effects',
+    needs: PROTOCOL,
+  },
+  {
+    id: 'held.confirmed-handoff',
+    says: 'Replacement waits for published, confirmed release. Uncertain ownership blocks automatic replacement for this declaration until exit. Late or repeated settlements cannot pay a different debt.',
+    from: 'docs/held-finished.md, Failure and recovery',
+    needs: PROTOCOL,
+  },
+  {
     id: 'held.operation-owner',
-    says: 'Each acquire and release invokes its adapter at most once and pays its debt once. Exit revokes queued acquisition, including a short hold. The host observes actual settlement independently of port acknowledgement and retains responsibility for late handles even after a port fault.',
+    says: 'Each acquire, update and release invokes its adapter at most once and pays its debt once. Exit revokes queued acquisition, including a short hold. The host observes actual settlement independently of port acknowledgement and retains responsibility for late handles even after a port fault.',
     from: 'held-at-the-edge RFC §6.4, docs/held-finished.md, Who can start and finish a call',
     needs: PROTOCOL,
   },
   {
     id: 'held.declared',
-    says: 'What a state holds outside the kernel is declared on it as an acquire and a release. It is acquired after the step that enters the state commits, unless it has been left before invocation, and released when the state is left. Its `args`, where given, runs synchronously and returns plain data with no cycles and nothing that could be awaited: one that throws, returns a thenable, or returns a non-plain value or cycle is reported as a defect and the hold is not acquired.',
+    says: 'What a state holds outside the kernel is declared on it as an acquire and a release. It is acquired after the step that enters the state commits, unless it has been left before invocation, and released on retirement or exit. Its `args`, where given, runs synchronously and returns plain data with no cycles and nothing that could be awaited: one that throws, returns a thenable, or returns a non-plain value or cycle is reported as a defect and the hold is not acquired.',
     from: `${RFC} §11.2, what is left 1`,
     needs: { ...PROTOCOL, exemplar: 2 },
   },
@@ -773,7 +791,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.reports-while-held',
-    says: 'What a state holds reports events to it from when its acquire begins until the state is left. Each is handled as an event the state raised, and is judged when its turn comes: one reported after the state was left takes no step, and one that was kept is dropped if the state has been left by the time it is handled.',
+    says: 'A generation reports from acquisition until retirement. An update reports only during that operation. A postponed update report remains valid only while its revision is current. Each is handled as an event the state raised, and is judged when its turn comes: one reported after the state was left takes no step, and one that was kept is dropped if the state has been left by the time it is handled.',
     from: 'docs/design.md, What the contract has so far',
     needs: BEHAVIOUR,
   },

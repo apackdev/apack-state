@@ -191,6 +191,40 @@ export const g = state<S, { type: 'EDIT' } | { type: 'BUMP' }>()({
   ],
   // holds: graph.reaches
   [
+    'a changing hold names its dependencies and reports to its own state from acquire and update',
+    () => {
+      const [g] = compiled(`
+type S = { data: { files: string[]; revision: number }; states: { watching: {}; changed: {} } }
+export const g = state<S, never, {}, { type: 'READY' } | { type: 'CHANGED' }>()({
+  data: { files: [], revision: 0 },
+  initial: 'watching',
+  internal: { READY: () => undefined, CHANGED: () => ({ at: 'changed' }) },
+  states: {
+    watching: {
+      holds: (hold) => ({
+        watch: hold({
+          from: ['files', 'revision'],
+          args: (data) => ({ ...data }),
+          acquire: (input, scope) => { scope.report({ type: 'READY' }); return input.files.length },
+          update: (_held, _input, { report: changed }) => changed({ type: 'CHANGED' }),
+          release: () => {},
+        }),
+        quiet: hold({ from: [], acquire: () => 0, release: () => {} }),
+      }),
+    },
+    changed: {},
+  },
+})`)
+      strictEqual(g!.complete, true)
+      strictEqual(g!.text.includes('    holds watch: from files, revision\n    holds quiet\n'), true, g!.text)
+      deepStrictEqual(g!.selfEvents, ['READY', 'CHANGED'])
+      deepStrictEqual(g!.reportedEvents ?? [], [])
+      deepStrictEqual(g!.moves, [{ from: 'anywhere', on: 'CHANGED', to: ['changed'] }])
+      deepStrictEqual(messages(g!), [])
+    },
+  ],
+  // holds: graph.reaches
+  [
     "a short hold runs outside any step and moves nothing: what it reports is the state's own, and what it reports the state handles, wherever its handler moves",
     () => {
       const [g] = compiled(`

@@ -22,6 +22,7 @@ import {
   type CrashRecovery,
   type Faults,
   type Flown,
+  type HoldCall,
   type Kept,
   type NextStepFault,
   type SimStore,
@@ -38,6 +39,7 @@ export type {
   Defect,
   Faults,
   Flown,
+  HoldCall,
   Kept,
   Lane,
   Limits,
@@ -92,8 +94,10 @@ export interface Run<N extends Net = never> {
   readonly sendRejections: readonly unknown[]
   /** Work launched through `sim/`'s calls port in this ordering. */
   readonly works: ReadonlyMap<number, Flown>
-  /** Holds acquired or released through `sim/`'s calls port in this ordering. */
+  /** Generations observed through `sim/`'s calls port in this ordering. */
   readonly holds: ReadonlyMap<number, Kept>
+  /** Individual acquires, updates and releases in issue order, including skipped jobs. */
+  readonly holdCalls: readonly HoldCall[]
   /** The reason passed to `onClose`, or `undefined` while open. */
   readonly closedWhy: () => string | undefined
 }
@@ -443,6 +447,7 @@ const buildScenario =
         sendRejections,
         works: s.works,
         holds: s.holds,
+        holdCalls: s.holdCalls,
         closedWhy: () => closeReason,
       }
 

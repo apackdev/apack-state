@@ -56,6 +56,9 @@ export const adopt = outsideHandler(
     onRejected: (error: unknown) => void,
     seen: Set<unknown> = new Set([target]),
     later?: (run: () => void) => void,
+    // A resource can have been obtained even when inspecting its then field or
+    // installing native promise observers throws. Preserve explicit rejection.
+    inspectionFailure?: (error: unknown, method?: Then) => unknown,
   ): void => {
     // The door may follow synchronous resolutions on this stack. The host schedules
     // each then call in a separate promise job, still reading then at resolution.
@@ -70,15 +73,15 @@ export const adopt = outsideHandler(
         if (done) return
         done = true
         const next = inspectThenable(value)
-        if (next.kind === 'threw') return onRejected(next.error)
+        if (next.kind === 'threw') return onRejected(inspectionFailure ? inspectionFailure(next.error) : next.error)
         if (next.kind === 'value') return onFulfilled(next.value)
         // A task can remove its then method and resolve to its own handle.
         // Only another callable link can close a cycle.
         if (seen.has(next.target)) return onRejected(new TypeError('Chaining cycle detected'))
         seen.add(next.target)
-        if (later) later(() => adopt(next.target, next.fn, onFulfilled, onRejected, seen, later))
+        if (later) later(() => adopt(next.target, next.fn, onFulfilled, onRejected, seen, later, inspectionFailure))
         else if (calling) pending = next
-        else adopt(next.target, next.fn, onFulfilled, onRejected, seen)
+        else adopt(next.target, next.fn, onFulfilled, onRejected, seen, undefined, inspectionFailure)
       })
       const reject = outsideHandler((error: unknown): void => {
         if (done) return
@@ -88,7 +91,7 @@ export const adopt = outsideHandler(
       try {
         Reflect.apply(current.fn, current.target, [resolve, reject])
       } catch (error) {
-        reject(error)
+        if (!done) reject(inspectionFailure ? inspectionFailure(error, current.fn) : error)
       }
       calling = false
       if (pending === undefined) return

@@ -407,7 +407,7 @@ const analyseState = (
     }
     return undefined
   }
-  /** Whether what is called is the `report` of what a `hold` acquires with: it reports to the state that holds it. */
+  /** Acquire and update report events to the state that holds the resource. */
   const holdReport = (callee: TS.Node): boolean => {
     const holds = (receiver: TS.Node): boolean => {
       const t = checker.getTypeAtLocation(receiver)
@@ -2527,7 +2527,7 @@ const analyseState = (
     if (name === 'starts' && (eachKey || eachOption === '?')) eachStarts.add(`${path}\n${entryName}`)
     const helper = helperOf(call.expression)
     // The fields it is asked from, where it names any: `from []` names none, which is as good as leaving it out.
-    const fromOption = name === 'calls' || name === 'holds' || ownWork ? undefined : optionOf(entries, 'from')
+    const fromOption = name === 'calls' || ownWork ? undefined : optionOf(entries, 'from')
     const whenPendingOption = name === 'calls' && helper !== 'many' ? optionOf(entries, 'whenPending') : undefined
     const concurrencyOption =
       name === 'calls' && (helper === 'each' || helper === 'many') ? optionOf(entries, 'concurrency') : undefined
@@ -2547,7 +2547,7 @@ const analyseState = (
           ]
             .filter((part): part is string => part !== undefined)
             .join(', ')
-        : name === 'holds' || ownWork
+        : ownWork || (name === 'holds' && !named)
           ? anyUnread(entries)
             ? '?'
             : ''
