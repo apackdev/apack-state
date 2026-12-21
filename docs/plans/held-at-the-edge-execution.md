@@ -1258,6 +1258,10 @@ until row 22 supplies the bounded path. No borrow API yet.
   A port throwing after starting async acquire must never lose a late handle. Update malformed
   scheduler cases and `data.plain-values` to preserve the result the host actually observed. A valid
   release control must also return its receipt. Separate simulated port faults from adapter failures.
+- With B waiting for A, inject an invalid release receipt before invocation. Report one port fault.
+  The host must release A once, ignore the late job and start B only after publishing confirmed
+  success. Repeat with a failed fallback and with a bad first receipt after invocation. In both
+  cases block B and never repeat the release. Check the deadline variant in row 22.
 - Update the [queued short-hold test](../../checks/door/forms.test.mjs) and the
   [full-hold model](../../models/work.ts). Exit before entry means zero invocations and zero cleanups.
   After entry, abort and await cleanup for each success. Preserve entry order and permit a skipped
@@ -1274,13 +1278,18 @@ until row 22 supplies the bounded path. No borrow API yet.
   Delay arming beyond `add()`, miss a write, then rearm after a same-path replacement. Order all
   stat sources. Force `CHECK_ALL` to apply 2 before `CHECK` returns 1 on the same inode. Observe only
   2, then silence on an unchanged check. Cover close, failure, a decreasing mtime and a bounded rescan.
+- On one watcher generation, confirm two external inode replacements, the second during rearming.
+  Expect one revision advance per confirmed change, no circle defect and no extra update from duplicate
+  hints or an unchanged stat. Then have `update` report an edit to its own inputs. Test immediate
+  delivery and delivery after success. Expect one defect naming the hold and fields, no recursive
+  update and no published readiness until an independent change permits recovery.
 
 | Claim | Failing cases and controls | Evidence |
 |---|---|---|
-| `held.follows-fields` | Entry only, repeated equal arguments, invisible child edit, rolled-back change, halted step, invalid selector then recovery, self and cross-hold feedback | conformance, types, differential, exemplar |
+| `held.follows-fields` | Entry only, repeated equal arguments, invisible child edit, rolled-back change, halted step, invalid selector then recovery, external rearm versus self and cross-hold feedback | conformance, types, differential, exemplar |
 | `held.serial-updates` | Overtake before start and after mutation, A → B → A, exit during acquisition or update, late and postponed reports within and across generations | model, conformance, differential |
 | `held.operation-owner` | Entry twice, port throw in each phase, skipped short hold, late success and rejection, release claimed directly, no double invocation or accounting | model, differential, simulation |
-| `held.confirmed-handoff` | Withheld readiness, unknown commit, close, failed or malformed release then changed arguments, late acquire, real undefined versus missing handle | model, differential, real |
+| `held.confirmed-handoff` | Withheld readiness, unknown commit, close, successful fallback after a port fault, failed or malformed release then changed arguments, late acquire, real undefined versus missing handle | model, differential, real |
 
 **Cost gate.** Vary unrelated holds and selected input size separately. Count selector evaluations, captures,
 invocations and retained targets. No scan of unrelated holds in core, no additional evaluation on an
@@ -1301,8 +1310,11 @@ Use the grant decisions from row 20. A borrow introduces no durable input or out
   and restore A via a raise. A call with `args` sees B and cannot borrow A. A bare call for A still
   can. Repeat without restoration, with an explicit selection mismatch, in a concurrency queue and
   across a budget halt. Run equivalent raw and typed calls, including generated unboxing functions.
-  Check that a poll reusing live load arguments retains their binding. In each kernel count hold
-  selector evaluations and captures. Binding work must add none.
+  Count hold selector evaluations and captures in each kernel. Binding work must add none.
+- Switch from A to B after a polling load settles and before its timer fires. Name the selection in
+  `from` in both cases. With equal arguments, let two polls attempt `use`. Both must reject with
+  `HOLD_SUPERSEDED` without invoking the callback. With the selection id in `args`, expect a fresh
+  load for B, no launch from A's old timer and a successful borrow of B once ready.
 - Reject a superseded or circular wait. Call `use` from a log hook during revocation. Remove waiters
   at work landing even while progress delays settlement. Preserve `answer.done-while-active`. Check
   admission again after every wake and suspend any enclosing handler during host callbacks.
@@ -1317,7 +1329,7 @@ Use the grant decisions from row 20. A borrow introduces no durable input or out
 | Claim | Failing cases and controls | Evidence |
 |---|---|---|
 | `held.borrow-scope` | Parent work with a child active, hidden name, shadowing, started sibling, short hold, no borrow from a handler, valid interface handle | types, conformance, exemplar |
-| `held.borrow-target` | Prepare for A and move to B, invalid B selector, queued call for A, B overtaken by C, A → B → A, release while a waiter wakes, leave from acquired before publication | model, differential, real |
+| `held.borrow-target` | Prepare for A and move to B, invalid B selector, queued call for A, polling with equal or changed arguments, B overtaken by C, A → B → A, release while a waiter wakes, leave from acquired before publication | model, differential, real |
 | `held.borrow-lifetime` | Callback returns, throws or rejects, two borrowers with one cancellation, retirement unblocks a read, delayed progress, same-slot and cross-slot circular waits in one work item | model, differential, real |
 
 **Cost gate.** Count store transactions with and without borrowing inside the same work. They must match.
@@ -1342,7 +1354,8 @@ reported abandonment. Do not count a timed-out cleanup as successful.
 - Keep [work starting aborted](../../checks/runtime/work-invocation.test.mjs) before abandonment.
   Delay first invocation until the deadline and after close. Work, writes, acquisition and update must
   never start once revoked, even if the timer is late. Claim a queued release directly when safe and
-  never retry an invoked release. An overdue borrower cannot take down unrelated users of a live slot.
+  never retry an invoked release. Let a direct fallback release time out and succeed late. The
+  abandoned handoff stays blocked. An overdue borrower cannot take down unrelated users of a live slot.
 - Exercise a per-session `closed` or `unconfirmed` acknowledgement from the adapter. Confirm that
   no caller needs to parse diagnostics to decide on exclusive reuse. Compare structured drain results
   if the adapter cannot make this decision safe. Include respawn, mid-boot shutdown and forced exit.

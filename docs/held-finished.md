@@ -179,7 +179,11 @@ Extend the existing circle check to causal lifecycle deliveries. A callback chan
 directly or through another hold must not start an unbounded chain. Report the declaration and fields
 involved. Preserve the causal chain on the desired target through asynchronous operations and
 postponed reports. Test A's `acquired` changing B, then B releasing, reacquiring and changing A.
-An independent later input starts a new chain. Block grants as for invalid selection until recovery.
+Record the cause when a lifecycle call reports. If an update reports an edit to its own inputs,
+delaying delivery until after success cannot turn that edit into an independent change. Diagnose
+the cycle before launching another update. Block grants as for invalid selection until recovery.
+An independent later input starts a new chain. The [file watcher](#open-files) illustrates why
+the distinction depends on what caused the change, even when an update is in flight.
 A halt or step limit must still admit teardown and late settlements.
 
 ## Lifecycle protocol
@@ -232,8 +236,9 @@ failure code `HOLD_RELEASE_UNCONFIRMED` on the thrown error, preserved by work f
 The host itself classifies protocol errors and timeouts independently of adapter errors.
 
 Require an explicit, matching success for release before replacement. A malformed update cannot
-confer readiness. A malformed release blocks automatic replacement. Validate raw kernel inputs as
-well as scheduler acknowledgements. A defect at the scheduler cannot erase a handle the host obtained.
+confer readiness. An unconfirmed release blocks automatic replacement. Validate raw kernel inputs
+and scheduler acknowledgements. Distinguish a [fault before release](#who-can-start-and-finish-a-call)
+from an invalid acknowledgement after release starts. Neither can erase a handle the host obtained.
 
 A failed slot stays unavailable until exit unless the rules above expressly permit recovery. A release
 failure is never cleared by changing arguments. A new state entry receives a new slot. Handles are
@@ -292,13 +297,20 @@ actually return or throw? Has the scheduler acknowledged that result? A single f
 
 | Port fails before acknowledgement | Host action |
 |---|---|
-| Before invocation | Revoke the queued entry atomically. A skipped acquire obtained nothing. A skipped update changed nothing. Fail the affected target. If release was owed, claim it directly once and observe its actual result. |
+| Before invocation | Revoke the queued entry atomically. A skipped acquire obtained nothing. A skipped update changed nothing. In either case fail the affected target. For an owed release, claim it directly once when safe. |
 | After starting acquire or update | Quarantine the generation. Abort once. Admit no users or replacement. Await actual settlement or account for abandonment. A late successful acquire still owes one release. Join a started update before releasing. |
 | After starting release | Observe its actual settlement. Never retry it. A missing or invalid acknowledgement leaves handoff unconfirmed. |
 
-For a direct fallback release the host itself acknowledges the actual result. Initiate a release
-only with published authority or when taking responsibility on closure. Expiry can transfer an
-already authorized release to a continuation. Keep a single owner through that transfer.
+Suppose B is waiting for A's release and the port sends a bogus receipt **before** invoking it.
+Report the port fault once. The host revokes the queued job, invokes release directly when safe
+and acknowledges its actual result. A confirmed success published while B is still wanted permits
+B to start. A late scheduler callback does nothing. A failed or timed-out fallback blocks replacement.
+If the port already started release when it sends the invalid receipt, observe that invocation,
+block replacement and never retry release.
+
+Initiate a release only with published authority or when taking responsibility on closure.
+Expiry can transfer an already authorized release to a continuation. Keep a single owner through
+that transfer.
 
 If a port starts an async acquire, throws and later calls `landed`, the throw cannot masquerade
 as a clean acquire failure. No grants, no overlapping acquisition, one release if it succeeds,
@@ -337,6 +349,12 @@ generate an unboxing function even for an omitted selector. Preserve that distin
 lowering and definition processing. For a [load](../core/index.ts), store the binding with the
 selected input in `Wanted`, including across halts and concurrency limits. Pair it with the same
 arguments in `Live`. A poll reusing those arguments reuses their binding. A new selection binds anew.
+
+For a polling load that should follow a repository switch, include the selection in `from` and
+return its id in `args`, for example `args: ({ selection }) => ({ id: selection.id })`. Naming a
+dependency alone reruns the selector. If the result still compares equal, the live load keeps its
+original input and binding. After A → B, each such poll's `use` rejects with `HOLD_SUPERSEDED`
+until the load is selected anew. Including the id starts a fresh load for B and retires A's timer.
 
 An explicit selection carried in earlier input needs an application check too. Reject a mismatch
 before issuing the operation, including in `args` if it joins explicit input with post-change data.
@@ -567,7 +585,13 @@ boundary or keep checking across the gap until coverage is established. Test a w
 **Order reads separately from watch revisions.** A stable watch can still get an old result last.
 Use one sequence per open path across the initial stat, `FS_EVENT`, `CHECK`, `CHECK_ALL` and the
 post-arm stat. A full check requests one read for each open path. It needs no borrowed watcher.
-Treat events as hints. Never use modification time as a sequence number.
+Never use modification time as a sequence number.
+
+The listener installed by `acquire` reports `FS_EVENT` as a hint to read the path. The hint alone
+never edits `watched`. A fresh stat from a separate work completion can confirm a new inode and
+advance that path's watch revision once, even during rearming. Duplicate hints and an unchanged
+post-arm stat cause no further update. Keep the [feedback check](#invalid-selections-and-feedback)
+for a report that directly changes the watcher's inputs.
 
 - Record path, watch revision and request number at issue. Apply a result or failure only if all
   three still match the latest request. A newer failure cannot authorize an old success. Drop the
