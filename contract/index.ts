@@ -1083,8 +1083,8 @@ export type Input = {
     | { readonly kind: 'acquired'; readonly hold: number; readonly outcome: Settled; readonly retire?: true }
     /** What is being acquired, or is held, reported an event. */
     | { readonly kind: 'reported'; readonly hold: number; readonly event: AnyEvent }
-    /** A `release` has ended. */
-    | { readonly kind: 'released'; readonly hold: number; readonly outcome: Settled }
+    /** A release has ended. A host-diagnosed acknowledgement failure leaves handoff unconfirmed. */
+    | { readonly kind: 'released'; readonly hold: number; readonly outcome: Settled; readonly unconfirmed?: true }
   )
 
 // ---- What a kernel gives back ----

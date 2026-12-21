@@ -2525,11 +2525,11 @@ const reported = (w: Working, id: number, event: AnyEvent, type: string): void =
   w.queue.push({ ref: hold.ref, item: { kind: 'event', event, type, inside: true, hold: id } })
 }
 
-const released = (w: Working, id: number, failed: WorkFailure | undefined): void => {
+const released = (w: Working, id: number, failed: WorkFailure | undefined, unconfirmed = false): void => {
   const hold = w.cfg.holds.find((hold) => hold.id === id)
   if (hold === undefined || hold.status !== 'releasing') return
   w.cfg = { ...w.cfg, holds: w.cfg.holds.filter((other) => other !== hold) }
-  if (failed !== undefined)
+  if (failed !== undefined && !unconfirmed)
     defect(w, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`, { ref: hold.ref })
   joined(w)
 }
@@ -3276,7 +3276,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
   expired: { timer: count },
   acquired: { hold: count, retire: (value) => value === undefined || value === true },
   reported: { hold: count },
-  released: { hold: count },
+  released: { hold: count, unconfirmed: (value) => value === undefined || value === true },
 }
 
 const checkEnvelope = (fields: Readonly<Record<string, unknown>>): string | undefined => {
@@ -3506,7 +3506,7 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
       reported(w, input.hold, input.event, must(eventType))
       break
     case 'released':
-      released(w, input.hold, input.outcome.ok ? undefined : input.outcome.failure)
+      released(w, input.hold, input.outcome.ok ? undefined : input.outcome.failure, input.unconfirmed)
       break
   }
   // What was said is handled, then what the data now asks for is begun, until both are quiet. Only then is what

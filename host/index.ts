@@ -1106,6 +1106,9 @@ export const host = outsideHandler((ports: Ports): Host => {
             return {
               kind: 'released',
               hold,
+              // A port fault is diagnosed at detection. Preserve failure for
+              // handoff without reporting it twice. An adapter error is separate.
+              ...(unconfirmed && actual.ok && { unconfirmed: true as const }),
               outcome: !actual.ok
                 ? failed(actual.error, control)
                 : unconfirmed

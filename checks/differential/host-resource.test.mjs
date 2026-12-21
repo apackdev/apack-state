@@ -144,6 +144,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         [!s.visible.blocked],
       )
       same(h.faults.length, phase === 'acknowledged' ? 1 : 0)
+      same(defects.length + h.faults.length, 1, 'one diagnostic for one port fault')
       same(
         defects.filter((d) => d.includes('invalid release acknowledgement')).length,
         phase === 'acknowledged' ? 0 : 1,

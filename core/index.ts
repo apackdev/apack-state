@@ -2679,12 +2679,12 @@ const reported = (w: Working, id: number, event: AnyEvent, type: string): void =
   w.back.push({ ref: hold.ref, item: { kind: 'event', event, type, inside: true, hold: id } })
 }
 
-const released = (w: Working, id: number, failed: WorkFailure | undefined): void => {
+const released = (w: Working, id: number, failed: WorkFailure | undefined, unconfirmed = false): void => {
   const hold = get(w.s.holds, id)
   if (hold === undefined || hold.status !== 'releasing') return
   w.s.holds = drop(w.s.holds, id)
   w.s.busy--
-  if (failed !== undefined)
+  if (failed !== undefined && !unconfirmed)
     defect(w, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`, { ref: hold.ref })
   crossOff(w, hold.line, hold.owner)
 }
@@ -3695,7 +3695,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
   expired: { timer: count },
   acquired: { hold: count, retire: (value) => value === undefined || value === true },
   reported: { hold: count },
-  released: { hold: count },
+  released: { hold: count, unconfirmed: (value) => value === undefined || value === true },
 })
 
 const ENVELOPE_RULES = new Map(Object.entries(SAYS).map(([kind, fields]) => [kind, Object.entries(fields)]))
@@ -3970,7 +3970,7 @@ const advance = (
       reported(w, input.hold, input.event, must(eventType))
       break
     case 'released':
-      released(w, input.hold, input.outcome.ok ? undefined : input.outcome.failure)
+      released(w, input.hold, input.outcome.ok ? undefined : input.outcome.failure, input.unconfirmed)
       break
   }
   // What was said is handled, then what the data now asks for is begun, until both are quiet. Only then is what
