@@ -88,8 +88,8 @@ the current contract.
 
 - Use `AskEnded<Q>` for the outcome of an ask. This replaces the duplicate `Ended<Q>` alias.
 - Declare a keyed child in the parent shape as `starts: { card: Each<typeof card> }`. In Vue,
-  call `child('card', id)`. Omit the key for a singleton. Remove the old third argument from
-  component and generator fixtures. Without declared starts the handle carries no specific child type.
+  call `child('card', id)` or `child('detail')` for a singleton. The parent declaration supplies the child
+  type in place of the old third argument. Without declared starts the handle carries no specific child type.
   [Board.vue](../type-tests/vue-templates/Board.vue) and [its shape](../type-tests/vue-templates/board.mts)
   show both sides.
 - Replace `effect` and `onExit` with a named hold and `stateIn<N>({ peers })` with

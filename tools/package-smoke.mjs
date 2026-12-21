@@ -266,7 +266,7 @@ for (const [runtime, author, binding, local] of [[first, second, secondBinding, 
 const VUE_TYPES = `
 import { vueBinding } from '@apackdev/state/vue'
 import { useRouteSync, type RouteSyncBound, type RouteSyncRouter, type RouteSyncSpec } from '@apackdev/state/vue-router'
-import { state } from '@apackdev/state'
+import { state, type Each } from '@apackdev/state'
 const counter = state<{ data: { n: number } }, { type: 'ADD' } | { type: 'SET'; n: number }>()({
   data: { n: 0 },
   on: {
@@ -274,8 +274,30 @@ const counter = state<{ data: { n: number } }, { type: 'ADD' } | { type: 'SET'; 
     SET: (event) => ({ data: { n: event.n } }),
   },
 })
-export const binding = vueBinding<{ counter: typeof counter }>()
+const card = state<{ data: { label: string } }, { type: 'PING' }>()({ data: { label: '' }, on: { PING() {} } })
+const board = state<{
+  data: { items: Record<string, string> }
+  starts: { detail: typeof counter; card: Each<typeof card> }
+}, { type: 'OPEN' }>()({
+  data: { items: {} },
+  starts: (start) => ({
+    detail: start({ state: counter }),
+    card: start({ state: card, each: 'items' }),
+  }),
+})
+export const binding = vueBinding<{ counter: typeof counter; board: typeof board }>()
 export const { provide, useState } = binding
+// Generated facades infer the child from the parent, even across a package boundary.
+const parent = useState('board')
+const detail = useState(() => parent.child('detail'))
+const item = useState(() => parent.child('card', 'k1'))
+detail.send({ type: 'ADD' })
+item.send({ type: 'PING' })
+export const label = (): string | undefined => item.state.value?.data.label
+// @ts-expect-error a keyed child needs its key
+parent.child('card')
+// @ts-expect-error a sibling's event is not a card event
+item.send({ type: 'ADD' })
 export const read = (): number => useState('counter').state.value.data.n
 // @ts-expect-error a name the window does not run
 export const none = () => useState('nobody')
