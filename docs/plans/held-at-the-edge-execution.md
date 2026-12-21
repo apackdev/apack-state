@@ -1230,10 +1230,10 @@ A transition that needs another unrelated user event to make progress fails when
 operations have settled and publication can proceed.
 
 Assert one owner per obtained handle, at most one invocation and terminal accounting per operation,
-no use outside the requested target, no unsafe release or replacement, no post-abandonment launch
-and eventual release when users leave and adapters settle. Check safety separately when they never
-settle. Measure live records under churn. Rows 21 and 22 add the concrete borrower and deadline
-comparisons to the model.
+no use outside the requested target and no unsafe release or replacement. After abandonment only
+owed cleanup may start. Require eventual release when users leave and adapters settle. Check safety
+separately when they never settle. Measure live records under churn. Rows 21 and 22 add the concrete
+borrower and deadline comparisons to the model.
 
 ## 20. Reconcile held resources
 
@@ -1310,8 +1310,9 @@ Use the grant decisions from row 20. A borrow introduces no durable input or out
   and repository. Carry the UI selection through both forwarding hops. Use disposable repositories.
   Check invalidation before reports, refresh on check failure or absent watcher, actual write target
   and optimistic edits across A → B → A. Cancel before dispatch and during a real one-argument
-  `stageFiles`. Join watcher checks and verify unsubscribe before repository handoff. Exercise
-  close-to-unblock separately on a controlled adapter. No handle in data, answers, rows or logs.
+  `stageFiles`. Join watcher checks and confirm every unsubscribe before repository handoff, including
+  a failure after a prior watch error removed the subscription. Exercise close-to-unblock separately
+  on a controlled adapter. No handle in data, answers, rows or logs.
 
 | Claim | Failing cases and controls | Evidence |
 |---|---|---|

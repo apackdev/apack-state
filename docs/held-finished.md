@@ -26,7 +26,7 @@ does not change the meaning of a successful drain.
 
 | Declaration | On entry | While entered |
 |---|---|---|
-| `hold((data, scope) => cleanup)` | Run once | Keep until exit, await cleanup on release |
+| `hold((data, scope) => cleanup)` | Schedule once. Skip if the state exits before invocation. | Keep until exit, await cleanup on release |
 | Full hold without `from`, or with `from: []` | Evaluate optional `args` once | Keep until exit |
 | Full hold with `from` and `args` | Acquire with captured input | Changed arguments retire the instance and request a fresh one |
 | The same with `update` | Acquire with captured input | Changed arguments reconfigure the same resource |
@@ -45,7 +45,7 @@ holds: hold => ({
   repository: hold({
     from: ['selection'],
     args: data => data.selection,
-    acquire: (selection, { signal }) => openSession(selection, signal),
+    acquire: (selection, scope) => openSession(selection, scope),
     release: session => session.close(),
   }),
 })
@@ -251,9 +251,9 @@ can schedule it.
    must still return the handle. No waiter wakes on the scheduler's raw success.
 2. Install the final availability and revocations of **one published step** before any external
    callback, including logs, `watch.leaves`, subscribers, abort listeners and work launches. Any of
-   them could call a retained `use`. Preserve execution order for the effects
-   themselves. Stage no facts from a later step. A batch with an early launch and a later replacement
-   must already deny the departing target. Recheck after reentrant calls and before granting a waiter.
+   them could call a retained `use`. Keep effects in order. Stage no facts from a later step. An
+   early launch and a later replacement in the same step must already deny the departing target.
+   Recheck after reentrant calls and before granting a waiter.
 3. The [Calls port](../host/index.ts) can delay invocation and landing independently. Use the same
    hold lane in [simulation](../sim/index.ts) for acquire, update and release. Count operations
    individually and apply the rules below even to a synchronous adapter.
@@ -298,10 +298,11 @@ actually return or throw? Has the scheduler acknowledged that result? A single f
 
 For a direct fallback release the host itself acknowledges the actual result. Initiate a release
 only with published authority or when taking responsibility on closure. Expiry can transfer an
-already authorized release to a continuation. Keep a single
-owner through that transfer. In particular, if a port starts an async acquire, throws and later calls
-`landed`, the throw cannot masquerade as a clean acquire failure. No grants, no overlapping acquisition,
-one release if it succeeds, one observation of any rejection and no second payment of the obligation.
+already authorized release to a continuation. Keep a single owner through that transfer.
+
+If a port starts an async acquire, throws and later calls `landed`, the throw cannot masquerade
+as a clean acquire failure. No grants, no overlapping acquisition, one release if it succeeds,
+one observation of any rejection and no second payment of the obligation.
 
 This changes the internal scheduler contract for resource jobs. Update the simulator and explorer
 together. Keep [plain-value checks](../host/handover.ts) for work separate. Retain tests for inherited
@@ -575,7 +576,8 @@ Treat events as hints. Never use modification time as a sequence number.
   request. A check joins a read issued to cover it or a later request. Settle its callers on success,
   failure, supersession or close. Do not let a superseded read decide a badge or rearm the watcher.
   Keep sequencing out of `watched` so a stat cannot trigger its own update.
-- Inject a late `CHECK` result sampled at 1 after `CHECK_ALL` applied 2 on the **same inode**.
+- Establish a baseline signature first. The initial stat is silent. Inject a late `CHECK` result
+  sampled at 1 after `CHECK_ALL` applied 2 on the **same inode**.
   The only notification is 2. Checking unchanged data again is quiet. Test the acceptance rule with
   inverted deliveries even when the adapter serializes reads. Also test a lower timestamp for a real
   new change, a late failure and coalesced checks under load.
@@ -592,12 +594,19 @@ watcher retains it and can still use it during a check. The change callback call
 for that watcher's lifetime.
 
 Give one owner a selection-scoped `RepositorySession` that owns the repository and its watcher.
-Use the same repository for staging, invalidation and refresh. The parent asks this owner to
-check, the commit machine asks it to stage, and both pass only data. Preserve check-before-refresh
+Pass the whole acquire scope to `openSession`. Use `signal` for setup, `retiring` to stop admission
+and `report` to notify after invalidation. Use the same repository for staging, invalidation and
+refresh. The parent asks this owner to check. The commit machine asks it to stage. Both pass
+only data. Preserve check-before-refresh
 on success and failure and the refresh fallback without a watcher. On teardown deny new commands,
 disable reports, stop and join watcher checks, verify unsubscribe, then close the repository.
-Unwind partial setup in reverse order. A watcher that logs an unsubscribe failure and resolves
-has not confirmed teardown. Expose that failure to the owner and block exclusive handoff.
+Unwind partial setup in reverse order.
+
+Track every unsubscribe through settlement, including one started by an earlier watch error. The
+pinned Git watcher can remove a subscription and swallow that unsubscribe's rejection before
+`stopWatching()`. Joining the final stop alone cannot prove closure. Require the adapter to account
+for those subscriptions and surface failures. If the underlying watcher cannot supply that evidence,
+report unconfirmed teardown and block exclusive handoff.
 
 Today the UI in `../fe/features/commit/state.ts` sends paths and refreshes status on completion.
 Add the selection id at the UI action. Keep it through both forwarding hops and use it for
@@ -623,9 +632,11 @@ write already dispatched or authorize refreshing the new selection with the old 
 
 Use disposable repositories and record which one received each write. Switch before dispatch, while
 waiting to borrow, inside the session queue and after dispatch. Overtake B's acquire with C and
-return to the same path. Delay a check through teardown and inject an unsubscribe failure. Separately
-use an instrumented resource with a read that only closing can unblock. Cancel one of two borrowers
-and then retire the instance. Verify that only retirement disrupts the second user.
+return to the same path. Delay a check through teardown and inject an unsubscribe failure both
+before and during shutdown.
+
+Separately use an instrumented resource with a read that only closing can unblock. Cancel one of
+two borrowers and then retire the instance. Verify that only retirement disrupts the second user.
 
 ## Evidence for migration
 
