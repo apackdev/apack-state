@@ -728,7 +728,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   A clean failure waits for structurally different valid arguments. Invalid selections do not enable
   a retry. Uncertain setup or teardown blocks that slot until exit.
   If an adapter cannot unwind partial setup, throw with `code: 'HOLD_RELEASE_UNCONFIRMED'`.
-- **Reports are internal events.** The `report` passed to `acquire` lasts until generation retirement.
+  The host preserves a cleanup failure until publication and reports it if the landing is lost.
+- **Reports are internal events.** The `report` passed to `acquire` lasts until failure or retirement.
+  Only the adapter's callback can submit a live report. A delayed receipt does not extend its lifetime.
   An update can report only while running. Delivery checks ownership again after postponement.
   A report from a successful update can still be handled for that applied revision. A callback or report
   feeding its own selection, directly or through other holds, revokes availability and reports one defect.
@@ -836,8 +838,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   A bad acknowledgement after release starts leaves handoff unconfirmed even on adapter success.
   The host diagnoses the port fault once. A separate adapter failure is still reported.
   Close takes responsibility for pending calls and any late handle without another kernel step.
-  The low-level host input rejects synthetic `acquired`, `updated` and `released` messages. Replay them against
-  the kernel directly. See [the lifecycle model](plans/row-20-lifecycle.md) for the bounds checked.
+  The low-level host input rejects synthetic `reported`, `acquired`, `updated` and `released` messages.
+  Replay them against the kernel directly. See [the lifecycle model](plans/row-20-lifecycle.md) for the bounds checked.
   Table builders run before this handover. A computed destination (`get at()`) is executable too. It
   runs once after the handler scope closes and the change data has been captured. A getter on `data`
   or inside it is refused without being called. With a literal destination the kernel can skip draft

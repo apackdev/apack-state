@@ -249,8 +249,15 @@ a release failure, including during replacement. If the state is active and wait
 also deliver that failure to its `failed` handler. Preserve the cause and phase. A resource adapter must
 unwind partial setup before reporting a clean acquisition failure. If its unwind fails, treat ownership
 as uncertain. The design requires an explicit way for an adapter to indicate this case. Use a reserved
-failure code `HOLD_RELEASE_UNCONFIRMED` on the thrown error, preserved by work failure normalization.
-The host itself classifies protocol errors and timeouts independently of adapter errors.
+failure code `HOLD_RELEASE_UNCONFIRMED` on the thrown error. On a plain rejection object, use an own
+data property. The host preserves it even if other details cannot be copied. A cycle of callable
+thenables during acquisition also leaves setup uncertain. An object that removes its `then` before
+resolving to itself is a valid handle.
+
+Keep a diagnostic for a failed release or uncertain cleanup until that landing publishes its
+handler or defect. If publication fails, the host reports the failure once, even on a late landing
+after close. A separate scheduler fault cannot pay this obligation. A call to `settled()` from
+that diagnostic must wait for any release the landing still owes.
 
 Require an explicit, matching success for release before replacement. A malformed update cannot
 confer readiness. An unconfirmed release blocks automatic replacement. Validate raw kernel inputs
@@ -279,7 +286,10 @@ can schedule it.
 3. The [Calls port](../host/index.ts) can delay invocation and landing independently. Use the same
    hold lane in [simulation](../sim/index.ts) for acquire, update and release. Count operations
    individually and apply the rules below even to a synchronous adapter.
-4. An acquire's `report` is tied to the generation, including while acquiring. An update's `report` is
+4. An acquire's `report` is tied to the generation, including while acquiring. A failed acquisition
+   loses it before error capture, even when acknowledgement is delayed. The live host accepts
+   reports only through the adapter's callback. Recorded reports can still replay in the kernel.
+   An update's `report` is
    additionally tied to its operation and target. Accept new update reports only during that call.
    Recheck authority when receiving **and delivering** an event, including postponed events. A queued
    update report may outlive successful completion while its revision is still applied. Cancellation,
@@ -300,6 +310,8 @@ actually return or throw? Has the scheduler acknowledged that result? A single f
   deadline at entry, even on a reentrant call. A queued acquire or update that became obsolete is
   skipped. A repeated job cannot invoke again. Close the logical operation once, with a matching
   acknowledgement, a skip or an explicit failure. Ignore duplicate or stale completions.
+  Detach the job and acknowledgement from the operation at completion so a scheduler retaining
+  either callback cannot keep a handle, listener or host alive through it.
 - Observe the actual return, synchronous throw or asynchronous settlement in the host, starting at
   invocation. Assimilate a thenable once and attach rejection handling immediately. Retain any handle
   as soon as it arrives, including `undefined`. Never send a handle through another promise chain.

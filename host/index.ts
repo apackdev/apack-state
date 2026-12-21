@@ -32,6 +32,7 @@ import type { Adapter } from '../contract/ownership.ts'
 import { adopt, inspectThenable, workEntry, type WorkReturn } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { mirrors, suspendMirrors } from '../contract/mirrors.ts'
+import { uncertain } from '../contract/selection.ts'
 import { resourceCall, type ResourceCall, type ResourceKind, type Simulation } from './resource.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
 
@@ -279,7 +280,7 @@ export interface Host {
       readonly run?: number
     },
   ) => Asking
-  /** Hands the kernel an input. Only a scheduled operation can complete a resource call on a live host. */
+  /** Hands the kernel an input. Only the host's resource callbacks can report or complete their calls. */
   readonly input: (input: Body) => void
   /** What a reader sees: the configuration of the last step that left. */
   readonly read: (ref: string) => Value | undefined
@@ -307,7 +308,8 @@ export interface Host {
   readonly faults: readonly unknown[]
 }
 
-type Control<T extends object = object> = { parent: T; adapter?: Adapter }
+type ResourceError = { code?: PropertyDescriptor | undefined }
+type Control<T extends object = object> = { parent: T; adapter?: Adapter; readonly resource?: ResourceError }
 
 const prototypeOf = (value: object, adapter?: Adapter): unknown => {
   const header = adapter?.header?.(value)
@@ -339,10 +341,15 @@ const makePlainContainer = (value: object, adapter?: Adapter): object | undefine
 const clonePlainAcyclic = (
   value: unknown,
   control: Control,
+  resource?: ResourceError,
 ): { readonly ok: true; readonly value: unknown } | { readonly ok: false } => {
-  if (value === control.parent || typeof value === 'function') return { ok: false }
-  if (typeof value !== 'object' || value === null) return { ok: true, value }
+  if (value === control.parent) return { ok: false }
+  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return { ok: true, value }
   try {
+    // A non-plain cause can stop the walk before it reaches code. Save the own
+    // descriptor once, without calling a getter, even if the root cannot be cloned.
+    if (resource) resource.code = Object.getOwnPropertyDescriptor(value, 'code')
+    if (typeof value === 'function') return { ok: false }
     const rootClone = makePlainContainer(value, control.adapter)
     if (rootClone === undefined) return { ok: false }
     const seen = new Map<object, object>([[value, rootClone]])
@@ -367,7 +374,12 @@ const clonePlainAcyclic = (
       }
       const key = top.keys[top.next++] as PropertyKey
       const partial = control.adapter?.header?.(top.value)?.partial
-      const held = partial?.has(key) ? partial.get(key) : Object.getOwnPropertyDescriptor(top.value, key)
+      const held =
+        resource && top.value === value && key === 'code'
+          ? resource.code
+          : partial?.has(key)
+            ? partial.get(key)
+            : Object.getOwnPropertyDescriptor(top.value, key)
       if (held === undefined) continue
       if (!('value' in held)) return { ok: false }
       const inner: unknown = held.value
@@ -398,6 +410,8 @@ const clonePlainAcyclic = (
         configurable: true,
       })
     }
+    // A proxy may have omitted the observed property from its list of keys.
+    if (resource?.code && !Object.hasOwn(rootClone, 'code')) return { ok: false }
     return { ok: true, value: rootClone }
   } catch {
     return { ok: false }
@@ -579,10 +593,13 @@ const normaliseThrown = (
       seen.delete(thrown)
     }
   }
-  const cloned = clonePlainAcyclic(thrown, control)
+  const resource = depth === 0 ? control.resource : undefined
+  const cloned = clonePlainAcyclic(thrown, control, resource)
   if (cloned.ok) return { plain: cloned.value, message: safeText(cloned.value) }
   const message = safeText(thrown)
-  return { plain: { name: 'Thrown', message }, message }
+  const code: unknown = resource?.code?.value
+  const plain = { name: 'Thrown', message, ...(code === 'HOLD_RELEASE_UNCONFIRMED' && { code }) }
+  return { plain, message }
 }
 
 const failed = (error: unknown, control: Control): { ok: false; failure: WorkFailure } => {
@@ -590,7 +607,8 @@ const failed = (error: unknown, control: Control): { ok: false; failure: WorkFai
   return { ok: false, failure: { kind: 'failed', message, error: plain } }
 }
 
-const resourceFailure = (result: Extract<Landed, { ok: false }>) => failed(result.error, { parent: result })
+const resourceFailure = (result: Extract<Landed, { ok: false }>) =>
+  failed(result.error, { parent: result, resource: {} })
 
 // A port sees only the job's public return. The built-in scheduler can also
 // use a door's observation. Raw work and resource jobs have none.
@@ -747,6 +765,9 @@ export const host = outsideHandler((ports: Ports): Host => {
   const live = new Set<number>()
   const holdings = new Map<number, Holding>()
   const availability = new Map<number, Availability>()
+  // A failed release or uncertain teardown is a physical fact. Hold only
+  // its diagnostic until the gate publishes the kernel's handling of it.
+  const resourceFailures = new Map<number, string>()
   const timers = new Map<number, () => void>()
   const views = new Map<number, () => void>()
   const subscribers = new Set<(refs: readonly string[]) => void>()
@@ -774,6 +795,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     readonly progress?: number
     readonly discarded: readonly number[] | undefined
     readonly unhandled: number | undefined
+    readonly resource?: number | undefined
   }
   const awaited = new Map<Body, SendWaiter>()
   /** What is told whether a start was taken, by the input, until the step that takes it. */
@@ -1073,11 +1095,29 @@ export const host = outsideHandler((ports: Ports): Host => {
     first?.(gaveUp)
   }
 
-  /** Something outside has landed: it is one thing fewer to wait for, whatever is done with it. */
+  /** Keep this obligation through callbacks that can reenter settled before the next release starts. */
   const land = (then: () => void): void => {
-    landing -= 1
-    then()
-    rest()
+    try {
+      then()
+    } finally {
+      landing -= 1
+      rest()
+    }
+  }
+
+  const finishFailure = (id: number, outputs?: readonly Output[]): void => {
+    const message = resourceFailures.get(id)
+    if (message === undefined) return
+    resourceFailures.delete(id)
+    // The failed handler or the kernel's own defect accounted for it. A
+    // suppressed callback, dropped commit or late result needs a fallback.
+    if (!outputs?.some((out) => out.kind === 'defect' || out.kind === 'log'))
+      safe('defect', () => outside.defect?.({ message }))
+  }
+
+  const rememberFailure = (id: number, message: string): void => {
+    resourceFailures.set(id, message)
+    if (closed !== undefined) finishFailure(id)
   }
 
   // A faulty instruction cannot create a release(undefined) or an apparent
@@ -1114,15 +1154,8 @@ export const host = outsideHandler((ports: Ports): Host => {
           holdings.delete(hold)
           delete holding.handle
           delete holding.operation
-          if (closed !== undefined) {
-            if (!actual.ok)
-              safe('defect', () =>
-                outside.defect?.({
-                  message: `releasing hold ${hold} after close failed: ${actual.failure.message}`,
-                }),
-              )
-            return
-          }
+          if (!actual.ok) rememberFailure(hold, `releasing hold ${hold} failed: ${actual.failure.message}`)
+          if (closed !== undefined) return
           reserve(() => {
             const unconfirmed = !confirmed()
             return {
@@ -1270,6 +1303,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     landedWork.clear()
     for (const { report } of cleanups.values()) report()
     cleanups.clear()
+    for (const id of resourceFailures.keys()) finishFailure(id)
     discarded.clear()
     progress.clear()
     pendingAborts.clear()
@@ -1658,17 +1692,23 @@ export const host = outsideHandler((ports: Ports): Host => {
             abort(controller)
             abort(holding.retiring)
           },
-          resourceFailure,
+          (result) => {
+            // A rejected acquisition has no generation from which to report.
+            // Revoke before even a getter on the thrown value can call out.
+            if (kind === 'acquire') live.delete(hold)
+            const failure = resourceFailure(result)
+            if (kind === 'acquire') abort(holding.retiring)
+            return failure
+          },
           (actual, confirmed, skipped) =>
             land(() => {
               delete holding.operation
               signals.delete(id)
               if (kind === 'update') live.delete(id)
               else if (actual.ok) holding.handle = { value: actual.value }
-              else {
-                live.delete(hold)
-                holdings.delete(hold)
-              }
+              else holdings.delete(hold)
+              if (!actual.ok && uncertain(actual.failure))
+                rememberFailure(id, `${kind} of hold ${hold} could not confirm cleanup: ${actual.failure.message}`)
               if (closed !== undefined) return giveBack(hold, holding)
               reserve(() => {
                 const retire = !confirmed()
@@ -1890,6 +1930,7 @@ export const host = outsideHandler((ports: Ports): Host => {
             act(one, step?.number ?? 0)
           }
           if (pending !== undefined) cleanups.delete(pending)
+          if (leftStep?.resource !== undefined) finishFailure(leftStep.resource, output.outputs)
           if (leftStep?.discarded) {
             for (const id of leftStep.discarded) {
               if (discarded.has(id)) discarded.set(id, 'published')
@@ -2248,7 +2289,15 @@ export const host = outsideHandler((ports: Ports): Host => {
       const started = changed?.kind === 'publish' && changed.changed.includes(input.ref)
       safe('taken', () => taken(started))
     }
+    let resource: number | undefined
+    if (resourceFailures.size && (input.kind === 'released' || input.kind === 'acquired' || input.kind === 'updated')) {
+      // Bind only the failure already present for this landing. Publishing a
+      // successful acquire can itself start a release with the same number.
+      const id = input.kind === 'updated' ? input.operation : input.hold
+      if (resourceFailures.has(id)) resource = id
+    }
     if (stepped.config === config && stepped.outputs.length === 0) {
+      if (resource !== undefined) finishFailure(resource)
       watch.after?.()
       return released(waiter)
     }
@@ -2271,7 +2320,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (outstanding) outstanding.remaining++
       else progress.set(input.work, { remaining: 1 })
       leaving.push({ through, waiter, progress: input.work, discarded: stepped.discarded, unhandled })
-    } else leaving.push({ through, waiter, discarded: stepped.discarded, unhandled })
+    } else leaving.push({ through, waiter, discarded: stepped.discarded, unhandled, resource })
     into({
       kind: 'committed',
       commit,
@@ -2490,6 +2539,10 @@ export const host = outsideHandler((ports: Ports): Host => {
       const nested = admissions.length !== 0
       namedInput(raw, () => {
         const input = envelope(kernel, raw, safeReason)
+        if (input.kind === 'reported') {
+          safe('defect', () => outside.defect?.({ message: `only the adapter can report for hold ${input.hold}` }))
+          return undefined
+        }
         if (input.kind === 'acquired' || input.kind === 'updated' || input.kind === 'released') {
           safe('defect', () =>
             outside.defect?.({

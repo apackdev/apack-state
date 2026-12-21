@@ -767,7 +767,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.operation-owner',
-    says: 'Each acquire, update and release invokes its adapter at most once and pays its debt once. Exit revokes queued acquisition, including a short hold. The host observes actual settlement independently of port acknowledgement and retains responsibility for late handles even after a port fault.',
+    says: 'Each acquire, update and release invokes its adapter at most once and pays its debt once. Exit revokes queued acquisition, including a short hold. The host observes actual settlement independently of port acknowledgement and retains responsibility for late handles even after a port fault. A failed release or uncertain cleanup is reported even if its landing cannot publish.',
     from: 'held-at-the-edge RFC §6.4, docs/held-finished.md, Who can start and finish a call',
     needs: PROTOCOL,
   },
@@ -791,7 +791,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.reports-while-held',
-    says: 'A generation reports from acquisition until retirement. An update reports only during that operation. A postponed update report remains valid only while its revision is current. Each is handled as an event the state raised, and is judged when its turn comes: one reported after the state was left takes no step, and one that was kept is dropped if the state has been left by the time it is handled.',
+    says: 'Only the live adapter may report. Its generation reports from acquisition until failure or retirement. An update reports only during that operation. A postponed update report remains valid only while its revision is current. Each is handled as an event the state raised, and is judged when its turn comes: one reported after the state was left takes no step, and one that was kept is dropped if the state has been left by the time it is handled.',
     from: 'docs/design.md, What the contract has so far',
     needs: BEHAVIOUR,
   },

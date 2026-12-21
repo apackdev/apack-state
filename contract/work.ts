@@ -77,7 +77,12 @@ export const adopt = outsideHandler(
         if (next.kind === 'value') return onFulfilled(next.value)
         // A task can remove its then method and resolve to its own handle.
         // Only another callable link can close a cycle.
-        if (seen.has(next.target)) return onRejected(new TypeError('Chaining cycle detected'))
+        if (seen.has(next.target)) {
+          // The observer detected a broken resolution chain. No adapter
+          // rejected the operation or confirmed it had unwound its setup.
+          const cycle = new TypeError('Chaining cycle detected')
+          return onRejected(inspectionFailure ? inspectionFailure(cycle) : cycle)
+        }
         seen.add(next.target)
         if (later) later(() => adopt(next.target, next.fn, onFulfilled, onRejected, seen, later, inspectionFailure))
         else if (calling) pending = next

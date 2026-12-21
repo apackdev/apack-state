@@ -27,6 +27,18 @@ export function simulateResource(job: () => unknown): Simulation | undefined {
   return simulations.get(job)
 }
 
+// A scheduler may retain both callbacks indefinitely. Give them a separate
+// scope so disarming them releases the entire operation, including its host.
+function scheduled(invoke: (() => unknown) | undefined, accept: ((packet: Landed) => void) | undefined) {
+  const job = () => invoke?.()
+  const landed = (packet: Landed) => accept?.(packet)
+  const detach = () => {
+    invoke = undefined
+    accept = undefined
+  }
+  return { job, landed, detach }
+}
+
 export function resourceCall(
   kind: ResourceKind,
   hold: number,
@@ -48,11 +60,12 @@ export function resourceCall(
   let ended = false
   let broken = false
   let direct = false
+  let detach: (() => void) | undefined
 
   function complete(confirm?: () => boolean) {
     if (ended || !actual || (!confirm && !takeover)) return
     ended = true
-    // A scheduler can retain either callback long after the operation.
+    detach?.()
     const value = actual
     const done = finish!
     actual = undefined
@@ -163,9 +176,15 @@ export function resourceCall(
   const start = outsideHandler(() => {
     if (closed()) return takeOver()
     if (dispatch) {
-      simulations.set(job, simulation)
+      const callbacks = scheduled(job, landed)
+      const task = outsideHandler(callbacks.job)
+      detach = () => {
+        simulations.delete(task)
+        callbacks.detach()
+      }
+      simulations.set(task, simulation)
       try {
-        dispatch(kind, hold, job, landed)
+        dispatch(kind, hold, task, outsideHandler(callbacks.landed))
       } catch (error) {
         fail(error, true)
       }
