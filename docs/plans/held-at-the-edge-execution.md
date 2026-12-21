@@ -1187,8 +1187,11 @@ and [the revised design](../held-finished.md) replace the proposal of row 11. Th
 `c36e2b1b` after PRs 291, 293 and 294, with apack callers at `1b6afd4107`. Merging this row approves
 the contract for implementation. It adds no runtime feature, claim mark or completed exemplar.
 
-- Reuse `from` and preserve entry-only holds. Resolve changes at the end of the step.
-- Bind a scoped borrow to a target. Queue only for that target. Reject stale work and circular waits.
+- Reuse `from` and preserve entry-only selection. Finalize changed targets even on a handler budget halt.
+- Bind a scoped borrow when its effective input is selected. Queue only for that target. Reject stale
+  work and circular waits. No binding can keep an old configuration alive.
+- Separate permission to invoke, actual settlement and scheduler acknowledgement. Keep one owner of
+  cleanup when a port fails. Exit skips queued acquisitions, including short holds.
 - Retry a clean failure on a later distinct target. Uncertain teardown prevents automatic replacement.
 - Cancel one user's work separately from retirement of the handle. No fourth lifecycle callback.
 - Budget teardown once, starting with 10 seconds total and 1 second for borrowers inside it. Distinguish
@@ -1201,7 +1204,7 @@ run `npm run check -- --all`. Keep [the current contract](../design.md) separate
 ### Rules for rows 20–22
 
 Each row is one independently reviewed PR. Start with claims and failing cases. Write the small executable
-model before choosing internal records. Implement the reference and core independently. Record a mutant
+model below before choosing internal records. Implement the reference and core independently. Record a mutant
 killed by each new claim's case. Include type costs, public examples and measured hot paths. Run
 `npm run check -- --all` and the packed consumer checks at every implementation head. Keep existing
 release order, owner debt, step budgets, purity, history replay and durability cases green on both kernels.
@@ -1210,6 +1213,27 @@ Use controlled promises, the simulated scheduler and a manual clock. Only claim 
 Register the proposed claims below with cases in each suite's exported list or type project as required
 by [the ledger](../../tools/claims.mjs). Refresh the generated claims and current design as each guarantee
 becomes true. Each row supplies its own correctness tests.
+
+### Review the model first
+
+In PR 2, have the executable model independently reviewed **before** finalizing production storage
+or transitions. Model one decision per slot and separate physical ownership in the host. Include
+two slots, two borrowers and three revisions with returning arguments. Distinguish a generation from
+each of its operations. Keep this oracle independent of either kernel. Use the same model to judge
+both as each row becomes executable.
+
+Enumerate bounded schedules. Separate issue, input capture, invocation, mutation, actual settlement,
+acknowledgement, publication and grant. Include a handler halt, failed commit, rollback, loss,
+reentry, overlapping stops, restart and deadline expiry. Explore both orders of ties. Publish bounds,
+counts, exclusions and minimal counterexamples. Extend with seeded schedules and replay failures.
+A transition that needs another unrelated user event to make progress fails when all authorized
+operations have settled and publication can proceed.
+
+Assert one owner per obtained handle, at most one invocation and terminal accounting per operation,
+no use outside the requested target, no unsafe release or replacement, no post-abandonment launch
+and eventual release when users leave and adapters settle. Check safety separately when they never
+settle. Measure live records under churn. Rows 21 and 22 add the concrete borrower and deadline
+comparisons to the model.
 
 ## 20. Reconcile held resources
 
@@ -1221,22 +1245,41 @@ until row 22 supplies the bounded path. No borrow API yet.
   retirement signal. Add the update job and matching completion to the contract, host, runtime call
   scheduler, simulated ports and testing surface. Register options and scopes in the existing forms
   and graph tables. Verify dependencies and report edges. Add no new top-level form.
-- Capture selector arguments through the existing ownership operation. Preserve uncommitted withdrawal,
-  dirty dependencies across halts and stable identities on replay. Model generation and revision
-  separately. Derive the final operation after reconciliation. Publish readiness through the gate.
+- Restrict changing selectors to their named fields. Test an undeclared read through both the typed
+  and raw doors. Preserve full entry-only input and capture through the existing ownership operation.
+  Test rollback, same-step withdrawal and replay. Finalize affected holds after a budget halt with
+  no later user input. With budget two, select B, raise a call for B and raise again. Check the
+  published revision, stale A waiters in the model, withheld publication and a later return to A.
+  Leave ordinary load reconciliation alone.
+- Implement [invocation and receipt rules](../held-finished.md#who-can-start-and-finish-a-call) across
+  host, simulation and exploration. Test a throw before invocation, after invocation and after landing
+  for each operation. Include duplicate entry, early and repeated landing, a later promise resolution
+  or rejection, a thenable read once and a port that never calls back. Assert actual adapter counts.
+  A port throwing after starting async acquire must never lose a late handle. Update malformed
+  scheduler cases and `data.plain-values` to preserve the result the host actually observed. A valid
+  release control must also return its receipt. Separate simulated port faults from adapter failures.
+- Update the [queued short-hold test](../../checks/door/forms.test.mjs) and the
+  [full-hold model](../../models/work.ts). Exit before entry means zero invocations and zero cleanups.
+  After entry, abort and await cleanup for each success. Preserve entry order and permit a skipped
+  terminal landing without a handler.
 - Reconfigure in place or release before replacement. Distinguish skipped calls from started calls.
   Cover partial mutation, cleanup of a failed setup, unconfirmed release, missing handles and delayed
   reports. Preserve handle recovery in `data.plain-values` while requiring explicit success before
   granting access or replacing an instance. Cover the adapter error code `HOLD_RELEASE_UNCONFIRMED`.
-  Prove restoration after a started update.
+  Prove restoration after a started update and fresh acquisition once retirement begins. Check
+  feedback across delayed release and reacquisition and a later independent change. Distinguish
+  handler rollback from store abort for capture history.
 - Rewrite [open-files.ts](../../exemplars/open-files.ts) using the [watcher case](../held-finished.md#open-files).
   Compare current apack code to the exemplar. Exercise a real filesystem adapter as well as the model.
-  Include a same-path replacement during a watch gap and a write the watch missed.
+  Delay arming beyond `add()`, miss a write, then rearm after a same-path replacement. Order all
+  stat sources. Force `CHECK_ALL` to apply 2 before `CHECK` returns 1 on the same inode. Observe only
+  2, then silence on an unchanged check. Cover close, failure, a decreasing mtime and a bounded rescan.
 
 | Claim | Failing cases and controls | Evidence |
 |---|---|---|
 | `held.follows-fields` | Entry only, repeated equal arguments, invisible child edit, rolled-back change, halted step, invalid selector then recovery, self and cross-hold feedback | conformance, types, differential, exemplar |
 | `held.serial-updates` | Overtake before start and after mutation, A → B → A, exit during acquisition or update, late and postponed reports within and across generations | model, conformance, differential |
+| `held.operation-owner` | Entry twice, port throw in each phase, skipped short hold, late success and rejection, release claimed directly, no double invocation or accounting | model, differential, simulation |
 | `held.confirmed-handoff` | Withheld readiness, unknown commit, close, failed or malformed release then changed arguments, late acquire, real undefined versus missing handle | model, differential, real |
 
 **Cost gate.** Vary unrelated holds and selected input size separately. Count selector evaluations, captures,
@@ -1251,13 +1294,24 @@ Use the grant decisions from row 20. A borrow introduces no durable input or out
 - Extend `Shape.holds`, inferred shapes, typed builders, the work scope and package declarations.
   Keep full and short hold syntax for existing consumers. Verify all work positions, lexical depth and
   the absence of borrowing from step scopes. Require runtime and typed lookup to agree on shadowing.
-  Test the packed consumer on the supported compiler matrix.
-- Bind to the intended revision before dispatch. Reject a superseded or circular wait. Remove waiters at
-  work landing even while progress delays settlement. Preserve `answer.done-while-active`. Check
+  Test the packed consumer on the supported compiler matrix. Exercise listener registration and
+  removal with native types and with ES libraries alone. Test early abort, close rejection before
+  release joins, and work cancellation winning over simultaneous slot exit.
+- [Bind at input selection](../held-finished.md#binding-the-request). Start on A. Issue a call, select B
+  and restore A via a raise. A call with `args` sees B and cannot borrow A. A bare call for A still
+  can. Repeat without restoration, with an explicit selection mismatch, in a concurrency queue and
+  across a budget halt. Run equivalent raw and typed calls, including generated unboxing functions.
+  Check that a poll reusing live load arguments retains their binding. In each kernel count hold
+  selector evaluations and captures. Binding work must add none.
+- Reject a superseded or circular wait. Call `use` from a log hook during revocation. Remove waiters
+  at work landing even while progress delays settlement. Preserve `answer.done-while-active`. Check
   admission again after every wake and suspend any enclosing handler during host callbacks.
-- Add a [Git owner exemplar](../held-finished.md#git-operations) with plain asks from another state,
-  selection checks and a late result. Show which repository actually received the write. No handle in
-  an answer, data, configuration, row or log. Use disposable repositories for real adapter checks.
+- Add a [Git owner exemplar](../held-finished.md#git-operations) with one session owning both watcher
+  and repository. Carry the UI selection through both forwarding hops. Use disposable repositories.
+  Check invalidation before reports, refresh on check failure or absent watcher, actual write target
+  and optimistic edits across A → B → A. Cancel before dispatch and during a real one-argument
+  `stageFiles`. Join watcher checks and verify unsubscribe before repository handoff. Exercise
+  close-to-unblock separately on a controlled adapter. No handle in data, answers, rows or logs.
 
 | Claim | Failing cases and controls | Evidence |
 |---|---|---|
@@ -1266,7 +1320,8 @@ Use the grant decisions from row 20. A borrow introduces no durable input or out
 | `held.borrow-lifetime` | Callback returns, throws or rejects, two borrowers with one cancellation, retirement unblocks a read, delayed progress, same-slot and cross-slot circular waits in one work item | model, differential, real |
 
 **Cost gate.** Count store transactions with and without borrowing inside the same work. They must match.
-Grow the number of unrelated borrowers and verify that grant, completion and cancellation do not scan them.
+Vary visible holds and unrelated borrowers independently. No scan or copy per launch. Require expected
+constant-time ready grant and removal. Cancel through the affected work's own records only.
 Run forced-GC checks after success, rejection, cancellation, drain and close.
 
 ## 22. Bound teardown and verify migration readiness
@@ -1283,6 +1338,13 @@ reported abandonment. Do not count a timed-out cleanup as successful.
 - Exercise close and loss during each phase, including a result behind a watermark. Late resolutions
   and rejections cannot double-release, swallow a failure, recreate host debt or authorize a new owner.
   Verify a late valid handle still gets exactly one release.
+- Keep [work starting aborted](../../checks/runtime/work-invocation.test.mjs) before abandonment.
+  Delay first invocation until the deadline and after close. Work, writes, acquisition and update must
+  never start once revoked, even if the timer is late. Claim a queued release directly when safe and
+  never retry an invoked release. An overdue borrower cannot take down unrelated users of a live slot.
+- Exercise a per-session `closed` or `unconfirmed` acknowledgement from the adapter. Confirm that
+  no caller needs to parse diagnostics to decide on exclusive reuse. Compare structured drain results
+  if the adapter cannot make this decision safe. Include respawn, mid-boot shutdown and forced exit.
 - Extend the lifecycle model through deadlines. Enumerate small schedules and run seeded differential
   tests with delayed invocation, separate landing, publication, state exit, loss and late completion.
   Include ticks just before, at and after the deadline, with each legal ordering of completion and timeout.

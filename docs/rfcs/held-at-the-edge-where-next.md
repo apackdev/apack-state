@@ -529,7 +529,7 @@ nothing is held and nothing is said to be durable.
 | | What is kept | What the caller learns | The system | Still owed |
 |---|---|---|---|---|
 | A handler refuses or throws | That handler's changes are undone. The rest of the step stands | An ask ends as the refusal, or `failed`. A throw is a defect. A `send` resolves | Goes on | Nothing |
-| The step reaches its budget | What it did up to there. What was still queued is dropped | One defect, saying how many handlers ran. The step is `halted`. A `send` resolves. An ask still queued ends `failed` | Goes on | Reconciling may be unfinished, and a later step goes on with it |
+| The step reaches its budget | What it did up to there. What was still queued is dropped | One defect, saying how many handlers ran. The step is `halted`. A `send` resolves. An ask still queued ends `failed` | Goes on | Ordinary reconciliation may continue later. Under [§6.4](#64-what-is-held-finished) finalize hold targets for the data published now |
 | The commit ends `aborted` | Nothing of the step. The rows are the last step's | Its `send` rejects with `kind: 'aborted'`. Every open ask ends `unconfirmed` | Closed | The host starts teardown and aborts its work under section 6.4 |
 | The commit ends `unknown` | Not known. The commit is finished: it will not land later. Whether it landed has to be read from the rows | Its `send` rejects with `kind: 'unknown'`. Every open ask ends `unconfirmed` | Closed | The same |
 | The step committed, and the gate closed as a stop before it was durable | The rows, if the store kept them. Its outputs never leave | Its `send` resolves. Its asks end `unconfirmed` | Closed | The same |
@@ -1149,9 +1149,12 @@ exist using only plain data. The [detailed design](../held-finished.md) specifie
 [execution plan](../plans/held-at-the-edge-execution.md#19-resource-lifetimes) separates the design from
 three implementation rows. The following is the contract to build.
 
-**Declare what changes.** A short hold or a hold without `from` takes its input once on entry. A full hold
-can name the fields its `args` reads in `from`, as a load does. Re-evaluate only on a change to those fields.
-Capture the result by [section 5.8](#58-a-kernel-holds-only-what-it-made). Equal arguments keep the resource.
+**Declare what changes.** A short hold or a hold without dependencies takes input once on entry.
+A changing hold names its dependencies in `from`. Give `args` only those fields and diagnose undeclared
+reads. Re-evaluate only on relevant changes. Capture by [section 5.8](#58-a-kernel-holds-only-what-it-made).
+Equal arguments keep the resource. Finalize affected targets once per step, even when a handler budget
+halted it. Publish revocations and needed calls with that step. Never leave work waiting for unrelated
+input or allow an old grant against new data.
 
 - With `update(held, args, scope)`, reconcile the live resource in place. Keep at most one running operation
   and the latest requested arguments. Skip superseded calls before they start. Signal a superseded running
@@ -1161,26 +1164,37 @@ Capture the result by [section 5.8](#58-a-kernel-holds-only-what-it-made). Equal
   A failed update may have changed the resource. Stop granting access and retire it.
 - Publish lifecycle decisions through the durability gate. A successful acquire gives the host something to
   clean up immediately. Only publication of the accepting step makes the instance available to work.
+- Separate [invocation, settlement and acknowledgement](../held-finished.md#who-can-start-and-finish-a-call).
+  A scheduler that starts an acquire and then throws cannot lose its result. Keep ownership through
+  late completion, block unsafe replacement and release any obtained handle exactly once.
 
 **Borrow in work.** Use `await use(name, (held, { signal }) => …)`. The borrow ends when the callback
 returns, throws or settles. Its accounting stays in the host and costs no store steps. Step handlers cannot
 borrow. Work sees typed holds on its declaration path. Independently started states ask the resource owner
 for an operation. Neither a handle nor a borrow enters a snapshot, a log, a store row or a kernel configuration.
 
-Work is bound to the resource target it requested. Queue during acquisition, update or replacement
-only for that target. A failed selector cannot grant the previous resource. Reject a superseded request
-even if the same path comes back. Staging files in repository A must never stage them in B.
-Cancelling one borrower signals only its own operation. A separate retirement signal tells
-the adapter when to unblock **all** users of a departing instance. There is no separate `interrupt` callback.
+[Bind work](../held-finished.md#binding-the-request) when its effective input is selected. Bind a bare
+call at issue, a call with `args` after the handler's change when those arguments are captured, and
+an answer at preparation before its change. Preserve the binding through queues. Wait only for that
+target. Reject superseded work even if the path returns. A failed selector cannot expose the previous
+handle. If explicit input identifies a selection, validate it before the operation and on completion.
+
+Cancelling one borrower signals only that operation. Retirement signals the adapter to unblock all
+users of a departing instance. Both signals support abort listeners in an ES-only consumer. There is
+no separate `interrupt` callback.
 
 **Bound teardown.** Use one deadline across the operations a teardown waits for. Start with 10 seconds
 total and a 1-second borrower grace period inside it. A caller may shorten the deadline. Measure both
 defaults against pack unload before migrating. Durability remains separately accounted for. A timeout
-ends a wait and reports what was abandoned. It cannot prove an operation stopped. A late handle still has
-one owner responsible for releasing it. See [what a drain establishes](../held-finished.md#bounding-teardown).
+ends a wait and reports what was abandoned. Abandonment revokes any unstarted work, including writes.
+An exited hold skips even a queued short acquire. A timeout cannot prove an operation stopped.
+A late handle still has one owner responsible for releasing it. Require positive confirmation before
+exclusive reuse. See [what a drain establishes](../held-finished.md#bounding-teardown).
 
-**Evidence before apack moves.** Rearm an open file after replacement at the same path, and check for a
-write missed during rearming. Run Git operations through the owner across a repository switch.
+**Evidence before apack moves.** Order all file reads per path even within one watch revision. Rearm
+after replacement and check for a write missed during the gap. Make one selection-scoped owner hold
+the repository and its watcher. Carry the UI selection through forwarding, grant and completion.
+Keep the borrow until a dispatched Git write actually settles. Confirm watcher teardown before handoff.
 Exercise each case on both kernels under cancellation, rollback, delayed publication and shutdown. The
 [17 variables counted](#what-apack-holds-today) include flags and counters. Removing the need for the
 resource maps is the goal. Only three of those variables are maps of running things.

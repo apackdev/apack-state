@@ -31,11 +31,13 @@ does not change the meaning of a successful drain.
 | Full hold with `from` and `args` | Acquire with captured input | Changed arguments retire the instance and request a fresh one |
 | The same with `update` | Acquire with captured input | Changed arguments reconfigure the same resource |
 
-This replaces the draft's implicit re-evaluation and `reconcile: 'change' | 'never'`. Follow the existing
-[`from` convention](../contract/index.ts) of starts, loads and follows. Existing entry-only declarations
-keep their meaning. Require `args` with nonempty `from`, and nonempty `from` with `update`. Check the names
-against fields visible at the declaring depth. An invalid definition fails before any external call.
-As for today's holds, a valid `undefined` input is a value. There is no conditional absence convention.
+Follow the [`from` convention](../door/from.ts) for loads. An entry-only hold still sees all visible
+data once. For a changing hold, require `args` and give it exactly the named fields, typed as
+`Read<Pick<Data, From[number]>>`. Reject unknown dependencies at definition time. Require a nonempty
+`from` for `update`. In both kernels expose only the declared fields to the selector. Diagnose an
+undeclared data read even in a raw definition. Test typed rejection and a raw selector trying to read
+a sibling field. For widened arrays or union tuples expose only guaranteed names. Support spreading
+the projection. An explicit `undefined` input is a value. There is no conditional absence convention.
 
 ```ts
 // Inside the owner's definition
@@ -43,18 +45,21 @@ holds: hold => ({
   repository: hold({
     from: ['selection'],
     args: data => data.selection,
-    acquire: selection => openRepository(selection.path),
-    release: repository => repository.close(),
+    acquire: (selection, { signal }) => openSession(selection, signal),
+    release: session => session.close(),
   }),
 })
 ```
 
-The shape of this owner includes `holds: { repository: Repository }`. Its work can write
+The shape of this owner includes `holds: { repository: RepositorySession }`. Its work can write
 
 ```ts
 work: (input, { use }) =>
-  use('repository', (repository, { signal }) => repository.stageFiles(input.paths, { signal }))
+  use('repository', (session, { signal }) => session.stage(input.selection, input.paths, signal))
 ```
+
+The [session adapter](#git-operations) checks the intended selection and owns both Git and its watcher.
+Only the owner has to know how to stop them in order.
 
 Use a replacement for a different repository. Use an in-place update for the paths of one watcher.
 A live update must tolerate calls already using the resource. If it cannot, choose replacement.
@@ -69,7 +74,9 @@ The adapter owns coordination inside its handle. The runtime never holds a lock 
 - Short holds and unlisted full holds still require no extra shape annotations. A short hold is always
   private. Keep its cleanup inaccessible even through an untyped call. An unlisted full hold has no
   typed borrow name. A raw full hold can be borrowed by its declared name. Type erasure supplies no
-  runtime access control.
+  runtime access control. Preserve a short hold's privacy through [lowering](../door/forms.ts)
+  and the frozen declaration view. Copy its declaration metadata and a changing hold's `from`
+  list with the [definition machinery](../contract/definition.ts).
 - Refuse duplicate hold names along one lexical path, including a short or unlisted inner hold.
   Separate sibling paths may reuse a name. Use the depth that **declared the work**, including a
   parent's handler running with a child active. A machine started by `starts` has its own address and
@@ -86,23 +93,25 @@ The adapter owns coordination inside its handle. The runtime never holds a lock 
 
 ## What travels where
 
-Three identities answer three different questions.
+Four identities separate the decisions that can go stale.
 
 | Identity | Allocated by the kernel | Purpose |
 |---|---|---|
 | Slot | Once per declaration per state entry in a run | A restarted address cannot inherit a previous hold or its waiters. |
 | Target revision | Once per distinct **transition** of requested arguments, after same-step coalescing | A → B → A across steps gives three revisions. A request for the first A cannot follow the third. |
 | Generation | Once per attempt to acquire a physical instance | Late landings and reports belong to exactly one instance. An in-place update keeps the generation. |
+| Operation | Once per lifecycle call, including each update | Authorize one invocation and match its completion even when the generation stays the same. |
 
-Use a unique operation id for each individual lifecycle call. All ids come from rollback-safe kernel
-state. Slot, target, generation and operation are internal. Authors name a hold, never an id.
+All ids come from rollback-safe kernel state. Authors name a hold, never an id.
 
-**Kernel.** Keep declaration references, ownership and ordering, the current desired revision and captured
-arguments, the applied revision when known, the outstanding operation and any plain failure. Represent
-absence explicitly. A valid `undefined` differs from no input or a missing handle. Keep enough information
-to distinguish an entry that left from one awaiting a replacement. Use distinct alternatives for failures
-that permit retry and failures that block it. Keep an operation's id and arguments until its matching input.
-Keep only the latest target alongside that operation. Never queue a history of edits.
+**Kernel.** Give each slot one transition function in each kernel. Keep declaration references, ownership,
+ordering, desired revision and captured arguments, applied revision when known, outstanding operation
+and any plain failure. Represent absence explicitly. A valid `undefined` differs from no input or a
+missing handle. Distinguish an entry that left from one awaiting a replacement. Separate failures
+that permit retry from failures that block it. Keep an operation's id and arguments until its matching input.
+Keep at most one reliably applied argument snapshot, one outstanding operation and the latest target.
+The applied snapshot permits an equality check after a skipped update. A potentially partial invocation
+invalidates that knowledge. Never queue a history of edits.
 
 **Host.** Keep the actual handle, controllers, active callback records, waiters, timer cancellations and
 the right to finish each external call. Keep a separate indication of what the gate has published for
@@ -111,10 +120,9 @@ what to request next. Neither side infers the other's state from a promise settl
 
 **Boundary.** No handle, controller, waiter, cleanup closure or borrowed value goes into a snapshot, a
 store row, a log or an input to a kernel. Normalize failures as for work. The acquire outcome carries
-success or failure only. Never send the handle through the ordinary result copier. Keep the existing
-distinction in [the host](../host/index.ts) between an explicit result of `undefined` and a scheduler
-that lost the result. The former is released with `undefined`. The latter is a possible leak. Report it
-once, never lend it or call release with a fabricated value, and block automatic replacement.
+success or failure only. Never send the handle through the ordinary result copier. A real acquire
+returning `undefined` owes one `release(undefined)`. A missing result must never manufacture that obligation. The host's
+[observation of the adapter](#who-can-start-and-finish-a-call) determines which case occurred.
 
 ## Computing one decision per affected hold
 
@@ -122,23 +130,43 @@ once, never lend it or call release with a fabricated value, and block automatic
    Index `from` fields by declaration and depth. In core, use the same write index and persistent dirty
    set discipline as [ordinary reconciliation](../core/index.ts). Keep an independent scanning reference
    implementation so the differential suite can catch a missed dependency.
-2. On entry take entry-only arguments at the existing point. For a changing hold record the initial intent
-   and resolve it from the final visible data. After ordinary handlers, raises and reconciliation quiesce,
-   visit only affected slots, in deterministic declaration order. Compare declared field identities with
+2. Keep the [entry order](../conformance/path.ts) of entry-only acquisitions. Reserve the place
+   of a changing hold at entry and resolve its input from the final visible data. After handlers,
+   raises and reconciliation quiesce, visit affected slots in declaration order. Compare field identities with
    `Object.is`. A child-only edit cannot re-evaluate a parent's selector. Keep the last observed dependency
-   values even if evaluation failed. Carry unfinished dirty entries across a budget halt.
+   values even if evaluation failed. Apply the halt rule below.
 3. Run a relevant selector synchronously at its declaring depth. Capture once with the kernel's ordinary
    argument operation and [versioned history](plans/row-18/decisions.md). Use the existing structural
    equality on captured values, with the identity fast path. Retain neither a whole extra visible view
    per hold nor a second cache. Replay starts from the same configuration and execution input.
 4. Compare the final desired state with the operation already in flight. Derive at most one next
    lifecycle call per slot, plus the required publication or cancellation instructions. Restore all
-   tentative edits, dependencies, identity history and allocated ids on rollback. Withdraw an entry
-   created and left in the same step. Do not cancel a real operation for a change undone within the step.
+   tentative edits, dependencies, bindings and allocated ids on handler rollback. Preserve
+   [row 18 history](plans/row-18/decisions.md#execution-and-publication). A committed attempt keeps
+   successful captures even when a handler rolled back. A refused capture changes no history. Abort,
+   unknown outcome or loss discards the attempted successor. Withdraw a same-step entry and exit.
+   Do not cancel a real operation for a change undone within the step.
 5. Preserve debt for any live handle and operation through exit. Keep busy, idle and owner accounting
    consistent with existing work. A clean failure awaiting new arguments has no live resource to drain.
    Keep the innermost-first exit order, declaration order for aborting acquisitions and acquisition
    order for giving back live handles. A blocked borrower can delay completion of its own release.
+
+### When a step runs out of budget
+
+Finalize the hold decisions on **every step that can publish changed data**, including a step that
+ran out of handlers. Perform the same bounded pass over dirty holds before finishing the step.
+This pass runs selectors and records effects. It runs no additional handler. At publication invalidate
+old revisions, revoke their waiters and schedule the required operations as usual. The next lifecycle
+landing can make progress on its own. No borrow waits for an unrelated input to finish reconciliation.
+Do not change [the existing rule for loads](../core/index.ts) or bypass the separate system step limit.
+
+With a budget of two, let the first handler select B and raise `STAGE`. Let the second launch work
+for B and raise one more event. The step halts and publishes B. A pending grant for A must fail.
+B's work can use B when ready, even with no more user input. If a later step selects A, work for
+the first A stays stale. Withhold the halted step behind a watermark and check both publication and
+rollback. An unpublished selection leaves the published target intact.
+
+### Invalid selections and feedback
 
 A selector that throws, returns a thenable or supplies invalid data reports a defect once per changed
 dependency tuple. At entry remember a failed request so `use` can explain the failure. On re-evaluation
@@ -149,8 +177,10 @@ fresh revision after invalidation. A failed capture leaves history unchanged.
 
 Extend the existing circle check to causal lifecycle deliveries. A callback changing its own inputs
 directly or through another hold must not start an unbounded chain. Report the declaration and fields
-involved. Apply the same admission block as for invalid selection until a later independent input
-requests recovery. A halt or step limit must still admit teardown and late settlements.
+involved. Preserve the causal chain on the desired target through asynchronous operations and
+postponed reports. Test A's `acquired` changing B, then B releasing, reacquiring and changing A.
+An independent later input starts a new chain. Block grants as for invalid selection until recovery.
+A halt or step limit must still admit teardown and late settlements.
 
 ## Lifecycle protocol
 
@@ -166,10 +196,11 @@ landings before changing state, paying debt or running a handler.
 | Observation | Action |
 |---|---|
 | Enter with a valid target | Request one acquire. If the entry leaves before publication in the same step, withdraw it. |
-| Target becomes equal to the applied arguments before any update starts | Keep the instance. Publish the latest revision once the skipped operation is accounted for. |
-| Target changes during acquisition | With in-place updates, let a running acquire finish and apply only the latest adjustment. For replacement, abort the old attempt once. A late success must be released before starting the next instance. |
+| Target equals the applied arguments before any update starts | Keep a healthy instance once any skip is accounted for. Never revive a retiring instance or trust a partially applied update. |
+| A → B → A after retirement began | Finish releasing A even if release is still queued. Acquire a fresh A only after confirmed release. |
+| Target changes during acquisition | Skip a queued acquire. With in-place updates, let a running acquire finish and apply only the latest adjustment. For replacement, abort the old attempt once. A late success must be released before starting the next instance. |
 | Ready, changed arguments | With `update`, start an update. Otherwise retire, release and only after confirmed success acquire the latest target. |
-| An update is waiting to start | Replace the desired target. A superseded job acknowledges that it skipped without calling the adapter. |
+| An update is waiting to start | Replace the desired target. The host revokes entry and acknowledges the skip immediately, even if the scheduler never runs the job. |
 | An update is executing | Abort it once. Remember only the latest target. Wait for settlement. A started call may have changed the handle even if it rejected on abort. Restore the latest configuration, including A → B → A. |
 | An up-to-date acquire succeeds | Run `acquired` once for the new instance. Reconcile its effects before publishing readiness. Never invoke it for an obsolete instance being returned. |
 | Current update succeeds | Record the applied revision. Publish readiness if it is still wanted. An update never replaces the handle or re-runs `acquired`. |
@@ -179,9 +210,9 @@ landings before changing state, paying debt or running a handler.
 Changes during acquisition that keep the instance run `acquired` for that instance and reconcile its
 effects before the first update or grant. A failed obsolete acquire that obtained nothing can move
 straight to the latest target. A queued acquire skipped before invocation has nothing to return.
-Distinguish skipped from invoked operations explicitly in the landing. A skipped B in A → B → A can
-save a call. A B that ran might have partially applied. The next update must converge from that state.
-If the adapter cannot restore arbitrary partial changes, select replacement.
+The host records a skip as soon as it revokes entry. A late job cannot undo that skip.
+A skipped B in A → B → A can save a call. A B that ran might have partially applied. The next update
+must converge from that state. If the adapter cannot restore arbitrary partial changes, select replacement.
 
 ### Failure and recovery
 
@@ -190,7 +221,7 @@ If the adapter cannot restore arbitrary partial changes, select replacement.
 | Acquire fails cleanly | Keep the cause while entered. Reject waiters for that target. A later distinct target can acquire again. |
 | Current update fails | Revoke access, record the failed target and retire the possibly altered instance. Only confirmed teardown and a later distinct target allow a new acquisition. |
 | Superseded update settles after cancellation | Suppress the obsolete application failure. Restore the latest target or finish retirement. Observe all promise rejections. |
-| Release fails, an acquire result is unreadable, or a teardown deadline expires | Record uncertainty separately. Refuse grants and automatic retries on this slot, even on a later argument change. Keep responsibility for late results. |
+| Release fails, an acquire result is unreadable, or the generation's teardown or superseded update times out | Record uncertainty separately. Refuse grants and automatic retries on this slot, even on a later argument change. Keep responsibility for late results. |
 
 Deliver current acquisition and update failures to `failed`, or emit a defect if absent. Always report
 a release failure, including during replacement. If the state is active and waiting for a replacement,
@@ -200,12 +231,9 @@ as uncertain. The design requires an explicit way for an adapter to indicate thi
 failure code `HOLD_RELEASE_UNCONFIRMED` on the thrown error, preserved by work failure normalization.
 The host itself classifies protocol errors and timeouts independently of adapter errors.
 
-Only an explicit, well-formed success for the matching release permits replacement. The existing
-[landing logic](../host/handover.ts) tries to recover a handle even when the status cannot be read.
-Keep that precaution. An unreadable acquire status with a recovered handle still owes one release
-and grants no access. A malformed update cannot confer readiness. A malformed release blocks replacement.
-Apply the same rules at raw kernel input and at the scheduler boundary. Amend the resource outcome
-part of `data.plain-values` in row 20 and retain coverage for legitimate `undefined`.
+Require an explicit, matching success for release before replacement. A malformed update cannot
+confer readiness. A malformed release blocks automatic replacement. Validate raw kernel inputs as
+well as scheduler acknowledgements. A defect at the scheduler cannot erase a handle the host obtained.
 
 A failed slot stays unavailable until exit unless the rules above expressly permit recovery. A release
 failure is never cleared by changing arguments. A new state entry receives a new slot. Handles are
@@ -221,24 +249,65 @@ can schedule it.
 1. Keep a valid incoming handle immediately, even while the `acquired` step waits behind a watermark.
    The handler may leave, the commit may fail, or the system may close. In all three cases the host
    must still return the handle. No waiter wakes on the scheduler's raw success.
-2. Install the final availability and revocations of **one published step** before any synchronous
-   subscriber, abort listener or work launch can call `use`. Preserve execution order for the effects
+2. Install the final availability and revocations of **one published step** before any external
+   callback, including logs, `watch.leaves`, subscribers, abort listeners and work launches. Any of
+   them could call a retained `use`. Preserve execution order for the effects
    themselves. Stage no facts from a later step. A batch with an early launch and a later replacement
    must already deny the departing target. Recheck after reentrant calls and before granting a waiter.
-3. The [Calls port](../host/index.ts) may independently delay invocation and landing. Guard actual
-   acquire and update entry by operation identity and current intent. An obsolete queued call returns
-   one skipped landing. Never skip a release still owed. Use the same hold lane in [simulation](../sim/index.ts)
-   for acquire, update and release. Count outstanding operations individually. Inject throws, rejections,
-   malformed landings, cancellation before entry and delayed settlement.
+3. The [Calls port](../host/index.ts) can delay invocation and landing independently. Use the same
+   hold lane in [simulation](../sim/index.ts) for acquire, update and release. Count operations
+   individually and apply the rules below even to a synchronous adapter.
 4. An acquire's `report` is tied to the generation, including while acquiring. An update's `report` is
    additionally tied to its operation and target. Accept new update reports only during that call.
    Recheck authority when receiving **and delivering** an event, including postponed events. A queued
    update report may outlive successful completion while its revision is still applied. Cancellation,
    failure, supersession or retirement invalidates it. Capture the event at handover. Ignore old reports
    even if a new holder has the same address, name and arguments.
-5. At the step limit, accept outstanding landings, release obtained handles and preserve stop and drain.
-   Never launch new application work or a replacement past the limit. End unresolved waiters with a cause.
-   When the gate closes, the host takes over cleanup without requiring a further kernel input.
+5. At the [system step limit](../conformance/host.ts), accept landings without handlers. Keep a
+   still-wanted instance until exit. Return obsolete or departing instances. Permit stop and drain.
+   Forbid new application work and replacement. End unresolved waiters with a cause. When the gate
+   closes, the host takes over cleanup without requiring a further kernel input.
+
+### Who can start and finish a call
+
+For each operation keep three facts separate. Has anyone claimed invocation? What did the adapter
+actually return or throw? Has the scheduler acknowledged that result? A single flag on
+[`landed`](../host/index.ts) cannot tell these apart.
+
+- Claim entry once **before** calling user code. Check the operation, current published authority and
+  deadline at entry, even on a reentrant call. A queued acquire or update that became obsolete is
+  skipped. A repeated job cannot invoke again. Close the logical operation once, with a matching
+  acknowledgement, a skip or an explicit failure. Ignore duplicate or stale completions.
+- Observe the actual return, synchronous throw or asynchronous settlement in the host, starting at
+  invocation. Assimilate a thenable once and attach rejection handling immediately. Retain any handle
+  as soon as it arrives, including `undefined`. Never send a handle through another promise chain.
+  Return a private receipt from the resource job for both success and adapter failure. Return it
+  directly for a synchronous result or fulfill a promise with it on settlement. The port chooses
+  when to call `landed({ ok: true, value: receipt })`. Only that operation's receipt acknowledges the
+  result the host holds. Acknowledged adapter rejection follows the ordinary failure rules.
+  A scheduler's `ok: false` is a port fault.
+- A port fault gets one diagnostic. A throw after a valid acknowledgement cannot rewrite the result.
+  Treat an early, missing or contradictory receipt as a protocol failure when the port attempts to
+  land it. A port that simply delays delivery remains pending until it responds or teardown intervenes.
+
+| Port fails before acknowledgement | Host action |
+|---|---|
+| Before invocation | Revoke the queued entry atomically. A skipped acquire obtained nothing. A skipped update changed nothing. Fail the affected target. If release was owed, claim it directly once and observe its actual result. |
+| After starting acquire or update | Quarantine the generation. Abort once. Admit no users or replacement. Await actual settlement or account for abandonment. A late successful acquire still owes one release. Join a started update before releasing. |
+| After starting release | Observe its actual settlement. Never retry it. A missing or invalid acknowledgement leaves handoff unconfirmed. |
+
+For a direct fallback release the host itself acknowledges the actual result. Initiate a release
+only with published authority or when taking responsibility on closure. Expiry can transfer an
+already authorized release to a continuation. Keep a single
+owner through that transfer. In particular, if a port starts an async acquire, throws and later calls
+`landed`, the throw cannot masquerade as a clean acquire failure. No grants, no overlapping acquisition,
+one release if it succeeds, one observation of any rejection and no second payment of the obligation.
+
+This changes the internal scheduler contract for resource jobs. Update the simulator and explorer
+together. Keep [plain-value checks](../host/handover.ts) for work separate. Retain tests for inherited
+data fields, inaccessible getters, a genuinely missing result and a real `undefined`. Replace the
+[old expectation](../checks/differential/host-admission.test.mjs) that a malformed landing can discard
+a known handle, including [contradictory status](../checks/differential/host-ownership.test.mjs).
 
 ## Borrowing
 
@@ -251,26 +320,51 @@ that application code deliberately saved. Never return it as work data.
 
 ### Binding the request
 
-- Resolve a work declaration against its lexical path. Share immutable name lookups between launches
-  from that path. Bind to the inputs visible to `prepare` **before** applying its change. Bind a call
-  when the handler issues it, before later edits or queueing. For entry work and loads use the inputs
-  that selected the work. For an answer without `prepare`, use the request at dispatch.
-  Carry the slot and target revision through launch. Looking up the current
-  target by name at `use` would silently redirect work prepared for A when its own change selects B.
-- For a request made while a hold is dirty, remember the requested dependency values until final
-  reconciliation. Bind the final target only if those inputs still match. If inputs changed after the
-  request and the intended target cannot be established, fail that borrow as superseded. Never evaluate
-  `args` again just to bind work. Drop temporary values after the step. If the budget halted reconciliation,
-  keep the unresolved request tied to its inputs until resolved or cancelled.
-- A caller outside the state sends a plain selection id with a sensitive operation. The owner checks it
-  when accepting the ask. This closes the earlier window while an ask was queued before its work existed.
-  Check the same selection in `done` before applying a late result.
+Bind each job to the hold selection visible when the kernel chooses its effective input. Preserve
+that binding through concurrency queues, delayed launch and every later `use`. The host may check a
+binding against current availability. It may never move the binding to the latest target.
+
+| Work | Take the binding |
+|---|---|
+| Two-phase answer | With the input selected by `prepare`, before applying its change. Without `prepare`, at dispatch. |
+| Call without `args` | At issue alongside the explicit input, before a handler's change. |
+| Call with `args` | At [dispatch](../core/index.ts) with the effective arguments, after applying the handler's change and before queueing. Both kernels already evaluate `args` there. |
+| Entry work, write or load | When its input is selected. Keep that selection while queued. |
+
+The distinction is whether the author supplied `args`. The [typed door](../door/index.ts) can
+generate an unboxing function even for an omitted selector. Preserve that distinction during
+lowering and definition processing. For a [load](../core/index.ts), store the binding with the
+selected input in `Wanted`, including across halts and concurrency limits. Pair it with the same
+arguments in `Live`. A poll reusing those arguments reuses their binding. A new selection binds anew.
+
+An explicit selection carried in earlier input needs an application check too. Reject a mismatch
+before issuing the operation, including in `args` if it joins explicit input with post-change data.
+The kernel cannot infer a repository from arbitrary arguments. For a sensitive ask, check the
+selection on dispatch and again in `done` before changing the currently displayed result.
+
+For example, start on A. Issue a call, select B in the same handler and raise an event restoring A.
+A call with `args` reading the selection takes B. The step publishes A, so that borrow fails with
+`HOLD_SUPERSEDED` even if the job starts much later. A bare call issued for A can use A. If the step
+instead publishes B, the bare call for A is stale and the call that took B may wait for B.
+
+Share one immutable name index per declaration path and a persistent map of slot bindings. A launch
+retains a root, with no copy or scan of the holds in scope. For a dirty slot, keep a token for its
+observed dependency tuple in that step. Resolve tokens against the final tuple before finishing the
+step. Bind a matching request to the final target. Reject an unmatched intermediate selection as
+superseded, even if a fresh evaluation might have produced equal arguments. Never run a selector a
+second time to resolve a token. A request already bound to a revision keeps it when the selected
+arguments remain equal. Preserve same-step restoration of the original tuple.
+
+Retain only slot and revision information or an explicit failure in queued jobs. Use step-local
+records for unresolved tokens, finalize them once, and discard temporary data and dependency views.
+No binding may pin an old configuration. Rollback discards tentative bindings along with tentative
+work. A queued job from a previous step never acquires a new binding.
 
 ### Grant or wait
 
 | At `use` or on resumption | Result |
 |---|---|
-| Work cancelled, dropped or already landed | Reject `WORK_DROPPED`. Never invoke the callback. |
+| Work cancelled, dropped or already landed, including cancellation simultaneous with exit | Reject `WORK_DROPPED`. Never invoke the callback. |
 | Unknown or private name | Reject `HOLD_UNKNOWN` and diagnose the invalid request. |
 | Slot left, run gone or host closed | Reject `HOLD_LEFT`. |
 | Target revision superseded | Reject `HOLD_SUPERSEDED`, even if the old arguments recur. |
@@ -279,9 +373,11 @@ that application code deliberately saved. Never return it as work data.
 | Matching target published ready | Register a borrow against the exact generation and invoke the callback. |
 
 Check for a callable callback before registration. Reject an invalid callback with `TypeError`. Other
-rejections are errors with stable `code` fields. Check work, slot, revision, generation and readiness
-again in the resuming microtask. Register without yielding between the final check and the call.
-While A is releasing, B's work can wait for B. Publishing C rejects B's waiters immediately.
+rejections have stable `code` fields. Apply the table top to bottom. When both are visible at the
+check, work cancellation wins over slot exit. Keep a rejection already delivered. Recheck work,
+slot, revision, generation and readiness in the resuming microtask. Register without yielding
+between the final check and the call. While A is releasing, B's work can wait for B. Publishing C
+rejects B's waiters immediately.
 
 An update can run while existing borrowers finish. It never waits for their release. New grants wait
 until the selected revision is ready. Nested calls to an already ready resource are allowed. A work item
@@ -314,6 +410,24 @@ idempotent action to unblock I/O that only closing a socket or stream can unbloc
 the resource, `release` joins the same close operation. Its result still matters. Unregister listeners
 when setup fails or disposal finishes. No per-operation cancellation should trigger this action.
 An update receives its own `{ signal, report }`. Superseding an update leaves `retiring` untouched.
+
+Give the new scopes an abort signal with listener support even in an ES-only consumer. Today's
+[`Signal`](../contract/index.ts) and the fallback for [`Dropped`](../door/index.ts) promise only
+`aborted`. Keep existing work callers compatible. Expose the native type where available and at least
+this structural surface for retirement and borrow cancellation, including in the raw contract.
+
+```ts
+interface Cancellation {
+  readonly aborted: boolean
+  addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void
+  removeEventListener(type: 'abort', listener: () => void): void
+}
+```
+
+Check an already aborted signal on registration. Make the action idempotent under reentry. If the
+listener initiates a close, retain its one result and observe rejection immediately, even if release
+will join much later. Propagate that same failure at release. Test early abort, synchronous throw,
+early rejection, listener removal and a second cancellation.
 
 ### One budget
 
@@ -350,6 +464,27 @@ Allow `stop(of, { withinMs })` and `drain(owner, { withinMs })` to shorten the b
 For example, with a 4 s caller budget, a 2 s wait for an aborted update and 500 ms of further borrower
 drain leave at most 1.5 s to wait on release. A second stop cannot buy another 4 seconds.
 
+### When permission to start ends
+
+A signal can be advisory. An actual drop starts a budget. Abandonment permanently withdraws the
+right to start. Keep the [delayed work case](../checks/runtime/work-invocation.test.mjs) in which
+already scheduled work starts after stop with an aborted signal and `defer` runs immediately.
+At the deadline revoke every **unstarted** work item, including a write, acquire or update, before
+resolving a wait. Direct close revokes them immediately. An entry attempt must check the deadline
+itself even if a timer has yet to fire. A late job can acknowledge a skip but cannot run user code
+or settle anything twice. Already running code can only be signalled and observed.
+
+For holds, exit or supersession already withdraws an unstarted acquire or update at publication.
+Apply this uniformly to short and full holds. Deliberately revise the
+[queued short-hold case](../checks/door/forms.test.mjs) to expect zero invocations and zero cleanups
+after exit before entry. Keep a separate case for exit **after** invocation. Abort the short hold's
+private signal once and run any cleanup returned later exactly once.
+
+Release remains owed. If still queued on expiry or direct close, revoke the scheduler's copy and
+claim the release directly once it is safe. If already invoked, join that invocation. A dropped
+borrower timing out on an otherwise healthy generation does not retire it or abort another user.
+Keep that overdue user in the safety check for a later release until its callback really settles.
+
 ### Accounting after the deadline
 
 A timeout ends the host's wait. It does not stop a promise, establish successful release or authorize
@@ -372,8 +507,14 @@ still used by outside code. Never silently treat a timed-out generation as free 
 
 The host supplies phase and timeout facts on completion, independently of user-returned data. Preserve
 `WorkFailure.kind` and the existing `Promise<readonly string[]>` result of stop and drain. A clean drain
-means all obligations settled with no abandoned cleanup. Inspect defects too. A caller replacing an
+requires all obligations to settle without abandoned cleanup. Inspect defects too. A caller replacing an
 exclusive resource must verify handoff with its adapter. Parsing human-readable strings cannot prove it.
+
+For the apack trial require an adapter acknowledgement keyed by the actual session. Distinguish
+`closed` from `unconfirmed` with a phase and cause. A missing acknowledgement, timeout or failed
+unsubscribe prevents exclusive reuse. A late success can inform a separate recovery decision without
+changing the completed drain. Exercise this from the real owner. If it cannot decide safely, compare a
+structured drain result with the adapter acknowledgement before changing the public return type.
 
 ## Two applications that decide the design
 
@@ -388,9 +529,9 @@ A save can replace the inode while leaving the path unchanged. The watcher then 
 will write again. Looking only at a list of paths misses this case.
 
 Replace the map and instance id with a hold. Keep a plain `watched` table mapping resolved paths to
-monotonically allocated watch revisions. Advance the revision on reopen and replacement. Keep the
-counter across removal so even coalesced close and reopen change the target. Keep signatures, presentation
-names, modification times in milliseconds and change badges separate. Construct dates at the app edge.
+watch revisions. Allocate from a single increasing counter per owner so even a coalesced close and
+reopen gets a new revision. Advance on replacement too. Keep signatures, presentation names, modification
+times in milliseconds, read ordering and change badges separate. Construct dates at the app edge.
 
 ```ts
 // Fragment of the proposed exemplars/open-files.ts. root is fixed for this state entry.
@@ -416,43 +557,75 @@ holds: hold => ({
 
 `closeAfterFailedSetup` is adapter code. It awaits close, preserving the initial cause and indicating
 unconfirmed release if cleanup fails. Synchronization compares the desired revisions with what the
-adapter actually armed. Unwatch and re-add changed revisions. On successful arming, arrange a second
-stat to catch writes in the gap. Treat filesystem events as hints to stat the current path. Check
-the path and watch revision before applying every result. An old event must never restore a closed file.
-A full check stats each open file, as apack does today. It needs no borrowed watcher method.
+adapter actually armed. Unwatch and re-add changed revisions. Confirm arming before the follow-up
+stat that catches a write in the gap. Chokidar 3's `add()` returns immediately and its initial
+`ready` event does not repeat for each addition. Require an adapter with an observable arming
+boundary or keep checking across the gap until coverage is established. Test a write after
+`add()` returns and before the watch is effective.
 
-Extend [open-files.ts](../exemplars/open-files.ts). Drive a delayed first sync, failure after partial setup,
-a missed write during rearm, two inode replacements at the same path, close and reopen in one step,
-stale stat results, unrelated edits and shutdown during update. Verify order, one live watcher and one
-close. Compare actual paths armed with the final desired table. No module-side map or effects in a step.
+**Order reads separately from watch revisions.** A stable watch can still get an old result last.
+Use one sequence per open path across the initial stat, `FS_EVENT`, `CHECK`, `CHECK_ALL` and the
+post-arm stat. A full check requests one read for each open path. It needs no borrowed watcher.
+Treat events as hints. Never use modification time as a sequence number.
+
+- Record path, watch revision and request number at issue. Apply a result or failure only if all
+  three still match the latest request. A newer failure cannot authorize an old success. Drop the
+  read state on removal. Reject a late result from a previous opening of the same path.
+- Prefer one stat in flight with one trailing rescan per path. Repeated hints update the trailing
+  request. A check joins a read issued to cover it or a later request. Settle its callers on success,
+  failure, supersession or close. Do not let a superseded read decide a badge or rearm the watcher.
+  Keep sequencing out of `watched` so a stat cannot trigger its own update.
+- Inject a late `CHECK` result sampled at 1 after `CHECK_ALL` applied 2 on the **same inode**.
+  The only notification is 2. Checking unchanged data again is quiet. Test the acceptance rule with
+  inverted deliveries even when the adapter serializes reads. Also test a lower timestamp for a real
+  new change, a late failure and coalesced checks under load.
+
+Extend [open-files.ts](../exemplars/open-files.ts). Drive a delayed first sync, failure after partial
+setup, two inode replacements, same-step reopen, unrelated edits and shutdown during update. Verify
+the paths actually armed, one live watcher and one close. No module-side map or effects in a step.
 
 ### Git operations
 
-`system.ts` starts repository owner, watcher and commit as separate machines. Today the parent reaches
-into the Git watcher for `check()`, and `features/commit.ts` obtains a handle before staging paths.
-Keep ownership local. Make the watcher owner answer a check, borrow its watcher and wait for the check
-before asking for a refresh. Make the repository owner accept a stage request. Other machines send data.
+In apack, `git-watcher-actor.ts` gives the watcher a repository with `setGitRepository`. The
+watcher retains it and can still use it during a check. The change callback calls
+`repository.noteChanged(paths)` before notifying readers. A borrow from a sibling cannot last
+for that watcher's lifetime.
+
+Give one owner a selection-scoped `RepositorySession` that owns the repository and its watcher.
+Use the same repository for staging, invalidation and refresh. The parent asks this owner to
+check, the commit machine asks it to stage, and both pass only data. Preserve check-before-refresh
+on success and failure and the refresh fallback without a watcher. On teardown deny new commands,
+disable reports, stop and join watcher checks, verify unsubscribe, then close the repository.
+Unwind partial setup in reverse order. A watcher that logs an unsubscribe failure and resolves
+has not confirmed teardown. Expose that failure to the owner and block exclusive handoff.
+
+Today the UI in `../fe/features/commit/state.ts` sends paths and refreshes status on completion.
+Add the selection id at the UI action. Keep it through both forwarding hops and use it for
+optimistic edits, late completions and refreshes on both ends. Allocate a fresh id even on A → B → A.
 
 ```ts
-// Inside the owner's two-phase STAGE answer. A selection id changes even on A → B → A.
+// Inside the owner's two-phase STAGE answer
 prepare: (args, { data, refuse }) => {
   if (args.selection !== data.selection.id) throw refuse('stale', 'Repository changed')
   return { selection: args.selection, paths: args.paths }
 },
 work: (input, { use }) =>
-  use('repository', (repo, { signal }) => repo.stageFiles(input.paths, { signal })),
+  use('repository', (session, { signal }) => session.stage(input.selection, input.paths, signal)),
 done: (outcome, { data, input }) => finishStage(outcome, input.selection, data.selection.id)
 ```
 
-The owner compares the expected selection at dispatch. Binding the work to its hold target protects
-the interval through grant. `finishStage` reports what actually happened, including failure, and
-refreshes only the still-current selection. Cancellation cannot undo a write that already happened.
+The adapter checks the id, admission and cancellation immediately before dispatch, including after
+an internal queue wait. The pinned Git API takes `repository.stageFiles([...paths])` with no signal
+argument. Keep the borrow through actual settlement. Racing it with abort could free the resource
+during a write. Git's `close()` waits for queued commands and allows later reuse, so the session
+itself must enforce retirement. Report what actually happened. A user switching away cannot undo a
+write already dispatched or authorize refreshing the new selection with the old result.
 
-Use an instrumented adapter with distinct repositories. Queue a stale request before dispatch, delay
-a borrow until after switching, hold B's acquire while C supersedes it and return to the same path.
-Also let A finish after switching to B. Assert which repository received each write and which selection
-was refreshed. Cancel one of two concurrent users, then retire the instance while the other is blocked
-on a read that only closing unblocks. The first cancellation must leave the second operation running.
+Use disposable repositories and record which one received each write. Switch before dispatch, while
+waiting to borrow, inside the session queue and after dispatch. Overtake B's acquire with C and
+return to the same path. Delay a check through teardown and inject an unsubscribe failure. Separately
+use an instrumented resource with a read that only closing can unblock. Cancel one of two borrowers
+and then retire the instance. Verify that only retirement disrupts the second user.
 
 ## Evidence for migration
 
@@ -463,9 +636,9 @@ No claim below is held merely because this document names it.
 |---|---|
 | Edit an unrelated field with many holds | Zero selector calls or argument captures. No scan of unrelated holds in core. |
 | Edit one dependency | Cost follows affected declarations and selected values. Capture each relevant argument once. Compare structurally only after the identity fast path. |
-| Launch and borrow a ready resource | Shared path lookup, expected constant-time grant and removal, no kernel transactions per borrow. |
+| Launch and borrow a ready resource | No per-launch scan or copy of visible holds. Shared path index, expected constant-time grant and removal, zero extra store transactions. |
 | Cancel one work among many | Visit only its own requests and borrows. |
-| Churn one target while a call is pending | One active lifecycle call and one latest target. Count scheduler starts separately from invocations. |
+| Churn one target while a call is pending | One active lifecycle call and one latest target. Constant incremental work per slot beyond dependency lookup, selection, comparison and notifying affected waiters. Count scheduling, invocation and settlement separately. |
 | Retire repeatedly | After confirmed cleanup no surviving waiters, controllers, timers, obsolete handles or old configurations. Test with forced GC as well as counters. |
 
 Record work counts and isolated time distributions against the preceding head with 1, 100 and 1,000
@@ -473,11 +646,11 @@ unrelated holds or borrowers. Include no-hold systems and the existing one-field
 on unaffected paths needs investigation before changing a default. Measure fresh inputs separately
 from already owned snapshots. Record both kernels and the three compiler versions.
 
-In apack, `packages/apack-host/src/bus/bus.ts` currently requests stop without awaiting it, and
-`packages/server/src/server.ts` exits immediately afterwards. Desktop gives the API 5 seconds before
-a hard kill (`packages/main/src/modules/api-server/config.ts`). This is a process deadline. Pack reload
-has its own workload. Measure normal and slow unload with in-flight Git and file work. Record elapsed
-time, grace overruns, abandoned phases and evidence of actual closure. Pass the remaining deadline,
-reserve time for process exit and await teardown before replacing the pack. Verify forced shutdown
-and ordinary reload separately before choosing the final defaults. The apack changes belong to its
-migration, outside the three package implementation rows.
+At the pinned apack revision, `packages/apack-host/src/bus/bus.ts` calls a void stop and can
+respawn immediately. `packages/server/src/server.ts` exits after stopping the bus. Desktop allows
+5 seconds before escalating to a hard kill (`packages/main/src/modules/api-server/config.ts`) and
+still waits for exit. Measure normal and slow unload with in-flight Git and file work. Record
+elapsed time, grace overruns, abandoned phases and evidence of actual closure. Pass the remaining
+deadline, reserve time for process exit and await confirmed handoff before replacing the pack.
+Test pack reload, normal shutdown, mid-boot shutdown and forced exit separately before choosing
+the defaults. The apack changes belong to its migration, outside the three package implementation rows.
