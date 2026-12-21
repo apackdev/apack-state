@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createApp, effect, effectScope } from 'vue'
+import { createApp, effect, effectScope, inject } from 'vue'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
@@ -19,6 +19,28 @@ function mount(binding, source) {
 }
 
 for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ': a separately installed v1 reader can deliver through the provided binding', async (t) => {
+    const sys = runtime(kernel)({ clock: manualClock() })
+    const scope = effectScope()
+    t.after(() => {
+      scope.stop()
+      sys.close()
+    })
+    sys.start('counter', state()({ data: { n: 0 }, on: { INC: () => ({ data: { n: 1 } }) } }))
+    const app = createApp({})
+    vueBinding().provide(app, sys)
+    const counter = app.runWithContext(() => {
+      // A v1 reader discovers the run owner by the injected binding, before forwarding its send.
+      const binding = inject(Symbol.for('@apackdev/state/vue/system'))
+      const { runOps } = globalThis[Symbol.for('@apackdev/state/vue/binding/1')]
+      assert.ok(binding.ops)
+      assert.equal(runOps.get(binding), binding.ops)
+      return scope.run(() => second().useState('counter'))
+    })
+    await counter.send({ type: 'INC' })
+    assert.equal(counter.state.value.data.n, 1)
+  })
+
   for (const [where, watch] of [
     ['same', vueBinding],
     ['separate', second],
