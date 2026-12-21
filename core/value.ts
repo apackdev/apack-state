@@ -20,8 +20,3 @@ export const table = (value: unknown): value is Readonly<Record<string, unknown>
 /** Whether a table has a field of its own that is listed: the only fields of a change or of what is given. */
 export const lists = (fields: object, field: string): boolean =>
   Object.prototype.propertyIsEnumerable.call(fields, field)
-
-/** Whether a value is what `await` would wait for: an object or a function whose `then` is a function. */
-export const thenable = (value: unknown): boolean =>
-  ((typeof value === 'object' && value !== null) || typeof value === 'function') &&
-  typeof (value as { then?: unknown }).then === 'function'

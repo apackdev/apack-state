@@ -12,8 +12,10 @@ import { answered, givenOf, prepared, state, defineNet } from '../../door/index.
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
-import { edited } from '../../door/draft.ts'
+import { edited as editDraft } from '../../door/draft.ts'
 import { manualClock } from '../../package/testing.ts'
+
+const edited = (data, edit) => editDraft(data, edit, {})
 
 const kernels = [
   ['the reference', reference],

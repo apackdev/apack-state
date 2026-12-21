@@ -540,24 +540,21 @@ interface DefaultSource {
   lineage?: Lineage
 }
 interface Sources {
-  deliveryKeys?: WeakMap<object, object>
+  deliveryKeys: WeakMap<object, object>
   original: WeakMap<object, DefaultSource>
   identities: SourceIndex
-  edits?: { get(source: object): Origin | undefined; set(copy: object, origin: Origin): unknown }
 }
 const SOURCES = Symbol.for('@apackdev/state/sources/v1')
 const shared = globalThis as { [SOURCES]?: Sources }
-const sources = (shared[SOURCES] ??= {
-  original: new WeakMap(),
-  identities: new SourceIndex(),
-} as Sources)
-const { original, identities } = sources
-const edits = (sources.edits ??= identities.edits ?? new WeakMap<object, Origin>())
-
 // A queued handle can cross installations or kernels. Carry only its
 // routing identity through copies. The token itself must never enter
 // history or it can keep every subsequent copy of the key alive.
-const deliveryKeys = (sources.deliveryKeys ??= new WeakMap<object, object>())
+const { original, identities, deliveryKeys } = (shared[SOURCES] ??= {
+  original: new WeakMap<object, DefaultSource>(),
+  identities: new SourceIndex(),
+  deliveryKeys: new WeakMap<object, object>(),
+})
+const edits = identities.edits
 
 export function deliveryKey(): object {
   const key = Object.freeze({})
@@ -598,7 +595,7 @@ export function remember(copy: object, value: object): void {
   original.set(copy, source)
 }
 
-export function pathOf(root: string, open: readonly Sample[], limit = open.length): string {
+function pathOf(root: string, open: readonly Sample[], limit = open.length): string {
   let path = root
   for (let i = 0; i < limit; i++) {
     const frame = open[i]!
@@ -1166,8 +1163,6 @@ export function rememberEdit(copy: object, node: EditNode): void {
   // and its link to the source are distinct.
   const token: Token = new WeakMap()
   token.editable = true
-  // An older installation may have provisioned two separate weak maps.
-  if (edits !== identities.edits) identities.set(copy, token)
   const source = identity(node.source)
   // Even two keys can change order. A proxy array can report ['tag', 'length'],
   // but the copy puts length first. Saving the input order would detach an unchanged copy.

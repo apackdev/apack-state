@@ -372,8 +372,8 @@ const readFiles = (files: readonly string[], options: GraphOptions | undefined):
 
 /**
  * Analyses one or more TypeScript files and returns the state graphs found in each (keyed by unique `resolve(file)`
- * path). Detects state definitions by their resolved `State<S, E, A, G>` return type, so `state`, `hostState`,
- * `forNet<Net>()`, or any alias all work identically. When `options.program` is omitted, throws naming each path that
+ * path). Detects state definitions by their resolved `State<S, E, A, R>` return type, so builders from
+ * `state` and `defineNet` also work through aliases. When `options.program` is omitted, throws naming each path that
  * is not there, is a directory, cannot be read, or is not read as source under the compiler options; when
  * `options.program` is supplied, files are looked up directly in `program` (throwing for any file absent from it, or
  * if `program` was created by an incompatible TypeScript version).

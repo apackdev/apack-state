@@ -83,7 +83,7 @@ const hasLockedMappedField = (
 export const edited = (
   data: object,
   edit: (draft: unknown) => unknown,
-  scopeKey?: object,
+  scopeKey: object,
   compose?: Composition,
 ): Table => {
   const owned = ownerOf(data)
@@ -317,7 +317,7 @@ export const edited = (
   } catch (error) {
     // A refusal may refer to any draft node, including one since detached
     // from the root. Finish its graph without extracting a state change.
-    if (scopeKey && mutatedNodes.size) {
+    if (mutatedNodes.size) {
       try {
         finishNodes(mutatedNodes, byProxy, targets)
       } catch {

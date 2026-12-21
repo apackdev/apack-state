@@ -339,7 +339,7 @@ function settleResult(
           return invoke(key, call, () => runEdit(key, edit))
         })
       : change
-    result.change = unpack(selectMove(key, next, root, !!call.settle))
+    result.change = unpack(selectMove(next, root, !!call.settle))
   }
   // A new draft in the final handler also starts a fresh handover.
   if (!edited && call.controls && (isAnswered(value) || isPrepared(value))) {

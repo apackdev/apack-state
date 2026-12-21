@@ -31,7 +31,7 @@ import {
   constOf,
   inLibrary,
   isAmbient,
-  isAnswered,
+  isChangeHelper,
   isInlineFn,
   isNonComputedProtoProp,
   isObjectFreeze,
@@ -277,7 +277,7 @@ const uncheckedIn = (r: Reading, expr: TS.Node): TS.Node | undefined => {
     if (ts.isPropertyAccessExpression(node)) return at(node.expression)
     if (ts.isElementAccessExpression(node)) return first([node.expression, node.argumentExpression])
     if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node)) {
-      if (ts.isCallExpression(node) && isAnswered(r.env, node.expression, library, true))
+      if (ts.isCallExpression(node) && isChangeHelper(r.env, node.expression, library))
         return node.arguments[1] ? at(node.arguments[1]) : undefined
       const decl = checker.getResolvedSignature(node)?.declaration
       if (unchecked(decl)) return node
@@ -1064,7 +1064,7 @@ const leafMoves = (r: Reading, e: TS.Expression, mode: Mode, mask: number): Name
     return movesOfChecked(r, declaredTypesOf(r, e), mode, mask, e)
   }
   if (ts.isCallExpression(e)) {
-    if (isAnswered(r.env, e.expression, r.library, true) && mode === 'answer') {
+    if (isChangeHelper(r.env, e.expression, r.library) && mode === 'answer') {
       const [first, next] = e.arguments
       if (first && !ts.isSpreadElement(first)) {
         if (!next) return NONE
