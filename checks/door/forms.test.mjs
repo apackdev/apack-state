@@ -5,10 +5,11 @@
 //   node --test 'checks/**/*.test.mjs'
 import { deepStrictEqual as equal, ok, throws } from 'node:assert'
 import { test } from 'node:test'
-import { draftsOf } from '../../contract/change.ts'
+import { draftsOf, forStep } from '../../contract/change.ts'
 import { given } from '../../contract/index.ts'
 import { History } from '../../contract/ownership.ts'
 import { answered, givenOf, prepared, state, defineNet } from '../../door/index.ts'
+import { STATE_KEYS } from '../../graph/tables.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
@@ -44,6 +45,57 @@ class Opaque {
     this.n = n
   }
 }
+
+test('the graph and the door agree on where each handler receives its scope and which entries run work', () => {
+  const build = defineNet({ resolve: (name) => 'net/' + name }).state()
+  for (const [key, read] of Object.entries(STATE_KEYS)) {
+    const lower = (value) => {
+      const def = build({ initial: 'inner', states: { inner: { [key]: value } } })
+      return def.states.inner[key === 'entered' ? 'setup' : key]
+    }
+    const check = (at, install, option) => {
+      const where = option ? key + '.' + option : key
+      const position = key === 'answers' ? (option === 'prepare' ? 'prepared' : 'answer') : 'change'
+      const told = []
+      const fn = install((...given) => {
+        given[at].tell('log', { type: 'HERE' })
+        if (key === 'exit') return
+        const change = { data: (draft) => void draft.count++ }
+        if (position === 'prepared') return prepared(1, change)
+        if (position === 'answer') return answered(1, change)
+        return change
+      })
+      const scope = { data: { count: 1 }, tell: (to) => told.push(to) }
+      const result = at === 0 ? fn(scope) : fn({}, scope)
+      equal(told, [{ root: 'net/log' }], where)
+      if (key !== 'exit') {
+        equal((position === 'change' ? result : result.next).data.count, 2, where)
+        ok(forStep(fn, position) !== fn, where + ' retains its kernel entry point')
+      }
+    }
+    if (key === 'setup') throws(() => lower(() => {}), /has a setup/)
+    else if (read.holds === 'step') check(read.scope, lower)
+    else if (read.holds === 'handlers') check(read.scope, (fn) => lower({ name: fn }).name)
+    if (!read.options) continue
+    const entry = (options) => (read.holds === 'entry' ? lower(options) : lower({ name: options }).name)
+    for (const [option, at] of Object.entries(read.options.steps)) {
+      check(at, (fn) => entry({ [option]: fn })[option], option)
+    }
+    const work = (_input, { ask }) => ask('log', 'GET')
+    const wrapped = entry({ work }).work
+    if (read.options.outside.includes('work')) {
+      equal(wrapped({}, { signal: {}, ask: (to) => to }), { root: 'net/log' }, key)
+    } else equal(wrapped, work, key + ' has no work to wrap')
+  }
+})
+
+test('a bad nested form is refused before the net resolves any follows', () => {
+  const names = []
+  const build = defineNet({ resolve: (name) => (names.push(name), name) }).state()
+  const follows = { page: { feature: 'pages', view: 'all', updated() {} } }
+  throws(() => build({ follows, initial: 'inner', states: { inner: { entered: true } } }), /inner.*no function/)
+  equal(names, [])
+})
 
 test('typed definitions inspect data through its own descriptor, including nested and named states', () => {
   const net = defineNet()
