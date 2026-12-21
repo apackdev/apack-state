@@ -134,6 +134,12 @@ declare const childOfOne: ChildOf<{ data: {}; starts: Record<string, typeof kid>
 declare const childOfEach: ChildOf<{ data: { keys: readonly string[] }; starts: Record<string, Each<typeof kid>> }>
 declare const text: string
 declare const anyName: any
+declare const optionalKey: string | undefined
+// A wrapper over an undeclared child can forward its optional key without narrowing the name.
+export const resolveChild = (name: string, key?: string) => child(name, key)
+export const optionalChild: (name: string, key?: string) => unknown = child
+export const unkeyedChild = child(text, undefined)
+
 // Any text is a name of such a shape, of the kind it declares, and takes that kind's key alone, typed any or not
 // holds: door.children-typed
 export const childByIndex = [
@@ -147,6 +153,10 @@ export const childByIndex = [
   childOfOne(anyName, 'k'),
   // @ts-expect-error and one for each key needs its key
   childOfEach(text),
+  // @ts-expect-error a possibly absent key still cannot select a keyed child
+  childOfEach(text, optionalKey),
+  // @ts-expect-error a declared singleton takes no key, even an explicit undefined
+  childOfOne(text, undefined),
 ]
 
 // holds: package.stop-takes-its-own

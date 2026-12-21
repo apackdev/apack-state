@@ -87,7 +87,7 @@ export type StartedName<S> = [keyof AllStarts<S>] extends [never] ? string : key
  */
 export type ChildKey<S, K extends string> =
   | (string extends K ? (string extends keyof AllStarts<S> ? never : []) : never)
-  | ([keyof AllStarts<S>] extends [never] ? [key?: string] : StartKey<AllStarts<S>[K & keyof AllStarts<S>]>)
+  | ([keyof AllStarts<S>] extends [never] ? [key?: string | undefined] : StartKey<AllStarts<S>[K & keyof AllStarts<S>]>)
 
 /**
  * The handle of the state started under `K`: what the shape says runs there, or any state where it says nothing. It
