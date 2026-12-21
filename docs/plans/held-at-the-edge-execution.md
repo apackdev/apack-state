@@ -1281,8 +1281,9 @@ until row 22 supplies the bounded path. No borrow API yet.
 - On one watcher generation, confirm two external inode replacements, the second during rearming.
   Expect one revision advance per confirmed change, no circle defect and no extra update from duplicate
   hints or an unchanged stat. Then have `update` report an edit to its own inputs. Test immediate
-  delivery and delivery after success. Expect one defect naming the hold and fields, no recursive
-  update and no published readiness until an independent change permits recovery.
+  delivery and delivery after success. Expect one defect naming the hold and fields and no recursive
+  update. When the step detecting the cycle publishes, revoke any readiness already published by the
+  successful update. Keep the hold unavailable until an independent change permits recovery.
 
 | Claim | Failing cases and controls | Evidence |
 |---|---|---|
