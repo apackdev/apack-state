@@ -500,7 +500,7 @@ interface RunOps {
 // A binding and its runtime can come from separate installations. Share only the
 // private protocol for this version. The owner, run numbers and views stay local.
 interface BindingRegistry {
-  readonly runOps: WeakMap<object, RunOps>
+  readonly runOps: WeakMap<BindingSource['read' | 'send' | 'subscribe'], RunOps>
   readonly targets: WeakMap<object, Target>
   captures?: WeakMap<object, Adapter>
   providerCapture?: Adapter | undefined
@@ -580,7 +580,7 @@ export const forBinding = outsideHandler((system: BindingSource): Binding => {
     const owner = runOps.get(method)
     if (owner && owner !== ops) throw new Error('Vue binding methods must come from the same system')
   }
-  const binding: Binding = {
+  return {
     ops,
     read: read.bind(system),
     ...(ops && !runOps.has(read) && { views: new WeakMap<Value, Value>() }),
@@ -588,8 +588,6 @@ export const forBinding = outsideHandler((system: BindingSource): Binding => {
     subscribe: runOps.has(subscribe) ? subscribe : subscribe.bind(system),
     ...(at && { at: outsideHandler(at.bind(system)) }),
   }
-  if (ops) runOps.set(binding, ops)
-  return binding
 })
 
 // A provider can transform both arguments or forward more than once.
@@ -597,7 +595,7 @@ export const forBinding = outsideHandler((system: BindingSource): Binding => {
 // and those of subscribers still belong to the calling effect.
 const forward = outsideHandler(
   (
-    system: Binding | System,
+    system: Binding,
     to: { readonly ref: string },
     event: AnyEvent,
     adapter?: Adapter,
@@ -662,14 +660,14 @@ const targetKey = (to: { readonly ref: string; readonly [targeted]?: object }): 
 }
 
 export const sendRun = (
-  system: Binding | System,
+  system: Binding,
   { ref }: { readonly ref: string },
   event: AnyEvent,
   run: number | undefined,
   delivery?: Delivery,
   adapter?: Adapter,
 ): Promise<void> => {
-  const ops = runOps.get(system)
+  const { ops } = system
   if (!ops) throw new Error('sendRun requires a system made by runtime()')
   return forward(system, { ref }, event, adapter, ops, run, delivery)
 }
@@ -1077,7 +1075,6 @@ export const runtime = (kernel: Kernel) =>
       read: h.read,
     }
     nativeSends.set(ops, { send: made.send, deliver })
-    runOps.set(made, ops)
     runOps.set(made.subscribe, ops)
     runOps.set(made.read, ops)
     runOps.set(made.send, ops)
