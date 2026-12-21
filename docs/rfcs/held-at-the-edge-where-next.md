@@ -509,9 +509,13 @@ that reading, each as a claim with a model first.
 
 ### 5.6. The contract in one place
 
-Sections 5.1 to 5.5 say each of these where it arises. An outside review asked for them side by side. What is in
-the tables was read in the source and in existing cases, and checked by a second reader against the source. It
-was not run for this section.
+The original tables brought sections 5.1 to 5.5 together. Two readers checked the source and existing
+cases. They did not run them for this section.
+
+**Proposed change in row 22.** The teardown deadlines and abandonment reports below describe
+[section 6.4](#64-what-is-held-finished). Today, on an open system, stop and drain wait for settlement
+without a cleanup deadline. After close, `settled()` can likewise wait indefinitely. The existing cases
+do not establish the proposed bounds.
 
 **A step passes four points, and they are not one.** It is *evaluated*: the kernel gives a new configuration
 and a list of outputs. It is *committed*: the store has taken its rows. It is *durable*: the store says the
@@ -525,8 +529,8 @@ nothing is held and nothing is said to be durable.
 | | What is kept | What the caller learns | The system | Still owed |
 |---|---|---|---|---|
 | A handler refuses or throws | That handler's changes are undone. The rest of the step stands | An ask ends as the refusal, or `failed`. A throw is a defect. A `send` resolves | Goes on | Nothing |
-| The step reaches its budget | What it did up to there. What was still queued is dropped | One defect, saying how many handlers ran. The step is `halted`. A `send` resolves. An ask still queued ends `failed` | Goes on | Reconciling may be unfinished, and a later step goes on with it |
-| The commit ends `aborted` | Nothing of the step. The rows are the last step's | Its `send` rejects with `kind: 'aborted'`. Every open ask ends `unconfirmed` | Closed | What it held outside is released and its work aborted |
+| The step reaches its budget | What it did up to there. What was still queued is dropped | One defect, saying how many handlers ran. The step is `halted`. A `send` resolves. An ask still queued ends `failed` | Goes on | Ordinary reconciliation may continue later. Under [§6.4](#64-what-is-held-finished) finalize hold targets for the data published now |
+| The commit ends `aborted` | Nothing of the step. The rows are the last step's | Its `send` rejects with `kind: 'aborted'`. Every open ask ends `unconfirmed` | Closed | The host starts teardown and aborts its work under section 6.4 |
 | The commit ends `unknown` | Not known. The commit is finished: it will not land later. Whether it landed has to be read from the rows | Its `send` rejects with `kind: 'unknown'`. Every open ask ends `unconfirmed` | Closed | The same |
 | The step committed, and the gate closed as a stop before it was durable | The rows, if the store kept them. Its outputs never leave | Its `send` resolves. Its asks end `unconfirmed` | Closed | The same |
 | The store says `lost` | What it had told durable. Committed steps above that are gone | Held steps at or below what the store still says is durable leave first, and their asks get their answers. Every ask still open after that ends `lost`, one whose own step left long before among them. A `send` whose step was held resolves, and one whose own step ended `lost` rejects with `kind: 'lost'`. One defect says rows were lost | Closed | The same |
@@ -542,8 +546,8 @@ confirmed it. A caller that must know reads the rows.
 | `start` returns | At once | A handle, which names a place | That anything was started there, kept, or durable. A start the kernel refused returns a handle too |
 | `send` resolves | Its step left the gate or was dropped by it; or the step changed nothing; or the system was closed, then or already; or the address never was | The input was dealt with and nothing more will come of it. It rejects only where its own step's commit failed | That the step was kept or is durable, or that a handler did what was meant. An event has no outcome. A caller that needs one asks |
 | `ask` resolves | Its answer is published, or it was ended | The outcome, as a value: the answer, a refusal, or one of `failed`, `abandoned`, `unavailable`, `gone`, `unconfirmed`, `lost`. A success was durable before it left, on a store with a watermark | Past a success, nothing more than the answer says |
-| `stop`, and a drain, on an open system | Nothing it left is still owed | Its work has settled, or was dropped and has settled, and each `release` it owed has settled | That what was released is gone outside. A `release` that resolved says only that it resolved |
-| `stop`, and a drain, as the system closes or once it has | At once | Nothing | That releases have settled: they have only been started. `settled()` is what waits for them |
+| `stop`, and a drain, on an open system | Teardown finishes or the host reports abandonment under [section 6.4](#64-what-is-held-finished), subject to publication | The returned list names what the system gave up, including teardown it could not confirm | That an abandoned operation stopped, or that a resolved release closed anything outside |
+| `stop`, and a drain, as the system closes or once it has | At once | Nothing about cleanup | That teardown finished. `settled()` waits for host accounting, which can end in a reported timeout |
 | A `release` | The function returned, or its promise settled | It was called, once | That the resource was closed |
 
 **Found by writing it down.**
@@ -559,8 +563,8 @@ confirmed it. A caller that must know reads the rows.
   bound is what speaks: asks from outside end `unavailable`, naming the bound.
 - **Closing does not wait on the gate.** When the gate closes, by a stop or a loss, the steps it held are
   dropped and their launches, releases and aborts never leave. What the system held outside is let go by the
-  host's own closing, not by those outputs: every ask ends, work is aborted, each hold's `release` is started.
-  The code does this on both paths. The case on SQLite (`checks/real/system.test.mjs`) covers a close with a
+  host's own closing. Every ask ends, work is aborted and the host takes responsibility for each release,
+  including a late acquisition. The case on SQLite (`checks/real/system.test.mjs`) covers a close with a
   held answer, and the plan's row 16 adds a loss and a held launch, release and abort.
 - **An input from a reader that is behind already ends well, with one limit.** A reader sees the last step published.
   The owner it shows may have left in a step committed and not yet durable. An event sent to it is the ordinary race
@@ -1140,37 +1144,60 @@ What I would change, each with an exemplar converted in the same change:
 
 ### 6.4. What is held, finished
 
-Design's Open section has two questions that every real resource asks, and apack's watcher asks both. apack keeps
-17 variables beside its states waiting on them. The semantics below are pull request 242's, section 4.
+A state owns the lifetime of a resource. The host owns the resource itself. A step decides what should
+exist using only plain data. The [detailed design](../held-finished.md) specifies the protocol and the
+[execution plan](../plans/held-at-the-edge-execution.md#19-resource-lifetimes) separates the design from
+three implementation rows. The following is the contract to build.
 
-**A live held thing is changed without releasing it.** A hold may declare `update(held, args, scope)` beside
-`acquire` and `release`.
+**Declare what changes.** A short hold or a hold without dependencies takes input once on entry.
+A changing hold names its dependencies in `from`. Give `args` only those fields and diagnose undeclared
+reads. Re-evaluate only on relevant changes. Capture by [section 5.8](#58-a-kernel-holds-only-what-it-made).
+Equal arguments keep the resource. Finalize affected targets once per step, even when a handler budget
+halted it. Publish revocations and needed calls with that step. Never leave work waiting for unrelated
+input or allow an old grant against new data.
 
-- When what its `args` gives changes while the state stays, the runtime calls `update` where there is one, and
-  releases and acquires again where there is none.
-- Updates run one at a time. One that is overtaken before it starts is skipped, and one overtaken while it runs
-  has its signal aborted.
-- An `update` that throws goes to the hold's `failed`, or is a defect where there is none.
+- With `update(held, args, scope)`, reconcile the live resource in place. Keep at most one running operation
+  and the latest requested arguments. Skip superseded calls before they start. Signal a superseded running
+  update and await its settlement. Restore the desired configuration even after a partial update.
+- Without `update`, retire the old instance and confirm release before acquiring its replacement.
+  A clean acquisition failure can recover on a later distinct target. An uncertain teardown blocks reuse.
+  A failed update may have changed the resource. Stop granting access and retire it.
+- Publish lifecycle decisions through the durability gate. A successful acquire gives the host something to
+  clean up immediately. Only publication of the accepting step makes the instance available to work.
+- Separate [invocation, settlement and acknowledgement](../held-finished.md#who-can-start-and-finish-a-call).
+  A scheduler that starts an acquire and then throws cannot lose its result. Keep ownership through
+  late completion, block unsafe replacement and release any obtained handle exactly once.
 
-**A held value reaches the work that needs it.** Work on the state that holds it, or on a state below, is handed
-`use(name)`.
+**Borrow in work.** Use `await use(name, (held, { signal }) => …)`. The borrow ends when the callback
+returns, throws or settles. Its accounting stays in the host and costs no store steps. Step handlers cannot
+borrow. Work sees typed holds on its declaration path. Independently started states ask the resource owner
+for an operation. Neither a handle nor a borrow enters a snapshot, a log, a store row or a kernel configuration.
 
-- It takes only a name its path declares, and gives a promise of the held value: at once when the hold is live,
-  after `acquire` when it is not, and a rejection when the state is left or the acquire failed.
-- The value stays with the runtime. It is never in the configuration and never in a snapshot.
-- A handler of a step is handed no `use`, so undoing a step never means undoing a call on a handle.
-- When the state is left, the work's signal aborts, and `release` runs once what borrowed the value has let go. A
-  borrower that does not let go is a defect.
-- Two things the design has to settle, found by a review. A bare `await use(name)` does not say when the borrow
-  ends, short of the work settling, where `use(name, (held) => ...)` does. And a borrower blocked on a call that
-  only `release` unblocks, as a read on a handle that closing ends, waits for ever if `release` waits for it.
-- One more thing a review found is not design, and is fixed with `effect`'s move into `holds`: a cleanup that
-  returns a promise is not waited for in the forms the door wraps, though a hold's own `release` is. A drain
-  resolves with the cleanup still running.
+[Bind work](../held-finished.md#binding-the-request) when its effective input is selected. Bind a bare
+call at issue, a call with `args` after the handler's change when those arguments are captured, and
+an answer at preparation before its change. Preserve the binding through queues. Wait only for that
+target. Reject superseded work even if the path returns. A failed selector cannot expose the previous
+handle. If explicit input identifies a selection, validate it before the operation and on completion.
 
-Neither `update` nor `use` is built in the first three steps of section 13. They are written against `open-files.ts`
-first, and they are answered before apack moves. Until then an author's way through is a handle in a table beside the
-module, which is the thing the declared hold exists to end.
+Cancelling one borrower signals only that operation. Retirement signals the adapter to unblock all
+users of a departing instance. Both signals support abort listeners in an ES-only consumer. There is
+no separate `interrupt` callback.
+
+**Bound teardown.** Use one deadline across the operations a teardown waits for. Start with 10 seconds
+total and a 1-second borrower grace period inside it. A caller may shorten the deadline. Measure both
+defaults against pack unload before migrating. Durability remains separately accounted for. A timeout
+ends a wait and reports what was abandoned. Abandonment revokes any unstarted work, including writes.
+An exited hold skips even a queued short acquire. A timeout cannot prove an operation stopped.
+A late handle still has one owner responsible for releasing it. Require positive confirmation before
+exclusive reuse. See [what a drain establishes](../held-finished.md#bounding-teardown).
+
+**Evidence before apack moves.** Order all file reads per path even within one watch revision. Rearm
+after replacement and check for a write missed during the gap. Make one selection-scoped owner hold
+the repository and its watcher. Carry the UI selection through forwarding, grant and completion.
+Keep the borrow until a dispatched Git write actually settles. Confirm watcher teardown before handoff.
+Exercise each case on both kernels under cancellation, rollback, delayed publication and shutdown. The
+[17 variables counted](#what-apack-holds-today) include flags and counters. Removing the need for the
+resource maps is the goal. Only three of those variables are maps of running things.
 
 ### 6.5. One application through the package
 
@@ -1488,7 +1515,8 @@ wrote the four RFCs. Their agreement still needs independent review.
     [Section 5.8](#58-a-kernel-holds-only-what-it-made) specifies the contract. Row 18 measures the alternatives.
     The [permission migration](../plans/row-18/identity.md) belongs to apack before its switch to this runtime.
 
-Also settled: `graph/` is kept and frozen. It has a consumer, apack's pack build (`validate-graphs.ts`,
+Keep `graph/` frozen except for the hold options and dependencies in [§6.4](#64-what-is-held-finished).
+It has a consumer, apack's pack build (`validate-graphs.ts`,
 `validate-machine-handlers.ts`). It reads declared tables, removing `awaits` deletes its reader that follows
 returns, and what a new form costs it is counted in the ledger of forms. Pull request 242's `step()` from work is
 not built: it suspends a function between two commits, which the configuration cannot hold.
@@ -1513,7 +1541,7 @@ list. The [delivery changes](../plans/row-18/identity.md) belong to step 8. Revi
 | 3 | **One way to answer.** [6.1](#61-the-configuration-is-data), [6.3](#63-one-form-for-each-thing-meant) and [6.6](#66-a-ledger-of-forms): `awaits`, `onExit` and `effect` go, `done` becomes optional, `forward` is kept as data, what work was given goes into its entry in the same pass over `reference/` and the models that removes `WorkEntry.awaits`, and pull requests 237 to 239 are cut to replacements | The ledger of forms is a step of `npm run check`. One apack file with `async` answers is rewritten declared, held to "no real use gets worse" above |
 | 4 | The binding a field at a time, with `Bound.send`. It touches `package/` alone and goes once step 1's first pull request is in, whose failed commit `Bound.send` passes on | Appendix A.3 gives no needless run |
 | 5 | The rest of [section 7](#7-milestone-3-locality), the draft after 2 | Each row a claim with a measurement in the check |
-| 6 | [6.4](#64-what-is-held-finished) | `open-files.ts` rewritten on it |
+| 6 | [6.4](#64-what-is-held-finished), execution rows 19–22 | Open-file rearming and Git owner operations on both kernels, followed by bounded teardown and the [migration checks](../held-finished.md#evidence-for-migration) |
 | 7 | The runtime takes `calls`, after 1. Then [section 8](#8-the-dividend)'s first item for one system, once step 3 has removed `awaits` | The package's options are unchanged. A race seeded in an exemplar is found, and replayed from what the failure gave. A run that was not complete says so |
 | 8 | apack moves, after 1 to 3, 6, 7, 11, 12, 14 and 15, with its measures written first, with its adapter over elmdb's version 3 ([5.5](#55-what-leaves-waits-for-the-disk-on-apacks-store-too)), and after the key press of [section 6.1](#what-apack-holds-today) has a design. That design is apack's to write, in `@apackdev/sdk/fe`, and has no step here | Prove [apack's permission changes](../plans/row-18/identity.md#migration-checks) through its bus. The three items of 5.3 are done. The adapter passes the testing kit's cases for a store, and the reading of the delay on apack's store is in the adapter's pull request |
 | 9 | [6.5](#65-one-application-through-the-package) and [6.7](#67-a-manual-for-someone-building) | The workspace runs from the manual's examples. A seeded race in it is found and replayed |
@@ -1624,7 +1652,8 @@ step's prefix.
 - which of the 21 handlers fit a two-phase answer is from how many steps each raises, and 14 of them were
   counted and not read. None was rewritten;
 - that elmdb's nesting and its two failures behave as its source reads was not run;
-- the semantics of 6.4 were not written against an exemplar, and nothing holds them yet;
+- at the original review, 6.4 had no exemplar. The [revised design](../held-finished.md) specifies two.
+  Executable evidence belongs to rows 20–22 of the execution plan.
 - that a `Date` reaches a window as text is from the encoder. The app was not run to look at one;
 - that the types can refuse a field typed as a `Map` or a `Date` was not tried at the door;
 - whether the host's queues and the watermark's scan cost anything that matters;
