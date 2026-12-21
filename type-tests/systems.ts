@@ -139,6 +139,8 @@ declare const optionalKey: string | undefined
 export const resolveChild = (name: string, key?: string) => child(name, key)
 export const optionalChild: (name: string, key?: string) => unknown = child
 export const unkeyedChild = child(text, undefined)
+const byKey = child.bind(null, text)
+export const boundChildren = [byKey(), byKey('kid'), byKey(optionalKey)]
 
 // Any text is a name of such a shape, of the kind it declares, and takes that kind's key alone, typed any or not
 // holds: door.children-typed

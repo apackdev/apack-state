@@ -80,14 +80,15 @@ export type ChildOf<S> = <K extends StartedName<S>>(name: K, ...key: ChildKey<S,
 /** A name `S` says it starts a state under, or any name where it says nothing of what it starts. */
 export type StartedName<S> = [keyof AllStarts<S>] extends [never] ? string : keyof AllStarts<S> & string
 /**
- * The key of the state started under `K`: one for each of many, none for the one, and either where nothing says or
- * the name is typed `any`, which may be either. That `any`'s is none, beside the one for each of many the rest gives
- * it. Where the shape names its own, `K` is `string` only where it is `any`; where it names them by an index
- * signature, any text is one of them, of the kind that signature declares, and takes that kind's key alone.
+ * Without declared starts, keep a single optional tuple so forwarding a key or binding the name
+ * preserves both call forms under exactOptionalPropertyTypes. A union with [] loses the key on bind.
+ * Declared children take the key their start requires. A name typed any can also select a singleton
+ * unless a string index signature already determines the key for every name.
  */
-export type ChildKey<S, K extends string> =
-  | (string extends K ? (string extends keyof AllStarts<S> ? never : []) : never)
-  | ([keyof AllStarts<S>] extends [never] ? [key?: string | undefined] : StartKey<AllStarts<S>[K & keyof AllStarts<S>]>)
+export type ChildKey<S, K extends string> = [keyof AllStarts<S>] extends [never]
+  ? [key?: string | undefined]
+  : | (string extends K ? (string extends keyof AllStarts<S> ? never : []) : never)
+    | StartKey<AllStarts<S>[K & keyof AllStarts<S>]>
 
 /**
  * The handle of the state started under `K`: what the shape says runs there, or any state where it says nothing. It
