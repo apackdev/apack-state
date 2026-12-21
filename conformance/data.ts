@@ -2713,7 +2713,7 @@ export const data: readonly Case[] = [
             )
           }
 
-          // R11-2 & R12-3: copyDef/copyTable/copyEntryTable preserve arrays so both kernels refuse non-table definitions, data, tables, and entries
+          // Keep arrays intact so a kernel can diagnose one where a definition, table or entry belongs.
           const arrayDefCases: readonly [string, unknown, string][] = [
             ['array states', { states: [{ data: { x: 1 } }], initial: '0' }, 'declares states that is not a table'],
             ['array data', { data: [1, 2] }, 'declares data that is not a table'],

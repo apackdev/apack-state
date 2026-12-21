@@ -7,6 +7,7 @@
 //
 // This is the untyped door. The typed one, where a state's events, asks and data are checked, is built over it.
 
+import { entryTables } from './definition.ts'
 import { type Header, headerField, kindOf, remember } from './ownership.ts'
 
 // ---- Values ----
@@ -911,8 +912,6 @@ const checkPlainData = (value: unknown, what: string, names = false, nested = fa
   detachedDefaults.add(value)
 }
 
-/** The tables of a definition whose entries are tables themselves. */
-const NESTED = ['answers', 'arms', 'calls', 'holds', 'starts', 'follows', 'loads'] as const
 const ownEntries = (value: object, what: string): [string, unknown][] => {
   const out: [string, unknown][] = []
   for (const key of ownKeysOf(value, what)) {
@@ -932,7 +931,7 @@ const settleDef = (def: unknown, what: string, seen: Set<object>): void => {
   }
   checkPlainData(ownOf('data'), `${what}'s data`)
   checkPlainData(ownOf('postpones'), `${what}'s postpones`, true)
-  for (const key of NESTED) {
+  for (const key of entryTables) {
     const entries = ownOf(key)
     if (typeof entries !== 'object' || entries === null) continue
     for (const [name, entry] of ownEntries(entries, `${what}'s ${key}`)) {
@@ -957,6 +956,14 @@ const built = (): WeakSet<object> => {
   return (shared[DEFINED] ??= new WeakSet())
 }
 
+/** Settle the typed door's input without registering a half-built definition as startable. */
+export const detached = <D extends Def>(def: D): D => {
+  if (defined(def)) return def
+  const copy = detach(def)
+  settleDef(copy, 'the definition', new Set())
+  return copy
+}
+
 /**
  * A definition as a value: frozen, with every plain object and array reached from it through its own keys. It
  * throws for a table that is not a plain object, for a field read through a getter, or for non-plain data or a
@@ -964,9 +971,7 @@ const built = (): WeakSet<object> => {
  * not built here, which `defined` tells.
  */
 export const define = <D extends Def>(def: D): D => {
-  if (defined(def)) return def
-  const copy = detach(def)
-  settleDef(copy, 'the definition', new Set())
+  const copy = detached(def)
   if (typeof copy === 'object' && copy !== null) built().add(copy)
   return copy
 }
