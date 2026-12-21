@@ -5,10 +5,12 @@ import { stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
+import { setImmediate as turn } from 'node:timers/promises'
 import { clock } from './sqlite-store.mjs'
 import { openFiles } from '../../exemplars/open-files.ts'
 import { state, system } from '../../package/index.ts'
 import { waitFor } from '../../package/testing.ts'
+import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
 
@@ -112,6 +114,140 @@ for (const [label, start] of [
     equal(attempts, 1)
     match(seen.data().watchFailure, /Cleanup failed/)
   })
+
+  for (const initial of [true, false]) {
+    for (const event of ['replacement hint', 'write before coverage', 'failed first stat', 'late first sample']) {
+      const when = initial ? 'startup' : 'a later OPEN'
+      const replace = event !== 'write before coverage'
+      const compared = event === 'replacement hint' || !replace
+      test(`${label} ${event} during the opening scan at ${when}`, { timeout: 5000 }, async (t) => {
+        const sampled = Promise.withResolvers()
+        const deliver = Promise.withResolvers()
+        const arm = Promise.withResolvers()
+        const adding = Promise.withResolvers()
+        let read = 0
+        let current = signature(1)
+        let armed
+        let hint
+        const covered = []
+        const seen = editor(
+          t,
+          start,
+          {
+            ...inert,
+            stat: () => {
+              if (++read > 1) return current
+              sampled.resolve(current)
+              return deliver.promise
+            },
+            watch: (changed) => {
+              hint = changed
+              return {
+                async add() {
+                  adding.resolve()
+                  await arm.promise
+                  armed = current.inode
+                  covered.push(armed)
+                },
+                unwatch() {
+                  armed = undefined
+                },
+                close() {
+                  armed = undefined
+                },
+              }
+            },
+          },
+          initial ? [a] : [],
+        )
+        if (!initial) {
+          await seen.sys.settled()
+          await seen.send('OPEN', a)
+        }
+        const first = await sampled.promise
+        await adding.promise
+        if (!replace) current = signature(2)
+        arm.resolve()
+        await seen.until((data) => data.files[a].request === 2)
+        if (replace) {
+          current = signature(2, 10)
+          hint(a)
+          await seen.until((data) => data.files[a].request === 3)
+        }
+        equal([read, seen.data().files[a].signature, seen.notices()], [1, undefined, []])
+        if (event === 'failed first stat') deliver.reject(new Error('stat failed'))
+        else deliver.resolve(event === 'late first sample' ? current : first)
+        await seen.sys.settled()
+        equal(covered, replace ? [9, 10] : [9])
+        equal(seen.data().files[a].signature, current)
+        equal(
+          seen.notices().map((change) => change.mtimeMs),
+          compared ? [2] : [],
+        )
+        current = signature(3, current.inode)
+        if (armed === current.inode) hint(a)
+        await seen.sys.settled()
+        equal(seen.data().files[a].signature, current)
+        equal(
+          seen.notices().map((change) => change.mtimeMs),
+          compared ? [2, 3] : [3],
+        )
+        equal([seen.data().watched, seen.defects], [{ [a]: replace ? 2 : 1 }, []])
+      })
+    }
+  }
+
+  for (const action of ['add', 'unwatch']) {
+    test(`${label} repairs a superseded ${action} that rejects after changing coverage`, async (t) => {
+      const armed = new Set()
+      const changed = Promise.withResolvers()
+      const finish = Promise.withResolvers()
+      let failed = false
+      let closes = 0
+      const apply = async (method, path) => {
+        if (method === 'add') {
+          ok(!armed.has(path), 'never add a duplicate listener')
+          armed.add(path)
+        } else armed.delete(path)
+        if (!failed && path === b && method === action) {
+          failed = true
+          changed.resolve()
+          await finish.promise
+          throw Error('lost confirmation')
+        }
+      }
+      const adding = action === 'add'
+      const seen = editor(
+        t,
+        start,
+        {
+          ...inert,
+          stat: () => signature(1),
+          watch: () => ({
+            add: (path) => apply('add', path),
+            unwatch: (path) => apply('unwatch', path),
+            close() {
+              armed.clear()
+              closes++
+            },
+          }),
+        },
+        adding ? [a] : [a, b],
+      )
+      await seen.sys.settled()
+      await seen.send(adding ? 'OPEN' : 'CLOSE', b)
+      await changed.promise
+      equal([...armed], adding ? [a, b] : [a])
+      await seen.send(adding ? 'CLOSE' : 'OPEN', b)
+      finish.resolve()
+      await seen.sys.settled()
+      equal([...armed], Object.keys(seen.data().watched))
+      equal([seen.data().watchFailure, seen.defects, closes], [null, [], 0])
+      await seen.sys.stop(seen.root)
+      equal([armed.size, closes], [0, 1])
+    })
+  }
+
   // holds: held.follows-fields
   test(
     `${label} detects a missed write after arming, then follows the replacement inode`,
@@ -121,11 +257,15 @@ for (const [label, start] of [
       const path = join(root, 'note')
       const added = Promise.withResolvers()
       const arm = Promise.withResolvers()
+      const sampled = Promise.withResolvers()
+      const deliver = Promise.withResolvers()
+      let delay = false
       const armed = new Map()
       const log = []
       const events = []
       t.after(() => {
         arm.resolve()
+        deliver.resolve()
         for (const file of armed.values()) file.close()
         rmSync(root, { recursive: true, force: true })
       })
@@ -134,26 +274,31 @@ for (const [label, start] of [
         resolve: (name) => resolve(root, name),
         stat: async (name) => {
           const { ino, mtimeMs, size } = await stat(name)
+          if (delay) {
+            delay = false
+            sampled.resolve()
+            await deliver.promise
+          }
           return { inode: ino, mtimeMs, size }
         },
         watch: (changed) => {
           log.push('watch')
           return {
-            add: (name) => {
+            add: async (name) => {
               added.resolve()
-              // Returning from add does not cover this path. fs.watch installs the native listener later.
-              return arm.promise.then(() => {
-                const file = watch(name, { persistent: false }, () => {
-                  if (armed.get(name) !== file) return
-                  events.push(name)
-                  changed(name)
-                })
-                armed.set(name, file)
-                log.push('armed')
+              await arm.promise
+              const file = watch(name, { persistent: false }, () => {
+                if (armed.get(name) !== file) return
+                events.push(name)
+                changed(name)
               })
+              armed.set(name, file)
+              // On macOS the descriptor can miss writes until the loop polls it.
+              await turn()
+              log.push('armed')
             },
             unwatch: (name) => {
-              armed.get(name).close()
+              armed.get(name)?.close()
               armed.delete(name)
               log.push('unwatch')
             },
@@ -176,23 +321,34 @@ for (const [label, start] of [
       await seen.sys.settled()
       equal([seen.data().files[path].signature.size, seen.notices().map((change) => change.path)], [3, ['./note']])
 
+      // Keep the old inode's first stat pending across an observed replacement.
+      delay = true
+      await seen.send('REOPEN', './note')
+      await sampled.promise
+      await seen.until((data) => data.files[path].request >= 2)
       const other = join(root, 'new')
       writeFileSync(other, 'newer')
       renameSync(other, path)
       // CHECK_ALL also covers platforms which never notify the old descriptor of the rename.
       await seen.send('CHECK_ALL')
+      equal(seen.data().files[path].signature, undefined)
+      deliver.resolve()
       await seen.sys.settled()
-      equal(seen.data().watched, { [path]: 2 })
-      equal(log, ['watch', 'armed', 'unwatch', 'armed'])
+      equal(seen.data().watched, { [path]: 3 })
+      equal(log, ['watch', 'armed', 'unwatch', 'armed', 'unwatch', 'armed'])
       equal([...armed.keys()], [path])
       events.length = 0
       writeFileSync(path, 'after replacement')
       await seen.until((data) => data.files[path]?.signature?.size === 17)
       ok(events.includes(path), 'the new descriptor actually hears the next write')
       await seen.sys.settled()
-      equal(seen.data().watched, { [path]: 2 })
+      equal(seen.data().watched, { [path]: 3 })
+      equal(
+        seen.notices().map((notice) => notice.path),
+        ['./note', './note', './note'],
+      )
       await seen.sys.stop(seen.root)
-      equal([log.slice(4), armed.size, seen.defects], [['close'], 0, []])
+      equal([log.slice(6), armed.size, seen.defects], [['close'], 0, []])
     },
   )
 
@@ -435,4 +591,76 @@ for (const [label, start] of [
       equal(log.filter((entry) => entry === 'close').length, clean ? 2 : 1)
     })
   }
+}
+
+// Inject a delayed work scheduler through the runtime port.
+for (const [label, kernel] of Object.entries({ core, reference })) {
+  for (const check of [true, false])
+    for (const cleanupFirst of [true, false]) {
+      test(`${label} ${check ? 'CHECK' : 'opening read'} starts ${cleanupFirst ? 'after' : 'before'} CLOSE cleanup`, async (t) => {
+        const queued = []
+        const blocked = Promise.withResolvers()
+        let delay = !check
+        let reads = 0
+        const sys = runtime(kernel)({
+          clock,
+          calls(kind, _id, job, landed) {
+            const run = () =>
+              Promise.resolve(job()).then(
+                (value) => landed({ ok: true, value }),
+                (error) => landed({ ok: false, error }),
+              )
+            if (delay && kind === 'work') queued.push(run)
+            else run()
+          },
+        })
+        t.after(() => {
+          blocked.resolve(signature(1))
+          sys.close()
+        })
+        const files = sys.start(
+          'files',
+          openFiles({
+            ...inert,
+            stat() {
+              if (!delay) return signature(1)
+              reads++
+              return blocked.promise
+            },
+          }),
+        )
+        await sys.settled()
+        await sys.send(files, { type: 'OPEN', path: a })
+        if (check) await sys.settled()
+        else await waitFor(sys, files, ({ data }) => data.files[a].request >= 2, { signal: t.signal })
+        delay = true
+        const checking = check ? sys.ask(files, 'CHECK') : undefined
+        ok(queued.length > 0)
+        await sys.send(files, { type: 'CLOSE', path: a })
+        const forget = queued.pop()
+        if (cleanupFirst) await forget()
+        equal(sys.read(files).data.files, {})
+        const jobs = queued.map((run) => run())
+        // A CHECK covers multiple paths and remains live. Its scan may start until
+        // forget runs. The opening read has its own signal, cancelled at CLOSE.
+        if (!cleanupFirst) await forget()
+        let settled = false
+        const finished = (checking ?? sys.stop(files)).then((result) => {
+          if (check) ok(result.ok)
+          settled = true
+        })
+        await turn()
+        const before = [reads, settled]
+        blocked.resolve(signature(2))
+        await Promise.all([...jobs, finished])
+        equal(before, [check && !cleanupFirst ? 1 : 0, true], 'CHECK and stop can settle before the disk responds')
+        if (check) {
+          delay = false
+          await sys.send(files, { type: 'OPEN', path: a })
+          await sys.settled()
+          equal(sys.read(files).data.files[a].signature, signature(1))
+          await sys.stop(files)
+        }
+      })
+    }
 }

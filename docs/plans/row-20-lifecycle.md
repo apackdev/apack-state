@@ -66,8 +66,13 @@ Every opening gets a plain object shared by its tickets. The scan adapter keys p
 that object, so two owners of one definition can close the same path independently. This uses
 [the existing handover identity guarantee](row-18/decisions.md#which-snapshot-to-reuse).
 The state checks both the opening revision and the order of requests across single and batch reads.
-This keeps stale samples from triggering a badge or rearming a closed path. Application migration and
-deadline trials are separate work.
+An opening sample delivered late is useful only for comparison. A hint while that baseline is
+unknown requires a fresh registration on the next successful sample, even if both stats saw the
+replacement. Tests check the next physical write as well as the recorded inode. A rejected
+`add` or `unwatch` can have changed coverage already, so synchronization clears uncertain paths
+through idempotent removal. Closing a path cancels its own reads. Once the cleanup job runs,
+no queued check can restart a scan for that opening. Tests run the jobs in both orders.
+Application migration and deadline trials are separate work.
 
 ### What would break these guarantees
 

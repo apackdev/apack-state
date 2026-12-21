@@ -17,15 +17,17 @@ type File = {
   request: number
   signature?: Signature
   failure?: string
+  uncertain?: true
   changed: boolean
 }
 type Files = Record<string, File>
 type Ticket = { opening: Opening; revision: number; request: number }
-type Sample = { signature: Signature } | { failure: string }
+type Sample = { signature: Signature; baseline?: Signature } | { failure: string }
 
 interface Watcher {
   /** Resolves only when the path is covered, even if the underlying add returned sooner. */
   add(path: string): Promise<void>
+  /** Idempotent even when a previous add or unwatch failed after changing coverage. */
   unwatch(path: string): void | Promise<void>
   close(): void | Promise<void>
 }
@@ -40,17 +42,20 @@ interface Disk {
 
 // Keep the physical state of this one watcher. A cancelled update may have armed only some paths.
 const synchronize = (watcher: Watcher, armed: (path: string, revision: number) => void) => {
-  const current = new Map<string, number>()
+  // A rejection can follow a physical change. Clear uncertain paths before trusting coverage again.
+  const current = new Map<string, number | null>()
   return async (wanted: Read<Watched>, signal: Signal) => {
     for (const [path, revision] of current) {
       if (signal.aborted) return
-      if (wanted[path] === revision) continue
+      if (revision !== null && wanted[path] === revision) continue
+      current.set(path, null)
       await watcher.unwatch(path)
       current.delete(path)
     }
     for (const [path, revision] of Object.entries(wanted)) {
       if (signal.aborted) return
       if (current.has(path)) continue
+      current.set(path, null)
       await watcher.add(path)
       current.set(path, revision)
       armed(path, revision)
@@ -72,7 +77,11 @@ const describe = (error: unknown): string => {
 const scans = (disk: Disk) => {
   type Result = Promise<Sample | undefined>
   type Batch = { revision: number; active: Result; trailing?: Result; cancel: () => void }
-  const pending = new WeakMap<Opening, Batch>()
+  // null permanently closes this opening, including any jobs still queued by the scheduler.
+  const pending = new WeakMap<Opening, Batch | null>()
+  // The opening stat can finish after a hint has requested a trailing scan. Keep its
+  // signature for comparison only. The latest ticket still owns the whole decision.
+  const baseline = new WeakMap<Opening, Signature>()
   const sample = async (path: string): Promise<Sample> => {
     try {
       return { signature: await disk.stat(path) }
@@ -82,25 +91,33 @@ const scans = (disk: Disk) => {
   }
   const forget = (opening: Opening) => {
     const batch = pending.get(opening)
-    pending.delete(opening)
+    pending.set(opening, null)
+    baseline.delete(opening)
     batch?.cancel()
   }
   const read = (ticket: Ticket): Result => {
     const { opening, revision } = ticket
     const batch = pending.get(opening)
+    if (batch === null) return Promise.resolve(undefined)
     if (batch) {
       if (batch.revision > revision) return Promise.resolve(undefined)
       if (batch.revision === revision) {
         return (batch.trailing ??= batch.active.then((result) => result && read(ticket)))
       }
-      forget(opening)
+      // A rearm cancels the previous scan but keeps the opening live.
+      batch.cancel()
     }
     let cancel!: () => void
     const closed = new Promise<undefined>((done) => {
       cancel = () => done(undefined)
     })
     const active = Promise.race([sample(opening.path), closed]).then((result) => {
-      if (pending.get(opening)?.active === active) pending.delete(opening)
+      if (pending.get(opening)?.active !== active) return undefined
+      pending.delete(opening)
+      if (result && 'signature' in result) {
+        if (ticket.request === 1) baseline.set(opening, result.signature && { ...result.signature })
+        else if (baseline.has(opening)) return { ...result, baseline: baseline.get(opening)! }
+      }
       return result
     })
     pending.set(opening, { revision, active, cancel })
@@ -227,7 +244,8 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
       forget: many({ work: forget }),
       read: each({
         whenPending: 'restart',
-        work: read,
+        // A queued call may start after CLOSE but before its forget job.
+        work: (ticket, { signal }) => (signal.aborted ? undefined : read(ticket)),
         done: (outcome, { input, raise }) => {
           if (outcome.ok && outcome.value) raise({ type: 'SAMPLED', ticket: input, result: outcome.value })
         },
@@ -235,8 +253,12 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
     }),
     internal: {
       FS_EVENT: ({ path, revision }, { data, call }) => {
-        if (!data.files[path] || (revision !== undefined && data.watched[path] !== revision)) return
+        const file = data.files[path]
+        if (!file || (revision !== undefined && data.watched[path] !== revision)) return
         const { tickets, files } = issue(data, [path])
+        // A native hint before the first signature can mean the inode was replaced
+        // before either stat sampled it. Only the latest successful read may rearm.
+        if (revision === undefined && file.signature === undefined) files[path] = { ...files[path]!, uncertain: true }
         call('read', path, tickets[0]!)
         return { data: { files } }
       },
@@ -246,7 +268,7 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
         if (data.watched[path] !== revision || file?.opening !== opening || file.request !== request) return
         if ('failure' in result)
           return { data: { files: { ...data.files, [path]: { ...file, failure: result.failure } } } }
-        const { signature: before, openedAs } = file
+        const { signature: before = result.baseline, openedAs } = file
         const { signature } = result
         const changed =
           before !== undefined &&
@@ -257,16 +279,17 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
           ...data.files,
           [path]: { opening, openedAs, request, signature, changed: changed || file.changed },
         }
-        if (!changed) return { data: { files } }
-        report({
-          type: 'FILE_CHANGED',
-          change: {
-            path: openedAs,
-            mtimeMs: signature?.mtimeMs ?? now,
-            changeType: signature === null ? 'unlink' : before === null ? 'add' : 'change',
-          },
-        })
-        if (!signature || before?.inode === signature.inode) return { data: { files } }
+        if (changed)
+          report({
+            type: 'FILE_CHANGED',
+            change: {
+              path: openedAs,
+              mtimeMs: signature?.mtimeMs ?? now,
+              changeType: signature === null ? 'unlink' : before === null ? 'add' : 'change',
+            },
+          })
+        const replaced = changed && before?.inode !== signature?.inode
+        if (!signature || (!file.uncertain && !replaced)) return { data: { files } }
         const next = data.next + 1
         return { data: { files, next, watched: { ...data.watched, [path]: next } } }
       },
@@ -305,7 +328,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
             live.add(path)
           },
           unwatch: (path) => {
-            ok(live.delete(path), 'only covered paths need unwatching')
+            live.delete(path)
           },
           close: () => {
             closes++

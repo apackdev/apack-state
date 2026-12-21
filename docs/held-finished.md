@@ -191,9 +191,10 @@ the cycle before launching another update. Block grants as for invalid selection
 Carry the initiating cause through entry-only holds, including short holds. A child started during
 reconciliation inherits the cause of entry and the last actual edits to its changed dependencies.
 A pending child keeps its cause per key across evaluations that return equal arguments, even
-when another child changes. An unrelated postponed event can neither add nor erase that cause.
-Only still-entered slots can
-participate in another selection. Drop departed identifiers as the chain advances.
+when another child changes. A pending removal keeps the cause that dropped that key until exit
+or restoration. An unrelated postponed event can neither add nor erase that cause.
+Only still-entered slots can participate in another selection. Drop departed identifiers as
+the chain advances.
 An independent later input starts a new chain. The [file watcher](#open-files) illustrates why
 the distinction depends on what caused the change, even when an update is in flight.
 A halt or step limit must still admit teardown and late settlements.
@@ -609,7 +610,13 @@ adapter actually armed. Unwatch and re-add changed revisions. Confirm arming bef
 stat that catches a write in the gap. Chokidar 3's `add()` returns immediately and its initial
 `ready` event does not repeat for each addition. Require an adapter with an observable arming
 boundary or keep checking across the gap until coverage is established. Test a write after
-`add()` returns and before the watch is effective.
+`add()` returns and before the watch is effective. The filesystem test gives Node a poll turn
+after registration on macOS. That turn is specific to the test adapter, not a readiness protocol.
+
+Mark a path uncertain **before** attempting to add or remove it. An adapter can throw after
+changing coverage. A later sync must remove any uncertain registration before it can trust or
+re-add the path. This requires idempotent `unwatch`. If that is unavailable, replace the watcher
+after confirmed teardown.
 
 **Order reads separately from watch revisions.** A stable watch can still get an old result last.
 Use one sequence per open path across the initial stat, `FS_EVENT`, `CHECK`, `CHECK_ALL` and the
@@ -626,12 +633,20 @@ for a report that directly changes the watcher's inputs.
 
 - Record path, watch revision and request number at issue. Apply a result or failure only if all
   three still match the latest request. A newer failure cannot authorize an old success. Drop the
-  read state on removal. Reject a late result from a previous opening of the same path.
+  read state on removal. CLOSE cancels the path's own read immediately. The `forget` job closes
+  that opening to future scans. A CHECK spanning several paths can start a stat until `forget`
+  runs. The scheduler must let cleanup start while a stat is pending to release CHECK without
+  waiting on disk. A new watch revision keeps the opening live. A reopen uses a new identity.
 - Prefer one stat in flight with one trailing rescan per path. Repeated hints update the trailing
   request. A check joins a read issued to cover it or a later request. Settle its callers on success,
   failure, supersession or close. Do not let a superseded read decide a badge or rearm the watcher.
   Keep sequencing out of `watched` so a stat cannot trigger its own update.
-- Establish a baseline signature first. The initial stat is silent. Inject a late `CHECK` result
+- Establish a baseline signature first. The initial stat is silent. A delayed first sample can
+  supply a comparison baseline. Only the newest successful request may publish a change or
+  rearm. A native hint before a baseline is known makes coverage uncertain. Rearm once on the
+  next successful sample of an existing file, even if the opening stat failed or both samples
+  saw the new inode. Without a hint, two identical samples cannot reveal which inode was armed.
+- Inject a late `CHECK` result
   sampled at 1 after `CHECK_ALL` applied 2 on the **same inode**.
   The only notification is 2. Checking unchanged data again is quiet. Test the acceptance rule with
   inverted deliveries even when the adapter serializes reads. Also test a lower timestamp for a real
