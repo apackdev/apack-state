@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { createApp, effect, effectScope, inject } from 'vue'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
-import { runtime } from '../../runtime/index.ts'
+import { forBinding, runtime } from '../../runtime/index.ts'
 import { state } from '../../package/index.ts'
 import { manualClock } from '../../package/testing.ts'
 // Each installation has its own binding subscription, even when it uses the same Vue and runtime.
@@ -40,6 +40,47 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     await counter.send({ type: 'INC' })
     assert.equal(counter.state.value.data.n, 1)
   })
+
+  for (const [target, address] of [
+    ['restarted state', 'counter'],
+    ['different address', 'other'],
+  ]) {
+    test(name + ': an incompatible provider cannot forward a click to a ' + target, async (t) => {
+      const sys = runtime(kernel)({ clock: manualClock() })
+      const scope = effectScope()
+      t.after(() => {
+        scope.stop()
+        sys.close()
+      })
+      const def = state()({ data: { n: 0 }, on: { INC: () => ({ data: { n: 1 } }) } })
+      const handle = sys.start('counter', def)
+      const app = createApp({})
+      let deliver
+      // Older providers share the injection key and expose ops, but their private target
+      // symbol cannot carry this reader's run. Only the address would survive forwarding.
+      app.provide(Symbol.for('@apackdev/state/vue/system'), {
+        ...forBinding(sys),
+        async send({ ref }, event) {
+          assert.equal(ref, 'counter')
+          deliver = () => sys.send({ ref: address }, event)
+        },
+      })
+      const counter = scope.run(() => app.runWithContext(() => second().useState('counter')))
+      assert.equal(counter.state.value.data.n, 0)
+      let failure
+      try {
+        await counter.send({ type: 'INC' })
+      } catch (error) {
+        failure = error
+      }
+      await sys.stop(handle)
+      const next = sys.start(address, def)
+      await deliver?.()
+      assert.equal(sys.read(next).data.n, 0)
+      assert.equal(deliver, undefined)
+      assert.match(failure?.message, /compatible/)
+    })
+  }
 
   for (const [where, watch] of [
     ['same', vueBinding],

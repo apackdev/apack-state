@@ -248,7 +248,9 @@ track. A nested provider restores the enclosing call's tracking rules when it re
 When the provider uses this installation's original runtime `send`, the binding passes the
 displayed run and delivery receipt straight to that runtime. A decorator or a different installation
 receives a marked handle so the run and receipt can follow a queued send. Both paths use the same
-address checks and host delivery.
+address checks and host delivery. A provider that exposes run information must register its binding
+with the reader's delivery protocol. If the versions cannot share the target mark, the reader refuses
+the send before the provider can forward it to another address or a restarted state.
 A decorator that waits before forwarding owns that wait. Forward the original handle to preserve
 isolation after returning. Capture begins when the decorator calls the runtime.
 A stand-in implementing its own `send` decides how to handle its argument.

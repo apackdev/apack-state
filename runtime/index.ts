@@ -670,8 +670,10 @@ export const sendRun = (
   delivery?: Delivery,
   adapter?: Adapter,
 ): Promise<void> => {
-  const { ops } = system
-  if (!ops) throw new Error('sendRun requires a system made by runtime()')
+  // An older provider can share the Vue injection key and expose ops without understanding
+  // our target mark. Forwarding to it would turn a click for one run into an address-only send.
+  const ops = runOps.get(system)
+  if (!ops) throw new Error('sendRun requires a system made by runtime() with a compatible Vue binding')
   return forward(system, { ref }, event, adapter, ops, run, delivery)
 }
 
