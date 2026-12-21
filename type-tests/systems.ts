@@ -125,6 +125,7 @@ const parent = state<{ data: { keys: readonly string[] } }>()({
 declare const sys: System
 /** What a component has as `child` of a state whose shape says nothing of what it starts. */
 declare const child: ChildOf<Shape>
+const componentChild = child('kid', 'a')
 const top = sys.start('parent', parent)
 const owned = sys.at(address(top.ref, 'kid', 'a'), kid)
 
@@ -158,8 +159,11 @@ export const stopping = [
   sys.read(owned)?.data.n satisfies number | undefined,
   // @ts-expect-error and is its starter's to stop
   sys.stop(owned),
-  // @ts-expect-error as is one a component has as its child
-  sys.stop(child('kid', 'a', kid)),
+  child('kid'),
+  // @ts-expect-error even without declared starts a component cannot supply a child definition
+  child('kid', 'a', kid),
+  // @ts-expect-error the component's child is its starter's to stop
+  sys.stop(componentChild),
   // @ts-expect-error and one a system reaches by the state that started it
   sys.stop(sys.child(top, 'kid', 'a')),
   // which is read as any is

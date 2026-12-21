@@ -1,6 +1,6 @@
 // The states the component files in this folder read, and the `useState` typed for them. In the app a pack's
 // generated facade would give both.
-import { given, state } from '../../package/index.ts'
+import { given, state, type Each } from '../../package/index.ts'
 import { vueBinding } from '../../package/vue.ts'
 
 type Card = { given: { id: string; label: string }; data: { bumps: number } }
@@ -11,6 +11,7 @@ export const card = state<Card, { type: 'BUMP' }>()({
 
 type Board = {
   data: { title: string; items: Readonly<Record<string, string>> }
+  starts: { card: Each<typeof card> }
   states: { list: {}; open: { given: { openId: string } } }
 }
 export type BoardEvent =

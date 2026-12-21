@@ -28,7 +28,16 @@ import {
   type Written,
 } from '../door/index.ts'
 import type { Delivery } from '../host/delivery.ts'
-import { CommitFailed, host, type Calls, type Clock, type StepEnded, type Store, type Tie } from '../host/index.ts'
+import {
+  CommitFailed,
+  host,
+  type Calls,
+  type Clock,
+  type Ports,
+  type StepEnded,
+  type Store,
+  type Tie,
+} from '../host/index.ts'
 
 export { CommitFailed, type Calls, type Clock, type Shown, type StepEnded, type Store, type Tie }
 
@@ -63,17 +72,10 @@ type OwnedOf<T> =
   T extends Each<infer X> ? OwnedOf<X> : T extends State<infer S, infer E, infer A> ? Owned<S, E, A> : never
 
 /**
- * Reaches a state another started, by the name it is declared under and the key where it is one of many. Where the
- * shape of the state that started it says what it starts, it is one of those, and the handle is that state's; where
- * it says nothing, it is any name, and the handle is the one the definition named with it says, or any state's.
+ * Reaches a state by the name its starter declares and the key where it is one of many.
+ * Without declared starts, any name and optional key give a handle of no particular state.
  */
-export type ChildOf<S> = [keyof AllStarts<S>] extends [never]
-  ? <T extends Shape = Shape, E extends AnyEvent = AnyEvent, A extends Asks = Asks>(
-      name: string,
-      key?: string,
-      of?: State<T, E, A>,
-    ) => Owned<T, E, A>
-  : <K extends StartedName<S>>(name: K, ...key: ChildKey<S, K>) => ChildHandle<S, K>
+export type ChildOf<S> = <K extends StartedName<S>>(name: K, ...key: ChildKey<S, K>) => ChildHandle<S, K>
 
 /** A name `S` says it starts a state under, or any name where it says nothing of what it starts. */
 export type StartedName<S> = [keyof AllStarts<S>] extends [never] ? string : keyof AllStarts<S> & string
@@ -101,13 +103,10 @@ export type ChildHandle<S, K extends string> = [keyof AllStarts<S>] extends [nev
  */
 export type Giving<S> = S extends { readonly given: infer G } ? [given: Required<G> | Read<Required<G>>] : []
 
-/** How an ask of `Q` ends. */
-export type Ended<Q extends AskShape> = AskEnded<Q>
-
 /** An ask under way, and a promise of how it ends: awaited, it is what `outcome` is. */
-export interface Asking<Q extends AskShape = AskShape> extends Promise<Ended<Q>> {
+export interface Asking<Q extends AskShape = AskShape> extends Promise<AskEnded<Q>> {
   /** How it ends. It always ends: with an answer, or with why there is none. */
-  readonly outcome: Promise<Ended<Q>>
+  readonly outcome: Promise<AskEnded<Q>>
   /** Whoever asked has gone: the ask is given up, and nothing is sent for it. */
   readonly gone: () => void
 }
@@ -181,7 +180,7 @@ export interface Defect {
   readonly error?: unknown
 }
 
-export interface Options {
+export interface Options extends Pick<Ports, 'sync'> {
   /** Removed. Use `volatile` for the nested transaction wrapper or supply a `store`. */
   readonly transact?: never
   /** What this system is called where its steps tie to another's. */
@@ -194,26 +193,6 @@ export interface Options {
    * handlers of the same step intact. Must support nesting. Outputs leave without waiting for disk.
    */
   readonly volatile?: <T>(this: void, run: () => T) => T
-  /**
-   * Sync pacing and two-tier stall bounds for a watermark store. Does not cover a synchronous `Store.step` call
-   * blocking the JS thread (a blocked thread runs no timer).
-   */
-  readonly sync?: {
-    /** Steps in one turn before the host asks for a sync. Default `64`. */
-    readonly turnSteps?: number
-    /** Soft time bound (ms) since a sync was asked for. Default `1_000`. */
-    readonly softMs?: number
-    /**
-     * Hard time bound in ms. Default `30_000`. When the soft timer fires, the host arms the remaining
-     * `hardMs - softMs` before reporting the warning. A late soft timer delays the hard bound by the same amount.
-     * Equal bounds use a single timer.
-     */
-    readonly hardMs?: number
-    /** Soft held-step count bound. Default `1_024`. */
-    readonly softHeld?: number
-    /** Hard held-step count bound. Default `16_384`. */
-    readonly hardHeld?: number
-  }
   readonly clock: Clock
   /** Calls what is outside the kernel: work, acquire and release. Without it, the host runs them as promises. */
   readonly calls?: Calls
@@ -612,9 +591,6 @@ export const forBinding = outsideHandler((system: BindingSource): Binding => {
   if (ops) runOps.set(binding, ops)
   return binding
 })
-
-export const shownRun = (system: Binding | System, of: { readonly ref: string }): number | undefined =>
-  runOps.get(system)?.run(of.ref)
 
 // A provider can transform both arguments or forward more than once.
 // Only runtime event capture uses the adapter. The provider's own reads

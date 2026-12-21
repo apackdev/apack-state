@@ -82,10 +82,18 @@ below, and its evidence is apack's own chain.
 
 ## Current authoring API
 
-The [execution plan](plans/held-at-the-edge-execution.md) tracks the changes through #284.
-For migration, replace `effect` and `onExit` with a named hold and replace `stateIn<N>({ peers })` with
-`defineNet<N>({ peers }).state`. Use `answer({ work, done })` for the former `awaits` helper.
-The [design](design.md) and [claims](claims.md) describe the current contract.
+The [execution plan](plans/held-at-the-edge-execution.md) includes
+[snapshot ownership](plans/row-18/decisions.md). The [design](design.md) and [claims](claims.md) describe
+the current contract.
+
+- Use `AskEnded<Q>` for the outcome of an ask. This replaces the duplicate `Ended<Q>` alias.
+- Declare a keyed child in the parent shape as `starts: { card: Each<typeof card> }`. In Vue,
+  call `child('card', id)`. Omit the key for a singleton. Remove the old third argument from
+  component and generator fixtures. Without declared starts the handle carries no specific child type.
+  [Board.vue](../type-tests/vue-templates/Board.vue) and [its shape](../type-tests/vue-templates/board.mts)
+  show both sides.
+- Replace `effect` and `onExit` with a named hold and `stateIn<N>({ peers })` with
+  `defineNet<N>({ peers }).state`. Use `answer({ work, done })` for the former `awaits` helper.
 
 The owner's standard: nothing a state author writes is worse than with `legacy`. Each item is decided in
 `docs/design.md`, held by claims on the reference and `core/` alike, typed by type-tests at legacy's inferences, and
@@ -114,15 +122,10 @@ mutation-tested on a copy.
 
 ## What is left
 
-- Stage 6: apack on the new package, as one pull request left for the owner. Under way in the monorepo worktree
-  `monorepo-worktrees.noindex/state-new-kernel`, branch `session/state-new-kernel`, cut from
-  `feat/state-cutover-hardening` (apack's `master` does not use this package yet: pull requests 677 and 719 of the
-  monorepo bring it in, and the move sits on 719). The worktree's `package.json` pins `pkg-51a2439`, with a build of
-  210 laid over `node_modules/@apackdev/state/dist` by hand; the pin moves to the `pkg-<commit>` of the `master` this
-  file lands on, which holds everything above, and nothing has moved it yet.
-  Order: the SDK and the pack generator; then the host, server, renderer and test kit beside the built-in pack's
-  features, templates and fixture packs; then the cross-feature specs and one chain run. apack's two pack validators
-  (`validate-graphs.ts`, `validate-machine-handlers.ts`) move to `@apackdev/state/graph`.
+- For the apack migration, test a published `master` tarball with the SDK and pack generator, host, server,
+  renderer, built-in packs and cross-feature tests. Run apack's chain before switching the pin. Move both pack
+  validators to [the graph API](design.md#the-graph-analyser). In particular, use `findStateDefinitions` and
+  `STATE_KEYS` in the handler checker. Looking for `def` and `_` on a state misses the new definitions.
 - A `{ ref }` is not typed from its text against a system's states, which the owner asked for. What blocks it is outside
   the package: apack sends through a `System` held to no net (`apack-sdk/src/runtime/fe-host.ts:63`,
   `apack-sdk/src/fe/navigation.ts:19`, `apack-sdk/src/fe/shell.ts:111`,

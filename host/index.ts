@@ -450,13 +450,7 @@ const safeReason = (value: unknown): string => {
 const hasOutput = (outputs: readonly Output[]): boolean =>
   outputs.some((output) => output.kind !== 'log' && output.kind !== 'ended')
 
-interface ResolvedSyncBounds {
-  readonly turnSteps: number
-  readonly softMs: number
-  readonly hardMs: number
-  readonly softHeld: number
-  readonly hardHeld: number
-}
+type ResolvedSyncBounds = Required<NonNullable<Ports['sync']>>
 
 const DEFAULT_SYNC_BOUNDS: ResolvedSyncBounds = {
   turnSteps: 64,
@@ -2279,7 +2273,6 @@ export const host = outsideHandler((ports: Ports): Host => {
               delivery.published = {
                 value: same(to, kernel.read(shown, to)),
                 changed: outputs?.some((one) => one.kind === 'publish' && one.changed.includes(to)) ?? false,
-                run: kernel.run(shown, to),
               }
             }
             resolve()

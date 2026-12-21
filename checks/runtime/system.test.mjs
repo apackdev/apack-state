@@ -10,7 +10,7 @@ import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import * as runtimeMod from '../../runtime/index.ts'
-import { runtime, sendRun, shownRun } from '../../runtime/index.ts'
+import { forBinding, runtime, sendRun } from '../../runtime/index.ts'
 import { sim } from '../../sim/index.ts'
 
 const kernels = [
@@ -951,7 +951,7 @@ for (const [name, kernel] of kernels) {
     equal([...orders].toSorted(), ['a,b', 'b,a'], 'both work landing orders are explored through sim.calls')
   })
 
-  test(`${name}: internal shownRun and sendRun target one run, check unnamed addresses, and reject non-runtime systems`, async (t) => {
+  test(`${name}: a binding targets the displayed run, checks unnamed addresses and rejects non-runtime systems`, async (t) => {
     const traces = []
     const { sys, defects } = make(t, kernel, { trace: (about, line) => void traces.push({ about, line }) })
     const def = state()({
@@ -960,9 +960,11 @@ for (const [name, kernel] of kernels) {
     })
 
     equal('askRun' in runtimeMod, false, 'unused askRun is not exported from runtime')
-    equal(shownRun(sys, sys.at('s')), undefined, 'shownRun is undefined before start')
+    const binding = forBinding(sys)
+    const { run } = binding.ops
+    equal(run('s'), undefined, 'no run before start')
     // Unnamed address defect matches System.send
-    await sendRun(sys, sys.at('ghost'), { type: 'INC' }, 1)
+    await sendRun(binding, sys.at('ghost'), { type: 'INC' }, 1)
     equal(defects.length, 1, 'sendRun to unnamed address reports a defect')
     ok(
       defects[0].includes('ghost was sent INC, and no state was ever started there or could be'),
@@ -971,35 +973,37 @@ for (const [name, kernel] of kernels) {
     defects.length = 0
 
     const h = sys.start('s', def)
-    const run1 = shownRun(sys, h)
-    ok(typeof run1 === 'number' && run1 > 0, 'shownRun returns positive run id once shown')
-    await sendRun(sys, h, { type: 'INC' }, run1)
+    const run1 = run(h.ref)
+    ok(typeof run1 === 'number' && run1 > 0, 'the displayed run has a positive id')
+    const receipt = {}
+    await sendRun(binding, h, { type: 'INC' }, run1, receipt)
+    equal(receipt.published, { value: sys.read(h), changed: true })
     equal(sys.read(h)?.data.n, 1, 'sendRun naming active run is taken')
 
     await sys.stop(h)
-    equal(shownRun(sys, h), undefined, 'shownRun is undefined after stop')
+    equal(run(h.ref), undefined, 'no run after stop')
     sys.start('s', def)
-    const run2 = shownRun(sys, h)
-    ok(typeof run2 === 'number' && run2 !== run1, 'restarted state has a new shownRun')
+    const run2 = run(h.ref)
+    ok(typeof run2 === 'number' && run2 !== run1, 'restarting the state displays a new run')
 
-    await sendRun(sys, h, { type: 'INC' }, run1)
+    await sendRun(binding, h, { type: 'INC' }, run1)
     equal(sys.read(h)?.data.n, 0, 'sendRun with stale run1 does not touch run2')
     ok(
       traces.some((tr) => tr.about === 'ignored' && tr.line === 's: the run named for INC has ended'),
       'stale sendRun emits ended-run trace',
     )
 
-    await sendRun(sys, h, { type: 'INC' }, run2)
+    await sendRun(binding, h, { type: 'INC' }, run2)
     equal(sys.read(h)?.data.n, 1, 'sendRun naming run2 succeeds')
 
     // Non-runtime systems have no fallback: sendRun throws instead of silently sending by place
-    const fakeSys = { send: () => Promise.resolve() }
+    const standIn = forBinding({ read: () => undefined, send: async () => {}, subscribe: () => () => {} })
+    equal(standIn.ops, undefined, 'a non-runtime binding has no run reader')
     throws(
-      () => sendRun(fakeSys, { ref: 's' }, { type: 'INC' }, 1),
+      () => sendRun(standIn, { ref: 's' }, { type: 'INC' }, 1),
       /sendRun requires a system made by runtime\(\)/,
       'sendRun rejects a system not created by runtime()',
     )
-    equal(shownRun(fakeSys, { ref: 's' }), undefined, 'shownRun returns undefined for a non-runtime object')
 
     equal(defects, [], 'no defects for valid/stale named-run calls')
   })

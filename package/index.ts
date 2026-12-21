@@ -80,7 +80,6 @@ export {
   type ChildOf,
   type Clock,
   type Defect,
-  type Ended,
   type Giving,
   type Delivering,
   type Handle,
