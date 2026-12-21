@@ -3236,7 +3236,7 @@ test('C-1: late-throwing Proxies on def, states, arms, calls, and loads never th
     }
   }
 
-  // R3 Finding 1 + R4 Finding 3: late-throwing Proxies on postpones, loads.l.from, starts.c.state, and all copyDef tables
+  // Late-throwing Proxies on postpones, loads.l.from, starts.c.state and all declaration tables.
   {
     const sharedRaiseIn = (_e, { raise }) => void raise({ type: 'IN' })
     const sharedMoveB = () => ({ at: 'b' })

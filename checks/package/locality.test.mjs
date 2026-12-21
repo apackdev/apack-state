@@ -5,9 +5,11 @@
 //   node --test checks/package/locality.test.mjs
 import { deepStrictEqual as equal, ok } from 'node:assert'
 import { test } from 'node:test'
-import { edited } from '../../door/draft.ts'
+import { edited as editDraft } from '../../door/draft.ts'
 import { defineNet, state, system } from '../../package/index.ts'
 import { manualClock } from '../../package/testing.ts'
+
+const edited = (data, edit) => editDraft(data, edit, {})
 
 const median = (values) => {
   const sorted = [...values].sort((a, b) => a - b)

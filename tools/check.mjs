@@ -7,11 +7,11 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import ts from 'typescript-6'
 import { changedPaths, onlyDocuments } from './changed.mjs'
-import { CLAIMS } from './claims.mjs'
 import { docsProblems } from './docs-check.mjs'
 import { FORMS, formsProblems } from './forms.mjs'
 import { LAYERS, layersProblems } from './layers.mjs'
-import { ROOT, readTree, renderDoc, writtenDoc } from './tree.mjs'
+import { open } from './ledger.mjs'
+import { LEDGER, ROOT, readTree, renderDoc, writtenDoc } from './tree.mjs'
 
 const failed = []
 const skipped = []
@@ -53,8 +53,12 @@ run('workflows', [path.join('tools', 'workflows-check.mjs')])
 run('scripts', [path.join('tools', 'scripts-check.mjs')])
 
 const { problems, held } = await readTree()
-part('claims', problems, `${CLAIMS.length} claims, and every mark in the tree names one it may hold`)
+part('claims', problems, `${LEDGER.claims.length} claims, and every mark in the tree names one it may hold`)
 if (problems.length === 0) {
+  const missing = open(LEDGER, held, 6).map(
+    ({ id, kind, stage, why }) => `${id} lacks ${kind} evidence due by stage ${stage}${why ? ` — ${why}` : ''}`,
+  )
+  part('gate', missing, 'every claim has the evidence required through stage 6')
   const stale = writtenDoc() === renderDoc(held) ? [] : ['docs/claims.md is stale: run `npm run claims:update`']
   part('claims.md', stale, 'what the ledger and the tree say')
 }
@@ -135,6 +139,7 @@ await graph()
 
 if (failed.length > 0) {
   console.error(`\n${failed.length} of the checks failed: ${failed.join(', ')}`)
-  process.exit(1)
+  // CI pipes stderr. Give it time to flush the failing cases at the end of a long report.
+  process.exitCode = 1
 }
 if (skipped.length > 0) console.log(`\n${skipped.join(' and ')} did not run: \`npm run check -- --all\` runs them`)

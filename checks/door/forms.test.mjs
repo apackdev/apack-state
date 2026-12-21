@@ -5,15 +5,18 @@
 //   node --test 'checks/**/*.test.mjs'
 import { deepStrictEqual as equal, ok, throws } from 'node:assert'
 import { test } from 'node:test'
-import { draftsOf } from '../../contract/change.ts'
+import { draftsOf, forStep } from '../../contract/change.ts'
 import { given } from '../../contract/index.ts'
 import { History } from '../../contract/ownership.ts'
 import { answered, givenOf, prepared, state, defineNet } from '../../door/index.ts'
+import { STATE_KEYS } from '../../graph/tables.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
-import { edited } from '../../door/draft.ts'
+import { edited as editDraft } from '../../door/draft.ts'
 import { manualClock } from '../../package/testing.ts'
+
+const edited = (data, edit) => editDraft(data, edit, {})
 
 const kernels = [
   ['the reference', reference],
@@ -42,6 +45,148 @@ class Opaque {
     this.n = n
   }
 }
+
+test('the graph and the door agree on where each handler receives its scope and which entries run work', () => {
+  const build = defineNet({ resolve: (name) => 'net/' + name }).state()
+  for (const [key, read] of Object.entries(STATE_KEYS)) {
+    const lower = (value) => {
+      const def = build({ initial: 'inner', states: { inner: { [key]: value } } })
+      return def.states.inner[key === 'entered' ? 'setup' : key]
+    }
+    const check = (at, install, option) => {
+      const where = option ? key + '.' + option : key
+      const position = key === 'answers' ? (option === 'prepare' ? 'prepared' : 'answer') : 'change'
+      const told = []
+      const fn = install((...given) => {
+        given[at].tell('log', { type: 'HERE' })
+        if (key === 'exit') return
+        const change = { data: (draft) => void draft.count++ }
+        if (position === 'prepared') return prepared(1, change)
+        if (position === 'answer') return answered(1, change)
+        return change
+      })
+      const scope = { data: { count: 1 }, tell: (to) => told.push(to) }
+      const result = at === 0 ? fn(scope) : fn({}, scope)
+      equal(told, [{ root: 'net/log' }], where)
+      if (key !== 'exit') {
+        equal((position === 'change' ? result : result.next).data.count, 2, where)
+        ok(forStep(fn, position) !== fn, where + ' retains its kernel entry point')
+      }
+    }
+    if (key === 'setup') throws(() => lower(() => {}), /has a setup/)
+    else if (read.holds === 'step') check(read.scope, lower)
+    else if (read.holds === 'handlers') check(read.scope, (fn) => lower({ name: fn }).name)
+    if (!read.options) continue
+    const entry = (options) => (read.holds === 'entry' ? lower(options) : lower({ name: options }).name)
+    for (const [option, at] of Object.entries(read.options.steps)) {
+      check(at, (fn) => entry({ [option]: fn })[option], option)
+    }
+    const work = (_input, { ask }) => ask('log', 'GET')
+    const wrapped = entry({ work }).work
+    if (read.options.outside.includes('work')) {
+      equal(wrapped({}, { signal: {}, ask: (to) => to }), { root: 'net/log' }, key)
+    } else equal(wrapped, work, key + ' has no work to wrap')
+  }
+})
+
+test('a bad nested form is refused before the net resolves any follows', () => {
+  const names = []
+  const build = defineNet({ resolve: (name) => (names.push(name), name) }).state()
+  const follows = { page: { feature: 'pages', view: 'all', updated() {} } }
+  throws(() => build({ follows, initial: 'inner', states: { inner: { entered: true } } }), /inner.*no function/)
+  equal(names, [])
+})
+
+test('state and option builders reject non-plain objects before they can become empty declarations', () => {
+  const places = {
+    root: (value) => value,
+    states: (value) => ({ initial: 'inner', states: value }),
+    inner: (value) => ({ initial: 'inner', states: { inner: value } }),
+    timer: (value) => ({ arms: ({ single }) => ({ t: single(value) }) }),
+    keyed: (value) => ({ arms: ({ each }) => ({ t: each(value) }) }),
+    call: (value) => ({ calls: ({ single }) => ({ c: single(value) }) }),
+    ask: (value) => ({ calls: ({ each }) => ({ c: each('svc', 'GET', value) }) }),
+    start: (value) => ({ starts: (start) => ({ c: start(value) }) }),
+    follow: (value) => ({ follows: (follow) => ({ v: follow(value) }) }),
+    load: (value) => ({ loads: (load) => ({ l: load(value) }) }),
+    query: (value) => ({ loads: (load) => ({ l: load('svc', 'GET', value) }) }),
+  }
+  for (const build of [state(), defineNet().state()]) {
+    for (const [where, wrap] of Object.entries(places)) {
+      for (const value of [new Map(), new Date(), Promise.resolve({}), new Opaque(1)]) {
+        const error = { name: 'TypeError', message: new RegExp('not plain data .*' + value.constructor.name) }
+        throws(() => build(wrap(value)), error, where)
+      }
+    }
+  }
+})
+
+test('a builder never reads fields or asks again for the prototype of an invalid option', () => {
+  const reads = []
+  const option = new Proxy(new Map(), {
+    getPrototypeOf(target) {
+      reads.push('prototype')
+      return Reflect.getPrototypeOf(target)
+    },
+    ownKeys() {
+      reads.push('keys')
+      return []
+    },
+  })
+  throws(() => state()({ arms: ({ single }) => ({ t: single(option) }) }), /Map/)
+  equal(reads, ['prototype'])
+  const unreadable = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        throw 'unreadable'
+      },
+    },
+  )
+  throws(() => state()({ initial: 'a', states: { a: unreadable } }), {
+    name: 'TypeError',
+    message: /state 'a'.*non-plain object/,
+  })
+  const view = Object.setPrototypeOf(new Uint8Array(2), null)
+  throws(() => state()({ arms: ({ single }) => ({ t: single(view) }) }), /timer.*ArrayBufferView/)
+})
+
+test('each builder call observes the options at that call', () => {
+  const options = { after: 1 }
+  const def = state()({
+    arms: ({ single }) => {
+      const first = single(options)
+      options.after = 2
+      return { first, second: single(options) }
+    },
+  })
+  equal([def.arms.first.after, def.arms.second.after], [1, 2])
+  Object.setPrototypeOf(options, Date.prototype)
+  throws(() => state()({ arms: ({ single }) => ({ t: single(options) }) }), /timer.*Date/)
+})
+
+test('plain and null-prototype declarations keep the author as the getter and builder receiver', () => {
+  for (const prototype of [Object.prototype, null]) {
+    const receivers = []
+    const inner = Object.setPrototypeOf(
+      {
+        get arms() {
+          receivers.push(this)
+          return function ({ single }) {
+            receivers.push(this)
+            return { t: single(Object.assign(Object.create(prototype), { after: 3 })) }
+          }
+        },
+      },
+      prototype,
+    )
+    const states = Object.assign(Object.create(prototype), { inner })
+    const def = state()(Object.assign(Object.create(prototype), { initial: 'inner', states }))
+    equal(def.states.inner.arms.t.after, 3)
+    equal(receivers.length, 2)
+    ok(receivers.every((receiver) => receiver === inner))
+  }
+})
 
 test('typed definitions inspect data through its own descriptor, including nested and named states', () => {
   const net = defineNet()

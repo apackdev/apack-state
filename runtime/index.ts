@@ -28,7 +28,16 @@ import {
   type Written,
 } from '../door/index.ts'
 import type { Delivery } from '../host/delivery.ts'
-import { CommitFailed, host, type Calls, type Clock, type StepEnded, type Store, type Tie } from '../host/index.ts'
+import {
+  CommitFailed,
+  host,
+  type Calls,
+  type Clock,
+  type Ports,
+  type StepEnded,
+  type Store,
+  type Tie,
+} from '../host/index.ts'
 
 export { CommitFailed, type Calls, type Clock, type Shown, type StepEnded, type Store, type Tie }
 
@@ -63,29 +72,23 @@ type OwnedOf<T> =
   T extends Each<infer X> ? OwnedOf<X> : T extends State<infer S, infer E, infer A> ? Owned<S, E, A> : never
 
 /**
- * Reaches a state another started, by the name it is declared under and the key where it is one of many. Where the
- * shape of the state that started it says what it starts, it is one of those, and the handle is that state's; where
- * it says nothing, it is any name, and the handle is the one the definition named with it says, or any state's.
+ * Reaches a state by the name its starter declares and the key where it is one of many.
+ * Without declared starts, any name and optional key give a handle of no particular state.
  */
-export type ChildOf<S> = [keyof AllStarts<S>] extends [never]
-  ? <T extends Shape = Shape, E extends AnyEvent = AnyEvent, A extends Asks = Asks>(
-      name: string,
-      key?: string,
-      of?: State<T, E, A>,
-    ) => Owned<T, E, A>
-  : <K extends StartedName<S>>(name: K, ...key: ChildKey<S, K>) => ChildHandle<S, K>
+export type ChildOf<S> = <K extends StartedName<S>>(name: K, ...key: ChildKey<S, K>) => ChildHandle<S, K>
 
 /** A name `S` says it starts a state under, or any name where it says nothing of what it starts. */
 export type StartedName<S> = [keyof AllStarts<S>] extends [never] ? string : keyof AllStarts<S> & string
 /**
- * The key of the state started under `K`: one for each of many, none for the one, and either where nothing says or
- * the name is typed `any`, which may be either. That `any`'s is none, beside the one for each of many the rest gives
- * it. Where the shape names its own, `K` is `string` only where it is `any`; where it names them by an index
- * signature, any text is one of them, of the kind that signature declares, and takes that kind's key alone.
+ * Without declared starts, keep a single optional tuple so forwarding a key or binding the name
+ * preserves both call forms under exactOptionalPropertyTypes. A union with [] loses the key on bind.
+ * Declared children take the key their start requires. A name typed any can also select a singleton
+ * unless a string index signature already determines the key for every name.
  */
-export type ChildKey<S, K extends string> =
-  | (string extends K ? (string extends keyof AllStarts<S> ? never : []) : never)
-  | ([keyof AllStarts<S>] extends [never] ? [key?: string] : StartKey<AllStarts<S>[K & keyof AllStarts<S>]>)
+export type ChildKey<S, K extends string> = [keyof AllStarts<S>] extends [never]
+  ? [key?: string | undefined]
+  : | (string extends K ? (string extends keyof AllStarts<S> ? never : []) : never)
+    | StartKey<AllStarts<S>[K & keyof AllStarts<S>]>
 
 /**
  * The handle of the state started under `K`: what the shape says runs there, or any state where it says nothing. It
@@ -101,13 +104,10 @@ export type ChildHandle<S, K extends string> = [keyof AllStarts<S>] extends [nev
  */
 export type Giving<S> = S extends { readonly given: infer G } ? [given: Required<G> | Read<Required<G>>] : []
 
-/** How an ask of `Q` ends. */
-export type Ended<Q extends AskShape> = AskEnded<Q>
-
 /** An ask under way, and a promise of how it ends: awaited, it is what `outcome` is. */
-export interface Asking<Q extends AskShape = AskShape> extends Promise<Ended<Q>> {
+export interface Asking<Q extends AskShape = AskShape> extends Promise<AskEnded<Q>> {
   /** How it ends. It always ends: with an answer, or with why there is none. */
-  readonly outcome: Promise<Ended<Q>>
+  readonly outcome: Promise<AskEnded<Q>>
   /** Whoever asked has gone: the ask is given up, and nothing is sent for it. */
   readonly gone: () => void
 }
@@ -181,7 +181,7 @@ export interface Defect {
   readonly error?: unknown
 }
 
-export interface Options {
+export interface Options extends Pick<Ports, 'sync'> {
   /** Removed. Use `volatile` for the nested transaction wrapper or supply a `store`. */
   readonly transact?: never
   /** What this system is called where its steps tie to another's. */
@@ -194,26 +194,6 @@ export interface Options {
    * handlers of the same step intact. Must support nesting. Outputs leave without waiting for disk.
    */
   readonly volatile?: <T>(this: void, run: () => T) => T
-  /**
-   * Sync pacing and two-tier stall bounds for a watermark store. Does not cover a synchronous `Store.step` call
-   * blocking the JS thread (a blocked thread runs no timer).
-   */
-  readonly sync?: {
-    /** Steps in one turn before the host asks for a sync. Default `64`. */
-    readonly turnSteps?: number
-    /** Soft time bound (ms) since a sync was asked for. Default `1_000`. */
-    readonly softMs?: number
-    /**
-     * Hard time bound in ms. Default `30_000`. When the soft timer fires, the host arms the remaining
-     * `hardMs - softMs` before reporting the warning. A late soft timer delays the hard bound by the same amount.
-     * Equal bounds use a single timer.
-     */
-    readonly hardMs?: number
-    /** Soft held-step count bound. Default `1_024`. */
-    readonly softHeld?: number
-    /** Hard held-step count bound. Default `16_384`. */
-    readonly hardHeld?: number
-  }
   readonly clock: Clock
   /** Calls what is outside the kernel: work, acquire and release. Without it, the host runs them as promises. */
   readonly calls?: Calls
@@ -521,7 +501,7 @@ interface RunOps {
 // A binding and its runtime can come from separate installations. Share only the
 // private protocol for this version. The owner, run numbers and views stay local.
 interface BindingRegistry {
-  readonly runOps: WeakMap<object, RunOps>
+  readonly runOps: WeakMap<Binding | BindingSource['read' | 'send' | 'subscribe'], RunOps>
   readonly targets: WeakMap<object, Target>
   captures?: WeakMap<object, Adapter>
   providerCapture?: Adapter | undefined
@@ -609,19 +589,17 @@ export const forBinding = outsideHandler((system: BindingSource): Binding => {
     subscribe: runOps.has(subscribe) ? subscribe : subscribe.bind(system),
     ...(at && { at: outsideHandler(at.bind(system)) }),
   }
+  // Separately installed v1 readers can look up the injected binding before forwarding a send.
   if (ops) runOps.set(binding, ops)
   return binding
 })
-
-export const shownRun = (system: Binding | System, of: { readonly ref: string }): number | undefined =>
-  runOps.get(system)?.run(of.ref)
 
 // A provider can transform both arguments or forward more than once.
 // Only runtime event capture uses the adapter. The provider's own reads
 // and those of subscribers still belong to the calling effect.
 const forward = outsideHandler(
   (
-    system: Binding | System,
+    system: Binding,
     to: { readonly ref: string },
     event: AnyEvent,
     adapter?: Adapter,
@@ -686,15 +664,17 @@ const targetKey = (to: { readonly ref: string; readonly [targeted]?: object }): 
 }
 
 export const sendRun = (
-  system: Binding | System,
+  system: Binding,
   { ref }: { readonly ref: string },
   event: AnyEvent,
   run: number | undefined,
   delivery?: Delivery,
   adapter?: Adapter,
 ): Promise<void> => {
+  // An older provider can share the Vue injection key and expose ops without understanding
+  // our target mark. Forwarding to it would turn a click for one run into an address-only send.
   const ops = runOps.get(system)
-  if (!ops) throw new Error('sendRun requires a system made by runtime()')
+  if (!ops) throw new Error('sendRun requires a system made by runtime() with a compatible Vue binding')
   return forward(system, { ref }, event, adapter, ops, run, delivery)
 }
 
@@ -1101,7 +1081,6 @@ export const runtime = (kernel: Kernel) =>
       read: h.read,
     }
     nativeSends.set(ops, { send: made.send, deliver })
-    runOps.set(made, ops)
     runOps.set(made.subscribe, ops)
     runOps.set(made.read, ops)
     runOps.set(made.send, ops)

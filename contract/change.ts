@@ -65,19 +65,12 @@ export function compositionKey(): object | undefined {
   return calls.length === 0 ? undefined : calls[calls.length - 1]
 }
 
-// Older doors and kernels share this inspection signal. They can still
-// suspend an invocation while processing a directly composed change.
-const READING = Symbol.for('@apackdev/state/inspecting-change/v1')
-const scopes = globalThis as { [READING]?: object[] }
-const reading = (scopes[READING] ??= [])
-export const executing = (key: object): boolean => compositionKey() === key && !reading.includes(key)
+export const executing = (key: object): boolean => compositionKey() === key
 
-function suspendHandler(key: object): void {
+function suspendHandler(): void {
   calls[calls.length - 1] = undefined
-  reading.push(key)
 }
 function resumeHandler(key: object): void {
-  reading.pop()
   calls[calls.length - 1] = key
 }
 
@@ -86,7 +79,7 @@ function resumeHandler(key: object): void {
 export function inspectingResult<T>(read: () => T): T {
   const key = compositionKey()
   if (!key) return read()
-  suspendHandler(key)
+  suspendHandler()
   try {
     return read()
   } finally {
@@ -120,7 +113,7 @@ export function runEdit(key: object, edit: () => unknown): unknown {
   try {
     return edit()
   } finally {
-    suspendHandler(key)
+    suspendHandler()
   }
 }
 
@@ -278,11 +271,11 @@ const PATCH = Symbol.for('@apackdev/state/draft-patch/v1')
 const tables = globalThis as { [PATCH]?: typeof Patch }
 const DraftPatch = (tables[PATCH] ??= Patch)
 
-function groupFor(key?: object): Drafts {
-  let group = key && drafts.get(key)
+function groupFor(key: object): Drafts {
+  let group = drafts.get(key)
   if (!group) {
     group = new Drafts()
-    if (key) drafts.set(key, group)
+    drafts.set(key, group)
   }
   return group
 }
@@ -311,7 +304,7 @@ export function carryRefusal(key: object, control: object, source: unknown, fiel
   if (group && edge) (group.retained ??= new WeakMap()).set(control, new Map([['data', edge]]))
 }
 
-export function registerDrafts(data: object, key?: object): WeakMap<object, Target> {
+export function registerDrafts(data: object, key: object): WeakMap<object, Target> {
   const group = groupFor(key)
   new DraftPatch(data, group)
   return group.targets
@@ -514,22 +507,20 @@ function editable(group: Drafts, direct: Composition) {
     },
     untracked: (read) => read(),
   }
-  // Older callers of the shared change class enter this copy with a live scope.
+  // Both direct entry points suspend the handler for the entire return, including this copy.
   return (root: unknown, refusal?: object) =>
-    inspectingResult(() =>
-      captureMirrors(() => {
-        if (typeof root !== 'object' || root === null) return root
-        const retained = refusal && group.retained?.get(refusal)?.get('data')
-        if (retained?.source === root) {
-          fields.set(root, retained)
-          return root
-        }
-        const source = edit.resolve(root)
-        buildEdit(observeEdit(source, edit), copies, group, fields)
-        complete(group, local, copies)
-        return copies.get(source) ?? source
-      }),
-    )
+    captureMirrors(() => {
+      if (typeof root !== 'object' || root === null) return root
+      const retained = refusal && group.retained?.get(refusal)?.get('data')
+      if (retained?.source === root) {
+        fields.set(root, retained)
+        return root
+      }
+      const source = edit.resolve(root)
+      buildEdit(observeEdit(source, edit), copies, group, fields)
+      complete(group, local, copies)
+      return copies.get(source) ?? source
+    })
 }
 
 export function draftsOf(data: unknown): Adapter | undefined {
@@ -625,16 +616,14 @@ class Inspected {
       if (!at && data.enumerable && data.writable) out = { data: data.value as unknown }
       else Object.defineProperty(out, 'data', { ...data, configurable: true })
     }
-    if (key) {
-      const group = drafts.get(key)!
-      const changes = (group.changes ??= new WeakMap())
-      changes.set(out, null)
-      // A spread can lose the helper while keeping the original change.
-      // Never associate its caller's edits with that original identity.
-      if (changes.get(this.#header.source) !== null) {
-        direct.original = direct.draft ? { change: this, local: direct.draft.local } : { change: this }
-        changes.set(this.#header.source, direct.original)
-      }
+    const group = drafts.get(key)!
+    const changes = (group.changes ??= new WeakMap())
+    changes.set(out, null)
+    // A spread can lose the helper while keeping the original change.
+    // Never associate its caller's edits with that original identity.
+    if (changes.get(this.#header.source) !== null) {
+      direct.original = direct.draft ? { change: this, local: direct.draft.local } : { change: this }
+      changes.set(this.#header.source, direct.original)
     }
     return out
   }
@@ -677,7 +666,7 @@ const registry = globalThis as { [CHANGE]?: typeof Inspected }
 const Change = (registry[CHANGE] ??= Inspected)
 export type Change = Inspected
 
-export const draftTable = (value: unknown): value is object =>
+const draftTable = (value: unknown): value is object =>
   typeof value === 'object' && value !== null && !!DraftPatch.of(value)
 
 // Calling the same handler again starts another observation, even when
@@ -753,13 +742,12 @@ function keepFields(root: Def, at: string, data: object, original: DraftFields |
 // capture. A getter can still cancel a move or edit its source.
 const computed = new WeakMap<Change, { root: Def; original: DraftFields | undefined }>()
 
-export function selectMove(key: object, change: Change, root: Def, typed: boolean): Change {
+export function selectMove(change: Change, root: Def, typed: boolean): Change {
   if (!draftTable(change.data)) return change
   const at = Object.getOwnPropertyDescriptor(change, 'at')
   if (!at || (!at.get && typeof at.value !== 'string')) return change
   const patch = DraftPatch.of(change.data)!
-  // An earlier compatible installation recorded the move on the call.
-  const move = patch.moves?.get(change.data) ?? drafts.get(key)?.moves?.get(change.data)
+  const move = patch.moves?.get(change.data)
   const original = move?.fields ?? patch.originalFields?.get(change.data)
   if (at.get) {
     if (typed || (move && typeof move.at !== 'string' && move.at.has(at.get))) {
@@ -786,9 +774,9 @@ export function assignments(change: Change, at: unknown, data: Fields): Fields {
 
 export function composedChange<T>(key: object, next: T, root: Def): T {
   if (typeof next !== 'object' || !next) return next
-  if (Change.known(next)) return selectMove(key, next, root, true) as T
+  if (Change.known(next)) return selectMove(next, root, true) as T
   // A raw handler may return a patch from an earlier or standalone call.
-  return inspectingResult(() => selectMove(key, finalChange(key, next, false), root, false)) as T
+  return inspectingResult(() => selectMove(finalChange(key, next, false), root, false)) as T
 }
 
 export function unpack(raw: unknown): Change {
@@ -869,8 +857,7 @@ function readChange(next: object, parent?: object, group?: Drafts, fresh = false
   }
   if (then && (!('value' in then) || typeof then.value === 'function')) throw new CaptureError(badChange)
   if ((data && !('value' in data)) || (at && !('value' in at) && !at.get)) throw new CaptureError(badChange)
-  // A spread can force the destination inside another handler. Guard it
-  // here even when an older installation supplied the shared Change class.
+  // A spread can force the destination inside another handler. Suspend its scope at the read.
   const get = at?.get
   if (get) at = { ...at, get: () => inspectingResult(() => Reflect.apply(get, next, [])) }
   const change = new Change(header, at, data?.value, data?.enumerable, group)

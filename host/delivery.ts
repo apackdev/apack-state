@@ -2,7 +2,7 @@ import type { Value } from '../contract/index.ts'
 
 /** Only a route-driven send asks the host to retain its own result across a flush. */
 export interface Delivery {
-  published?: { readonly value: Value | undefined; readonly changed: boolean; readonly run: number | undefined }
+  published?: { readonly value: Value | undefined; readonly changed: boolean }
   /** Last visible value in a grouped publication, before any subscriber inputs run. */
   batchEnd?: Value | undefined
 }

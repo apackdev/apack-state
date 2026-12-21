@@ -4,11 +4,11 @@
 
 ## Two branches, two kernels
 
-- **`master`** is the kernel being built. A pull request for it targets `master`.
-- **`legacy`** is the kernel apack installs. It takes fixes for defects and nothing else, and a pull request for it
-  targets `legacy`. Each `pkg-<commit>` release is packed from a `legacy` commit
-  (`.github/workflows/packages.yml`, which runs from here because a `workflow_run` trigger is read from the default
-  branch).
+- Target `master` for the redesigned kernel.
+- Target `legacy` only for defect fixes to the earlier kernel.
+
+The package workflow on the default branch handles both branches. It checks out the commit with passing CI,
+uses that commit's own `package:smoke` script and publishes the checked tarball as `pkg-<commit>`.
 
 Never merge one into the other.
 

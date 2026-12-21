@@ -1,15 +1,13 @@
-// The package as a consumer gets it: the tarball installed into three projects of their own. The first (`bare`) has
-// none of the optional peers, imports `@apackdev/state` and `@apackdev/state/testing`, runs a state on a system and
-// compiles a consumer against the packed declarations with `skipLibCheck: false`, writing its own. The second
-// (`explore`) installs `@apackdev/orderings` without `vue` and checks `@apackdev/state/explore`. The third (`full`)
-// installs `vue`, `@apackdev/orderings` and a second copy of the tarball, and checks every export together.
-// What it made is removed either way.
+// Install the tarball into three independent projects and run and compile their programs. The bare project has
+// no optional peers. The explore project adds only @apackdev/orderings. The full project uses every export and
+// the installed graph command with all peers present, and checks two copies of the package together.
 //
 //   node tools/package-smoke.mjs [tarball]   (without one, packs this checkout: `prepack` builds dist/ first)
 import { execFileSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import compiler from 'typescript-6/package.json' with { type: 'json' }
 
 // npm's own script, run by this Node, so that no shell reads a path
 const npmCli = process.env.npm_execpath?.endsWith('.js')
@@ -49,11 +47,13 @@ import {
   type Asks,
   type Handle,
   type InferShape,
+  type Options,
   type Started,
   type State,
   type Store,
 } from '@apackdev/state'
 import { checkStore, manualClock, waitFor, type StoreCaseResult } from '@apackdev/state/testing'
+export const sync = (options: Options) => options.sync
 export type Net = { here: { log: { events: { type: 'LINE'; line: string } } }; peers: {}; views: {} }
 export const net = defineNet<Net>()
 export const ext = { ...net, name: 'app' }
@@ -266,7 +266,7 @@ for (const [runtime, author, binding, local] of [[first, second, secondBinding, 
 const VUE_TYPES = `
 import { vueBinding } from '@apackdev/state/vue'
 import { useRouteSync, type RouteSyncBound, type RouteSyncRouter, type RouteSyncSpec } from '@apackdev/state/vue-router'
-import { state } from '@apackdev/state'
+import { state, type Each } from '@apackdev/state'
 const counter = state<{ data: { n: number } }, { type: 'ADD' } | { type: 'SET'; n: number }>()({
   data: { n: 0 },
   on: {
@@ -274,8 +274,30 @@ const counter = state<{ data: { n: number } }, { type: 'ADD' } | { type: 'SET'; 
     SET: (event) => ({ data: { n: event.n } }),
   },
 })
-export const binding = vueBinding<{ counter: typeof counter }>()
+const card = state<{ data: { label: string } }, { type: 'PING' }>()({ data: { label: '' }, on: { PING() {} } })
+const board = state<{
+  data: { items: Record<string, string> }
+  starts: { detail: typeof counter; card: Each<typeof card> }
+}, { type: 'OPEN' }>()({
+  data: { items: {} },
+  starts: (start) => ({
+    detail: start({ state: counter }),
+    card: start({ state: card, each: 'items' }),
+  }),
+})
+export const binding = vueBinding<{ counter: typeof counter; board: typeof board }>()
 export const { provide, useState } = binding
+// Generated facades infer the child from the parent, even across a package boundary.
+const parent = useState('board')
+const detail = useState(() => parent.child('detail'))
+const item = useState(() => parent.child('card', 'k1'))
+detail.send({ type: 'ADD' })
+item.send({ type: 'PING' })
+export const label = (): string | undefined => item.state.value?.data.label
+// @ts-expect-error a keyed child needs its key
+parent.child('card')
+// @ts-expect-error a sibling's event is not a card event
+item.send({ type: 'ADD' })
 export const read = (): number => useState('counter').state.value.data.n
 // @ts-expect-error a name the window does not run
 export const none = () => useState('nobody')
@@ -383,6 +405,18 @@ export const getStoreStep = (run: Run) => run.store.step
 export const getStoreWatch = (run: Run) => run.store.watch
 export const getStore = (store: SimStore) => store.step
 `
+const GRAPH = `
+import { state } from '@apackdev/state'
+import { analyseGraphs, type StateGraph } from '@apackdev/state/graph'
+export const lamp = state<{ states: { off: {}; lit: {} } }, { type: 'LIGHT' }>()({
+  initial: 'off',
+  states: { off: { on: { LIGHT: () => ({ at: 'lit' }) } }, lit: {} },
+})
+const [graphs] = analyseGraphs(['graph.run.ts']).values()
+export const graph: StateGraph = graphs[0]
+if (graphs.length !== 1 || graph.title !== 'lamp' || !graph.complete || graph.moves[0]?.to[0] !== 'lit')
+  throw new Error('the packed graph analyser missed the transition to lit')
+`
 const TSCONFIG = {
   compilerOptions: {
     module: 'nodenext',
@@ -436,6 +470,8 @@ try {
     ['types.d.ts', 'answers.run.d.ts'],
   )
   if (fs.existsSync(path.join(bare, 'node_modules', 'vue'))) throw new Error('the bare consumer was given vue')
+  if (fs.existsSync(path.join(bare, 'node_modules', 'typescript')))
+    throw new Error('the bare consumer was given typescript')
   if (fs.existsSync(path.join(bare, 'node_modules', '@apackdev', 'orderings')))
     throw new Error('the bare consumer was given @apackdev/orderings')
   const orderingsDir = path.join(root, 'node_modules', '@apackdev', 'orderings')
@@ -456,9 +492,16 @@ try {
   )
   if (fs.existsSync(path.join(withOrderings, 'node_modules', 'vue')))
     throw new Error('the explore consumer was given vue')
-  consumer(
+  // Install the compiler API under its peer name. The compiler used to build the package has no such API.
+  const full = consumer(
     'full',
-    [tarball, `state-other@file:${tarball}`, `vue@${manifest.devDependencies.vue}`, orderingsTarball],
+    [
+      tarball,
+      `state-other@file:${tarball}`,
+      `vue@${manifest.devDependencies.vue}`,
+      orderingsTarball,
+      `typescript@${compiler.version}`,
+    ],
     {
       'runs.mjs': RUNS,
       'vue.mjs': VUE,
@@ -467,12 +510,16 @@ try {
       'types.ts': TYPES,
       'vue-types.ts': VUE_TYPES,
       'explore-types.ts': EXPLORE_TYPES,
+      'graph.run.ts': GRAPH,
     },
-    ['types.d.ts', 'vue-types.d.ts', 'explore-types.d.ts'],
+    ['types.d.ts', 'vue-types.d.ts', 'explore-types.d.ts', 'graph.run.d.ts'],
   )
-  console.log(
-    `${path.basename(tarball)}: installed, imported and compiled against, with vue, with orderings, and without either`,
+  const cli = JSON.parse(
+    npm(['exec', '--offline', '--call', 'node_modules/.bin/apack-state-graph --strict --json graph.run.ts'], full),
   )
+  if (cli.version !== 1 || cli.files[0]?.graphs[0]?.title !== 'lamp')
+    throw new Error('the installed apack-state-graph command did not report the lamp')
+  console.log(`${path.basename(tarball)} passed the bare, explore and full projects, including apack-state-graph`)
 } finally {
   fs.rmSync(work, { recursive: true, force: true })
 }

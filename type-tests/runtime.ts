@@ -1,8 +1,8 @@
 // What a system takes of a handle, and what it must refuse, each refusal under the `@ts-expect-error` that fails
 // the build if it compiles. Nothing here runs.
 import { given } from '../contract/index.ts'
-import { state } from '../door/index.ts'
-import type { Ended, System } from '../runtime/index.ts'
+import { state, type AskEnded } from '../door/index.ts'
+import type { System } from '../runtime/index.ts'
 
 declare const sys: System
 
@@ -50,7 +50,7 @@ export const sending = [
   sys.send(handle, { type: 'GO' }),
 ]
 
-const got: Promise<Ended<A['GET']>> = sys.ask(handle, 'GET', { by: 1 }).outcome
+const got: Promise<AskEnded<A['GET']>> = sys.ask(handle, 'GET', { by: 1 }).outcome
 // holds: handle.typed
 export const asking = [
   got,
@@ -62,7 +62,7 @@ export const asking = [
   // @ts-expect-error an ask with the arguments of another
   sys.ask(handle, 'GET', { text: '' }),
   // @ts-expect-error an answer is what the ask declares
-  sys.ask(handle, 'GET', { by: 1 }).outcome satisfies Promise<Ended<A['SAVE']>>,
+  sys.ask(handle, 'GET', { by: 1 }).outcome satisfies Promise<AskEnded<A['SAVE']>>,
 ]
 
 const shown = sys.read(handle)

@@ -4,6 +4,7 @@
 // A configuration is a value that is never written to. A step works on a copy of its bindings, and a handler that
 // fails is undone by putting back the configuration it began with and cutting off what it added to the step's
 // outputs and queue.
+import { declarationsOf, isDeclaration } from '../contract/definition.ts'
 import {
   CaptureError as Refused,
   stepping,
@@ -693,7 +694,7 @@ const wrong = (
   if (states === undefined) return undefined
   const inner = Object.keys(states)
   if (inner.length === 0) return `${where} declares no state under states`
-  if (typeof initial === 'string' && own(states, initial) === undefined)
+  if (typeof initial === 'string' && !lists(states, initial))
     return `${where} starts in ${initial}, which is not one of its states`
   for (const name of inner) {
     if (name.includes('.') || name === '') return `${where} has a state named \`${name}\``
@@ -704,86 +705,6 @@ const wrong = (
     if (found !== undefined) return found
   }
   return undefined
-}
-
-/** Snapshot copies of definitions read once at `start`, skipped by `sizeOf` just like `defined(def)`. */
-const copiedDefs = new WeakSet<object>()
-
-const copyTable = (value: unknown): unknown => {
-  if (!table(value)) return value
-  const out: Record<string, unknown> = Object.create(null)
-  for (const key of Object.keys(value)) out[key] = value[key]
-  return Object.freeze(out)
-}
-
-const copyEntryTable = (value: unknown, seen: Map<object, Def>, starts: boolean): unknown => {
-  if (!table(value)) return value
-  const out: Record<string, unknown> = Object.create(null)
-  for (const key of Object.keys(value)) {
-    const entry = value[key]
-    if (!table(entry)) {
-      out[key] = entry
-      continue
-    }
-    const copy: Record<string, unknown> = Object.create(null)
-    for (const field of Object.keys(entry)) {
-      const held = entry[field]
-      copy[field] =
-        starts && field === 'state'
-          ? copyDef(held, seen)
-          : field === 'from' && Array.isArray(held)
-            ? Object.freeze(Array.from({ length: held.length }, (_, i) => held[i]))
-            : field === 'every'
-              ? copyTable(held)
-              : held
-    }
-    out[key] = Object.freeze(copy)
-  }
-  return Object.freeze(out)
-}
-
-/**
- * Snapshots a definition's own enumerable tables once at `start` so late-throwing Proxies on `def` or its
- * declaration tables (`data`, `states`, `arms`, `calls`, `loads`, etc.) are read once inside `checkDef` and never
- * re-read during `place`, `finish`, or later steps.
- */
-const copyDef = (def: unknown, seen = new Map<object, Def>()): Def => {
-  if (!table(def)) return def as Def
-  const already = seen.get(def)
-  if (already !== undefined) return already
-  const out: Record<string, unknown> = Object.create(null)
-  seen.set(def, out as Def)
-  copiedDefs.add(out)
-  for (const key of Object.keys(def)) {
-    const value = def[key]
-    if (key === 'on' || key === 'internal' || key === 'data' || key === 'write' || key === 'run') {
-      out[key] = copyTable(value)
-    } else if (
-      key === 'answers' ||
-      key === 'arms' ||
-      key === 'calls' ||
-      key === 'holds' ||
-      key === 'follows' ||
-      key === 'loads'
-    ) {
-      out[key] = copyEntryTable(value, seen, false)
-    } else if (key === 'starts') {
-      out[key] = copyEntryTable(value, seen, true)
-    } else if (key === 'states') {
-      if (!table(value)) {
-        out[key] = value
-      } else {
-        const inner: Record<string, unknown> = Object.create(null)
-        for (const name of Object.keys(value)) inner[name] = copyDef(value[name], seen)
-        out[key] = Object.freeze(inner)
-      }
-    } else if (key === 'postpones' && Array.isArray(value)) {
-      out[key] = Object.freeze(Array.from({ length: value.length }, (_, i) => value[i]))
-    } else {
-      out[key] = value
-    }
-  }
-  return Object.freeze(out) as Def
 }
 
 // ---- Data ----
@@ -2629,8 +2550,8 @@ const shares = (w: Working, ref: string): string | undefined =>
 
 const checkDef = (state: Def, ref: string): Def | string => {
   try {
-    const copied = copyDef(state)
-    return wrong(copied, [], ref) ?? copied
+    const view = declarationsOf(state)
+    return wrong(view, [], ref) ?? view
   } catch (error) {
     return `${ref} could not be read: ${textOf(error)}`
   }
@@ -3631,7 +3552,7 @@ const sizeOf = (config: Config): number => {
   let size = 0
   while (pending.length > 0) {
     const value = pending.pop()
-    if (value === null || typeof value !== 'object' || seen.has(value) || defined(value) || copiedDefs.has(value))
+    if (value === null || typeof value !== 'object' || seen.has(value) || defined(value) || isDeclaration(value))
       continue
     seen.add(value)
     try {

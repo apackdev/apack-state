@@ -248,7 +248,9 @@ track. A nested provider restores the enclosing call's tracking rules when it re
 When the provider uses this installation's original runtime `send`, the binding passes the
 displayed run and delivery receipt straight to that runtime. A decorator or a different installation
 receives a marked handle so the run and receipt can follow a queued send. Both paths use the same
-address checks and host delivery.
+address checks and host delivery. A provider that exposes run information must register its binding
+with the reader's delivery protocol. If the versions cannot share the target mark, the reader refuses
+the send before the provider can forward it to another address or a restarted state.
 A decorator that waits before forwarding owns that wait. Forward the original handle to preserve
 isolation after returning. Capture begins when the decorator calls the runtime.
 A stand-in implementing its own `send` decides how to handle its argument.
@@ -1055,6 +1057,23 @@ Settled in it, each a claim in [claims.md](claims.md):
   getter, in its tables or anywhere in its data. A kernel starts only what `define` built, which `defined` tells; a
   definition frozen by hand is refused. Keep the value `define` returns. Its declarations and default data
   are detached from the caller’s containers.
+  The typed door checks state declarations and builder options before it copies their fields. Use an
+  object literal or a table with a null prototype. A Map used as a substate or a Date passed to a timer
+  builder fails at construction, before its fields could disappear. Class instances also need converting
+  to plain tables. Declaration builders still receive the author's object as `this`. Each call checks the
+  options as they are at that call, so the author can edit and reuse them. The completed declaration is
+  detached in a separate pass.
+- **Both kernels read the same frozen declarations.** On first use, the contract builds private tables
+  of enumerable names with no inherited entries. This leaves the public value intact even when a declaration
+  also appears in data with hidden fields. A shared child or recursive start points to the same tables.
+  Within one walk, siblings reuse a list or table when its source and interpretation agree. For example,
+  two states that postpone the same list of events share one indexed copy. A table used for both data and
+  child starts needs two views because only the latter resolves child definitions. The temporary lookups
+  are discarded after the walk.
+  The tables stay available while their definition lives. A shared child alone cannot keep its parent alive
+  unless the child itself refers to that parent.
+  Each kernel checks the declarations at the requested address on every top-level start. Core builds its
+  own indexes and the reference scans the tables. Runs and diagnostics belong to each start.
 - **What is no input is a defect.** One that is not a plain object, is of no kind, or does not say what its kind must
   (where an event goes and the event itself, a table whose `type` is text; which work settled; who asks) takes no step
   and gives back the configuration it was given. `step` does not throw for it. Work that ended without saying how has
@@ -1201,6 +1220,11 @@ kernel is given the fields the edit changed.
 
 `door/index.ts` is what a pack writes a state through: `state<Shape, Events, Asks, Input>()(definition)` gives the
 contract's definition back, having checked it. The shape says the fields of each state and which of them are given.
+
+Builders finish before the door detaches their declarations. Then one pass adapts the handlers, wraps work
+and collects call and timer kinds across the whole tree. Follow names are resolved in order once every form
+has passed that check. Only the finished definition is registered for startup. The graph analyser and the
+door are tested together for each handler's scope position and each option that runs work.
 
 - **A handler reads and writes the fields of its own path.** A move into a state must give the fields that state
   marks `given`, and a field of a state the handler is not in does not compile.
@@ -1901,12 +1925,10 @@ What it does not read yet, each where it would go:
   out (a call, for `write` and `run`), a return of nothing, or no return; one a run of which can reach the end of its
   body, which returns nothing, as the door's type refuses; and one no run of which returns, because it always throws,
   calls what is typed `never` on every run or loops for ever.
-- **The forms the door has not got**, one place each: `entered`, an entry of the switch in
-  `declarations()` and of `STATE_KEYS`; `forward` as an answer that only passes an ask on, a branch of the
-  pass-through nudge (`passThroughSlot`); and the ask form of a load, `load(to, ASK, options)`, which is read already.
-  `read(ref)` reads another running state and reaches nothing.
-- **What a load's `every` says and the advisory on a handler that cancels many calls**, which legacy had: `every` is
-  a value and moves nothing, so a load's line does not show it, and a handler may cancel any number of calls unsaid.
+
+The analyser reads `entered` and the ask form of a load. A load's `every` is a value and adds no move.
+The analyser advises when a handler cancels many calls. Its pass-through advisory checks event handlers
+that forward to a child. A `read(ref)` adds no delivery edge.
 
 apack's two validators run on it from a copy, outside this repository, of `validate-graphs.ts` and
 `validate-machine-handlers.ts`, over fixtures in the rewrite's forms that mirror the validators' own cases:

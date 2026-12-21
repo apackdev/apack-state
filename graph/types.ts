@@ -2,10 +2,6 @@
 import type * as TS from 'typescript'
 import type { TsModule } from './program.ts'
 
-export type CheckerExt = TS.TypeChecker & {
-  getTypeArgumentsForResolvedSignature?(signature: TS.Signature): readonly TS.Type[] | undefined
-}
-
 export interface GraphFlags {
   readonly empty: number
   readonly instantiable: number
@@ -16,14 +12,14 @@ export interface GraphFlags {
 export interface GraphEnv {
   readonly ts: TsModule
   readonly program: TS.Program
-  readonly checker: CheckerExt
+  readonly checker: TS.TypeChecker
   readonly flags: GraphFlags
 }
 
 export const createGraphEnv = (ts: TsModule, program: TS.Program): GraphEnv => ({
   ts,
   program,
-  checker: program.getTypeChecker() as CheckerExt,
+  checker: program.getTypeChecker(),
   flags: {
     empty: ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Null | ts.TypeFlags.Never,
     instantiable:
@@ -348,25 +344,14 @@ const declaredAs = (env: GraphEnv, decl: TS.Declaration | undefined, names: Read
   return ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && names.has(decl.name.text)
 }
 
-const ANSWERS = new Set(['answered'])
 const CHANGES = new Set(['answered', 'prepared'])
 
-/**
- * Whether what is called is the `answered` of this package, by whatever name it was imported under, or with
- * `prepared` too, the other that is handed a change beside what it carries.
- */
-export const isAnswered = (
-  env: GraphEnv,
-  callee: TS.Node,
-  library: TS.SourceFile | undefined,
-  orPrepared = false,
-): boolean => {
+/** Does this call the package's answered or prepared helper, possibly through an alias? */
+export const isChangeHelper = (env: GraphEnv, callee: TS.Node, library: TS.SourceFile | undefined): boolean => {
   const inner = unwrapParens(env.ts, callee)
   if (!inner) return false
   const decl = resolveAlias(env, env.checker.getSymbolAtLocation(inner))?.valueDeclaration
-  return Boolean(
-    decl && declaredAs(env, decl, orPrepared ? CHANGES : ANSWERS) && inLibrary(decl.getSourceFile(), library),
-  )
+  return Boolean(decl && declaredAs(env, decl, CHANGES) && inLibrary(decl.getSourceFile(), library))
 }
 
 /**
@@ -435,13 +420,8 @@ export const stateTypeOf = (
  * facade whose function type was written out by `tsc --declaration`), not a factory of the program's like
  * `makeCounter(1)`.
  */
-export const isStateBuilderCall = (
-  env: GraphEnv,
-  node: TS.CallExpression,
-  stateFile: TS.SourceFile | undefined,
-): boolean => {
-  const { ts, checker } = env
-  if (!stateFile) return ts.isCallExpression(node.expression)
+export const isStateBuilderCall = (env: GraphEnv, node: TS.CallExpression, stateFile: TS.SourceFile): boolean => {
+  const { checker } = env
   const sig = checker.getResolvedSignature(node)
   const sigDecl = sig?.declaration
   const sigFile = sigDecl?.getSourceFile()

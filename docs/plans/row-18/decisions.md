@@ -202,6 +202,18 @@ See [first mount](../../../checks/package/vue-capture-cold.test.mjs),
 [facades](../../../checks/package/vue-forwarding.test.mjs), [delivery](../../../checks/package/vue-delivery.test.mjs)
 and [installed copies](../../../checks/package/vue-installations.test.mjs).
 
+## Installed copies
+
+Two copies using the same private protocol can exchange a definition, a finished draft and a queued
+Vue handle. They share the invocation stack. Clearing its active slot suspends the scope for inspection.
+A finished patch carries its own move and the source index owns editable identities. Earlier layouts tried
+during development have no readers in the released protocol.
+
+When a shared layout becomes incompatible, version its registry and exercise both load orders.
+Keep the public composition path for handlers from a different protocol. Test against a packed
+consumer with two copies. The loader must never let one copy use a different copy's incompatible class.
+The [version isolation case](../../../checks/package/draft-versions.test.mjs) checks this explicitly.
+
 ## Deferred optimizations
 
 The [experiments](measurements.md#display-costs-and-remaining-tradeoffs) left measurable costs. They do

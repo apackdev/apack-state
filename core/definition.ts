@@ -5,6 +5,7 @@
 // The tables of a state are chained to those of the state above it: a table holds what its own state declares and
 // has the table above as its prototype. A name is then found on the innermost state that declares it, which is the
 // order the contract gives, and a state costs only its own declarations to read.
+import { declarationsOf, isDeclaration } from '../contract/definition.ts'
 import type { Arm, Call, Data, Declared, Def, Hold, Loads, Run, Value, Write } from '../contract/index.ts'
 import { own, type Captured, type OwnedValue } from '../contract/ownership.ts'
 import { reader } from './capture.ts'
@@ -307,7 +308,7 @@ const build = (
   const defaults = decl(def, 'data') ?? NO_DATA
   // The definition holds detached defaults. Size counts the live fields in state data once, even
   // where the history imported a separate snapshot of the same default.
-  compiledDefs.add(defaults)
+  defaultTables.add(defaults)
   const fields = Object.keys(defaults)
   const declares = chained(above?.declares)
   for (const field of fields) {
@@ -499,82 +500,9 @@ export const nothingOf = (flight: Flight): Pick<OwnedValue, 'pending' | 'armed'>
   return { pending: table(flight.pending), armed: table(flight.armed) as OwnedValue['armed'] }
 }
 
-/** Snapshot copies of definitions read once at `start`, skipped by `sizeOf` just like `defined(def)`. */
-const compiledDefs = new WeakSet<object>()
-
-export const isCompiledDef = (value: object): boolean => compiledDefs.has(value)
-
-const copyTable = (value: unknown): unknown => {
-  if (!table(value)) return value
-  const out: Record<string, unknown> = Object.create(null)
-  for (const key of Object.keys(value)) out[key] = value[key]
-  return Object.freeze(out)
-}
-
-const copyEntryTable = (value: unknown, seen: Map<object, Def>, starts: boolean): unknown => {
-  if (!table(value)) return value
-  const out: Record<string, unknown> = Object.create(null)
-  for (const key of Object.keys(value)) {
-    const entry = value[key]
-    if (!table(entry)) {
-      out[key] = entry
-      continue
-    }
-    const copy: Record<string, unknown> = Object.create(null)
-    for (const field of Object.keys(entry)) {
-      const held = entry[field]
-      copy[field] =
-        starts && field === 'state'
-          ? copyDef(held, seen)
-          : field === 'from' && Array.isArray(held)
-            ? Object.freeze(Array.from({ length: held.length }, (_, i) => held[i]))
-            : field === 'every'
-              ? copyTable(held)
-              : held
-    }
-    out[key] = Object.freeze(copy)
-  }
-  return Object.freeze(out)
-}
-
-const copyDef = (def: unknown, seen = new Map<object, Def>()): Def => {
-  if (!table(def)) return def as Def
-  const already = seen.get(def)
-  if (already !== undefined) return already
-  const out: Record<string, unknown> = Object.create(null)
-  seen.set(def, out as Def)
-  compiledDefs.add(out)
-  for (const key of Object.keys(def)) {
-    const value = def[key]
-    if (key === 'on' || key === 'internal' || key === 'data' || key === 'write' || key === 'run') {
-      out[key] = copyTable(value)
-    } else if (
-      key === 'answers' ||
-      key === 'arms' ||
-      key === 'calls' ||
-      key === 'holds' ||
-      key === 'follows' ||
-      key === 'loads'
-    ) {
-      out[key] = copyEntryTable(value, seen, false)
-    } else if (key === 'starts') {
-      out[key] = copyEntryTable(value, seen, true)
-    } else if (key === 'states') {
-      if (!table(value)) {
-        out[key] = value
-      } else {
-        const inner: Record<string, unknown> = Object.create(null)
-        for (const name of Object.keys(value)) inner[name] = copyDef(value[name], seen)
-        out[key] = Object.freeze(inner)
-      }
-    } else if (key === 'postpones' && Array.isArray(value)) {
-      out[key] = Object.freeze(Array.from({ length: value.length }, (_, i) => value[i]))
-    } else {
-      out[key] = value
-    }
-  }
-  return Object.freeze(out) as Def
-}
+/** Core also points at the defaults table separately from the definition. */
+const defaultTables = new WeakSet<object>()
+export const isCompiledDef = (value: object): boolean => isDeclaration(value) || defaultTables.has(value)
 
 /**
  * The definition as its root state, or what is wrong with it, found whole before anything is started from it, so
@@ -583,9 +511,8 @@ const copyDef = (def: unknown, seen = new Map<object, Def>()): Def => {
  * of those it starts, once for each state an input starts.
  */
 export const compile = (def: Def, ref: string): Node | string => {
-  const copied = copyDef(def)
   const seen = new Map<Def, Slot>()
-  const root = build(copied, 0, '', ref, undefined, undefined, seen)
+  const root = build(declarationsOf(def), 0, '', ref, undefined, undefined, seen)
   for (const slot of seen.values()) Object.freeze(slot)
   return root
 }

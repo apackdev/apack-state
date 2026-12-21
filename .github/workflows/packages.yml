@@ -1,17 +1,9 @@
 name: packages
 
 # **The package as apack consumes it: packed once per commit and published on a GitHub prerelease, never on npm.**
-# Each commit of `master` or `legacy` whose CI passed gets a prerelease, `pkg-<commit>`, holding
-# `apackdev-state-<version>.tgz` as
-# `npm pack` writes it (`prepack` builds dist/ afresh) and a `SHA256SUMS` of it. apack installs the package by the
-# asset's URL and pins it by commit, and its lockfile keeps the bytes' integrity, so it needs no checkout of this
-# repository and no build.
-#
-# It runs when CI ends on a push to either branch, and packs that commit if CI's `ci-pass` passed there. A dispatch
-# packs a commit on either that has none, such as one whose CI a later push cancelled; it too needs a passed
-# `ci-pass`. `master` is the rewrite and `legacy` the kernel before it: each packs with its own tooling.
-# Before publishing, the tarball is installed into an empty project and each entry imported from it. Only the
-# publish job may write the repository's contents, and only through the run's own GITHUB_TOKEN.
+# A push to `master` or `legacy` can publish `pkg-<commit>` once `ci-pass` succeeds at that commit. A dispatch
+# can fill a gap under the same rule. Each commit's own scripts build and smoke-test the tarball before upload.
+# apack pins the release URL and its lockfile records the tarball's integrity. Only this job writes release assets.
 on:
   workflow_run:
     workflows: [CI]
@@ -84,11 +76,8 @@ jobs:
           test "$name" = "@apackdev/state" || { echo "::error::The package is $name, not @apackdev/state"; exit 1; }
           echo "FILE=$file" >> "$GITHUB_ENV"
           cd out && sha256sum -- "$file" | tee SHA256SUMS
-      # Installed as a consumer installs it, into a project of its own, and each entry imported by its name
-      - name: Install it and import each entry
-        run: |
-          if [ -f tools/package-smoke.mjs ]; then smoke=tools/package-smoke.mjs; else smoke=scripts/package-smoke.mjs; fi
-          node "$smoke" "out/$FILE"
+      - name: Test the packed tarball in clean consumer projects
+        run: npm run package:smoke -- "out/$FILE"
       # **Created once, then only completed.** A prerelease that is already there keeps the package it holds: every
       # lockfile that installed it records those bytes' integrity, and other bytes would fail each of those installs.
       # One a run left without an asset gets the missing one, its sums written from the package it holds

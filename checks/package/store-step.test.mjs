@@ -443,7 +443,7 @@ test('throws from store.committed(), store.durable(), and store.watch() are all 
 })
 
 // holds: package.transact-wraps-step
-test('Appendix A.10: Options.transact wraps the whole step once, with each handler nested inside', async (t) => {
+test('Appendix A.10: Options.volatile wraps the whole step once, with each handler nested inside', async (t) => {
   const log = []
   const transact = (run) => {
     log.push('begin')

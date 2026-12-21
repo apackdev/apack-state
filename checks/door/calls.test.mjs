@@ -185,7 +185,24 @@ for (const [name, kernel] of kernels) {
     const started = []
     for (const [what, build] of [
       ['a timer', { arms: ({ single }) => ({ t: single(5) }) }],
+      ['an array of timers', { arms: [] }],
+      ['an array with an expired handler', { arms: { t: Object.assign([], { expired() {} }) } }],
+      ['an array of single timer options', { arms: ({ single }) => ({ t: single([]) }) }],
+      ['an array of keyed timer options', { arms: ({ each }) => ({ t: each([]) }) }],
       ['a call', { calls: ({ single }) => ({ c: single(5) }) }],
+      ['an array with work', { calls: ({ single }) => ({ c: single(Object.assign([], { work() {} })) }) }],
+      ['a call with invalid progress', { calls: ({ single }) => ({ c: single({ work() {}, progress: false }) }) }],
+      ['an array as the root', []],
+      ['an array of states', { initial: '0', states: [{}] }],
+      ['an array as a state', { initial: 'inner', states: { inner: [] } }],
+      ['an array as a run', { run: Object.assign([], { work() {} }) }],
+      ['an array as a start', { starts: (start) => ({ c: start(Object.assign([], { state: state()({}) })) }) }],
+      [
+        'an array as a follow',
+        { follows: (follow) => ({ f: follow(Object.assign([], { feature: 'f', view: 'v', updated() {} })) }) },
+      ],
+      ['an array as a load', { loads: (load) => ({ l: load(Object.assign([], { work() {}, done() {} })) }) }],
+      ['an array as an ask load', { loads: (load) => ({ l: load('svc', 'GET', Object.assign([], { done() {} })) }) }],
       ['an ask', { calls: ({ single }) => ({ c: single('svc', 'GET', 5) }) }],
       // Its own work is built from one argument and an ask from three: two are neither, whatever the first is
       ['two arguments', { calls: ({ single }) => ({ c: single({ work: () => {} }, 'GET') }) }],

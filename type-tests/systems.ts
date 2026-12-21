@@ -125,6 +125,7 @@ const parent = state<{ data: { keys: readonly string[] } }>()({
 declare const sys: System
 /** What a component has as `child` of a state whose shape says nothing of what it starts. */
 declare const child: ChildOf<Shape>
+const componentChild = child('kid', 'a')
 const top = sys.start('parent', parent)
 const owned = sys.at(address(top.ref, 'kid', 'a'), kid)
 
@@ -133,6 +134,14 @@ declare const childOfOne: ChildOf<{ data: {}; starts: Record<string, typeof kid>
 declare const childOfEach: ChildOf<{ data: { keys: readonly string[] }; starts: Record<string, Each<typeof kid>> }>
 declare const text: string
 declare const anyName: any
+declare const optionalKey: string | undefined
+// A wrapper over an undeclared child can forward its optional key without narrowing the name.
+export const resolveChild = (name: string, key?: string) => child(name, key)
+export const optionalChild: (name: string, key?: string) => unknown = child
+export const unkeyedChild = child(text, undefined)
+const byKey = child.bind(null, text)
+export const boundChildren = [byKey(), byKey('kid'), byKey(optionalKey)]
+
 // Any text is a name of such a shape, of the kind it declares, and takes that kind's key alone, typed any or not
 // holds: door.children-typed
 export const childByIndex = [
@@ -146,6 +155,10 @@ export const childByIndex = [
   childOfOne(anyName, 'k'),
   // @ts-expect-error and one for each key needs its key
   childOfEach(text),
+  // @ts-expect-error a possibly absent key still cannot select a keyed child
+  childOfEach(text, optionalKey),
+  // @ts-expect-error a declared singleton takes no key, even an explicit undefined
+  childOfOne(text, undefined),
 ]
 
 // holds: package.stop-takes-its-own
@@ -158,8 +171,11 @@ export const stopping = [
   sys.read(owned)?.data.n satisfies number | undefined,
   // @ts-expect-error and is its starter's to stop
   sys.stop(owned),
-  // @ts-expect-error as is one a component has as its child
-  sys.stop(child('kid', 'a', kid)),
+  child('kid'),
+  // @ts-expect-error even without declared starts a component cannot supply a child definition
+  child('kid', 'a', kid),
+  // @ts-expect-error the component's child is its starter's to stop
+  sys.stop(componentChild),
   // @ts-expect-error and one a system reaches by the state that started it
   sys.stop(sys.child(top, 'kid', 'a')),
   // which is read as any is
