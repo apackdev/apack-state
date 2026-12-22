@@ -540,7 +540,7 @@ test('checkStore catches broken nested rollback, broken mid-step crash, and brok
         error.message.includes('step 3 row k3 was written on top of lost commit') &&
           error.message.includes('step 4 row k4 was written on top of lost commit') &&
           error.message.includes('step 5 row k5 was written on top of lost commit') &&
-          error.message.includes('system closed after tail loss'),
+          error.message.includes('system did not close after tail loss'),
         `expected broken loseTail to report both k3 written and system not closed, got: ${error.message}`,
       )
       return true
@@ -812,7 +812,7 @@ test('checkStore Case 6 fails immediately instead of deadlocking when a broken w
       ok(error instanceof Error)
       ok(
         error.message.includes('handler 1 row h1 survived mid-step crash') &&
-          error.message.includes('system closed after crash between handlers') &&
+          error.message.includes('system did not close after crash between handlers') &&
           error.message.includes('MULTI send did not settle with CommitFailed after mid-step crash'),
         `expected Case 6 broken watermark store to report h1, not closed, and unsettled MULTI, got: ${error.message}`,
       )
@@ -1806,7 +1806,7 @@ test('checkStore has a firing lying store for every store-reachable contract ass
       ok(
         error.message.includes('handler 1 row h1 survived mid-step crash') &&
           error.message.includes('handler 2 row h2 survived mid-step crash') &&
-          error.message.includes('system closed after crash between handlers') &&
+          error.message.includes('system did not close after crash between handlers') &&
           error.message.includes('expected CommitFailed on mid-step crash, got undefined') &&
           error.message.includes('crashed multi-handler step emitted outputs: [BASE, H1, H2]') &&
           error.message.includes('reader did not stay at step 1 (got 3)'),
