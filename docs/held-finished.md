@@ -336,8 +336,15 @@ can schedule it.
 4. An acquire's `report` is tied to the generation, including while acquiring. A failed acquisition
    loses it before error capture, even when acknowledgement is delayed. The live host accepts
    reports only through the adapter's callback. Recorded reports can still replay in the kernel.
-   An update's `report` is
-   additionally tied to its operation and target. Accept new update reports only during that call.
+   When one resource call invokes another listener, record the caller (`viaHold` and
+   `viaOperation`) alongside the listener's authority. Merge their causes at receipt and
+   preserve them through postponement. This covers acquisition, update and release across
+   holds in the same host. A replacement release keeps the target that triggered it even if
+   later edits arrive. Include synchronous retirement listeners. Settlement ends the association
+   even if the scheduler still holds the receipt. A pending call alone cannot establish causation.
+   The host follows synchronous calls, its own thenable resolution and continuations with
+   platform async context. Use the update's own `report` after `await` for portable attribution.
+   This reporter is tied to the operation and target. Accept new reports only during that call.
    Recheck authority when receiving **and delivering** an event, including postponed events. A queued
    update report may outlive successful completion while its revision is still applied. Cancellation,
    failure, supersession or retirement invalidates it. Capture the event at handover. Ignore old reports

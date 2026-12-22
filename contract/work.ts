@@ -63,6 +63,9 @@ export const adopt = outsideHandler(
     // A resource can have been obtained even when inspecting its then field or
     // installing observers throws. Preserve explicit rejection separately.
     inspectionFailure?: (error: unknown) => unknown,
+    // A custom resolver can resume on an unrelated task. The host may need
+    // to restore the operation's context for the next user-defined getter.
+    inspect: typeof inspectThenable = inspectThenable,
   ): void => {
     // The door may follow synchronous resolutions on this stack. The host schedules
     // each then call in a separate promise job, still reading then at resolution.
@@ -76,7 +79,7 @@ export const adopt = outsideHandler(
       const resolve = outsideHandler((value: unknown): void => {
         if (done) return
         done = true
-        const next = inspectThenable(value)
+        const next = inspect(value)
         if (next.kind === 'threw') return onRejected(inspectionFailure ? inspectionFailure(next.error) : next.error)
         if (next.kind === 'value') return onFulfilled(next.value)
         // A task can remove its then method and resolve to its own handle.
@@ -88,9 +91,10 @@ export const adopt = outsideHandler(
           return onRejected(inspectionFailure ? inspectionFailure(cycle) : cycle)
         }
         seen.add(next.target)
-        if (later) later(() => adopt(next.target, next.fn, onFulfilled, onRejected, seen, later, inspectionFailure))
+        if (later)
+          later(() => adopt(next.target, next.fn, onFulfilled, onRejected, seen, later, inspectionFailure, inspect))
         else if (calling) pending = next
-        else adopt(next.target, next.fn, onFulfilled, onRejected, seen, undefined, inspectionFailure)
+        else adopt(next.target, next.fn, onFulfilled, onRejected, seen, undefined, inspectionFailure, inspect)
       })
       const reject = outsideHandler((error: unknown): void => {
         if (done) return

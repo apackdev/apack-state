@@ -1292,6 +1292,7 @@ type Step<R, H extends string, E extends AnyEvent, I extends AnyEvent> = (
 
 interface HoldScope<E extends AnyEvent, I extends AnyEvent> {
   readonly signal: Dropped
+  /** Use the update's own report after await to preserve its cause on every platform. */
   readonly report: (event: Read<E | I>) => void
 }
 

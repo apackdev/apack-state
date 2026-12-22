@@ -68,12 +68,14 @@ decision. With forced GC, 32 replacements keep only the last handle and retireme
 remains after stop. Keeping completed scheduler callbacks alive also leaves no operation signals
 or released handles reachable. After 256 alternating exits triggered by reports, the measured
 configuration size stayed at 185 in core and 69 in reference. The feedback cases separately
-exercise live ancestors through entry-only holds and deferred child starts.
+exercise live ancestors through entry-only holds and deferred child starts. The
+[listener cases](../../checks/differential/hold-feedback.test.mjs) distinguish an update calling a
+saved listener from an external notification while that update waits.
 
 Reproduce the targeted checks with the following commands in addition to the full check.
 
 ```sh
-node --expose-gc --test checks/differential/{changing-holds,host-updates,hold-failures}.test.mjs
+node --expose-gc --test checks/differential/{changing-holds,hold-feedback,host-updates,hold-failures}.test.mjs
 node --expose-gc --test checks/door/forms.test.mjs checks/real/open-files.test.mjs
 npm run package:smoke
 node --expose-gc tools/holds-bench.mjs /path/to/base .
@@ -161,3 +163,11 @@ method, a definite local override and a rest object with the report removed.
   or issued two releases. Rechecking operation identity prevents both.
 - While a receipt descriptor is read, send an event leaving the state. The original landing must
   keep its earlier place. The host reserves it before inspecting the envelope.
+- Enter a nested destination directly. Parent setup changes a dependency of a descendant hold
+  or load. Notify live ancestors and select the descendant once from the resulting data.
+- Let two updates call listeners saved by `acquire` and change each other's input. Previously
+  each listener lost the calling update's cause. Expect one circle defect, then recovery on an
+  independent edit. Include a postponed listener, async updates and thenables resolved elsewhere.
+- Connect separate holds through an event bus. Acquire, update, retire or replace one hold
+  while the other owns the listener. Preserve the caller's cause even when the listener belongs
+  to another update. Identical numeric IDs in two hosts must remain independent.

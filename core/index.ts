@@ -303,7 +303,7 @@ interface HoldEntry {
   readonly name: string
   /** `leaving`: its state was left while it was being acquired, so it is released when that ends. */
   readonly status: 'acquiring' | 'held' | 'leaving' | 'releasing' | 'updating' | 'vacant'
-  /** Entry-only holds also carry the cause of their acquisition. */
+  /** Cause of acquisition, replaced by the cause of release once reporting authority ends. */
   readonly origin?: readonly number[] | undefined
   /** Only an update can delay issuing subsequent releases on this exit. */
   readonly after?: number | undefined
@@ -2895,6 +2895,9 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
     const fits = wanted && applied && (Object.is(applied.input, wanted.input) || same(applied.input, wanted.input))
     if (s.retiring || (wanted && !fits && (!h.hold.update || w.refusing))) {
       status = 'releasing'
+      // Generation reports have ended. A replacement release can itself
+      // notify other listeners, even if the target changes again mid-call.
+      origin = target?.because ?? origin
       w.s.busy++
       s = { ...s, retiring: true, applied: undefined, report: undefined }
       w.out.push({ kind: 'release', hold: id, fn: h.hold.release })
@@ -3166,11 +3169,22 @@ const tellHold = (w: Working, hold: HoldEntry, failed: WorkFailure | undefined, 
 }
 
 /** An event from what a state is acquiring or holds is handled as one the state raised. Any other is too late. */
-const reported = (w: Working, id: number, event: AnyEvent, type: string, operation?: number): void => {
+const reported = (w: Working, input: Extract<Input, { kind: 'reported' }>, type: string): void => {
+  const { hold: id, event, operation, viaHold, viaOperation } = input
   const hold = reporting(w, id, operation)
   if (hold === undefined || w.refusing) return
   const s = hold.changing
-  const tracing = operation === undefined ? hold.origin : (s?.flight?.target ?? s?.applied)?.because
+  // Freeze the cause on receipt. A postponed listener keeps this chain even
+  // after the invoking adapter settles or its target is replaced.
+  let tracing = hold.origin
+  if (operation !== undefined) tracing = (s?.flight?.target ?? s?.applied)?.because
+  if (viaHold !== undefined && viaOperation !== undefined) {
+    const caller = generation(w, viaHold)
+    const flight = caller?.changing?.flight
+    const cause =
+      viaOperation === viaHold ? caller?.origin : flight?.id === viaOperation ? flight.target.because : undefined
+    if (cause?.length) tracing = [...(tracing ?? []), ...cause]
+  }
   w.back.push({ ref: hold.ref, item: { kind: 'event', event, type, inside: true, hold: id, operation, tracing } })
 }
 
@@ -4242,7 +4256,12 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
     retire: (value) => value === undefined || value === true,
     skipped: (value) => value === undefined || value === true,
   },
-  reported: { hold: count, operation: (value) => value === undefined || count(value) },
+  reported: {
+    hold: count,
+    operation: (value) => value === undefined || count(value),
+    viaHold: (value) => value === undefined || count(value),
+    viaOperation: (value) => value === undefined || count(value),
+  },
   released: { hold: count, unconfirmed: (value) => value === undefined || value === true },
 })
 
@@ -4533,7 +4552,7 @@ const advance = (
       )
       break
     case 'reported':
-      reported(w, input.hold, input.event, must(eventType), input.operation)
+      reported(w, input, must(eventType))
       break
     case 'released':
       released(

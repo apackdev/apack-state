@@ -388,7 +388,8 @@ export const forwardAnswer = (value: unknown): unknown => {
 
 /** Each acquisition and update gets an operation signal and a way to report internal events. */
 export interface HoldScope extends Signalled {
-  /** Acquisition may report through retirement. An update may report only during its call. */
+  /** Acquisition may report until retirement. An update may report only during its call.
+   * Use the update's own report after await to preserve its cause on every platform. */
   readonly report: (event: AnyEvent) => void
 }
 
@@ -1113,7 +1114,17 @@ export type Input = {
         readonly skipped?: true
       }
     /** What is being acquired, or is held, reported an event. */
-    | { readonly kind: 'reported'; readonly hold: number; readonly event: AnyEvent; readonly operation?: number }
+    | {
+        readonly kind: 'reported'
+        readonly hold: number
+        readonly event: AnyEvent
+        /** An update's own report expires with its revision. */
+        readonly operation?: number
+        /** When a different resource call invoked the listener, capture that cause as well.
+         * The listener's own hold and optional operation still decide authority. */
+        readonly viaHold?: number
+        readonly viaOperation?: number
+      }
     /** A release has ended. A host-diagnosed acknowledgement failure leaves handoff unconfirmed. */
     | { readonly kind: 'released'; readonly hold: number; readonly outcome: Settled; readonly unconfirmed?: true }
   )

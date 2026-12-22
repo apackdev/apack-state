@@ -194,7 +194,7 @@ interface HoldFailure {
 interface HoldEntry {
   /** The entry owns one slot across any number of instances, each with a fresh id. */
   readonly slot: number
-  /** The cause of entry, then the cause of the acquisition that owns generation reports. */
+  /** The cause of entry, then acquisition, then any replacement release. */
   readonly origin: readonly number[]
   readonly id: number
   readonly run: number
@@ -2702,6 +2702,8 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
       retiring = true
       if (hold.after !== undefined) break
       w.out.push({ kind: 'release', hold: id, fn: declared.release })
+      // Save the selection that triggered replacement before any later edit.
+      if (!left && target) origin = target.because
       phase = { kind: 'releasing' }
       break
     }
@@ -2879,11 +2881,29 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
 }
 
 /** A generation and each of its updates have their own cause, retained until delivery. */
-const reported = (w: Working, id: number, event: AnyEvent, type: string, operation?: number): void => {
+const reported = (w: Working, input: Extract<Input, { kind: 'reported' }>, type: string): void => {
+  const { hold: id, event, operation, viaHold, viaOperation } = input
   const hold = reporting(w, id, operation)
   if (!hold || w.refusing) return
-  const detail = operation === undefined ? { because: hold.origin } : { operation, because: must(hold.target).because }
-  w.queue.push({ ref: hold.ref, item: { kind: 'event', event, type, inside: true, hold: id, ...detail } })
+  let because = operation === undefined ? hold.origin : must(hold.target).because
+  if (viaHold !== undefined) {
+    const caller = w.cfg.holds.find((h) => h.id === viaHold)
+    if (caller && viaHold === viaOperation) because = [...because, ...caller.origin]
+    else if (caller?.phase.kind === 'updating' && caller.phase.operation === viaOperation)
+      because = [...because, ...caller.phase.requested.because]
+  }
+  w.queue.push({
+    ref: hold.ref,
+    item: {
+      kind: 'event',
+      event,
+      type,
+      inside: true,
+      hold: id,
+      because,
+      ...(operation !== undefined && { operation }),
+    },
+  })
 }
 
 // ---- Starting and stopping ----
@@ -3672,7 +3692,12 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
   expired: { timer: count },
   acquired: { hold: count, retire: flag, skipped: flag },
   updated: { hold: count, operation: count, retire: flag, skipped: flag },
-  reported: { hold: count, operation: (value) => value === undefined || count(value) },
+  reported: {
+    hold: count,
+    operation: (value) => value === undefined || count(value),
+    viaHold: (value) => value === undefined || count(value),
+    viaOperation: (value) => value === undefined || count(value),
+  },
   released: { hold: count, unconfirmed: flag },
 }
 
@@ -3903,7 +3928,7 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
       landedHold(w, input, read.wrong !== undefined)
       break
     case 'reported':
-      reported(w, input.hold, input.event, must(eventType), input.operation)
+      reported(w, input, must(eventType))
       break
   }
   // What was said is handled, then what the data now asks for is begun, until both are quiet. Only then is what

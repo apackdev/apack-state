@@ -4,6 +4,7 @@ import { outsideHandler } from '../contract/change.ts'
 import type { Settled } from '../contract/index.ts'
 import { adopt, inspectThenable, unobservedHold } from '../contract/work.ts'
 import { landingOf } from './handover.ts'
+import type { Invocation } from './resource-context.ts'
 import type { Calls, Landed } from './index.ts'
 
 type ResourceResult = Extract<Landed, { ok: true }> | Extract<Settled, { ok: false }>
@@ -41,8 +42,7 @@ function scheduled(invoke: (() => unknown) | undefined, accept: ((packet: Landed
 
 export function resourceCall(
   kind: ResourceKind,
-  hold: number,
-  id: number,
+  invocation: Invocation,
   dispatch: Calls | undefined,
   simulation: Simulation,
   adapter: (() => unknown) | undefined,
@@ -54,6 +54,7 @@ export function resourceCall(
   endReports?: () => void,
 ): ResourceCall {
   const receipt = Symbol()
+  const { hold, id } = invocation
   let started = false
   let actual: ResourceResult | undefined
   let unobserved = false
@@ -79,6 +80,7 @@ export function resourceCall(
   function settle(result: Landed) {
     // Formatting a failure can reenter through its getters. End reports first
     // and keep the normalized failure private until its receipt is acknowledged.
+    invocation.end()
     endReports?.()
     actual = result.ok ? result : capture(result, unobserved)
     complete()
@@ -119,10 +121,13 @@ export function resourceCall(
             failure(unreadable(error))
           }
         } else {
+          // A resolver can be called from a different task. Both the next
+          // getter (now) and the then method (later) belong to this call.
+          const inspect = (value: unknown) => invocation.run(() => inspectThenable(value))
           const later = (run: () => void) => {
-            void Promise.resolve().then(run)
+            void Promise.resolve().then(() => invocation.run(run))
           }
-          later(() => adopt(read.target, read.fn, success, failure, undefined, later, unreadable))
+          later(() => adopt(read.target, read.fn, success, failure, undefined, later, unreadable, inspect))
         }
       })
     } catch (error) {
@@ -132,7 +137,9 @@ export function resourceCall(
 
   const job = outsideHandler(() => {
     if (started || ended || takeover || closed()) return
-    return enter()
+    // Include adoption of a custom thenable. The token expires at actual
+    // settlement, even if the scheduler still holds the acknowledgement.
+    return invocation.run(enter)
   })
 
   function skip() {
@@ -147,7 +154,7 @@ export function resourceCall(
     if (started) complete()
     else if (kind === 'release') {
       direct = true
-      enter()
+      invocation.run(enter)
     } else skip()
   }
 

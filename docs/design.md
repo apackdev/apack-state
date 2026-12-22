@@ -27,7 +27,9 @@ under [Open](#open).
 
 Each part is a TypeScript project of its own in one package, so an import that crosses a layer the wrong way does not
 compile. Every project is compiled with no library but the language's own, so `setTimeout`, `process` and `fetch` are
-not there to call. In the layers a step runs in, the linter refuses `Promise`, `async`, `Date` and `Math.random`,
+absent from these projects' ambient types. The host optionally detects async context on `globalThis`
+to identify the adapter invoking a listener. Neither kernel consults it. In the layers a step runs in,
+the linter refuses `Promise`, `async`, `Date` and `Math.random`,
 which the language's library has. `tools/layers.mjs` is the table of layers, what each may import and which a step
 runs in.
 
@@ -740,7 +742,20 @@ Settled in it, each a claim in [claims.md](claims.md):
 - **Reports are internal events.** The `report` passed to `acquire` lasts until failure or retirement.
   Only the adapter's callback can submit a live report. A delayed receipt does not extend its lifetime.
   An update can report only while running. Delivery checks ownership again after postponement.
-  A report from a successful update can still be handled for that applied revision. A callback or report
+  A report from a successful update can still be handled for that applied revision.
+  A listener installed by `acquire` keeps its generation lifetime even when an update calls it.
+  The host records the caller separately so that postponement preserves the cause. This also
+  covers an acquisition, update or replacement release that reaches another hold's listener
+  through a shared event bus. A synchronous retirement listener carries the same cause.
+  Another task can use the same listener independently while the call waits. The host tracks
+  synchronous calls and follows async calls where the platform supplies async context
+  (`AsyncContext.Variable` or Node's `AsyncLocalStorage` via `process.getBuiltinModule`).
+  **Use the update's own `report` after `await` for portable feedback detection.** Without async
+  context a saved listener invoked there looks like an independent notification. A task that
+  inherits the caller's context can contribute its cause until the call settles. Later callbacks
+  and notifications from another system start independently. Each distinct edit that closes a
+  circle produces a defect, including a second edit from cleanup.
+  A callback or report
   feeding its own selection, directly or through other holds, revokes availability and reports one defect.
   This includes entry-only holds and children begun after postponed events run. Only the actual
   triggering edits and entry contribute to the cause. A departed slot cannot be selected again.
