@@ -54,6 +54,13 @@ import {
 } from '@apackdev/state'
 import { checkStore, manualClock, waitFor, type StoreCaseResult } from '@apackdev/state/testing'
 export const sync = (options: Options) => options.sync
+const syncCount = (current: number, target: number) => { void current; void target }
+export const counterWithHold = state<{ data: { n: number } }>()({
+  data: { n: 0 },
+  holds: hold => ({
+    counter: hold({ from: ['n'], args: d => d.n, acquire: n => n, update: syncCount, release() {} }),
+  }),
+})
 export type Net = { here: { log: { events: { type: 'LINE'; line: string } } }; peers: {}; views: {} }
 export const net = defineNet<Net>()
 export const ext = { ...net, name: 'app' }

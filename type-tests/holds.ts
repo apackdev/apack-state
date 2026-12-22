@@ -9,6 +9,12 @@ interface Watcher {
   close(): void
 }
 declare const open: (files: readonly string[]) => Promise<Watcher>
+declare const sync: (current: number, target: number) => void
+declare const close: (current: number) => void
+declare const badHeld: (current: string, target: number) => void
+declare const badInput: (current: number, target: string) => void
+declare const syncEither: (current: number | string, target: number | string) => void
+declare const narrow: (current: number, target: any) => void
 declare const wide: readonly ('files' | 'note')[]
 declare const either: readonly ['files', 'note'] | readonly ['revision', 'files']
 declare const maybe: readonly [] | readonly ['revision']
@@ -54,6 +60,49 @@ export const watching = state<S, never, {}, Report>()({
       release: (watcher) => watcher.close(),
     }),
     replace: hold({ from: ['revision'], args: (data) => data.revision, ...existing }),
+    named: hold({ from: ['revision'], args: (d) => d.revision, acquire: (n) => n, update: sync, release() {} }),
+    annotated: hold({
+      from: ['revision'],
+      args: (d) => d.revision,
+      acquire: (n: number) => n,
+      update: sync,
+      release() {},
+    }),
+    inline: hold({
+      from: ['revision'],
+      args: (d) => d.revision,
+      acquire: (n) => n,
+      update: (a, b) => sync(a, b),
+      release() {},
+    }),
+    awaited: hold({
+      from: ['revision'],
+      args: (d) => d.revision,
+      acquire: async (n) => n,
+      update: sync,
+      release: close,
+    }),
+    either: hold({
+      from: ['revision', 'note'],
+      args: (d) => d.revision || d.note,
+      acquire: (value) => value,
+      update: syncEither,
+      release() {},
+    }),
+    tooNarrow: hold({
+      from: ['revision', 'note'],
+      args: (d) => d.revision || d.note,
+      acquire: (value) => value,
+      // @ts-expect-error accepting any target cannot hide a handle that could be a string
+      update: narrow,
+      release() {},
+    }),
+    // @ts-expect-error the acquired number cannot be passed to a string handle parameter
+    badHeld: hold({ from: ['revision'], args: (d) => d.revision, acquire: (n) => n, update: badHeld, release() {} }),
+    // @ts-expect-error the selected number cannot be passed to a string input parameter
+    badInput: hold({ from: ['revision'], args: (d) => d.revision, acquire: (n) => n, update: badInput, release() {} }),
+    // @ts-expect-error release also receives the awaited handle
+    badRelease: hold({ from: ['note'], args: (d) => d.note, acquire: async (s) => s, release: close }),
     explicit: hold({
       from: ['files'],
       args: () => undefined,
@@ -125,6 +174,8 @@ export const watching = state<S, never, {}, Report>()({
     asyncVoid: hold({ from: ['revision'], args: async () => 1, acquire: (_v: void) => 1, update() {}, release() {} }),
     // @ts-expect-error an explicitly void selector must also be synchronous
     asyncExplicit: hold<void, number, readonly ['revision']>({ from: ['revision'], args: async () => 1, ...existing }),
+    // @ts-expect-error an explicit any input still requires a synchronous selector
+    asyncAny: hold<any, number>({ args: async () => 1, ...existing }),
     // @ts-expect-error an update needs a dependency
     noFrom: hold({ args: () => 0, ...existing, update: () => {} }),
     // @ts-expect-error an empty list cannot change

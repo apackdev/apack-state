@@ -719,7 +719,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   can update a hold on an active ancestor. Descendant holds and loads see the new value on their first
   selection, whether the move names the full path or reaches the child through `initial`.
 - **A changing hold** requires `args` and a nonempty `from`. The selector receives exactly these fields.
-  An undeclared read is a defect. The selector runs on entry and when the final tuple of named values
+  An undeclared read is a defect. To serialize the selected fields use `JSON.stringify({ ...data })`.
+  Calling `JSON.stringify(data)` directly probes `toJSON`, which can be an undeclared field.
+  The selector runs on entry and when the final tuple of named values
   changes by `Object.is`. It runs once per affected step after all handlers, even on a budget halt.
   Its argument is captured as plain data. Structurally equal arguments keep the same target.
 - **Updates are serial.** With `update(handle, args, scope)`, an in-flight acquisition can finish and catch up.

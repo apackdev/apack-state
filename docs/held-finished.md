@@ -42,6 +42,10 @@ Type the selector with the names guaranteed by every changing alternative. In `[
 both branches supply `files` because the empty list reads the whole state. An omitted list does too.
 Required tuple positions before or after a rest count. A wide array guarantees no particular field.
 Allow `update` only if every alternative is nonempty, so the example above cannot declare one.
+For inference write `args` before `acquire`, or annotate the input of `acquire` if it comes first.
+A named `update` can be passed directly. Check its first two parameters against the awaited
+handle from `acquire` and the value from `args`, just as for an inline callback. A named
+`release` receives the same handle. Keep rejecting asynchronous selectors.
 
 ```ts
 // Inside the owner's definition
