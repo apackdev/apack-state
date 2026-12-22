@@ -6,7 +6,7 @@ It was written from the contract, the design, the claims, the cases and the refe
 
 | File | Holds |
 |---|---|
-| `index.ts` | The configuration, the step, and the five functions of a kernel |
+| `index.ts` | The configuration, the step, and the functions of a kernel |
 | `definition.ts` | A definition, checked whole and read into the tables a step looks names up in |
 | `gate.ts` | The gate: the steps that committed, let go as the store says how far it is durable |
 | `value.ts` | What is plain and so read and frozen, and what is refused (non-plain values, cycles, and getters) |

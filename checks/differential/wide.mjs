@@ -60,6 +60,17 @@ const programs = {
     const outputs = step({ kind: 'released', hold, outcome: { ok: true, value: undefined } })
     return outputs.filter((output) => output.kind === 'drained').length
   },
+  /** Every step a gate held leaves once the store has them all. */
+  gate: () => {
+    let gate = kernel.gate.create({ watermark: true })
+    const tell = (input) => {
+      const told = kernel.gate.step(gate, input)
+      gate = told.gate
+      return told.outputs
+    }
+    for (let commit = 1; commit <= many; commit++) tell({ kind: 'committed', commit, config, outputs: [] })
+    return tell({ kind: 'durable', upTo: many }).filter((output) => output.kind === 'go').length
+  },
   /** A child gives up everything it had in flight when what started it is stopped. */
   gaveUp: () => {
     const child = define({ data: {}, answers: { SLOW: { work } } })

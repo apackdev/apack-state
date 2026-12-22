@@ -325,6 +325,8 @@ interface Stopping {
   readonly owner: string | undefined
   readonly runs: readonly number[]
   readonly gaveUp: readonly string[]
+  /** The token the input that asked for it gave. */
+  readonly request?: { readonly request?: number }
   /** Whether it is a state its starter stopped, which no input asked for. */
   readonly child?: true
 }
@@ -2374,7 +2376,8 @@ const joined = (w: Working): void => {
       owner === undefined ? stopping.runs.some((run) => owed.line.includes(run)) : owed.owner === owner
     if (w.cfg.work.some(under) || w.cfg.holds.some(under)) continue
     if (stopping.child) w.out.push({ kind: 'ended', ref: must(stopping.ref), gaveUp: stopping.gaveUp })
-    else if (owner === undefined) w.out.push({ kind: 'stopped', ref: stopping.ref, gaveUp: stopping.gaveUp })
+    else if (owner === undefined)
+      w.out.push({ kind: 'stopped', ref: stopping.ref, gaveUp: stopping.gaveUp, ...stopping.request })
     else w.out.push({ kind: 'drained', owner, gaveUp: stopping.gaveUp })
     w.cfg = { ...w.cfg, stopping: w.cfg.stopping.filter((other) => other !== stopping) }
   }
@@ -2384,7 +2387,8 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
   const work = w.cfg.work.find((work) => work.id === id)
   if (work === undefined) return
   w.cfg = { ...w.cfg, work: w.cfg.work.filter((other) => other !== work) }
-  if (!work.flying) return joined(w)
+  // Work that was dropped is only what a stop or a drain waited for, which is said as the step ends
+  if (!work.flying) return
   gone(w, (_from, by) => by === work.id, workEnded)
   const r = current(w, work.ref)
   const depth = r.entered.indexOf(work.entry)
@@ -3031,7 +3035,8 @@ const tops = (w: Working): Running[] =>
     .filter((r) => r.starter === undefined)
     .sort((a, b) => b.run - a.run)
 
-const stop = (w: Working, ref: string | undefined): void => {
+/** `request` is the token the stop was asked with, as the field that says it again, or no field. */
+const stop = (w: Working, ref: string | undefined, request: { readonly request?: number }): void => {
   const named = ref === undefined ? undefined : w.cfg.running[ref]
   if (named !== undefined && named.starter !== undefined) {
     // What a state started is that state's to stop: it follows from its data
@@ -3039,15 +3044,15 @@ const stop = (w: Working, ref: string | undefined): void => {
       ref: named.ref,
     })
     // The stop stopped nothing, and has finished: what a state started says `ended` when it ends, so this is not that
-    return void w.out.push({ kind: 'stopped', ref, gaveUp: [] })
+    return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
   }
   const stopped = ref === undefined ? tops(w) : named === undefined ? [] : [named]
   // A stop of nothing has finished, and leaves the configuration the one it was given
-  if (stopped.length === 0) return void w.out.push({ kind: 'stopped', ref, gaveUp: [] })
+  if (stopped.length === 0) return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
   const gaveUp = stopped.flatMap((r) => stopState(w, r))
   w.cfg = {
     ...w.cfg,
-    stopping: [...w.cfg.stopping, { ref, owner: undefined, runs: stopped.map((r) => r.run), gaveUp }],
+    stopping: [...w.cfg.stopping, { ref, owner: undefined, runs: stopped.map((r) => r.run), gaveUp, request }],
   }
   joined(w)
 }
@@ -3711,7 +3716,10 @@ const flag = (value: unknown): boolean => value === undefined || value === true
 /** What each kind of input must say for a step to be taken on it. What it carries is looked at where it is used. */
 const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => boolean>>>> = {
   start: { ref: text, owner: (value) => value === undefined || text(value) },
-  stop: { ref: (value) => value === undefined || text(value) },
+  stop: {
+    ref: (value) => value === undefined || text(value),
+    request: (value) => value === undefined || count(value),
+  },
   drain: { owner: text },
   view: { follow: count },
   event: { to: text },
@@ -3921,7 +3929,7 @@ const advance = (
       )
       break
     case 'stop':
-      stop(w, input.ref)
+      stop(w, input.ref, input.request === undefined ? {} : { request: input.request })
       break
     case 'drain':
       drainOwner(w, input.owner)
@@ -4046,6 +4054,20 @@ const sizeOf = (config: Config): number => {
 }
 
 /** The reference kernel. */
+/** The state an input is for: the one it names, or the one that has what it comes back from. */
+const stateOf: Kernel['stateOf'] = (config, input) => {
+  const cfg = open(config)
+  if ('to' in input) return input.to
+  if ('ref' in input) return input.ref
+  if ('work' in input) return cfg.work.find((work) => work.id === input.work)?.ref
+  if ('timer' in input) return cfg.timers.find((timer) => timer.id === input.timer)?.ref
+  if ('hold' in input) return cfg.holds.find((hold) => hold.id === input.hold)?.ref
+  if ('follow' in input) {
+    return cfg.decls.find((d) => d.kind === 'follows' && d.live.some((live) => live.id === input.follow))?.ref
+  }
+  return undefined
+}
+
 export const reference: Kernel = {
   gate,
   create,
@@ -4056,6 +4078,7 @@ export const reference: Kernel = {
     return r === undefined ? undefined : valueOf(cfg, r)
   },
   run: (config, ref) => open(config).running[ref]?.run,
+  stateOf,
   snapshot,
   idle: (config) => {
     const cfg = open(config)

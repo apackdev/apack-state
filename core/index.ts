@@ -351,6 +351,8 @@ interface Stopping {
   readonly ref: string | undefined
   readonly owner: string | undefined
   readonly gaveUp: readonly string[]
+  /** The token the input that asked for it gave. */
+  readonly request: number | undefined
   /** How many of the runs it stopped are still owed something. A drain waits by its owner instead. */
   readonly runs: number
   /** Whether it is a state its starter stopped, which no input asked for. */
@@ -798,6 +800,13 @@ const crossOff = (w: Working, line: readonly number[], owner: string | undefined
     theirs.tops.size === 0 ? drop(w.s.owners, owner) : put(w.s.owners, owner, { ...theirs, owed: 0, drains: [] })
 }
 
+const stoppedOf = (ref: string | undefined, gaveUp: readonly string[], request: number | undefined): Output => ({
+  kind: 'stopped',
+  ref,
+  gaveUp,
+  ...(request === undefined ? {} : { request }),
+})
+
 /**
  * Says each stop and each drain that has finished. They are in the order they were begun, which is the order they
  * are said in: a state's stop began before the stop of the state that started it, a drain began after every stop
@@ -805,10 +814,10 @@ const crossOff = (w: Working, line: readonly number[], owner: string | undefined
  */
 const join = (w: Working): void => {
   for (const id of w.finished) {
-    const { ref, owner, gaveUp, child } = must(get(w.s.stopping, id))
+    const { ref, owner, gaveUp, child, request } = must(get(w.s.stopping, id))
     w.s.stopping = drop(w.s.stopping, id)
     if (child) w.out.push({ kind: 'ended', ref: must(ref), gaveUp })
-    else w.out.push(owner === undefined ? { kind: 'stopped', ref, gaveUp } : { kind: 'drained', owner, gaveUp })
+    else w.out.push(owner === undefined ? stoppedOf(ref, gaveUp, request) : { kind: 'drained', owner, gaveUp })
   }
   w.finished.length = 0
 }
@@ -2786,10 +2795,11 @@ const causesOf = (
   return causes
 }
 
-const generation = (w: Working, id: number): HoldEntry | undefined => {
-  const entry = get(w.s.holds, get(w.s.generations, id) ?? id)
+const generationIn = (s: Pick<Cfg, 'holds' | 'generations'>, id: number): HoldEntry | undefined => {
+  const entry = get(s.holds, get(s.generations, id) ?? id)
   return entry?.id === id ? entry : undefined
 }
+const generation = (w: Working, id: number): HoldEntry | undefined => generationIn(w.s, id)
 
 const forget = (w: Working, h: HoldEntry, s: Selection): void => {
   w.s.holds = drop(w.s.holds, s.slot)
@@ -3397,7 +3407,8 @@ const stopping = (
   ref: string | undefined,
   stopped: readonly Running[],
   gaveUp: string[],
-  child = false,
+  child: boolean,
+  request?: number,
 ): void => {
   const id = ++w.s.order
   let runs = 0
@@ -3406,7 +3417,7 @@ const stopping = (
     w.s.waits = put(w.s.waits, r.run, id)
     runs++
   }
-  w.s.stopping = put(w.s.stopping, id, { ref, owner: undefined, gaveUp, runs, child })
+  w.s.stopping = put(w.s.stopping, id, { ref, owner: undefined, gaveUp, request, runs, child })
   if (runs === 0) w.finished.push(id)
 }
 
@@ -3417,14 +3428,14 @@ function stopAlone(w: Working, r: Running, order: { tail?: number } = {}): void 
   stopping(w, r.ref, [r], gaveUp, true)
 }
 
-const stop = (w: Working, ref: string | undefined): void => {
+const stop = (w: Working, ref: string | undefined, request: number | undefined): void => {
   const named = ref === undefined ? undefined : get(w.s.running, ref)
   if (named !== undefined && named.starter !== undefined) {
     // What a state started is that state's to stop: it follows from its data
     defect(w, `${named.ref} was started by ${named.starter}, which alone stops it, so nothing was stopped`, {
       ref: named.ref,
     })
-    return void w.out.push({ kind: 'stopped', ref, gaveUp: [] })
+    return void w.out.push(stoppedOf(ref, [], request))
   }
   const stopped: Running[] = []
   if (ref === undefined) {
@@ -3435,10 +3446,10 @@ const stop = (w: Working, ref: string | undefined): void => {
     stopped.sort((a, b) => b.run - a.run)
   } else if (named !== undefined) stopped.push(named)
   // A stop of nothing has finished, and leaves the configuration the one it was given
-  if (stopped.length === 0) return void w.out.push({ kind: 'stopped', ref, gaveUp: [] })
+  if (stopped.length === 0) return void w.out.push(stoppedOf(ref, [], request))
   const gaveUp: string[] = []
   for (const r of stopped) stopState(w, r, gaveUp)
-  stopping(w, ref, stopped, gaveUp)
+  stopping(w, ref, stopped, gaveUp, false, request)
   join(w)
 }
 
@@ -3455,7 +3466,7 @@ const drainOwner = (w: Working, owner: string): void => {
   const theirs = get(w.s.owners, owner)
   if (theirs === undefined) return void w.out.push({ kind: 'drained', owner, gaveUp })
   const id = ++w.s.order
-  w.s.stopping = put(w.s.stopping, id, { ref: undefined, owner, gaveUp, runs: 0, child: false })
+  w.s.stopping = put(w.s.stopping, id, { ref: undefined, owner, gaveUp, request: undefined, runs: 0, child: false })
   w.s.owners = put(w.s.owners, owner, { ...theirs, drains: [...theirs.drains, id] })
 }
 
@@ -4287,7 +4298,10 @@ const count = (value: unknown): boolean => typeof value === 'number'
 /** What each kind of input must say for a step to be taken on it. What it carries is looked at where it is used. */
 const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => boolean>>>> = Object.freeze({
   start: { ref: text, owner: (value: unknown) => value === undefined || text(value) },
-  stop: { ref: (value: unknown) => value === undefined || text(value) },
+  stop: {
+    ref: (value: unknown) => value === undefined || text(value),
+    request: (value) => value === undefined || count(value),
+  },
   drain: { owner: text },
   view: { follow: count },
   event: { to: text },
@@ -4547,7 +4561,7 @@ const advance = (
       )
       break
     case 'stop':
-      stop(w, input.ref)
+      stop(w, input.ref, input.request)
       break
     case 'drain':
       drainOwner(w, input.owner)
@@ -4699,12 +4713,43 @@ const sizeOf = (config: Config): number => {
 }
 
 /** The kernel. */
+/** The state an input is for. What comes back from outside is looked up by its number, as the step would. */
+const stateOf: Kernel['stateOf'] = (config, input) => {
+  const cfg = open(config)
+  switch (input.kind) {
+    case 'start':
+    case 'stop':
+      return input.ref
+    case 'event':
+    case 'ask':
+      return input.to
+    case 'progress':
+    case 'landed':
+    case 'settled':
+      return get(cfg.work, input.work)?.ref
+    case 'expired':
+      return get(cfg.timers, input.timer)?.ref
+    case 'view': {
+      const place = get(cfg.follows, input.follow)
+      return place === undefined ? undefined : must(get(cfg.decls, place)).ref
+    }
+    case 'acquired':
+    case 'updated':
+    case 'reported':
+    case 'released':
+      return generationIn(cfg, input.hold)?.ref
+    default:
+      return undefined
+  }
+}
+
 export const core: Kernel = {
   gate,
   create,
   ...stepping(reader, isolateStep(advance), create, checkEnvelope),
   read: (config, ref) => get(open(config).running, ref)?.value,
   run: (config, ref) => get(open(config).running, ref)?.run,
+  stateOf,
   snapshot,
   idle: (config) => open(config).busy === 0,
   size: sizeOf,

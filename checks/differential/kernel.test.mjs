@@ -1502,14 +1502,16 @@ const drawInput = (rng, flight, index) => {
   // holds: handle.stop-is-its-own
   // holds: handle.stop-leaves-in-order
   if (roll < 0.96) {
+    // holds: host.stop-settles-its-own
+    const request = rng.chance(0.5) ? { request: Math.floor(rng.next() * 1e6) } : {}
     if (rng.chance(0.25)) {
       flight.shapes.clear()
-      return { kind: 'stop' }
+      return { kind: 'stop', ...request }
     }
     // Now and then a state another started, which is its starter's to stop
     const to = rng.chance(0.15) ? rng.pick(UNDER)[0] : rng.pick(REFS)
     flight.shapes.delete(to)
-    return { kind: 'stop', ref: to }
+    return { kind: 'stop', ref: to, ...request }
   }
   // holds: answer.done-while-active
   return { kind: 'asker-gone', from: rng.pick(ASKERS) }
@@ -1950,6 +1952,9 @@ const sequence = (seed, seen) => {
       same(one, other, `${ref} is not as frozen`)
     }
     ok(core.idle(ours.config) === reference.idle(theirs.config), `whether anything is in flight differs: ${where}`)
+    // holds: step.input-names-its-state
+    const whose = [core.stateOf(ours.before, drawn), reference.stateOf(theirs.before, drawn)]
+    ok(whose[0] === whose[1], `the state it is for differs, ${whose.join(' and ')}: ${where}`)
     deepStrictEqual(sides[1].rows.all(), sides[0].rows.all(), `the rows differ: ${where}`)
     // An input that changes nothing gives back the configuration it was given, and no other does
     ok(

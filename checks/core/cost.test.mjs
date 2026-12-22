@@ -1,5 +1,7 @@
 // What a step of the core costs, by how often its code runs. A count is the same on a busy computer as on an idle
 // one, so it says how a cost grows where a time could only suggest it. `core/README.md` says what each is to be.
+// It counts the core's own code and the callbacks it gives, and does not see how long a built-in such as `includes`
+// looks inside one call.
 //
 //   node --test checks/core/cost.test.mjs
 import { ok } from 'node:assert'
@@ -53,6 +55,22 @@ const state = define({
   },
 })
 
+/** A state that holds `n` things for as long as it is in `in`. */
+const holding = (n) =>
+  define({
+    data: {},
+    initial: 'in',
+    states: {
+      in: {
+        holds: Object.fromEntries(
+          Array.from({ length: n }, (_, at) => [`h${at}`, { acquire: () => {}, release: () => {} }]),
+        ),
+        on: { LEAVE: () => ({ at: 'out' }) },
+      },
+      out: {},
+    },
+  })
+
 /** What `then` costs a state that has `n` of what `first` makes. */
 const costOf = async (first, then, n) => {
   let config = core.create()
@@ -64,8 +82,8 @@ const costOf = async (first, then, n) => {
     config = stepped.config
     return stepped.outputs
   }
-  step({ kind: 'start', ref: 's', state })
-  if (first !== undefined) step({ kind: 'event', to: 's', event: { type: first, n } })
+  step({ kind: 'start', ref: 's', state: first === 'HOLDS' ? holding(n) : state })
+  if (first !== undefined && first !== 'HOLDS') step({ kind: 'event', to: 's', event: { type: first, n } })
   let outputs
   const cost = await blocksRun(() => {
     outputs = step({ kind: 'event', to: 's', event: { type: then, n } })
@@ -79,6 +97,7 @@ for (const [first, then, what] of [
   ['ARM', 'DISARM', 'disarming every key of a timer'],
   ['CALL', 'LEAVE', 'leaving a state with calls in flight'],
   ['CALL', 'CANCEL', 'cancelling every key of a call'],
+  ['HOLDS', 'LEAVE', 'leaving a state with things held'],
   [undefined, 'BOTH', 'setting timers and disarming them in one step'],
 ]) {
   test(`${what} costs by how many there are`, async (t) => {

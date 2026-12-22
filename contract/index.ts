@@ -1049,7 +1049,8 @@ export type Input = {
         readonly owner?: string
       }
     /** Stops one state that an input started, with everything it started, or all of them. */
-    | { readonly kind: 'stop'; readonly ref?: string }
+    /** `request` is a token of whoever asks, which the `stopped` that finishes it says again: stops can finish out of order. */
+    | { readonly kind: 'stop'; readonly ref?: string; readonly request?: number }
     /**
      * Stops every state an owner's starts began, and takes no start for that owner until everything they launched
      * has settled and everything they held is released, which a `drained` output says.
@@ -1126,6 +1127,9 @@ export type Input = {
     /** A release has ended. A host-diagnosed acknowledgement failure leaves handoff unconfirmed. */
     | { readonly kind: 'released'; readonly hold: number; readonly outcome: Settled; readonly unconfirmed?: true }
   )
+
+/** An input without its time. */
+export type Untimed = Input extends infer I ? (I extends unknown ? Omit<I, 'at'> : never) : never
 
 // ---- What a kernel gives back ----
 
@@ -1282,9 +1286,14 @@ export type Output =
   | { readonly kind: 'trace'; readonly about: 'ignored' | 'kept' | 'dropped' | 'gone'; readonly line: string }
   /**
    * A stop an input asked for has finished: every piece of work it dropped has settled and everything held is
-   * released.
+   * released. `request` is the token that stop was asked with, where it had one.
    */
-  | { readonly kind: 'stopped'; readonly ref: string | undefined; readonly gaveUp: readonly string[] }
+  | {
+      readonly kind: 'stopped'
+      readonly ref: string | undefined
+      readonly gaveUp: readonly string[]
+      readonly request?: number
+    }
   /**
    * A state its starter stopped has given back everything it left: its work has settled and what it held is
    * released. No input asked for it and nothing waits for it, and another run may be at `ref` by now.
@@ -1411,6 +1420,12 @@ export interface Kernel {
   read(config: Config, ref: string): Value | undefined
   /** The run of what runs at an address, or `undefined` where nothing runs. */
   run(config: Config, ref: string): number | undefined
+  /**
+   * The state an input to this configuration is for: the one it names, or the one whose work, timer, view or hold it
+   * comes back from, which may have been left. `undefined` for one that is for every state, for an owner, for an
+   * asker or for what is not there.
+   */
+  stateOf(config: Config, input: Untimed): string | undefined
   /** Every running state by its address, in a map with no prototype. */
   snapshot(config: Config): Readonly<Record<string, Value>>
   /**

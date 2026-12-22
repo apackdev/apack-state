@@ -17,7 +17,7 @@ test(
   { concurrency: true },
   async (t) => {
     const runs = []
-    for (const what of ['kept', 'drains', 'gaveUp']) {
+    for (const what of ['kept', 'drains', 'gaveUp', 'gate']) {
       for (const kernel of ['core', 'reference']) {
         const run = t.test(`${kernel}: ${what}`, async () => {
           const { stdout } = await promisify(execFile)(process.execPath, ['--stack-size=100', program, kernel, what])

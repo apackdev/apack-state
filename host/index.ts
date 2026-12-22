@@ -19,7 +19,6 @@ import type {
   Output,
   Signal,
   StepLog,
-  Stepped,
   Time,
   Unit,
   Value,
@@ -821,8 +820,13 @@ export const host = outsideHandler((ports: Ports): Host => {
   const timers = new Map<number, () => void>()
   const views = new Map<number, () => void>()
   const subscribers = new Set<(refs: readonly string[]) => void>()
-  /** What waits for each stop asked for, by the state's address, or `undefined` for a stop of everything. */
-  const stops = new Map<string | undefined, ((gaveUp: readonly string[]) => void)[]>()
+  /** What waits for each stop asked for, by the token it was asked with, and whether it is of everything. */
+  const stops = new Map<number, { readonly settle: (gaveUp: readonly string[]) => void; readonly all: boolean }>()
+  let lastStop = 0
+  const stoppingAll = (): boolean => {
+    for (const { all } of stops.values()) if (all) return true
+    return false
+  }
   const drains = new Map<string, ((gaveUp: readonly string[]) => void)[]>()
   const rests: (() => void)[] = []
   /** The step of another system that caused an input, kept until the step it begins is logged. */
@@ -1137,13 +1141,10 @@ export const host = outsideHandler((ports: Ports): Host => {
     asker?.resolve?.(outcome)
   }
 
-  const waiters = <Key>(
-    table: Map<Key, ((gaveUp: readonly string[]) => void)[]>,
-    key: Key,
-    gaveUp: readonly string[],
-  ): void => {
-    const first = table.get(key)?.shift()
-    if (table.get(key)?.length === 0) table.delete(key)
+  /** Drains of one owner all wait for the same thing, so they finish in the order they were asked for. */
+  const drained = (owner: string, gaveUp: readonly string[]): void => {
+    const first = drains.get(owner)?.shift()
+    if (drains.get(owner)?.length === 0) drains.delete(owner)
     first?.(gaveUp)
   }
 
@@ -1408,10 +1409,10 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
     for (const to of open.keys()) end(to, { ok: false, failure: { kind, message: why } })
     open.clear()
-    for (const table of [stops, drains]) {
-      for (const settles of table.values()) for (const settle of settles) settle([])
-      table.clear()
-    }
+    for (const { settle } of stops.values()) settle([])
+    stops.clear()
+    for (const settles of drains.values()) for (const settle of settles) settle([])
+    drains.clear()
     // Each open ask was ended above, which let its delivery go; the work it began is let go here
     working.clear()
     batches.clear()
@@ -1923,8 +1924,12 @@ export const host = outsideHandler((ports: Ports): Host => {
         safe('trace', () => outside.trace?.(output.about, output.line))
         break
       case 'stopped':
-        waiters(stops, output.ref, output.gaveUp)
-        if (output.ref === undefined && !stops.has(undefined)) {
+        if (output.request !== undefined) {
+          const stop = stops.get(output.request)
+          stops.delete(output.request)
+          stop?.settle(output.gaveUp)
+        }
+        if (output.ref === undefined && !stoppingAll()) {
           stopping = false
           // A restart can already be waiting behind the stop's queued confirmation.
           // The shared stop timer can belong to an earlier, now confirmed target.
@@ -1937,7 +1942,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         }
         break
       case 'drained':
-        waiters(drains, output.owner, output.gaveUp)
+        drained(output.owner, output.gaveUp)
         break
       case 'ended':
         break
@@ -2098,36 +2103,23 @@ export const host = outsideHandler((ports: Ports): Host => {
     return complete
   }
 
-  /**
-   * The state an input is for: the one it names, or for one that names what a state has outside by its number, the
-   * first that handled it. A step that failed before it ran handled nothing, so nothing then says whose a number is.
-   * A stop of everything and a drain are for no one state.
-   */
-  const refOf = (input: Body, stepped: Stepped | undefined): string | undefined => {
-    if (input.kind === 'drain') return undefined
-    if (input.kind === 'start' || input.kind === 'stop') return typeof input.ref === 'string' ? input.ref : undefined
-    if (input.kind === 'event' || input.kind === 'ask') return typeof input.to === 'string' ? input.to : undefined
-    for (const output of stepped?.outputs ?? []) if (output.kind === 'log') return output.step.handled[0]?.ref
-    return undefined
-  }
-
   const failCommit = (
     kind: 'aborted' | 'unknown',
     why: unknown,
     input: Body | undefined,
     waiter: SendWaiter | undefined,
     taken: ((started: boolean) => void) | undefined,
-    stepped?: Stepped,
   ): void => {
     const reason = safeReason(why)
     const told = `${kind}: ${reason}`
     const what = input === undefined ? 'store' : input.kind
-    const ref = input === undefined ? undefined : refOf(input, stepped)
+    // The step was not taken, so what it was for is read from the configuration it was given
+    const ref: unknown = input === undefined ? undefined : kernel.stateOf(config, input)
     if (taken !== undefined) safe('taken', () => taken(false))
     safe('defect', () =>
       outside.defect?.({
         message: `step ${what} commit ${kind}: ${reason}`,
-        ...(ref === undefined ? {} : { ref }),
+        ...(typeof ref === 'string' ? { ref } : {}),
         error: why,
       }),
     )
@@ -2349,14 +2341,14 @@ export const host = outsideHandler((ports: Ports): Host => {
       return released(waiter)
     }
     if (ended === null || typeof ended !== 'object') {
-      return failCommit('unknown', new Error('the store gave back no step outcome'), input, waiter, taken, stepped)
+      return failCommit('unknown', new Error('the store gave back no step outcome'), input, waiter, taken)
     }
     if (ended.kind === 'lost') {
       const { durable, why } = ended
       try {
         checkWatermark(durable, true)
       } catch (error) {
-        return failCommit('unknown', error, input, waiter, taken, stepped)
+        return failCommit('unknown', error, input, waiter, taken)
       }
       queueLoss(durable, why)
       if (taken !== undefined) safe('taken', () => taken(false))
@@ -2364,7 +2356,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       return
     }
     if (ended.kind === 'aborted' || ended.kind === 'unknown') {
-      return failCommit(ended.kind, ended.why, input, waiter, taken, stepped)
+      return failCommit(ended.kind, ended.why, input, waiter, taken)
     }
     if (
       ended.kind !== 'committed' ||
@@ -2372,14 +2364,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       !Number.isFinite(ended.commit) ||
       stepped === undefined
     ) {
-      return failCommit(
-        'unknown',
-        new Error('the store did not commit the step cleanly'),
-        input,
-        waiter,
-        taken,
-        stepped,
-      )
+      return failCommit('unknown', new Error('the store did not commit the step cleanly'), input, waiter, taken)
     }
     const commit = ended.commit
     lastCommit = Math.max(lastCommit, commit)
@@ -2501,17 +2486,17 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
   }
 
-  const waitFor = <Key>(
-    table: Map<Key, ((gaveUp: readonly string[]) => void)[]>,
-    key: Key,
+  /** Sends an input and waits for what it asks to finish, which has nothing left to wait for once the gate is closed. */
+  const waitFor = (
     input: Body,
+    keep: (settle: (gaveUp: readonly string[]) => void) => void,
   ): Promise<readonly string[]> =>
     new Promise((resolve) => {
       if (closed !== undefined) {
         resolve([])
         return
       }
-      table.set(key, [...(table.get(key) ?? []), resolve])
+      keep(resolve)
       send(input)
     })
 
@@ -2533,7 +2518,10 @@ export const host = outsideHandler((ports: Ports): Host => {
         stopRemaining = syncBounds.softMs
         stopWaitingSince = syncAsk === undefined ? undefined : elapsed()
       }
-      const waited = waitFor(stops, ref, ref === undefined ? { kind: 'stop' } : { kind: 'stop', ref })
+      const request = ++lastStop
+      const waited = waitFor({ kind: 'stop', request, ...(ref === undefined ? {} : { ref }) }, (settle) =>
+        stops.set(request, { settle, all: ref === undefined }),
+      )
       if (ref === undefined && closed === undefined && softTimeTripped) {
         turn(() => {
           if (closed === undefined && stopping && softTimeTripped) {
@@ -2543,7 +2531,8 @@ export const host = outsideHandler((ports: Ports): Host => {
       }
       return waited
     },
-    drain: (owner) => waitFor(drains, owner, { kind: 'drain', owner }),
+    drain: (owner) =>
+      waitFor({ kind: 'drain', owner }, (settle) => drains.set(owner, [...(drains.get(owner) ?? []), settle])),
     send: (to, event, from, run, delivery, adapter) =>
       new Promise<void>((resolve, reject) => {
         // What another system's step caused carries that step as its origin, into the log of the step that takes it
@@ -2663,7 +2652,12 @@ export const host = outsideHandler((ports: Ports): Host => {
       let duplicate: Error | undefined
       const nested = admissions.length !== 0
       namedInput(raw, () => {
-        const input = envelope(kernel, raw, safeReason)
+        const given = envelope(kernel, raw, safeReason)
+        // A stop's token is the host's own way to tell whose it is, and nobody waits for a stop given here
+        const input =
+          given.kind === 'stop' && given.request !== undefined
+            ? envelope(kernel, { kind: 'stop', ...(given.ref === undefined ? {} : { ref: given.ref }) }, safeReason)
+            : given
         if (input.kind === 'reported') {
           safe('defect', () => outside.defect?.({ message: `only the adapter can report for hold ${input.hold}` }))
           return undefined

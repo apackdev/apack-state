@@ -686,9 +686,10 @@ work already has.
 
 ## What the contract has so far
 
-`contract/index.ts` is the contract, and the reference meets all of it. A kernel exposes seven functions
-over an immutable configuration. They are `create`, `step`, `read`, `run`, `snapshot`, `idle` and `size`.
-`run` identifies the current run at an address. `size` measures what a configuration keeps
+`contract/index.ts` is the contract, and the reference meets all of it. A kernel exposes eight functions
+over an immutable configuration. They are `create`, `step`, `read`, `run`, `stateOf`, `snapshot`, `idle` and `size`.
+`run` identifies the current run at an address. `stateOf` says which state an input is for
+(`step.input-names-its-state`). `size` measures what a configuration keeps
 (`step.keeps-what-is-live`).
 
 A state declares:

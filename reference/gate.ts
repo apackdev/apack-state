@@ -57,7 +57,8 @@ const go = (step: Held): GateOutput => ({
 })
 
 /** The last step that has left once `leaving` have. Steps commit in order, so it is the last of them. */
-const after = (cfg: Cfg, leaving: readonly Held[]): number => Math.max(cfg.left, ...leaving.map((step) => step.commit))
+const after = (cfg: Cfg, leaving: readonly Held[]): number =>
+  leaving.reduce((left, step) => Math.max(left, step.commit), cfg.left)
 
 const ending = (cfg: Cfg, durable: number, kind: string, because: string): [Cfg, GateOutput[]] => {
   // An interrupted release can leave an older read behind a write that is now lost.
