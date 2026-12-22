@@ -3788,3 +3788,53 @@ test('checkStore has a firing lying store for every store-reachable contract ass
     )
   }
 })
+
+// holds: host.store-runs-step
+test('checkStore judges a store by the one read of each result that its system takes', async () => {
+  /** What the store gives back, each field of it saying what `says` makes of its value and of which read it is. */
+  const reading = (ended, says) => {
+    const given = {}
+    for (const [field, value] of Object.entries(ended)) {
+      let reads = 0
+      Object.defineProperty(given, field, { get: () => says(field, value, ++reads), enumerable: true })
+    }
+    return given
+  }
+  const check = (watermark, says) =>
+    checkStore({
+      create: () => {
+        const { schedule } = manualSchedule()
+        const { store } = sim(schedule, { watermark })
+        return {
+          store: { ...store, step: (run) => reading(store.step(run), says) },
+          put: store.put,
+          get: store.get,
+          drain: schedule.drain,
+          sync: () => store.sync(),
+          crash: () => store.crash().durable,
+          crashBetweenHandlers: () => store.failNext({ kind: 'crash-between-handlers', after: 1 }),
+          loseTail: () => store.loseTail(),
+        }
+      },
+    })
+  const first = (field, says) => (name, value, read) => (name === field && read === 1 ? says(value) : value)
+  for (const watermark of [true, false]) {
+    const plain = await check(watermark, (_field, value) => value)
+    const once = await check(watermark, (field, value, read) => {
+      if (read > 1) throw new Error(`${field} was read again`)
+      return value
+    })
+    equal(once, plain, 'one whose results can be read once passes what it would if they were plain')
+    equal(plain.filter((one) => one.status === 'passed').length, watermark ? 7 : 6)
+
+    // Each is wrong on the first read alone, which is the one a system takes
+    for (const [says, why] of [
+      [first('kind', () => 'aborted'), /committed\(\) did not advance after a writing step/],
+      [first('kind', () => void 0), /committed\(\) did not advance after a writing step/],
+      [first('commit', (commit) => commit + 98), /store\.step\(\) returned commit \d+ but store\.committed\(\) is \d+/],
+      [first('commit', () => Number.NaN), /store\.step\(\) returned non-finite commit \(NaN\)/],
+    ]) {
+      await rejects(() => check(watermark, says), why, `watermark ${watermark}: ${why}`)
+    }
+  }
+})

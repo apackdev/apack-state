@@ -66,18 +66,16 @@ export type StepEnded =
 
 /**
  * What a store gave back for a step, each field read once: reading one can throw, and then nothing says how the step
- * ended. Only its `why` is not needed for that, so one that cannot be read is what reading it threw.
+ * ended. Only its `why` is not needed for that, so one that cannot be read is what reading it threw. Its numbers are as
+ * the store gave them, for whoever takes this to judge.
  */
-const endedOf = (
+export const endedOf = (
   given: Partial<Record<'kind' | 'commit' | 'durable' | 'why', unknown>> | null | undefined,
 ): StepEnded => {
   if (given === null || typeof given !== 'object')
     return { kind: 'unknown', why: new Error('the store gave back no step outcome') }
   const { kind } = given
-  if (kind === 'committed') {
-    const { commit } = given
-    if (Number.isFinite(commit)) return { kind, commit: commit as number }
-  }
+  if (kind === 'committed') return { kind, commit: given.commit as number }
   if (kind === 'lost') return { kind, durable: given.durable as number, why: whyOf(given) }
   if (kind === 'aborted' || kind === 'unknown') return { kind, why: whyOf(given) }
   return { kind: 'unknown', why: new Error('the store did not commit the step cleanly') }
@@ -2355,7 +2353,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       } catch (error) {
         ended = { kind: 'unknown', why: error }
       } finally {
-        handovers.finish(stepped !== undefined && ended?.kind === 'committed')
+        handovers.finish(stepped !== undefined && ended?.kind === 'committed' && Number.isFinite(ended.commit))
         inStep = false
       }
       if (stepped === undefined && ended?.kind === 'committed' && storeStopped()) return
@@ -2383,8 +2381,8 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (ended?.kind === 'aborted' || ended?.kind === 'unknown') {
       return failCommit(ended.kind, ended.why, input, waiter, taken)
     }
-    // It says it committed a step it never ran
-    if (ended === undefined || stepped === undefined) {
+    // It says it committed a step it never ran, or as no number
+    if (ended === undefined || stepped === undefined || !Number.isFinite(ended.commit)) {
       return failCommit('unknown', new Error('the store did not commit the step cleanly'), input, waiter, taken)
     }
     const commit = ended.commit
