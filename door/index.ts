@@ -1325,8 +1325,28 @@ type HoldInput<T> = Settled<T> | (void extends T ? undefined : never)
 
 // Infer the whole return type, including unions, before checking that the selector is synchronous.
 // Check the function separately so even an explicit `any` input cannot absorb the check.
-type HoldSelector<Data, In, UpdateInput> = ((this: void, data: Data) => In) &
-  ((this: void, data: Data) => NoInfer<HoldInput<In> & HoldInput<UpdateInput>>)
+type HoldSelector<Data, In> = ((this: void, data: Data) => In) & ((this: void, data: Data) => NoInfer<HoldInput<In>>)
+
+type HoldFields<R, H extends string> = readonly (keyof DataAt<R, H> & string)[] | undefined
+
+type SelectedHold<
+  R,
+  H extends string,
+  E extends AnyEvent,
+  I extends AnyEvent,
+  In,
+  Held,
+  From extends HoldFields<R, H>,
+> = {
+  /** Select again on changes to these fields. An empty list selects once on entry. */
+  readonly from?: From
+  /** A part of a step: what it makes of the data is what acquiring is given. */
+  readonly args: HoldSelector<HoldGiven<DataAt<R, H>, From>, In>
+  /** Reconfigure in place. Without this, changed arguments replace the resource. */
+  readonly update?: (this: void, held: Awaited<Held>, input: NoInfer<In>, scope: HoldScope<E, I>) => unknown
+} & ([From] extends [readonly [string, ...string[]] | readonly [...string[], string]]
+  ? { readonly from: From }
+  : { readonly update?: undefined })
 
 type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = {
   <Held = unknown>(
@@ -1338,25 +1358,18 @@ type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = 
           readonly update?: undefined
         }),
   ): Built<'hold'>
-  // A named update can specify its input before TypeScript infers In from args.
-  // Check the selection against both callbacks. A broad update parameter (even any)
-  // must leave acquire's input and the handle inferred from it intact.
-  <
-    In = undefined,
-    Held = unknown,
-    const From extends readonly (keyof DataAt<R, H> & string)[] | undefined = undefined,
-    UpdateInput = In,
-  >(
-    hold: HoldOptions<R, H, E, I, In, Held> & {
-      /** Select again on changes to these fields. An empty list selects once on entry. */
-      readonly from?: From
-      /** A part of a step: what it makes of the data is what acquiring is given. */
-      readonly args: HoldSelector<HoldGiven<DataAt<R, H>, From>, In, UpdateInput>
-      /** Reconfigure in place. Without this, changed arguments replace the resource. */
-      readonly update?: (this: void, held: Awaited<Held>, input: UpdateInput, scope: HoldScope<E, I>) => unknown
-    } & ([From] extends [readonly [string, ...string[]] | readonly [...string[], string]]
-        ? { readonly from: From }
-        : { readonly update?: undefined }),
+  // Keep an earlier acquire annotation as a source of inference and allow an
+  // undefined selection when acquire comes first.
+  <In = undefined, Held = unknown, const From extends HoldFields<R, H> = undefined>(
+    hold: HoldOptions<R, H, E, I, In, Held> & SelectedHold<R, H, E, I, In, Held, From>,
+  ): Built<'hold'>
+  // TypeScript can check a named update before an inline selector. Try again
+  // with args as the sole source of In. The temporary never fits any parameter
+  // until inference finishes. Check the callback as a whole so all its overloads
+  // participate, and a wide acquire parameter cannot widen the selected value.
+  <In = never, Held = unknown, const From extends HoldFields<R, H> = undefined>(
+    hold: HoldOptions<R, H, E, I, NoInfer<In>, Held> &
+      SelectedHold<R, H, E, I, In, Held, From> & { readonly update: unknown },
   ): Built<'hold'>
 }
 

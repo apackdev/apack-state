@@ -10,6 +10,8 @@ interface Watcher {
 }
 declare const open: (files: readonly string[]) => Promise<Watcher>
 declare const sync: (current: number, target: number) => void
+declare function syncBoth(current: number, target: number): void
+declare function syncBoth(current: string, target: string): void
 declare const close: (current: number) => void
 declare const badHeld: (current: string, target: number) => void
 declare const badInput: (current: number, target: string) => void
@@ -62,6 +64,24 @@ export const watching = state<S, never, {}, Report>()({
     }),
     replace: hold({ from: ['revision'], args: (data) => data.revision, ...existing }),
     named: hold({ from: ['revision'], args: (d) => d.revision, acquire: (n) => n, update: sync, release() {} }),
+    overloaded: hold({
+      from: ['revision'],
+      args: (d) => d.revision,
+      acquire: (n) => n,
+      update: syncBoth,
+      release() {},
+    }),
+    wideAcquire: hold({
+      from: ['revision'],
+      args: (d) => d.revision,
+      acquire: (n: number | string) => n,
+      update: (_held: number | string, _input: number) => {},
+      release() {},
+    }),
+    annotatedFirst: hold({ from: ['revision'], acquire: (n: number) => n, args: (d) => d.revision, release() {} }),
+    overloadedString: hold({ from: ['note'], args: (d) => d.note, acquire: (s) => s, update: syncBoth, release() {} }),
+    // @ts-expect-error neither overload updates a numeric handle from a string
+    mismatched: hold({ from: ['note'], args: (d) => d.note, acquire: () => 1, update: syncBoth, release() {} }),
     annotated: hold({
       from: ['revision'],
       args: (d) => d.revision,
