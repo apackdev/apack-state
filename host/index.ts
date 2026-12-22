@@ -27,7 +27,7 @@ import type {
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
 import { outsideHandler, inspectingResult } from '../contract/change.ts'
-import { entryPoints } from '../contract/ports.ts'
+import { entryPoints, revocableReport } from '../contract/ports.ts'
 import type { Adapter } from '../contract/ownership.ts'
 import { adopt, inspectThenable, workEntry, type WorkReturn } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
@@ -308,7 +308,7 @@ export interface Host {
   readonly faults: readonly unknown[]
 }
 
-type ResourceError = { code?: PropertyDescriptor | undefined }
+type ResourceError = { readonly code: PropertyDescriptor | undefined }
 type Control<T extends object = object> = { parent: T; adapter?: Adapter; readonly resource?: ResourceError }
 
 const prototypeOf = (value: object, adapter?: Adapter): unknown => {
@@ -346,9 +346,6 @@ const clonePlainAcyclic = (
   if (value === control.parent) return { ok: false }
   if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return { ok: true, value }
   try {
-    // A non-plain cause can stop the walk before it reaches code. Save the own
-    // descriptor once, without calling a getter, even if the root cannot be cloned.
-    if (resource) resource.code = Object.getOwnPropertyDescriptor(value, 'code')
     if (typeof value === 'function') return { ok: false }
     const rootClone = makePlainContainer(value, control.adapter)
     if (rootClone === undefined) return { ok: false }
@@ -534,16 +531,7 @@ const normaliseThrown = (
       let code: string | number | undefined
       let hasCause = false
       let rawCause: unknown
-      // Preserve the adapter's own cleanup marker before formatting can
-      // change it. Some proxy errors refuse reads but expose data fields.
-      let ownCode: PropertyDescriptor | undefined
-      if (depth === 0 && control.resource) {
-        try {
-          ownCode = Object.getOwnPropertyDescriptor(thrown, 'code')
-        } catch {
-          // Fall back to the ordinary guarded Error read below.
-        }
-      }
+      const ownCode = depth === 0 ? control.resource?.code : undefined
       try {
         const rawName: unknown = thrown.name
         if (typeof rawName === 'string') name = rawName
@@ -621,8 +609,20 @@ const failed = (error: unknown, control: Control): { ok: false; failure: WorkFai
   return { ok: false, failure: { kind: 'failed', message, error: plain } }
 }
 
-const resourceFailure = (result: Extract<Landed, { ok: false }>) =>
-  failed(result.error, { parent: result, resource: {} })
+const resourceFailure = (result: Extract<Landed, { ok: false }>) => {
+  // Even classifying an Error can run prototype traps. Take the cleanup
+  // marker first, once, and reuse it in either branch of normalization.
+  const { error } = result
+  let code: PropertyDescriptor | undefined
+  if (error !== null && (typeof error === 'object' || typeof error === 'function')) {
+    try {
+      code = Object.getOwnPropertyDescriptor(error, 'code')
+    } catch {
+      // An Error may still permit the ordinary guarded code read.
+    }
+  }
+  return failed(error, { parent: result, resource: { code } })
+}
 
 // A port sees only the job's public return. The built-in scheduler can also
 // use a door's observation. Raw work and resource jobs have none.
@@ -719,6 +719,8 @@ interface Delivered {
 /** What is held outside for one `acquire`. */
 interface Holding {
   readonly simulation: Simulation
+  readonly reports: ReturnType<typeof revocableReport>
+  update?: ReturnType<typeof revocableReport>
   readonly retiring: Aborts
   readonly release: (held: unknown) => unknown
   operation?: ResourceCall
@@ -726,8 +728,11 @@ interface Holding {
   handle?: { value: unknown } | 'abandoned'
 }
 
-// Look up the box at invocation. Capturing it in the scope shared by report
-// would let an expired callback keep a released handle alive.
+const revokeReports = (holding: Holding | undefined) => {
+  holding?.reports.revoke()
+  holding?.update?.revoke()
+}
+
 const usable = (holding: Holding) => (holding.handle === 'abandoned' ? undefined : holding.handle)
 
 export const host = outsideHandler((ports: Ports): Host => {
@@ -1153,7 +1158,7 @@ export const host = outsideHandler((ports: Ports): Host => {
   const giveBack = (hold: number, holding: Holding): void => {
     if (holding.operation || !holding.handle) return
     const { release, handle } = holding
-    live.delete(hold)
+    revokeReports(holding)
     abort(holding.retiring)
     if (handle === 'abandoned') {
       // Observation failed while the adapter could still be using the handle.
@@ -1326,6 +1331,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     // What is aborted is no longer live as its listeners run. Each signal leaves the table as its work or acquire
     // lands, which it does whether or not the system has closed
     live.clear()
+    for (const holding of holdings.values()) revokeReports(holding)
     for (const holding of holdings.values()) abort(holding.retiring)
     for (const signal of signals.values()) abort(signal)
     // Normal settlement releases its controller. Anything still here was
@@ -1672,7 +1678,12 @@ export const host = outsideHandler((ports: Ports): Host => {
         const id = kind === 'acquire' ? hold : output.operation
         const holding: Holding | undefined =
           kind === 'acquire'
-            ? { release: output.release, simulation: {}, retiring: new AbortController() }
+            ? {
+                release: output.release,
+                simulation: {},
+                retiring: new AbortController(),
+                reports: revocableReport((event) => send({ kind: 'reported', hold, event })),
+              }
             : holdings.get(hold)
         if (!holding || (kind === 'update' && !usable(holding))) {
           if (kind === 'update') missingHandle(hold, output.operation)
@@ -1682,7 +1693,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         const signal = controller.signal
         signals.set(id, controller)
         if (kind === 'acquire') holdings.set(hold, holding)
-        live.add(id)
+        else holding.update = revocableReport((event) => send({ kind: 'reported', hold, operation: id, event }))
         landing++
         holding.operation = resourceCall(
           kind,
@@ -1690,36 +1701,25 @@ export const host = outsideHandler((ports: Ports): Host => {
           id,
           dispatch,
           holding.simulation,
-          (running) => {
-            if (kind === 'update') {
-              const { fn, input, operation } = output
+          () => {
+            const { input } = output
+            if (output.kind === 'update') {
+              const { fn } = output
               return fn(
                 usable(holding)!.value,
                 input,
-                entryPoints<HoldScope>({
-                  signal,
-                  report: (event) => {
-                    if (live.has(hold) && live.has(operation) && running())
-                      send({ kind: 'reported', hold, operation, event })
-                  },
-                }),
+                entryPoints<HoldScope>({ signal, report: holding.update!.report }),
               )
             }
-            const { fn, input } = output
+            const { fn } = output
             return fn(
               input,
-              entryPoints<AcquireScope>({
-                signal,
-                retiring: holding.retiring.signal,
-                report: (event) => {
-                  if (live.has(hold)) send({ kind: 'reported', hold, event })
-                },
-              }),
+              entryPoints<AcquireScope>({ signal, retiring: holding.retiring.signal, report: holding.reports.report }),
             )
           },
           () => closed !== undefined,
           () => {
-            live.delete(hold)
+            revokeReports(holding)
             abort(controller)
             abort(holding.retiring)
           },
@@ -1727,7 +1727,7 @@ export const host = outsideHandler((ports: Ports): Host => {
             // Revoke before even a getter on the thrown value can call out.
             // A real rejection (including a failed unwind) ends the mutation.
             // An observation failure leaves it unsafe even to run release.
-            if (kind === 'acquire' || unobserved) live.delete(hold)
+            if (kind === 'acquire' || unobserved) revokeReports(holding)
             if (kind === 'update' && unobserved) {
               holding.handle = 'abandoned'
               abort(controller)
@@ -1741,7 +1741,7 @@ export const host = outsideHandler((ports: Ports): Host => {
             land(() => {
               delete holding.operation
               signals.delete(id)
-              if (kind === 'update') live.delete(id)
+              if (kind === 'update') delete holding.update
               else if (actual.ok) holding.handle = { value: actual.value }
               else holdings.delete(hold)
               if (!actual.ok && uncertain(actual.failure))
@@ -1761,6 +1761,7 @@ export const host = outsideHandler((ports: Ports): Host => {
               }, actual)
             }),
           portFault(kind, hold),
+          holding.update?.revoke,
         )
         holding.operation.start()
         break
@@ -1935,19 +1936,20 @@ export const host = outsideHandler((ports: Ports): Host => {
           for (const item of output.outputs) {
             if (item.kind === 'log') step = item.step
             else if (item.kind === 'abort' && holdings.has(item.id)) {
-              live.delete(item.id)
+              revokeReports(holdings.get(item.id))
               holdings.get(item.id)?.operation?.skip()
-            } else if (item.kind === 'release') live.delete(item.hold)
+            } else if (item.kind === 'release') revokeReports(holdings.get(item.hold))
             else if (item.kind === 'availability') {
               if (item.status === 'left') availability.delete(item.slot)
               else availability.set(item.slot, Object.freeze({ ...item }))
-              if (item.retiring) live.delete(item.hold)
+              const holding = holdings.get(item.hold)
+              if (item.retiring) revokeReports(holding)
               const id = item.supersede
               if (id === undefined) continue
               // A running acquire can be kept and updated. A superseded
               // update loses report authority immediately, before abort.
-              if (id !== item.hold) live.delete(id)
-              const call = holdings.get(item.hold)?.operation
+              if (id !== item.hold) holding?.update?.revoke()
+              const call = holding?.operation
               if (call?.id === id) call.skip()
             }
           }

@@ -45,17 +45,17 @@ export function resourceCall(
   id: number,
   dispatch: Calls | undefined,
   simulation: Simulation,
-  adapter: ((running: () => boolean) => unknown) | undefined,
+  adapter: (() => unknown) | undefined,
   closed: () => boolean,
   abort: () => void,
   capture: (result: Extract<Landed, { ok: false }>, unobserved: boolean) => Extract<Settled, { ok: false }>,
   finish: ((actual: ResourceResult, confirmed: () => boolean, skipped: boolean) => void) | undefined,
   fault: (error: unknown, threw: boolean) => void,
+  endReports?: () => void,
 ): ResourceCall {
   const receipt = Symbol()
   let started = false
   let actual: ResourceResult | undefined
-  let settled = false
   let unobserved = false
   let takeover = false
   let ended = false
@@ -79,7 +79,7 @@ export function resourceCall(
   function settle(result: Landed) {
     // Formatting a failure can reenter through its getters. End reports first
     // and keep the normalized failure private until its receipt is acknowledged.
-    settled = true
+    endReports?.()
     actual = result.ok ? result : capture(result, unobserved)
     complete()
     return receipt
@@ -102,7 +102,7 @@ export function resourceCall(
     try {
       const injected = simulation.begin?.(kind)
       if (injected) throw injected
-      const read = inspectThenable(invoke(() => !settled && !takeover))
+      const read = inspectThenable(invoke())
       if (read.kind === 'value') return settle({ ok: true, value: read.value })
       if (read.kind === 'threw') return settle({ ok: false, error: unreadable(read.error) })
       // Only the receipt travels through promise resolution. Install both

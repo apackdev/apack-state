@@ -30,6 +30,7 @@ import {
   type WorkReturn,
   type WorkValue,
 } from '../contract/work.ts'
+import { revocableReport } from '../contract/ports.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
@@ -540,6 +541,7 @@ type ListenableSignal = Signal & {
  */
 const holdSignal = (
   hostSignal: ListenableSignal | undefined,
+  revoke: () => void,
 ): { readonly signal: Signal; readonly abort: () => void } => {
   const Controller = (globalThis as { readonly AbortController?: new () => { signal: Signal; abort: () => void } })
     .AbortController
@@ -559,6 +561,7 @@ const holdSignal = (
   const abort = (): void => {
     if (aborted) return
     aborted = true
+    revoke()
     const detach = unlisten
     unlisten = undefined
     detach?.()
@@ -583,12 +586,9 @@ const shortHold = (acquire: Fn): Table => ({
   args: (data: Data) => data,
   acquire: (input: unknown, scope: unknown): unknown => {
     const hostScope = scope as Partial<AcquireScope>
-    const own = holdSignal(hostScope.retiring ?? hostScope.signal)
-    // The door can see failure before the host receives the rejection.
-    // Revoke authority even inside the short hold's own abort listeners.
-    const report: AcquireScope['report'] = (event) => {
-      if (!own.signal.aborted) hostScope.report?.(event)
-    }
+    // Setup can fail before the host learns of it. Detach before notifying listeners.
+    const { report, revoke } = revocableReport((event) => hostScope.report?.(event))
+    const own = holdSignal(hostScope.retiring ?? hostScope.signal, revoke)
     const unreadable = (cause: unknown) => unobservedHold('unreadable short hold result', cause)
     const check = (value: unknown): ShortHeld => {
       if (value === undefined) return { abort: own.abort, cleanup: undefined }

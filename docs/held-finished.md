@@ -265,8 +265,9 @@ also deliver that failure to its `failed` handler. Preserve the cause and phase.
 unwind partial setup before reporting a clean acquisition failure. If its unwind fails, treat ownership
 as uncertain. The design requires an explicit way for an adapter to indicate this case. Use a reserved
 failure code `HOLD_RELEASE_UNCONFIRMED` on the thrown error. On a plain rejection object, use an own
-data property. For an Error, give it an own data property too. The host saves that code before
-formatting the error, even when other details cannot be copied.
+data property. For an Error, give it an own data property too. The host saves its descriptor once,
+before even reading the prototype. Classification and formatting can trigger traps that change or
+remove the code. An unreadable attribute elsewhere cannot authorize a replacement.
 
 A throw from the adapter body or an explicit rejection ends the operation. A throw while reading
 `then`, installing an observer or following a nested thenable leaves its outcome unknown. So does
@@ -327,7 +328,9 @@ can schedule it.
    Recheck authority when receiving **and delivering** an event, including postponed events. A queued
    update report may outlive successful completion while its revision is still applied. Cancellation,
    failure, supersession or retirement invalidates it. Capture the event at handover. Ignore old reports
-   even if a new holder has the same address, name and arguments.
+   even if a new holder has the same address, name and arguments. At revocation detach the report
+   callback from the host, its signal listeners and any result, including a short hold's cleanup.
+   A listener that keeps only the expired function must not keep a released handle alive.
 5. At the [system step limit](../conformance/host.ts), accept landings without handlers. Keep a
    still-wanted instance until exit. Return obsolete or departing instances. Permit stop and drain.
    Forbid new application work and replacement. End unresolved waiters with a cause. When the gate

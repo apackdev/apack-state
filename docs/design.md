@@ -842,6 +842,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   fails before invoking release, the host claims it directly. Once started, release is never retried.
   A bad acknowledgement after release starts leaves handoff unconfirmed even on adapter success.
   The host diagnoses the port fault once. A separate adapter failure is still reported.
+  Before classifying a resource error the host saves the own cleanup code, even on a proxy.
+  Expired report callbacks detach from their operation and cannot retain the handle through a signal.
   Close takes responsibility for pending calls and any late handle without another kernel step.
   The low-level host input rejects synthetic `reported`, `acquired`, `updated` and `released` messages.
   Replay them against the kernel directly. See [the lifecycle model](plans/row-20-lifecycle.md) for the bounds checked.

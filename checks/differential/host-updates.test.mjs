@@ -5,6 +5,7 @@ import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
+import { state } from '../../door/index.ts'
 import { host } from '../../host/index.ts'
 import { reference } from '../../reference/index.ts'
 import { sim } from '../../sim/index.ts'
@@ -1300,4 +1301,121 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       assert.deepEqual(failures, [['uncertain teardown', 'HOLD_RELEASE_UNCONFIRMED']])
     })
   }
+}
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  for (const phase of ['acquire', 'update'])
+    for (const kind of ['plain', 'Error', 'Error prototype']) {
+      // holds: held.confirmed-handoff
+      test(name + ': ' + phase + ' saves cleanup code before inspecting the ' + kind, async (t) => {
+        const code = 'HOLD_RELEASE_UNCONFIRMED'
+        const cause = Object.assign(kind === 'plain' ? {} : Error('cleanup failed'), { code })
+        let reads = 0
+        const calls = [],
+          failures = []
+        const thrown = new Proxy(cause, {
+          getOwnPropertyDescriptor(target, key) {
+            if (key === 'code') reads++
+            return Reflect.getOwnPropertyDescriptor(target, key)
+          },
+          getPrototypeOf(target) {
+            if (kind !== 'Error prototype') delete target.code
+            return Reflect.getPrototypeOf(target)
+          },
+        })
+        if (kind === 'Error prototype')
+          Object.setPrototypeOf(
+            cause,
+            new Proxy(Error.prototype, {
+              getOwnPropertyDescriptor(target, key) {
+                delete cause.code
+                return Reflect.getOwnPropertyDescriptor(target, key)
+              },
+            }),
+          )
+        const h = make(kernel, t)
+        h.start(
+          's',
+          changing({
+            acquire(value) {
+              calls.push(value)
+              if (phase === 'acquire' && value === 'A') throw thrown
+            },
+            update(_, value) {
+              calls.push(value)
+              throw thrown
+            },
+            release: () => void calls.push('release'),
+            failed: (f) => void failures.push(f.error.code),
+          }),
+        )
+        await h.settled()
+        for (const value of ['B', 'C']) {
+          await choose(h, value)
+          await h.settled()
+        }
+        await h.stop()
+        assert.deepEqual(calls, phase === 'acquire' ? ['A'] : ['A', 'B', 'release'])
+        assert.deepEqual(failures, [code])
+        assert.equal(reads, 1)
+      })
+    }
+
+  for (const keep of ['acquire', 'acquire listener', 'update listener', 'short listener'])
+    // holds: held.reports-while-held
+    test(name + ': expired reports detach from the ' + keep, async (t) => {
+      const reports = [],
+        weak = []
+      let releases = 0
+      const h = make(kernel, t)
+      const hold = {
+        acquire(_, { report, signal, retiring }) {
+          const handle = { cancel() {} }
+          weak.push(new WeakRef(handle), new WeakRef(signal))
+          if (retiring) weak.push(new WeakRef(retiring))
+          if (keep !== 'update listener') reports.push(report)
+          if (keep.endsWith('listener')) signal.addEventListener('abort', () => handle.cancel())
+          if (keep === 'short listener')
+            return () => {
+              handle.cancel()
+              releases++
+            }
+          return handle
+        },
+        update(handle, _, { signal, report }) {
+          weak.push(new WeakRef(signal))
+          signal.addEventListener('abort', () => handle.cancel())
+          if (keep === 'update listener') reports.push(report)
+        },
+        release() {
+          releases++
+        },
+      }
+      for (const asyncResult of [false, true]) {
+        const acquire = asyncResult ? async (...args) => hold.acquire(...args) : hold.acquire
+        h.start(
+          's',
+          keep === 'short listener'
+            ? state()({ holds: (short) => ({ item: short(acquire) }) })
+            : changing({ ...hold, acquire }),
+        )
+        await h.settled()
+        if (keep === 'update listener') await choose(h, 'B')
+        await h.settled()
+        await h.stop('s')
+        await h.settled()
+      }
+      assert.equal(releases, 2)
+      assert.equal(reports.length, 2)
+      setFlagsFromString('--expose-gc')
+      const gc = runInNewContext('gc')
+      for (let i = 0; i < 8; i++) {
+        await turn()
+        gc()
+        if (weak.every((ref) => !ref.deref())) break
+      }
+      assert.equal(weak.filter((ref) => ref.deref()).length, 0)
+      for (const report of reports) report({ type: 'LATE' })
+      assert.deepEqual(h.faults, [])
+    })
 }

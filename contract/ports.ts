@@ -3,6 +3,7 @@
 // (even destructuring a handle can invoke its getter). Only use this on our
 // own fresh method tables. External methods keep their receiver and are read
 // lazily on the far side of the boundary.
+import type { HoldScope } from './index.ts'
 import { outsideHandler } from './change.ts'
 
 // Keep forwarded methods intact. In particular the runtime and its host
@@ -18,4 +19,14 @@ export function entryPoints<T extends object>(methods: T): T {
     methods[key] = entry as T[keyof T]
   }
   return methods
+}
+
+// A listener may keep report indefinitely. Give it a single removable link
+// to the adapter's call, including its signals, return value and host.
+export function revocableReport(forward: HoldScope['report'] | undefined) {
+  const report: HoldScope['report'] = (event) => forward?.(event)
+  const revoke = () => {
+    forward = undefined
+  }
+  return { report, revoke }
 }
