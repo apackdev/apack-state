@@ -64,6 +64,32 @@ export type StepEnded =
   | { readonly kind: 'unknown'; readonly why: unknown }
   | { readonly kind: 'lost'; readonly durable: number; readonly why: unknown }
 
+/**
+ * What a store gave back for a step, each field read once: reading one can throw, and then nothing says how the step
+ * ended. Only its `why` is not needed for that, so one that cannot be read is what reading it threw.
+ */
+const endedOf = (
+  given: Partial<Record<'kind' | 'commit' | 'durable' | 'why', unknown>> | null | undefined,
+): StepEnded => {
+  if (given === null || typeof given !== 'object')
+    return { kind: 'unknown', why: new Error('the store gave back no step outcome') }
+  const { kind } = given
+  if (kind === 'committed') {
+    const { commit } = given
+    if (Number.isFinite(commit)) return { kind, commit: commit as number }
+  }
+  if (kind === 'lost') return { kind, durable: given.durable as number, why: whyOf(given) }
+  if (kind === 'aborted' || kind === 'unknown') return { kind, why: whyOf(given) }
+  return { kind: 'unknown', why: new Error('the store did not commit the step cleanly') }
+}
+const whyOf = (given: { readonly why?: unknown }): unknown => {
+  try {
+    return given.why
+  } catch (error) {
+    return error
+  }
+}
+
 /** Rejects an awaited `send` whose step did not commit, carrying whether the store aborted, could not say, or lost its tail. */
 export class CommitFailed extends Error {
   readonly kind: 'aborted' | 'unknown' | 'lost'
@@ -2290,7 +2316,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         if (storeStopped()) return
         const step = store.step
         if (storeStopped()) return
-        ended = step.call(
+        const gave = step.call(
           store,
           outsideHandler((unit) => {
             // Opening the transaction, wrapping delivery or reading the clock can all call out.
@@ -2325,10 +2351,11 @@ export const host = outsideHandler((ports: Ports): Host => {
             })
           }),
         )
+        ended = endedOf(gave)
       } catch (error) {
         ended = { kind: 'unknown', why: error }
       } finally {
-        handovers.finish(stepped !== undefined && ended?.kind === 'committed' && Number.isFinite(ended.commit))
+        handovers.finish(stepped !== undefined && ended?.kind === 'committed')
         inStep = false
       }
       if (stepped === undefined && ended?.kind === 'committed' && storeStopped()) return
@@ -2341,10 +2368,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (taken !== undefined) safe('taken', () => taken(false))
       return released(waiter)
     }
-    if (ended === null || typeof ended !== 'object') {
-      return failCommit('unknown', new Error('the store gave back no step outcome'), input, waiter, taken)
-    }
-    if (ended.kind === 'lost') {
+    if (ended?.kind === 'lost') {
       const { durable, why } = ended
       try {
         checkWatermark(durable, true)
@@ -2356,15 +2380,11 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (waiter !== undefined) waiter.reject(new CommitFailed('lost', why))
       return
     }
-    if (ended.kind === 'aborted' || ended.kind === 'unknown') {
+    if (ended?.kind === 'aborted' || ended?.kind === 'unknown') {
       return failCommit(ended.kind, ended.why, input, waiter, taken)
     }
-    if (
-      ended.kind !== 'committed' ||
-      typeof ended.commit !== 'number' ||
-      !Number.isFinite(ended.commit) ||
-      stepped === undefined
-    ) {
+    // It says it committed a step it never ran
+    if (ended === undefined || stepped === undefined) {
       return failCommit('unknown', new Error('the store did not commit the step cleanly'), input, waiter, taken)
     }
     const commit = ended.commit
