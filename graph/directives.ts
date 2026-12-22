@@ -4,7 +4,7 @@ import type { TsModule } from './program.ts'
 
 const LINE_EXPECT_ERROR = /^\/\/\/?\s*(@ts-(?:expect-error|ignore))/
 const BLOCK_LAST_LINE_EXPECT_ERROR = /^\s*(?:\/|\*)*\s*(@ts-(?:expect-error|ignore))/
-const TABLE_BUILDERS = new Set(['starts', 'follows', 'loads', 'calls', 'arms'])
+const TABLE_BUILDERS = new Set(['starts', 'follows', 'loads', 'calls', 'arms', 'holds'])
 
 const lineDirective = (ts: TsModule, source: TS.SourceFile, line: number): string | undefined => {
   const start = source.getPositionOfLineAndCharacter(line, 0)

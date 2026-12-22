@@ -1147,7 +1147,8 @@ What I would change, each with an exemplar converted in the same change:
 A state owns the lifetime of a resource. The host owns the resource itself. A step decides what should
 exist using only plain data. The [detailed design](../held-finished.md) specifies the protocol and the
 [execution plan](../plans/held-at-the-edge-execution.md#19-resource-lifetimes) separates the design from
-three implementation rows. The following is the contract to build.
+three implementation rows. [Row 20](../plans/row-20-lifecycle.md) covers changing declarations and
+their lifecycle. Borrowing in work and bounded teardown are the next two rows.
 
 **Declare what changes.** A short hold or a hold without dependencies takes input once on entry.
 A changing hold names its dependencies in `from`. Give `args` only those fields and diagnose undeclared
@@ -1160,13 +1161,17 @@ input or allow an old grant against new data.
   and the latest requested arguments. Skip superseded calls before they start. Signal a superseded running
   update and await its settlement. Restore the desired configuration even after a partial update.
 - Without `update`, retire the old instance and confirm release before acquiring its replacement.
-  A clean acquisition failure can recover on a later distinct target. An uncertain teardown blocks reuse.
+  A clean failure can recover on later, structurally different valid arguments. An invalid selection
+  does not reset a failure. An uncertain teardown blocks reuse.
   A failed update may have changed the resource. Stop granting access and retire it.
+  If the host cannot observe settlement, report uncertain cleanup. An unobservable update may still
+  use its handle, so abandon the handle and block replacement. Never run release against a live mutation.
 - Publish lifecycle decisions through the durability gate. A successful acquire gives the host something to
   clean up immediately. Only publication of the accepting step makes the instance available to work.
 - Separate [invocation, settlement and acknowledgement](../held-finished.md#who-can-start-and-finish-a-call).
   A scheduler that starts an acquire and then throws cannot lose its result. Keep ownership through
   late completion, block unsafe replacement and release any obtained handle exactly once.
+  Keep responsibility for reporting a cleanup failure if its landing never publishes.
 
 **Borrow in work.** Use `await use(name, (held, { signal }) => …)`. The borrow ends when the callback
 returns, throws or settles. Its accounting stays in the host and costs no store steps. Step handlers cannot

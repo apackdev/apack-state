@@ -174,7 +174,17 @@ export const held: Model['run'] = (kernel) =>
       },
     })
     w.start('s', state)
-    schedule.does('user', ['leaves', () => w.event('s', 'LEAVE')], ['stops', () => w.send({ kind: 'stop' })])
+    schedule.does(
+      'user',
+      [
+        'leaves',
+        () => {
+          did.push('leave')
+          w.event('s', 'LEAVE')
+        },
+      ],
+      ['stops', () => w.send({ kind: 'stop' })],
+    )
     w.leaving(({ output }) => {
       if (output.kind === 'release') ok(w.ahead('s')?.at !== 'a', 'it is released only once its state is left')
       if (output.kind === 'stopped') ok(!owed(w), 'a stop finishes only once every release has ended')
@@ -183,7 +193,11 @@ export const held: Model['run'] = (kernel) =>
       if (owed(w)) ok(!w.idle(), 'the system is not idle while a release is owed')
     })
     return () => {
-      equal(did, ['acquire', 'release held'], 'it is acquired once and released once, with what the acquire gave')
+      equal(
+        did,
+        did[0] === 'leave' ? ['leave'] : ['acquire', 'leave', 'release held'],
+        'exit skips a queued acquire and awaits one release for every acquire that ran',
+      )
       equal([w.of('stopped').length, w.idle()], [1, true], 'the stop finishes, and nothing is owed')
     }
   })

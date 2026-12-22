@@ -1864,7 +1864,7 @@ for (const [name, kernel] of kernels) {
       equal(defects, [])
     }
 
-    // 4. short hold whose acquire starts after the host signal already aborted sees signal.aborted === true immediately
+    // 4. Leaving before invocation revokes the queued job, even if the scheduler runs it later.
     {
       const queued = []
       const calls = (_what, _id, job, landed) => {
@@ -1883,7 +1883,7 @@ for (const [name, kernel] of kernels) {
         })
       }
       const { sys, defects } = make(t, kernel, { calls })
-      let seenAbortedOnEntry
+      let invoked = 0
       let cleaned = 0
       const s = sys.start(
         's',
@@ -1893,8 +1893,8 @@ for (const [name, kernel] of kernels) {
           states: {
             open: {
               holds: (hold) => ({
-                late: hold((_d, { signal }) => {
-                  seenAbortedOnEntry = signal.aborted
+                late: hold(() => {
+                  invoked += 1
                   return () => {
                     cleaned += 1
                   }
@@ -1905,19 +1905,161 @@ for (const [name, kernel] of kernels) {
           },
         }),
       )
-      // Leave before the queued acquire ever starts so hostSignal is already aborted on entry
+      equal(queued.length, 1)
       sys.send(s, { type: 'LEAVE' })
+      const skipped = await Promise.race([sys.settled().then(() => true), new Promise((r) => setImmediate(r, false))])
       while (queued.length > 0) {
         const next = queued.shift()
         next()
         await new Promise((resolve) => setTimeout(resolve, 0))
       }
       await sys.settled()
-      equal(seenAbortedOnEntry, true, 'short hold receives an already-aborted signal when left before acquire starts')
-      equal(cleaned, 1, 'cleanup still runs when late acquire returns one')
+      equal([invoked, cleaned], [0, 0], 'an obsolete job cannot enter the adapter or create a cleanup')
+      equal(skipped, true, 'the host settles before the queued job runs')
       equal(defects, [])
     }
   })
+
+  for (const end of ['exit', 'stop', 'close']) {
+    test(`${name}: ${end} aborts a short hold even when its cleanup must wait for an update`, async (t) => {
+      const { sys, defects } = make(t, kernel)
+      const gate = later()
+      t.after(() => gate.resolve())
+      const trace = []
+      const ref = sys.start(
+        's',
+        state()({
+          data: { key: 'A' },
+          initial: 'open',
+          on: { MOVE: () => ({ data: { key: 'B' } }), LEAVE: () => ({ at: 'closed' }) },
+          states: {
+            open: {
+              holds: (hold) => ({
+                first: hold({
+                  from: ['key'],
+                  args: (d) => d.key,
+                  acquire: () => ({}),
+                  update: (_, key, { signal }) => {
+                    trace.push('update ' + key)
+                    signal.addEventListener('abort', () => trace.push('cancel update'))
+                    // The resource can finish once its listener stops. Waiting until
+                    // release to signal that listener creates a circular wait.
+                    return gate.promise
+                  },
+                  release: () => void trace.push('release first'),
+                }),
+                listener: hold((_, { signal }) => {
+                  signal.addEventListener('abort', () => {
+                    trace.push('abort listener')
+                    gate.resolve()
+                  })
+                  return () => void trace.push('release listener')
+                }),
+              }),
+            },
+            closed: {},
+          },
+        }),
+      )
+      await sys.settled()
+      await sys.send(ref, { type: 'MOVE' })
+      equal(trace, ['update B'])
+      if (end === 'exit') await sys.send(ref, { type: 'LEAVE' })
+      const stop = end === 'stop' ? sys.stop(ref) : undefined
+      if (end === 'close') sys.close()
+      const drained = Promise.all([stop, sys.settled()])
+      const finished = await Promise.race([
+        drained.then(() => true),
+        new Promise((resolve) => setImmediate(resolve, false)),
+      ])
+      equal(finished, true, trace.join(', '))
+      equal(trace.filter((entry) => entry === 'abort listener').length, 1)
+      equal(trace.filter((entry) => entry === 'cancel update').length, 1)
+      ok(trace.indexOf('abort listener') < trace.indexOf('release listener'))
+      if (end !== 'close') {
+        equal(
+          trace.filter((entry) => entry.startsWith('release')),
+          ['release first', 'release listener'],
+        )
+      }
+      equal(defects, [])
+    })
+  }
+
+  test(`${name}: a short hold stops listening when release is queued, before its scheduler runs`, async (t) => {
+    let runRelease
+    const { sys, defects } = make(t, kernel, {
+      calls(kind, _id, job, landed) {
+        const run = () => landed({ ok: true, value: job() })
+        if (kind === 'release') runRelease = run
+        else run()
+      },
+    })
+    const trace = []
+    const ref = sys.start(
+      's',
+      state()({
+        holds: (hold) => ({
+          listener: hold((_, { signal }) => {
+            signal.addEventListener('abort', () => trace.push('abort'))
+            return () => void trace.push('release')
+          }),
+        }),
+      }),
+    )
+    await sys.settled()
+    equal(trace, [])
+    const stop = sys.stop(ref)
+    equal(trace, ['abort'])
+    runRelease()
+    await stop
+    equal(trace, ['abort', 'release'])
+    equal(defects, [])
+  })
+
+  for (const mode of ['throw', 'reject', 'then getter', 'observer', 'cycle']) {
+    for (const end of ['active', 'stop', 'close']) {
+      test(`${name}: a failed short hold revokes reports before abort, ${mode} during ${end}`, async (t) => {
+        const { sys, defects } = make(t, kernel)
+        const heard = []
+        const ref = sys.start(
+          's',
+          state()({
+            on: { LATE: () => void heard.push('late') },
+            holds: (hold) => ({
+              listener: hold((_, { signal, report }) => {
+                const late = () => report({ type: 'LATE' })
+                signal.addEventListener('abort', late)
+                if (mode === 'throw') throw Error('setup failed')
+                if (mode === 'then getter')
+                  // oxlint-disable-next-line unicorn/no-thenable -- acquisition cannot be inspected
+                  return Object.defineProperty({}, 'then', {
+                    get() {
+                      throw Error('getter')
+                    },
+                  })
+                return {
+                  // oxlint-disable-next-line unicorn/no-thenable -- a third-party thenable can call back reentrantly
+                  then(resolve, reject) {
+                    if (mode === 'observer') throw Error('cannot observe')
+                    if (mode === 'cycle') resolve(this)
+                    else reject(Error('rejected'))
+                    late()
+                  },
+                }
+              }),
+            }),
+          }),
+        )
+        if (end === 'stop') await sys.stop(ref)
+        if (end === 'close') sys.close()
+        await sys.settled()
+        equal(heard, [])
+        const clean = mode === 'throw' || mode === 'reject'
+        equal(defects.length, end === 'active' || !clean ? 1 : 0, defects.join(', '))
+      })
+    }
+  }
 
   test(`${name}: a short hold that throws or returns a non-function is a defect`, async (t) => {
     const { sys, defects } = make(t, kernel)

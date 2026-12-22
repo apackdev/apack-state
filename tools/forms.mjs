@@ -54,6 +54,7 @@ export const SCOPE_MEMBERS = {
   AnswerDoneScope: [...BASE_SCOPE_MEMBERS, 'refuse', 'forward', 'args', 'input'],
   WorkGiven: ['signal', 'ask', 'defer', 'defect', 'progress'],
   HoldScope: ['signal', 'report'],
+  AcquireScope: ['signal', 'report', 'retiring'],
 }
 
 /**
@@ -119,12 +120,12 @@ export const FORMS = {
   },
   holds: {
     kind: 'key',
-    is: 'Acquires an external resource while the state is active and releases it when left',
+    is: 'Acquires a resource, updates or replaces it when selected arguments change, and releases it on exit',
     exemplar: 'open-files.ts',
     case: 'a watcher held for as long as its state runs, reporting what changes',
-    options: ['args', 'acquire', 'release', 'acquired', 'failed'],
+    options: ['from', 'args', 'acquire', 'update', 'release', 'acquired', 'failed'],
     cell: { exists: 'while active', owes: 'hold: acquire and release' },
-    graph: { reads: true, note: 'walks acquired/failed steps and report calls from acquire' },
+    graph: { reads: true, note: 'reads from, walks acquired/failed steps and report calls from acquire and update' },
   },
   loads: {
     kind: 'key',
@@ -715,7 +716,8 @@ function inspectDoor(root, examples, override) {
       ['done', 1, 'AnswerDoneScope'],
     ],
     holds: [
-      ['acquire', 1, 'HoldScope'],
+      ['acquire', 1, 'AcquireScope'],
+      ['update', 2, 'HoldScope'],
       ['acquired', 0, 'Scope'],
       ['failed', 1, 'Scope'],
     ],

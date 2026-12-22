@@ -193,7 +193,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           id
         const get = () => ++reads
         const resource = new Map()
-        const withheld = !['void', 'inherited void', 'unknown status'].includes(kind)
+        const valid = kind.endsWith('void')
         const result = {
           missing: undefined,
           null: null,
@@ -201,8 +201,6 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           'no value': { ok: true },
           accessor: Object.defineProperty({ ok: true }, 'value', { get }),
           'inherited accessor': Object.create(Object.defineProperty({ ok: true }, 'value', { get })),
-          void: { ok: true, value: undefined },
-          'inherited void': Object.create({ ok: true, value: undefined }),
           'unknown status': Object.create(Object.defineProperty({ value: resource }, 'ok', { get })),
         }[kind]
         const h = host({
@@ -216,8 +214,13 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
             if (what === 'acquire') {
               id = hold
               land = () => {
-                landed(result)
-                landed(result)
+                const packet = !valid
+                  ? result
+                  : kind === 'void'
+                    ? { ok: true, value }
+                    : Object.create({ ok: true, value })
+                landed(packet)
+                landed(packet)
               }
             } else landed({ ok: true, value })
           },
@@ -241,14 +244,14 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         await stopped
         await h.settled()
         assert.equal(reads, 0)
-        assert.deepEqual(calls, withheld ? ['acquire'] : ['acquire', 'release'])
-        assert.deepEqual(releases, withheld ? [] : [kind.endsWith('void') ? undefined : resource])
-        if (!withheld) assert.equal(releases[0], kind.endsWith('void') ? undefined : resource)
-        assert.equal(defects.length, kind.endsWith('void') ? 0 : 1)
-        if (withheld) {
-          assert.ok(defects[0].includes('hold ' + id))
-          assert.match(defects[0], /leak/)
-        }
+        // Close takes ownership directly. Before close a bad receipt retires
+        // the adapter's real result without manufacturing a handle or losing it.
+        const direct = when === 'after close' || (when === 'before close' && valid)
+        assert.deepEqual(calls, direct ? ['acquire'] : ['acquire', 'release'])
+        assert.equal(releases.length, 1)
+        assert.equal(releases[0], valid ? undefined : resource)
+        assert.equal(defects.length, valid || when === 'after close' ? 0 : 1)
+        if (defects.length) assert.ok(defects[0].includes('hold ' + id))
         assert.deepEqual(h.faults, [])
       })
     }

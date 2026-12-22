@@ -75,7 +75,7 @@ Stop, and report the question with what was found, when:
 | 17 | A click reaches the state it was shown | 1, 9 | `contract/`, `reference/`, `core/`, `conformance/`, `host/`, `runtime/`, `package/`, `type-tests/` |
 | 18 | A kernel holds only what it made | 1 to 17 merged, decision 10 adopted by merging 265 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `runtime/`, `package/`, `conformance/`, `type-tests/`, `exemplars/`, `docs/` |
 | 19 | Resource lifetimes, revised design | Rows 11 and 18, PRs 293 and 294 | `docs/` only |
-| 20 | Reconcile held resources | 19 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `sim/`, `runtime/`, `package/`, `graph/`, `tools/` |
+| 20 | Reconcile held resources | 19 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `sim/`, `runtime/`, `explore/`, `package/`, `graph/`, `tools/` |
 | 21 | Borrow a resource in work | 20 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `sim/`, `runtime/`, `package/`, `tools/` |
 | 22 | Bound teardown and verify migration readiness | 21 | `contract/`, `reference/`, `core/`, `door/`, `host/`, `sim/`, `runtime/`, `package/`, `tools/` |
 
@@ -1237,16 +1237,21 @@ borrower and deadline comparisons to the model.
 
 ## 20. Reconcile held resources
 
-**PR 2.** Implement [dependency selection](../held-finished.md#computing-one-decision-per-affected-hold)
+**PR 2.** The implementation is split for review. PR 296 covers the model and scheduler ownership.
+Its follow-up adds changing holds and the watcher. [Evidence and limits](row-20-lifecycle.md) cover both.
+
+Implement [dependency selection](../held-finished.md#computing-one-decision-per-affected-hold)
 and the [lifecycle protocol](../held-finished.md#lifecycle-protocol). Keep waiting for real settlement
 until row 22 supplies the bounded path. No borrow API yet.
 
 - Extend full holds with typed `from` and `update(held, args, scope)`. Give acquire a generation
   retirement signal. Add the update job and matching completion to the contract, host, runtime call
   scheduler, simulated ports and testing surface. Register options and scopes in the existing forms
-  and graph tables. Verify dependencies and report edges. Add no new top-level form.
+  and graph tables. Verify dependencies and report edges, including literal keys, aliases, copied
+  scopes, ambiguous calls and lookalike handles. Add no new top-level form.
 - Restrict changing selectors to their named fields. Test an undeclared read through both the typed
-  and raw doors. Preserve full entry-only input and capture through the existing ownership operation.
+  and raw doors. Reject asynchronous selectors even for a `void` input. Preserve full entry-only
+  input and capture through the existing ownership operation.
   Test rollback, same-step withdrawal and replay. Finalize affected holds after a budget halt with
   no later user input. With budget two, select B, raise a call for B and raise again. Check the
   published revision, stale A waiters in the model, withheld publication and a later return to A.
@@ -1258,6 +1263,8 @@ until row 22 supplies the bounded path. No borrow API yet.
   A port throwing after starting async acquire must never lose a late handle. Update malformed
   scheduler cases and `data.plain-values` to preserve the result the host actually observed. A valid
   release control must also return its receipt. Separate simulated port faults from adapter failures.
+  Include a callable resolution cycle, close or loss before a cleanup diagnostic publishes,
+  reporting during a failed acquisition and retained scheduler callbacks after cleanup.
 - With B waiting for A, inject an invalid release receipt before invocation. Report one port fault.
   The host must release A once, ignore the late job and start B only after publishing confirmed
   success. Repeat with a failed fallback and with a bad first receipt after invocation. In both
@@ -1271,13 +1278,17 @@ until row 22 supplies the bounded path. No borrow API yet.
   reports. Preserve handle recovery in `data.plain-values` while requiring explicit success before
   granting access or replacing an instance. Cover the adapter error code `HOLD_RELEASE_UNCONFIRMED`.
   Prove restoration after a started update and fresh acquisition once retirement begins. Check
-  feedback across delayed release and reacquisition and a later independent change. Distinguish
-  handler rollback from store abort for capture history.
+  feedback through entry-only holds, delayed release and children started after postponement.
+  Exercise an independent edit too. Bound retained causes under repeated exits. Land simultaneous
+  updates in both orders during stop. Confirm that invalidation cannot retry failed arguments.
+  Distinguish handler rollback from store abort for capture history.
 - Rewrite [open-files.ts](../../exemplars/open-files.ts) using the [watcher case](../held-finished.md#open-files).
   Compare current apack code to the exemplar. Exercise a real filesystem adapter as well as the model.
   Delay arming beyond `add()`, miss a write, then rearm after a same-path replacement. Order all
   stat sources. Force `CHECK_ALL` to apply 2 before `CHECK` returns 1 on the same inode. Observe only
   2, then silence on an unchanged check. Cover close, failure, a decreasing mtime and a bounded rescan.
+  Delay the initial stat through a replacement hint, fail the initial stat, queue a read behind
+  close and reject an obsolete update after it changes physical coverage.
 - On one watcher generation, confirm two external inode replacements, the second during rearming.
   Expect one revision advance per confirmed change, no circle defect and no extra update from duplicate
   hints or an unchanged stat. Then have `update` report an edit to its own inputs. Test immediate

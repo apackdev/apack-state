@@ -10,6 +10,7 @@ import {
   createSpreadCache,
   findFlattenedOption,
   flattenObjectLiteral,
+  literalForSpreadKeys,
   literalOf,
   madeByHelper,
   type TableFn,
@@ -24,12 +25,14 @@ import {
 import { STATE_KEYS, type StateKey } from './tables.ts'
 import { graphText, type PlacedEntry } from './text.ts'
 import {
+  constOf,
   enclosingFunction,
   hasStaticTarget,
   isChildCall,
   isDeclName,
   isInlineFn,
   isNonComputedProtoProp,
+  isObjectFreeze,
   isPureTypeNode,
   isScopeReceiver,
   inLibrary,
@@ -48,6 +51,7 @@ import {
   symbolOfExpr,
   typeOf,
   unwrap,
+  unwrapAssertions,
   unwrapConst,
   unwrapParens,
   where,
@@ -407,20 +411,133 @@ const analyseState = (
     }
     return undefined
   }
-  /** Whether what is called is the `report` of what a `hold` acquires with: it reports to the state that holds it. */
-  const holdReport = (callee: TS.Node): boolean => {
-    const holds = (receiver: TS.Node): boolean => {
-      const t = checker.getTypeAtLocation(receiver)
-      return Boolean(
-        t.getProperty('signal') && t.getProperty('report') && !t.getProperty('ask') && !t.getProperty('tell'),
-      )
+  const parametersOf = (fn: TS.SignatureDeclaration) => {
+    const first = fn.parameters[0]
+    return first && ts.isIdentifier(first.name) && first.name.text === 'this' ? fn.parameters.slice(1) : fn.parameters
+  }
+  // Follow the scope parameter itself, including a narrowed annotation. A resource can have
+  // both signal and report without reporting anything to the state.
+  let holdContext:
+    | {
+        fn: TS.SignatureDeclaration
+        scope: TS.ParameterDeclaration | TS.BindingElement | undefined
+        restIndex: number | undefined
+      }
+    | undefined
+  // Even `typeof literal` can describe an inherited method. Only an own property
+  // written on the value being spread proves that an earlier report is hidden.
+  const overridesReport = (expression: TS.Expression): boolean => {
+    const value = literalForSpreadKeys(env, expression, spreadCache)
+    return (
+      !!value &&
+      ts.isObjectLiteralExpression(value) &&
+      !!findFlattenedOption(flattenObjectLiteral(env, value, spreadCache), 'report')
+    )
+  }
+
+  const bindsReport = (element: TS.BindingElement): boolean =>
+    !element.dotDotDotToken &&
+    (element.propertyName
+      ? propName(env, element.propertyName) === 'report'
+      : ts.isIdentifier(element.name) && element.name.text === 'report')
+
+  /** Follow either a report function or an object carrying it back to the hold's scope parameter. */
+  const holdReport = (
+    expression: TS.Node,
+    scope = false,
+    seen = { functions: new Set<TS.Node>(), scopes: new Set<TS.Node>() },
+  ): boolean | '?' => {
+    let uncertain = false
+    const found = (matches: boolean) => matches && (uncertain ? '?' : true)
+    for (;;) {
+      const visited = scope ? seen.scopes : seen.functions
+      if (visited.has(expression)) return false
+      visited.add(expression)
+      const node = unwrapAssertions(ts, expression)!
+      const init = isObjectFreeze(env, node) ? node.arguments[0] : constOf(env, node)?.initializer
+      if (init) {
+        expression = init
+        continue
+      }
+      const decl = ts.isIdentifier(node) ? symbolOfExpr(env, node)?.valueDeclaration : undefined
+      // A mutable alias may have changed and a conditional may take either branch.
+      // Flag them only if a path leads to a real hold report.
+      if (ts.isConditionalExpression(node))
+        return holdReport(node.whenTrue, scope, seen) || holdReport(node.whenFalse, scope, seen) ? '?' : false
+      if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken) return holdReport(node.right, scope, seen) ? '?' : false
+        if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken)
+          return holdReport(node.left, scope, seen) || holdReport(node.right, scope, seen) ? '?' : false
+      }
+      if (decl && ts.isVariableDeclaration(decl) && decl.initializer) {
+        uncertain = true
+        expression = decl.initializer
+        continue
+      }
+      if (!scope) {
+        if (ts.isPropertyAccessExpression(node) && node.name.text === 'report') expression = node.expression
+        else if (ts.isElementAccessExpression(node) && staticString(node.argumentExpression) === 'report')
+          expression = node.expression
+        else if (decl && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent)) {
+          if (!bindsReport(decl)) return false
+          expression = decl.parent
+        } else return false
+        scope = true
+      } else if (ts.isObjectBindingPattern(node)) {
+        const parent = node.parent
+        if (ts.isParameter(parent) || ts.isBindingElement(parent)) return found(holdContext?.scope === parent)
+        if (!ts.isVariableDeclaration(parent) || !parent.initializer) return false
+        if (!(ts.getCombinedNodeFlags(parent) & ts.NodeFlags.Const)) uncertain = true
+        expression = parent.initializer
+      } else if (ts.isObjectLiteralExpression(node)) {
+        // Only a definite override hides the earlier report. An optional spread
+        // could supply the report itself or let the preceding one through.
+        let value: TS.Node | undefined
+        for (let i = node.properties.length - 1; i >= 0; i--) {
+          const prop = node.properties[i]!
+          if (ts.isSpreadAssignment(prop)) {
+            const spread = checker.getTypeAtLocation(prop.expression)
+            const report = spread.getProperty('report')
+            if (report && !(report.flags & ts.SymbolFlags.Optional) && overridesReport(prop.expression)) {
+              value = prop.expression
+              break
+            }
+            const source = holdReport(prop.expression, true, seen)
+            if (source)
+              return source === true && report && !(report.flags & ts.SymbolFlags.Optional) ? found(true) : '?'
+            if (members(spread).some((t) => t.getProperty('report'))) uncertain = true
+          } else if (propName(env, prop.name) === 'report') {
+            if (ts.isPropertyAssignment(prop)) value = prop.initializer
+            else if (ts.isShorthandPropertyAssignment(prop)) value = prop.name
+            scope = false
+            break
+          }
+        }
+        if (!value) return false
+        expression = value
+      } else if (decl && decl === holdContext?.scope) return found(true)
+      else if (decl && ts.isBindingElement(decl) && decl.dotDotDotToken) {
+        if (ts.isObjectBindingPattern(decl.parent) && decl.parent.elements.some(bindsReport)) return false
+        expression = decl.parent
+      } else if (decl && ts.isParameter(decl)) return false
+      else {
+        if (holdContext?.restIndex !== undefined && ts.isElementAccessExpression(node)) {
+          const args = unwrapConst(env, node.expression)
+          if (ts.isIdentifier(args) && symbolOfExpr(env, args)?.valueDeclaration === holdContext.scope) {
+            const index = numberOf(node.argumentExpression) ?? staticString(node.argumentExpression)
+            return index === undefined ? '?' : found(Number(index) === holdContext.restIndex)
+          }
+        }
+        const owner = checker.getTypeAtLocation(node).getProperty('report')?.declarations?.[0]?.parent
+        return found(
+          !!owner &&
+            ts.isInterfaceDeclaration(owner) &&
+            owner.name.text === 'HoldScope' &&
+            inLibrary(owner.getSourceFile(), library),
+        )
+      }
     }
-    if (ts.isPropertyAccessExpression(callee)) return callee.name.text === 'report' && holds(callee.expression)
-    if (!ts.isIdentifier(callee)) return false
-    const decl = symbolOfExpr(env, callee)?.valueDeclaration
-    if (!decl || !ts.isBindingElement(decl) || !ts.isObjectBindingPattern(decl.parent)) return false
-    const key = decl.propertyName ? propName(env, decl.propertyName) : callee.text
-    return key === 'report' && holds(decl.parent)
   }
   const isScopeChildCall = (expr: TS.Node, scopeCtx?: ScopeContext): expr is TS.CallExpression => {
     if (isChildCall(env, expr)) return true
@@ -1161,8 +1278,70 @@ const analyseState = (
     return cur
   }
 
+  const knownKeys = (pattern: TS.ObjectBindingPattern) =>
+    pattern.elements.every((e) => !e.propertyName || propName(env, e.propertyName) !== undefined)
+
+  // Recognize the uses holdReport follows. In any other position a scope or report
+  // can be called through storage or code we cannot trace to a particular event.
+  const holdEscapes = (value: TS.Expression): boolean => {
+    const p = value.parent
+    // Follow an indexed argument at its own call site. Passing the whole
+    // rest tuple on can expose the scope through aliases or nested patterns.
+    if (
+      holdContext?.restIndex !== undefined &&
+      ts.isIdentifier(value) &&
+      symbolOfExpr(env, value)?.valueDeclaration === holdContext.scope &&
+      !ts.isElementAccessExpression(p) &&
+      !(ts.isPropertyAccessExpression(p) && p.name.text === 'length')
+    )
+      return true
+    // An accessor can receive the object implicitly on a read or write.
+    if (value.kind === ts.SyntaxKind.ThisKeyword) {
+      const owner = nearestNonArrowFn(value)
+      if (owner && (ts.isGetAccessorDeclaration(owner) || ts.isSetAccessorDeclaration(owner)))
+        return !!holdReport(owner.parent, true)
+    }
+    if (unwrapAssertions(ts, p) !== p || ts.isSpreadAssignment(p)) return false
+    if (isObjectFreeze(env, p)) return false
+    // A method receives the whole object as `this`, even with no arguments.
+    // It may be borrowed from elsewhere, so follow the actual receiver.
+    if ((ts.isCallExpression(p) && p.expression === value) || (ts.isTaggedTemplateExpression(p) && p.tag === value)) {
+      let method = unwrapAssertions(ts, value)!
+      while (ts.isExpressionWithTypeArguments(method)) method = unwrapAssertions(ts, method.expression)!
+      if (!ts.isPropertyAccessExpression(method) && !ts.isElementAccessExpression(method)) return false
+      const key = ts.isPropertyAccessExpression(method) ? method.name.text : staticString(method.argumentExpression)
+      return key !== 'report' && !!holdReport(method.expression, true)
+    }
+    if (ts.isVariableDeclaration(p)) {
+      if (ts.isIdentifier(p.name)) return false
+      if (ts.isObjectBindingPattern(p.name) && knownKeys(p.name)) return false
+    }
+    // We follow a function stored as `report`, but a whole scope under that
+    // name can be taken apart again, including by a nested binding pattern.
+    if ((ts.isShorthandPropertyAssignment(p) || ts.isPropertyAssignment(p)) && propName(env, p.name) === 'report')
+      return !!holdReport(value, true)
+    if (holdReport(value)) return true
+    if (ts.isPropertyAccessExpression(p)) return false
+    if (
+      ts.isElementAccessExpression(p) &&
+      (staticString(p.argumentExpression) !== undefined || numberOf(p.argumentExpression) !== undefined)
+    )
+      return false
+    return !!holdReport(value, true)
+  }
+
   const scanScopeEscape = (inner: TS.Node, at: Site, scopeCtx?: ScopeContext): void => {
     if (isDeclName(ts, inner)) return
+    if (holdContext && ts.isExpression(inner)) {
+      // A non-arrow callback can reach the scope without naming a parameter.
+      const implicit =
+        ts.isIdentifier(inner) &&
+        inner.text === 'arguments' &&
+        !symbolOfExpr(env, inner)?.valueDeclaration &&
+        nearestNonArrowFn(inner) === holdContext.fn
+      if (implicit || (holdContext.scope && holdEscapes(inner)))
+        noteUncertain(`hold report escapes through ${shown(inner.parent)}`, inner)
+    }
     const up = walkUpParens(inner)
     const upParent = up.parent as TS.Node | undefined
     const p = inner.parent as TS.Node | undefined
@@ -1617,17 +1796,18 @@ const analyseState = (
           noteUncertain(`dynamic target in ${verb} ${target.getText()}`, inner)
         }
       } else {
+        // A copy of a hold scope can have all the methods of a step scope.
+        // The origin of its report still determines which state hears it.
         const extraVerb = verbOf(callee, scopeCtx, EXTRA_EDGE_VERBS)
-        if (extraVerb === 'raise' || extraVerb === 'report') {
+        if (extraVerb === 'raise') {
           const evType = staticEventType(inner.arguments[0]) ?? '*'
-          if (extraVerb === 'raise') {
-            selfEventsSet.add(evType)
-            noteRaise(at, evType, inner)
-          } else reportedEventsSet.add(evType)
-        } else if (holdReport(callee)) {
-          // What a state holds reports to that state, as a handler of it raises.
-          selfEventsSet.add(staticEventType(inner.arguments[0]) ?? '*')
-        }
+          selfEventsSet.add(evType)
+          noteRaise(at, evType, inner)
+        } else if (holdContext?.scope) {
+          const report = holdReport(callee)
+          if (report === '?') noteUncertain(`could not statically resolve hold report through ${shown(callee)}`, inner)
+          else if (report) selfEventsSet.add(staticEventType(inner.arguments[0]) ?? '*')
+        } else if (extraVerb === 'report') reportedEventsSet.add(staticEventType(inner.arguments[0]) ?? '*')
       }
     }
     ts.forEachChild(inner, (child) => scan(child, at, scopeCtx, fromAsk))
@@ -1651,6 +1831,42 @@ const analyseState = (
       if (isInlineFn(ts, value)) return value
     }
     return undefined
+  }
+
+  /** The short form and both lifecycle callbacks can be named functions. */
+  const scanHold = (written: TS.Node, at: Site, index: number): void => {
+    const direct = ts.isFunctionLike(written) ? written : inlineHandlerFn(written)
+    const value = ts.isPropertyAssignment(written)
+      ? written.initializer
+      : ts.isShorthandPropertyAssignment(written)
+        ? written.name
+        : written
+    const fn = direct ?? namedFunction(env, symbolOfExpr(env, unwrapAssertions(ts, value)!))
+    if (!fn && !isNothing(value)) noteUncertain(`could not statically read hold reports from ${shown(value)}`, value)
+    if (fn) {
+      const params = parametersOf(fn)
+      const parameter = params[index] ?? params.find((p) => p.dotDotDotToken)
+      let scope: TS.ParameterDeclaration | TS.BindingElement | undefined = parameter
+      let restIndex: number | undefined
+      if (parameter?.dotDotDotToken) {
+        const offset = index - params.indexOf(parameter)
+        if (ts.isArrayBindingPattern(parameter.name)) {
+          const element = parameter.name.elements[offset]
+          scope = element && ts.isBindingElement(element) ? element : undefined
+          if (parameter.name.elements.slice(0, offset + 1).some((e) => ts.isBindingElement(e) && e.dotDotDotToken))
+            noteUncertain('nested rest parameter can carry the hold report', parameter.name)
+        } else if (ts.isObjectBindingPattern(parameter.name)) {
+          noteUncertain('rest object pattern can carry the hold report', parameter.name)
+          scope = undefined
+        } else restIndex = offset
+      }
+      if (scope && ts.isObjectBindingPattern(scope.name) && !knownKeys(scope.name))
+        noteUncertain(`computed hold scope key can select report in ${shown(scope.name)}`, scope.name)
+      holdContext = { fn, scope, restIndex }
+    }
+    scan(written, at)
+    if (fn && !direct) scan(fn, at)
+    holdContext = undefined
   }
 
   /** Scans a handler node, recognizing its positional scope parameter even when contextual `EventScope` typing is absent. */
@@ -1707,9 +1923,7 @@ const analyseState = (
       scan(written, at, undefined, fromAsk)
       return
     }
-    const first = fn.parameters[0]
-    const params =
-      first && ts.isIdentifier(first.name) && first.name.text === 'this' ? fn.parameters.slice(1) : fn.parameters
+    const params = parametersOf(fn)
     for (let i = 0; i <= scopeIndex && i < params.length; i++) {
       if (params[i]!.dotDotDotToken) {
         noteUnreadArms(at, siteLabel(at), params[i]!)
@@ -2474,7 +2688,7 @@ const analyseState = (
       const optsType = checker.getTypeAtLocation(opts)
       if (ts.isFunctionLike(opts) || (optsType.getCallSignatures().length > 0 && !optsType.getProperty('acquire'))) {
         scan(call.expression, here)
-        scan(opts, here)
+        scanHold(opts, here, 1)
         const alreadyPlaced = placed.some(
           (each) => each.path === path && each.kind === 'holds' && each.name === entryName && each.detail === '',
         )
@@ -2501,7 +2715,9 @@ const analyseState = (
     let hasAccessor = false
     // What is spread into its options, or put there under a name worked out, may be what it hears with.
     for (const item of entries) {
-      if (item.kind === 'prop' && item.name in heardAt) scanStep(item.node, here, heardAt[item.name]!)
+      if (name === 'holds' && item.kind === 'prop' && (item.name === 'acquire' || item.name === 'update'))
+        scanHold(item.node, here, item.name === 'acquire' ? 1 : 2)
+      else if (item.kind === 'prop' && item.name in heardAt) scanStep(item.node, here, heardAt[item.name]!)
       else scan(item.node, here)
       if (item.kind === 'unread') {
         noteUncertain(unreadPropNote(item.node, entryLabel), item.node)
@@ -2527,7 +2743,7 @@ const analyseState = (
     if (name === 'starts' && (eachKey || eachOption === '?')) eachStarts.add(`${path}\n${entryName}`)
     const helper = helperOf(call.expression)
     // The fields it is asked from, where it names any: `from []` names none, which is as good as leaving it out.
-    const fromOption = name === 'calls' || name === 'holds' || ownWork ? undefined : optionOf(entries, 'from')
+    const fromOption = name === 'calls' || ownWork ? undefined : optionOf(entries, 'from')
     const whenPendingOption = name === 'calls' && helper !== 'many' ? optionOf(entries, 'whenPending') : undefined
     const concurrencyOption =
       name === 'calls' && (helper === 'each' || helper === 'many') ? optionOf(entries, 'concurrency') : undefined
@@ -2547,7 +2763,7 @@ const analyseState = (
           ]
             .filter((part): part is string => part !== undefined)
             .join(', ')
-        : name === 'holds' || ownWork
+        : ownWork || (name === 'holds' && !named)
           ? anyUnread(entries)
             ? '?'
             : ''

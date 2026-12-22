@@ -1,4 +1,5 @@
 // Every model: a small system run under every order its parts can land in, with what must hold in each.
+import { changing } from './changing.ts'
 import { ended, ends, kept } from './asks.ts'
 import { clockAndCallsFaults, storeMemberFaults, storeStepFaults, watcherAnomalies } from './faults.ts'
 import { loss, prefixEquivalence, stop, watermark, watermarkOrder } from './gate.ts'
@@ -26,8 +27,15 @@ export const models: readonly Model[] = [
   },
   // holds: write.is-a-state
   { name: 'a write holds its state until its done has run, whatever tries to leave it and whenever', run: write },
+  // holds: held.serial-updates
+  // holds: held.confirmed-handoff
+  {
+    name: 'each published operation agrees with the independent slot model through mutation, failure and exit',
+    run: changing,
+  },
   // holds: held.declared
   // holds: held.release-is-awaited
+  // holds: held.operation-owner
   { name: 'what a state holds is acquired once it is entered, released once it is left, and waited for', run: held },
   // holds: answer.ends-once
   // holds: answer.done-while-active

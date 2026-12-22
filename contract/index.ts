@@ -386,13 +386,26 @@ export const forwardAnswer = (value: unknown): unknown => {
   return new Refusal(kind, message, data)
 }
 
-/** What an `acquire` is given beside its signal: a way for what it holds to say what happens to it. */
+/** Each acquisition and update gets an operation signal and a way to report internal events. */
 export interface HoldScope extends Signalled {
-  /** Hands the state an event, for as long as the state holds this. It is handled as one the state raised. */
+  /** Acquisition may report until retirement. An update may report only during its call.
+   * Use the update's own report after await to preserve its cause on every platform. */
   readonly report: (event: AnyEvent) => void
 }
 
-export type Acquire = (input: unknown, scope: HoldScope) => unknown
+/** A generation's abort signal, also usable without the DOM library. */
+export interface Cancellation extends Signal {
+  addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void
+  removeEventListener(type: 'abort', listener: () => void): void
+}
+
+export interface AcquireScope extends HoldScope {
+  /** Stops all users of the instance when it retires, even after acquisition has settled. */
+  readonly retiring: Cancellation
+}
+
+export type Acquire = (input: unknown, scope: AcquireScope) => unknown
+export type Update = (held: unknown, input: unknown, scope: HoldScope) => unknown
 
 export interface WorkFailure {
   readonly kind: 'failed'
@@ -446,14 +459,18 @@ export interface Run extends OwnWork {
 /**
  * Something a state holds outside the kernel. It is acquired after the step that enters the state, and released
  * when the state is left. What `acquire` gave stays with the runtime: the kernel is told only that it is held.
- * What is held reaches its state by reporting events, from when its acquire begins until its state is left.
+ * Changing holds reconfigure in place or wait for confirmed release before starting a replacement.
  */
 export interface Hold {
+  /** With dependencies, args reads these fields. Otherwise it reads the visible data once on entry. */
+  readonly from?: readonly string[]
+  /** Apply a new selection in place. Omit to replace only after confirmed release. */
+  readonly update?: Update
   readonly args?: (data: Data) => unknown
   readonly acquire: Acquire
   readonly release: (held: unknown) => unknown
   readonly acquired?: (scope: StepScope) => Next | void
-  /** Without it, an acquire that fails is a defect. */
+  /** Receives current acquisition and update failures, plus failed teardown while awaiting replacement. */
   readonly failed?: (failure: WorkFailure, scope: StepScope) => Next | void
 }
 
@@ -933,7 +950,7 @@ const settleDef = (def: unknown, what: string, seen: Set<object>): void => {
     for (const [name, entry] of ownEntries(entries, `${what}'s ${key}`)) {
       const where = `${what}'s ${key} ${name}`
       if (typeof entry !== 'object' || entry === null) continue
-      if (key === 'starts' || key === 'follows' || key === 'loads')
+      if (key === 'starts' || key === 'follows' || key === 'loads' || key === 'holds')
         checkPlainData(ownOf('from', entry, where), `${where} from`, true)
       if (key === 'loads') checkPlainData(ownOf('every', entry, where), `${where} every`)
       // A state it starts is a definition of its own, settled as this one is
@@ -1079,12 +1096,35 @@ export type Input = {
     /** Work a `launch` named has ended. Also retires its asks if no separate `landed` was needed. */
     | { readonly kind: 'settled'; readonly work: number; readonly outcome: WorkOutcome }
     | { readonly kind: 'expired'; readonly timer: number }
-    /** An `acquire` has ended. */
-    | { readonly kind: 'acquired'; readonly hold: number; readonly outcome: Settled }
+    /** An acquire has ended. On skip or port failure, retire silently and return any actual handle. */
+    | {
+        readonly kind: 'acquired'
+        readonly hold: number
+        readonly outcome: Settled
+        readonly retire?: true
+        readonly skipped?: true
+      }
+    /** A skipped update did not touch the instance. A started one may have partially applied. */
+    | {
+        readonly kind: 'updated'
+        readonly hold: number
+        readonly operation: number
+        readonly outcome: Settled
+        readonly retire?: true
+        readonly skipped?: true
+      }
     /** What is being acquired, or is held, reported an event. */
-    | { readonly kind: 'reported'; readonly hold: number; readonly event: AnyEvent }
-    /** A `release` has ended. */
-    | { readonly kind: 'released'; readonly hold: number; readonly outcome: Settled }
+    | {
+        readonly kind: 'reported'
+        readonly hold: number
+        readonly event: AnyEvent
+        /** An update's own report expires with its revision. */
+        readonly operation?: number
+        /** Slot IDs from the action that invoked this listener. Its own authority is unchanged. */
+        readonly via?: readonly number[]
+      }
+    /** A release has ended. A host-diagnosed acknowledgement failure leaves handoff unconfirmed. */
+    | { readonly kind: 'released'; readonly hold: number; readonly outcome: Settled; readonly unconfirmed?: true }
   )
 
 // ---- What a kernel gives back ----
@@ -1154,6 +1194,11 @@ export interface StepLog {
   readonly sent: readonly Sent[]
 }
 
+/** A lifecycle decision's immutable chain of changing slots. Omitted for independent actions. */
+interface ResourceEffect {
+  readonly causes?: readonly number[]
+}
+
 /** One thing for the runtime to do, once the step that made it may leave. They are in the order to do them. */
 export type Output =
   /**
@@ -1179,18 +1224,38 @@ export type Output =
    * Each event it reports is a `reported` input. `release` is what gives it back: a `release` output names it
    * again, and it is here so that a runtime can give back what it holds when no step will ask it to.
    */
-  | {
+  | (ResourceEffect & {
       readonly kind: 'acquire'
       readonly hold: number
       readonly ref: string
       readonly fn: Acquire
       readonly input: unknown
       readonly release: (held: unknown) => unknown
-    }
+    })
+  /** Reconfigure the current generation. Its reports are tied to this operation. */
+  | (ResourceEffect & {
+      readonly kind: 'update'
+      readonly hold: number
+      readonly operation: number
+      readonly fn: Update
+      readonly input: unknown
+    })
+  /** One final decision per changed slot, staged before callbacks of the publishing step. */
+  | (ResourceEffect & {
+      readonly kind: 'availability'
+      readonly slot: number
+      readonly hold: number
+      readonly revision: number
+      readonly status: 'pending' | 'ready' | 'failed' | 'left'
+      readonly supersede?: number
+      /** On exit, issue release only after this generation's release has been issued or abandoned. */
+      readonly after?: number
+      readonly retiring?: true
+    })
   /** Abort the signal of the work or the acquire with this id. It is still owed its `settled` or `acquired`. */
-  | { readonly kind: 'abort'; readonly id: number }
+  | (ResourceEffect & { readonly kind: 'abort'; readonly id: number })
   /** Call `fn` with what is kept under `hold`, and say how it ended as `released`. */
-  | { readonly kind: 'release'; readonly hold: number; readonly fn: (held: unknown) => unknown }
+  | (ResourceEffect & { readonly kind: 'release'; readonly hold: number; readonly fn: (held: unknown) => unknown })
   /** Follow a view of the store for the state at `ref`, and hand over its rows as `view` inputs. */
   | {
       readonly kind: 'follow'
@@ -1239,6 +1304,8 @@ export interface Config {
 export interface Stepped {
   /** Work whose outcome this step gave up. Aborting its signal alone need not give up its outcome. */
   readonly discarded?: readonly number[]
+  /** This landing entered its failed handler or emitted a defect for this hold's failure. */
+  readonly holdFailureReported?: true
   readonly config: Config
   readonly outputs: readonly Output[]
 }

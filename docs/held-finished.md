@@ -2,8 +2,9 @@
 
 **Design for [RFC §6.4](rfcs/held-at-the-edge-where-next.md#64-what-is-held-finished).**
 [Row 19](plans/held-at-the-edge-execution.md#19-resource-lifetimes) settles the design. Rows 20–22 build it.
-The examples below show the proposed API. [Today's runtime](design.md) still acquires on entry and releases
-on exit. Its handles already live in the host.
+[Row 20](plans/row-20-lifecycle.md) implements changing holds, serial updates and confirmed replacement.
+[Today's runtime](design.md) keeps handles in the host. Borrowing and bounded teardown remain design for
+rows 21 and 22. The examples using `use` and `Shape.holds` describe those later rows.
 
 A file watcher needs to change what it watches without losing events. A Git operation needs to borrow
 the repository it was prepared for, even if the user switches projects while it waits. These problems
@@ -32,12 +33,20 @@ does not change the meaning of a successful drain.
 | The same with `update` | Acquire with captured input | Changed arguments reconfigure the same resource |
 
 Follow the [`from` convention](../door/from.ts) for loads. An entry-only hold still sees all visible
-data once. For a changing hold, require `args` and give it exactly the named fields, typed as
-`Read<Pick<Data, From[number]>>`. Reject unknown dependencies at definition time. Require a nonempty
-`from` for `update`. In both kernels expose only the declared fields to the selector. Diagnose an
-undeclared data read even in a raw definition. Test typed rejection and a raw selector trying to read
-a sibling field. For widened arrays or union tuples expose only guaranteed names. Support spreading
-the projection. An explicit `undefined` input is a value. There is no conditional absence convention.
+data once. For a changing hold, require `args` and give it a read-only projection of the named fields.
+Reject unknown dependencies at definition time. In both kernels diagnose an undeclared data read
+even in a raw definition. Support spreading the projection. An explicit `undefined` input is a value.
+There is no conditional absence convention.
+
+Type the selector with the names guaranteed by every changing alternative. In `[] | ['files']`,
+both branches supply `files` because the empty list reads the whole state. An omitted list does too.
+Required tuple positions before or after a rest count. A wide array guarantees no particular field.
+Allow `update` only if every alternative is nonempty, so the example above cannot declare one.
+For inference write `args` before `acquire`, or annotate the input of `acquire` if it comes first.
+A named `update` can be passed directly. Check its first two parameters against the awaited
+handle from `acquire` and the value from `args`, just as for an inline callback. With an
+overloaded callback, one overload must accept the pair together. A named `release`
+receives the same handle. Keep rejecting asynchronous selectors.
 
 ```ts
 // Inside the owner's definition
@@ -71,6 +80,8 @@ The adapter owns coordination inside its handle. The runtime never holds a lock 
   named declaration is a full hold, that its awaited acquire result matches and that `update`, `release`
   and `use` receive the same type. Preserve the handle type through the hold builder's result so this
   check can actually be made. Plain-data checks apply to arguments, reports and work results only.
+  A selector must be synchronous even if acquire explicitly declares its input as `void`.
+  A selector returning no value is valid. A promise resolving to no value is still asynchronous.
 - Short holds and unlisted full holds still require no extra shape annotations. A short hold is always
   private. Keep its cleanup inaccessible even through an untyped call. An unlisted full hold has no
   typed borrow name. A raw full hold can be borrowed by its declared name. Type erasure supplies no
@@ -88,8 +99,17 @@ The adapter owns coordination inside its handle. The runtime never holds a lock 
   started states, missing names, invalid updates and all work positions. Test the packed declarations
   with TypeScript 5.7, 6 and 7. Keep the existing form count. Register the scope of `update` at parameter
   index 2 and the new scope members in [the forms checker](../tools/forms.mjs). The graph reads `from`
-  dependencies and report edges in both acquire and update. Extend its tables, dependency collection
-  and parity tests only as required for holds.
+  dependencies and report edges in both acquire and update. Follow the scope parameter through
+  rest parameters, literal keys, constant aliases, destructuring, type assertions and simple copies.
+  A spread masks an earlier report only when it definitely supplies its own enumerable property.
+  A structural type can describe an inherited method that a spread will skip. Check the literal and
+  how its aliases are used. A method, tagged template or accessor can also receive the whole scope
+  through `this`. A resource's own `report` method does not establish an edge.
+  When a report or the scope itself reaches code the analyzer cannot follow, mark the graph
+  uncertain. For example, a helper passed the scope can send any event through it. In both graph
+  modes, withhold unused-event warnings when a mutable alias or dynamic key could call the report.
+  This includes computed parameter keys, untracked rest tuple destructuring and implicit `arguments`.
+  Treat a possible deletion or change of enumerability as uncertainty about the override.
 
 ## What travels where
 
@@ -102,7 +122,9 @@ Four identities separate the decisions that can go stale.
 | Generation | Once per attempt to acquire a physical instance | Late landings and reports belong to exactly one instance. An in-place update keeps the generation. |
 | Operation | Once per lifecycle call, including each update | Authorize one invocation and match its completion even when the generation stays the same. |
 
-All ids come from rollback-safe kernel state. Authors name a hold, never an id.
+All ids come from rollback-safe kernel state. Authors name a hold, never an id. In row 20 the first
+generation shares the slot number. Acquire and release each occur at most once per generation, so their
+operation keys are the kind and generation together. Repeated updates get their own operation numbers.
 
 **Kernel.** Give each slot one transition function in each kernel. Keep declaration references, ownership,
 ordering, desired revision and captured arguments, applied revision when known, outstanding operation
@@ -149,7 +171,26 @@ returning `undefined` owes one `release(undefined)`. A missing result must never
 5. Preserve debt for any live handle and operation through exit. Keep busy, idle and owner accounting
    consistent with existing work. A clean failure awaiting new arguments has no live resource to drain.
    Keep the innermost-first exit order, declaration order for aborting acquisitions and acquisition
-   order for giving back live handles. A blocked borrower can delay completion of its own release.
+   order for giving back live handles. If an update still owns the next handle, retire every
+   generation on exit but withhold later releases on that exit until the update settles or skips.
+   Signal short holds at retirement. Their listeners may be what lets the earlier update finish.
+   A short hold revokes reporting before aborting on setup failure. Its wrapper observes the
+   cleanup result before the host can see it. Restore the issuing context for each continuation,
+   including nested thenables, validation and abort listeners. Expire it before forwarding
+   the outcome, even on synchronous settlement. Direct calls keep the ordinary two arguments.
+   Apply the same observation failure rules to its cleanup result as to any other acquisition.
+   Issue the ready releases in order without waiting for each to complete. Independent exits do
+   not share this queue. A blocked borrower can delay completion of its own release.
+
+An exit that publishes while an update is outstanding names each delayed release's predecessor
+in the `after` field of its `left` availability output. This is a generation id, which can differ
+from the slot after a retry. Stage these links only when the exit publishes. Issuing a release
+or accounting for an abandoned handle clears its successor's wait. If the gate closes, including
+on store loss, the host continues each published exit in order without another step. It uses the
+actual settlement of each update, even if the landing has yet to publish. A hung update can
+delay its own exit, while cleanup from another exit proceeds independently. A dropped exit never
+installs a dependency. The ordering applies to release instructions. An injected scheduler may
+start already issued calls in any order, and their completion order is independent.
 
 ### When a step runs out of budget
 
@@ -182,6 +223,13 @@ postponed reports. Test A's `acquired` changing B, then B releasing, reacquiring
 Record the cause when a lifecycle call reports. If an update reports an edit to its own inputs,
 delaying delivery until after success cannot turn that edit into an independent change. Diagnose
 the cycle before launching another update. Block grants as for invalid selection until recovery.
+Carry the initiating cause through entry-only holds, including short holds. A child started during
+reconciliation inherits the cause of entry and the last actual edits to its changed dependencies.
+A pending child keeps its cause per key across evaluations that return equal arguments, even
+when another child changes. A pending removal keeps the cause that dropped that key until exit
+or restoration. An unrelated postponed event can neither add nor erase that cause.
+Only still-entered slots can participate in another selection. Drop departed identifiers as
+the chain advances.
 An independent later input starts a new chain. The [file watcher](#open-files) illustrates why
 the distinction depends on what caused the change, even when an update is in flight.
 A halt or step limit must still admit teardown and late settlements.
@@ -224,16 +272,47 @@ must converge from that state. If the adapter cannot restore arbitrary partial c
 |---|---|
 | Acquire fails cleanly | Keep the cause while entered. Reject waiters for that target. A later distinct target can acquire again. |
 | Current update fails | Revoke access, record the failed target and retire the possibly altered instance. Only confirmed teardown and a later distinct target allow a new acquisition. |
-| Superseded update settles after cancellation | Suppress the obsolete application failure. Restore the latest target or finish retirement. Observe all promise rejections. |
+| Superseded update settles after cancellation | Suppress the obsolete application failure. Restore the latest target or finish retirement. Observe all accessible promise rejections. |
 | Release fails, an acquire result is unreadable, or the generation's teardown or superseded update times out | Record uncertainty separately. Refuse grants and automatic retries on this slot, even on a later argument change. Keep responsibility for late results. |
+
+A distinct target requires structurally different valid arguments. A failed B followed by an
+invalid selection and another B stays failed. A valid C permits retry after confirmed cleanup.
+This is independent of revision numbers. Returning to a healthy A after invalidation still gets
+a fresh revision so a stale waiter cannot claim the new selection.
 
 Deliver current acquisition and update failures to `failed`, or emit a defect if absent. Always report
 a release failure, including during replacement. If the state is active and waiting for a replacement,
 also deliver that failure to its `failed` handler. Preserve the cause and phase. A resource adapter must
 unwind partial setup before reporting a clean acquisition failure. If its unwind fails, treat ownership
 as uncertain. The design requires an explicit way for an adapter to indicate this case. Use a reserved
-failure code `HOLD_RELEASE_UNCONFIRMED` on the thrown error, preserved by work failure normalization.
-The host itself classifies protocol errors and timeouts independently of adapter errors.
+failure code `HOLD_RELEASE_UNCONFIRMED` on the thrown error. On a plain rejection object, use an own
+data property. For an Error, give it an own data property too. The host saves its descriptor once,
+before even reading the prototype. Classification and formatting can trigger traps that change or
+remove the code. An unreadable attribute elsewhere cannot authorize a replacement.
+
+A throw from the adapter body or an explicit rejection ends the operation. A throw while reading
+`then`, installing an observer or following a nested thenable leaves its outcome unknown. So does
+a cycle of callable thenables. Method identity cannot distinguish a clean rejection from a failed
+attachment. This applies equally to bound methods and promises from another realm. A thenable
+should call its rejection callback to indicate failure. An object that removes its `then` before
+resolving to itself is still a valid handle.
+
+An unobservable acquire blocks replacement. An unobservable update can still be mutating its handle.
+Revoke reports, signal cancellation and retirement, and report `HOLD_RELEASE_UNCONFIRMED`. The host
+abandons the handle and accounts for its release as unconfirmed. It cannot safely invoke even
+`release`. No further update, readiness or replacement is possible for that slot before exit.
+This can leak an external resource. An exclusive owner must establish cleanup out of band before
+restarting. Return ordinary, observable promises. If an adapter prevents observer installation,
+only the adapter can guard against a later unhandled rejection. An observable operation that merely
+takes a long time still waits for settlement.
+
+Keep a diagnostic for a failed release or uncertain cleanup until that landing publishes its
+handler or defect. The kernel records whether the matching failure handler ran or the step emitted
+the corresponding diagnostic. A skipped handler, a log entry or an unrelated defect leaves the
+obligation open. A handler that was entered still heard the failure if its store unit then threw.
+If delivery or publication fails, the host reports the failure once, even on a late landing after
+close. A separate scheduler fault cannot pay this obligation. A call to `settled()` from
+that diagnostic must wait for any release the landing still owes.
 
 Require an explicit, matching success for release before replacement. A malformed update cannot
 confer readiness. An unconfirmed release blocks automatic replacement. Validate raw kernel inputs
@@ -262,12 +341,32 @@ can schedule it.
 3. The [Calls port](../host/index.ts) can delay invocation and landing independently. Use the same
    hold lane in [simulation](../sim/index.ts) for acquire, update and release. Count operations
    individually and apply the rules below even to a synchronous adapter.
-4. An acquire's `report` is tied to the generation, including while acquiring. An update's `report` is
-   additionally tied to its operation and target. Accept new update reports only during that call.
+4. An acquire's `report` is tied to the generation, including while acquiring. A failed acquisition
+   loses it before error capture, even when acknowledgement is delayed. The live host accepts
+   reports only through the adapter's callback. Recorded reports can still replay in the kernel.
+   Freeze the issuing decision's slot IDs on the instruction (`causes`). When a resource calls
+   a different listener, record those IDs on the report (`via`). Only the listener's own
+   generation and revision authorize delivery. The live host reuses the instruction's frozen
+   IDs when handing over the event. Raw replay captures both fields together, since they may
+   share outside objects. Validate the IDs on both paths and take the union of live slots.
+   Repeated exits can otherwise double a shared chain on every hop. Preserve the result
+   through postponement and replay. Supersession follows the new edit, including a
+   selection that failed. Capture retirement once, including an independent exit's empty chain.
+   Use it for retirement listeners, delayed release and its failure handler. Looking up the
+   generation or latest target later can invent or erase feedback.
+   Settlement ends the adapter's association even if the scheduler still holds the receipt.
+   Use a fresh synchronous scope for error conversion and abort listeners, including a port
+   fault. End that scope on return or throw. It cannot renew a report or give a task scheduled
+   by a getter the failed call's cause. A pending call alone cannot establish causation.
+   The host follows synchronous calls, its own thenable resolution and continuations with
+   platform async context. Use the update's own `report` after `await` for portable attribution.
+   This reporter is tied to the operation and target. Accept new reports only during that call.
    Recheck authority when receiving **and delivering** an event, including postponed events. A queued
    update report may outlive successful completion while its revision is still applied. Cancellation,
    failure, supersession or retirement invalidates it. Capture the event at handover. Ignore old reports
-   even if a new holder has the same address, name and arguments.
+   even if a new holder has the same address, name and arguments. At revocation detach the report
+   callback from the host, its signal listeners and any result, including a short hold's cleanup.
+   A listener that keeps only the expired function must not keep a released handle alive.
 5. At the [system step limit](../conformance/host.ts), accept landings without handlers. Keep a
    still-wanted instance until exit. Return obsolete or departing instances. Permit stop and drain.
    Forbid new application work and replacement. End unresolved waiters with a cause. When the gate
@@ -283,6 +382,8 @@ actually return or throw? Has the scheduler acknowledged that result? A single f
   deadline at entry, even on a reentrant call. A queued acquire or update that became obsolete is
   skipped. A repeated job cannot invoke again. Close the logical operation once, with a matching
   acknowledgement, a skip or an explicit failure. Ignore duplicate or stale completions.
+  Detach the job and acknowledgement from the operation at completion so a scheduler retaining
+  either callback cannot keep a handle, listener or host alive through it.
 - Observe the actual return, synchronous throw or asynchronous settlement in the host, starting at
   invocation. Assimilate a thenable once and attach rejection handling immediately. Retain any handle
   as soon as it arrives, including `undefined`. Never send a handle through another promise chain.
@@ -580,13 +681,21 @@ adapter actually armed. Unwatch and re-add changed revisions. Confirm arming bef
 stat that catches a write in the gap. Chokidar 3's `add()` returns immediately and its initial
 `ready` event does not repeat for each addition. Require an adapter with an observable arming
 boundary or keep checking across the gap until coverage is established. Test a write after
-`add()` returns and before the watch is effective.
+`add()` returns and before the watch is effective. The filesystem test gives Node a poll turn
+after registration on macOS. That turn is specific to the test adapter, not a readiness protocol.
+
+Mark a path uncertain **before** attempting to add or remove it. An adapter can throw after
+changing coverage. A later sync must remove any uncertain registration before it can trust or
+re-add the path. This requires idempotent `unwatch`. If that is unavailable, replace the watcher
+after confirmed teardown.
 
 **Order reads separately from watch revisions.** A stable watch can still get an old result last.
 Use one sequence per open path across the initial stat, `FS_EVENT`, `CHECK`, `CHECK_ALL` and the
 post-arm stat. A full check requests one read for each open path. It needs no borrowed watcher.
 Never use modification time as a sequence number.
 
+[The executable example](../exemplars/open-files.ts) uses one ticket per path for both single and
+batch reads. [The real tests](../checks/real/open-files.test.mjs) include a filesystem-backed adapter.
 The listener installed by `acquire` reports `FS_EVENT` as a hint to read the path. The hint alone
 never edits `watched`. A fresh stat from a separate work completion can confirm a new inode and
 advance that path's watch revision once, even during rearming. Duplicate hints and an unchanged
@@ -595,12 +704,20 @@ for a report that directly changes the watcher's inputs.
 
 - Record path, watch revision and request number at issue. Apply a result or failure only if all
   three still match the latest request. A newer failure cannot authorize an old success. Drop the
-  read state on removal. Reject a late result from a previous opening of the same path.
+  read state on removal. CLOSE cancels the path's own read immediately. The `forget` job closes
+  that opening to future scans. A CHECK spanning several paths can start a stat until `forget`
+  runs. The scheduler must let cleanup start while a stat is pending to release CHECK without
+  waiting on disk. A new watch revision keeps the opening live. A reopen uses a new identity.
 - Prefer one stat in flight with one trailing rescan per path. Repeated hints update the trailing
   request. A check joins a read issued to cover it or a later request. Settle its callers on success,
   failure, supersession or close. Do not let a superseded read decide a badge or rearm the watcher.
   Keep sequencing out of `watched` so a stat cannot trigger its own update.
-- Establish a baseline signature first. The initial stat is silent. Inject a late `CHECK` result
+- Establish a baseline signature first. The initial stat is silent. A delayed first sample can
+  supply a comparison baseline. Only the newest successful request may publish a change or
+  rearm. A native hint before a baseline is known makes coverage uncertain. Rearm once on the
+  next successful sample of an existing file, even if the opening stat failed or both samples
+  saw the new inode. Without a hint, two identical samples cannot reveal which inode was armed.
+- Inject a late `CHECK` result
   sampled at 1 after `CHECK_ALL` applied 2 on the **same inode**.
   The only notification is 2. Checking unchanged data again is quiet. Test the acceptance rule with
   inverted deliveries even when the adapter serializes reads. Also test a lower timestamp for a real

@@ -1140,6 +1140,20 @@ export const findFlattenedOption = (
   return undefined
 }
 
+/** A method on a spread copy can write through the values it received, but
+ * cannot remove an own key from the original merely by changing the copy. */
+export const literalForSpreadKeys = (env: GraphEnv, expression: TS.Expression, cache: SpreadCache) => {
+  const { ts } = env
+  const written = literalOf(env, expression, cache)
+  if (written) return written
+  const decl = constOf(env, expression)
+  if (!decl?.initializer || isExported(ts, decl)) return undefined
+  const value = unwrapTransparentOrFreeze(env, decl.initializer)
+  if (!value || !ts.isObjectLiteralExpression(value)) return undefined
+  if (!valueRefsInFile(env, decl, cache).every((ref) => ts.isSpreadAssignment(ref.parent))) return undefined
+  return ownCodeLeavesAsWritten(env, value, cache, 0) ? value : undefined
+}
+
 export type ResolvedFrom =
   | { readonly kind: 'static'; readonly keys: readonly string[] }
   | { readonly kind: 'dynamic'; readonly display: TS.Node }

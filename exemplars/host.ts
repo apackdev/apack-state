@@ -3,6 +3,7 @@
 import {
   targetOf,
   type AnyEvent,
+  type Cancellation,
   type Config,
   type Data,
   type Def,
@@ -15,6 +16,8 @@ import {
 } from '../contract/index.ts'
 
 import { History, execute } from '../contract/ownership.ts'
+
+declare const AbortController: new () => { readonly signal: Cancellation; readonly abort: () => void }
 
 type Body = Input extends infer I ? (I extends unknown ? Omit<I, 'at'> : never) : never
 
@@ -50,6 +53,8 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
   let asked = 0
   const outputs: Output[] = []
   const signals = new Map<number, { aborted: boolean }>()
+  const retiring = new Map<number, InstanceType<typeof AbortController>>()
+  const queued = new Set<number>()
   const held = new Map<number, unknown>()
   const timers = new Map<number, number>()
   const follows = new Map<number, () => void>()
@@ -330,28 +335,77 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         )
         break
       }
-      case 'acquire': {
+      case 'acquire':
+      case 'update': {
+        const { hold } = output
+        const acquire = output.kind === 'acquire'
+        const id = acquire ? hold : output.operation
+        if (acquire) retiring.set(hold, new AbortController())
         const signal = { aborted: false }
-        signals.set(output.hold, signal)
-        const report = (event: AnyEvent): void => step({ kind: 'reported', hold: output.hold, event })
+        signals.set(id, signal)
+        queued.add(id)
+        const landing = acquire
+          ? ({ kind: 'acquired', hold } as const)
+          : ({ kind: 'updated', hold, operation: id } as const)
+        let skipped = false
         later(
-          () => output.fn(output.input, { signal, report }),
-          (value) => {
-            held.set(output.hold, value)
-            return { kind: 'acquired', hold: output.hold, outcome: { ok: true } }
+          () => {
+            queued.delete(id)
+            if (signal.aborted) {
+              skipped = true
+              return
+            }
+            if (acquire) {
+              const report = (event: AnyEvent) => {
+                if (retiring.get(hold)?.signal.aborted === false) step({ kind: 'reported', hold, event })
+              }
+              return output.fn(output.input, { signal, retiring: retiring.get(hold)!.signal, report })
+            }
+            const report = (event: AnyEvent) => {
+              if (signals.has(id) && !signal.aborted) step({ kind: 'reported', hold, event, operation: id })
+            }
+            return output.fn(held.get(hold), output.input, { signal, report })
           },
-          (error) => ({ kind: 'acquired', hold: output.hold, outcome: failed(error) }),
+          (value) => {
+            signals.delete(id)
+            if (skipped) {
+              if (acquire) retiring.delete(hold)
+              return { ...landing, outcome: failed('skipped'), skipped: true }
+            }
+            if (acquire) held.set(hold, value)
+            return { ...landing, outcome: { ok: true } }
+          },
+          (error) => {
+            signals.delete(id)
+            if (acquire) retiring.delete(hold)
+            return { ...landing, outcome: failed(error) }
+          },
         )
         break
       }
-      case 'release':
+      case 'availability': {
+        const { hold, supersede } = output
+        if (output.retiring) retiring.get(hold)?.abort()
+        if (supersede !== undefined && (supersede !== hold || queued.has(hold))) {
+          const signal = signals.get(supersede)
+          if (signal) signal.aborted = true
+        }
+        break
+      }
+      case 'release': {
+        const value = held.get(output.hold)
+        held.delete(output.hold)
+        retiring.get(output.hold)?.abort()
+        retiring.delete(output.hold)
         later(
-          () => output.fn(held.get(output.hold)),
+          () => output.fn(value),
           () => ({ kind: 'released', hold: output.hold, outcome: { ok: true } }),
           (error) => ({ kind: 'released', hold: output.hold, outcome: failed(error) }),
         )
         break
+      }
       case 'abort': {
+        retiring.get(output.id)?.abort()
         const signal = signals.get(output.id)
         if (signal !== undefined) signal.aborted = true
         break

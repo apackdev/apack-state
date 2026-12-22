@@ -41,10 +41,7 @@ export const envelope = (kernel: Kernel, raw: Body, reason: (error: unknown) => 
 
 /** Scheduler records can inherit their protocol fields. Only inspect the two relevant
  * descriptors, sharing a walk of the prototype chain and never reading the resource. */
-export const landingOf = (
-  control: { parent: Landed; adapter?: Adapter },
-  resource?: { kind: 'acquire' | 'release'; defect: (error: unknown) => void },
-): Landed & { readonly missingHandle?: { error: unknown } } => {
+export const landingOf = (control: { parent: Landed; adapter?: Adapter }): Landed => {
   const raw = control.parent
   let parents: Map<object, object | null> | undefined
   let inherited: Map<object, Header> | undefined
@@ -90,35 +87,16 @@ export const landingOf = (
       }
       source = parentOf(source)
     }
-    // A scheduler has to return the handle even when the handle itself is undefined.
-    if (resource?.kind === 'acquire' && name === 'value') throw new TypeError('the result has no value field')
     return undefined
   }
-  let ok: unknown
-  let problem: { error: unknown } | undefined
   try {
-    ok = field('ok')
+    const ok = field('ok')
     if (ok === false) return { ok, error: field('error') }
     if (ok !== true) throw new TypeError('the result does not say whether it went well')
-    if (!resource) return { ok, value: field('value') }
+    return { ok, value: field('value') }
   } catch (error) {
-    if (!resource || ok === false) return { ok: false, error }
-    problem = { error }
+    return { ok: false, error }
   }
-  // Only an explicit failure rules out an acquisition. Recover its handle before
-  // notifying anyone, even if the status was unreadable. A release has no payload.
-  let value: unknown
-  if (resource.kind === 'acquire') {
-    try {
-      value = field('value')
-    } catch (error) {
-      // Nothing can recover the resource. Report the leak once, even if the
-      // scheduler also omitted the status. The kernel still accounts for a hold.
-      return { ok: true, value: undefined, missingHandle: { error } }
-    }
-  }
-  if (problem) resource.defect(problem.error)
-  return { ok: true, value }
 }
 
 // Fill the host's private body in place to preserve the identity used for receipts and starts.
@@ -158,6 +136,7 @@ export const observeBody = (
       return field('updates', input.updates, 'progress')
     case 'settled':
     case 'acquired':
+    case 'updated':
     case 'released':
       return field('outcome', input.outcome)
   }

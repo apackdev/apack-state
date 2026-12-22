@@ -195,7 +195,7 @@ export interface Options extends Pick<Ports, 'sync'> {
    */
   readonly volatile?: <T>(this: void, run: () => T) => T
   readonly clock: Clock
-  /** Calls what is outside the kernel: work, acquire and release. Without it, the host runs them as promises. */
+  /** Calls what is outside the kernel: work, acquire, update and release. Without it, the host runs them as promises. */
   readonly calls?: Calls
   /**
    * Runs a step inside what an ask was delivered as, by calling `run` there: each step an ask given a delivery

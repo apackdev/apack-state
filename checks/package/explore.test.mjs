@@ -1059,7 +1059,10 @@ test('callbacks are invoked unbound (this === undefined), async post-conditions/
   )
 
   // 3. run.traces, run.works, and run.holds expose real runtime observations (kills no-op/empty mutants).
+  const acquisitions = new Set()
   const observed = await everyOrder(({ system, schedule, traces, works, holds }) => {
+    let acquired = 0,
+      released = 0
     const s = state()({
       data: { value: '' },
       initial: 'active',
@@ -1067,8 +1070,8 @@ test('callbacks are invoked unbound (this === undefined), async post-conditions/
         active: {
           holds: {
             res: {
-              acquire: () => 'handle',
-              release: () => {},
+              acquire: () => (acquired++, 'handle'),
+              release: () => void released++,
             },
           },
           run: (run) =>
@@ -1099,13 +1102,16 @@ test('callbacks are invoked unbound (this === undefined), async post-conditions/
       }
       strictEqual(holds.size, 1, 'run.holds recorded the acquired/released hold')
       for (const kept of holds.values()) {
-        strictEqual(kept.acquired, true)
-        strictEqual(kept.released, true)
+        acquisitions.add(acquired)
+        strictEqual(acquired, released)
+        strictEqual(kept.acquired, acquired === 1)
+        strictEqual(kept.released, released === 1)
         strictEqual(kept.owed, false)
       }
     }
   })
   strictEqual(observed.complete, true)
+  ok(acquisitions.has(0) && acquisitions.has(1) && acquisitions.size === 2)
 })
 
 // holds: package.explore-one-system
@@ -1415,4 +1421,38 @@ test('the ready clock reports the earliest deadline, preserving registration ord
     lanes.active()[0].tasks.map((task) => task.label),
     ['#1 first', '#1 second', '#1 later'],
   )
+})
+
+test('explore tracks individual operations on one hold and detects pending updates', async () => {
+  const scenario =
+    (pending) =>
+    ({ system, schedule, holdCalls, holds }) => {
+      const instance = system.start(
+        'h',
+        state()({
+          data: { path: 'A' },
+          holds: (hold) => ({
+            watcher: hold({
+              from: ['path'],
+              args: ({ path }) => path,
+              acquire: () => 1,
+              update: () => (pending ? new Promise(() => {}) : undefined),
+              release() {},
+            }),
+          }),
+          on: { MOVE: () => ({ data: { path: 'B' } }) },
+        }),
+      )
+      schedule.does('user', ['move', () => void system.send(instance, { type: 'MOVE' })])
+      return () => {
+        ok(holdCalls.every((call) => call.ended))
+        for (const call of holdCalls) strictEqual(holds.get(call.hold).owed, false)
+      }
+    }
+  const result = await explore(scenario(true))
+  strictEqual(result.complete, false)
+  ok(result.failure?.error.message.includes('hold #'))
+  const repeated = await replay(scenario(true), result.failure.choices)
+  strictEqual(repeated.error?.message, result.failure.error.message)
+  await everyOrder(scenario(false))
 })

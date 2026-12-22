@@ -530,6 +530,7 @@ for (const [name, kernel] of kernels) {
 
   // holds: gate.closed-gives-back
   test(`${name}: a system closed while a stop is under way ends the stop, and gives back what it held once`, async (t) => {
+    let late = 0
     const orders = await everyOrder((schedule) => {
       const s = sim(schedule, { watermark: true })
       const did = []
@@ -538,13 +539,23 @@ for (const [name, kernel] of kernels) {
         kernel,
         store: s.store,
         clock: s.clock,
-        // What is called and has not yet landed
+        // Count the scheduler's callbacks separately. Close can revoke a queued
+        // job or take over a release before its acknowledgement is delivered.
         calls: (what, id, job, landed) => ((out += 1), s.calls(what, id, job, (how) => ((out -= 1), landed(how)))),
       })
       h.start(
         's',
         define({
-          holds: { h: { acquire: () => (did.push('acquire'), 'held'), release: () => void did.push('release') } },
+          holds: {
+            h: {
+              acquire: () => (did.push('acquire'), 'held'),
+              release: async (value) => {
+                did.push(`release ${value}`)
+                await schedule.work('cleanup', undefined)
+                did.push('returned')
+              },
+            },
+          },
           run: { work: () => 'ran' },
         }),
       )
@@ -554,17 +565,29 @@ for (const [name, kernel] of kernels) {
         'user',
         ['stops the state', () => void h.stop('s').then((gaveUp) => (stopped = gaveUp))],
         ['closes', () => h.close('closed')],
-        ['waits', () => void h.settled().then(() => (atRest = out))],
+        [
+          'waits',
+          () =>
+            void h.settled().then(() => {
+              if (out) late++
+              atRest = {
+                calls: [...did],
+                work: [...s.works.values()].filter((w) => !w.ended).length,
+                holds: [...s.holds.values()].filter((h) => h.owed).length,
+              }
+            }),
+        ],
       )
       return async () => {
         await h.settled()
         await new Promise((resolve) => setImmediate(resolve))
         ok(stopped !== undefined, 'the stop has ended, though the system closed under it')
-        equal(atRest, 0, 'the system was settled only once nothing it called was still to land')
-        const acquired = did.filter((what) => what === 'acquire').length
-        equal(did.filter((what) => what === 'release').length, acquired, 'what was acquired is released, once')
+        equal(out, 0, 'all scheduler callbacks eventually land')
+        equal(atRest, { calls: did, work: 0, holds: 0 }, 'no adapter, cleanup or work is still owed at settlement')
+        equal(did, did.length ? ['acquire', 'release held', 'returned'] : [], 'every acquired handle returned once')
       }
     })
+    ok(late > 0, 'included a revoked scheduler callback after actual settlement')
     ok(orders > 1, `it ran ${orders} order`)
     t.diagnostic(`${orders} orders`)
   })
