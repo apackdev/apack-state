@@ -6,6 +6,137 @@ import { equal, ok } from './expect.ts'
 const OK = { ok: true } as const
 
 export const held: readonly Case[] = [
+  // holds: held.follows-fields
+  {
+    name: 'a changing hold selects the final tuple once even on a halted step, and can recover after an invalid tuple',
+    run: (kernel) => {
+      const selected: unknown[] = []
+      const b = bench(kernel, { limits: { budget: 2 } })
+      const first = b.start(
+        's',
+        define({
+          data: { key: 'A', ignored: 0 },
+          holds: {
+            item: {
+              from: ['key'],
+              args: (d) => {
+                selected.push(d['key'])
+                return d['key'] === '!' ? d['ignored'] : { name: String(d['key']).toUpperCase() }
+              },
+              acquire() {},
+              update() {},
+              release() {},
+            },
+          },
+          on: {
+            SET: (e) => ({ data: { key: (e as AnyEvent & { key: string }).key } }),
+            OTHER: () => ({ data: { ignored: 2 } }),
+            STAGE: (_, { raise }) => {
+              raise({ type: 'NEXT' })
+              return { data: { key: 'interim' } }
+            },
+          },
+          internal: {
+            NEXT: (_, { raise }) => {
+              raise({ type: 'NEXT' })
+              return { data: { key: 'B' } }
+            },
+          },
+        }),
+      )
+      const hold = only(first, 'acquire').hold
+      b.step({ kind: 'acquired', hold, outcome: OK })
+      b.event('s', 'OTHER')
+      const set = (key: string) => b.event('s', { type: 'SET', key } as AnyEvent)
+      equal(of(set('a'), 'update'), [], 'structurally equal')
+      const halted = b.event('s', 'STAGE')
+      const { operation, input } = only(halted, 'update')
+      equal(
+        [input, only(halted, 'availability').revision, selected],
+        [{ name: 'B' }, 2, ['A', 'a', 'B']],
+        'no intermediate input',
+      )
+      only(halted, 'defect')
+      b.step({ kind: 'updated', hold, operation, outcome: OK })
+      const invalid = set('!')
+      only(invalid, 'defect')
+      equal(only(invalid, 'availability').status, 'failed', 'an undeclared read revokes readiness')
+      equal(of(set('!'), 'defect'), [], 'no retry of an unchanged failure')
+      const back = only(set('B'), 'availability')
+      equal([back.revision, back.status], [4, 'ready'], 'the same healthy handle can serve a fresh revision')
+    },
+  },
+  // holds: held.serial-updates
+  {
+    name: 'only an update skipped before entry can keep the original applied selection',
+    run: (kernel) => {
+      for (const skipped of [true, false]) {
+        const b = bench(kernel)
+        const state = define({
+          data: { k: 'A' },
+          holds: { h: { from: ['k'], args: (d) => d['k'], acquire() {}, update() {}, release() {} } },
+          on: { B: () => ({ data: { k: 'B' } }), A: () => ({ data: { k: 'A' } }) },
+        })
+        const hold = only(b.start('s', state), 'acquire').hold
+        b.step({ kind: 'acquired', hold, outcome: OK })
+        const op = only(b.event('s', 'B'), 'update').operation
+        equal(only(b.event('s', 'A'), 'availability').supersede, op, 'cancel B')
+        const late = {
+          kind: 'updated',
+          hold,
+          operation: op,
+          outcome: OK,
+          ...(skipped ? { skipped: true as const } : {}),
+        } as const
+        const landed = b.step(late)
+        equal(
+          of(landed, 'update').map((call) => call.input),
+          skipped ? [] : ['A'],
+          'restore even if the adapter fulfilled',
+        )
+        equal(of(b.step(late), 'update'), [], 'settle once')
+        const stop = b.stop('s')
+        const ready = skipped
+          ? stop
+          : b.step({ kind: 'updated', hold, operation: only(landed, 'update').operation, outcome: OK })
+        only(ready, 'release')
+        only(b.step({ kind: 'released', hold, outcome: OK }), 'stopped')
+      }
+    },
+  },
+  // holds: held.confirmed-handoff
+  {
+    name: 'a failed or malformed release blocks all later targets, even the original selection',
+    run: (kernel) => {
+      for (const outcome of [OK, {}, { ok: false, failure: { kind: 'failed', message: 'busy' } }]) {
+        const b = bench(kernel)
+        const hold = only(
+          b.start(
+            's',
+            define({
+              data: { k: 'A' },
+              holds: { h: { from: ['k'], args: (d) => d['k'], acquire() {}, release() {} } },
+              on: { B: () => ({ data: { k: 'B' } }), A: () => ({ data: { k: 'A' } }) },
+            }),
+          ),
+          'acquire',
+        ).hold
+        b.step({ kind: 'acquired', hold, outcome: OK })
+        only(b.event('s', 'B'), 'release')
+        equal(of(b.event('s', 'A'), 'acquire'), [], 'retirement is irreversible')
+        const next = b.step({ kind: 'released', hold, outcome: outcome as typeof OK })
+        if (outcome === OK) {
+          const fresh = only(next, 'acquire')
+          ok(fresh.hold !== hold && fresh.input === 'A', 'reacquire A')
+        } else {
+          only(next, 'defect')
+          equal(of(next, 'acquire'), [], 'no handoff')
+          equal(of(b.event('s', 'B'), 'acquire'), [], 'no recovery by changing arguments')
+          only(b.stop('s'), 'stopped')
+        }
+      }
+    },
+  },
   // holds: held.operation-owner
   {
     name: 'a quarantined acquire returns any handle once without publishing a successful acquisition',

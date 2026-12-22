@@ -1,11 +1,17 @@
 // The host owns the adapter's actual result. The port can delay invocation and
 // acknowledge that result, but never supplies a handle or decides success.
 import { outsideHandler } from '../contract/change.ts'
-import { adopt, inspectThenable } from '../contract/work.ts'
+import type { Settled } from '../contract/index.ts'
+import { adopt, inspectThenable, unobservedHold } from '../contract/work.ts'
 import { landingOf } from './handover.ts'
+import type { Invocation } from './resource-context.ts'
 import type { Calls, Landed } from './index.ts'
 
+type ResourceResult = Extract<Landed, { ok: true }> | Extract<Settled, { ok: false }>
+
+export type ResourceKind = 'acquire' | 'update' | 'release'
 export interface ResourceCall {
+  readonly id: number
   start: () => void
   skip: () => void
   takeOver: () => void
@@ -14,50 +20,81 @@ export interface ResourceCall {
 // The simulator can inject an adapter throw at entry and observe whether a
 // queued job was skipped. Neither the receipt nor the handle escapes here.
 export interface Simulation {
-  begin?: (kind: 'acquire' | 'release') => Error | undefined
-  ended?: (kind: 'acquire' | 'release', success: boolean) => void
+  begin?: (kind: ResourceKind) => Error | undefined
+  ended?: (kind: ResourceKind, success: boolean) => void
 }
 const simulations = new WeakMap<() => unknown, Simulation>()
 export function simulateResource(job: () => unknown): Simulation | undefined {
   return simulations.get(job)
 }
 
+// A scheduler may retain both callbacks indefinitely. Give them a separate
+// scope so disarming them releases the entire operation, including its host.
+function scheduled(invoke: (() => unknown) | undefined, accept: ((packet: Landed) => void) | undefined) {
+  const job = () => invoke?.()
+  const landed = (packet: Landed) => accept?.(packet)
+  const detach = () => {
+    invoke = undefined
+    accept = undefined
+  }
+  return { job, landed, detach }
+}
+
 export function resourceCall(
-  kind: 'acquire' | 'release',
-  id: number,
+  kind: ResourceKind,
+  invocation: Invocation,
   dispatch: Calls | undefined,
   simulation: Simulation,
   adapter: (() => unknown) | undefined,
   closed: () => boolean,
   abort: () => void,
-  finish: ((actual: Landed, confirmed: () => boolean) => void) | undefined,
+  capture: (result: Extract<Landed, { ok: false }>, unobserved: boolean) => Extract<Settled, { ok: false }>,
+  finish: ((actual: ResourceResult, confirmed: () => boolean, skipped: boolean) => void) | undefined,
   fault: (error: unknown, threw: boolean) => void,
+  endReports?: () => void,
 ): ResourceCall {
   const receipt = Symbol()
+  const { hold, id } = invocation
   let started = false
-  let actual: Landed | undefined
+  let actual: ResourceResult | undefined
+  let unobserved = false
   let takeover = false
   let ended = false
   let broken = false
   let direct = false
+  let detach: (() => void) | undefined
 
   function complete(confirm?: () => boolean) {
     if (ended || !actual || (!confirm && !takeover)) return
     ended = true
-    // A scheduler can retain either callback long after the operation.
+    detach?.()
     const value = actual
     const done = finish!
     actual = undefined
     adapter = undefined
     finish = undefined
     simulation.ended?.(kind, value.ok)
-    done(value, confirm ?? (() => direct || (!broken && started)))
+    done(value, confirm ?? (() => direct || !broken), !started)
   }
 
   function settle(result: Landed) {
-    actual = result
+    // Formatting a failure can reenter through its getters. End reports first
+    // and keep the normalized failure private until its receipt is acknowledged.
+    invocation.end()
+    endReports?.()
+    actual = result.ok ? result : invocation.immediate(() => capture(result, unobserved))
     complete()
     return receipt
+  }
+
+  // Only an explicit rejection (or a throw by the adapter itself) establishes
+  // failure. An observer can throw before it attaches to a still-running call,
+  // including a bound or foreign promise. Never infer settlement from its identity.
+  function unreadable(cause: unknown) {
+    if (kind === 'release') return cause
+    unobserved = true
+    const risk = kind === 'update' ? ', handle may still be in use and cannot be released' : ''
+    return unobservedHold(`unreadable ${kind} result for hold ${hold}${risk}`, cause)
   }
 
   const enter = outsideHandler(() => {
@@ -69,23 +106,27 @@ export function resourceCall(
       if (injected) throw injected
       const read = inspectThenable(invoke())
       if (read.kind === 'value') return settle({ ok: true, value: read.value })
-      if (read.kind === 'threw') return settle({ ok: false, error: read.error })
+      if (read.kind === 'threw') return settle({ ok: false, error: unreadable(read.error) })
       // Only the receipt travels through promise resolution. Install both
       // observers now, even if the port throws as soon as the job returns.
       return new Promise<symbol>((resolve) => {
         const success = outsideHandler((value: unknown) => resolve(settle({ ok: true, value })))
         const failure = outsideHandler((error: unknown) => resolve(settle({ ok: false, error })))
+        // Attach the intrinsic immediately. Custom thenables run in a separate
+        // promise job. Both paths use the same uncertainty rule.
         if (read.fn === Promise.prototype.then) {
           try {
             Reflect.apply(read.fn, read.target, [success, failure])
           } catch (error) {
-            failure(error)
+            failure(unreadable(error))
           }
         } else {
+          // A resolver can be called from a different task. Both the next
+          // getter (now) and the then method (later) belong to this call.
           const later = (run: () => void) => {
-            void Promise.resolve().then(run)
+            void Promise.resolve().then(() => invocation.run(run))
           }
-          later(() => adopt(read.target, read.fn, success, failure, undefined, later))
+          later(() => adopt(read.target, read.fn, success, failure, undefined, later, unreadable, invocation))
         }
       })
     } catch (error) {
@@ -95,13 +136,15 @@ export function resourceCall(
 
   const job = outsideHandler(() => {
     if (started || ended || takeover || closed()) return
-    return enter()
+    // Include adoption of a custom thenable. The token expires at actual
+    // settlement, even if the scheduler still holds the acknowledgement.
+    return invocation.run(enter)
   })
 
   function skip() {
-    if (kind !== 'acquire' || started || ended) return
+    if (kind === 'release' || started || ended) return
     takeover = true
-    settle({ ok: false, error: 'acquire skipped' })
+    settle({ ok: false, error: kind + ' skipped' })
   }
 
   function takeOver() {
@@ -110,7 +153,7 @@ export function resourceCall(
     if (started) complete()
     else if (kind === 'release') {
       direct = true
-      enter()
+      invocation.run(enter)
     } else skip()
   }
 
@@ -120,7 +163,7 @@ export function resourceCall(
     // Revoke the scheduler's entry before calling a single listener.
     if (!ended) {
       takeover = true
-      if (kind === 'acquire' && started) abort()
+      if (kind !== 'release' && started) invocation.immediate(abort)
       takeOver()
     }
     fault(error, threw)
@@ -134,7 +177,7 @@ export function resourceCall(
     complete(() => {
       const result = landingOf({ parent: packet })
       if (result.ok && result.value === receipt) return true
-      if (kind === 'acquire') abort()
+      if (kind !== 'release') invocation.immediate(abort)
       fail(result.ok ? new Error('invalid receipt') : result.error, false)
       return false
     })
@@ -143,9 +186,15 @@ export function resourceCall(
   const start = outsideHandler(() => {
     if (closed()) return takeOver()
     if (dispatch) {
-      simulations.set(job, simulation)
+      const callbacks = scheduled(job, landed)
+      const task = outsideHandler(callbacks.job)
+      detach = () => {
+        simulations.delete(task)
+        callbacks.detach()
+      }
+      simulations.set(task, simulation)
       try {
-        dispatch(kind, id, job, landed)
+        dispatch(kind, hold, task, outsideHandler(callbacks.landed))
       } catch (error) {
         fail(error, true)
       }
@@ -155,5 +204,5 @@ export function resourceCall(
     }
   })
 
-  return { start, skip, takeOver }
+  return { id, start, skip, takeOver }
 }

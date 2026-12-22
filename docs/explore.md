@@ -44,7 +44,8 @@ Each ordering receives a fresh `Run<N>` built from a fresh `sim(schedule)` and a
 | `traces` | Every trace line emitted in this ordering |
 | `sendRejections` | Every error that rejected `system.send(...)` (e.g. `CommitFailed` under store faults) |
 | `works` | Read-only view of launched work (`ran`, `ended`) from `sim/` |
-| `holds` | Read-only view of acquires and releases (`acquired`, `released`, `owed`) from `sim/` |
+| `holds` | One record per generation (`acquired`, `released`, `owed`) from `sim/` |
+| `holdCalls` | Individual acquires, updates and releases in issue order (`hold`, `kind`, `ran`, `ended`). A skipped operation ends without running. |
 | `closedWhy` | Function `() => string \| undefined` returning the reason passed to `onClose`, or `undefined` while open |
 
 `system.send(...)` records any rejection into `sendRejections` via a side branch while still returning the original
@@ -59,8 +60,11 @@ All runners accept `RunOptions`:
 - **Simulated port options** (forwarded to `sim/`): `watermark`, `syncsLater`, `loses`, `lateTimers`, and `faults`
   (Row 2's `Faults`: store `aborted`, `unknown`, `throw-before`, `throw-after`, `throw-committed`, `throw-durable`,
   `throw-watch`; watch `duplicate`, `out-of-order`, `both`; clock `cancel-throws`, `duplicate-expiry`; calls
-  `work-throws`, `work-rejects`, `acquire-throws`, `release-throws`). Every enabled fault runs on its own schedule
-  lane, so the application is explored under failed commits and port faults with replayable `choices`. When startup
+  `work-throws`, `work-rejects`, `acquire-throws`, `update-throws`, `release-throws`). Each resource operation also
+  accepts `-early-receipt` and `-invalid-receipt` to exercise scheduler faults. For example, `update-throws`
+  fails the adapter with a valid receipt, `update-early-receipt` lands before invocation and
+  `update-invalid-receipt` sends the wrong receipt after settlement. Each fault has a schedule lane so
+  `choices` can replay the ordering. When startup
   store faults (`throw-watch` or `throw-durable`) are enabled, system boot runs on a `boot` lane so the schedule
   explores both startup failure and clean boot.
 - **Durability timing.** A prompt store response runs on its own lane and can race application timers. The model
@@ -83,21 +87,22 @@ Runner-specific options:
 
 ## 3. What a fake may and may not do
 
-In `explore`, work, acquires, releases, timers and external peers land when the schedule chooses — never on wall-clock
-time or real I/O.
+In `explore`, the schedule chooses when work, acquisitions, updates, releases, timers and external peers land.
+Simulations use neither wall-clock time nor real I/O.
 
 **Allowed in fakes:**
 
-1. **Return a plain value or throw synchronously.** `sim/` already places the start and landing of every `work`,
-   `acquire` and `release` on its own lane, so synchronous fakes already interleave with other lanes, timers and store
-   commits.
+1. **Return a plain value or throw synchronously.** Each work item has its own lane. An acquire, all updates
+   on that generation and its release share one hold lane. Even a synchronous fake has separate tasks for
+   invocation and landing, so timers and store commits can interleave with each.
 2. **Return a settled promise** (`Promise.resolve(value)` or `Promise.reject(error)`).
 3. **Wait on the schedule:** `schedule.work(label, value)`, `schedule.breaks(label, error)`, `schedule.later(lane, fn)`
    or `schedule.clock.sleep(ms, { signal })`.
 4. **External peer ports (`system.attach(fakePort)` or `system.peer(name, fn)`):** answer asks through
    `schedule.later(lane, ...)` or `schedule.work(...)`, honouring the returned `gone` cancel callback.
-5. **Hold `acquire` reporting events asynchronously:** schedule `report(event)` through `schedule.later(lane, ...)` or
-   `schedule.clock.after(...)`, stopping when `signal.aborted` is set or `release` runs.
+5. **Report events from a hold.** Schedule `report(event)` through `schedule.later(lane, ...)` or
+   `schedule.clock.after(...)`. An acquire can report until `retiring.aborted`. An update can report only
+   during that call, until its own `signal.aborted` or settlement.
 
 **Not allowed in fakes (and what happens):**
 
@@ -105,7 +110,7 @@ time or real I/O.
 - Because `@apackdev/orderings` does not own wall-clock timers or OS I/O, the schedule drains all ready lanes and
   reaches rest before the real timer or I/O completes.
 - At rest, before running the test's post-condition, `explore` inspects `sim/`'s `works` and `holds`. If any launched
-  work ran without ending (`ran && !ended`) or any hold still has an acquire or release owed (`owed`), `explore` fails
+  work ran without ending (`ran && !ended`) or any hold still has an operation owed (`owed`), `explore` fails
   the ordering loudly with an error naming the pending work or hold and explaining that fakes must return a value, a
   settled promise, or wait on `schedule`.
 

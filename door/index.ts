@@ -8,6 +8,7 @@ import {
   type AnyEvent,
   answered as answeredPlain,
   builderTable,
+  type Cancellation,
   define,
   detached,
   type Def,
@@ -35,6 +36,7 @@ import {
   type StartGiven,
   type Asking,
   type Circling,
+  type HoldGiven,
   type KeyOf,
   type KeysField,
   type Nameable,
@@ -1288,34 +1290,86 @@ type Step<R, H extends string, E extends AnyEvent, I extends AnyEvent> = (
   scope: Scope<R, H, E, I>,
 ) => Next<R, H> | void
 
+interface HoldScope<E extends AnyEvent, I extends AnyEvent> {
+  readonly signal: Dropped
+  /** Use the update's own report after await to preserve its cause on every platform. */
+  readonly report: (event: Read<E | I>) => void
+}
+
+interface AcquireScope<E extends AnyEvent, I extends AnyEvent> extends HoldScope<E, I> {
+  /** Aborted when this instance retires, even if acquisition finished long ago. */
+  readonly retiring: Dropped extends Cancellation ? Dropped : Cancellation
+}
+
 interface HoldOptions<R, H extends string, E extends AnyEvent, I extends AnyEvent, In, Held> {
   /** Work, given also a way for what it holds to report an event to its state. */
-  readonly acquire: (
-    this: void,
-    input: In,
-    scope: { readonly signal: Dropped; readonly report: (event: Read<E | I>) => void },
-  ) => Held | PromiseLike<Held>
-  readonly release: (this: void, held: NoInfer<Held>) => unknown
+  readonly acquire: (this: void, input: In, scope: AcquireScope<E, I>) => Held | PromiseLike<Held>
+  readonly release: (this: void, held: Awaited<Held>) => unknown
   readonly acquired?: Step<R, H, E, I>
   readonly failed?: (this: void, failure: WorkFailure, scope: Scope<R, H, E, I>) => Next<R, H> | void
 }
 
-/** Short hold: acquires with the state's data and `{ signal, report }`, returning a cleanup (or nothing) run on release. */
+/**
+ * A short hold gets the state's data and `{ signal, report }`. Its signal aborts on retirement,
+ * even when the returned cleanup must wait for an earlier update to finish.
+ */
 type ShortHold<R, H extends string, E extends AnyEvent, I extends AnyEvent> = (
   this: void,
   data: Read<DataAt<R, H>>,
-  scope: { readonly signal: Dropped; readonly report: (event: Read<E | I>) => void },
+  scope: HoldScope<E, I>,
 ) => ((this: void) => unknown) | void | PromiseLike<((this: void) => unknown) | void>
+
+// TypeScript lets a callback returning anything satisfy () => void. Include undefined explicitly
+// for void inputs so a selector returning a promise is checked even when acquire ignores its input.
+type HoldInput<T> = Settled<T> | (void extends T ? undefined : never)
+
+// Infer the whole return type, including unions, before checking that the selector is synchronous.
+// Check the function separately so even an explicit `any` input cannot absorb the check.
+type HoldSelector<Data, In> = ((this: void, data: Data) => In) & ((this: void, data: Data) => NoInfer<HoldInput<In>>)
+
+type HoldFields<R, H extends string> = readonly (keyof DataAt<R, H> & string)[] | undefined
+
+type SelectedHold<
+  R,
+  H extends string,
+  E extends AnyEvent,
+  I extends AnyEvent,
+  In,
+  Held,
+  From extends HoldFields<R, H>,
+> = {
+  /** Select again on changes to these fields. An empty list selects once on entry. */
+  readonly from?: From
+  /** A part of a step: what it makes of the data is what acquiring is given. */
+  readonly args: HoldSelector<HoldGiven<DataAt<R, H>, From>, In>
+  /** Reconfigure in place. Without this, changed arguments replace the resource. */
+  readonly update?: (this: void, held: Awaited<Held>, input: NoInfer<In>, scope: HoldScope<E, I>) => unknown
+} & ([From] extends [readonly [string, ...string[]] | readonly [...string[], string]]
+  ? { readonly from: From }
+  : { readonly update?: undefined })
 
 type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = {
   <Held = unknown>(
-    hold: ShortHold<R, H, E, I> | (HoldOptions<R, H, E, I, undefined, Held> & { readonly args?: undefined }),
+    hold:
+      | ShortHold<R, H, E, I>
+      | (HoldOptions<R, H, E, I, undefined, Held> & {
+          readonly from?: readonly [] | undefined
+          readonly args?: undefined
+          readonly update?: undefined
+        }),
   ): Built<'hold'>
-  <In = undefined, Held = unknown>(
-    hold: HoldOptions<R, H, E, I, In, Held> & {
-      /** A part of a step: what it makes of the data is what acquiring is given. */
-      readonly args: (this: void, data: Read<DataAt<R, H>>) => Settled<In>
-    },
+  // Keep an earlier acquire annotation as a source of inference and allow an
+  // undefined selection when acquire comes first.
+  <In = undefined, Held = unknown, const From extends HoldFields<R, H> = undefined>(
+    hold: HoldOptions<R, H, E, I, In, Held> & SelectedHold<R, H, E, I, In, Held, From>,
+  ): Built<'hold'>
+  // TypeScript can check a named update before an inline selector. Try again
+  // with args as the sole source of In. The temporary never fits any parameter
+  // until inference finishes. Check the callback as a whole so all its overloads
+  // participate, and a wide acquire parameter cannot widen the selected value.
+  <In = never, Held = unknown, const From extends HoldFields<R, H> = undefined>(
+    hold: HoldOptions<R, H, E, I, NoInfer<In>, Held> &
+      SelectedHold<R, H, E, I, In, Held, From> & { readonly update: unknown },
   ): Built<'hold'>
 }
 

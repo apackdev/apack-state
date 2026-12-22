@@ -102,7 +102,7 @@ export interface Node {
   readonly starts: Table<Found>
   readonly loads: Table<Found>
   /** What on the way down to it is asked from each field. Chained, each entry holding those above it. */
-  readonly reads: Table<readonly Found[]>
+  readonly reads: Table<readonly (Found & { readonly hold?: true })[]>
   /** For the root of a definition, what a reader is shown of what it has in flight. */
   readonly flight: Flight | undefined
 }
@@ -197,6 +197,13 @@ const uncallable = (def: Def, where: string): string | undefined => {
       return `${where} holds ${name} with no acquire or no release`
     if (!maybe(hold['args']) || !maybe(hold['acquired']) || !maybe(hold['failed']))
       return `${where} holds ${name} with an args, acquired or failed that is not a function`
+    if (!maybe(hold['update'])) return `${where} holds ${name} with an update that is not a function`
+    const from = hold['from']
+    if (from !== undefined && !(Array.isArray(from) && from.every((field) => typeof field === 'string')))
+      return `${where} holds ${name} from what is not a list of fields`
+    if (from?.length) {
+      if (!fn(hold['args'])) return `${where} holds ${name} from fields but with no args`
+    } else if (hold['update'] !== undefined) return `${where} holds ${name} with an update but no fields in from`
   }
   for (const [name, answerer] of entriesOf(def, 'answers')) {
     if (fn(answerer)) continue
@@ -317,6 +324,13 @@ const build = (
     set(declares, field, depth)
   }
 
+  const holds = Object.entries(decl(def, 'holds') ?? {})
+  for (const [name, hold] of holds) {
+    for (const field of hold.from ?? []) {
+      if (!(field in declares))
+        return `${where} holds ${name} from the field ${field}, which neither it nor a state above it declares`
+    }
+  }
   const declared: Declaration[] = []
   for (const kind of DECLARED) {
     for (const [name, one] of entriesOf(def, kind)) {
@@ -413,11 +427,24 @@ const build = (
   const starts = chained(above?.starts)
   const loads = chained(above?.loads)
   const reads = chained(above?.reads)
+  // Collect local readers before extending the inherited lists. Copying the prefix at
+  // each append would make a group of n declarations watching the same field quadratic.
+  type Reader = Found & { readonly hold?: true }
+  const local = new Map<string, Reader[]>()
+  const indexReader = (field: string, reader: Reader): void => {
+    const list = local.get(field)
+    if (list) list.push(reader)
+    else local.set(field, [...(reads[field] ?? []), reader])
+  }
+  for (const [index, [, hold]] of holds.entries()) {
+    for (const field of new Set(hold.from)) indexReader(field, { depth, index, hold: true })
+  }
   for (const [index, one] of declared.entries()) {
     if (one.kind === 'starts') set(starts, one.name, { depth, index })
     if (one.kind === 'loads') set(loads, one.name, { depth, index })
-    for (const field of new Set(one.from)) set(reads, field, [...(reads[field] ?? []), { depth, index }])
+    for (const field of new Set(one.from)) indexReader(field, { depth, index })
   }
+  for (const [field, list] of local) set(reads, field, Object.freeze(list))
 
   const states: Record<string, Node> | undefined = inner === undefined ? undefined : chained<Node>(undefined)
   const node: Node = {
@@ -434,7 +461,7 @@ const build = (
     asks: Object.freeze(asks),
     arms: Object.freeze(arms),
     calls: Object.freeze(calls),
-    holds: Object.entries(decl(def, 'holds') ?? {}),
+    holds,
     write: decl(def, 'write'),
     run: decl(def, 'run'),
     setup: decl(def, 'setup'),

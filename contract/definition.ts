@@ -68,7 +68,7 @@ export function declarationsOf(root: Def): Def {
   const entries = tables(flat)
   const from = (held: unknown, field: string) => (field === 'from' ? list(held) : held)
   const starts = tables(tables((held, field) => (field === 'state' ? state(held) : from(held, field))))
-  const follows = tables(tables(from))
+  const withFrom = tables(tables(from))
   const loads = tables(tables((held, field) => (field === 'every' ? flat(held) : from(held, field))))
   const result = state(root)
   // Map iteration includes states discovered along the way. Queue each
@@ -81,7 +81,7 @@ export function declarationsOf(root: Def): Def {
       else if (key === 'data' || key === 'on' || key === 'internal' || key === 'write' || key === 'run')
         out[key] = flat(value)
       else if (key === 'starts') out[key] = starts(value)
-      else if (key === 'follows') out[key] = follows(value)
+      else if (key === 'follows' || key === 'holds') out[key] = withFrom(value)
       else if (key === 'loads') out[key] = loads(value)
       else if (entryTables.includes(key)) out[key] = entries(value)
       else out[key] = value

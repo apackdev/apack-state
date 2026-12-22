@@ -8,7 +8,7 @@ export interface StateEntryOptions {
   readonly steps: Readonly<Record<string, number>>
   /** Options that are functions of the state's data, called as the kernel asks for what they say. */
   readonly ofData: readonly string[]
-  /** Options that run outside any step: work, and what acquires and releases what is held. */
+  /** Options that run outside any step, including work and the lifecycle of a held resource. */
   readonly outside: readonly string[]
   /** Options that are values. */
   readonly values: readonly string[]
@@ -86,7 +86,12 @@ export const STATE_KEYS = {
   holds: {
     holds: 'entries',
     built: true,
-    options: { steps: { acquired: 0, failed: 1 }, ofData: ['args'], outside: ['acquire', 'release'], values: [] },
+    options: {
+      steps: { acquired: 0, failed: 1 },
+      ofData: ['args'],
+      outside: ['acquire', 'update', 'release'],
+      values: ['from'],
+    },
   },
   write: { holds: 'entry', built: true, options: OWN_WORK },
   run: { holds: 'entry', built: true, options: OWN_WORK },

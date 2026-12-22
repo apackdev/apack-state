@@ -24,11 +24,14 @@ import {
 import {
   adopt,
   inspectThenable,
+  unobservedHold,
+  wrapAcquire,
   type Then,
   type InvokeWork,
   type WorkReturn,
   type WorkValue,
 } from '../contract/work.ts'
+import { revocableReport } from '../contract/ports.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
@@ -534,11 +537,12 @@ type ListenableSignal = Signal & {
 }
 
 /**
- * A short hold's own signal, linked to the host's acquire signal so leaving while acquiring aborts immediately, and
- * kept alive until `abort()` runs on release, close, or acquire failure — aborting once and never twice.
+ * A short hold spans the whole generation. Retirement can unblock an earlier update that must settle before
+ * the host can schedule this hold's cleanup. The local signal also aborts on setup failure and direct release.
  */
 const holdSignal = (
   hostSignal: ListenableSignal | undefined,
+  revoke: () => void,
 ): { readonly signal: Signal; readonly abort: () => void } => {
   const Controller = (globalThis as { readonly AbortController?: new () => { signal: Signal; abort: () => void } })
     .AbortController
@@ -558,19 +562,13 @@ const holdSignal = (
   const abort = (): void => {
     if (aborted) return
     aborted = true
+    revoke()
     const detach = unlisten
     unlisten = undefined
     detach?.()
     rawAbort()
   }
-  if (hostSignal !== undefined) {
-    if (hostSignal.aborted) {
-      abort()
-    } else if (typeof hostSignal.addEventListener === 'function') {
-      hostSignal.addEventListener('abort', abort)
-      unlisten = () => hostSignal.removeEventListener?.('abort', abort)
-    }
-  }
+  if (hostSignal !== undefined) unlisten = onAbort(hostSignal, abort)
   return { signal, abort }
 }
 
@@ -582,14 +580,16 @@ interface ShortHeld {
 /**
  * A short hold written as a function, turned into the contract `Hold` it is: `args` hands the state's data, `acquire`
  * runs the function with `(data, { signal, report })` on a signal that lives until the hold is let go and checks that
- * it gives a cleanup function or nothing, and `release` aborts that signal once before calling the returned cleanup
+ * it gives a cleanup function or nothing, and `release` ensures the signal has aborted before calling the cleanup
  * and returning its result so the host waits on an asynchronous cleanup.
  */
 const shortHold = (acquire: Fn): Table => ({
   args: (data: Data) => data,
-  acquire: (input: unknown, scope: unknown): unknown => {
-    const hostScope = scope as { readonly signal?: ListenableSignal; readonly report: unknown }
-    const own = holdSignal(hostScope.signal)
+  acquire: wrapAcquire((input, hostScope, call) => {
+    // Setup can fail before the host learns of it. Detach before notifying listeners.
+    const { report, revoke } = revocableReport((event) => hostScope.report?.(event))
+    const own = holdSignal(hostScope.retiring ?? hostScope.signal, revoke)
+    const unreadable = (cause: unknown) => unobservedHold('unreadable short hold result', cause)
     const check = (value: unknown): ShortHeld => {
       if (value === undefined) return { abort: own.abort, cleanup: undefined }
       if (typeof value !== 'function') {
@@ -599,7 +599,7 @@ const shortHold = (acquire: Fn): Table => ({
     }
     let gave: unknown
     try {
-      gave = acquire(input, { signal: own.signal, report: hostScope.report })
+      gave = acquire(input, { signal: own.signal, report })
     } catch (error) {
       own.abort()
       throw error
@@ -607,7 +607,7 @@ const shortHold = (acquire: Fn): Table => ({
     const inspected = inspectThenable(gave)
     if (inspected.kind === 'threw') {
       own.abort()
-      throw inspected.error
+      throw unreadable(inspected.error)
     }
     if (inspected.kind === 'value') {
       try {
@@ -618,24 +618,37 @@ const shortHold = (acquire: Fn): Table => ({
       }
     }
     const box = deferredBox<ShortHeld>()
+    // The adapter can settle synchronously, before the host can observe the
+    // box. Include abort listeners, then expire the cause before publishing.
+    const fail = (error: unknown) => {
+      try {
+        own.abort()
+      } finally {
+        call?.end()
+      }
+      box.reject(error)
+    }
     adopt(
       inspected.target,
       inspected.fn,
       (value) => {
+        let held: ShortHeld
         try {
-          box.resolve(check(value))
+          held = check(value)
         } catch (error) {
-          own.abort()
-          box.reject(error)
+          return fail(error)
         }
+        call?.end()
+        box.checked(held)
       },
-      (error) => {
-        own.abort()
-        box.reject(error)
-      },
+      fail,
+      undefined,
+      undefined,
+      unreadable,
+      call,
     )
     return box.thenable
-  },
+  }),
   release: (held: unknown) => {
     const { abort, cleanup } = held as ShortHeld
     abort()

@@ -514,3 +514,32 @@ test('both orders of expiry and acquisition settlement leave exactly one cleanup
     equal(m.calls('account'), ['acquire', 'release'])
   }
 })
+
+test('invalid revisions do not reset the last valid failed target', () => {
+  for (const phase of ['acquire', 'update']) {
+    const m = world()
+    const s = phase === 'acquire' ? m.enter() : m.start()
+    if (phase === 'update') m.edit(s, 'B')
+    m.finish(s, phase, 'failure')
+    if (phase === 'update') m.finish(s, 'release')
+    m.edit(s, 'invalid')
+    m.edit(s, phase === 'acquire' ? 'A' : 'B')
+    equal(job(s), undefined)
+    m.edit(s, phase === 'acquire' ? 'B' : 'A')
+    equal(job(s).kind, 'acquire')
+  }
+})
+
+test('invalid selection retires even an in-place acquisition and returns a late handle', () => {
+  const m = world()
+  const s = m.enter(true)
+  const n = id(s)
+  m.invoke(s, n)
+  m.edit(s, 'invalid')
+  equal(s.visible.retiring, true)
+  m.settle(s, n)
+  m.acknowledge(s, n)
+  m.publish()
+  m.finish(s, 'release')
+  equal(job(s), undefined)
+})

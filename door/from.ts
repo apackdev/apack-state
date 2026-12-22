@@ -111,6 +111,29 @@ type Shared<From, Named> = Named extends string ? ([Lacks<From, Named>] extends 
  */
 type SurelyFrom<From> = Shared<From, Listed<From>>
 
+/** Keep the required positions on either side of a rest, which may itself be empty. */
+type WithoutRest<T, Fixed extends unknown[] = []> = T extends readonly [infer First, ...infer Rest]
+  ? WithoutRest<Rest, [...Fixed, First]>
+  : T extends readonly [...infer Rest, infer Last]
+    ? WithoutRest<Rest, [...Fixed, Last]>
+    : Fixed
+
+/** Only changing holds narrow the selector. A wide array still counts, with no guaranteed positions. */
+type ChangingLists<T> = T extends readonly [] | undefined
+  ? never
+  : T extends readonly unknown[]
+    ? number extends T['length']
+      ? WithoutRest<T>
+      : T
+    : never
+
+/** An entry-only hold reads the whole state. A changing hold can rely only on fields in every nonempty list. */
+export type HoldGiven<D, From> = 0 extends 1 & From
+  ? Named<D, never>
+  : [From] extends [readonly [] | undefined]
+    ? Read<D>
+    : Named<D, SurelyFrom<ChangingLists<From>> & string>
+
 /**
  * The fields a declaration is surely asked from, as its types say: what `from` names for certain. A declaration for
  * each key, `Many` naming the field it is declared for, has none here: a change that sets a field it is asked from may

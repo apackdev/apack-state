@@ -293,6 +293,13 @@ export const badTable = state<{ states: { a: {} } }>()({
     t: load({ work: async () => 1 }),
   }),
   states: { a: {} },
+})
+export const badHold = state<{ data: { path: string } }>()({
+  data: { path: '' },
+  holds: (hold) => ({
+    // @ts-expect-error a dependency must name a field of this state
+    watch: hold({ from: ['unknown'], args: () => 1, acquire: () => 1, release: () => {} }),
+  }),
 })`)
       deepStrictEqual(gs, [])
     },

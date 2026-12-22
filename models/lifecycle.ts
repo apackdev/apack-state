@@ -27,7 +27,7 @@ interface Decision {
   generation: number
   applied?: Args
   retiring: boolean
-  failed: boolean
+  failed?: Target
   blocked: boolean
 }
 interface Host {
@@ -169,7 +169,7 @@ export function lifecycle(record: (o: Observation) => void = () => {}) {
       const job = op.job
       if (job.kind === 'release') return
       const obsolete = !valid || job.target !== v.target
-      if (obsolete && job.kind === 'acquire' && !s.updates && op.started) v.retiring = true
+      if (obsolete && job.kind === 'acquire' && (!s.updates || !valid) && op.started) v.retiring = true
       if (op.terminal || op.cancelled || !obsolete) return
       if (!op.started) {
         account(s, op, 'skip')
@@ -209,7 +209,7 @@ export function lifecycle(record: (o: Observation) => void = () => {}) {
       if (outcome !== 'success') {
         v.generation = 0
         v.retiring = false
-        if (outcome !== 'skip' && current) v.failed = true
+        if (outcome !== 'skip' && current) v.failed = target
       } else {
         check(target.args !== 'invalid', 'an invalid target was acquired')
         v.applied = target.args
@@ -220,7 +220,7 @@ export function lifecycle(record: (o: Observation) => void = () => {}) {
         check(target.args !== 'invalid', 'an invalid target was applied')
         v.applied = target.args
       } else if (current) {
-        v.failed = true
+        v.failed = target
         if (op.started) v.retiring = true
       }
     }
@@ -307,7 +307,7 @@ export function lifecycle(record: (o: Observation) => void = () => {}) {
       id: ++next,
       updates,
       selected: target,
-      visible: { target, entered: false, generation: 0, retiring: false, failed: false, blocked: false },
+      visible: { target, entered: false, generation: 0, retiring: false, blocked: false },
       host: { ready: false, abandoned: false },
     }
     slots.add(s)
@@ -327,7 +327,8 @@ export function lifecycle(record: (o: Observation) => void = () => {}) {
     gate.push(() => {
       if (!s.visible.entered || s.host.abandoned) return
       s.visible.target = target
-      s.visible.failed = false
+      // Invalid selectors invalidate a request without choosing a different one.
+      if (args !== 'invalid' && args !== s.visible.failed?.args) delete s.visible.failed
       reconcile(s)
     })
   }

@@ -13,7 +13,7 @@ import { define, type Def } from '../../contract/index.ts'
 import { composeGraphs, type StateGraph } from '../../graph/index.ts'
 import { analyseGraphs } from './analyser.mts'
 import { run } from './cases.mts'
-import { door, drive, PRELUDE, graphsIn, messages, tsconfig, typeErrorsIn } from './graph-helpers.mts'
+import { door, drive, PRELUDE, graphsIn, strictGraphsIn, messages, tsconfig, typeErrorsIn } from './graph-helpers.mts'
 
 /** The graphs of a source that compiles: each form is read as the door types it. */
 const compiled = (source: string, beside?: Record<string, string>): readonly StateGraph[] => {
@@ -187,6 +187,336 @@ export const g = state<S, { type: 'EDIT' } | { type: 'BUMP' }>()({
       deepStrictEqual(g!.stays, ['BUMP', 'entered in last'])
       deepStrictEqual(messages(g!), ['dead is never entered'])
       strictEqual(g!.text.includes('  next\n    entered → last\n'), true, g!.text)
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'a changing hold names its dependencies and reports to its own state from acquire and update',
+    () => {
+      const [g] = compiled(`
+type S = { data: { files: string[]; revision: number }; states: { watching: {}; changed: {} } }
+export const g = state<S, never, {}, { type: 'READY' } | { type: 'CHANGED' }>()({
+  data: { files: [], revision: 0 },
+  initial: 'watching',
+  internal: { READY: () => undefined, CHANGED: () => ({ at: 'changed' }) },
+  states: {
+    watching: {
+      holds: (hold) => ({
+        watch: hold({
+          from: ['files', 'revision'],
+          args: (data) => ({ ...data }),
+          acquire: (input, scope) => { scope.report({ type: 'READY' }); return input.files.length },
+          update: (_held, _input, { report: changed }) => changed({ type: 'CHANGED' }),
+          release: () => {},
+        }),
+        quiet: hold({ from: [], acquire: () => 0, release: () => {} }),
+      }),
+    },
+    changed: {},
+  },
+})`)
+      strictEqual(g!.complete, true)
+      strictEqual(g!.text.includes('    holds watch: from files, revision\n    holds quiet\n'), true, g!.text)
+      deepStrictEqual(g!.selfEvents, ['READY', 'CHANGED'])
+      deepStrictEqual(g!.reportedEvents ?? [], [])
+      deepStrictEqual(g!.moves, [{ from: 'anywhere', on: 'CHANGED', to: ['changed'] }])
+      deepStrictEqual(messages(g!), [])
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'hold reports follow const aliases and literal keys, excluding methods on the held value',
+    () => {
+      const [g] = compiled(`
+type S = { data: { revision: number } }
+type Event = { type: 'READY' } | { type: 'CHANGED' } | { type: 'SYNCED' } | { type: 'COPIED' }
+type Reporter = { report(event: Event): void }
+export const watch = state<S, Event>()({
+  data: { revision: 0 },
+  holds: (hold) => ({
+    watcher: hold({
+      from: ['revision'],
+      args: (data) => data.revision,
+      acquire: (input, scope) => {
+        const notify = scope.report
+        notify({ type: 'READY' })
+        const copy = { ...scope }
+        copy.report({ type: 'COPIED' })
+        return { signal: input, report(_event: { type: 'LOCAL' }) {} }
+      },
+      update(this: void, held, _input, scope: Reporter) {
+        scope['report']({ type: 'CHANGED' })
+        const alias = scope
+        const send = alias['report']
+        const notify = send
+        notify({ type: 'SYNCED' })
+        held.report({ type: 'LOCAL' })
+        const other = { ...held, ask() {} }
+        other.report({ type: 'LOCAL' })
+        let local: typeof held.report
+        local = held.report
+        const copied = { send: held.report }
+        copied.send({ type: 'LOCAL' })
+        local({ type: 'LOCAL' })
+      },
+      release: () => {},
+    }),
+  }),
+  on: { READY: () => undefined, CHANGED: () => undefined, SYNCED: () => undefined, COPIED: () => undefined },
+})`)
+      strictEqual(g!.complete, true)
+      deepStrictEqual(g!.selfEvents, ['READY', 'COPIED', 'CHANGED', 'SYNCED'])
+      deepStrictEqual(g!.reportedEvents ?? [], [])
+      deepStrictEqual(composeGraphs([g!], { unused: true }).findings, [])
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'structurally typed hold scopes retain reports through spreads, rest bindings and assertions',
+    () => {
+      const [g] = compiled(`
+type Event = { type: 'SPREAD' } | { type: 'REST' } | { type: 'NARROWED' } | { type: 'ALIAS' } | { type: 'LOCAL' }
+type Reporter = { signal: { readonly aborted: boolean }; report(event: Event): void }
+export const watch = state<{ data: { n: number } }, Event>()({
+  data: { n: 1 },
+  holds: (hold) => ({
+    watcher: hold({
+      from: ['n'],
+      args: (data) => data.n,
+      acquire: (_n, scope: Reporter) => {
+        const copy = { ...scope, label: 'watcher' }
+        copy.report({ type: 'SPREAD' })
+        const { label, ...rest } = copy
+        rest.report({ type: 'REST' })
+        return { ...scope, report(_event: Event) {} }
+      },
+      update: (held, _n, scope) => {
+        const narrowed = scope as Reporter
+        narrowed.report({ type: 'NARROWED' })
+        const { ...copy } = narrowed
+        const send = copy['report']
+        const { report: notify } = Object.freeze({ report: send as Reporter['report'] })
+        notify({ type: 'ALIAS' })
+        const unrelated: Reporter = held
+        unrelated.report({ type: 'LOCAL' })
+        const override = { ...scope, report(_event: { type: 'LOCAL' }) {} }
+        override.report({ type: 'LOCAL' })
+      },
+      release: () => {},
+    }),
+  }),
+  on: { SPREAD() {}, REST() {}, NARROWED() {}, ALIAS() {} },
+})`)
+      strictEqual(g!.complete, true)
+      deepStrictEqual(g!.selfEvents, ['SPREAD', 'REST', 'NARROWED', 'ALIAS'])
+      deepStrictEqual(g!.reportedEvents ?? [], [])
+      deepStrictEqual(composeGraphs([g!], { unused: true }).findings, [])
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'uncertain hold report aliases cannot justify an unused event finding',
+    () => {
+      const variants = [
+        'const post = Math.random() ? scope.report : () => {}; post(event)',
+        'let post = scope.report; post(event)',
+        'const post = scope.report.bind(scope); post(event)',
+        'let post: typeof scope.report; post = scope.report; post(event)',
+        'let post: typeof scope.report = () => {}; post = scope.report; post(event)',
+        'const post = scope.report.bind(scope, event); post()',
+        'const copied = { send: scope.report }; copied.send(event)',
+        'const pass = (send: typeof scope.report) => send(event); pass(scope.report)',
+      ]
+      const graphs = compiled(
+        variants
+          .map(
+            (alias, i) => `
+export const watcher${i} = state<{ data: { n: number } }, { type: 'CHANGED' }>()({
+  data: { n: 1 },
+  holds: (hold) => ({
+    watcher: hold({
+      from: ['n'],
+      args: (d) => d.n,
+      acquire: (n) => n,
+      update: (_held, _n, scope) => {
+        const event = { type: 'CHANGED' } as const
+        ${alias}
+      },
+      release: () => {},
+    }),
+  }),
+  on: { CHANGED() {} },
+})`,
+          )
+          .join('\n'),
+      )
+      strictEqual(graphs.length, variants.length)
+      for (const graph of graphs) {
+        strictEqual(graph.complete, false, graph.title)
+        strictEqual(
+          graph.findings.some((finding) => finding.kind === 'uncertain' && finding.message.includes('report')),
+          true,
+        )
+        deepStrictEqual(composeGraphs([graph], { unused: true }).findings, [])
+      }
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'reports through a whole scope or a possible alias cannot prove an event unused in either graph mode',
+    () => {
+      const variants = {
+        direct: 'scope.report(event)',
+        helper: 'const pass = (s: typeof scope) => s.report(event); pass(scope)',
+        assigned: 'let copy = { ...scope, report: local }; copy = scope; copy.report(event)',
+        optional: 'const extra = Math.random() ? { report: local } : {}; ({ ...scope, ...extra }).report(event)',
+        optionalSource: 'const extra = Math.random() ? scope : {}; ({ report: local, ...extra }).report(event)',
+        prototype: 'class Local { report() {} }; ({ ...scope, ...new Local() }).report(event)',
+        inherited:
+          'interface Reporter { report(e: typeof event): void }; class Local { report() {} }; const extra: Reporter = new Local(); ({ ...scope, ...extra }).report(event)',
+        spreadPrototype:
+          'class Local { report(_e: typeof event) {} }; const seed = { report: local }; const extra: typeof seed = new Local(); ({ ...scope, ...extra }).report(event)',
+        protoOverride:
+          'const custom = { report(_e: typeof event) {} }; class Fallback { report() {} }; const fallback: typeof custom = new Fallback(); ({ ...scope, ...fallback }).report(event)',
+        shape: 'const copy = { ...scope, tell() {}, arm() {}, child() {}, raise() {} }; copy.report(event)',
+        nestedReport: 'const { report: { report } } = { report: scope }; report(event)',
+        methodTyped:
+          'const s: { report(e: typeof event): void } = scope; const target = { ...s, fire() { this.report(event) } }; target.fire()',
+        callable: 'const { report } = scope; const target = { report, emit() { this.report(event) } }; target.emit()',
+        instantiated: 'const t = { report: scope.report, emit<T>() { this.report(event) } }; (t.emit<number>)()',
+        callableAlias: 'const target = { report: scope.report, emit() { this.report(event) } }; target.emit()',
+        notifyAlias:
+          'const { report } = scope; const target = { report, emit() { const { report: notify } = this; notify(event) } }; target.emit()',
+        methodStruct:
+          'const { report } = scope; const emitter = { report, send() { const notify = this.report; notify(event) } }; emitter.send()',
+        borrowed:
+          'const source = { report: local, emit() { this.report(event) } }; const target = { ...source, report: scope.report }; target.emit()',
+        accessor:
+          'const target = { report: scope.report, get emit() { return this.report } }; const send = target.emit; send(event)',
+        parenthesizedAccessor:
+          'const t = { report: scope.report, get trigger() { (this).report(event); return 1 } }; void t.trigger',
+        typedAccessor:
+          'const t = { report: scope.report, get trigger() { (this as { report: typeof local }).report(event); return 1 } }; void t.trigger',
+        frozenAccessor:
+          'const t = { report: scope.report, get trigger() { Object.freeze(this).report(event); return 1 } }; void t.trigger',
+        setter:
+          'const target = { report: scope.report, set send(e: typeof event) { this.report(e) } }; target.send = event',
+        tagged:
+          'const target = { report: scope.report, emit(_s: TemplateStringsArray) { this.report(event) } }; target.emit`fire`',
+        shape_unrelated:
+          'const copy = { ...scope, report: local, tell() {}, arm() {}, child() {}, raise() {} }; copy.report(event)',
+        method_unrelated: 'const target = { ...scope, report: local, emit() { this.report(event) } }; target.emit()',
+        override_unrelated: 'const extra = { report: local }; ({ ...scope, ...extra }).report(event)',
+        deleted:
+          'const extra = { report: local }; const alias: Partial<typeof extra> = extra; delete alias.report; ({ ...scope, ...extra }).report(event)',
+        indirectDeleted:
+          "const extra = { report: local }; Reflect.deleteProperty(extra, 'report'); ({ ...scope, ...extra }).report(event)",
+        nonEnumerable:
+          "const extra = { report: local }; Object.defineProperty(extra, 'report', { enumerable: false }); ({ ...scope, ...extra }).report(event)",
+        construct: 'class Notify { constructor(send: typeof scope.report) { send(event) } }; new Notify(scope.report)',
+        call: "scope.report['call'](undefined, event)",
+        bind: "const post = scope.report['bind'](undefined); post(event)",
+        factory: 'const make = () => scope.report; make()(event)',
+        getter: 'const copy = { get report() { return scope.report } }; copy.report(event)',
+        computed: "const key = Math.random() ? 'report' : 'local'; const copy = { ...scope, local }; copy[key](event)",
+        destructured:
+          "const key = Math.random() ? 'report' : 'local'; const { [key]: send } = { ...scope, local }; send(event)",
+        defaultArg: 'const send = (notify = scope.report) => notify(event); send()',
+        member: 'class Notify { send = scope.report }; new Notify().send(event)',
+        and: 'const send = Math.random() > 0.5 && scope.report; if (send) send(event)',
+        or: 'const send = (Math.random() > 0.5 && local) || scope.report; send(event)',
+        fallback: 'const send = (Math.random() ? local : null) ?? scope.report; send(event)',
+        late: 'let send = Math.random() ? local : null; send ??= scope.report; send(event)',
+        tuple: 'const [send] = [scope.report] as const; send(event)',
+        nested: 'const { saved } = { saved: scope }; saved.report(event)',
+        rest_unrelated: 'const {report, ...rest} = scope; ({report: local, ...rest}).report(event)',
+        unrelated: 'const pass = (s: typeof scope) => s.report(event); pass({ ...scope, ...{ report: local } })',
+      }
+      const declarations = ['acquire', 'update'].flatMap((phase) => {
+        const acquire = phase === 'acquire'
+        const inputs = acquire ? '_n' : '_held, _n'
+        const cases = {
+          ...variants,
+          rest: ['...args', `args[${acquire ? 1 : 2}].report(event)`],
+          restScope: [`...[${inputs}, scope]`, 'scope.report(event)'],
+          restReport: [`...[${inputs}, { report }]`, 'report(event)'],
+          restMethod: [
+            '...args',
+            'const scope = args.slice(-1)[0] as { report(e: typeof event): void }; scope.report(event)',
+          ],
+          length_unrelated: ['...args', 'void args.length'],
+          restObjectParam: [`...{ ${acquire ? 1 : 2}: { report } }`, 'report(event)'],
+          restMutable: ['...args', `let copy = args; const { ${acquire ? 1 : 2}: { report } } = copy; report(event)`],
+          restFrozen: ['...args', `const { ${acquire ? 1 : 2}: { report } } = Object.freeze(args); report(event)`],
+          restObject: ['...args', `const { ${acquire ? 1 : 2}: { report } } = args; report(event)`],
+          keyed: [`${inputs}, { [keys.report]: send }`, 'send(event)'],
+          implicit: ['', `arguments[${acquire ? 1 : 2}].report(event)`],
+          resource_unrelated: 'class Local { report = local }; const make = () => new Local().report; make()(event)',
+        }
+        return Object.entries(cases).map(([name, variant]) => {
+          const [params, use] = typeof variant === 'string' ? [`${inputs}, scope`, variant] : variant
+          const hook = acquire ? 'acquire' : 'acquire: n => n, update'
+          return `
+export const ${phase}_${name} = state<{ data: { n: number } }, { type: 'CHANGED' }>()({
+  data: { n: 1 },
+  holds: (hold) => ({
+    watcher: hold({
+      from: ['n'],
+      args: d => d.n,
+      ${hook}: ${name === 'implicit' ? 'function ()' : `(${params}) =>`} {
+        const event = { type: 'CHANGED' } as const
+        const local = (_e: typeof event) => {}
+        ${use}
+      },
+      release() {},
+    }),
+  }),
+  on: { CHANGED() {} },
+})`
+        })
+      })
+      const source = "const keys = { report: 'report' } as const\n" + declarations.join('\n')
+      for (const graphs of [compiled(source), strictGraphsIn(source)]) {
+        strictEqual(graphs.length, declarations.length)
+        for (const graph of graphs) {
+          const unrelated = graph.title.endsWith('_unrelated')
+          const unused = composeGraphs([graph], { unused: true }).findings.some((f) => f.message.includes('CHANGED'))
+          strictEqual(unused, unrelated, graph.title)
+          if (unrelated || graph.title.endsWith('_direct') || graph.title.endsWith('_shape'))
+            strictEqual(graph.complete, true, graph.title)
+          deepStrictEqual(graph.reportedEvents ?? [], [], graph.title)
+          if (graph.complete) deepStrictEqual(graph.selfEvents ?? [], unrelated ? [] : ['CHANGED'], graph.title)
+        }
+      }
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'a named acquire, update and short hold report to their own state',
+    () => {
+      const [g] = compiled(`
+type Event = { type: 'OPEN' } | { type: 'SYNC' } | { type: 'SHORT' }
+type Reporter = { report(event: Event): void }
+const acquire = (n: number, scope: Reporter) => {
+  scope.report({ type: 'OPEN' })
+  return n
+}
+const external = (_held: unknown, _n: unknown, scope: Reporter) => scope.report({ type: 'SYNC' })
+function short(_data: unknown, { report }: Reporter) {
+  report({ type: 'SHORT' })
+}
+export const watch = state<{ data: { n: number } }, Event>()({
+  data: { n: 1 },
+  holds: (hold) => ({
+    resource: hold({ from: ['n'], args: (d) => d.n, acquire, update: external, release() {} }),
+    listener: hold(short),
+  }),
+  on: { OPEN() {}, SYNC() {}, SHORT() {} },
+})`)
+      strictEqual(g!.complete, true)
+      deepStrictEqual(g!.selfEvents, ['OPEN', 'SYNC', 'SHORT'])
+      deepStrictEqual(g!.reportedEvents ?? [], [])
+      deepStrictEqual(composeGraphs([g!], { unused: true }).findings, [])
     },
   ],
   // holds: graph.reaches

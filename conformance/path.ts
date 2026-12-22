@@ -1,5 +1,5 @@
 // Moving: which states a move leaves and enters, and what becomes of their fields.
-import { define, given, type AnyEvent, type Def, type Output } from '../contract/index.ts'
+import { define, given, type AnyEvent, type Data, type Def, type Output } from '../contract/index.ts'
 import { bench, logOf, of, only, type Case } from './bench.ts'
 import { equal, ok } from './expect.ts'
 
@@ -379,6 +379,45 @@ export const path: readonly Case[] = [
         ],
         'one handler ran, a setup being part of the move that enters its state, and the move its setup gave is logged',
       )
+    },
+  },
+
+  // holds: path.setup-changes
+  {
+    name: 'a setup change updates a hold that stays and supplies the holds and loads of the state entered next',
+    run: (kernel) => {
+      const reads = { from: ['n'], args: (data: Data) => data['n'] }
+      const hold = { ...reads, acquire() {}, release() {} }
+      for (const at of ['outer', 'outer.inner']) {
+        const b = bench(kernel)
+        const state = define({
+          data: { n: 0 },
+          holds: { root: { ...hold, update() {} } },
+          initial: 'idle',
+          on: { GO: () => ({ at }) },
+          states: {
+            idle: {},
+            outer: {
+              setup: () => ({ data: { n: 1 } }),
+              initial: 'inner',
+              states: {
+                inner: {
+                  holds: { child: hold },
+                  loads: { page: { ...reads, work() {}, done() {} } },
+                },
+              },
+            },
+          },
+        })
+        const root = only(b.start('s', state), 'acquire')
+        b.step({ kind: 'acquired', hold: root.hold, outcome: { ok: true } })
+        const out = b.event('s', 'GO')
+        equal(of(out, 'defect'), [], `moving to ${at} succeeds`)
+        equal(b.read('s')?.at, 'outer.inner', 'the child is entered')
+        const update = only(out, 'update')
+        equal([update.hold, update.input], [root.hold, 1], 'the root hold sees the change')
+        equal([only(out, 'acquire').input, only(out, 'launch').input], [1, 1], 'both child declarations start once')
+      }
     },
   },
 

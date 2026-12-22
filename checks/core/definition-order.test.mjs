@@ -1,10 +1,72 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { declarationsOf } from '../../contract/definition.ts'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
+import { state } from '../../door/index.ts'
 import { reference } from '../../reference/index.ts'
 
+const resource = { acquire: () => 1, release: () => {} }
+const changing = { ...resource, args: (data) => data.path, update: () => {} }
+
+test('hold dependencies are detached and checked as a dense list by both doors', () => {
+  for (const make of [
+    (hold) => define({ holds: { watch: hold } }),
+    (options) => state()({ holds: (hold) => ({ watch: hold(options) }) }),
+  ]) {
+    assert.throws(() => make({ ...changing, from: Array(1) }), /holds watch from has no field at 0/)
+    const from = Object.assign(['path'], { every: null, [Symbol.iterator]: null })
+    const def = make({ ...changing, from })
+    from[0] = 'other'
+    const declaration = declarationsOf(def).holds.watch
+    assert.equal(Object.isFrozen(def.holds.watch.from), true)
+    assert.equal(def.holds.watch.from.every, null)
+    assert.equal(Object.isFrozen(declaration.from), true)
+    assert.deepEqual(declaration.from, ['path'])
+    assert.equal(declaration.update, changing.update)
+  }
+})
+
 for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(name + ': a changing hold needs visible dependencies, a selector and a callable update if supplied', () => {
+    const start = (watch) => {
+      const state = define({ data: { path: '' }, initial: 'child', states: { child: { holds: { watch } } } })
+      return kernel.step(kernel.create(), { kind: 'start', ref: 's', state, at: 1 }).outputs
+    }
+    for (const [options, reason] of [
+      [{ ...changing, from: 'path' }, /list of fields/],
+      [{ ...changing, from: ['path', 1] }, /list of fields/],
+      [{ ...changing, from: ['other'] }, /field other/],
+      [{ ...resource, from: ['path'] }, /args/],
+      [{ ...changing, from: ['path'], update: true }, /update/],
+      [{ ...changing, from: [] }, /update/],
+      [changing, /update/],
+    ]) {
+      const outputs = start(options)
+      assert.equal(
+        outputs.some((out) => out.kind === 'acquire'),
+        false,
+      )
+      const defect = outputs.find((out) => out.kind === 'defect')
+      assert.match(defect.message, /holds watch/)
+      assert.match(defect.message, reason)
+    }
+    for (const options of [
+      { ...resource, from: [] },
+      { ...changing, from: ['path'] },
+    ]) {
+      const outputs = start(options)
+      assert.equal(
+        outputs.some((out) => out.kind === 'acquire'),
+        true,
+      )
+      assert.equal(
+        outputs.some((out) => out.kind === 'defect'),
+        false,
+      )
+    }
+  })
+
   test(name + ': data is a legal handler, answer, state and start name', () => {
     const child = {
       data: { n: 0 },
