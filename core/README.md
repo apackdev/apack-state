@@ -80,6 +80,7 @@ the log of how many do, never their count.
 | A slot freeing | `log` of what waits to launch the next; what was taken back from the line is passed over once |
 | `arm`, `disarm` with a key | `log` of the timer's keys. Without a key on a timer for each key, every key set |
 | A polled read settling | One timer set, under its key |
+| Taking back a timer, work or a hold | A lookup for whether this step began it. Each output is read once for that, however many are taken back. `checks/core/cost.test.mjs` counts it |
 | What a reader is shown of what is in flight | Made anew as the step ends, for the names the step may have changed alone: their keys |
 | `stop` of all | `n log n`: every state is stopped, newest first |
 | A handler that fails | Nothing to undo the configuration: the bindings it began with are put back |

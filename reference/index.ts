@@ -965,7 +965,7 @@ const leave = (
         if (declared.kind === 'follows') w.out.push({ kind: 'unfollow', follow: live.id })
         if (declared.kind !== 'starts') continue
         const child = current(w, must(live.ref))
-        if (stopping) gaveUp.push(...stopState(w, child, order))
+        if (stopping) for (const given of stopState(w, child, order)) gaveUp.push(given)
         else stopAlone(w, child, order)
       }
     }
@@ -1869,7 +1869,9 @@ const requeue = (w: Working, ref: string): void => {
   const due = w.cfg.kept.filter((kept) => kept.run === r.run)
   if (due.length === 0) return
   w.cfg = { ...w.cfg, kept: w.cfg.kept.filter((kept) => !due.includes(kept)) }
-  w.queue.splice(w.head, 0, ...due.map((kept) => ({ ref, item: kept.item })))
+  const behind = w.queue.splice(w.head)
+  for (const kept of due) w.queue.push({ ref, item: kept.item })
+  for (const queued of behind) w.queue.push(queued)
 }
 
 /**
@@ -3611,7 +3613,7 @@ const unsent = (w: Working): void => {
       !(output.kind === 'acquire' && ids.has(output.hold)),
   )
   w.out.length = 0
-  w.out.push(...kept)
+  for (const output of kept) w.out.push(output)
 }
 
 const finish = (w: Working, before: Config): Stepped => {

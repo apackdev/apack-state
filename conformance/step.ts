@@ -75,6 +75,93 @@ export const step: readonly Case[] = [
 
   // holds: step.function
   {
+    name: 'a step however many outputs it has does not throw, when it takes back one it made',
+    run: (kernel) => {
+      // More than one call takes as arguments on any stack a program is likely to be run with
+      const many = 200_000
+      const b = bench(kernel)
+      b.start(
+        's',
+        define({
+          data: {},
+          calls: { c: { kind: 'single', work: () => {} } },
+          on: {
+            GO: (_event, { tell, call, cancel }) => {
+              for (let n = 0; n < many; n++) tell({ peer: 'out' }, { type: 'SENT' })
+              call('c')
+              cancel('c')
+            },
+          },
+        }),
+      )
+      const outputs = b.event('s', 'GO')
+      equal(logOf(outputs)?.handled[0]?.outcome, 'ok', 'the handler ran')
+      equal(of(outputs, 'send').length, many, 'everything it told leaves')
+      equal(of(outputs, 'launch').length + of(outputs, 'abort').length, 0, 'and what it took back does not')
+    },
+  },
+
+  // holds: step.withdraws-what-it-ends
+  {
+    name: 'what a handler takes back in the step it made it in is not sent, after one before it made as much and failed',
+    run: (kernel) => {
+      const b = bench(kernel)
+      b.start(
+        's',
+        define({
+          data: {},
+          arms: { t: { each: true, after: 5, expired: () => {} } },
+          calls: { c: { kind: 'each', work: () => {} }, one: { kind: 'each', concurrency: 1, work: () => {} } },
+          on: {
+            GO: (_event, { raise }) => {
+              for (const type of ['FAILS', 'MAKES']) raise({ type })
+            },
+            // It takes back what it made, so what this step began has been looked for by the time it fails
+            FAILS: (_event, { tell, arm, disarm, call, cancel }) => {
+              for (let n = 0; n < 5; n++) tell({ peer: 'out' }, { type: 'SENT' })
+              for (const key of ['a', 'b', 'c']) {
+                arm('t', undefined, key)
+                call('c', undefined, key)
+              }
+              disarm('t')
+              cancel('c')
+              throw new Error('it broke')
+            },
+            // The first call flies and the others wait for its slot: one that waits was not begun, whatever id it has
+            MAKES: (_event, { arm, disarm, call, cancel }) => {
+              for (const key of ['a', 'b', 'c', 'd']) call('one', undefined, key)
+              for (const key of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) arm('t', undefined, key)
+              disarm('t')
+              cancel('one', 'b')
+            },
+          },
+        }),
+      )
+      const outputs = b.event('s', 'GO')
+      equal(
+        logOf(outputs)?.handled.map((one) => [one.name, one.outcome]),
+        [
+          ['GO', 'ok'],
+          ['FAILS', 'threw'],
+          ['MAKES', 'ok'],
+        ],
+        'one failed and the next did not',
+      )
+      equal(
+        outputs
+          .map((output) => output.kind)
+          .filter((kind) => kind !== 'log' && kind !== 'publish' && kind !== 'defect'),
+        ['launch'],
+        'only the call that flies is begun, and nothing is taken back that nobody was told of',
+      )
+      const flying = only(outputs, 'launch').work
+      equal(Object.keys(b.read('s')?.pending['one'] as object), ['a', 'c', 'd'], 'the ones that wait are still there')
+      equal(of(b.settle(flying), 'launch').length, 1, 'and the next of them is launched in its place')
+    },
+  },
+
+  // holds: step.function
+  {
     name: 'a step given the same configuration and input gives the same configuration and outputs',
     run: (kernel) => {
       const state = define({

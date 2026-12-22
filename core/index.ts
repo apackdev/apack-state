@@ -523,6 +523,9 @@ interface Working {
   /** Past the limit on steps: no handler runs. A stop is still taken, and what is owed is still settled. */
   readonly refusing: boolean
   readonly out: Output[]
+  /** What this step began, by the id of the work, the timer or the hold, for the outputs before `seen`. */
+  readonly began: Set<number>
+  seen: number
   /** Cached `event.type` for each `send` output pushed in this step, read once when `tell` accepted it. */
   sendNames?: Map<Output, string>
   /**
@@ -790,7 +793,7 @@ const crossOff = (w: Working, line: readonly number[], owner: string | undefined
     w.s.owners = put(w.s.owners, owner, { ...theirs, owed: theirs.owed - 1 })
     return
   }
-  w.finished.push(...theirs.drains)
+  for (const drain of theirs.drains) w.finished.push(drain)
   w.s.owners =
     theirs.tops.size === 0 ? drop(w.s.owners, owner) : put(w.s.owners, owner, { ...theirs, owed: 0, drains: [] })
 }
@@ -1578,13 +1581,21 @@ const takeBack = (w: Working, id: number): void => {
 }
 
 /** Whether this step began what `id` names: launched its work, set its timer or began to acquire its hold. */
-const begunHere = (w: Working, id: number): boolean =>
-  w.out.some(
-    (output) =>
-      (output.kind === 'launch' && output.work === id) ||
-      (output.kind === 'timer' && output.timer === id) ||
-      (output.kind === 'acquire' && output.hold === id),
-  )
+const begunHere = (w: Working, id: number): boolean => {
+  // Each output is read once, however many ids are asked about
+  for (; w.seen < w.out.length; w.seen++) {
+    const began = begins(must(w.out[w.seen]))
+    if (began !== undefined) w.began.add(began)
+  }
+  return w.began.has(id)
+}
+
+/** The id of what an output begins, or `undefined` for one that begins nothing. */
+const begins = (output: Output): number | undefined => {
+  if (output.kind === 'launch') return output.work
+  if (output.kind === 'timer') return output.timer
+  return output.kind === 'acquire' ? output.hold : undefined
+}
 
 /** Forgets dropped work this step launched: it leaves the step neither launched nor aborted, and is owed nothing. */
 const unlaunch = (w: Working, id: number): void => {
@@ -2077,6 +2088,8 @@ const run = (
   }
   if (threw) {
     w.s = saved.s
+    // The ids it took are taken back too, so one still in `began` names nothing until this step begins it again
+    w.seen = Math.min(w.seen, saved.out)
     w.out.length = saved.out
     w.withdrawn.length = saved.withdrawn
     if (w.discarded) w.discarded.length = saved.discarded
@@ -4155,7 +4168,7 @@ const unsent = (w: Working): void => {
       !(output.kind === 'acquire' && ids.has(output.hold)),
   )
   w.out.length = 0
-  w.out.push(...kept)
+  for (const output of kept) w.out.push(output)
 }
 
 const finish = (w: Working, before: Config): Stepped => {
@@ -4444,6 +4457,8 @@ const advance = (
     number: cfg.steps + 1,
     refusing: cfg.steps >= cfg.limits.steps,
     out: [],
+    began: new Set(),
+    seen: 0,
     withdrawn: [],
     back: [],
     head: 0,
