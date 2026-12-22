@@ -1134,7 +1134,8 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
     within(w, ref, depth, (scope) => forStep(setup)(scope)),
   )
   if (change === undefined) return undefined
-  if (change.at === undefined) return void make(w, ref, change)
+  // An explicit target already includes deeper levels, but their holds and declarations start only when entered.
+  if (change.at === undefined) return void make(w, ref, change, depth)
   return { entry: level.entry, path: node.at, where, change }
 }
 
@@ -1354,7 +1355,7 @@ const apply = (w: Working, ref: string, next: Next | void): void => {
 }
 
 /** Makes a change that was taken, or throws `Refused` having made none of it. */
-const make = (w: Working, ref: string, { at, give }: Taken): void => {
+const make = (w: Working, ref: string, { at, give }: Taken, setupDepth?: number): void => {
   const r = current(w, ref)
 
   if (at === undefined) {
@@ -1375,7 +1376,7 @@ const make = (w: Working, ref: string, { at, give }: Taken): void => {
       value: freezeOwned(reader, { at: leaf.at, data: kept, pending: r.value.pending, armed: r.value.armed }),
     })
     w.changes.push({ ref, fields, moved: false })
-    wrote(w, r, fields, r.levels.length - 1, kept)
+    wrote(w, r, fields, setupDepth ?? r.levels.length - 1, kept)
     return
   }
 

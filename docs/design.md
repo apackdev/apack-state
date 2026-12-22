@@ -713,6 +713,9 @@ Settled in it, each a claim in [claims.md](claims.md):
 - **An entry-only hold** selects its arguments once. A short hold and a full hold with missing or empty
   `from` are entry-only. Leaving before scheduler invocation withdraws the acquisition. Leaving during
   acquisition signals cancellation and waits for release of any handle obtained.
+- **Entering a nested path** installs each level's declarations in order. A parent's `entered` change
+  can update a hold on an active ancestor. Descendant holds and loads see the new value on their first
+  selection, whether the move names the full path or reaches the child through `initial`.
 - **A changing hold** requires `args` and a nonempty `from`. The selector receives exactly these fields.
   An undeclared read is a defect. The selector runs on entry and when the final tuple of named values
   changes by `Object.is`. It runs once per affected step after all handlers, even on a budget halt.
