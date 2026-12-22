@@ -305,7 +305,7 @@ export interface Host {
   readonly availability: (slot: number) => Availability | undefined
   /** The signal of work, an acquire or an update that has not ended, by its operation id. */
   readonly signal: (id: number) => Signal | undefined
-  /** Every callback that threw. */
+  /** What the latest callbacks that threw did throw, a hundred at most, the oldest first. `fault` is told of every one. */
   readonly faults: readonly unknown[]
 }
 
@@ -737,6 +737,9 @@ const revokeReports = (holding: Holding | undefined) => {
   holding?.update?.revoke()
 }
 
+/** How many of the latest faults a host keeps. */
+const FAULTS_KEPT = 100
+
 const usable = (holding: Holding) => (holding.handle === 'abandoned' ? undefined : holding.handle)
 
 export const host = outsideHandler((ports: Ports): Host => {
@@ -817,8 +820,11 @@ export const host = outsideHandler((ports: Ports): Host => {
   const timers = new Map<number, () => void>()
   const views = new Map<number, () => void>()
   const subscribers = new Set<(refs: readonly string[]) => void>()
-  const stops = new Map<string, ((gaveUp: readonly string[]) => void)[]>()
-  const drains = new Map<string, ((gaveUp: readonly string[]) => void)[]>()
+  /** What waits for each stop and each drain asked for, by its token, and whether it is a stop of everything. */
+  const finishing = new Map<number, { readonly settle: (gaveUp: readonly string[]) => void; readonly all: boolean }>()
+  let lastRequest = 0
+  /** How many of those are stops of everything. */
+  let stopsOfAll = 0
   const rests: (() => void)[] = []
   /** The step of another system that caused an input, kept until the step it begins is logged. */
   const ties = new WeakSet<Body>()
@@ -878,6 +884,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       return run()
     } catch (error) {
       faults.push(error)
+      if (faults.length > FAULTS_KEPT) faults.shift()
       try {
         outside.fault?.(error, what)
       } catch {
@@ -1131,14 +1138,22 @@ export const host = outsideHandler((ports: Ports): Host => {
     asker?.resolve?.(outcome)
   }
 
-  const waiters = (
-    table: Map<string, ((gaveUp: readonly string[]) => void)[]>,
-    key: string,
-    gaveUp: readonly string[],
-  ): void => {
-    const first = table.get(key)?.shift()
-    if (table.get(key)?.length === 0) table.delete(key)
-    first?.(gaveUp)
+  /**
+   * Settles whoever waits for the stop or the drain that has finished, and says whether it was the last stop of
+   * everything. One given as an input has no token, and nobody waits for it.
+   */
+  const finished = ({
+    request,
+    gaveUp,
+  }: {
+    readonly request?: number
+    readonly gaveUp: readonly string[]
+  }): boolean => {
+    const waiter = request === undefined ? undefined : finishing.get(request)
+    if (request === undefined || waiter === undefined) return false
+    finishing.delete(request)
+    waiter.settle(gaveUp)
+    return waiter.all && --stopsOfAll === 0
   }
 
   /** Keep this obligation through callbacks that can reenter settled before the next release starts. */
@@ -1283,7 +1298,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     return value
   }
 
-  /** Whether two values show the same calls, loads and timers in flight, each by its name and its keys. */
+  /** Whether two values show the same calls, loads and timers in flight, each by its name and its keys in their order. */
   const sameFlight = (one: Value, other: Value): boolean =>
     (['pending', 'armed'] as const).every((under) => {
       const names = Object.keys(one[under])
@@ -1293,7 +1308,8 @@ export const host = outsideHandler((ports: Ports): Host => {
         const also: unknown = other[under][name]
         if (typeof held !== 'object' || held === null || typeof also !== 'object' || also === null) return held === also
         const keys = Object.keys(held)
-        return keys.length === Object.keys(also).length && keys.every((key) => Object.hasOwn(also, key))
+        const others = Object.keys(also)
+        return keys.length === others.length && keys.every((key, at) => key === others[at])
       })
     })
 
@@ -1401,10 +1417,8 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
     for (const to of open.keys()) end(to, { ok: false, failure: { kind, message: why } })
     open.clear()
-    for (const table of [stops, drains]) {
-      for (const settles of table.values()) for (const settle of settles) settle([])
-      table.clear()
-    }
+    for (const { settle } of finishing.values()) settle([])
+    finishing.clear()
     // Each open ask was ended above, which let its delivery go; the work it began is let go here
     working.clear()
     batches.clear()
@@ -1916,8 +1930,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         safe('trace', () => outside.trace?.(output.about, output.line))
         break
       case 'stopped':
-        waiters(stops, output.ref ?? '', output.gaveUp)
-        if (output.ref === undefined && !stops.has('')) {
+        if (finished(output)) {
           stopping = false
           // A restart can already be waiting behind the stop's queued confirmation.
           // The shared stop timer can belong to an earlier, now confirmed target.
@@ -1930,7 +1943,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         }
         break
       case 'drained':
-        waiters(drains, output.owner, output.gaveUp)
+        finished(output)
         break
       case 'ended':
         break
@@ -2101,13 +2114,13 @@ export const host = outsideHandler((ports: Ports): Host => {
     const reason = safeReason(why)
     const told = `${kind}: ${reason}`
     const what = input === undefined ? 'store' : input.kind
-    const rawRef = input === undefined ? undefined : targetOf(input)
-    const ref = typeof rawRef === 'string' ? rawRef : undefined
+    // The step was not taken, so what it was for is read from the configuration it was given
+    const ref: unknown = input === undefined ? undefined : kernel.stateOf(config, input)
     if (taken !== undefined) safe('taken', () => taken(false))
     safe('defect', () =>
       outside.defect?.({
         message: `step ${what} commit ${kind}: ${reason}`,
-        ...(ref === undefined ? {} : { ref }),
+        ...(typeof ref === 'string' ? { ref } : {}),
         error: why,
       }),
     )
@@ -2474,18 +2487,20 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
   }
 
+  /** Sends an input and waits for what it asks to finish, which has nothing left to wait for once the gate is closed. */
   const waitFor = (
-    table: Map<string, ((gaveUp: readonly string[]) => void)[]>,
-    key: string,
-    input: Body,
+    input: { readonly kind: 'stop'; readonly ref?: string } | { readonly kind: 'drain'; readonly owner: string },
   ): Promise<readonly string[]> =>
     new Promise((resolve) => {
       if (closed !== undefined) {
         resolve([])
         return
       }
-      table.set(key, [...(table.get(key) ?? []), resolve])
-      send(input)
+      const request = ++lastRequest
+      const all = input.kind === 'stop' && input.ref === undefined
+      finishing.set(request, { settle: resolve, all })
+      if (all) stopsOfAll++
+      send({ ...input, request })
     })
 
   return entryPoints<Host>({
@@ -2506,7 +2521,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         stopRemaining = syncBounds.softMs
         stopWaitingSince = syncAsk === undefined ? undefined : elapsed()
       }
-      const waited = waitFor(stops, ref ?? '', ref === undefined ? { kind: 'stop' } : { kind: 'stop', ref })
+      const waited = waitFor({ kind: 'stop', ...(ref === undefined ? {} : { ref }) })
       if (ref === undefined && closed === undefined && softTimeTripped) {
         turn(() => {
           if (closed === undefined && stopping && softTimeTripped) {
@@ -2516,7 +2531,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       }
       return waited
     },
-    drain: (owner) => waitFor(drains, owner, { kind: 'drain', owner }),
+    drain: (owner) => waitFor({ kind: 'drain', owner }),
     send: (to, event, from, run, delivery, adapter) =>
       new Promise<void>((resolve, reject) => {
         // What another system's step caused carries that step as its origin, into the log of the step that takes it
@@ -2637,6 +2652,8 @@ export const host = outsideHandler((ports: Ports): Host => {
       const nested = admissions.length !== 0
       namedInput(raw, () => {
         const input = envelope(kernel, raw, safeReason)
+        // A token is the host's own way to tell whose a stop or a drain is, and nobody waits for one given here
+        if (input.kind === 'stop' || input.kind === 'drain') delete (input as { request?: number }).request
         if (input.kind === 'reported') {
           safe('defect', () => outside.defect?.({ message: `only the adapter can report for hold ${input.hold}` }))
           return undefined

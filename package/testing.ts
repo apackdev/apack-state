@@ -1217,7 +1217,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
       if (postObserved !== undefined) violations.push(postObserved)
       if (get('h1') !== undefined) violations.push(`handler 1 row h1 survived mid-step crash: ${String(get('h1'))}`)
       if (get('h2') !== undefined) violations.push(`handler 2 row h2 survived mid-step crash: ${String(get('h2'))}`)
-      if (!sys.closed()) violations.push('system closed after crash between handlers')
+      if (!sys.closed()) violations.push('system did not close after crash between handlers')
       if (sentSettled) {
         await sent
         if (!(rejected instanceof CommitFailed)) {
@@ -1339,7 +1339,7 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
           if (row !== undefined)
             violations.push(`step ${n} row k${n} was written on top of lost commit: ${String(row)}`)
         }
-        if (!sys.closed()) violations.push('system closed after tail loss')
+        if (!sys.closed()) violations.push('system did not close after tail loss')
         else await Promise.all(sends)
         await Promise.resolve()
         if (a2AnsweredOk) violations.push('lost step ask SAVE(k2) answered ok')

@@ -1422,7 +1422,11 @@ const drawInput = (rng, flight, index) => {
   }
   // holds: drain.waits-for-everything
   // holds: drain.launches-nothing
-  if (roll < 0.3) return { kind: 'drain', owner: rng.pick(['o1', 'o1', 'o2', 'nobody']) }
+  // holds: host.stop-settles-its-own
+  if (roll < 0.3) {
+    const owner = rng.pick(['o1', 'o1', 'o2', 'nobody'])
+    return { kind: 'drain', owner, ...(rng.chance(0.5) ? { request: rng.below(1e6) } : {}) }
+  }
   // holds: work.ask-ends-with-it
   // holds: answer.ends-once
   // holds: handle.is-an-address
@@ -1502,14 +1506,16 @@ const drawInput = (rng, flight, index) => {
   // holds: handle.stop-is-its-own
   // holds: handle.stop-leaves-in-order
   if (roll < 0.96) {
+    // holds: host.stop-settles-its-own
+    const request = rng.chance(0.5) ? { request: Math.floor(rng.next() * 1e6) } : {}
     if (rng.chance(0.25)) {
       flight.shapes.clear()
-      return { kind: 'stop' }
+      return { kind: 'stop', ...request }
     }
     // Now and then a state another started, which is its starter's to stop
     const to = rng.chance(0.15) ? rng.pick(UNDER)[0] : rng.pick(REFS)
     flight.shapes.delete(to)
-    return { kind: 'stop', ref: to }
+    return { kind: 'stop', ref: to, ...request }
   }
   // holds: answer.done-while-active
   return { kind: 'asker-gone', from: rng.pick(ASKERS) }
@@ -1950,6 +1956,22 @@ const sequence = (seed, seen) => {
       same(one, other, `${ref} is not as frozen`)
     }
     ok(core.idle(ours.config) === reference.idle(theirs.config), `whether anything is in flight differs: ${where}`)
+    // holds: step.input-names-its-state
+    const whose = [core.stateOf(ours.before, drawn), reference.stateOf(theirs.before, drawn)]
+    ok(whose[0] === whose[1], `the state it is for differs, ${whose.join(' and ')}: ${where}`)
+    // The same of a few of all that was ever outside, whether or not anything can still come back from it
+    for (let turn = 0; turn < Math.min(3, flight.used.length); turn++) {
+      const id = flight.used[(index * 7 + turn) % flight.used.length]
+      for (const back of [
+        { kind: 'landed', work: id },
+        { kind: 'expired', timer: id },
+        { kind: 'released', hold: id },
+        { kind: 'view', follow: id },
+      ]) {
+        const its = [core.stateOf(ours.config, back), reference.stateOf(theirs.config, back)]
+        ok(its[0] === its[1], `whose ${back.kind} ${id} is differs, ${its.join(' and ')}: ${where}`)
+      }
+    }
     deepStrictEqual(sides[1].rows.all(), sides[0].rows.all(), `the rows differ: ${where}`)
     // An input that changes nothing gives back the configuration it was given, and no other does
     ok(

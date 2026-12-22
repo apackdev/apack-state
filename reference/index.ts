@@ -325,6 +325,8 @@ interface Stopping {
   readonly owner: string | undefined
   readonly runs: readonly number[]
   readonly gaveUp: readonly string[]
+  /** The token the input that asked for it gave. */
+  readonly request?: { readonly request?: number }
   /** Whether it is a state its starter stopped, which no input asked for. */
   readonly child?: true
 }
@@ -945,19 +947,35 @@ const exit = (w: Working, ref: string, entry: number): void => {
   handle(w, record, () => within(w, ref, depth, (scope) => void fn(scope), { leaving: true }))
 }
 
+/** A teardown under way: it gives each teardown it waits for, and goes on once that one is done. */
+type Teardown = Generator<Teardown, void>
+
+/**
+ * Carries a teardown out, with each one it waits for. What waits is kept in a list and not on the stack, so however
+ * deep states started states, none of it is too deep to take down.
+ */
+const takeDown = (first: Teardown): void => {
+  const waiting = [first]
+  for (let now = waiting.at(-1); now !== undefined; now = waiting.at(-1)) {
+    const next = now.next()
+    if (next.done === true) waiting.pop()
+    else waiting.push(next.value)
+  }
+}
+
 /**
  * Takes down what the entries in `leaving` of the running state at `ref` own, innermost first: the states each
  * started are stopped, its exits run, timers are taken back, standing work is dropped, what is held is released,
- * and what was kept for the states under it ends. Returns the writes given up.
+ * and what was kept for the states under it ends. The writes given up are added to `gaveUp`.
  */
-const leave = (
+function* leave(
   w: Working,
   ref: string,
   leaving: readonly number[],
   stopping: boolean,
+  gaveUp: string[],
   order: { tail?: number } = {},
-): string[] => {
-  const gaveUp: string[] = []
+): Teardown {
   for (const entry of leaving) {
     // What it declared ends with it, and the states it started first: they are inside it
     for (const declared of w.cfg.decls.filter((declared) => declared.entry === entry)) {
@@ -965,8 +983,7 @@ const leave = (
         if (declared.kind === 'follows') w.out.push({ kind: 'unfollow', follow: live.id })
         if (declared.kind !== 'starts') continue
         const child = current(w, must(live.ref))
-        if (stopping) gaveUp.push(...stopState(w, child, order))
-        else stopAlone(w, child, order)
+        yield stopping ? stopState(w, child, gaveUp, order) : stopAlone(w, child, order)
       }
     }
     w.cfg = { ...w.cfg, decls: w.cfg.decls.filter((declared) => declared.entry !== entry) }
@@ -1035,7 +1052,6 @@ const leave = (
       endKept(w, kept, 'the state it was kept under was left')
     w.cfg = { ...w.cfg, kept: w.cfg.kept.filter((kept) => kept.parent !== entry) }
   }
-  return gaveUp
 }
 
 // An awaitable is identified during capture. Probing a caller's `then` could run a getter or observe
@@ -1293,7 +1309,7 @@ const place = (
   })
 
   // What is left is taken down while the state is still on the path it leaves, so that its exits see it there
-  leave(w, r.ref, leaving, false)
+  takeDown(leave(w, r.ref, leaving, false, []))
   setRunning(w, { ...r, path, entered, data: freezeOwned(reader, data), moves: starting ? 0 : r.moves + 1 }, r.ref)
   if (!starting) dirtyDecls(w, r, Object.keys(give))
   const moved: SetupMove[] = []
@@ -1869,7 +1885,9 @@ const requeue = (w: Working, ref: string): void => {
   const due = w.cfg.kept.filter((kept) => kept.run === r.run)
   if (due.length === 0) return
   w.cfg = { ...w.cfg, kept: w.cfg.kept.filter((kept) => !due.includes(kept)) }
-  w.queue.splice(w.head, 0, ...due.map((kept) => ({ ref, item: kept.item })))
+  const behind = w.queue.splice(w.head)
+  for (const kept of due) w.queue.push({ ref, item: kept.item })
+  for (const queued of behind) w.queue.push(queued)
 }
 
 /**
@@ -2372,8 +2390,9 @@ const joined = (w: Working): void => {
       owner === undefined ? stopping.runs.some((run) => owed.line.includes(run)) : owed.owner === owner
     if (w.cfg.work.some(under) || w.cfg.holds.some(under)) continue
     if (stopping.child) w.out.push({ kind: 'ended', ref: must(stopping.ref), gaveUp: stopping.gaveUp })
-    else if (owner === undefined) w.out.push({ kind: 'stopped', ref: stopping.ref, gaveUp: stopping.gaveUp })
-    else w.out.push({ kind: 'drained', owner, gaveUp: stopping.gaveUp })
+    else if (owner === undefined)
+      w.out.push({ kind: 'stopped', ref: stopping.ref, gaveUp: stopping.gaveUp, ...stopping.request })
+    else w.out.push({ kind: 'drained', owner, gaveUp: stopping.gaveUp, ...stopping.request })
     w.cfg = { ...w.cfg, stopping: w.cfg.stopping.filter((other) => other !== stopping) }
   }
 }
@@ -2382,7 +2401,8 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
   const work = w.cfg.work.find((work) => work.id === id)
   if (work === undefined) return
   w.cfg = { ...w.cfg, work: w.cfg.work.filter((other) => other !== work) }
-  if (!work.flying) return joined(w)
+  // Work that was dropped is only what a stop or a drain waited for, which is said as the step ends
+  if (!work.flying) return
   gone(w, (_from, by) => by === work.id, workEnded)
   const r = current(w, work.ref)
   const depth = r.entered.indexOf(work.entry)
@@ -3005,18 +3025,21 @@ const start = (w: Working, ref: string, state: Def, give: Fields, by: Starter, g
   })
 }
 
-/** Stops one running state: leaves every state on its path, innermost first, and what it started with them. */
-function stopState(w: Working, r: Running, order: { tail?: number } = {}): string[] {
-  const gaveUp = leave(w, r.ref, [...r.entered].reverse().concat(r.run), true, order)
+/**
+ * Stops one running state: leaves every state on its path, innermost first, and what it started with them. What is
+ * given up is added to `gaveUp`.
+ */
+function* stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: number } = {}): Teardown {
+  yield leave(w, r.ref, [...r.entered].reverse().concat(r.run), true, gaveUp, order)
   setRunning(w, undefined, r.ref)
   w.handled.push({ ref: r.ref, kind: 'stop', name: 'stop', outcome: 'ok' })
   w.changes.push({ ref: r.ref, fields: [], moved: true })
-  return gaveUp
 }
 
 /** Stops a state its starter no longer asks for, while the starter goes on: a stop of its own, said when it ends. */
-function stopAlone(w: Working, r: Running, order: { tail?: number } = {}): void {
-  const gaveUp = stopState(w, r, order)
+function* stopAlone(w: Working, r: Running, order: { tail?: number } = {}): Teardown {
+  const gaveUp: string[] = []
+  yield stopState(w, r, gaveUp, order)
   w.cfg = {
     ...w.cfg,
     stopping: [...w.cfg.stopping, { ref: r.ref, owner: undefined, runs: [r.run], gaveUp, child: true }],
@@ -3029,7 +3052,11 @@ const tops = (w: Working): Running[] =>
     .filter((r) => r.starter === undefined)
     .sort((a, b) => b.run - a.run)
 
-const stop = (w: Working, ref: string | undefined): void => {
+/** The token a stop or a drain was asked with, as the field that says it again, or no field. */
+const tokenOf = ({ request }: { readonly request?: number }): { readonly request?: number } =>
+  request === undefined ? {} : { request }
+
+const stop = (w: Working, ref: string | undefined, request: { readonly request?: number }): void => {
   const named = ref === undefined ? undefined : w.cfg.running[ref]
   if (named !== undefined && named.starter !== undefined) {
     // What a state started is that state's to stop: it follows from its data
@@ -3037,29 +3064,31 @@ const stop = (w: Working, ref: string | undefined): void => {
       ref: named.ref,
     })
     // The stop stopped nothing, and has finished: what a state started says `ended` when it ends, so this is not that
-    return void w.out.push({ kind: 'stopped', ref, gaveUp: [] })
+    return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
   }
   const stopped = ref === undefined ? tops(w) : named === undefined ? [] : [named]
   // A stop of nothing has finished, and leaves the configuration the one it was given
-  if (stopped.length === 0) return void w.out.push({ kind: 'stopped', ref, gaveUp: [] })
-  const gaveUp = stopped.flatMap((r) => stopState(w, r))
+  if (stopped.length === 0) return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
+  const gaveUp: string[] = []
+  for (const r of stopped) takeDown(stopState(w, r, gaveUp))
   w.cfg = {
     ...w.cfg,
-    stopping: [...w.cfg.stopping, { ref, owner: undefined, runs: stopped.map((r) => r.run), gaveUp }],
+    stopping: [...w.cfg.stopping, { ref, owner: undefined, runs: stopped.map((r) => r.run), gaveUp, request }],
   }
   joined(w)
 }
 
 /** Stops every state an owner's starts began. Until all of it is settled, a start for that owner is refused. */
-const drainOwner = (w: Working, owner: string): void => {
+const drainOwner = (w: Working, owner: string, request: { readonly request?: number }): void => {
   const theirs = tops(w).filter((r) => r.owner === owner)
   const owed = (one: { readonly owner: string | undefined }): boolean => one.owner === owner
   // A drain of nothing has finished, and leaves the configuration the one it was given
   if (theirs.length === 0 && !w.cfg.work.some(owed) && !w.cfg.holds.some(owed)) {
-    return void w.out.push({ kind: 'drained', owner, gaveUp: [] })
+    return void w.out.push({ kind: 'drained', owner, gaveUp: [], ...request })
   }
-  const gaveUp = theirs.flatMap((r) => stopState(w, r))
-  w.cfg = { ...w.cfg, stopping: [...w.cfg.stopping, { ref: undefined, owner, runs: [], gaveUp }] }
+  const gaveUp: string[] = []
+  for (const r of theirs) takeDown(stopState(w, r, gaveUp))
+  w.cfg = { ...w.cfg, stopping: [...w.cfg.stopping, { ref: undefined, owner, runs: [], gaveUp, request }] }
   joined(w)
 }
 
@@ -3354,7 +3383,7 @@ const end = (w: Working, d: Decl, live: Live): void => {
   if (d.kind === 'starts') {
     const replacement = d.wanted.find((item) => item.key === live.key)
     w.because = (replacement ? replacement.origin : live.removal) ?? []
-    stopAlone(w, current(w, must(live.ref)))
+    takeDown(stopAlone(w, current(w, must(live.ref))))
   } else if (d.kind === 'follows') w.out.push({ kind: 'unfollow', follow: live.id })
   else {
     const work = w.cfg.work.filter((work) => work.id === live.id && work.flying)
@@ -3611,7 +3640,7 @@ const unsent = (w: Working): void => {
       !(output.kind === 'acquire' && ids.has(output.hold)),
   )
   w.out.length = 0
-  w.out.push(...kept)
+  for (const output of kept) w.out.push(output)
 }
 
 const finish = (w: Working, before: Config): Stepped => {
@@ -3704,13 +3733,14 @@ const describe = (value: unknown): string => {
 }
 const text = (value: unknown): boolean => typeof value === 'string'
 const count = (value: unknown): boolean => typeof value === 'number'
+const token = (value: unknown): boolean => value === undefined || count(value)
 const flag = (value: unknown): boolean => value === undefined || value === true
 
 /** What each kind of input must say for a step to be taken on it. What it carries is looked at where it is used. */
 const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => boolean>>>> = {
   start: { ref: text, owner: (value) => value === undefined || text(value) },
-  stop: { ref: (value) => value === undefined || text(value) },
-  drain: { owner: text },
+  stop: { ref: (value) => value === undefined || text(value), request: token },
+  drain: { owner: text, request: token },
   view: { follow: count },
   event: { to: text },
   ask: { to: text, name: text, from: text, root: (value: unknown) => value === undefined || value === true },
@@ -3788,7 +3818,7 @@ const ended = (
  * What is no input is not taken, and what is wrong with it is given instead: one that is not a plain object, one
  * that reads a field through a getter, one of no kind, and one that does not say what its kind must.
  */
-const arrived = (history: History, input: unknown): { input: Input; wrong?: string } | string => {
+const enveloped = (input: unknown): Input | string => {
   if (!table(input)) return 'it is not a plain object'
   const fields: Record<string, unknown> = Object.create(null)
   for (const key of Reflect.ownKeys(input)) {
@@ -3799,13 +3829,17 @@ const arrived = (history: History, input: unknown): { input: Input; wrong?: stri
     fields[key] = held.value
   }
   const issue = checkEnvelope(fields)
-  if (issue !== undefined) return envelopeFailure(input) ?? issue
-  const kind = fields['kind']
-  if (kind !== 'settled' && kind !== 'acquired' && kind !== 'updated' && kind !== 'released')
-    return { input: fields as unknown as Input }
-  const { outcome, wrong } = ended(history, input, kind, fields['outcome'])
-  fields['outcome'] = outcome
-  return { input: fields as unknown as Input, ...(wrong === undefined ? {} : { wrong }) }
+  return issue === undefined ? (fields as unknown as Input) : (envelopeFailure(input) ?? issue)
+}
+
+/** An input as it arrived, with how what it brings back ended, and what was wrong with that. */
+const arrived = (history: History, given: Input): { input: Input; wrong?: string } | string => {
+  const input = enveloped(given)
+  if (typeof input === 'string') return input
+  const { kind } = input
+  if (kind !== 'settled' && kind !== 'acquired' && kind !== 'updated' && kind !== 'released') return { input }
+  const { outcome, wrong } = ended(history, given, kind, input.outcome)
+  return { input: Object.assign(input, { outcome }), ...(wrong === undefined ? {} : { wrong }) }
 }
 
 const advance = (
@@ -3919,10 +3953,10 @@ const advance = (
       )
       break
     case 'stop':
-      stop(w, input.ref)
+      stop(w, input.ref, tokenOf(input))
       break
     case 'drain':
-      drainOwner(w, input.owner)
+      drainOwner(w, input.owner, tokenOf(input))
       break
     case 'view':
       view(w, input.follow, input.rows)
@@ -4043,6 +4077,50 @@ const sizeOf = (config: Config): number => {
   return size
 }
 
+/** The state an input is for: the one it names, or the one that has what it comes back from. */
+const stateOf: Kernel['stateOf'] = (config, given) => {
+  const cfg = open(config)
+  let input: Input | string
+  try {
+    input = enveloped(given)
+  } catch {
+    return undefined
+  }
+  if (typeof input === 'string') return undefined
+  switch (input.kind) {
+    case 'start':
+    case 'stop':
+      return input.ref
+    case 'event':
+    case 'ask':
+      return input.to
+    case 'progress':
+    case 'landed':
+    case 'settled': {
+      const { work: id } = input
+      return cfg.work.find((work) => work.id === id)?.ref
+    }
+    case 'expired': {
+      const { timer: id } = input
+      return cfg.timers.find((timer) => timer.id === id)?.ref
+    }
+    case 'view': {
+      const { follow: id } = input
+      return cfg.decls.find((d) => d.kind === 'follows' && d.live.some((live) => live.id === id))?.ref
+    }
+    case 'acquired':
+    case 'updated':
+    case 'reported':
+    case 'released': {
+      // One that failed to be acquired is kept for what its state asks next, and nothing comes back from it
+      const { hold: id } = input
+      return cfg.holds.find((hold) => hold.id === id && hold.phase.kind !== 'empty')?.ref
+    }
+    default:
+      return undefined
+  }
+}
+
 /** The reference kernel. */
 export const reference: Kernel = {
   gate,
@@ -4054,6 +4132,7 @@ export const reference: Kernel = {
     return r === undefined ? undefined : valueOf(cfg, r)
   },
   run: (config, ref) => open(config).running[ref]?.run,
+  stateOf,
   snapshot,
   idle: (config) => {
     const cfg = open(config)

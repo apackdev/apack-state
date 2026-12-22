@@ -1,7 +1,7 @@
 // A drain of an owner, and a stop of a state with what it started: each ends when nothing it left is still owed.
-import { define, given, prepared, type Def, type Output } from '../contract/index.ts'
+import { define, given, prepared, type Data, type Def, type Input, type Output } from '../contract/index.ts'
 import { bench, logOf, of, only, type Bench, type Body, type Case } from './bench.ts'
-import { equal } from './expect.ts'
+import { equal, ok } from './expect.ts'
 
 const work = (): void => {}
 const OK = { ok: true } as const
@@ -182,6 +182,288 @@ export const drain: readonly Case[] = [
         [running(b), handledOf(all).at(-1), handledOf(all).length],
         [[], 'stop one stop ok', 5],
         'a stop of everything stops what each started with it',
+      )
+    },
+  },
+
+  // holds: host.stop-settles-its-own
+  {
+    name: 'a stop that finishes says whose it was, since one asked for later can finish first',
+    run: (kernel) => {
+      for (const ref of ['s', '', undefined]) {
+        const b = bench(kernel)
+        const stop = (request?: number) =>
+          b.step({
+            kind: 'stop',
+            ...(ref === undefined ? {} : { ref }),
+            ...(request === undefined ? {} : { request }),
+          })
+        const said = (outputs: readonly Output[]) => of(outputs, 'stopped')
+        const run = only(b.start(ref ?? 's', define({ run: { work } })), 'launch').work
+        equal(said(stop(7)), [], 'the first waits for the work it dropped')
+        equal(said(stop(8)), [{ kind: 'stopped', ref, gaveUp: [], request: 8 }], 'the second has nothing to stop')
+        equal(said(stop()), [{ kind: 'stopped', ref, gaveUp: [] }], 'one that gives no token is said with none')
+        equal(said(b.settle(run)), [{ kind: 'stopped', ref, gaveUp: [], request: 7 }], 'and the first ends as itself')
+      }
+      const bad = bench(kernel).step({ kind: 'stop', request: 'x' } as never as Body)
+      equal(
+        [of(bad, 'defect').length, of(bad, 'stopped')],
+        [1, []],
+        'a token is a number, and anything else is no stop',
+      )
+      // A stop of what another state started stops nothing, and is said to have ended with its own token too
+      const b = bench(kernel)
+      b.start('s', define({ starts: { kid: { state: { data: {} } } } }))
+      equal(
+        of(b.step({ kind: 'stop', ref: 's/kid', request: 9 }), 'stopped'),
+        [{ kind: 'stopped', ref: 's/kid', gaveUp: [], request: 9 }],
+        'so is one that was refused',
+      )
+    },
+  },
+
+  // holds: handle.stop-leaves-in-order
+  {
+    name: 'a state its starter stopped is said to have ended as the step ends, though the step drops work it launched',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const list = (field: string) => (data: Data) => data[field] as string[]
+      const grown: Def = { run: { work } }
+      const second: Def = {
+        data: { grown: [] },
+        starts: { grand: { from: ['grown'], each: list('grown'), state: grown } },
+        follows: { rows: { feature: 'f', view: 'v', updated: () => {} } },
+        on: { GROW: () => ({ data: { grown: ['g'] } }) },
+      }
+      const state = define({
+        data: { first: ['a'], second: ['b'] },
+        starts: {
+          first: { from: ['first'], each: list('first'), state: {} },
+          second: { from: ['second'], each: list('second'), state: second },
+        },
+        on: {
+          // The second starts one more in the step that stops both, so its work is launched and dropped in one step
+          DROP: (_event, { tell }) => {
+            tell('s/second/b', { type: 'GROW' })
+            return { data: { first: [], second: [] } }
+          },
+        },
+      })
+      b.start('s', state)
+      const outputs = b.event('s', 'DROP')
+      ok(handledOf(outputs).includes('start s/second/b/grand/g start ok'), 'it was started before it was stopped')
+      equal(
+        outputs.filter((output) => output.kind !== 'publish').map((output) => output.kind),
+        ['unfollow', 'ended', 'ended', 'log'],
+        'what the step takes back comes first, and then what has ended with nothing owed',
+      )
+      equal(
+        of(outputs, 'ended').map((ended) => ended.ref),
+        ['s/first/a', 's/second/b'],
+        'in the order they were stopped',
+      )
+    },
+  },
+
+  // holds: host.stop-settles-its-own
+  {
+    name: 'a drain that finishes says whose it was, whether or not it had to wait',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const drain = (request?: number) =>
+        of(b.step({ kind: 'drain', owner: 'o', ...(request === undefined ? {} : { request }) }), 'drained')
+      equal(drain(1), [{ kind: 'drained', owner: 'o', gaveUp: [], request: 1 }], 'one with nothing to wait for')
+      const run = only(b.step({ kind: 'start', ref: 's', state: define({ run: { work } }), owner: 'o' }), 'launch').work
+      equal([drain(2), drain(), drain(3)], [[], [], []], 'each waits for the work it dropped')
+      equal(
+        of(b.settle(run), 'drained'),
+        [
+          { kind: 'drained', owner: 'o', gaveUp: [], request: 2 },
+          { kind: 'drained', owner: 'o', gaveUp: [] },
+          { kind: 'drained', owner: 'o', gaveUp: [], request: 3 },
+        ],
+        'and each ends as itself, one that gave no token with none',
+      )
+      const bad = b.step({ kind: 'drain', owner: 'o', request: 'x' } as never as Body)
+      equal(
+        [of(bad, 'defect').length, of(bad, 'drained')],
+        [1, []],
+        'a token is a number, and anything else is no drain',
+      )
+    },
+  },
+
+  // holds: step.input-names-its-state
+  {
+    name: 'whose an input is follows from what a step reads of it: its own plain fields, and those its kind has',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const started = b.start(
+        'one',
+        define({ run: { work }, arms: { t: { after: 5, expired: () => {} } }, setup: ({ arm }) => arm('t') }),
+      )
+      b.start('two', define({ data: {} }))
+      const run = only(started, 'launch').work
+      const { timer } = only(started, 'timer')
+      const whose = (input: unknown) => kernel.stateOf(b.config, input as Body)
+      const stray = { to: 'two', ref: 'two', work: run, timer, hold: 1, follow: 1 }
+      const { to: _to, ref: _ref, ...numbers } = stray
+      equal(
+        [
+          { ...stray, kind: 'drain', owner: 'o' },
+          { ...stray, kind: 'asker-gone', from: 'me' },
+          { ...numbers, kind: 'stop', to: 'two' },
+          { ...stray, kind: 'start', ref: 'new', state: {} },
+          { ...stray, kind: 'event', to: 'one', event: { type: 'X' } },
+          { ...stray, kind: 'expired' },
+          { ...stray, kind: 'progress', updates: [] },
+        ].map(whose),
+        [undefined, undefined, undefined, 'new', 'one', 'one', 'one'],
+        'a field its kind does not have says nothing',
+      )
+
+      const lie = () => {
+        throw new Error('it was read through a trap')
+      }
+      const plain = { kind: 'stop', ref: 'one' }
+      const inputs: [string, object, string | undefined][] = [
+        ['a hidden field', Object.defineProperty({ kind: 'stop' }, 'ref', { value: 'one' }), undefined],
+        ['a hidden getter', Object.defineProperty({ kind: 'stop' }, 'ref', { get: lie }), undefined],
+        ['a proxy that says otherwise', new Proxy(plain, { get: () => 'two' }), 'one'],
+        ['a proxy that throws when read', new Proxy(plain, { get: lie }), 'one'],
+        ['a proxy that cannot be looked at', new Proxy(plain, { ownKeys: lie }), undefined],
+        ['a getter', Object.defineProperty({ kind: 'stop' }, 'ref', { get: () => 'one', enumerable: true }), undefined],
+        ['a field that is not what its kind has', { kind: 'stop', ref: 5 }, undefined],
+        ['one that is not plain', Object.assign(Object.create({ kind: 'stop' }), { ref: 'one' }), undefined],
+      ]
+      for (const [what, input, ref] of inputs) {
+        equal(whose(input), ref, what)
+        const c = bench(kernel)
+        c.start('one', define({ data: {} }))
+        c.start('two', define({ data: {} }))
+        const stopped = of(kernel.step(c.config, input as Input).outputs, 'stopped').map((one) => one.ref)
+        if (stopped.length > 0) equal(stopped, [ref], `${what}: and the step stops just that`)
+      }
+    },
+  },
+
+  // holds: step.input-names-its-state
+  {
+    name: 'nothing comes back from what failed to be acquired, so no state has it, whichever try it was',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const state = define({
+        data: { n: 1 },
+        holds: { h: { from: ['n'], args: (data) => data['n'], acquire: work, release: work, failed: () => {} } },
+        on: { TURN: (_event, { data }) => ({ data: { n: (data['n'] as number) + 1 } }) },
+      })
+      const kinds = ['acquired', 'updated', 'reported', 'released']
+      const whose = (hold: number) =>
+        kinds.map((kind) =>
+          kernel.stateOf(b.config, { kind, hold, operation: 1, outcome: OK, event: { type: 'X' } } as never as Body),
+        )
+      const tries = [() => b.start('s', state), () => b.event('s', 'TURN'), () => b.event('s', 'TURN')]
+      for (const [at, begin] of tries.entries()) {
+        const { hold } = only(begin(), 'acquire')
+        equal(whose(hold), ['s', 's', 's', 's'], `try ${at + 1}: it is the state's while it is being acquired`)
+        b.step({ kind: 'acquired', hold, outcome: { ok: false, failure: { kind: 'failed', message: 'no' } } })
+        equal(whose(hold), [undefined, undefined, undefined, undefined], `try ${at + 1}: and nobody's once it failed`)
+      }
+    },
+  },
+
+  // holds: step.input-names-its-state
+  {
+    name: 'a kernel says which state an input is for, whoever else its step runs and whether or not it is still there',
+    run: (kernel) => {
+      const kid: Def = { exit: () => {} }
+      const state = define({
+        data: { on: 1 },
+        initial: 'in',
+        states: {
+          in: {
+            starts: { kid: { state: kid } },
+            run: { work },
+            arms: { t: { after: 5, expired: () => ({ at: 'out' }) } },
+            loads: { poll: { work, done: () => {}, every: { ms: 5, first: 'after' } } },
+            follows: { rows: { feature: 'f', view: 'v', updated: () => {} } },
+            holds: {
+              h: { acquire: work, release: work },
+              turns: { from: ['on'], args: (data) => data['on'], acquire: work, release: work },
+            },
+            setup: ({ arm }) => arm('t'),
+          },
+          out: {},
+        },
+        on: { TURN: (_event, { data }) => ({ data: { on: (data['on'] as number) + 1 } }) },
+      })
+      const b = bench(kernel)
+      const whose = (input: Body) => kernel.stateOf(b.config, input)
+      const started = b.start('s', state)
+      b.start('other', state)
+      const work1 = only(started, 'launch').work
+      const holds = of(started, 'acquire').map((acquire) => acquire.hold)
+      const timers = of(started, 'timer').map((timer) => timer.timer)
+      const follow = only(started, 'follow').follow
+      equal([holds.length, timers.length], [2, 2], 'two holds, the timer it set and the one that polls')
+
+      equal(
+        [
+          { kind: 'start', ref: 'new', state },
+          { kind: 'stop', ref: 's' },
+          { kind: 'stop', ref: '' },
+          { kind: 'event', to: 'gone', event: { type: 'X' } },
+          { kind: 'ask', to: 's', name: 'A', args: 1, from: 'me' },
+        ].map((input) => whose(input as Body)),
+        ['new', 's', '', 'gone', 's'],
+        'the state an input names, whether or not one runs there',
+      )
+      const outside = (): Body[] => [
+        { kind: 'progress', work: work1, updates: [] },
+        { kind: 'landed', work: work1 },
+        { kind: 'settled', work: work1, outcome: OK as never },
+        ...holds.flatMap((hold): Body[] => [
+          { kind: 'acquired', hold, outcome: OK },
+          { kind: 'updated', hold, operation: 1, outcome: OK },
+          { kind: 'reported', hold, event: { type: 'X' } },
+          { kind: 'released', hold, outcome: OK },
+        ]),
+      ]
+      const inside: Body[] = [
+        ...timers.map((timer): Body => ({ kind: 'expired', timer })),
+        { kind: 'view', follow, rows: 1 },
+      ]
+      for (const input of [...outside(), ...inside]) equal(whose(input), 's', `${input.kind} is for the state it is of`)
+
+      // A hold that was replaced goes by the number of what replaced it, and by no other
+      const turns = holds[1] as number
+      b.step({ kind: 'acquired', hold: turns, outcome: OK })
+      b.event('s', 'TURN')
+      const again = only(b.step({ kind: 'released', hold: turns, outcome: OK }), 'acquire').hold
+      ok(again !== turns, 'it was acquired anew')
+      equal(
+        [again, turns].map((hold) => whose({ kind: 'acquired', hold, outcome: OK })),
+        ['s', undefined],
+        'the new one is the state’s and the one given back is nobody’s',
+      )
+      holds[1] = again
+
+      // Once the state is left its timers and views are gone, and what it is still owed is still its own
+      b.stop('s')
+      for (const input of outside()) equal(whose(input), 's', `${input.kind} is for the state that left it`)
+      for (const input of inside) equal(whose(input), undefined, `${input.kind} is of nothing there is`)
+      equal(
+        [
+          { kind: 'stop' },
+          { kind: 'drain', owner: 's' },
+          { kind: 'asker-gone', from: 's' },
+          { kind: 'settled', work: 9999, outcome: OK },
+          { kind: 'expired', timer: 9999 },
+          { kind: 'view', follow: 9999, rows: 1 },
+          { kind: 'acquired', hold: 9999, outcome: OK },
+        ].map((input) => whose(input as Body)),
+        [undefined, undefined, undefined, undefined, undefined, undefined, undefined],
+        'one that is for every state, for an owner or for what is not there is for none',
       )
     },
   },

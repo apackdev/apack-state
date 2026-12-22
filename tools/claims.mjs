@@ -110,8 +110,14 @@ export const CLAIMS = [
   },
   {
     id: 'step.function',
-    says: 'A step is a function of the configuration and one input: given the same two, it gives the same new configuration and the same list of outputs with the same sharing relationships. The private execution input includes its capture history version. The step returns its successor, leaving the original available for replay. The step never throws, whatever it is handed: what is no input, one that is not a plain object, is of no kind or does not say what its kind must, is a defect and gives back the configuration it was given, and work that ended without saying how has failed.',
+    says: 'A step is a function of the configuration and one input: given the same two, it gives the same new configuration and the same list of outputs with the same sharing relationships. The private execution input includes its capture history version. The step returns its successor, leaving the original available for replay. The step never throws, whatever it is handed, however much of it there is and however deep states have started states: what is no input, one that is not a plain object, is of no kind or does not say what its kind must, is a defect and gives back the configuration it was given, and work that ended without saying how has failed.',
     from: `${RFC} §11 rule 1; held-at-the-edge RFC §5.3`,
+    needs: BEHAVIOUR,
+  },
+  {
+    id: 'step.input-names-its-state',
+    says: 'A kernel says which state an input is for, from the configuration it is given to: the one a start, a stop, an event or an ask names, and for what comes back from outside the one whose work, timer, view or hold it is, still so once that state has left what it is owed. Whatever else the step runs, and whether it runs a handler or logs anything, does not change it. The input is read as a step reads it, so a field its kind does not have, or one no step would read, says nothing. A stop of everything, a drain, an asker that is gone, what is no input and what is not there are for none, and a hold that failed to be acquired is not there.',
+    from: 'review of pull request 298',
     needs: BEHAVIOUR,
   },
   {
@@ -1018,7 +1024,7 @@ export const CLAIMS = [
   },
   {
     id: 'handle.stop-leaves-in-order',
-    says: 'A stop leaves every state on a path, innermost first, as a move out of them would, and a stop of everything stops what was started last first. It says once that it has finished, when nothing it left is still owed, naming what it gave up.',
+    says: 'A stop leaves every state on a path, innermost first, as a move out of them would, and a stop of everything stops what was started last first. It says once that it has finished, when nothing it left is still owed, naming what it gave up. A state its starter stopped is said to have ended as the step ends that gives back the last of it, after what that step takes back.',
     from: 'docs/design.md, A step',
     needs: BEHAVIOUR,
   },
@@ -1041,6 +1047,18 @@ export const CLAIMS = [
     says: 'A callback the host gave that throws, its trace, defect report, log, subscriber, peer or view host, never ends a step early and never keeps the outputs behind it from leaving.',
     from: `${GUARANTEES}, Trusted-host boundary`,
     needs: HOSTED,
+  },
+  {
+    id: 'host.faults-bounded',
+    says: 'The host tells `fault` of every callback that threw, and keeps what the latest hundred threw alone, so one that throws at every step does not grow it for as long as it runs.',
+    from: 'review of master at 1a3ca389',
+    needs: { differential: 4 },
+  },
+  {
+    id: 'host.stop-settles-its-own',
+    says: 'The promise a stop gives settles when that stop has finished, with what that stop gave up. A stop can carry a number as its token, and the kernel says it again when that stop has finished, so a stop with nothing left to stop, asked for while an earlier one of the same state or of everything still waits, settles alone. A drain does the same with its own. A stop or a drain given as an input settles nobody’s promise, whatever token it gives, and leaves the time bound of a stop somebody waits for as it is. A stop of everything and a stop of one state are told apart whatever the state’s address is, the empty one included.',
+    from: 'review of master at 1a3ca389; review of pull request 298',
+    needs: BEHAVIOUR,
   },
   {
     id: 'host.time-never-goes-back',
@@ -1359,7 +1377,7 @@ export const CLAIMS = [
   },
   {
     id: 'host.store-runs-step',
-    says: 'The store runs each whole step through one `step` operation that gives back `committed` with its number, `aborted`, or `unknown`, while `committed()` only reads. A throw from any member of the store is `unknown`. Both `aborted` and `unknown` leave the configuration as it was before the step with none of its outputs leaving, report one defect naming the step and reason, close the system through the gate’s `stop` input at the last known durable number so every open ask ends `unconfirmed` and `onClose` begins with `aborted: ` or `unknown: `, take no input afterwards, reject an awaited `send` with `CommitFailed` carrying `kind` and `cause`, notify a failed `start`’s `taken` callback with `false` while still returning its handle, and produce no unhandled rejection for unawaited steps.',
+    says: 'The store runs each whole step through one `step` operation that gives back `committed` with its number, `aborted`, or `unknown`, while `committed()` only reads. A throw from any member of the store is `unknown`. Both `aborted` and `unknown` leave the configuration as it was before the step with none of its outputs leaving, report one defect naming the step, the reason and the state the step was for, close the system through the gate’s `stop` input at the last known durable number so every open ask ends `unconfirmed` and `onClose` begins with `aborted: ` or `unknown: `, take no input afterwards, reject an awaited `send` with `CommitFailed` carrying `kind` and `cause`, notify a failed `start`’s `taken` callback with `false` while still returning its handle, and produce no unhandled rejection for unawaited steps. The state is the one `step.input-names-its-state` says, whether the step failed before the store ran it or after. A stop of everything and a drain are for no one state, so their defect names none.',
     from: 'held-at-the-edge RFC §5.1',
     needs: { ...HOSTED, ...PACKAGE },
   },

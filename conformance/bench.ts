@@ -92,7 +92,7 @@ export const bench = (kernel: Kernel, options: { limits?: Partial<Limits>; unit?
     step: (input) => {
       const stepped = execute(b.history, kernel, b.config, { ...input, at: b.now++ } as Input, options.unit)
       b.config = stepped.config
-      b.all.push(...stepped.outputs)
+      for (const output of stepped.outputs) b.all.push(output)
       return stepped.outputs
     },
     start: (ref, state, given) =>
