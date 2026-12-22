@@ -158,6 +158,9 @@ returning `undefined` owes one `release(undefined)`. A missing result must never
    Keep the innermost-first exit order, declaration order for aborting acquisitions and acquisition
    order for giving back live handles. If an update still owns the next handle, retire every
    generation on exit but withhold later releases on that exit until the update settles or skips.
+   Signal short holds at retirement. Their listeners may be what lets the earlier update finish.
+   A short hold revokes reporting before aborting on setup failure. Apply the same observation
+   failure rules to its cleanup result as to any other acquisition.
    Issue the ready releases in order without waiting for each to complete. Independent exits do
    not share this queue. A blocked borrower can delay completion of its own release.
 
@@ -275,8 +278,11 @@ only the adapter can guard against a later unhandled rejection. An observable op
 takes a long time still waits for settlement.
 
 Keep a diagnostic for a failed release or uncertain cleanup until that landing publishes its
-handler or defect. If publication fails, the host reports the failure once, even on a late landing
-after close. A separate scheduler fault cannot pay this obligation. A call to `settled()` from
+handler or defect. The kernel records whether the matching failure handler ran or the step emitted
+the corresponding diagnostic. A skipped handler, a log entry or an unrelated defect leaves the
+obligation open. A handler that was entered still heard the failure if its store unit then threw.
+If delivery or publication fails, the host reports the failure once, even on a late landing after
+close. A separate scheduler fault cannot pay this obligation. A call to `settled()` from
 that diagnostic must wait for any release the landing still owes.
 
 Require an explicit, matching success for release before replacement. A malformed update cannot

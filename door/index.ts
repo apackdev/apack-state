@@ -1308,7 +1308,10 @@ interface HoldOptions<R, H extends string, E extends AnyEvent, I extends AnyEven
   readonly failed?: (this: void, failure: WorkFailure, scope: Scope<R, H, E, I>) => Next<R, H> | void
 }
 
-/** Short hold: acquires with the state's data and `{ signal, report }`, returning a cleanup (or nothing) run on release. */
+/**
+ * A short hold gets the state's data and `{ signal, report }`. Its signal aborts on retirement,
+ * even when the returned cleanup must wait for an earlier update to finish.
+ */
 type ShortHold<R, H extends string, E extends AnyEvent, I extends AnyEvent> = (
   this: void,
   data: Read<DataAt<R, H>>,

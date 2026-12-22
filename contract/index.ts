@@ -1288,6 +1288,8 @@ export interface Config {
 export interface Stepped {
   /** Work whose outcome this step gave up. Aborting its signal alone need not give up its outcome. */
   readonly discarded?: readonly number[]
+  /** This landing entered its failed handler or emitted a defect for this hold's failure. */
+  readonly holdFailureReported?: true
   readonly config: Config
   readonly outputs: readonly Output[]
 }

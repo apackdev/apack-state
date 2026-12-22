@@ -44,7 +44,12 @@ release ownership and receipt faults. No production comparison is claimed for fu
 independent model at every publication. The 810 schedules per kernel cover two reconciliation policies,
 zero to two selections in each of four intervals and either no failure or one of four fault positions.
 Here every issued operation starts. [The host cases](../../checks/differential/host-updates.test.mjs)
-separately delay entry, acknowledgement and durability.
+separately delay entry, acknowledgement and durability. They also force observer installation to
+fail on local, bound and foreign promises. A late update must never run against an already released
+handle, even if the state exits immediately. The [failure cases](../../checks/differential/hold-failures.test.mjs)
+check whether the handler actually heard the failure when a store unit skips or throws. The
+[short hold cases](../../checks/door/forms.test.mjs) make an earlier update wait for the later hold's
+abort signal and delay the cleanup itself at the scheduler.
 [A seeded comparison](../../checks/differential/changing-holds.test.mjs)
 runs 160 schedules with two declarations, duplicate landings and skips, comparing every output and idle
 decision. With forced GC, 32 replacements keep only the last handle and retirement signal. Neither
@@ -56,7 +61,8 @@ exercise live ancestors through entry-only holds and deferred child starts.
 Reproduce the targeted checks with the following commands in addition to the full check.
 
 ```sh
-node --expose-gc --test checks/differential/{changing-holds,host-updates}.test.mjs checks/real/open-files.test.mjs
+node --expose-gc --test checks/differential/{changing-holds,host-updates,hold-failures}.test.mjs
+node --expose-gc --test checks/door/forms.test.mjs checks/real/open-files.test.mjs
 npm run package:smoke
 node --expose-gc tools/holds-bench.mjs /path/to/base .
 ```

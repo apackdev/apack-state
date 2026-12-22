@@ -813,7 +813,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     readonly progress?: number
     readonly discarded: readonly number[] | undefined
     readonly unhandled: number | undefined
-    readonly resource?: number | undefined
+    readonly resource?: { readonly id: number; readonly reported: boolean } | undefined
   }
   const awaited = new Map<Body, SendWaiter>()
   /** What is told whether a start was taken, by the input, until the step that takes it. */
@@ -1123,14 +1123,13 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
   }
 
-  const finishFailure = (id: number, outputs?: readonly Output[]): void => {
+  const finishFailure = (id: number, reported = false): void => {
     const message = resourceFailures.get(id)
     if (message === undefined) return
     resourceFailures.delete(id)
-    // The failed handler or the kernel's own defect accounted for it. A
-    // suppressed callback, dropped commit or late result needs a fallback.
-    if (!outputs?.some((out) => out.kind === 'defect' || out.kind === 'log'))
-      safe('defect', () => outside.defect?.({ message }))
+    // A step can log the attempt and diagnose a faulty store unit even
+    // though the failed handler never ran. Only its own landing counts.
+    if (!reported) safe('defect', () => outside.defect?.({ message }))
   }
 
   const rememberFailure = (id: number, message: string): void => {
@@ -1968,7 +1967,7 @@ export const host = outsideHandler((ports: Ports): Host => {
             act(one, step?.number ?? 0)
           }
           if (pending !== undefined) cleanups.delete(pending)
-          if (leftStep?.resource !== undefined) finishFailure(leftStep.resource, output.outputs)
+          if (leftStep?.resource) finishFailure(leftStep.resource.id, leftStep.resource.reported)
           if (leftStep?.discarded) {
             for (const id of leftStep.discarded) {
               if (discarded.has(id)) discarded.set(id, 'published')
@@ -2327,15 +2326,15 @@ export const host = outsideHandler((ports: Ports): Host => {
       const started = changed?.kind === 'publish' && changed.changed.includes(input.ref)
       safe('taken', () => taken(started))
     }
-    let resource: number | undefined
+    let resource: LeavingStep['resource']
     if (resourceFailures.size && (input.kind === 'released' || input.kind === 'acquired' || input.kind === 'updated')) {
       // Bind only the failure already present for this landing. Publishing a
       // successful acquire can itself start a release with the same number.
       const id = input.kind === 'updated' ? input.operation : input.hold
-      if (resourceFailures.has(id)) resource = id
+      if (resourceFailures.has(id)) resource = { id, reported: !!stepped.holdFailureReported }
     }
     if (stepped.config === config && stepped.outputs.length === 0) {
-      if (resource !== undefined) finishFailure(resource)
+      if (resource) finishFailure(resource.id)
       watch.after?.()
       return released(waiter)
     }

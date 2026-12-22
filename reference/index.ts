@@ -428,6 +428,8 @@ interface Working {
   readonly withdrawn: number[]
   /** Work whose outcome can no longer be consumed, even if its signal was aborted earlier. */
   discarded?: number[]
+  /** Entering failed counts even when its store unit subsequently rolls back. */
+  holdFailureReported?: true
   readonly queue: Queued[]
   head: number
   readonly handled: Handled[]
@@ -2745,6 +2747,11 @@ const finishHolds = (w: Working): void => {
   }
 }
 
+const holdDefect = (w: Working, ref: string, message: string): void => {
+  w.holdFailureReported = true
+  defect(w, message, { ref })
+}
+
 /** A landing becomes a fact before its handler runs. Handler rollback cannot undo the physical result. */
 const tellHold = (
   w: Working,
@@ -2756,7 +2763,7 @@ const tellHold = (
   const handler = failure ? declared.failed : declared.acquired
   if (!handler) {
     if (failure && phase !== 'releasing')
-      defect(w, `${hold.where}: ${phase} ${name} failed and it declares no failed: ${failure.message}`, { ref })
+      holdDefect(w, ref, `${hold.where}: ${phase} ${name} failed and it declares no failed: ${failure.message}`)
     return
   }
   if (w.refusing) return
@@ -2765,9 +2772,11 @@ const tellHold = (
     apply(
       w,
       ref,
-      within(w, ref, depth, (scope) =>
-        failure ? forStep(must(declared.failed))(failure, scope) : forStep(must(declared.acquired))(scope),
-      ),
+      within(w, ref, depth, (scope) => {
+        if (!failure) return forStep(must(declared.acquired))(scope)
+        w.holdFailureReported = true
+        return forStep(must(declared.failed))(failure, scope)
+      }),
     ),
   )
 }
@@ -2783,7 +2792,7 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
   if (input.kind === 'released') {
     if (phase.kind !== 'releasing') return
     const unknown = input.unconfirmed || malformed
-    if (failed && !unknown) defect(w, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`, { ref })
+    if (failed && !unknown) holdDefect(w, ref, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`)
     if (left || !changing) return removeHold(w, hold)
     const cause =
       failed ?? (unknown ? { kind: 'failed' as const, message: 'release acknowledgement unconfirmed' } : undefined)
@@ -2821,7 +2830,7 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
         }
       : hold.failure
   if (changing && obsolete && failed && uncertain(failed) && !fault)
-    defect(w, `${hold.where}: ${phase.kind} ${hold.name} failed: ${failed.message}`, { ref })
+    holdDefect(w, ref, `${hold.where}: ${phase.kind} ${hold.name} failed: ${failed.message}`)
   const notify = !left && !retiring && !quarantine && !skip
   const obtained = phase.kind === 'acquiring' && !skip && !failed
   let next: HoldEntry
@@ -3924,7 +3933,12 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
   finishHolds(w)
   joined(w)
   const result = finish(w, config)
-  return w.discarded?.length ? { ...result, discarded: w.discarded } : result
+  if (!w.discarded?.length && !w.holdFailureReported) return result
+  return {
+    ...result,
+    ...(w.discarded?.length && { discarded: w.discarded }),
+    ...(w.holdFailureReported && { holdFailureReported: true }),
+  }
 }
 
 const snapshot = (config: Config): Readonly<Record<string, Value>> => {

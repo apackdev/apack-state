@@ -7,7 +7,7 @@
 //   `entered: (scope) => ...`    a `setup`, whose change may be a draft's edit
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
-import { type Data, type Def, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
+import { type AcquireScope, type Data, type Def, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { composedResult, withEdits, type Editing } from '../contract/result.ts'
 import {
   handler,
@@ -24,6 +24,7 @@ import {
 import {
   adopt,
   inspectThenable,
+  unobservedHold,
   type Then,
   type InvokeWork,
   type WorkReturn,
@@ -534,8 +535,8 @@ type ListenableSignal = Signal & {
 }
 
 /**
- * A short hold's own signal, linked to the host's acquire signal so leaving while acquiring aborts immediately, and
- * kept alive until `abort()` runs on release, close, or acquire failure — aborting once and never twice.
+ * A short hold spans the whole generation. Retirement can unblock an earlier update that must settle before
+ * the host can schedule this hold's cleanup. The local signal also aborts on setup failure and direct release.
  */
 const holdSignal = (
   hostSignal: ListenableSignal | undefined,
@@ -563,14 +564,7 @@ const holdSignal = (
     detach?.()
     rawAbort()
   }
-  if (hostSignal !== undefined) {
-    if (hostSignal.aborted) {
-      abort()
-    } else if (typeof hostSignal.addEventListener === 'function') {
-      hostSignal.addEventListener('abort', abort)
-      unlisten = () => hostSignal.removeEventListener?.('abort', abort)
-    }
-  }
+  if (hostSignal !== undefined) unlisten = onAbort(hostSignal, abort)
   return { signal, abort }
 }
 
@@ -582,14 +576,20 @@ interface ShortHeld {
 /**
  * A short hold written as a function, turned into the contract `Hold` it is: `args` hands the state's data, `acquire`
  * runs the function with `(data, { signal, report })` on a signal that lives until the hold is let go and checks that
- * it gives a cleanup function or nothing, and `release` aborts that signal once before calling the returned cleanup
+ * it gives a cleanup function or nothing, and `release` ensures the signal has aborted before calling the cleanup
  * and returning its result so the host waits on an asynchronous cleanup.
  */
 const shortHold = (acquire: Fn): Table => ({
   args: (data: Data) => data,
   acquire: (input: unknown, scope: unknown): unknown => {
-    const hostScope = scope as { readonly signal?: ListenableSignal; readonly report: unknown }
-    const own = holdSignal(hostScope.signal)
+    const hostScope = scope as Partial<AcquireScope>
+    const own = holdSignal(hostScope.retiring ?? hostScope.signal)
+    // The door can see failure before the host receives the rejection.
+    // Revoke authority even inside the short hold's own abort listeners.
+    const report: AcquireScope['report'] = (event) => {
+      if (!own.signal.aborted) hostScope.report?.(event)
+    }
+    const unreadable = (cause: unknown) => unobservedHold('unreadable short hold result', cause)
     const check = (value: unknown): ShortHeld => {
       if (value === undefined) return { abort: own.abort, cleanup: undefined }
       if (typeof value !== 'function') {
@@ -599,7 +599,7 @@ const shortHold = (acquire: Fn): Table => ({
     }
     let gave: unknown
     try {
-      gave = acquire(input, { signal: own.signal, report: hostScope.report })
+      gave = acquire(input, { signal: own.signal, report })
     } catch (error) {
       own.abort()
       throw error
@@ -607,7 +607,7 @@ const shortHold = (acquire: Fn): Table => ({
     const inspected = inspectThenable(gave)
     if (inspected.kind === 'threw') {
       own.abort()
-      throw inspected.error
+      throw unreadable(inspected.error)
     }
     if (inspected.kind === 'value') {
       try {
@@ -633,6 +633,9 @@ const shortHold = (acquire: Fn): Table => ({
         own.abort()
         box.reject(error)
       },
+      undefined,
+      undefined,
+      unreadable,
     )
     return box.thenable
   },

@@ -529,6 +529,8 @@ interface Working {
   readonly withdrawn: number[]
   /** Work whose outcome can no longer be consumed, even if its signal was aborted earlier. */
   discarded?: number[]
+  /** Entering failed counts even when its store unit subsequently rolls back. */
+  holdFailureReported?: true
   /** What the step has queued, taken from `head` on. */
   readonly back: Queued[]
   head: number
@@ -2923,6 +2925,11 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
   }
 }
 
+const holdDefect = (w: Working, ref: string, message: string): void => {
+  w.holdFailureReported = true
+  defect(w, message, { ref })
+}
+
 // Retain the slot across physical landings. Install the new obligation before a callback can exit.
 const landed = (w: Working, h: HoldEntry, s: Selection, status: 'vacant' | 'held'): void => {
   if (s.left && status === 'held') {
@@ -2973,7 +2980,7 @@ const obtained = (
   const blocked = (retire && !skipped) || uncertain(failed)
   const obsolete = cancelled || s.retiring
   if (obsolete && uncertain(failed) && !retire)
-    defect(w, `${h.where}: acquiring ${h.name} failed: ${must(failed).message}`, { ref: h.ref })
+    holdDefect(w, h.ref, `${h.where}: acquiring ${h.name} failed: ${must(failed).message}`)
   if (skipped || failed) {
     const current = failed && !skipped && !obsolete && !s.left && !retire
     const cause = failed ?? { kind: 'failed' as const, message: 'unconfirmed lifecycle call' }
@@ -3019,7 +3026,7 @@ const updated = (
   const success = !cancelled && !failed && !retire && !skipped
   const blocked = (retire && !skipped) || uncertain(failed)
   if ((cancelled || s.left) && uncertain(failed) && !retire)
-    defect(w, `${h.where}: updating ${h.name} failed: ${must(failed).message}`, { ref: h.ref })
+    holdDefect(w, h.ref, `${h.where}: updating ${h.name} failed: ${must(failed).message}`)
   const cause = failed ?? { kind: 'failed' as const, message: 'unconfirmed lifecycle call' }
   landed(
     w,
@@ -3139,16 +3146,17 @@ const tellHold = (w: Working, hold: HoldEntry, failed: WorkFailure | undefined, 
   }
   const handler = hold.hold.failed
   if (handler === undefined) {
-    defect(w, `${hold.where}: ${phase} ${hold.name} failed and it declares no failed: ${failed.message}`, {
-      ref: r.ref,
-    })
+    holdDefect(w, r.ref, `${hold.where}: ${phase} ${hold.name} failed and it declares no failed: ${failed.message}`)
     return
   }
   handle(w, record, () =>
     apply(
       w,
       r.ref,
-      within(w, r.ref, hold.depth, (scope) => forStep(handler)(failed, scope)),
+      within(w, r.ref, hold.depth, (scope) => {
+        w.holdFailureReported = true
+        return forStep(handler)(failed, scope)
+      }),
     ),
   )
 }
@@ -3166,7 +3174,7 @@ const released = (w: Working, id: number, failed: WorkFailure | undefined, uncon
   const hold = generation(w, id)
   if (hold === undefined || hold.status !== 'releasing') return
   if (failed !== undefined && !unconfirmed)
-    defect(w, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`, { ref: hold.ref })
+    holdDefect(w, hold.ref, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`)
   if (hold.changing) return returned(w, hold, hold.changing, failed, unconfirmed)
   w.s.holds = drop(w.s.holds, id)
   w.s.busy--
@@ -4553,7 +4561,12 @@ const advance = (
   if (w.s.affected.size) reconcileHolds(w)
   join(w)
   const result = finish(w, config)
-  return w.discarded?.length ? { ...result, discarded: w.discarded } : result
+  if (!w.discarded?.length && !w.holdFailureReported) return result
+  return {
+    ...result,
+    ...(w.discarded?.length && { discarded: w.discarded }),
+    ...(w.holdFailureReported && { holdFailureReported: true }),
+  }
 }
 
 const snapshot = (config: Config): Readonly<Record<string, Value>> => {

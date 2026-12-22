@@ -732,7 +732,8 @@ Settled in it, each a claim in [claims.md](claims.md):
   may still be running. The host reports uncertain cleanup, blocks the slot, and abandons a handle
   that an update might still be using. Calling `release` could race that update. Confirm cleanup
   externally before restarting an exclusive resource.
-  The host preserves a cleanup failure until publication and reports it if the landing is lost.
+  The host preserves a cleanup failure until publication. It reports the failure if the landing is lost
+  or if a store unit skips the handler. A log entry or an unrelated defect cannot discharge it.
 - **Reports are internal events.** The `report` passed to `acquire` lasts until failure or retirement.
   Only the adapter's callback can submit a live report. A delayed receipt does not extend its lifetime.
   An update can report only while running. Delivery checks ownership again after postponement.
@@ -1496,7 +1497,9 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   so the host waits on an asynchronous cleanup. Both hold forms follow one signal rule: a signal lives as long as the
   call it was handed to — a contract hold's `acquire` signal ends when `acquire` lands (held by
   `checks/differential/host.test.mjs`), while a short hold's function is the whole hold so its signal lives until the
-  hold is let go (aborting once on state exit, `close()`, acquire throw/rejection, or leaving while still acquiring).
+  hold retires. Its signal aborts once on published retirement, `close()`, setup failure or exit while
+  still acquiring. An earlier update can delay cleanup, but listeners receive cancellation immediately.
+  A failed setup revokes its own report callback before running abort listeners.
   It has `report` (to its own state) and no `tell`: a hold that needs to tell a peer reports to an `internal` handler,
   which tells. Being a hold, one on a state left in the step that enters it is withdrawn with the rest of what that
   step began: it never runs, and nothing of it is undone.

@@ -767,7 +767,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.operation-owner',
-    says: 'Each acquire, update and release invokes its adapter at most once and pays its debt once. Exit revokes queued acquisition, including a short hold. The host observes actual settlement independently of port acknowledgement and retains responsibility for late handles even after a port fault. A failed release or uncertain cleanup is reported even if its landing cannot publish.',
+    says: 'Each acquire, update and release invokes its adapter at most once and pays its debt once. Exit revokes queued acquisition, including a short hold. The host observes actual settlement independently of port acknowledgement and retains responsibility for late handles even after a port fault. A failed release or uncertain cleanup is reported even if its landing cannot publish or a store unit skips its handler.',
     from: 'held-at-the-edge RFC §6.4, docs/held-finished.md, Who can start and finish a call',
     needs: PROTOCOL,
   },
@@ -1151,7 +1151,7 @@ export const CLAIMS = [
   },
   {
     id: 'door.short-hold',
-    says: 'A short hold (`holds: (hold) => ({ name: hold((data, { signal, report }) => cleanup) })`) is a contract hold whose `args` passes the state’s data, whose `acquire` receives `{ signal, report }` with no `tell` and returns a cleanup function or `undefined` (synchronously or via a promise; anything else is a defect). A signal lives as long as the call it was handed to: a contract hold’s acquire signal ends when `acquire` lands (held by `checks/differential/host.test.mjs`, where an acquired contract hold’s signal is not aborted on `close()`), while a short hold’s function is the whole hold so its signal lives until the hold is let go. Leaving the state (or closing the system) aborts the short hold’s signal once, then calls the returned cleanup and returns its result so the host waits on an asynchronous cleanup; throwing or rejecting in a short hold aborts its signal once too, and leaving while an async short hold is still acquiring aborts it once and never twice. A hold that needs to tell a peer reports an event to an `internal` handler, which tells. The hold of a state left in the step that enters it is never acquired, and nothing of it is released.',
+    says: 'A short hold (`holds: (hold) => ({ name: hold((data, { signal, report }) => cleanup) })`) is a contract hold whose `args` passes the state’s data, whose `acquire` receives `{ signal, report }` with no `tell` and returns a cleanup function or `undefined` (synchronously or via a promise; anything else is a defect). A signal lives as long as the call it was handed to: a contract hold’s acquire signal ends when `acquire` lands (held by `checks/differential/host.test.mjs`, where an acquired contract hold’s signal is not aborted on `close()`), while a short hold’s function is the whole hold so its signal lives until the hold is let go. Retirement or close aborts the short hold’s signal once, even when an earlier update delays its cleanup. The host waits for asynchronous cleanup. Failed setup revokes reports before abort listeners run. Exit during acquisition also aborts once. A hold that needs to tell a peer reports an event to an `internal` handler, which tells. The hold of a state left in the step that enters it is never acquired, and nothing of it is released.',
     from: 'held-at-the-edge RFC §6.3, decision 5',
     needs: { ...TYPES, exemplar: 2, real: 5 },
   },
