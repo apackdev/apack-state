@@ -2,7 +2,7 @@
 // acknowledge that result, but never supplies a handle or decides success.
 import { outsideHandler } from '../contract/change.ts'
 import type { Settled } from '../contract/index.ts'
-import { adopt, inspectThenable, type Then } from '../contract/work.ts'
+import { adopt, inspectThenable, unobservedHold } from '../contract/work.ts'
 import { landingOf } from './handover.ts'
 import type { Calls, Landed } from './index.ts'
 
@@ -48,7 +48,7 @@ export function resourceCall(
   adapter: ((running: () => boolean) => unknown) | undefined,
   closed: () => boolean,
   abort: () => void,
-  capture: (result: Extract<Landed, { ok: false }>) => Extract<Settled, { ok: false }>,
+  capture: (result: Extract<Landed, { ok: false }>, unobserved: boolean) => Extract<Settled, { ok: false }>,
   finish: ((actual: ResourceResult, confirmed: () => boolean, skipped: boolean) => void) | undefined,
   fault: (error: unknown, threw: boolean) => void,
 ): ResourceCall {
@@ -56,6 +56,7 @@ export function resourceCall(
   let started = false
   let actual: ResourceResult | undefined
   let settled = false
+  let unobserved = false
   let takeover = false
   let ended = false
   let broken = false
@@ -79,18 +80,19 @@ export function resourceCall(
     // Formatting a failure can reenter through its getters. End reports first
     // and keep the normalized failure private until its receipt is acknowledged.
     settled = true
-    actual = result.ok ? result : capture(result)
+    actual = result.ok ? result : capture(result, unobserved)
     complete()
     return receipt
   }
 
-  // A failure to observe a potential handle leaves setup uncertain at any
-  // depth. A custom thenable can also throw to express an ordinary rejection.
-  function unreadable(cause: unknown, method?: Then) {
-    if (kind !== 'acquire' || (method !== undefined && method !== Promise.prototype.then)) return cause
-    return Object.assign(new Error(`unreadable acquire result for hold ${hold}`, { cause }), {
-      code: 'HOLD_RELEASE_UNCONFIRMED',
-    })
+  // Only an explicit rejection (or a throw by the adapter itself) establishes
+  // failure. An observer can throw before it attaches to a still-running call,
+  // including a bound or foreign promise. Never infer settlement from its identity.
+  function unreadable(cause: unknown) {
+    if (kind === 'release') return cause
+    unobserved = true
+    const risk = kind === 'update' ? ', handle may still be in use and cannot be released' : ''
+    return unobservedHold(`unreadable ${kind} result for hold ${hold}${risk}`, cause)
   }
 
   const enter = outsideHandler(() => {
@@ -108,6 +110,8 @@ export function resourceCall(
       return new Promise<symbol>((resolve) => {
         const success = outsideHandler((value: unknown) => resolve(settle({ ok: true, value })))
         const failure = outsideHandler((error: unknown) => resolve(settle({ ok: false, error })))
+        // Attach the intrinsic immediately. Custom thenables run in a separate
+        // promise job. Both paths use the same uncertainty rule.
         if (read.fn === Promise.prototype.then) {
           try {
             Reflect.apply(read.fn, read.target, [success, failure])

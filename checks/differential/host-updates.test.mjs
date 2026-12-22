@@ -17,6 +17,10 @@ const changing = (methods, on = {}) =>
     on: { SET: ({ value }) => ({ data: { selected: value } }), ...on },
   })
 
+// oxlint-disable-next-line unicorn/no-thenable -- still a native promise, with a different method identity
+const bindThen = (promise) => Object.defineProperty(promise, 'then', { value: promise.then.bind(promise) })
+// oxlint-disable-next-line unicorn/no-thenable -- model third-party promise resolution
+const wrap = (value) => ({ then: (resolve) => resolve(value) })
 const choose = (h, value) => h.send('s', { type: 'SET', value })
 const acknowledge = (receipt, landed) => landed({ ok: true, value: receipt })
 const make = (kernel, t, ports) => {
@@ -504,6 +508,112 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     )
   }
 
+  // holds: held.serial-updates
+  for (const observer of ['native', 'bound', 'foreign', 'nested', 'getter', 'cycle', 'reject']) {
+    for (const end of ['current', 'supersede', 'stop', 'close']) {
+      test(name + ': update observation ' + observer + ' during ' + end, async (t) => {
+        const pending = Promise.withResolvers()
+        t.after(() => pending.resolve())
+        const calls = [],
+          failures = [],
+          defects = []
+        let ready, updating, retiring
+        const handle = { value: 'A' }
+        const h = make(kernel, t, {
+          outside: { defect: (d) => defects.push(d.message) },
+          watch: {
+            leaves: (o) => {
+              if (o.kind === 'availability') ready = o.status === 'ready' ? o.revision : undefined
+            },
+          },
+        })
+        h.start(
+          's',
+          changing({
+            acquire(value, scope) {
+              calls.push('acquire ' + value)
+              retiring = scope.retiring
+              return handle
+            },
+            update(h, value, { signal }) {
+              calls.push('start ' + value)
+              const apply = () => {
+                h.value = value
+                calls.push('apply ' + value)
+              }
+              if (value !== 'B') return apply()
+              updating = signal
+              if (observer === 'reject') return Promise.reject(Error('explicit rejection'))
+              const p = pending.promise.then(apply)
+              if (observer === 'getter')
+                // oxlint-disable-next-line unicorn/no-thenable -- cannot read the returned operation
+                return Object.defineProperty({}, 'then', {
+                  get() {
+                    throw Error('getter')
+                  },
+                })
+              if (observer === 'cycle')
+                return {
+                  // oxlint-disable-next-line unicorn/no-thenable -- a cycle says nothing about the outstanding mutation
+                  then(resolve) {
+                    resolve(this)
+                  },
+                }
+              const source =
+                observer === 'foreign'
+                  ? runInNewContext('new Promise(resolve=>join(resolve))', { join: (resolve) => p.then(resolve) })
+                  : p
+              if (observer === 'bound') bindThen(source)
+              Object.defineProperty(source, 'constructor', {
+                get() {
+                  throw Error('attachment failed')
+                },
+              })
+              return observer === 'nested' ? wrap(source) : source
+            },
+            failed(f) {
+              failures.push(f)
+            },
+            release() {
+              calls.push('release')
+            },
+          }),
+        )
+        await h.settled()
+        const first = choose(h, 'B')
+        if (end === 'supersede') await choose(h, 'C')
+        if (end === 'stop') await h.stop()
+        if (end === 'close') h.close('test')
+        await first
+        await h.settled()
+        const before = [...calls]
+        pending.resolve()
+        await turn()
+        if (observer === 'reject') {
+          if (end === 'supersede') assert.deepEqual(before, ['acquire A', 'start B', 'start C', 'apply C'])
+          else assert.deepEqual(before, ['acquire A', 'start B', 'release'])
+          return
+        }
+        assert.deepEqual(before, ['acquire A', 'start B'])
+        assert.deepEqual(calls, [...before, 'apply B'])
+        assert.equal(updating.aborted, true)
+        assert.equal(retiring.aborted, true)
+        assert.equal(ready, undefined)
+        if (end === 'current') {
+          assert.equal(failures[0]?.error?.code, 'HOLD_RELEASE_UNCONFIRMED')
+          await choose(h, 'D')
+        }
+        await h.stop()
+        assert.equal(
+          failures.length + defects.filter((m) => m.includes('unreadable update')).length,
+          1,
+          JSON.stringify({ failures, defects }),
+        )
+        assert.deepEqual(calls, [...before, 'apply B'])
+      })
+    }
+  }
+
   // holds: held.confirmed-handoff
   test(name + ': a thenable that removes then can hand over its own handle', async (t) => {
     const released = []
@@ -533,14 +643,16 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     'deep unreadable',
     'promise unreadable',
     'nested promise unreadable',
+    'bound promise unreadable',
+    'foreign promise unreadable',
+    'nested foreign promise unreadable',
+    'throwing observer',
   ]) {
     test(name + ': only a clean setup failure can acquire a later target, ' + mode, async (t) => {
       const calls = [],
         failures = []
       const clean = mode === 'clean' || mode === 'nested rejection'
       let reads = 0
-      // oxlint-disable-next-line unicorn/no-thenable -- model third-party promise resolution
-      const wrap = (value) => ({ then: (resolve) => resolve(value) })
       const h = make(kernel, t)
       h.start(
         's',
@@ -566,9 +678,21 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
             if (mode === 'nested rejection') return wrap({ then: (_, reject) => reject(Error('failed safely')) })
             if (mode === 'unconfirmed')
               throw Object.assign(Error('could not unwind'), { code: 'HOLD_RELEASE_UNCONFIRMED' })
-            // oxlint-disable-next-line unicorn/no-thenable -- unknown result, do not infer a handle
             const native = mode.includes('promise')
-            const handle = Object.defineProperty(native ? Promise.resolve({}) : {}, native ? 'constructor' : 'then', {
+            if (mode === 'throwing observer')
+              return {
+                // oxlint-disable-next-line unicorn/no-thenable -- throwing before either callback leaves setup unknown
+                then() {
+                  throw Error('attachment failed')
+                },
+              }
+            const source = mode.includes('foreign')
+              ? runInNewContext('Promise.resolve({})')
+              : native
+                ? Promise.resolve({})
+                : {}
+            if (mode.startsWith('bound')) bindThen(source)
+            const handle = Object.defineProperty(source, native ? 'constructor' : 'then', {
               get() {
                 reads++
                 throw Error('unreadable')
@@ -602,6 +726,24 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     const code = 'HOLD_RELEASE_UNCONFIRMED'
     const cause = Error('could not close')
     for (const [reason, blocked] of [
+      [
+        Object.defineProperty(Object.assign(Error(), { code }), 'message', {
+          get() {
+            delete this.code
+            return 'formatting after capture'
+          },
+        }),
+        true,
+      ],
+      [
+        new Proxy(Object.assign(Error('failed'), { code }), {
+          get(target, key) {
+            if (key === 'code') throw Error('unreadable')
+            return Reflect.get(target, key)
+          },
+        }),
+        true,
+      ],
       [{ code, cause }, true],
       [{ cause, code }, true],
       [Object.assign(Object.create(null), { code, cause }), true],
@@ -898,6 +1040,42 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     await h.settled()
     assert.equal(defects.length, 1)
     assert.match(defects[0], /second cleanup failed/)
+  })
+
+  test(name + ': keeping expired update reports does not pin the released handle', async (t) => {
+    const reports = []
+    let ref
+    const h = make(kernel, t)
+    h.start(
+      's',
+      changing({
+        acquire() {
+          const handle = {}
+          ref = new WeakRef(handle)
+          return handle
+        },
+        update(_, _value, { report }) {
+          reports.push(report)
+        },
+        release() {},
+      }),
+    )
+    await h.settled()
+    await choose(h, 'B')
+    await h.settled()
+    await h.stop()
+    await h.settled()
+    setFlagsFromString('--expose-gc')
+    const gc = runInNewContext('gc')
+    for (let i = 0; i < 8; i++) {
+      await turn()
+      gc()
+      if (!ref.deref()) break
+    }
+    assert.equal(ref.deref(), undefined)
+    assert.equal(reports.length, 1)
+    reports[0]({ type: 'LATE' })
+    assert.deepEqual(h.faults, [])
   })
 
   // holds: held.serial-updates

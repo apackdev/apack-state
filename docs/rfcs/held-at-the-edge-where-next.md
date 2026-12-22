@@ -1164,6 +1164,8 @@ input or allow an old grant against new data.
   A clean failure can recover on later, structurally different valid arguments. An invalid selection
   does not reset a failure. An uncertain teardown blocks reuse.
   A failed update may have changed the resource. Stop granting access and retire it.
+  If the host cannot observe settlement, report uncertain cleanup. An unobservable update may still
+  use its handle, so abandon the handle and block replacement. Never run release against a live mutation.
 - Publish lifecycle decisions through the durability gate. A successful acquire gives the host something to
   clean up immediately. Only publication of the accepting step makes the instance available to work.
 - Separate [invocation, settlement and acknowledgement](../held-finished.md#who-can-start-and-finish-a-call).

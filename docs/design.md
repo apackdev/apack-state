@@ -728,6 +728,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   A clean failure waits for structurally different valid arguments. Invalid selections do not enable
   a retry. Uncertain setup or teardown blocks that slot until exit.
   If an adapter cannot unwind partial setup, throw with `code: 'HOLD_RELEASE_UNCONFIRMED'`.
+  Return an observable promise or explicitly reject it. If observation itself fails, setup or an update
+  may still be running. The host reports uncertain cleanup, blocks the slot, and abandons a handle
+  that an update might still be using. Calling `release` could race that update. Confirm cleanup
+  externally before restarting an exclusive resource.
   The host preserves a cleanup failure until publication and reports it if the landing is lost.
 - **Reports are internal events.** The `report` passed to `acquire` lasts until failure or retirement.
   Only the adapter's callback can submit a live report. A delayed receipt does not extend its lifetime.

@@ -27,6 +27,10 @@ export function wrapWork(invoke: InvokeWork) {
   return direct
 }
 
+// The door also observes short holds before the host sees their cleanup.
+export const unobservedHold = (message: string, cause: unknown) =>
+  Object.assign(new Error(message, { cause }), { code: 'HOLD_RELEASE_UNCONFIRMED' })
+
 export type Then = (resolve: (value: unknown) => void, reject: (error: unknown) => void) => unknown
 
 type Inspected =
@@ -57,8 +61,8 @@ export const adopt = outsideHandler(
     seen: Set<unknown> = new Set([target]),
     later?: (run: () => void) => void,
     // A resource can have been obtained even when inspecting its then field or
-    // installing native promise observers throws. Preserve explicit rejection.
-    inspectionFailure?: (error: unknown, method?: Then) => unknown,
+    // installing observers throws. Preserve explicit rejection separately.
+    inspectionFailure?: (error: unknown) => unknown,
   ): void => {
     // The door may follow synchronous resolutions on this stack. The host schedules
     // each then call in a separate promise job, still reading then at resolution.
@@ -96,7 +100,7 @@ export const adopt = outsideHandler(
       try {
         Reflect.apply(current.fn, current.target, [resolve, reject])
       } catch (error) {
-        if (!done) reject(inspectionFailure ? inspectionFailure(error, current.fn) : error)
+        if (!done) reject(inspectionFailure ? inspectionFailure(error) : error)
       }
       calling = false
       if (pending === undefined) return

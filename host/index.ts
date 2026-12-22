@@ -534,6 +534,16 @@ const normaliseThrown = (
       let code: string | number | undefined
       let hasCause = false
       let rawCause: unknown
+      // Preserve the adapter's own cleanup marker before formatting can
+      // change it. Some proxy errors refuse reads but expose data fields.
+      let ownCode: PropertyDescriptor | undefined
+      if (depth === 0 && control.resource) {
+        try {
+          ownCode = Object.getOwnPropertyDescriptor(thrown, 'code')
+        } catch {
+          // Fall back to the ordinary guarded Error read below.
+        }
+      }
       try {
         const rawName: unknown = thrown.name
         if (typeof rawName === 'string') name = rawName
@@ -552,7 +562,8 @@ const normaliseThrown = (
         // Ignore throwing getter on error message
       }
       try {
-        const rawCode: unknown = (thrown as { readonly code?: unknown }).code
+        const rawCode: unknown =
+          ownCode && 'value' in ownCode ? ownCode.value : (thrown as { readonly code?: unknown }).code
         if (typeof rawCode === 'string' || typeof rawCode === 'number') code = rawCode
       } catch {
         // Ignore throwing getter on error code
@@ -575,11 +586,14 @@ const normaliseThrown = (
       } else {
         summary = name
       }
+      const cause = hasCause ? normaliseThrown(rawCause, control, seen, depth + 1) : undefined
+      if (depth === 0 && control.resource && code === 'HOLD_RELEASE_UNCONFIRMED' && cause)
+        summary += `: ${cause.message}`
       const plain = {
         name,
         message,
         ...(code === undefined ? {} : { code }),
-        ...(hasCause ? { cause: normaliseThrown(rawCause, control, seen, depth + 1).plain } : {}),
+        ...(cause ? { cause: cause.plain } : {}),
       }
       try {
         // Native stack formatting can run other getters again. Keep the failure as captured above.
@@ -709,8 +723,12 @@ interface Holding {
   readonly release: (held: unknown) => unknown
   operation?: ResourceCall
   /** A box distinguishes a real undefined from no handle. */
-  handle?: { value: unknown }
+  handle?: { value: unknown } | 'abandoned'
 }
+
+// Look up the box at invocation. Capturing it in the scope shared by report
+// would let an expired callback keep a released handle alive.
+const usable = (holding: Holding) => (holding.handle === 'abandoned' ? undefined : holding.handle)
 
 export const host = outsideHandler((ports: Ports): Host => {
   const { kernel, store, clock } = ports
@@ -1135,9 +1153,23 @@ export const host = outsideHandler((ports: Ports): Host => {
 
   const giveBack = (hold: number, holding: Holding): void => {
     if (holding.operation || !holding.handle) return
-    const { release } = holding
+    const { release, handle } = holding
     live.delete(hold)
     abort(holding.retiring)
+    if (handle === 'abandoned') {
+      // Observation failed while the adapter could still be using the handle.
+      // The update already reported the risk. Account for the release debt
+      // without invoking user code or giving the kernel a successful handoff.
+      holdings.delete(hold)
+      if (closed === undefined)
+        send({
+          kind: 'released',
+          hold,
+          unconfirmed: true,
+          outcome: { ok: false, failure: { kind: 'failed', message: 'update settlement unknown' } },
+        })
+      return
+    }
     landing++
     holding.operation = resourceCall(
       'release',
@@ -1145,7 +1177,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       hold,
       dispatch,
       holding.simulation,
-      () => release(holding.handle!.value),
+      () => release(handle.value),
       () => closed !== undefined,
       () => {},
       resourceFailure,
@@ -1643,7 +1675,7 @@ export const host = outsideHandler((ports: Ports): Host => {
           kind === 'acquire'
             ? { release: output.release, simulation: {}, retiring: new AbortController() }
             : holdings.get(hold)
-        if (!holding || (kind === 'update' && !holding.handle)) {
+        if (!holding || (kind === 'update' && !usable(holding))) {
           if (kind === 'update') missingHandle(hold, output.operation)
           break
         }
@@ -1663,7 +1695,7 @@ export const host = outsideHandler((ports: Ports): Host => {
             if (kind === 'update') {
               const { fn, input, operation } = output
               return fn(
-                holding.handle!.value,
+                usable(holding)!.value,
                 input,
                 entryPoints<HoldScope>({
                   signal,
@@ -1692,10 +1724,16 @@ export const host = outsideHandler((ports: Ports): Host => {
             abort(controller)
             abort(holding.retiring)
           },
-          (result) => {
-            // A rejected acquisition has no generation from which to report.
+          (result, unobserved) => {
             // Revoke before even a getter on the thrown value can call out.
-            if (kind === 'acquire') live.delete(hold)
+            // A real rejection (including a failed unwind) ends the mutation.
+            // An observation failure leaves it unsafe even to run release.
+            if (kind === 'acquire' || unobserved) live.delete(hold)
+            if (kind === 'update' && unobserved) {
+              holding.handle = 'abandoned'
+              abort(controller)
+              abort(holding.retiring)
+            }
             const failure = resourceFailure(result)
             if (kind === 'acquire') abort(holding.retiring)
             return failure

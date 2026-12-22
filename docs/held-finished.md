@@ -241,7 +241,7 @@ must converge from that state. If the adapter cannot restore arbitrary partial c
 |---|---|
 | Acquire fails cleanly | Keep the cause while entered. Reject waiters for that target. A later distinct target can acquire again. |
 | Current update fails | Revoke access, record the failed target and retire the possibly altered instance. Only confirmed teardown and a later distinct target allow a new acquisition. |
-| Superseded update settles after cancellation | Suppress the obsolete application failure. Restore the latest target or finish retirement. Observe all promise rejections. |
+| Superseded update settles after cancellation | Suppress the obsolete application failure. Restore the latest target or finish retirement. Observe all accessible promise rejections. |
 | Release fails, an acquire result is unreadable, or the generation's teardown or superseded update times out | Record uncertainty separately. Refuse grants and automatic retries on this slot, even on a later argument change. Keep responsibility for late results. |
 
 A distinct target requires structurally different valid arguments. A failed B followed by an
@@ -255,9 +255,24 @@ also deliver that failure to its `failed` handler. Preserve the cause and phase.
 unwind partial setup before reporting a clean acquisition failure. If its unwind fails, treat ownership
 as uncertain. The design requires an explicit way for an adapter to indicate this case. Use a reserved
 failure code `HOLD_RELEASE_UNCONFIRMED` on the thrown error. On a plain rejection object, use an own
-data property. The host preserves it even if other details cannot be copied. A cycle of callable
-thenables during acquisition also leaves setup uncertain. An object that removes its `then` before
-resolving to itself is a valid handle.
+data property. For an Error, give it an own data property too. The host saves that code before
+formatting the error, even when other details cannot be copied.
+
+A throw from the adapter body or an explicit rejection ends the operation. A throw while reading
+`then`, installing an observer or following a nested thenable leaves its outcome unknown. So does
+a cycle of callable thenables. Method identity cannot distinguish a clean rejection from a failed
+attachment. This applies equally to bound methods and promises from another realm. A thenable
+should call its rejection callback to indicate failure. An object that removes its `then` before
+resolving to itself is still a valid handle.
+
+An unobservable acquire blocks replacement. An unobservable update can still be mutating its handle.
+Revoke reports, signal cancellation and retirement, and report `HOLD_RELEASE_UNCONFIRMED`. The host
+abandons the handle and accounts for its release as unconfirmed. It cannot safely invoke even
+`release`. No further update, readiness or replacement is possible for that slot before exit.
+This can leak an external resource. An exclusive owner must establish cleanup out of band before
+restarting. Return ordinary, observable promises. If an adapter prevents observer installation,
+only the adapter can guard against a later unhandled rejection. An observable operation that merely
+takes a long time still waits for settlement.
 
 Keep a diagnostic for a failed release or uncertain cleanup until that landing publishes its
 handler or defect. If publication fails, the host reports the failure once, even on a late landing

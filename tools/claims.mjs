@@ -755,7 +755,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.serial-updates',
-    says: 'One generation has at most one acquire, update or release in progress. Supersession retains the latest target. A skipped update keeps its baseline. A started superseded update requires restoration, even back to the same arguments.',
+    says: 'One generation has at most one acquire, update or release in progress. Supersession retains the latest target. A skipped update keeps its baseline. A started superseded update requires restoration, even back to the same arguments. If settlement cannot be observed, the host blocks the slot and abandons the handle without racing the update with release.',
     from: 'docs/held-finished.md, From desired state to effects',
     needs: PROTOCOL,
   },
