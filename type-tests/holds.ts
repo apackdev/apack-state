@@ -15,6 +15,7 @@ declare const badHeld: (current: string, target: number) => void
 declare const badInput: (current: number, target: string) => void
 declare const syncEither: (current: number | string, target: number | string) => void
 declare const narrow: (current: number, target: any) => void
+declare const textOnly: (current: string, target: any) => void
 declare const wide: readonly ('files' | 'note')[]
 declare const either: readonly ['files', 'note'] | readonly ['revision', 'files']
 declare const maybe: readonly [] | readonly ['revision']
@@ -103,6 +104,20 @@ export const watching = state<S, never, {}, Report>()({
     badInput: hold({ from: ['revision'], args: (d) => d.revision, acquire: (n) => n, update: badInput, release() {} }),
     // @ts-expect-error release also receives the awaited handle
     badRelease: hold({ from: ['note'], args: (d) => d.note, acquire: async (s) => s, release: close }),
+    // Keep the undefined input default when TypeScript checks another callback before args.
+    acquireFirst: hold({ acquire: (x) => x, args: (_d) => undefined, release() {} }),
+    changingFirst: hold({ from: ['revision'], acquire: (x) => x, args: (d) => void d.revision, release() {} }),
+    updateFirst: hold({
+      from: ['revision'],
+      update: (_held, _value) => {},
+      args: (_d) => undefined,
+      acquire: () => 1,
+      release() {},
+    }),
+    // @ts-expect-error a broad update input cannot turn acquire's implicit input into any
+    badOrder: hold({ from: ['revision'], acquire: (n) => n, args: (d) => d.revision, update: textOnly, release() {} }),
+    // @ts-expect-error an update expecting a number cannot accept an undefined selection
+    needsNumber: hold({ from: ['revision'], args: (_d) => undefined, acquire: () => 1, update: sync, release() {} }),
     explicit: hold({
       from: ['files'],
       args: () => undefined,

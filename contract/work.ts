@@ -72,7 +72,7 @@ export const inspectThenable = (value: unknown): Inspected => {
 // Resolution can resume on an unrelated stack. Restore the issuing call for
 // the entire continuation, including nested adoption and failed setup cleanup.
 function continuation(call: ResourceInvocation | undefined, resume: (value: unknown) => void) {
-  return outsideHandler(call ? (value: unknown) => call.run(() => resume(value)) : resume)
+  return call ? (value: unknown) => call.run(() => resume(value)) : resume
 }
 
 /** Assimilates a Promises/A+ thenable (once-semantics, cycle detection, recursive unwrapping, catching throws from `.then`). */
@@ -124,7 +124,7 @@ export const adopt = outsideHandler(
         onRejected(error)
       })
       try {
-        Reflect.apply(current.fn, current.target, [resolve, reject])
+        Reflect.apply(current.fn, current.target, [outsideHandler(resolve), outsideHandler(reject)])
       } catch (error) {
         if (!done) reject(inspectionFailure ? inspectionFailure(error) : error)
       }
