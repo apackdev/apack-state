@@ -1,5 +1,5 @@
 // A drain of an owner, and a stop of a state with what it started: each ends when nothing it left is still owed.
-import { define, given, prepared, type Data, type Def, type Output } from '../contract/index.ts'
+import { define, given, prepared, type Data, type Def, type Input, type Output } from '../contract/index.ts'
 import { bench, logOf, of, only, type Bench, type Body, type Case } from './bench.ts'
 import { equal, ok } from './expect.ts'
 
@@ -262,6 +262,85 @@ export const drain: readonly Case[] = [
         ['s/first/a', 's/second/b'],
         'in the order they were stopped',
       )
+    },
+  },
+
+  // holds: step.input-names-its-state
+  {
+    name: 'whose an input is follows from what a step reads of it: its own plain fields, and those its kind has',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const started = b.start(
+        'one',
+        define({ run: { work }, arms: { t: { after: 5, expired: () => {} } }, setup: ({ arm }) => arm('t') }),
+      )
+      b.start('two', define({ data: {} }))
+      const run = only(started, 'launch').work
+      const { timer } = only(started, 'timer')
+      const whose = (input: unknown) => kernel.stateOf(b.config, input as Body)
+      const stray = { to: 'two', ref: 'two', work: run, timer, hold: 1, follow: 1 }
+      const { to: _to, ref: _ref, ...numbers } = stray
+      equal(
+        [
+          { ...stray, kind: 'drain', owner: 'o' },
+          { ...stray, kind: 'asker-gone', from: 'me' },
+          { ...numbers, kind: 'stop', to: 'two' },
+          { ...stray, kind: 'start', ref: 'new', state: {} },
+          { ...stray, kind: 'event', to: 'one', event: { type: 'X' } },
+          { ...stray, kind: 'expired' },
+          { ...stray, kind: 'progress', updates: [] },
+        ].map(whose),
+        [undefined, undefined, undefined, 'new', 'one', 'one', 'one'],
+        'a field its kind does not have says nothing',
+      )
+
+      const lie = () => {
+        throw new Error('it was read through a trap')
+      }
+      const plain = { kind: 'stop', ref: 'one' }
+      const inputs: [string, object, string | undefined][] = [
+        ['a hidden field', Object.defineProperty({ kind: 'stop' }, 'ref', { value: 'one' }), undefined],
+        ['a hidden getter', Object.defineProperty({ kind: 'stop' }, 'ref', { get: lie }), undefined],
+        ['a proxy that says otherwise', new Proxy(plain, { get: () => 'two' }), 'one'],
+        ['a proxy that throws when read', new Proxy(plain, { get: lie }), 'one'],
+        ['a proxy that cannot be looked at', new Proxy(plain, { ownKeys: lie }), undefined],
+        ['a getter', Object.defineProperty({ kind: 'stop' }, 'ref', { get: () => 'one', enumerable: true }), undefined],
+        ['a field that is not what its kind has', { kind: 'stop', ref: 5 }, undefined],
+        ['one that is not plain', Object.assign(Object.create({ kind: 'stop' }), { ref: 'one' }), undefined],
+      ]
+      for (const [what, input, ref] of inputs) {
+        equal(whose(input), ref, what)
+        const c = bench(kernel)
+        c.start('one', define({ data: {} }))
+        c.start('two', define({ data: {} }))
+        const stopped = of(kernel.step(c.config, input as Input).outputs, 'stopped').map((one) => one.ref)
+        if (stopped.length > 0) equal(stopped, [ref], `${what}: and the step stops just that`)
+      }
+    },
+  },
+
+  // holds: step.input-names-its-state
+  {
+    name: 'nothing comes back from what failed to be acquired, so no state has it, whichever try it was',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const state = define({
+        data: { n: 1 },
+        holds: { h: { from: ['n'], args: (data) => data['n'], acquire: work, release: work, failed: () => {} } },
+        on: { TURN: (_event, { data }) => ({ data: { n: (data['n'] as number) + 1 } }) },
+      })
+      const kinds = ['acquired', 'updated', 'reported', 'released']
+      const whose = (hold: number) =>
+        kinds.map((kind) =>
+          kernel.stateOf(b.config, { kind, hold, operation: 1, outcome: OK, event: { type: 'X' } } as never as Body),
+        )
+      const tries = [() => b.start('s', state), () => b.event('s', 'TURN'), () => b.event('s', 'TURN')]
+      for (const [at, begin] of tries.entries()) {
+        const { hold } = only(begin(), 'acquire')
+        equal(whose(hold), ['s', 's', 's', 's'], `try ${at + 1}: it is the state's while it is being acquired`)
+        b.step({ kind: 'acquired', hold, outcome: { ok: false, failure: { kind: 'failed', message: 'no' } } })
+        equal(whose(hold), [undefined, undefined, undefined, undefined], `try ${at + 1}: and nobody's once it failed`)
+      }
     },
   },
 

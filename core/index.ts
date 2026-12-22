@@ -31,6 +31,7 @@ import {
   isForwarded,
   isPrepared,
   type Kernel,
+  type Untimed,
   type KeyedScope,
   type Limits,
   type Loads,
@@ -4401,11 +4402,7 @@ const ended = (
   return { outcome: history.own({ ok: false as const, failure: failure as typeof failure & WorkFailure }) }
 }
 
-/**
- * An input as the fields it held when it arrived: each is read once, here, and no getter is called to read it.
- * What is no input is not taken, and what is wrong with it is given instead: one that is not a plain object, one
- * that reads a field through a getter, one of no kind, and one that does not say what its kind must.
- */
+/** An input as the fields it held when it arrived, with how what it brings back ended, and what was wrong with that. */
 const arrived = (history: History, input: Input, handed?: boolean): { input: Input; wrong?: string } | string => {
   // The host already checked all descriptors and made this private envelope. For an event
   // only its destination is required. Still check the payload below, including refusals.
@@ -4427,6 +4424,20 @@ const arrived = (history: History, input: Input, handed?: boolean): { input: Inp
     }
     return { input: fields as Input }
   }
+  const fields = enveloped(input)
+  if (typeof fields === 'string') return fields
+  const { kind } = fields
+  if (kind !== 'settled' && kind !== 'acquired' && kind !== 'updated' && kind !== 'released') return { input: fields }
+  const { outcome, wrong } = ended(history, input, kind, fields.outcome)
+  return { input: Object.assign(fields, { outcome }), ...(wrong === undefined ? {} : { wrong }) }
+}
+
+/**
+ * The fields an input held when it arrived: each is read once, here, and no getter is called to read it. What is no
+ * input is not taken, and what is wrong with it is given instead: one that is not a plain object, one that reads a
+ * field through a getter, one of no kind, and one that does not say what its kind must.
+ */
+const enveloped = (input: Untimed): Input | string => {
   if (!table(input)) return 'it is not a plain object'
   // Collect the common event envelope directly in the shape the host supplies.
   // Only other fields need a dictionary. Inspect every descriptor before accepting
@@ -4448,16 +4459,10 @@ const arrived = (history: History, input: Input, handed?: boolean): { input: Inp
     if (Object.hasOwn(event, key)) event[key] = held.value
     else (extra ??= Object.create(null))[key] = held.value
   }
-  if (event['kind'] === 'event' && typeof event['to'] === 'string') return { input: event as unknown as Input }
+  if (event['kind'] === 'event' && typeof event['to'] === 'string') return event as unknown as Input
   const fields: Record<string, unknown> = Object.assign(extra ?? Object.create(null), event)
   const issue = checkEnvelope(fields)
-  if (issue !== undefined) return envelopeFailure(input) ?? issue
-  const kind = fields['kind']
-  if (kind !== 'settled' && kind !== 'acquired' && kind !== 'updated' && kind !== 'released')
-    return { input: fields as unknown as Input }
-  const { outcome, wrong } = ended(history, input, kind, fields['outcome'])
-  fields['outcome'] = outcome
-  return { input: fields as unknown as Input, ...(wrong === undefined ? {} : { wrong }) }
+  return issue === undefined ? (fields as unknown as Input) : (envelopeFailure(input) ?? issue)
 }
 
 const advance = (
@@ -4729,8 +4734,15 @@ const sizeOf = (config: Config): number => {
 
 /** The kernel. */
 /** The state an input is for. What comes back from outside is looked up by its number, as the step would. */
-const stateOf: Kernel['stateOf'] = (config, input) => {
+const stateOf: Kernel['stateOf'] = (config, given) => {
   const cfg = open(config)
+  let input: Input | string
+  try {
+    input = enveloped(given)
+  } catch {
+    return undefined
+  }
+  if (typeof input === 'string') return undefined
   switch (input.kind) {
     case 'start':
     case 'stop':
@@ -4751,8 +4763,11 @@ const stateOf: Kernel['stateOf'] = (config, input) => {
     case 'acquired':
     case 'updated':
     case 'reported':
-    case 'released':
-      return generationIn(cfg, input.hold)?.ref
+    case 'released': {
+      // One that failed to be acquired is kept for what its state asks next, and nothing comes back from it
+      const hold = generationIn(cfg, input.hold)
+      return hold?.status === 'vacant' ? undefined : hold?.ref
+    }
     default:
       return undefined
   }

@@ -3817,7 +3817,7 @@ const ended = (
  * What is no input is not taken, and what is wrong with it is given instead: one that is not a plain object, one
  * that reads a field through a getter, one of no kind, and one that does not say what its kind must.
  */
-const arrived = (history: History, input: unknown): { input: Input; wrong?: string } | string => {
+const enveloped = (input: unknown): Input | string => {
   if (!table(input)) return 'it is not a plain object'
   const fields: Record<string, unknown> = Object.create(null)
   for (const key of Reflect.ownKeys(input)) {
@@ -3828,13 +3828,17 @@ const arrived = (history: History, input: unknown): { input: Input; wrong?: stri
     fields[key] = held.value
   }
   const issue = checkEnvelope(fields)
-  if (issue !== undefined) return envelopeFailure(input) ?? issue
-  const kind = fields['kind']
-  if (kind !== 'settled' && kind !== 'acquired' && kind !== 'updated' && kind !== 'released')
-    return { input: fields as unknown as Input }
-  const { outcome, wrong } = ended(history, input, kind, fields['outcome'])
-  fields['outcome'] = outcome
-  return { input: fields as unknown as Input, ...(wrong === undefined ? {} : { wrong }) }
+  return issue === undefined ? (fields as unknown as Input) : (envelopeFailure(input) ?? issue)
+}
+
+/** An input as it arrived, with how what it brings back ended, and what was wrong with that. */
+const arrived = (history: History, given: Input): { input: Input; wrong?: string } | string => {
+  const input = enveloped(given)
+  if (typeof input === 'string') return input
+  const { kind } = input
+  if (kind !== 'settled' && kind !== 'acquired' && kind !== 'updated' && kind !== 'released') return { input }
+  const { outcome, wrong } = ended(history, given, kind, input.outcome)
+  return { input: Object.assign(input, { outcome }), ...(wrong === undefined ? {} : { wrong }) }
 }
 
 const advance = (
@@ -4072,21 +4076,51 @@ const sizeOf = (config: Config): number => {
   return size
 }
 
-/** The reference kernel. */
 /** The state an input is for: the one it names, or the one that has what it comes back from. */
-const stateOf: Kernel['stateOf'] = (config, input) => {
+const stateOf: Kernel['stateOf'] = (config, given) => {
   const cfg = open(config)
-  if ('to' in input) return input.to
-  if ('ref' in input) return input.ref
-  if ('work' in input) return cfg.work.find((work) => work.id === input.work)?.ref
-  if ('timer' in input) return cfg.timers.find((timer) => timer.id === input.timer)?.ref
-  if ('hold' in input) return cfg.holds.find((hold) => hold.id === input.hold)?.ref
-  if ('follow' in input) {
-    return cfg.decls.find((d) => d.kind === 'follows' && d.live.some((live) => live.id === input.follow))?.ref
+  let input: Input | string
+  try {
+    input = enveloped(given)
+  } catch {
+    return undefined
   }
-  return undefined
+  if (typeof input === 'string') return undefined
+  switch (input.kind) {
+    case 'start':
+    case 'stop':
+      return input.ref
+    case 'event':
+    case 'ask':
+      return input.to
+    case 'progress':
+    case 'landed':
+    case 'settled': {
+      const { work: id } = input
+      return cfg.work.find((work) => work.id === id)?.ref
+    }
+    case 'expired': {
+      const { timer: id } = input
+      return cfg.timers.find((timer) => timer.id === id)?.ref
+    }
+    case 'view': {
+      const { follow: id } = input
+      return cfg.decls.find((d) => d.kind === 'follows' && d.live.some((live) => live.id === id))?.ref
+    }
+    case 'acquired':
+    case 'updated':
+    case 'reported':
+    case 'released': {
+      // One that failed to be acquired is kept for what its state asks next, and nothing comes back from it
+      const { hold: id } = input
+      return cfg.holds.find((hold) => hold.id === id && hold.phase.kind !== 'empty')?.ref
+    }
+    default:
+      return undefined
+  }
 }
 
+/** The reference kernel. */
 export const reference: Kernel = {
   gate,
   create,

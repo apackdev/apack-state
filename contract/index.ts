@@ -1422,8 +1422,8 @@ export interface Kernel {
   run(config: Config, ref: string): number | undefined
   /**
    * The state an input to this configuration is for: the one it names, or the one whose work, timer, view or hold it
-   * comes back from, which may have been left. `undefined` for one that is for every state, for an owner, for an
-   * asker or for what is not there.
+   * comes back from, which may have been left. The input is read as a step reads it. `undefined` for one that is for
+   * every state, for an owner, for an asker or for what is not there, and for what is no input.
    */
   stateOf(config: Config, input: Untimed): string | undefined
   /** Every running state by its address, in a map with no prototype. */

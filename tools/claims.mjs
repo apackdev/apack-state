@@ -116,7 +116,7 @@ export const CLAIMS = [
   },
   {
     id: 'step.input-names-its-state',
-    says: 'A kernel says which state an input is for, from the configuration it is given to: the one a start, a stop, an event or an ask names, and for what comes back from outside the one whose work, timer, view or hold it is, still so once that state has left what it is owed. Whatever else the step runs, and whether it runs a handler or logs anything, does not change it. A stop of everything, a drain, an asker that is gone and what is not there are for none.',
+    says: 'A kernel says which state an input is for, from the configuration it is given to: the one a start, a stop, an event or an ask names, and for what comes back from outside the one whose work, timer, view or hold it is, still so once that state has left what it is owed. Whatever else the step runs, and whether it runs a handler or logs anything, does not change it. The input is read as a step reads it, so a field its kind does not have, or one no step would read, says nothing. A stop of everything, a drain, an asker that is gone, what is no input and what is not there are for none, and a hold that failed to be acquired is not there.',
     from: 'review of pull request 298',
     needs: BEHAVIOUR,
   },

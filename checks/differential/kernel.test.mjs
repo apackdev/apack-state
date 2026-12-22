@@ -1955,6 +1955,19 @@ const sequence = (seed, seen) => {
     // holds: step.input-names-its-state
     const whose = [core.stateOf(ours.before, drawn), reference.stateOf(theirs.before, drawn)]
     ok(whose[0] === whose[1], `the state it is for differs, ${whose.join(' and ')}: ${where}`)
+    // The same of a few of all that was ever outside, whether or not anything can still come back from it
+    for (let turn = 0; turn < Math.min(3, flight.used.length); turn++) {
+      const id = flight.used[(index * 7 + turn) % flight.used.length]
+      for (const back of [
+        { kind: 'landed', work: id },
+        { kind: 'expired', timer: id },
+        { kind: 'released', hold: id },
+        { kind: 'view', follow: id },
+      ]) {
+        const its = [core.stateOf(ours.config, back), reference.stateOf(theirs.config, back)]
+        ok(its[0] === its[1], `whose ${back.kind} ${id} is differs, ${its.join(' and ')}: ${where}`)
+      }
+    }
     deepStrictEqual(sides[1].rows.all(), sides[0].rows.all(), `the rows differ: ${where}`)
     // An input that changes nothing gives back the configuration it was given, and no other does
     ok(
