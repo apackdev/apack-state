@@ -110,7 +110,7 @@ export const CLAIMS = [
   },
   {
     id: 'step.function',
-    says: 'A step is a function of the configuration and one input: given the same two, it gives the same new configuration and the same list of outputs with the same sharing relationships. The private execution input includes its capture history version. The step returns its successor, leaving the original available for replay. The step never throws, whatever it is handed: what is no input, one that is not a plain object, is of no kind or does not say what its kind must, is a defect and gives back the configuration it was given, and work that ended without saying how has failed.',
+    says: 'A step is a function of the configuration and one input: given the same two, it gives the same new configuration and the same list of outputs with the same sharing relationships. The private execution input includes its capture history version. The step returns its successor, leaving the original available for replay. The step never throws, whatever it is handed, however much of it there is and however deep states have started states: what is no input, one that is not a plain object, is of no kind or does not say what its kind must, is a defect and gives back the configuration it was given, and work that ended without saying how has failed.',
     from: `${RFC} §11 rule 1; held-at-the-edge RFC §5.3`,
     needs: BEHAVIOUR,
   },

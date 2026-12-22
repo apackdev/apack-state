@@ -947,19 +947,35 @@ const exit = (w: Working, ref: string, entry: number): void => {
   handle(w, record, () => within(w, ref, depth, (scope) => void fn(scope), { leaving: true }))
 }
 
+/** A teardown under way: it gives each teardown it waits for, and goes on once that one is done. */
+type Teardown = Generator<Teardown, void>
+
+/**
+ * Carries a teardown out, with each one it waits for. What waits is kept in a list and not on the stack, so however
+ * deep states started states, none of it is too deep to take down.
+ */
+const takeDown = (first: Teardown): void => {
+  const waiting = [first]
+  for (let now = waiting.at(-1); now !== undefined; now = waiting.at(-1)) {
+    const next = now.next()
+    if (next.done === true) waiting.pop()
+    else waiting.push(next.value)
+  }
+}
+
 /**
  * Takes down what the entries in `leaving` of the running state at `ref` own, innermost first: the states each
  * started are stopped, its exits run, timers are taken back, standing work is dropped, what is held is released,
- * and what was kept for the states under it ends. Returns the writes given up.
+ * and what was kept for the states under it ends. The writes given up are added to `gaveUp`.
  */
-const leave = (
+function* leave(
   w: Working,
   ref: string,
   leaving: readonly number[],
   stopping: boolean,
+  gaveUp: string[],
   order: { tail?: number } = {},
-): string[] => {
-  const gaveUp: string[] = []
+): Teardown {
   for (const entry of leaving) {
     // What it declared ends with it, and the states it started first: they are inside it
     for (const declared of w.cfg.decls.filter((declared) => declared.entry === entry)) {
@@ -967,8 +983,7 @@ const leave = (
         if (declared.kind === 'follows') w.out.push({ kind: 'unfollow', follow: live.id })
         if (declared.kind !== 'starts') continue
         const child = current(w, must(live.ref))
-        if (stopping) for (const given of stopState(w, child, order)) gaveUp.push(given)
-        else stopAlone(w, child, order)
+        yield stopping ? stopState(w, child, gaveUp, order) : stopAlone(w, child, order)
       }
     }
     w.cfg = { ...w.cfg, decls: w.cfg.decls.filter((declared) => declared.entry !== entry) }
@@ -1037,7 +1052,6 @@ const leave = (
       endKept(w, kept, 'the state it was kept under was left')
     w.cfg = { ...w.cfg, kept: w.cfg.kept.filter((kept) => kept.parent !== entry) }
   }
-  return gaveUp
 }
 
 // An awaitable is identified during capture. Probing a caller's `then` could run a getter or observe
@@ -1295,7 +1309,7 @@ const place = (
   })
 
   // What is left is taken down while the state is still on the path it leaves, so that its exits see it there
-  leave(w, r.ref, leaving, false)
+  takeDown(leave(w, r.ref, leaving, false, []))
   setRunning(w, { ...r, path, entered, data: freezeOwned(reader, data), moves: starting ? 0 : r.moves + 1 }, r.ref)
   if (!starting) dirtyDecls(w, r, Object.keys(give))
   const moved: SetupMove[] = []
@@ -3011,18 +3025,21 @@ const start = (w: Working, ref: string, state: Def, give: Fields, by: Starter, g
   })
 }
 
-/** Stops one running state: leaves every state on its path, innermost first, and what it started with them. */
-function stopState(w: Working, r: Running, order: { tail?: number } = {}): string[] {
-  const gaveUp = leave(w, r.ref, [...r.entered].reverse().concat(r.run), true, order)
+/**
+ * Stops one running state: leaves every state on its path, innermost first, and what it started with them. What is
+ * given up is added to `gaveUp`.
+ */
+function* stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: number } = {}): Teardown {
+  yield leave(w, r.ref, [...r.entered].reverse().concat(r.run), true, gaveUp, order)
   setRunning(w, undefined, r.ref)
   w.handled.push({ ref: r.ref, kind: 'stop', name: 'stop', outcome: 'ok' })
   w.changes.push({ ref: r.ref, fields: [], moved: true })
-  return gaveUp
 }
 
 /** Stops a state its starter no longer asks for, while the starter goes on: a stop of its own, said when it ends. */
-function stopAlone(w: Working, r: Running, order: { tail?: number } = {}): void {
-  const gaveUp = stopState(w, r, order)
+function* stopAlone(w: Working, r: Running, order: { tail?: number } = {}): Teardown {
+  const gaveUp: string[] = []
+  yield stopState(w, r, gaveUp, order)
   w.cfg = {
     ...w.cfg,
     stopping: [...w.cfg.stopping, { ref: r.ref, owner: undefined, runs: [r.run], gaveUp, child: true }],
@@ -3049,7 +3066,8 @@ const stop = (w: Working, ref: string | undefined, request: { readonly request?:
   const stopped = ref === undefined ? tops(w) : named === undefined ? [] : [named]
   // A stop of nothing has finished, and leaves the configuration the one it was given
   if (stopped.length === 0) return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
-  const gaveUp = stopped.flatMap((r) => stopState(w, r))
+  const gaveUp: string[] = []
+  for (const r of stopped) takeDown(stopState(w, r, gaveUp))
   w.cfg = {
     ...w.cfg,
     stopping: [...w.cfg.stopping, { ref, owner: undefined, runs: stopped.map((r) => r.run), gaveUp, request }],
@@ -3065,7 +3083,8 @@ const drainOwner = (w: Working, owner: string): void => {
   if (theirs.length === 0 && !w.cfg.work.some(owed) && !w.cfg.holds.some(owed)) {
     return void w.out.push({ kind: 'drained', owner, gaveUp: [] })
   }
-  const gaveUp = theirs.flatMap((r) => stopState(w, r))
+  const gaveUp: string[] = []
+  for (const r of theirs) takeDown(stopState(w, r, gaveUp))
   w.cfg = { ...w.cfg, stopping: [...w.cfg.stopping, { ref: undefined, owner, runs: [], gaveUp }] }
   joined(w)
 }
@@ -3361,7 +3380,7 @@ const end = (w: Working, d: Decl, live: Live): void => {
   if (d.kind === 'starts') {
     const replacement = d.wanted.find((item) => item.key === live.key)
     w.because = (replacement ? replacement.origin : live.removal) ?? []
-    stopAlone(w, current(w, must(live.ref)))
+    takeDown(stopAlone(w, current(w, must(live.ref))))
   } else if (d.kind === 'follows') w.out.push({ kind: 'unfollow', follow: live.id })
   else {
     const work = w.cfg.work.filter((work) => work.id === live.id && work.flying)

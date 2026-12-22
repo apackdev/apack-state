@@ -835,20 +835,36 @@ const endKept = (w: Working, ref: string, kept: PMap<Item>, why: string): void =
   }
 }
 
+/** A teardown under way: it gives each teardown it waits for, and goes on once that one is done. */
+type Teardown = Generator<Teardown, void>
+
+/**
+ * Carries a teardown out, with each one it waits for. What waits is kept in a list and not on the stack, so however
+ * deep states started states, none of it is too deep to take down.
+ */
+const takeDown = (first: Teardown): void => {
+  const waiting = [first]
+  for (let now = waiting.at(-1); now !== undefined; now = waiting.at(-1)) {
+    const next = now.next()
+    if (next.done === true) waiting.pop()
+    else waiting.push(next.value)
+  }
+}
+
 /**
  * Takes down what the entry at `depth` of a running state owns: what it declared ends, the states it started are
  * stopped, its exits run, timers are taken back, work is dropped, what is held is released, and what was kept for
  * the state under it ends. It costs by what the entry owns. The state is still on its path while this runs, so that work
  * which is dropped finds the asks it made where they are kept.
  */
-function leave(
+function* leave(
   w: Working,
   ref: string,
   depth: number,
   stopping: boolean,
   gaveUp: string[],
   order: { tail?: number },
-): void {
+): Teardown {
   let level = must(current(w, ref).levels[depth])
   // What it declared ends with it, and the states it started first: they are inside it
   for (const place of level.decls) {
@@ -863,8 +879,7 @@ function leave(
           continue
         }
         const child = current(w, must(must(get(declared.live, id)).ref))
-        if (stopping) stopState(w, child, gaveUp, order)
-        else stopAlone(w, child, order)
+        yield stopping ? stopState(w, child, gaveUp, order) : stopAlone(w, child, order)
       }
     }
     w.s.decls = drop(w.s.decls, place)
@@ -1248,7 +1263,7 @@ const place = (w: Working, r: Running, root: Node, keep: number, target: readonl
   // kept under a state that stays, so the path is put together from what is there once that is done
   const gaveUp: string[] = []
   const order = {}
-  for (let depth = r.levels.length - 1; depth > keep; depth--) leave(w, r.ref, depth, false, gaveUp, order)
+  for (let depth = r.levels.length - 1; depth > keep; depth--) takeDown(leave(w, r.ref, depth, false, gaveUp, order))
   const stays = get(w.s.running, r.ref) ?? r
   const levels = [...stays.levels.slice(0, keep + 1), ...entered]
   // What is in flight is shown as it was until the step ends, when what may have changed is made anew
@@ -3376,8 +3391,8 @@ const startTop = (
  * Stops one running state: leaves every state on its path, innermost first, and what it started with them. What
  * is given up is added to `gaveUp`.
  */
-function stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: number } = {}): void {
-  for (let depth = r.levels.length - 1; depth >= 0; depth--) leave(w, r.ref, depth, true, gaveUp, order)
+function* stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: number } = {}): Teardown {
+  for (let depth = r.levels.length - 1; depth >= 0; depth--) yield leave(w, r.ref, depth, true, gaveUp, order)
   endKept(w, r.ref, current(w, r.ref).kept, 'the state it was kept under was left')
   w.s.running = drop(w.s.running, r.ref)
   if (r.starter === undefined) {
@@ -3422,9 +3437,9 @@ const stopping = (
 }
 
 /** Stops a state its starter no longer asks for, while the starter goes on: a stop of its own, said when it ends. */
-function stopAlone(w: Working, r: Running, order: { tail?: number } = {}): void {
+function* stopAlone(w: Working, r: Running, order: { tail?: number } = {}): Teardown {
   const gaveUp: string[] = []
-  stopState(w, r, gaveUp, order)
+  yield stopState(w, r, gaveUp, order)
   stopping(w, r.ref, [r], gaveUp, true)
 }
 
@@ -3448,7 +3463,7 @@ const stop = (w: Working, ref: string | undefined, request: number | undefined):
   // A stop of nothing has finished, and leaves the configuration the one it was given
   if (stopped.length === 0) return void w.out.push(stoppedOf(ref, [], request))
   const gaveUp: string[] = []
-  for (const r of stopped) stopState(w, r, gaveUp)
+  for (const r of stopped) takeDown(stopState(w, r, gaveUp))
   stopping(w, ref, stopped, gaveUp, false, request)
   join(w)
 }
@@ -3461,7 +3476,7 @@ const drainOwner = (w: Working, owner: string): void => {
   const gaveUp: string[] = []
   const tops = get(w.s.owners, owner)?.tops
   if (tops !== undefined) {
-    for (const run of ascending(tops).reverse()) stopState(w, current(w, must(get(tops, run))), gaveUp)
+    for (const run of ascending(tops).reverse()) takeDown(stopState(w, current(w, must(get(tops, run))), gaveUp))
   }
   const theirs = get(w.s.owners, owner)
   if (theirs === undefined) return void w.out.push({ kind: 'drained', owner, gaveUp })
@@ -3763,7 +3778,7 @@ const end = (w: Working, d: Decl, live: Live): void => {
   if (declaration.kind === 'starts') {
     const replacement = get(d.wanted, keyOf(live.key))
     w.tracing = replacement ? replacement.origin : d.removals && get(d.removals, keyOf(live.key))
-    stopAlone(w, current(w, must(live.ref)))
+    takeDown(stopAlone(w, current(w, must(live.ref))))
   } else if (declaration.kind === 'follows') {
     w.out.push({ kind: 'unfollow', follow: live.id })
     w.s.follows = drop(w.s.follows, live.id)

@@ -1,6 +1,6 @@
-// One wide program on one kernel, run by `wide.test.mjs` in a process of its own with a small stack. It says as JSON
+// One wide or deep program on one kernel, run by `wide.test.mjs` in a process of its own with a small stack. It says as JSON
 // how many a call could still be spread over and how many of what it made came out.
-import { define } from '../../contract/index.ts'
+import { define, given } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
 
@@ -37,7 +37,29 @@ const times = (input) => {
 }
 const work = () => {}
 
+/** How many states deep a tree is, each started by the one above it: far more than calls fit on the stack here. */
+const levels = 600
+
+/** Grows a tree that deep and ends it by `end`. It gives how many were stopped, where the deepest went first. */
+const deep = (end) => {
+  const link = { data: { below: given }, on: { SHRINK: () => ({ data: { below: 0 } }) } }
+  const args = ({ below }) => (below > 0 ? { below: below - 1 } : null)
+  link.starts = { x: { from: ['below'], args, state: link } }
+  step({ kind: 'start', ref: 's', owner: 'o', state: define(link), given: { below: levels } })
+  const { handled } = step(end).find((output) => output.kind === 'log').step
+  const depths = handled.filter((one) => one.kind === 'stop').map((one) => one.ref.split('/').length)
+  if (depths.some((depth, at) => at > 0 && depth >= depths[at - 1]))
+    throw new Error('one was stopped before what it started')
+  return depths.length
+}
+
 const programs = {
+  /** A stop takes down the state it names and all that was started under it. */
+  stop: () => deep({ kind: 'stop', ref: 's' }),
+  /** So does a drain of its owner. */
+  drain: () => deep({ kind: 'drain', owner: 'o' }),
+  /** And so does a state that no longer asks for what it started, which goes on itself. */
+  unstart: () => 1 + deep({ kind: 'event', to: 's', event: { type: 'SHRINK' } }),
   /** What a state postponed is handled in one step, once it moves. */
   kept: () => {
     const state = define({
@@ -88,4 +110,4 @@ const got = (() => {
     return String(error)
   }
 })()
-console.log(JSON.stringify({ limit, many, got }))
+console.log(JSON.stringify({ limit, many, levels, got }))
