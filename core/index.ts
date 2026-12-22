@@ -4487,16 +4487,18 @@ const advance = (
   let givenIsTable = true
   try {
     if (input.kind === 'event' || input.kind === 'reported') {
-      if (input.kind === 'reported' && input.via !== undefined) {
-        const pair = history.input(given, { event: input.event, via: input.via })
-        if (!validCauses(pair.via)) throw new Refused('invalid resource cause')
-        Object.assign(input, pair)
-      } else if (input.kind === 'event' && input.origin !== undefined)
+      // Only a raw replay can supply outside causes. The host attaches the
+      // instruction's frozen IDs to a private envelope and captures the event.
+      if (!handed && input.kind === 'reported' && input.via !== undefined)
+        Object.assign(input, history.input(given, { event: input.event, via: input.via }))
+      else if (input.kind === 'event' && input.origin !== undefined)
         Object.assign(input, history.input(given, { event: input.event, origin: input.origin }))
       else {
         const arrived: { event: AnyEvent } = input
         arrived.event = history.input(given, input.event, 'event')
       }
+      if (input.kind === 'reported' && input.via !== undefined && !validCauses(input.via))
+        throw new Refused('invalid resource cause')
       eventType = eventOf(input.event).type
     }
     if (input.kind === 'ask') {

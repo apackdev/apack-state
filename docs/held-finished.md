@@ -338,7 +338,9 @@ can schedule it.
    reports only through the adapter's callback. Recorded reports can still replay in the kernel.
    Freeze the issuing decision's slot IDs on the instruction (`causes`). When a resource calls
    a different listener, record those IDs on the report (`via`). Only the listener's own
-   generation and revision authorize delivery. At receipt, take the union of live slots.
+   generation and revision authorize delivery. The live host reuses the instruction's frozen
+   IDs when handing over the event. Raw replay captures both fields together, since they may
+   share outside objects. Validate the IDs on both paths and take the union of live slots.
    Repeated exits can otherwise double a shared chain on every hop. Preserve the result
    through postponement and replay. Supersession follows the new edit, including a
    selection that failed. Capture retirement once, including an independent exit's empty chain.
