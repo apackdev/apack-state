@@ -750,6 +750,10 @@ Settled in it, each a claim in [claims.md](claims.md):
   that cause, even if publication, ordered release or the release failure itself must wait.
   For example, leaving a state by a user action can safely trigger a new selection through
   a cleanup listener, even when an earlier report caused entry into that state.
+  Short and full holds follow the same rule when another task settles setup. The runtime
+  restores the initiating call while inspecting nested thenables, validating the result and
+  notifying abort listeners. A notification after setup resolves or rejects starts independently,
+  even if the host has yet to receive the result.
   Another task can use the same listener independently while the call waits. The host tracks
   synchronous calls and follows async calls where the platform supplies async context
   (`AsyncContext.Variable` or Node's `AsyncLocalStorage` via `process.getBuiltinModule`).

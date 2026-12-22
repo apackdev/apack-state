@@ -7,7 +7,7 @@
 //   `entered: (scope) => ...`    a `setup`, whose change may be a draft's edit
 //   `defer(fn)` in work          what runs sequentially, last first, when the work ends or is dropped
 //   `load(to, NAME, options)`    a load whose work asks, and whose `done` is handed how the ask ended
-import { type AcquireScope, type Data, type Def, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
+import { type Data, type Def, noArgs, type Signal, type WorkScope } from '../contract/index.ts'
 import { composedResult, withEdits, type Editing } from '../contract/result.ts'
 import {
   handler,
@@ -25,6 +25,7 @@ import {
   adopt,
   inspectThenable,
   unobservedHold,
+  wrapAcquire,
   type Then,
   type InvokeWork,
   type WorkReturn,
@@ -584,8 +585,7 @@ interface ShortHeld {
  */
 const shortHold = (acquire: Fn): Table => ({
   args: (data: Data) => data,
-  acquire: (input: unknown, scope: unknown): unknown => {
-    const hostScope = scope as Partial<AcquireScope>
+  acquire: wrapAcquire((input, hostScope, call) => {
     // Setup can fail before the host learns of it. Detach before notifying listeners.
     const { report, revoke } = revocableReport((event) => hostScope.report?.(event))
     const own = holdSignal(hostScope.retiring ?? hostScope.signal, revoke)
@@ -618,27 +618,37 @@ const shortHold = (acquire: Fn): Table => ({
       }
     }
     const box = deferredBox<ShortHeld>()
+    // The adapter can settle synchronously, before the host can observe the
+    // box. Include abort listeners, then expire the cause before publishing.
+    const fail = (error: unknown) => {
+      try {
+        own.abort()
+      } finally {
+        call?.end()
+      }
+      box.reject(error)
+    }
     adopt(
       inspected.target,
       inspected.fn,
       (value) => {
+        let held: ShortHeld
         try {
-          box.resolve(check(value))
+          held = check(value)
         } catch (error) {
-          own.abort()
-          box.reject(error)
+          return fail(error)
         }
+        call?.end()
+        box.checked(held)
       },
-      (error) => {
-        own.abort()
-        box.reject(error)
-      },
+      fail,
       undefined,
       undefined,
       unreadable,
+      call,
     )
     return box.thenable
-  },
+  }),
   release: (held: unknown) => {
     const { abort, cleanup } = held as ShortHeld
     abort()

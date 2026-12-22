@@ -169,8 +169,11 @@ returning `undefined` owes one `release(undefined)`. A missing result must never
    order for giving back live handles. If an update still owns the next handle, retire every
    generation on exit but withhold later releases on that exit until the update settles or skips.
    Signal short holds at retirement. Their listeners may be what lets the earlier update finish.
-   A short hold revokes reporting before aborting on setup failure. Apply the same observation
-   failure rules to its cleanup result as to any other acquisition.
+   A short hold revokes reporting before aborting on setup failure. Its wrapper observes the
+   cleanup result before the host can see it. Restore the issuing context for each continuation,
+   including nested thenables, validation and abort listeners. Expire it before forwarding
+   the outcome, even on synchronous settlement. Direct calls keep the ordinary two arguments.
+   Apply the same observation failure rules to its cleanup result as to any other acquisition.
    Issue the ready releases in order without waiting for each to complete. Independent exits do
    not share this queue. A blocked borrower can delay completion of its own release.
 

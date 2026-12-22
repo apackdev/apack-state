@@ -123,11 +123,10 @@ export function resourceCall(
         } else {
           // A resolver can be called from a different task. Both the next
           // getter (now) and the then method (later) belong to this call.
-          const inspect = (value: unknown) => invocation.run(() => inspectThenable(value))
           const later = (run: () => void) => {
             void Promise.resolve().then(() => invocation.run(run))
           }
-          later(() => adopt(read.target, read.fn, success, failure, undefined, later, unreadable, inspect))
+          later(() => adopt(read.target, read.fn, success, failure, undefined, later, unreadable, invocation))
         }
       })
     } catch (error) {

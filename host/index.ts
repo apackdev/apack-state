@@ -29,7 +29,7 @@ import { targetOf } from '../contract/index.ts'
 import { outsideHandler, inspectingResult } from '../contract/change.ts'
 import { entryPoints, revocableReport } from '../contract/ports.ts'
 import type { Adapter } from '../contract/ownership.ts'
-import { adopt, inspectThenable, workEntry, type WorkReturn } from '../contract/work.ts'
+import { acquireEntry, adopt, inspectThenable, workEntry, type WorkReturn } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { mirrors, suspendMirrors } from '../contract/mirrors.ts'
 import { uncertain } from '../contract/selection.ts'
@@ -1739,9 +1739,10 @@ export const host = outsideHandler((ports: Ports): Host => {
         if (kind === 'acquire') holdings.set(hold, holding)
         else holding.update = listener(hold, id)
         landing++
+        const invocation = new Invocation(resourceOwner, hold, id, output.causes)
         holding.operation = resourceCall(
           kind,
-          new Invocation(resourceOwner, hold, id, output.causes),
+          invocation,
           dispatch,
           holding.simulation,
           () => {
@@ -1755,10 +1756,13 @@ export const host = outsideHandler((ports: Ports): Host => {
               )
             }
             const { fn } = output
-            return fn(
-              input,
-              entryPoints<AcquireScope>({ signal, retiring: holding.retiring.signal, report: holding.reports.report }),
-            )
+            const scope = entryPoints<AcquireScope>({
+              signal,
+              retiring: holding.retiring.signal,
+              report: holding.reports.report,
+            })
+            const setup = acquireEntry(fn)
+            return setup ? setup(input, scope, invocation) : fn(input, scope)
           },
           () => closed !== undefined,
           () => {

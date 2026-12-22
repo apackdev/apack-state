@@ -211,6 +211,38 @@ for (const [runtime, author, binding, local] of [[first, second, secondBinding, 
   const rebuilt = sys.start('rebuilt', runtime.state()({ ...original }))
   assert.deepEqual(await sys.ask(rebuilt, 'GET'), { ok: true, value: { ok: true } })
   assert.equal(reads, 1)
+
+  // The short hold is defined by one installation and observed by the other.
+  // An external resolver must still be able to close the original feedback loop.
+  const defects = [], updates = []
+  const live = runtime.system({ clock: manualClock(), onDefect: d => defects.push(d.message) })
+  let resume, notify
+  const owner = live.start('owner', author.state()({
+    data: { n: 0 }, initial: 'off',
+    on: { START: () => ({ data: { n: 1 } }) },
+    internal: { ENTER: () => ({ at: 'on' }), CHANGE: () => ({ data: { n: 2 } }) },
+    holds: hold => ({
+      receiver: hold((_, { report }) => { notify = () => report({ type: 'CHANGE' }) }),
+      source: hold({
+        from: ['n'], args: d => d.n, acquire() {}, release() {},
+        update(_, n, { report }) { updates.push(n); if (n === 1) report({ type: 'ENTER' }) },
+      }),
+    }),
+    states: { off: {}, on: { holds: hold => ({
+      entry: hold(() => ({ then(resolve) { resume = () => resolve({ then(done) { notify(); done() } }) } })),
+    }) } },
+  }))
+  await live.settled()
+  await live.send(owner, { type: 'START' })
+  resume()
+  await live.settled()
+  assert.deepEqual(updates, [1])
+  assert.equal(live.read(owner).data.n, 2)
+  assert.equal(defects.length, 1)
+  assert.match(defects[0], /circle/)
+  await live.stop(owner)
+  live.close()
+
   const item = { n: 1 }
   const received = []
   const def = author.state()({
