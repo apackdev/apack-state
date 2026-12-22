@@ -338,13 +338,16 @@ can schedule it.
    reports only through the adapter's callback. Recorded reports can still replay in the kernel.
    Freeze the issuing decision's slot IDs on the instruction (`causes`). When a resource calls
    a different listener, record those IDs on the report (`via`). Only the listener's own
-   generation and revision authorize delivery. Combine both causes at receipt and preserve
-   them through postponement and replay. Supersession follows the new edit, including a
+   generation and revision authorize delivery. At receipt, take the union of live slots.
+   Repeated exits can otherwise double a shared chain on every hop. Preserve the result
+   through postponement and replay. Supersession follows the new edit, including a
    selection that failed. Capture retirement once, including an independent exit's empty chain.
    Use it for retirement listeners, delayed release and its failure handler. Looking up the
    generation or latest target later can invent or erase feedback.
-   Settlement ends the association
-   even if the scheduler still holds the receipt. A pending call alone cannot establish causation.
+   Settlement ends the adapter's association even if the scheduler still holds the receipt.
+   Use a fresh synchronous scope for error conversion and abort listeners, including a port
+   fault. End that scope on return or throw. It cannot renew a report or give a task scheduled
+   by a getter the failed call's cause. A pending call alone cannot establish causation.
    The host follows synchronous calls, its own thenable resolution and continuations with
    platform async context. Use the update's own `report` after `await` for portable attribution.
    This reporter is tied to the operation and target. Accept new reports only during that call.

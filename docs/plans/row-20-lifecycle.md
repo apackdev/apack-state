@@ -175,3 +175,7 @@ method, a definite local override and a rest object with the report removed.
 - Connect separate holds through an event bus. Acquire, update, retire or replace one hold
   while the other owns the listener. Preserve the caller's cause even when the listener belongs
   to another update. Identical numeric IDs in two hosts must remain independent.
+- Send a report through the next entry's listener on twelve consecutive exits. Each delivery
+  carries one copy of the triggering slot. In the [failure cases](../../checks/differential/failed-retirement.test.mjs),
+  abort listeners and error getters can close a circle. A later notification from a task
+  scheduled in a getter must still start independently, even before acknowledgement.

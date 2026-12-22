@@ -2598,7 +2598,7 @@ const saveHold = (w: Working, hold: HoldEntry, obtained = false): void => {
 
 // Departed entries can never select again, even on reentry at the same address.
 const liveCauses = (w: Working, causes: Set<number>): number[] =>
-  [...causes].filter((id) => w.cfg.holds.some((h) => !h.left && h.slot === id))
+  [...causes].filter((id) => w.cfg.holds.some((h) => !h.left && h.slot === id && h.declared.from?.length))
 
 /** Scan the declaring state's fields. Remember even an invalid tuple, so it cannot retry itself. */
 const desired = (w: Working, hold: HoldEntry): HoldEntry => {
@@ -2920,7 +2920,7 @@ const reported = (w: Working, input: Extract<Input, { kind: 'reported' }>, type:
   const hold = reporting(w, id, operation)
   if (!hold || w.refusing) return
   const listener = operation === undefined ? hold.origin : must(hold.target).because
-  const because = via ? [...listener, ...via] : listener
+  const because = via ? liveCauses(w, new Set([...listener, ...via])) : listener
   w.queue.push({
     ref: hold.ref,
     item: {

@@ -82,7 +82,7 @@ export function resourceCall(
     // and keep the normalized failure private until its receipt is acknowledged.
     invocation.end()
     endReports?.()
-    actual = result.ok ? result : capture(result, unobserved)
+    actual = result.ok ? result : invocation.immediate(() => capture(result, unobserved))
     complete()
     return receipt
   }
@@ -164,7 +164,7 @@ export function resourceCall(
     // Revoke the scheduler's entry before calling a single listener.
     if (!ended) {
       takeover = true
-      if (kind !== 'release' && started) abort()
+      if (kind !== 'release' && started) invocation.immediate(abort)
       takeOver()
     }
     fault(error, threw)
@@ -178,7 +178,7 @@ export function resourceCall(
     complete(() => {
       const result = landingOf({ parent: packet })
       if (result.ok && result.value === receipt) return true
-      if (kind !== 'release') abort()
+      if (kind !== 'release') invocation.immediate(abort)
       fail(result.ok ? new Error('invalid receipt') : result.error, false)
       return false
     })

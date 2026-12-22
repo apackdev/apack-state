@@ -1524,7 +1524,10 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   `checks/differential/host.test.mjs`), while a short hold's function is the whole hold so its signal lives until the
   hold retires. Its signal aborts once on published retirement, `close()`, setup failure or exit while
   still acquiring. An earlier update can delay cleanup, but listeners receive cancellation immediately.
-  A failed setup revokes its own report callback before running abort listeners.
+  A failed setup revokes its own report callback before reading the error or running abort
+  listeners. If either operation synchronously notifies a different hold, its report carries
+  the failure's cause. A task scheduled by an error getter runs independently, even while the
+  scheduler still owes the failed call an acknowledgement.
   It has `report` (to its own state) and no `tell`: a hold that needs to tell a peer reports to an `internal` handler,
   which tells. Being a hold, one on a state left in the step that enters it is withdrawn with the rest of what that
   step began: it never runs, and nothing of it is undone.

@@ -81,6 +81,18 @@ export class Invocation {
     return context.run(this.token, invoke)
   }
 
+  // Failure getters and abort listeners can notify other resources. Give
+  // only that synchronous work the call's cause. Detached callbacks inherit
+  // an expired scope, and the adapter's own invocation stays ended.
+  immediate<T>(invoke: () => T): T {
+    const call = new Invocation(this.owner, this.hold, this.id, this.causes)
+    try {
+      return call.run(invoke)
+    } finally {
+      call.end()
+    }
+  }
+
   end(): void {
     delete this.token.call
   }

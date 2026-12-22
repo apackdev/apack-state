@@ -3212,7 +3212,18 @@ const reported = (w: Working, input: Extract<Input, { kind: 'reported' }>, type:
   // Delivery authority belongs to the listener. Its caller's cause is
   // already fixed, even if a different operation now owns that slot.
   const own = operation === undefined ? hold.origin : (s?.flight?.target ?? s?.applied)?.because
-  const tracing = via ? [...(own ?? []), ...via] : own
+  // A listener and its caller may descend from the very same selection.
+  // Repeated exits must not double that chain on every delivery.
+  let tracing = own
+  if (via) {
+    const slots = new Set(own)
+    for (const slot of via) slots.add(slot)
+    tracing = [...slots].filter((slot) => {
+      const active = get(w.s.holds, slot)?.changing
+      return active && !active.left
+    })
+    if (!tracing.length) tracing = undefined
+  }
   w.back.push({ ref: hold.ref, item: { kind: 'event', event, type, inside: true, hold: id, operation, tracing } })
 }
 

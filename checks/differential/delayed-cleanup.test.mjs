@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { define } from '../../contract/index.ts'
+import { core } from '../../core/index.ts'
+import { host } from '../../host/index.ts'
 import { state, system } from '../../package/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
@@ -177,4 +180,76 @@ for (const [name, start] of Object.entries({ core: system, reference: runtime(re
       })
     }
   }
+}
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  test(`${name}: a release reaching the next entry's listener carries each live slot once`, async (t) => {
+    // The caller and the new listener descend from the same update. Repeated
+    // exits would double the chain at every hop if we concatenated the two.
+    const { store } = sim({ clock, later() {} })
+    const chains = []
+    const defects = []
+    let notify
+    const h = host({
+      kernel,
+      store,
+      clock,
+      outside: { defect: (error) => defects.push(error) },
+      watch: {
+        stepped({ input }) {
+          if (input.via) chains.push(input.via)
+        },
+      },
+    })
+    t.after(() => h.close())
+    const side = (at) => ({
+      holds: {
+        listener: {
+          acquire(_, { report }) {
+            notify = () => report({ type: 'NEXT' })
+          },
+          release() {},
+        },
+        sender: {
+          acquire() {},
+          async release() {
+            await Promise.resolve()
+            if (chains.length < 12) notify()
+          },
+        },
+      },
+      internal: { NEXT: () => ({ at }) },
+    })
+    h.start(
+      's',
+      define({
+        data: { a: 0 },
+        initial: 'b',
+        holds: {
+          source: {
+            from: ['a'],
+            args: (d) => d.a,
+            acquire() {},
+            update(_, _n, { report }) {
+              report({ type: 'BEGIN' })
+            },
+            release() {},
+          },
+        },
+        on: { RUN: () => ({ data: { a: 1 } }) },
+        internal: { BEGIN: () => ({ at: 'a' }) },
+        states: { a: side('b'), b: side('a') },
+      }),
+    )
+    await h.settled()
+    await h.send('s', { type: 'RUN' })
+    await h.settled()
+    assert.deepEqual(
+      chains.map((chain) => chain.length),
+      Array(12).fill(1),
+    )
+    assert.ok(chains.every(([slot]) => slot === chains[0][0]))
+    assert.deepEqual(defects, [])
+    await h.stop()
+  })
 }
