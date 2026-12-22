@@ -306,7 +306,7 @@ interface HoldEntry {
   /** Entry-only holds also carry the cause of their acquisition. */
   readonly origin?: readonly number[] | undefined
   /** Only an update can delay issuing subsequent releases on this exit. */
-  readonly waiting?: boolean | undefined
+  readonly after?: number | undefined
   readonly nextRelease?: number | undefined
   readonly changing?: Selection
   readonly hold: Hold
@@ -913,7 +913,7 @@ function leave(
         if (order.tail !== undefined) {
           const prior = must(get(w.s.holds, order.tail))
           w.s.holds = put(w.s.holds, order.tail, { ...prior, nextRelease: slot })
-          hold = { ...hold, waiting: true }
+          hold = { ...hold, after: prior.id }
         }
         order.tail = slot
       }
@@ -922,7 +922,7 @@ function leave(
         continue
       }
       if (hold.status === 'held') {
-        if (hold.waiting) {
+        if (hold.after !== undefined) {
           // Revoke entry-only reports immediately, even though release must wait.
           w.out.push({
             kind: 'availability',
@@ -930,6 +930,7 @@ function leave(
             hold: hold.id,
             revision: 1,
             status: 'left',
+            after: hold.after,
             retiring: true,
           })
           w.s.holds = put(w.s.holds, hold.id, hold)
@@ -2308,7 +2309,8 @@ const keep = (w: Working, r: Running, depth: number, queued: Queued): void => {
 // Check both at intake and when an event comes out of postponement.
 const reporting = (w: Working, id: number, operation?: number): HoldEntry | undefined => {
   const h = generation(w, id)
-  if (!h || h.waiting || h.changing?.retiring || !['acquiring', 'held', 'updating'].includes(h.status)) return undefined
+  if (!h || h.after !== undefined || h.changing?.retiring || !['acquiring', 'held', 'updating'].includes(h.status))
+    return undefined
   if (operation === undefined) return h
   const s = h.changing
   if (!s || !(s.report === operation || (h.status === 'updating' && s.flight?.id === operation && !s.flight.cancelled)))
@@ -2780,7 +2782,7 @@ const depart = (w: Working, h: HoldEntry, s: Selection): void => {
   else {
     let status = h.status
     if (status === 'held') {
-      if (!h.waiting) {
+      if (h.after === undefined) {
         status = 'releasing'
         w.out.push({ kind: 'release', hold: h.id, fn: h.hold.release })
       }
@@ -2794,6 +2796,7 @@ const depart = (w: Working, h: HoldEntry, s: Selection): void => {
     slot,
     revision,
     status: 'left',
+    ...(h.after === undefined ? {} : { after: h.after }),
     retiring: true,
     ...(flight && !flight.cancelled ? { supersede: flight.id } : {}),
   })
@@ -2940,18 +2943,18 @@ const landed = (w: Working, h: HoldEntry, s: Selection, status: 'vacant' | 'held
       status: 'held',
       changing: { slot: s.slot, revision: s.revision, left: true, retiring: true },
     }
-    if (item.waiting) {
+    if (item.after !== undefined) {
       w.s.holds = put(w.s.holds, s.slot, item)
       return
     }
     for (;;) {
       const slot = item.changing?.slot ?? item.id
       if (item.status === 'updating') {
-        w.s.holds = put(w.s.holds, slot, { ...item, waiting: undefined })
+        w.s.holds = put(w.s.holds, slot, { ...item, after: undefined })
         break
       }
       w.out.push({ kind: 'release', hold: item.id, fn: item.hold.release })
-      w.s.holds = put(w.s.holds, slot, { ...item, status: 'releasing', waiting: undefined, nextRelease: undefined })
+      w.s.holds = put(w.s.holds, slot, { ...item, status: 'releasing', after: undefined, nextRelease: undefined })
       if (item.nextRelease === undefined) break
       item = must(get(w.s.holds, item.nextRelease))
     }

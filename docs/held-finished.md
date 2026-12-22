@@ -171,6 +171,16 @@ returning `undefined` owes one `release(undefined)`. A missing result must never
    Issue the ready releases in order without waiting for each to complete. Independent exits do
    not share this queue. A blocked borrower can delay completion of its own release.
 
+An exit that publishes while an update is outstanding names each delayed release's predecessor
+in the `after` field of its `left` availability output. This is a generation id, which can differ
+from the slot after a retry. Stage these links only when the exit publishes. Issuing a release
+or accounting for an abandoned handle clears its successor's wait. If the gate closes, including
+on store loss, the host continues each published exit in order without another step. It uses the
+actual settlement of each update, even if the landing has yet to publish. A hung update can
+delay its own exit, while cleanup from another exit proceeds independently. A dropped exit never
+installs a dependency. The ordering applies to release instructions. An injected scheduler may
+start already issued calls in any order, and their completion order is independent.
+
 ### When a step runs out of budget
 
 Finalize the hold decisions on **every step that can publish changed data**, including a step that

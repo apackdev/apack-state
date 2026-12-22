@@ -1234,6 +1234,8 @@ export type Output =
       readonly revision: number
       readonly status: 'pending' | 'ready' | 'failed' | 'left'
       readonly supersede?: number
+      /** On exit, issue release only after this generation's release has been issued or abandoned. */
+      readonly after?: number
       readonly retiring?: true
     }
   /** Abort the signal of the work or the acquire with this id. It is still owed its `settled` or `acquired`. */

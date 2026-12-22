@@ -1419,3 +1419,140 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       assert.deepEqual(h.faults, [])
     })
 }
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  // holds: held.released-in-order
+  for (const first of ['inner', 'outer', 'neither', 'superseded', 'replaced']) {
+    test(name + ': emergency close keeps published release order, ' + first, async (t) => {
+      const a = Promise.withResolvers(),
+        b = Promise.withResolvers(),
+        releasing = Promise.withResolvers()
+      const active = [],
+        released = [],
+        retired = []
+      const item = (key, work) => ({
+        from: ['selected'],
+        args: (d) => (first === 'replaced' && key === 'B' && d.selected === 0 ? 1 : d.selected),
+        acquire(value) {
+          if (first === 'replaced' && key === 'A' && value === 0) throw Error('retry on the next target')
+        },
+        failed() {},
+        update() {
+          active.push(key)
+          return work.promise
+        },
+        release() {
+          released.push(key)
+          if (key === 'A') return releasing.promise
+        },
+      })
+      const h = make(kernel, t)
+      // Entry puts B and C before A in the host table. Exit goes from the inside out.
+      h.start(
+        's',
+        state()({
+          data: { selected: 0 },
+          initial: 'inner',
+          states: { inner: { holds: { a: item('A', a) } } },
+          holds: (hold) => ({
+            b: hold(item('B', b)),
+            c: hold((_, { signal }) => {
+              signal.addEventListener('abort', () => retired.push('C'))
+              return () => void released.push('C')
+            }),
+          }),
+          on: { SET: ({ value }) => ({ data: { selected: value } }) },
+        }),
+      )
+      h.start(
+        'independent',
+        define({
+          holds: {
+            other: {
+              acquire() {},
+              release() {
+                released.push('D')
+              },
+            },
+          },
+        }),
+      )
+      await h.settled()
+      await choose(h, 1)
+      // A's successful retry now has a different generation id from its slot.
+      if (first === 'replaced') await h.settled()
+      if (first === 'superseded' || first === 'replaced') await choose(h, 2)
+      assert.deepEqual(active.sort(), ['A', 'B'])
+      const stopped = h.stop()
+      assert.deepEqual(retired, ['C'])
+      if (first === 'inner') a.resolve()
+      if (first === 'outer') b.resolve()
+      await turn()
+      h.close('take over')
+      const before = [...released]
+      b.resolve()
+      await turn()
+      const second = [...released]
+      a.resolve()
+      await turn()
+      const all = [...released]
+      releasing.resolve()
+      await Promise.all([stopped, h.settled()])
+      const prefix = first === 'inner' ? ['D', 'A'] : ['D']
+      assert.deepEqual(before, prefix)
+      assert.deepEqual(second, first === 'inner' ? ['D', 'A', 'B', 'C'] : ['D'])
+      assert.deepEqual(all, ['D', 'A', 'B', 'C'])
+      assert.deepEqual(released, all)
+      assert.deepEqual(h.faults, [])
+    })
+  }
+  for (const ending of ['close', 'loss'])
+    for (const phase of ['unpublished exit', 'published exit', 'unpublished update landing']) {
+      test(name + ': ' + ending + ' respects release dependencies with ' + phase, async (t) => {
+        const publish = phase !== 'unpublished exit'
+        const gate = delayed(),
+          pending = Promise.withResolvers()
+        const released = []
+        const h = make(kernel, t, { store: gate.store })
+        h.start(
+          's',
+          define({
+            data: { selected: 0 },
+            holds: {
+              first: {
+                from: ['selected'],
+                args: (d) => d.selected,
+                acquire() {},
+                update: () => pending.promise,
+                release: () => void released.push('first'),
+              },
+              next: { acquire() {}, release: () => void released.push('next') },
+            },
+            on: { SET: () => ({ data: { selected: 1 } }) },
+          }),
+        )
+        gate.publish()
+        await turn()
+        gate.publish()
+        await h.settled()
+        const edit = choose(h, 1)
+        gate.publish()
+        await edit
+        const stopped = h.stop()
+        if (publish) gate.publish()
+        if (phase === 'unpublished update landing') {
+          pending.resolve()
+          await turn()
+          assert.deepEqual(released, [])
+        }
+        if (ending === 'close') h.close('take over')
+        else gate.lose()
+        const before = [...released]
+        pending.resolve()
+        await Promise.all([stopped, h.settled()])
+        assert.deepEqual(before, phase === 'unpublished update landing' ? ['first', 'next'] : publish ? [] : ['next'])
+        assert.deepEqual(released, publish ? ['first', 'next'] : ['next', 'first'])
+        assert.deepEqual(h.faults, [])
+      })
+    }
+}

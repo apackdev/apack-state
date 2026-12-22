@@ -804,7 +804,9 @@ Settled in it, each a claim in [claims.md](claims.md):
   then releases what it holds, in the order each came to be held. States are left innermost first, so across states
   what was entered last is given back first. An outstanding update delays its own release and later
   release instructions on that exit. Retirement is immediate. Once the update settles or skips, issue
-  each ready release in order without waiting for earlier releases to complete.
+  each ready release in order without waiting for earlier releases to complete. If the gate closes,
+  the host preserves the order of a published exit. An unpublished exit imposes no ordering on
+  emergency cleanup. Separate exits can make progress independently.
 - **Limits.** The budget is looked at before each handler a step begins, from its queue or a batch of progress,
   and a move's exits run whole. A step that has a handler to begin once it has run `budget` handlers is halted, and
   its defect says how many it ran. The exits a move runs count against the budget, but a move is not halted partway,

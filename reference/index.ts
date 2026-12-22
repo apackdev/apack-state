@@ -2727,6 +2727,7 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
         revision,
         status,
         ...(supersede === undefined ? {} : { supersede }),
+        ...(hold.after === undefined ? {} : { after: hold.after }),
         ...(left || retiring ? { retiring: true } : {}),
       })
   }

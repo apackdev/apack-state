@@ -619,6 +619,14 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
               ),
             )
           const exit = b.stop()
+          equal(
+            of(exit, 'availability').map(({ hold, after }) => [hold, after]),
+            [
+              [first.hold, undefined],
+              [last.hold, first.hold],
+              [plain.hold, last.hold],
+            ],
+          )
           equal(of(exit, 'release'), [])
           const early = settle(reverse ? last : first, true)
           equal(

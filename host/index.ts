@@ -724,6 +724,9 @@ interface Holding {
   readonly retiring: Aborts
   readonly release: (held: unknown) => unknown
   operation?: ResourceCall
+  /** Only the part of a published exit whose release instructions still wait for an update. */
+  waiting?: true
+  nextRelease?: number
   /** A box distinguishes a real undefined from no handle. */
   handle?: { value: unknown } | 'abandoned'
 }
@@ -1155,9 +1158,8 @@ export const host = outsideHandler((ports: Ports): Host => {
     safe('defect', () => outside.defect?.({ message }))
   }
 
-  const giveBack = (hold: number, holding: Holding): void => {
-    if (holding.operation || !holding.handle) return
-    const { release, handle } = holding
+  const releaseOne = (hold: number, holding: Holding, handle: NonNullable<Holding['handle']>): void => {
+    const { release } = holding
     revokeReports(holding)
     abort(holding.retiring)
     if (handle === 'abandoned') {
@@ -1211,6 +1213,24 @@ export const host = outsideHandler((ports: Ports): Host => {
       portFault('release', hold),
     )
     holding.operation.start()
+  }
+
+  // A published release clears the dependency at issue, even if its adapter
+  // takes time. On closure no further instructions can arrive. Follow just
+  // this exit's ready suffix, stopping at the next unfinished operation.
+  const giveBack = (hold: number, holding: Holding): void => {
+    while (!holding.waiting && !holding.operation && holding.handle) {
+      const next = holding.nextRelease
+      delete holding.nextRelease
+      releaseOne(hold, holding, holding.handle)
+      if (next === undefined) return
+      const successor = holdings.get(next)
+      if (!successor) return
+      delete successor.waiting
+      if (closed === undefined) return
+      hold = next
+      holding = successor
+    }
   }
 
   // Stabilise reads across kernels. A data object usually has one address, so keep that
@@ -1943,6 +1963,15 @@ export const host = outsideHandler((ports: Ports): Host => {
               if (item.status === 'left') availability.delete(item.slot)
               else availability.set(item.slot, Object.freeze({ ...item }))
               const holding = holdings.get(item.hold)
+              // Only published exits constrain takeover. Use generation ids,
+              // since a replacement may no longer have its slot's original id.
+              if (holding && item.after !== undefined) {
+                const prior = holdings.get(item.after)
+                if (prior) {
+                  prior.nextRelease = item.hold
+                  holding.waiting = true
+                }
+              }
               if (item.retiring) revokeReports(holding)
               const id = item.supersede
               if (id === undefined) continue
