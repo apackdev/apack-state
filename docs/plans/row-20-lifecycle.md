@@ -50,6 +50,18 @@ handle, even if the state exits immediately. The [failure cases](../../checks/di
 check whether the handler actually heard the failure when a store unit skips or throws. The
 [short hold cases](../../checks/door/forms.test.mjs) make an earlier update wait for the later hold's
 abort signal and delay the cleanup itself at the scheduler.
+
+The host tests also close the gate during a published exit with pending updates. They check release
+issue order within each exit, independent cleanup across exits and loss before publication.
+A rejection that deletes its cleanup marker during prototype inspection must still block replacement.
+Forced GC keeps expired report functions alive, including reports with signal listeners, and checks
+that released handles disappear.
+
+The [graph cases](../../checks/graph/graph-forms.test.mts) cover both hooks in both graph modes,
+including methods that receive the scope through `this` and spreads that may skip an override.
+The [selector cases](../../type-tests/holds.ts) check common fields across tuples, rest positions
+and entry-only alternatives, and reject an update whenever the list might be empty.
+
 [A seeded comparison](../../checks/differential/changing-holds.test.mjs)
 runs 160 schedules with two declarations, duplicate landings and skips, comparing every output and idle
 decision. With forced GC, 32 replacements keep only the last handle and retirement signal. Neither

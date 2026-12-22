@@ -33,12 +33,15 @@ does not change the meaning of a successful drain.
 | The same with `update` | Acquire with captured input | Changed arguments reconfigure the same resource |
 
 Follow the [`from` convention](../door/from.ts) for loads. An entry-only hold still sees all visible
-data once. For a changing hold, require `args` and give it exactly the named fields, typed as
-`Read<Pick<Data, From[number]>>`. Reject unknown dependencies at definition time. Require a nonempty
-`from` for `update`. In both kernels expose only the declared fields to the selector. Diagnose an
-undeclared data read even in a raw definition. Test typed rejection and a raw selector trying to read
-a sibling field. For widened arrays or union tuples expose only guaranteed names. Support spreading
-the projection. An explicit `undefined` input is a value. There is no conditional absence convention.
+data once. For a changing hold, require `args` and give it a read-only projection of the named fields.
+Reject unknown dependencies at definition time. In both kernels diagnose an undeclared data read
+even in a raw definition. Support spreading the projection. An explicit `undefined` input is a value.
+There is no conditional absence convention.
+
+Type the selector with the names guaranteed by every changing alternative. In `[] | ['files']`,
+both branches supply `files` because the empty list reads the whole state. An omitted list does too.
+Required tuple positions before or after a rest count. A wide array guarantees no particular field.
+Allow `update` only if every alternative is nonempty, so the example above cannot declare one.
 
 ```ts
 // Inside the owner's definition
@@ -93,15 +96,15 @@ The adapter owns coordination inside its handle. The runtime never holds a lock 
   index 2 and the new scope members in [the forms checker](../tools/forms.mjs). The graph reads `from`
   dependencies and report edges in both acquire and update. Follow the scope parameter through
   rest parameters, literal keys, constant aliases, destructuring, type assertions and simple copies.
-  A spread masks an earlier report only when it definitely supplies its own property. An optional
-  field can be absent and an inherited method stays on the prototype. A resource's own `report`
-  method does not establish an edge.
+  A spread masks an earlier report only when it definitely supplies its own enumerable property.
+  A structural type can describe an inherited method that a spread will skip. Check the literal and
+  how its aliases are used. A method, tagged template or accessor can also receive the whole scope
+  through `this`. A resource's own `report` method does not establish an edge.
   When a report or the scope itself reaches code the analyzer cannot follow, mark the graph
   uncertain. For example, a helper passed the scope can send any event through it. In both graph
   modes, withhold unused-event warnings when a mutable alias or dynamic key could call the report.
   This includes computed parameter keys, untracked rest tuple destructuring and implicit `arguments`.
-  The analysis assumes required own fields remain present. Deleting a required override through
-  a differently typed alias can invalidate that assumption.
+  Treat a possible deletion or change of enumerability as uncertainty about the override.
 
 ## What travels where
 

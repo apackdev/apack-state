@@ -10,6 +10,7 @@ import {
   createSpreadCache,
   findFlattenedOption,
   flattenObjectLiteral,
+  literalForSpreadKeys,
   literalOf,
   madeByHelper,
   type TableFn,
@@ -423,10 +424,16 @@ const analyseState = (
         restIndex: number | undefined
       }
     | undefined
-  // A structural type may describe an inherited method, which a spread never copies.
-  const overridesReport = (report: TS.Symbol): boolean =>
-    !(report.flags & ts.SymbolFlags.Optional) &&
-    !!report.declarations?.every((d) => ts.isObjectLiteralExpression(d.parent) || ts.isPropertyDeclaration(d))
+  // Even `typeof literal` can describe an inherited method. Only an own property
+  // written on the value being spread proves that an earlier report is hidden.
+  const overridesReport = (expression: TS.Expression): boolean => {
+    const value = literalForSpreadKeys(env, expression, spreadCache)
+    return (
+      !!value &&
+      ts.isObjectLiteralExpression(value) &&
+      !!findFlattenedOption(flattenObjectLiteral(env, value, spreadCache), 'report')
+    )
+  }
 
   const bindsReport = (element: TS.BindingElement): boolean =>
     !element.dotDotDotToken &&
@@ -492,7 +499,7 @@ const analyseState = (
           if (ts.isSpreadAssignment(prop)) {
             const spread = checker.getTypeAtLocation(prop.expression)
             const report = spread.getProperty('report')
-            if (report && overridesReport(report)) {
+            if (report && !(report.flags & ts.SymbolFlags.Optional) && overridesReport(prop.expression)) {
               value = prop.expression
               break
             }
@@ -1288,14 +1295,31 @@ const analyseState = (
       !(ts.isPropertyAccessExpression(p) && p.name.text === 'length')
     )
       return true
+    // An accessor can receive the object implicitly on a read or write.
+    if (value.kind === ts.SyntaxKind.ThisKeyword) {
+      const owner = nearestNonArrowFn(value)
+      if (owner && (ts.isGetAccessorDeclaration(owner) || ts.isSetAccessorDeclaration(owner)))
+        return !!holdReport(owner.parent, true)
+    }
     if (unwrapAssertions(ts, p) !== p || ts.isSpreadAssignment(p)) return false
-    if (ts.isCallExpression(p) && (p.expression === value || isObjectFreeze(env, p))) return false
+    if (isObjectFreeze(env, p)) return false
+    // A method receives the whole object as `this`, even with no arguments.
+    // It may be borrowed from elsewhere, so follow the actual receiver.
+    if ((ts.isCallExpression(p) && p.expression === value) || (ts.isTaggedTemplateExpression(p) && p.tag === value)) {
+      let method = unwrapAssertions(ts, value)!
+      while (ts.isExpressionWithTypeArguments(method)) method = unwrapAssertions(ts, method.expression)!
+      if (!ts.isPropertyAccessExpression(method) && !ts.isElementAccessExpression(method)) return false
+      const key = ts.isPropertyAccessExpression(method) ? method.name.text : staticString(method.argumentExpression)
+      return key !== 'report' && !!holdReport(method.expression, true)
+    }
     if (ts.isVariableDeclaration(p)) {
       if (ts.isIdentifier(p.name)) return false
       if (ts.isObjectBindingPattern(p.name) && knownKeys(p.name)) return false
     }
+    // We follow a function stored as `report`, but a whole scope under that
+    // name can be taken apart again, including by a nested binding pattern.
     if ((ts.isShorthandPropertyAssignment(p) || ts.isPropertyAssignment(p)) && propName(env, p.name) === 'report')
-      return false
+      return !!holdReport(value, true)
     if (holdReport(value)) return true
     if (ts.isPropertyAccessExpression(p)) return false
     if (
@@ -1772,19 +1796,18 @@ const analyseState = (
           noteUncertain(`dynamic target in ${verb} ${target.getText()}`, inner)
         }
       } else {
+        // A copy of a hold scope can have all the methods of a step scope.
+        // The origin of its report still determines which state hears it.
         const extraVerb = verbOf(callee, scopeCtx, EXTRA_EDGE_VERBS)
-        if (extraVerb === 'raise' || extraVerb === 'report') {
+        if (extraVerb === 'raise') {
           const evType = staticEventType(inner.arguments[0]) ?? '*'
-          if (extraVerb === 'raise') {
-            selfEventsSet.add(evType)
-            noteRaise(at, evType, inner)
-          } else reportedEventsSet.add(evType)
+          selfEventsSet.add(evType)
+          noteRaise(at, evType, inner)
         } else if (holdContext?.scope) {
-          // What a state holds reports to that state, as a handler of it raises.
           const report = holdReport(callee)
           if (report === '?') noteUncertain(`could not statically resolve hold report through ${shown(callee)}`, inner)
           else if (report) selfEventsSet.add(staticEventType(inner.arguments[0]) ?? '*')
-        }
+        } else if (extraVerb === 'report') reportedEventsSet.add(staticEventType(inner.arguments[0]) ?? '*')
       }
     }
     ts.forEachChild(inner, (child) => scan(child, at, scopeCtx, fromAsk))

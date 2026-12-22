@@ -12,6 +12,12 @@ declare const open: (files: readonly string[]) => Promise<Watcher>
 declare const wide: readonly ('files' | 'note')[]
 declare const either: readonly ['files', 'note'] | readonly ['revision', 'files']
 declare const maybe: readonly [] | readonly ['revision']
+declare const prefix: readonly ['files', ...'note'[]]
+declare const suffix: readonly [...'note'[], 'revision']
+declare const prefixOrSuffix: readonly ['revision', ...'note'[]] | typeof suffix
+declare const mixed: typeof either | readonly [] | undefined
+declare const uncertainName: 'files' | 'note'
+declare const untyped: any
 const existing = { acquire: () => 1, release: (_held: number) => {} }
 
 // holds: held.follows-fields
@@ -59,6 +65,39 @@ export const watching = state<S, never, {}, Report>()({
     empty: hold({ from: [], args: ({ files, note }) => [files, note], ...existing }),
     noInput: hold({ from: [], ...existing }),
     noValue: hold({ from: ['revision'], args: () => {}, acquire: (_input: void) => 1, release: () => {} }),
+    prefix: hold({
+      from: prefix,
+      args: (data) => {
+        // @ts-expect-error the rest may be empty
+        void data.note
+        return data.files
+      },
+      ...existing,
+    }),
+    suffix: hold({ from: suffix, args: (data) => data.revision, ...existing, update() {} }),
+    always: hold({ from: prefixOrSuffix, args: (data) => data.revision, ...existing, update() {} }),
+    sometimes: hold({ from: maybe, args: (data) => data.revision, ...existing }),
+    mixed: hold({
+      from: mixed,
+      args: (data) => {
+        // @ts-expect-error an entry-only alternative cannot supply note to every changing alternative
+        void data.note
+        return data.files
+      },
+      ...existing,
+    }),
+    uncertainName: hold({
+      from: [uncertainName],
+      // @ts-expect-error a single tuple element need not name files
+      args: (data) => data.files,
+      ...existing,
+    }),
+    untyped: hold({
+      from: untyped,
+      // @ts-expect-error any guarantees no fields
+      args: (data) => data.note,
+      ...existing,
+    }),
     union: hold({
       from: either,
       args: (data) => {
@@ -90,6 +129,8 @@ export const watching = state<S, never, {}, Report>()({
     noFrom: hold({ args: () => 0, ...existing, update: () => {} }),
     // @ts-expect-error an empty list cannot change
     noFields: hold({ from: [], args: () => 0, ...existing, update: () => {} }),
+    // @ts-expect-error a wide list can be empty even if it contains only valid keys
+    possiblyEmpty: hold({ from: wide, args: () => 0, ...existing, update() {} }),
     // @ts-expect-error the declaration may be entry-only
     uncertain: hold({ from: maybe, args: () => 0, ...existing, update: () => {} }),
     // @ts-expect-error update receives the awaited handle

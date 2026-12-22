@@ -374,6 +374,45 @@ export const watcher${i} = state<{ data: { n: number } }, { type: 'CHANGED' }>()
         prototype: 'class Local { report() {} }; ({ ...scope, ...new Local() }).report(event)',
         inherited:
           'interface Reporter { report(e: typeof event): void }; class Local { report() {} }; const extra: Reporter = new Local(); ({ ...scope, ...extra }).report(event)',
+        spreadPrototype:
+          'class Local { report(_e: typeof event) {} }; const seed = { report: local }; const extra: typeof seed = new Local(); ({ ...scope, ...extra }).report(event)',
+        protoOverride:
+          'const custom = { report(_e: typeof event) {} }; class Fallback { report() {} }; const fallback: typeof custom = new Fallback(); ({ ...scope, ...fallback }).report(event)',
+        shape: 'const copy = { ...scope, tell() {}, arm() {}, child() {}, raise() {} }; copy.report(event)',
+        nestedReport: 'const { report: { report } } = { report: scope }; report(event)',
+        methodTyped:
+          'const s: { report(e: typeof event): void } = scope; const target = { ...s, fire() { this.report(event) } }; target.fire()',
+        callable: 'const { report } = scope; const target = { report, emit() { this.report(event) } }; target.emit()',
+        instantiated: 'const t = { report: scope.report, emit<T>() { this.report(event) } }; (t.emit<number>)()',
+        callableAlias: 'const target = { report: scope.report, emit() { this.report(event) } }; target.emit()',
+        notifyAlias:
+          'const { report } = scope; const target = { report, emit() { const { report: notify } = this; notify(event) } }; target.emit()',
+        methodStruct:
+          'const { report } = scope; const emitter = { report, send() { const notify = this.report; notify(event) } }; emitter.send()',
+        borrowed:
+          'const source = { report: local, emit() { this.report(event) } }; const target = { ...source, report: scope.report }; target.emit()',
+        accessor:
+          'const target = { report: scope.report, get emit() { return this.report } }; const send = target.emit; send(event)',
+        parenthesizedAccessor:
+          'const t = { report: scope.report, get trigger() { (this).report(event); return 1 } }; void t.trigger',
+        typedAccessor:
+          'const t = { report: scope.report, get trigger() { (this as { report: typeof local }).report(event); return 1 } }; void t.trigger',
+        frozenAccessor:
+          'const t = { report: scope.report, get trigger() { Object.freeze(this).report(event); return 1 } }; void t.trigger',
+        setter:
+          'const target = { report: scope.report, set send(e: typeof event) { this.report(e) } }; target.send = event',
+        tagged:
+          'const target = { report: scope.report, emit(_s: TemplateStringsArray) { this.report(event) } }; target.emit`fire`',
+        shape_unrelated:
+          'const copy = { ...scope, report: local, tell() {}, arm() {}, child() {}, raise() {} }; copy.report(event)',
+        method_unrelated: 'const target = { ...scope, report: local, emit() { this.report(event) } }; target.emit()',
+        override_unrelated: 'const extra = { report: local }; ({ ...scope, ...extra }).report(event)',
+        deleted:
+          'const extra = { report: local }; const alias: Partial<typeof extra> = extra; delete alias.report; ({ ...scope, ...extra }).report(event)',
+        indirectDeleted:
+          "const extra = { report: local }; Reflect.deleteProperty(extra, 'report'); ({ ...scope, ...extra }).report(event)",
+        nonEnumerable:
+          "const extra = { report: local }; Object.defineProperty(extra, 'report', { enumerable: false }); ({ ...scope, ...extra }).report(event)",
         construct: 'class Notify { constructor(send: typeof scope.report) { send(event) } }; new Notify(scope.report)',
         call: "scope.report['call'](undefined, event)",
         bind: "const post = scope.report['bind'](undefined); post(event)",
@@ -443,7 +482,9 @@ export const ${phase}_${name} = state<{ data: { n: number } }, { type: 'CHANGED'
           const unrelated = graph.title.endsWith('_unrelated')
           const unused = composeGraphs([graph], { unused: true }).findings.some((f) => f.message.includes('CHANGED'))
           strictEqual(unused, unrelated, graph.title)
-          if (unrelated || graph.title.endsWith('_direct')) strictEqual(graph.complete, true, graph.title)
+          if (unrelated || graph.title.endsWith('_direct') || graph.title.endsWith('_shape'))
+            strictEqual(graph.complete, true, graph.title)
+          deepStrictEqual(graph.reportedEvents ?? [], [], graph.title)
           if (graph.complete) deepStrictEqual(graph.selfEvents ?? [], unrelated ? [] : ['CHANGED'], graph.title)
         }
       }

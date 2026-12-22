@@ -1345,7 +1345,9 @@ type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = 
         input: NoInfer<In>,
         scope: HoldScope<E, I>,
       ) => unknown
-    } & ([From] extends [readonly [string, ...string[]]] ? { readonly from: From } : { readonly update?: undefined }),
+    } & ([From] extends [readonly [string, ...string[]] | readonly [...string[], string]]
+        ? { readonly from: From }
+        : { readonly update?: undefined }),
   ): Built<'hold'>
 }
 
