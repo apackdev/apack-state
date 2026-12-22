@@ -416,23 +416,36 @@ const analyseState = (
   }
   // Follow the scope parameter itself, including a narrowed annotation. A resource can have
   // both signal and report without reporting anything to the state.
-  let holdScope: TS.ParameterDeclaration | undefined
-  /** The last property that supplies report wins, including an override after a spread. */
-  const reportProperty = (literal: TS.ObjectLiteralExpression) => {
-    for (let i = literal.properties.length - 1; i >= 0; i--) {
-      const prop = literal.properties[i]!
-      if (ts.isSpreadAssignment(prop)) {
-        if (checker.getTypeAtLocation(prop.expression).getProperty('report')) return prop
-      } else if (propName(env, prop.name) === 'report') return prop
-    }
-    return undefined
-  }
-  /** Follow a report function back to its scope, through const aliases and copies of the scope. */
-  const holdReport = (expression: TS.Node, scope = false, seen = new Set<TS.Node>()): boolean | '?' => {
+  let holdContext:
+    | {
+        fn: TS.SignatureDeclaration
+        scope: TS.ParameterDeclaration | TS.BindingElement | undefined
+        restIndex: number | undefined
+      }
+    | undefined
+  // A structural type may describe an inherited method, which a spread never copies.
+  const overridesReport = (report: TS.Symbol): boolean =>
+    !(report.flags & ts.SymbolFlags.Optional) &&
+    !!report.declarations?.every((d) => ts.isObjectLiteralExpression(d.parent) || ts.isPropertyDeclaration(d))
+
+  const bindsReport = (element: TS.BindingElement): boolean =>
+    !element.dotDotDotToken &&
+    (element.propertyName
+      ? propName(env, element.propertyName) === 'report'
+      : ts.isIdentifier(element.name) && element.name.text === 'report')
+
+  /** Follow either a report function or an object carrying it back to the hold's scope parameter. */
+  const holdReport = (
+    expression: TS.Node,
+    scope = false,
+    seen = { functions: new Set<TS.Node>(), scopes: new Set<TS.Node>() },
+  ): boolean | '?' => {
     let uncertain = false
     const found = (matches: boolean) => matches && (uncertain ? '?' : true)
-    while (!seen.has(expression)) {
-      seen.add(expression)
+    for (;;) {
+      const visited = scope ? seen.scopes : seen.functions
+      if (visited.has(expression)) return false
+      visited.add(expression)
       const node = unwrapAssertions(ts, expression)!
       const init = isObjectFreeze(env, node) ? node.arguments[0] : constOf(env, node)?.initializer
       if (init) {
@@ -444,6 +457,12 @@ const analyseState = (
       // Flag them only if a path leads to a real hold report.
       if (ts.isConditionalExpression(node))
         return holdReport(node.whenTrue, scope, seen) || holdReport(node.whenFalse, scope, seen) ? '?' : false
+      if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken) return holdReport(node.right, scope, seen) ? '?' : false
+        if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken)
+          return holdReport(node.left, scope, seen) || holdReport(node.right, scope, seen) ? '?' : false
+      }
       if (decl && ts.isVariableDeclaration(decl) && decl.initializer) {
         uncertain = true
         expression = decl.initializer
@@ -454,30 +473,55 @@ const analyseState = (
         else if (ts.isElementAccessExpression(node) && staticString(node.argumentExpression) === 'report')
           expression = node.expression
         else if (decl && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent)) {
-          const key = decl.propertyName
-            ? propName(env, decl.propertyName)
-            : ts.isIdentifier(decl.name) && decl.name.text
-          if (key !== 'report') return false
+          if (!bindsReport(decl)) return false
           expression = decl.parent
         } else return false
         scope = true
       } else if (ts.isObjectBindingPattern(node)) {
         const parent = node.parent
-        if (ts.isParameter(parent)) return found(holdScope === parent)
+        if (ts.isParameter(parent) || ts.isBindingElement(parent)) return found(holdContext?.scope === parent)
         if (!ts.isVariableDeclaration(parent) || !parent.initializer) return false
         if (!(ts.getCombinedNodeFlags(parent) & ts.NodeFlags.Const)) uncertain = true
         expression = parent.initializer
       } else if (ts.isObjectLiteralExpression(node)) {
-        const prop = reportProperty(node)
-        if (!prop) return false
-        if (ts.isSpreadAssignment(prop)) expression = prop.expression
-        else if (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) {
-          scope = false
-          expression = ts.isPropertyAssignment(prop) ? prop.initializer : prop.name
-        } else return false
-      } else if (decl && ts.isBindingElement(decl) && decl.dotDotDotToken) expression = decl.parent
-      else if (decl && ts.isParameter(decl)) return found(holdScope === decl)
+        // Only a definite override hides the earlier report. An optional spread
+        // could supply the report itself or let the preceding one through.
+        let value: TS.Node | undefined
+        for (let i = node.properties.length - 1; i >= 0; i--) {
+          const prop = node.properties[i]!
+          if (ts.isSpreadAssignment(prop)) {
+            const spread = checker.getTypeAtLocation(prop.expression)
+            const report = spread.getProperty('report')
+            if (report && overridesReport(report)) {
+              value = prop.expression
+              break
+            }
+            const source = holdReport(prop.expression, true, seen)
+            if (source)
+              return source === true && report && !(report.flags & ts.SymbolFlags.Optional) ? found(true) : '?'
+            if (members(spread).some((t) => t.getProperty('report'))) uncertain = true
+          } else if (propName(env, prop.name) === 'report') {
+            if (ts.isPropertyAssignment(prop)) value = prop.initializer
+            else if (ts.isShorthandPropertyAssignment(prop)) value = prop.name
+            scope = false
+            break
+          }
+        }
+        if (!value) return false
+        expression = value
+      } else if (decl && decl === holdContext?.scope) return found(true)
+      else if (decl && ts.isBindingElement(decl) && decl.dotDotDotToken) {
+        if (ts.isObjectBindingPattern(decl.parent) && decl.parent.elements.some(bindsReport)) return false
+        expression = decl.parent
+      } else if (decl && ts.isParameter(decl)) return false
       else {
+        if (holdContext?.restIndex !== undefined && ts.isElementAccessExpression(node)) {
+          const args = unwrapConst(env, node.expression)
+          if (ts.isIdentifier(args) && symbolOfExpr(env, args)?.valueDeclaration === holdContext.scope) {
+            const index = numberOf(node.argumentExpression) ?? staticString(node.argumentExpression)
+            return index === undefined ? '?' : found(Number(index) === holdContext.restIndex)
+          }
+        }
         const owner = checker.getTypeAtLocation(node).getProperty('report')?.declarations?.[0]?.parent
         return found(
           !!owner &&
@@ -487,7 +531,6 @@ const analyseState = (
         )
       }
     }
-    return false
   }
   const isScopeChildCall = (expr: TS.Node, scopeCtx?: ScopeContext): expr is TS.CallExpression => {
     if (isChildCall(env, expr)) return true
@@ -1228,24 +1271,52 @@ const analyseState = (
     return cur
   }
 
+  const knownKeys = (pattern: TS.ObjectBindingPattern) =>
+    pattern.elements.every((e) => !e.propertyName || propName(env, e.propertyName) !== undefined)
+
+  // Recognize the uses holdReport follows. In any other position a scope or report
+  // can be called through storage or code we cannot trace to a particular event.
+  const holdEscapes = (value: TS.Expression): boolean => {
+    const p = value.parent
+    // Follow an indexed argument at its own call site. Passing the whole
+    // rest tuple on can expose the scope through aliases or nested patterns.
+    if (
+      holdContext?.restIndex !== undefined &&
+      ts.isIdentifier(value) &&
+      symbolOfExpr(env, value)?.valueDeclaration === holdContext.scope &&
+      !ts.isElementAccessExpression(p) &&
+      !(ts.isPropertyAccessExpression(p) && p.name.text === 'length')
+    )
+      return true
+    if (unwrapAssertions(ts, p) !== p || ts.isSpreadAssignment(p)) return false
+    if (ts.isCallExpression(p) && (p.expression === value || isObjectFreeze(env, p))) return false
+    if (ts.isVariableDeclaration(p)) {
+      if (ts.isIdentifier(p.name)) return false
+      if (ts.isObjectBindingPattern(p.name) && knownKeys(p.name)) return false
+    }
+    if ((ts.isShorthandPropertyAssignment(p) || ts.isPropertyAssignment(p)) && propName(env, p.name) === 'report')
+      return false
+    if (holdReport(value)) return true
+    if (ts.isPropertyAccessExpression(p)) return false
+    if (
+      ts.isElementAccessExpression(p) &&
+      (staticString(p.argumentExpression) !== undefined || numberOf(p.argumentExpression) !== undefined)
+    )
+      return false
+    return !!holdReport(value, true)
+  }
+
   const scanScopeEscape = (inner: TS.Node, at: Site, scopeCtx?: ScopeContext): void => {
     if (isDeclName(ts, inner)) return
-    if (holdScope) {
-      // Once assigned, renamed in an object, bound or handed on, report can be
-      // called through code or storage we cannot trace back to a particular event.
-      const escape = (value: TS.Node) => {
-        if (holdReport(value)) noteUncertain(`hold report escapes through ${shown(inner)}`, inner)
-      }
-      if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.EqualsToken) escape(inner.right)
-      else if (ts.isPropertyAssignment(inner) && propName(env, inner.name) !== 'report') escape(inner.initializer)
-      else if (ts.isShorthandPropertyAssignment(inner) && inner.name.text !== 'report') escape(inner.name)
-      else if (ts.isCallExpression(inner)) {
-        const called = unwrapAssertions(ts, inner.expression)!
-        if (ts.isPropertyAccessExpression(called) && ['bind', 'call', 'apply'].includes(called.name.text))
-          escape(called.expression)
-        const args = inner.arguments
-        if (!isObjectFreeze(env, inner)) for (const arg of args) escape(arg)
-      }
+    if (holdContext && ts.isExpression(inner)) {
+      // A non-arrow callback can reach the scope without naming a parameter.
+      const implicit =
+        ts.isIdentifier(inner) &&
+        inner.text === 'arguments' &&
+        !symbolOfExpr(env, inner)?.valueDeclaration &&
+        nearestNonArrowFn(inner) === holdContext.fn
+      if (implicit || (holdContext.scope && holdEscapes(inner)))
+        noteUncertain(`hold report escapes through ${shown(inner.parent)}`, inner)
     }
     const up = walkUpParens(inner)
     const upParent = up.parent as TS.Node | undefined
@@ -1708,7 +1779,7 @@ const analyseState = (
             selfEventsSet.add(evType)
             noteRaise(at, evType, inner)
           } else reportedEventsSet.add(evType)
-        } else if (holdScope) {
+        } else if (holdContext?.scope) {
           // What a state holds reports to that state, as a handler of it raises.
           const report = holdReport(callee)
           if (report === '?') noteUncertain(`could not statically resolve hold report through ${shown(callee)}`, inner)
@@ -1749,10 +1820,30 @@ const analyseState = (
         : written
     const fn = direct ?? namedFunction(env, symbolOfExpr(env, unwrapAssertions(ts, value)!))
     if (!fn && !isNothing(value)) noteUncertain(`could not statically read hold reports from ${shown(value)}`, value)
-    holdScope = fn && parametersOf(fn)[index]
+    if (fn) {
+      const params = parametersOf(fn)
+      const parameter = params[index] ?? params.find((p) => p.dotDotDotToken)
+      let scope: TS.ParameterDeclaration | TS.BindingElement | undefined = parameter
+      let restIndex: number | undefined
+      if (parameter?.dotDotDotToken) {
+        const offset = index - params.indexOf(parameter)
+        if (ts.isArrayBindingPattern(parameter.name)) {
+          const element = parameter.name.elements[offset]
+          scope = element && ts.isBindingElement(element) ? element : undefined
+          if (parameter.name.elements.slice(0, offset + 1).some((e) => ts.isBindingElement(e) && e.dotDotDotToken))
+            noteUncertain('nested rest parameter can carry the hold report', parameter.name)
+        } else if (ts.isObjectBindingPattern(parameter.name)) {
+          noteUncertain('rest object pattern can carry the hold report', parameter.name)
+          scope = undefined
+        } else restIndex = offset
+      }
+      if (scope && ts.isObjectBindingPattern(scope.name) && !knownKeys(scope.name))
+        noteUncertain(`computed hold scope key can select report in ${shown(scope.name)}`, scope.name)
+      holdContext = { fn, scope, restIndex }
+    }
     scan(written, at)
     if (fn && !direct) scan(fn, at)
-    holdScope = undefined
+    holdContext = undefined
   }
 
   /** Scans a handler node, recognizing its positional scope parameter even when contextual `EventScope` typing is absent. */

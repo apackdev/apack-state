@@ -13,7 +13,7 @@ import { define, type Def } from '../../contract/index.ts'
 import { composeGraphs, type StateGraph } from '../../graph/index.ts'
 import { analyseGraphs } from './analyser.mts'
 import { run } from './cases.mts'
-import { door, drive, PRELUDE, graphsIn, messages, tsconfig, typeErrorsIn } from './graph-helpers.mts'
+import { door, drive, PRELUDE, graphsIn, strictGraphsIn, messages, tsconfig, typeErrorsIn } from './graph-helpers.mts'
 
 /** The graphs of a source that compiles: each form is read as the door types it. */
 const compiled = (source: string, beside?: Record<string, string>): readonly StateGraph[] => {
@@ -358,6 +358,94 @@ export const watcher${i} = state<{ data: { n: number } }, { type: 'CHANGED' }>()
           true,
         )
         deepStrictEqual(composeGraphs([graph], { unused: true }).findings, [])
+      }
+    },
+  ],
+  // holds: graph.reaches
+  [
+    'reports through a whole scope or a possible alias cannot prove an event unused in either graph mode',
+    () => {
+      const variants = {
+        direct: 'scope.report(event)',
+        helper: 'const pass = (s: typeof scope) => s.report(event); pass(scope)',
+        assigned: 'let copy = { ...scope, report: local }; copy = scope; copy.report(event)',
+        optional: 'const extra = Math.random() ? { report: local } : {}; ({ ...scope, ...extra }).report(event)',
+        optionalSource: 'const extra = Math.random() ? scope : {}; ({ report: local, ...extra }).report(event)',
+        prototype: 'class Local { report() {} }; ({ ...scope, ...new Local() }).report(event)',
+        inherited:
+          'interface Reporter { report(e: typeof event): void }; class Local { report() {} }; const extra: Reporter = new Local(); ({ ...scope, ...extra }).report(event)',
+        construct: 'class Notify { constructor(send: typeof scope.report) { send(event) } }; new Notify(scope.report)',
+        call: "scope.report['call'](undefined, event)",
+        bind: "const post = scope.report['bind'](undefined); post(event)",
+        factory: 'const make = () => scope.report; make()(event)',
+        getter: 'const copy = { get report() { return scope.report } }; copy.report(event)',
+        computed: "const key = Math.random() ? 'report' : 'local'; const copy = { ...scope, local }; copy[key](event)",
+        destructured:
+          "const key = Math.random() ? 'report' : 'local'; const { [key]: send } = { ...scope, local }; send(event)",
+        defaultArg: 'const send = (notify = scope.report) => notify(event); send()',
+        member: 'class Notify { send = scope.report }; new Notify().send(event)',
+        and: 'const send = Math.random() > 0.5 && scope.report; if (send) send(event)',
+        or: 'const send = (Math.random() > 0.5 && local) || scope.report; send(event)',
+        fallback: 'const send = (Math.random() ? local : null) ?? scope.report; send(event)',
+        late: 'let send = Math.random() ? local : null; send ??= scope.report; send(event)',
+        tuple: 'const [send] = [scope.report] as const; send(event)',
+        nested: 'const { saved } = { saved: scope }; saved.report(event)',
+        rest_unrelated: 'const {report, ...rest} = scope; ({report: local, ...rest}).report(event)',
+        unrelated: 'const pass = (s: typeof scope) => s.report(event); pass({ ...scope, ...{ report: local } })',
+      }
+      const declarations = ['acquire', 'update'].flatMap((phase) => {
+        const acquire = phase === 'acquire'
+        const inputs = acquire ? '_n' : '_held, _n'
+        const cases = {
+          ...variants,
+          rest: ['...args', `args[${acquire ? 1 : 2}].report(event)`],
+          restScope: [`...[${inputs}, scope]`, 'scope.report(event)'],
+          restReport: [`...[${inputs}, { report }]`, 'report(event)'],
+          restMethod: [
+            '...args',
+            'const scope = args.slice(-1)[0] as { report(e: typeof event): void }; scope.report(event)',
+          ],
+          length_unrelated: ['...args', 'void args.length'],
+          restObjectParam: [`...{ ${acquire ? 1 : 2}: { report } }`, 'report(event)'],
+          restMutable: ['...args', `let copy = args; const { ${acquire ? 1 : 2}: { report } } = copy; report(event)`],
+          restFrozen: ['...args', `const { ${acquire ? 1 : 2}: { report } } = Object.freeze(args); report(event)`],
+          restObject: ['...args', `const { ${acquire ? 1 : 2}: { report } } = args; report(event)`],
+          keyed: [`${inputs}, { [keys.report]: send }`, 'send(event)'],
+          implicit: ['', `arguments[${acquire ? 1 : 2}].report(event)`],
+          resource_unrelated: 'class Local { report = local }; const make = () => new Local().report; make()(event)',
+        }
+        return Object.entries(cases).map(([name, variant]) => {
+          const [params, use] = typeof variant === 'string' ? [`${inputs}, scope`, variant] : variant
+          const hook = acquire ? 'acquire' : 'acquire: n => n, update'
+          return `
+export const ${phase}_${name} = state<{ data: { n: number } }, { type: 'CHANGED' }>()({
+  data: { n: 1 },
+  holds: (hold) => ({
+    watcher: hold({
+      from: ['n'],
+      args: d => d.n,
+      ${hook}: ${name === 'implicit' ? 'function ()' : `(${params}) =>`} {
+        const event = { type: 'CHANGED' } as const
+        const local = (_e: typeof event) => {}
+        ${use}
+      },
+      release() {},
+    }),
+  }),
+  on: { CHANGED() {} },
+})`
+        })
+      })
+      const source = "const keys = { report: 'report' } as const\n" + declarations.join('\n')
+      for (const graphs of [compiled(source), strictGraphsIn(source)]) {
+        strictEqual(graphs.length, declarations.length)
+        for (const graph of graphs) {
+          const unrelated = graph.title.endsWith('_unrelated')
+          const unused = composeGraphs([graph], { unused: true }).findings.some((f) => f.message.includes('CHANGED'))
+          strictEqual(unused, unrelated, graph.title)
+          if (unrelated || graph.title.endsWith('_direct')) strictEqual(graph.complete, true, graph.title)
+          if (graph.complete) deepStrictEqual(graph.selfEvents ?? [], unrelated ? [] : ['CHANGED'], graph.title)
+        }
       }
     },
   ],

@@ -92,9 +92,16 @@ The adapter owns coordination inside its handle. The runtime never holds a lock 
   with TypeScript 5.7, 6 and 7. Keep the existing form count. Register the scope of `update` at parameter
   index 2 and the new scope members in [the forms checker](../tools/forms.mjs). The graph reads `from`
   dependencies and report edges in both acquire and update. Follow the scope parameter through
-  literal keys, constant aliases, destructuring, type assertions and simple copies. A handle's own
-  `report` method does not establish an edge. Mark ambiguous calls through mutable, bound or
-  conditional aliases uncertain so they cannot support a false unused-event warning.
+  rest parameters, literal keys, constant aliases, destructuring, type assertions and simple copies.
+  A spread masks an earlier report only when it definitely supplies its own property. An optional
+  field can be absent and an inherited method stays on the prototype. A resource's own `report`
+  method does not establish an edge.
+  When a report or the scope itself reaches code the analyzer cannot follow, mark the graph
+  uncertain. For example, a helper passed the scope can send any event through it. In both graph
+  modes, withhold unused-event warnings when a mutable alias or dynamic key could call the report.
+  This includes computed parameter keys, untracked rest tuple destructuring and implicit `arguments`.
+  The analysis assumes required own fields remain present. Deleting a required override through
+  a differently typed alias can invalidate that assumption.
 
 ## What travels where
 

@@ -129,6 +129,14 @@ With the full type-test file list, `--noEmit --extendedDiagnostics` and the same
 as the check, instantiations grew from 3,129,851 to 3,142,974 on TypeScript 5.7.3, from 2,145,952
 to 2,157,176 on 6.0.3 and from 2,355,523 to 2,374,589 on 7.0.2. These counts include the new cases.
 
+## Report analysis
+
+The [graph cases](../../checks/graph/graph-forms.test.mts) type-check the same patterns in
+`acquire` and `update`, then check both graph modes. Follow a direct report to its internal event.
+When its path escapes through another object, an argument, a callback or a dynamic property,
+withhold the unused-event finding. Controls distinguish genuine scope copies from a resource
+method, a definite local override and a rest object with the report removed.
+
 ## Minimal failures
 
 - Publish entry, publish exit, run the queued acquire. Previously both hold forms invoked their
