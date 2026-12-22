@@ -69,7 +69,7 @@ the log of how many do, never their count.
 | `stop` of one state | What it and the states it started own. A stop finishing is found by a count, not by looking |
 | Work or a hold coming to be owed, or settling | One count, and `s` more only for the first or the last owed under a run |
 | A `start` input's address | A lookup for each `/` in it, and one for what runs under it. No state is looked at |
-| `drain` | What that owner's states own. No other owner's state is looked at, and its end is found by a count |
+| `drain` | What that owner's states own. No other owner's state is looked at, and its end is found by a count. Drains that wait together share what they keep, however many steps are held. `checks/core/cost.test.mjs` weighs it |
 | A write to a field | A lookup for each field written, then one mark for each declaration that is asked from it |
 | Reconciling | The declarations marked, sorted by place. One whose fields hold what they held is not asked |
 | A declaration asked | Its `each`, and its `args` for each key, then `log` of its keys to begin or end each that differs |
