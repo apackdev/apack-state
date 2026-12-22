@@ -1043,6 +1043,18 @@ export const CLAIMS = [
     needs: HOSTED,
   },
   {
+    id: 'host.faults-bounded',
+    says: 'The host tells `fault` of every callback that threw, and keeps what the latest hundred threw alone, so one that throws at every step does not grow it for as long as it runs.',
+    from: 'review of master at 1a3ca389',
+    needs: { differential: 4 },
+  },
+  {
+    id: 'host.stop-settles-its-own',
+    says: 'The promise a stop gives settles when that stop has finished. A stop of everything and a stop of one state are told apart whatever the state’s address is, the empty one included.',
+    from: 'review of master at 1a3ca389',
+    needs: { differential: 4 },
+  },
+  {
     id: 'host.time-never-goes-back',
     says: 'The time a step is given is never earlier than the time the step before it was given. An input whose time is no finite number is given the time of the step before it.',
     from: `${GUARANTEES}, Trusted-host boundary`,
@@ -1359,7 +1371,7 @@ export const CLAIMS = [
   },
   {
     id: 'host.store-runs-step',
-    says: 'The store runs each whole step through one `step` operation that gives back `committed` with its number, `aborted`, or `unknown`, while `committed()` only reads. A throw from any member of the store is `unknown`. Both `aborted` and `unknown` leave the configuration as it was before the step with none of its outputs leaving, report one defect naming the step and reason, close the system through the gate’s `stop` input at the last known durable number so every open ask ends `unconfirmed` and `onClose` begins with `aborted: ` or `unknown: `, take no input afterwards, reject an awaited `send` with `CommitFailed` carrying `kind` and `cause`, notify a failed `start`’s `taken` callback with `false` while still returning its handle, and produce no unhandled rejection for unawaited steps.',
+    says: 'The store runs each whole step through one `step` operation that gives back `committed` with its number, `aborted`, or `unknown`, while `committed()` only reads. A throw from any member of the store is `unknown`. Both `aborted` and `unknown` leave the configuration as it was before the step with none of its outputs leaving, report one defect naming the step, the reason and the state the step was for, close the system through the gate’s `stop` input at the last known durable number so every open ask ends `unconfirmed` and `onClose` begins with `aborted: ` or `unknown: `, take no input afterwards, reject an awaited `send` with `CommitFailed` carrying `kind` and `cause`, notify a failed `start`’s `taken` callback with `false` while still returning its handle, and produce no unhandled rejection for unawaited steps. A stop of everything and a drain are for no one state, so their defect names none. Neither does that of a timer or of work whose step failed before the store ran it: it is known by its number alone until the step says whose it is.',
     from: 'held-at-the-edge RFC §5.1',
     needs: { ...HOSTED, ...PACKAGE },
   },

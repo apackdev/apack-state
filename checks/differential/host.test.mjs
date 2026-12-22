@@ -714,6 +714,192 @@ for (const [name, kernel] of kernels) {
     )
   })
 
+  // holds: publish.reads-are-stable
+  test(`${name}: a state whose keys in flight changed their order alone reads as another value`, () => {
+    const s = sim({ later: () => {}, clock: { now: () => 0, after: () => () => {} } })
+    const h = host({ kernel, store: s.store, clock: { now: () => 0, after: () => () => {} }, calls: s.calls })
+    const keyed = define({
+      data: {},
+      arms: { t: { each: true, after: 5, expired: () => {} } },
+      calls: { c: { kind: 'each', whenPending: 'restart', work: () => new Promise(() => {}) } },
+      on: {
+        ARM: (event, { arm }) => arm('t', undefined, event.key),
+        CALL: (event, { call }) => call('c', undefined, event.key),
+      },
+    })
+    for (const [type, under, which] of [
+      ['ARM', 'armed', 't'],
+      ['CALL', 'pending', 'c'],
+    ]) {
+      const ref = type.toLowerCase()
+      // A key is in the order it was last called or set in, so one done anew moves behind the others
+      const keys = (value) => Object.keys(value[under][which])
+      h.start(ref, keyed)
+      h.send(ref, { type, key: 'a' })
+      h.send(ref, { type, key: 'b' })
+      const before = h.read(ref)
+      equal(keys(before), ['a', 'b'])
+      h.send(ref, { type, key: 'b' })
+      ok(h.read(ref) === before, `${type}: the last key done anew moves nothing, so it is the same value`)
+      h.send(ref, { type, key: 'a' })
+      equal(keys(h.read(ref)), ['b', 'a'], `${type}: a reader is shown the order there is now`)
+      equal(keys(h.snapshot()[ref]), ['b', 'a'], `${type}: and so is a snapshot`)
+      ok(h.read(ref) !== before && h.read(ref) === h.read(ref), `${type}: as another value, the same each time`)
+    }
+  })
+
+  // holds: host.store-runs-step
+  test(`${name}: a step that failed to commit is a defect that names the state it was for`, async () => {
+    const orders = define({
+      data: {},
+      arms: { t: { after: 5, expired: () => {} } },
+      setup: ({ arm }) => arm('t'),
+      run: { work: () => 'worked', done: () => {} },
+      on: { GO: () => {} },
+      answers: { SAVE: () => 1 },
+    })
+    const inputs = {
+      start: (h) => h.start('orders', orders),
+      event: (h) => void h.send('orders', { type: 'GO' }).catch(() => {}),
+      ask: (h) => void h.ask('orders', 'SAVE', {}),
+      stop: (h) => void h.stop('orders'),
+      expired: (_h, now) => now.expire(),
+      settled: (_h, now) => now.settle(),
+      // Of every state, or every state of an owner, and so of none
+      'stop of all': (h) => void h.stop(),
+      drain: (h) => void h.drain('shop'),
+    }
+    for (const [what, input] of Object.entries(inputs)) {
+      for (const when of ['before the step ran', 'once the step had run']) {
+        const defects = []
+        const now = {}
+        let failing = false
+        let commit = 0
+        const why = new Error('disk full')
+        const h = host({
+          kernel,
+          store: {
+            watermark: false,
+            step: (run) => {
+              if (!failing) return (run((unit) => unit()), { kind: 'committed', commit: ++commit })
+              if (when === 'once the step had run') run((unit) => unit())
+              return { kind: 'aborted', why }
+            },
+            committed: () => commit,
+            durable: () => commit,
+            watch: () => () => {},
+          },
+          clock: { now: () => 0, after: (_ms, run) => ((now.expire = run), () => {}) },
+          calls: (_what, _id, job, landed) => {
+            now.settle = () => landed({ ok: true, value: job() })
+          },
+          outside: { defect: (defect) => void defects.push(defect) },
+        })
+        if (what !== 'start') h.start('orders', orders, undefined, 'shop')
+        equal(defects, [])
+        failing = true
+        input(h, now)
+        await Promise.resolve()
+        const kind = what === 'stop of all' ? 'stop' : what
+        // A timer and work are known by their number alone until the step has said whose they are
+        const byNumber = what === 'expired' || what === 'settled'
+        const ofOne = what !== 'stop of all' && what !== 'drain'
+        const names = ofOne && !(byNumber && when === 'before the step ran')
+        equal(
+          defects,
+          [
+            {
+              message: `step ${kind} commit aborted: disk full`,
+              ...(names ? { ref: 'orders' } : {}),
+              error: why,
+            },
+          ],
+          `${what}, ${when}`,
+        )
+      }
+    }
+  })
+
+  // holds: host.stop-settles-its-own
+  test(`${name}: a stop of the state at the empty address does not settle a stop of everything`, async () => {
+    const releases = new Map()
+    const s = sim({ later: () => {}, clock: { now: () => 0, after: () => () => {} } })
+    const h = host({
+      kernel,
+      store: s.store,
+      clock: { now: () => 0, after: () => () => {} },
+    })
+    const holds = (ref) =>
+      define({
+        data: {},
+        holds: {
+          h: { acquire: () => ref, release: () => new Promise((resolve) => releases.set(ref, () => resolve())) },
+        },
+      })
+    h.start('', holds(''))
+    h.start('slow', holds('slow'))
+    await new Promise((resolve) => setImmediate(resolve))
+    const settled = []
+    const one = h.stop('').then(() => void settled.push('the one'))
+    const all = h.stop().then(() => void settled.push('all'))
+    const turn = () => new Promise((resolve) => setImmediate(resolve))
+    await turn()
+    equal(settled, [], 'both wait for what is held')
+    releases.get('')()
+    await turn()
+    equal(settled, ['the one'], 'the state at the empty address has stopped, and the slow one has not')
+    releases.get('slow')()
+    await Promise.all([one, all])
+    equal(settled, ['the one', 'all'])
+
+    // The other way round: everything is asked to stop first
+    h.start('', holds(''))
+    h.start('slow', holds('slow'))
+    await turn()
+    settled.length = 0
+    const every = h.stop().then(() => void settled.push('all'))
+    const again = h.stop('').then(() => void settled.push('the one'))
+    await turn()
+    equal(settled, ['the one'], 'the state was already stopped, so only its own stop has nothing to wait for')
+    for (const release of releases.values()) release()
+    await Promise.all([every, again])
+    equal(settled, ['the one', 'all'])
+  })
+
+  // holds: host.faults-bounded
+  test(`${name}: every fault is told and the latest hundred alone are kept`, () => {
+    const s = sim({ later: () => {}, clock: { now: () => 0, after: () => () => {} } })
+    const told = []
+    const h = host({
+      kernel,
+      store: s.store,
+      clock: { now: () => 0, after: () => () => {} },
+      outside: { fault: (error) => void told.push(error.message) },
+    })
+    h.start('s', define({ data: { n: 0 }, on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }) } }))
+    let thrown = 0
+    h.subscribe(() => {
+      throw new Error(`fault ${++thrown}`)
+    })
+    const all = []
+    for (let n = 1; n <= 250; n++) {
+      h.send('s', { type: 'ADD' })
+      all.push(`fault ${n}`)
+      if (n === 100)
+        equal(
+          h.faults.map((error) => error.message),
+          all,
+          'a hundred are all kept',
+        )
+    }
+    equal(told, all, 'each is told, in order')
+    equal(
+      h.faults.map((error) => error.message),
+      all.slice(-100),
+      'and the latest are the ones kept',
+    )
+  })
+
   test(`${name}: a snapshot needs an address map only when states share data`, (t) => {
     const { store, clock } = sim({ later: () => {}, clock: { now: () => 0, after: () => () => {} } })
     const data = Object.freeze({ n: 0 })

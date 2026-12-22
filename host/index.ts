@@ -19,6 +19,7 @@ import type {
   Output,
   Signal,
   StepLog,
+  Stepped,
   Time,
   Unit,
   Value,
@@ -305,7 +306,7 @@ export interface Host {
   readonly availability: (slot: number) => Availability | undefined
   /** The signal of work, an acquire or an update that has not ended, by its operation id. */
   readonly signal: (id: number) => Signal | undefined
-  /** Every callback that threw. */
+  /** What the latest callbacks that threw did throw, a hundred at most, the oldest first. `fault` is told of every one. */
   readonly faults: readonly unknown[]
 }
 
@@ -737,6 +738,9 @@ const revokeReports = (holding: Holding | undefined) => {
   holding?.update?.revoke()
 }
 
+/** How many of the latest faults a host keeps. */
+const FAULTS_KEPT = 100
+
 const usable = (holding: Holding) => (holding.handle === 'abandoned' ? undefined : holding.handle)
 
 export const host = outsideHandler((ports: Ports): Host => {
@@ -817,7 +821,8 @@ export const host = outsideHandler((ports: Ports): Host => {
   const timers = new Map<number, () => void>()
   const views = new Map<number, () => void>()
   const subscribers = new Set<(refs: readonly string[]) => void>()
-  const stops = new Map<string, ((gaveUp: readonly string[]) => void)[]>()
+  /** What waits for each stop asked for, by the state's address, or `undefined` for a stop of everything. */
+  const stops = new Map<string | undefined, ((gaveUp: readonly string[]) => void)[]>()
   const drains = new Map<string, ((gaveUp: readonly string[]) => void)[]>()
   const rests: (() => void)[] = []
   /** The step of another system that caused an input, kept until the step it begins is logged. */
@@ -878,6 +883,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       return run()
     } catch (error) {
       faults.push(error)
+      if (faults.length > FAULTS_KEPT) faults.shift()
       try {
         outside.fault?.(error, what)
       } catch {
@@ -1131,9 +1137,9 @@ export const host = outsideHandler((ports: Ports): Host => {
     asker?.resolve?.(outcome)
   }
 
-  const waiters = (
-    table: Map<string, ((gaveUp: readonly string[]) => void)[]>,
-    key: string,
+  const waiters = <Key>(
+    table: Map<Key, ((gaveUp: readonly string[]) => void)[]>,
+    key: Key,
     gaveUp: readonly string[],
   ): void => {
     const first = table.get(key)?.shift()
@@ -1283,7 +1289,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     return value
   }
 
-  /** Whether two values show the same calls, loads and timers in flight, each by its name and its keys. */
+  /** Whether two values show the same calls, loads and timers in flight, each by its name and its keys in their order. */
   const sameFlight = (one: Value, other: Value): boolean =>
     (['pending', 'armed'] as const).every((under) => {
       const names = Object.keys(one[under])
@@ -1293,7 +1299,8 @@ export const host = outsideHandler((ports: Ports): Host => {
         const also: unknown = other[under][name]
         if (typeof held !== 'object' || held === null || typeof also !== 'object' || also === null) return held === also
         const keys = Object.keys(held)
-        return keys.length === Object.keys(also).length && keys.every((key) => Object.hasOwn(also, key))
+        const others = Object.keys(also)
+        return keys.length === others.length && keys.every((key, at) => key === others[at])
       })
     })
 
@@ -1916,8 +1923,8 @@ export const host = outsideHandler((ports: Ports): Host => {
         safe('trace', () => outside.trace?.(output.about, output.line))
         break
       case 'stopped':
-        waiters(stops, output.ref ?? '', output.gaveUp)
-        if (output.ref === undefined && !stops.has('')) {
+        waiters(stops, output.ref, output.gaveUp)
+        if (output.ref === undefined && !stops.has(undefined)) {
           stopping = false
           // A restart can already be waiting behind the stop's queued confirmation.
           // The shared stop timer can belong to an earlier, now confirmed target.
@@ -2091,18 +2098,31 @@ export const host = outsideHandler((ports: Ports): Host => {
     return complete
   }
 
+  /**
+   * The state an input is for: the one it names, or for one that names what a state has outside by its number, the
+   * first that handled it. A step that failed before it ran handled nothing, so nothing then says whose a number is.
+   * A stop of everything and a drain are for no one state.
+   */
+  const refOf = (input: Body, stepped: Stepped | undefined): string | undefined => {
+    if (input.kind === 'drain') return undefined
+    if (input.kind === 'start' || input.kind === 'stop') return typeof input.ref === 'string' ? input.ref : undefined
+    if (input.kind === 'event' || input.kind === 'ask') return typeof input.to === 'string' ? input.to : undefined
+    for (const output of stepped?.outputs ?? []) if (output.kind === 'log') return output.step.handled[0]?.ref
+    return undefined
+  }
+
   const failCommit = (
     kind: 'aborted' | 'unknown',
     why: unknown,
     input: Body | undefined,
     waiter: SendWaiter | undefined,
     taken: ((started: boolean) => void) | undefined,
+    stepped?: Stepped,
   ): void => {
     const reason = safeReason(why)
     const told = `${kind}: ${reason}`
     const what = input === undefined ? 'store' : input.kind
-    const rawRef = input === undefined ? undefined : targetOf(input)
-    const ref = typeof rawRef === 'string' ? rawRef : undefined
+    const ref = input === undefined ? undefined : refOf(input, stepped)
     if (taken !== undefined) safe('taken', () => taken(false))
     safe('defect', () =>
       outside.defect?.({
@@ -2329,14 +2349,14 @@ export const host = outsideHandler((ports: Ports): Host => {
       return released(waiter)
     }
     if (ended === null || typeof ended !== 'object') {
-      return failCommit('unknown', new Error('the store gave back no step outcome'), input, waiter, taken)
+      return failCommit('unknown', new Error('the store gave back no step outcome'), input, waiter, taken, stepped)
     }
     if (ended.kind === 'lost') {
       const { durable, why } = ended
       try {
         checkWatermark(durable, true)
       } catch (error) {
-        return failCommit('unknown', error, input, waiter, taken)
+        return failCommit('unknown', error, input, waiter, taken, stepped)
       }
       queueLoss(durable, why)
       if (taken !== undefined) safe('taken', () => taken(false))
@@ -2344,7 +2364,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       return
     }
     if (ended.kind === 'aborted' || ended.kind === 'unknown') {
-      return failCommit(ended.kind, ended.why, input, waiter, taken)
+      return failCommit(ended.kind, ended.why, input, waiter, taken, stepped)
     }
     if (
       ended.kind !== 'committed' ||
@@ -2352,7 +2372,14 @@ export const host = outsideHandler((ports: Ports): Host => {
       !Number.isFinite(ended.commit) ||
       stepped === undefined
     ) {
-      return failCommit('unknown', new Error('the store did not commit the step cleanly'), input, waiter, taken)
+      return failCommit(
+        'unknown',
+        new Error('the store did not commit the step cleanly'),
+        input,
+        waiter,
+        taken,
+        stepped,
+      )
     }
     const commit = ended.commit
     lastCommit = Math.max(lastCommit, commit)
@@ -2474,9 +2501,9 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
   }
 
-  const waitFor = (
-    table: Map<string, ((gaveUp: readonly string[]) => void)[]>,
-    key: string,
+  const waitFor = <Key>(
+    table: Map<Key, ((gaveUp: readonly string[]) => void)[]>,
+    key: Key,
     input: Body,
   ): Promise<readonly string[]> =>
     new Promise((resolve) => {
@@ -2506,7 +2533,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         stopRemaining = syncBounds.softMs
         stopWaitingSince = syncAsk === undefined ? undefined : elapsed()
       }
-      const waited = waitFor(stops, ref ?? '', ref === undefined ? { kind: 'stop' } : { kind: 'stop', ref })
+      const waited = waitFor(stops, ref, ref === undefined ? { kind: 'stop' } : { kind: 'stop', ref })
       if (ref === undefined && closed === undefined && softTimeTripped) {
         turn(() => {
           if (closed === undefined && stopping && softTimeTripped) {
