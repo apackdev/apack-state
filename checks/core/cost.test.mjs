@@ -1,7 +1,7 @@
 // What a step of the core costs, by how often its code runs. A count is the same on a busy computer as on an idle
 // one, so it says how a cost grows where a time could only suggest it. `core/README.md` says what each is to be.
 // It counts the core's own code and the callbacks it gives, and does not see how long a built-in such as `includes`
-// looks inside one call.
+// looks inside one call. The last counts a host's own code the same way.
 //
 //   node --test checks/core/cost.test.mjs
 import { ok } from 'node:assert'
@@ -9,20 +9,22 @@ import { Session } from 'node:inspector/promises'
 import { test } from 'node:test'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
+import { host } from '../../host/index.ts'
+import { sim } from '../../sim/index.ts'
 
 const session = new Session()
 session.connect()
 await session.post('Profiler.enable')
 await session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true })
 
-/** How many times a block of the core or of what it imports ran while `run` did. */
-const blocksRun = async (run) => {
+/** How many times a block of the core or of what it imports ran while `run` did, or of what else `of` names. */
+const blocksRun = async (run, of = /\/(core|contract)\/[a-z-]+\.ts$/) => {
   await session.post('Profiler.takePreciseCoverage')
   run()
   const { result } = await session.post('Profiler.takePreciseCoverage')
   let count = 0
   for (const { url, functions } of result) {
-    if (!/\/(core|contract)\/[a-z-]+\.ts$/.test(url)) continue
+    if (!of.test(url)) continue
     for (const { ranges } of functions) for (const range of ranges) count += range.count
   }
   return count
@@ -109,3 +111,41 @@ for (const [first, then, what] of [
     ok(more / few < 7, `four times as many cost ${(more / few).toFixed(2)} times as much`)
   })
 }
+
+const HOST = /\/host\/[a-z-]+\.ts$/
+test('stopping everything costs a host the same however many stops still wait', async (t) => {
+  const waiting = define({ data: {}, run: { work: () => {} } })
+  const costOfStops = async (n) => {
+    const clock = { now: () => 0, after: () => () => {} }
+    const s = sim({ later: () => {}, clock })
+    const h = host({ kernel: core, clock, store: s.store, calls: s.calls })
+    for (let at = 0; at < n; at++) {
+      h.start(`s${at}`, waiting)
+      void h.stop(`s${at}`)
+    }
+    const cost = await blocksRun(() => {
+      for (let at = 0; at < 100; at++) void h.stop()
+    }, HOST)
+    h.close('done')
+    return cost
+  }
+  const few = await costOfStops(300)
+  const more = await costOfStops(1200)
+  t.diagnostic(`300: ${few} blocks, 1200: ${more}, ${(more / few).toFixed(2)} times`)
+  ok(few > 100, 'the count sees the work')
+  ok(more / few < 1.5, `with four times as many waiting they cost ${(more / few).toFixed(2)} times as much`)
+})
+
+test('closing a host costs the same however many stops and drains have finished', async (t) => {
+  const costOfClose = async (n) => {
+    const clock = { now: () => 0, after: () => () => {} }
+    const h = host({ kernel: core, clock, store: sim({ later: () => {}, clock }).store })
+    for (let at = 0; at < n; at++) await Promise.all([h.stop('s'), h.stop(), h.drain('o')])
+    return blocksRun(() => h.close('done'), HOST)
+  }
+  const few = await costOfClose(100)
+  const more = await costOfClose(400)
+  t.diagnostic(`100: ${few} blocks, 400: ${more}`)
+  ok(few > 0, 'the count sees the work')
+  ok(more / few < 1.5, 'nothing is kept of one that has finished')
+})

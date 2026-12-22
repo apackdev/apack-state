@@ -265,6 +265,34 @@ export const drain: readonly Case[] = [
     },
   },
 
+  // holds: host.stop-settles-its-own
+  {
+    name: 'a drain that finishes says whose it was, whether or not it had to wait',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const drain = (request?: number) =>
+        of(b.step({ kind: 'drain', owner: 'o', ...(request === undefined ? {} : { request }) }), 'drained')
+      equal(drain(1), [{ kind: 'drained', owner: 'o', gaveUp: [], request: 1 }], 'one with nothing to wait for')
+      const run = only(b.step({ kind: 'start', ref: 's', state: define({ run: { work } }), owner: 'o' }), 'launch').work
+      equal([drain(2), drain(), drain(3)], [[], [], []], 'each waits for the work it dropped')
+      equal(
+        of(b.settle(run), 'drained'),
+        [
+          { kind: 'drained', owner: 'o', gaveUp: [], request: 2 },
+          { kind: 'drained', owner: 'o', gaveUp: [] },
+          { kind: 'drained', owner: 'o', gaveUp: [], request: 3 },
+        ],
+        'and each ends as itself, one that gave no token with none',
+      )
+      const bad = b.step({ kind: 'drain', owner: 'o', request: 'x' } as never as Body)
+      equal(
+        [of(bad, 'defect').length, of(bad, 'drained')],
+        [1, []],
+        'a token is a number, and anything else is no drain',
+      )
+    },
+  },
+
   // holds: step.input-names-its-state
   {
     name: 'whose an input is follows from what a step reads of it: its own plain fields, and those its kind has',

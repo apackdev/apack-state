@@ -2392,7 +2392,7 @@ const joined = (w: Working): void => {
     if (stopping.child) w.out.push({ kind: 'ended', ref: must(stopping.ref), gaveUp: stopping.gaveUp })
     else if (owner === undefined)
       w.out.push({ kind: 'stopped', ref: stopping.ref, gaveUp: stopping.gaveUp, ...stopping.request })
-    else w.out.push({ kind: 'drained', owner, gaveUp: stopping.gaveUp })
+    else w.out.push({ kind: 'drained', owner, gaveUp: stopping.gaveUp, ...stopping.request })
     w.cfg = { ...w.cfg, stopping: w.cfg.stopping.filter((other) => other !== stopping) }
   }
 }
@@ -3052,7 +3052,10 @@ const tops = (w: Working): Running[] =>
     .filter((r) => r.starter === undefined)
     .sort((a, b) => b.run - a.run)
 
-/** `request` is the token the stop was asked with, as the field that says it again, or no field. */
+/** The token a stop or a drain was asked with, as the field that says it again, or no field. */
+const tokenOf = ({ request }: { readonly request?: number }): { readonly request?: number } =>
+  request === undefined ? {} : { request }
+
 const stop = (w: Working, ref: string | undefined, request: { readonly request?: number }): void => {
   const named = ref === undefined ? undefined : w.cfg.running[ref]
   if (named !== undefined && named.starter !== undefined) {
@@ -3076,16 +3079,16 @@ const stop = (w: Working, ref: string | undefined, request: { readonly request?:
 }
 
 /** Stops every state an owner's starts began. Until all of it is settled, a start for that owner is refused. */
-const drainOwner = (w: Working, owner: string): void => {
+const drainOwner = (w: Working, owner: string, request: { readonly request?: number }): void => {
   const theirs = tops(w).filter((r) => r.owner === owner)
   const owed = (one: { readonly owner: string | undefined }): boolean => one.owner === owner
   // A drain of nothing has finished, and leaves the configuration the one it was given
   if (theirs.length === 0 && !w.cfg.work.some(owed) && !w.cfg.holds.some(owed)) {
-    return void w.out.push({ kind: 'drained', owner, gaveUp: [] })
+    return void w.out.push({ kind: 'drained', owner, gaveUp: [], ...request })
   }
   const gaveUp: string[] = []
   for (const r of theirs) takeDown(stopState(w, r, gaveUp))
-  w.cfg = { ...w.cfg, stopping: [...w.cfg.stopping, { ref: undefined, owner, runs: [], gaveUp }] }
+  w.cfg = { ...w.cfg, stopping: [...w.cfg.stopping, { ref: undefined, owner, runs: [], gaveUp, request }] }
   joined(w)
 }
 
@@ -3730,16 +3733,14 @@ const describe = (value: unknown): string => {
 }
 const text = (value: unknown): boolean => typeof value === 'string'
 const count = (value: unknown): boolean => typeof value === 'number'
+const token = (value: unknown): boolean => value === undefined || count(value)
 const flag = (value: unknown): boolean => value === undefined || value === true
 
 /** What each kind of input must say for a step to be taken on it. What it carries is looked at where it is used. */
 const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => boolean>>>> = {
   start: { ref: text, owner: (value) => value === undefined || text(value) },
-  stop: {
-    ref: (value) => value === undefined || text(value),
-    request: (value) => value === undefined || count(value),
-  },
-  drain: { owner: text },
+  stop: { ref: (value) => value === undefined || text(value), request: token },
+  drain: { owner: text, request: token },
   view: { follow: count },
   event: { to: text },
   ask: { to: text, name: text, from: text, root: (value: unknown) => value === undefined || value === true },
@@ -3952,10 +3953,10 @@ const advance = (
       )
       break
     case 'stop':
-      stop(w, input.ref, input.request === undefined ? {} : { request: input.request })
+      stop(w, input.ref, tokenOf(input))
       break
     case 'drain':
-      drainOwner(w, input.owner)
+      drainOwner(w, input.owner, tokenOf(input))
       break
     case 'view':
       view(w, input.follow, input.rows)

@@ -801,11 +801,15 @@ const crossOff = (w: Working, line: readonly number[], owner: string | undefined
     theirs.tops.size === 0 ? drop(w.s.owners, owner) : put(w.s.owners, owner, { ...theirs, owed: 0, drains: [] })
 }
 
+/** The token whoever asked for a stop or a drain gave, as the field that says it again, or no field. */
+const tokenOf = (request: number | undefined): { readonly request?: number } =>
+  request === undefined ? {} : { request }
+
 const stoppedOf = (ref: string | undefined, gaveUp: readonly string[], request: number | undefined): Output => ({
   kind: 'stopped',
   ref,
   gaveUp,
-  ...(request === undefined ? {} : { request }),
+  ...tokenOf(request),
 })
 
 /**
@@ -818,7 +822,8 @@ const join = (w: Working): void => {
     const { ref, owner, gaveUp, child, request } = must(get(w.s.stopping, id))
     w.s.stopping = drop(w.s.stopping, id)
     if (child) w.out.push({ kind: 'ended', ref: must(ref), gaveUp })
-    else w.out.push(owner === undefined ? stoppedOf(ref, gaveUp, request) : { kind: 'drained', owner, gaveUp })
+    else if (owner === undefined) w.out.push(stoppedOf(ref, gaveUp, request))
+    else w.out.push({ kind: 'drained', owner, gaveUp, ...tokenOf(request) })
   }
   w.finished.length = 0
 }
@@ -3473,16 +3478,16 @@ const stop = (w: Working, ref: string | undefined, request: number | undefined):
  * Stops every state an owner's starts began, the last started first. Until all they launched has settled, a start
  * for that owner is refused. It costs by what that owner has, whatever else runs.
  */
-const drainOwner = (w: Working, owner: string): void => {
+const drainOwner = (w: Working, owner: string, request: number | undefined): void => {
   const gaveUp: string[] = []
   const tops = get(w.s.owners, owner)?.tops
   if (tops !== undefined) {
     for (const run of ascending(tops).reverse()) takeDown(stopState(w, current(w, must(get(tops, run))), gaveUp))
   }
   const theirs = get(w.s.owners, owner)
-  if (theirs === undefined) return void w.out.push({ kind: 'drained', owner, gaveUp })
+  if (theirs === undefined) return void w.out.push({ kind: 'drained', owner, gaveUp, ...tokenOf(request) })
   const id = ++w.s.order
-  w.s.stopping = put(w.s.stopping, id, { ref: undefined, owner, gaveUp, request: undefined, runs: 0, child: false })
+  w.s.stopping = put(w.s.stopping, id, { ref: undefined, owner, gaveUp, request, runs: 0, child: false })
   w.s.owners = put(w.s.owners, owner, { ...theirs, drains: [...theirs.drains, id] })
 }
 
@@ -4310,15 +4315,13 @@ const describe = (value: unknown): string => {
 }
 const text = (value: unknown): boolean => typeof value === 'string'
 const count = (value: unknown): boolean => typeof value === 'number'
+const token = (value: unknown): boolean => value === undefined || count(value)
 
 /** What each kind of input must say for a step to be taken on it. What it carries is looked at where it is used. */
 const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => boolean>>>> = Object.freeze({
   start: { ref: text, owner: (value: unknown) => value === undefined || text(value) },
-  stop: {
-    ref: (value: unknown) => value === undefined || text(value),
-    request: (value) => value === undefined || count(value),
-  },
-  drain: { owner: text },
+  stop: { ref: (value: unknown) => value === undefined || text(value), request: token },
+  drain: { owner: text, request: token },
   view: { follow: count },
   event: { to: text },
   ask: { to: text, name: text, from: text, root: (value: unknown) => value === undefined || value === true },
@@ -4584,7 +4587,7 @@ const advance = (
       stop(w, input.ref, input.request)
       break
     case 'drain':
-      drainOwner(w, input.owner)
+      drainOwner(w, input.owner, input.request)
       break
     case 'view':
       view(w, input.follow, input.rows)

@@ -1048,14 +1048,17 @@ export type Input = {
         readonly given?: Data
         readonly owner?: string
       }
-    /** Stops one state that an input started, with everything it started, or all of them. */
-    /** `request` is a token of whoever asks, which the `stopped` that finishes it says again: stops can finish out of order. */
+    /**
+     * Stops one state that an input started, with everything it started, or all of them. `request` is a token of
+     * whoever asks, which the `stopped` that finishes it says again: stops can finish out of order.
+     */
     | { readonly kind: 'stop'; readonly ref?: string; readonly request?: number }
     /**
      * Stops every state an owner's starts began, and takes no start for that owner until everything they launched
-     * has settled and everything they held is released, which a `drained` output says.
+     * has settled and everything they held is released, which a `drained` output says. `request` is a token of whoever
+     * asks, which that output says again.
      */
-    | { readonly kind: 'drain'; readonly owner: string }
+    | { readonly kind: 'drain'; readonly owner: string; readonly request?: number }
     /** The rows of a view a `follow` named. */
     | { readonly kind: 'view'; readonly follow: number; readonly rows: unknown }
     /**
@@ -1299,8 +1302,16 @@ export type Output =
    * released. No input asked for it and nothing waits for it, and another run may be at `ref` by now.
    */
   | { readonly kind: 'ended'; readonly ref: string; readonly gaveUp: readonly string[] }
-  /** A drain has finished: everything the owner's states launched has settled and everything held is released. */
-  | { readonly kind: 'drained'; readonly owner: string; readonly gaveUp: readonly string[] }
+  /**
+   * A drain has finished: everything the owner's states launched has settled and everything held is released.
+   * `request` is the token that drain was asked with, where it had one.
+   */
+  | {
+      readonly kind: 'drained'
+      readonly owner: string
+      readonly gaveUp: readonly string[]
+      readonly request?: number
+    }
   /** The step's log. An input that makes none took no step. */
   | { readonly kind: 'log'; readonly step: StepLog }
 

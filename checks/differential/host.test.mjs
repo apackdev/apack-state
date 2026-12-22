@@ -989,6 +989,112 @@ for (const [name, kernel] of kernels) {
     }
   })
 
+  // holds: host.stop-settles-its-own
+  test(`${name}: each drain settles as itself, and one given as an input settles nobody's`, async () => {
+    const turn = () => new Promise((resolve) => setImmediate(resolve))
+    const slow = (releases) =>
+      define({ data: {}, answers: { SAVE: { work: () => new Promise((resolve) => releases.push(resolve)) } } })
+    for (const token of [{}, { request: 1 }, { request: 2 }]) {
+      const s = sim({ later: () => {}, clock: { now: () => 0, after: () => () => {} } })
+      const h = host({ kernel, store: s.store, clock: { now: () => 0, after: () => () => {} } })
+      const releases = []
+      h.start('s', slow(releases), undefined, 'o')
+      void h.ask('s', 'SAVE', {})
+      await turn()
+      // The one given as an input is first, so what the state had in flight is given up by it and not by either after
+      h.input({ kind: 'drain', owner: 'o', ...token })
+      const told = []
+      const waits = [h.drain('o'), h.drain('o')].map((drain, at) => drain.then((gaveUp) => told.push([at, gaveUp])))
+      await turn()
+      equal(told, [], 'both wait for the work that was dropped')
+      releases[0]()
+      await Promise.all(waits)
+      equal(
+        told,
+        [
+          [0, []],
+          [1, []],
+        ],
+        'and neither is given what the input gave up',
+      )
+      h.close('done')
+    }
+
+    // One that has finished but has not left yet, for the store is not durable, is not the end of one asked for since
+    const s = sim(
+      { later: () => {}, clock: { now: () => 0, after: () => () => {} } },
+      { watermark: true, syncAnswer: { kind: 'never' } },
+    )
+    const h = host({ kernel, store: s.store, clock: { now: () => 0, after: () => () => {} } })
+    h.start('x', define({ data: {}, setup: () => void s.store.put('k', 1) }))
+    h.input({ kind: 'drain', owner: 'o' })
+    h.start('s', define({ data: {}, run: { work: () => new Promise(() => {}) } }), undefined, 'o')
+    let settled = false
+    const waits = h.drain('o').then(() => (settled = true))
+    await turn()
+    s.store.sync()
+    await turn()
+    equal([settled, h.idle()], [false, false], 'the drain waits for the work of the state started before it')
+    h.close('done')
+    await waits
+  })
+
+  // holds: gate.sync-bounds
+  for (const [what, ends] of [
+    ['a stop given as an input', (h) => h.input({ kind: 'stop' })],
+    ['a stop of one state', (h) => void h.stop('first')],
+  ])
+    test(`${name}: ${what} leaves the time bound of a later wait as it is`, async () => {
+      let now = 0
+      let watcher
+      const alarms = new Set()
+      const clock = {
+        now: () => now,
+        elapsed: () => now,
+        after: (ms, run) => {
+          const alarm = { at: now + ms, run }
+          alarms.add(alarm)
+          return () => alarms.delete(alarm)
+        },
+      }
+      const until = (then) => {
+        for (const alarm of alarms) {
+          if (alarm.at > then) continue
+          now = alarm.at
+          alarms.delete(alarm)
+          alarm.run()
+        }
+        now = then
+      }
+      const s = sim({ later: () => {}, clock }, { watermark: true, syncAnswer: { kind: 'never' } })
+      const defects = []
+      const h = host({
+        kernel,
+        clock,
+        store: { ...s.store, watch: (given) => ((watcher = given), () => {}), sync: () => {} },
+        sync: { softMs: 10, hardMs: 30 },
+        outside: { defect: ({ message }) => void defects.push(message) },
+      })
+      let stopped = false
+      let ran = 0
+      h.subscribe(() => {
+        if (stopped) return
+        stopped = true
+        ends(h)
+        h.start('next', define({ data: {}, setup: () => void s.store.put('k', 2), answers: { ASK: () => ++ran } }))
+      })
+      h.start('first', define({ data: {}, exit: () => void s.store.put('k', 1) }))
+      until(12)
+      equal(defects.length, 1, 'it is warned of at the soft bound')
+      watcher.durable(1)
+      let refused
+      void h.ask('next', 'ASK', {}).outcome.then(({ failure }) => (refused = failure?.kind))
+      await new Promise((resolve) => setImmediate(resolve))
+      equal([refused, ran, h.closed()], ['unavailable', 0, false], 'past it no ask is taken')
+      until(30)
+      equal([h.closed(), defects.length], [true, 2], 'and at the hard bound the system closes, with one more defect')
+    })
+
   // holds: host.faults-bounded
   test(`${name}: every fault is told and the latest hundred alone are kept`, () => {
     const s = sim({ later: () => {}, clock: { now: () => 0, after: () => () => {} } })

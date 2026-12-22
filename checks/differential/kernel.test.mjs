@@ -1422,7 +1422,11 @@ const drawInput = (rng, flight, index) => {
   }
   // holds: drain.waits-for-everything
   // holds: drain.launches-nothing
-  if (roll < 0.3) return { kind: 'drain', owner: rng.pick(['o1', 'o1', 'o2', 'nobody']) }
+  // holds: host.stop-settles-its-own
+  if (roll < 0.3) {
+    const owner = rng.pick(['o1', 'o1', 'o2', 'nobody'])
+    return { kind: 'drain', owner, ...(rng.chance(0.5) ? { request: rng.below(1e6) } : {}) }
+  }
   // holds: work.ask-ends-with-it
   // holds: answer.ends-once
   // holds: handle.is-an-address
