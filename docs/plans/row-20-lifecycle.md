@@ -71,6 +71,10 @@ configuration size stayed at 185 in core and 69 in reference. The feedback cases
 exercise live ancestors through entry-only holds and deferred child starts. The
 [listener cases](../../checks/differential/hold-feedback.test.mjs) distinguish an update calling a
 saved listener from an external notification while that update waits.
+The [cleanup cases](../../checks/differential/hold-cleanup.test.mjs) reverse which action comes
+from the user. Only a real feedback loop may stop the next update. Exercise the same distinction
+[behind a watermark or another update](../../checks/differential/delayed-cleanup.test.mjs) and
+[when a release fails after reselection](../../checks/differential/release-cause.test.mjs).
 
 Reproduce the targeted checks with the following commands in addition to the full check.
 

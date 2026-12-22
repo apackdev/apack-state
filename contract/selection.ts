@@ -1,4 +1,4 @@
-// Only the selector boundary is shared. The kernels discover changes and decide what to do independently.
+// The kernels discover changes and decide what to do independently.
 import type { Data, Hold, WorkFailure } from './index.ts'
 
 export function select(hold: Hold, data: Data): unknown {
@@ -32,3 +32,19 @@ export function uncertain(failure: WorkFailure | undefined): boolean {
 
 export const feedback = (where: string, name: string, from: readonly string[]): string =>
   `${where}: hold ${name} would change its own inputs in a circle (${from.join(', ')})`
+
+// Publish only the causes of this action. A later selection may already be
+// committed by the time the scheduler invokes it. Never expose mutable state.
+export const causedBy = (causes: readonly number[] | undefined): { readonly causes?: readonly number[] } =>
+  causes?.length ? { causes: Object.freeze(causes) } : {}
+
+// Replay accepts outside input. A captured array can still have holes or its
+// own iterator. Check every position before either kernel consumes the chain.
+export function validCauses(ids: readonly number[]): boolean {
+  if (!Array.isArray(ids) || Object.hasOwn(ids, Symbol.iterator)) return false
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i]
+    if (!Object.hasOwn(ids, i) || id === undefined || !Number.isSafeInteger(id) || id <= 0) return false
+  }
+  return true
+}

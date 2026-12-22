@@ -5,7 +5,7 @@
 // fails is undone by putting back the configuration it began with and cutting off what it added to the step's
 // outputs and queue.
 import { declarationsOf, isDeclaration } from '../contract/definition.ts'
-import { feedback, select, uncertain } from '../contract/selection.ts'
+import { causedBy, feedback, select, uncertain, validCauses } from '../contract/selection.ts'
 import {
   CaptureError as Refused,
   stepping,
@@ -194,8 +194,10 @@ interface HoldFailure {
 interface HoldEntry {
   /** The entry owns one slot across any number of instances, each with a fresh id. */
   readonly slot: number
-  /** The cause of entry, then acquisition, then any replacement release. */
+  /** The cause of entry, then acquisition. Cancellation and release have their own causes. */
   readonly origin: readonly number[]
+  readonly retirement?: readonly number[] | undefined
+  readonly invalidatedBy?: readonly number[] | undefined
   readonly id: number
   readonly run: number
   readonly ref: string
@@ -1024,9 +1026,9 @@ const leave = (
         w.withdrawn.push(hold.id)
         removeHold(w, hold)
       } else if (hold.phase.kind === 'updating' || (order.tail !== undefined && hold.phase.kind === 'held')) {
-        decideHold(w, { ...hold, left: true, after: order.tail })
+        decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true, after: order.tail })
         order.tail = hold.id
-      } else decideHold(w, { ...hold, left: true })
+      } else decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true })
     }
 
     for (const kept of w.cfg.kept.filter((kept) => kept.parent === entry))
@@ -1142,7 +1144,15 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
         },
       ],
     }
-    w.out.push({ kind: 'acquire', hold: id, ref, fn: hold.acquire, input: made.input, release: hold.release })
+    w.out.push({
+      kind: 'acquire',
+      hold: id,
+      ref,
+      fn: hold.acquire,
+      input: made.input,
+      release: hold.release,
+      ...causedBy(w.because),
+    })
   }
 
   for (const kind of ['write', 'run'] as const) {
@@ -2600,27 +2610,29 @@ const desired = (w: Working, hold: HoldEntry): HoldEntry => {
   const revision = hold.revision + 1
   let failure = hold.failure
   let target: Selection | undefined
+  // Postponed events with unrelated causes can run together. For each changed
+  // dependency use its last actual edit since this declaration entered.
+  const causes = new Set(hold.values ? [] : hold.origin)
+  for (const [i, field] of from.entries()) {
+    if (hold.values && Object.is(values[i], hold.values[i])) continue
+    for (let j = w.changes.length - 1; j >= 0; j--) {
+      const change = must(w.changes[j])
+      if (change.ref !== ref || !change.write || change.write.since < slot || !change.write.fields.includes(field))
+        continue
+      for (const id of change.write.because) causes.add(id)
+      break
+    }
+  }
+  const live = liveCauses(w, causes)
+  const because = causes.has(slot) ? live : [...live, slot]
   try {
     const data = visible(state, state.entered.indexOf(hold.entry))
     const input = captureArgs(w, select(declared, data), `the args of hold ${name}`)
     if (hold.target && (Object.is(hold.target.input, input) || same(hold.target.input, input)))
       return { ...hold, values }
-    // Postponed events with unrelated causes can run together. For each changed
-    // dependency use its last actual edit since this declaration entered.
-    const causes = new Set(hold.values ? [] : hold.origin)
-    for (const [i, field] of from.entries()) {
-      if (hold.values && Object.is(values[i], hold.values[i])) continue
-      for (let j = w.changes.length - 1; j >= 0; j--) {
-        const change = must(w.changes[j])
-        if (change.ref !== ref || !change.write || change.write.since < slot || !change.write.fields.includes(field))
-          continue
-        for (const id of change.write.because) causes.add(id)
-        break
-      }
-    }
     if (causes.has(slot)) defect(w, feedback(where, name, from), { ref, inStep: true })
     else {
-      target = { revision, input, because: [...liveCauses(w, causes), slot] }
+      target = { revision, input, because }
       if (failure && !failure.blocked && !same(input, failure.input)) failure = undefined
     }
   } catch (error) {
@@ -2630,7 +2642,7 @@ const desired = (w: Working, hold: HoldEntry): HoldEntry => {
       inStep: true,
     })
   }
-  return { ...hold, revision, target, values, failure }
+  return { ...hold, revision, target, values, failure, invalidatedBy: target ? undefined : because }
 }
 
 const readiness = (hold: HoldEntry) => {
@@ -2647,7 +2659,8 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
   const { slot, declared, ref, revision, target, left } = hold
   const changing = !!declared.from?.length
   const entering = slot > w.since
-  let { id, phase, retiring, obtained, origin } = hold
+  let { id, phase, retiring, obtained, origin, retirement } = hold
+  const decision = target?.because ?? hold.invalidatedBy
   let supersede: number | undefined
   switch (phase.kind) {
     case 'empty': {
@@ -2657,6 +2670,7 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
       obtained = false
       const acquire = {
         kind: 'acquire',
+        ...causedBy(target.because),
         hold: id,
         ref,
         fn: declared.acquire,
@@ -2667,6 +2681,7 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
       else w.out.push(acquire)
       phase = { kind: 'acquiring', requested: target, superseded: false }
       origin = target.because
+      retirement = undefined
       retiring = false
       break
     }
@@ -2678,7 +2693,8 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
         phase = { ...phase, superseded: true }
       }
       if (left || (phase.kind === 'acquiring' && (!declared.update || !target))) {
-        if (!retiring && phase.kind === 'acquiring') w.out.push({ kind: 'abort', id })
+        retirement ??= decision ?? []
+        if (!retiring && phase.kind === 'acquiring') w.out.push({ kind: 'abort', id, ...causedBy(retirement) })
         retiring = true
       }
       break
@@ -2694,23 +2710,38 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
           break
         if (declared.update && !w.refusing) {
           const operation = nextId(w)
-          w.out.push({ kind: 'update', hold: id, operation, fn: declared.update, input: target.input })
+          w.out.push({
+            kind: 'update',
+            hold: id,
+            operation,
+            fn: declared.update,
+            input: target.input,
+            ...causedBy(target.because),
+          })
           phase = { kind: 'updating', operation, requested: target, applied: phase.applied, superseded: false }
           break
         }
       }
       retiring = true
+      retirement ??= decision ?? []
       if (hold.after !== undefined) break
-      w.out.push({ kind: 'release', hold: id, fn: declared.release })
-      // Save the selection that triggered replacement before any later edit.
-      if (!left && target) origin = target.because
+      w.out.push({ kind: 'release', hold: id, fn: declared.release, ...causedBy(retirement) })
       phase = { kind: 'releasing' }
       break
     }
     case 'releasing':
       break
   }
-  const next = { ...hold, id, phase, retiring, obtained, origin, ...(w.refusing && { exhausted: true as const }) }
+  const next = {
+    ...hold,
+    id,
+    phase,
+    retiring,
+    obtained,
+    origin,
+    retirement,
+    ...(w.refusing && { exhausted: true as const }),
+  }
   if (changing || hold.after !== undefined) {
     const before = w.begun.holds.find((old) => old.slot === slot)
     const status = readiness(next)
@@ -2724,6 +2755,7 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
     )
       w.out.push({
         kind: 'availability',
+        ...causedBy(supersede !== undefined && !left ? decision : left || retiring ? retirement : undefined),
         slot,
         hold: id,
         revision,
@@ -2800,9 +2832,9 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
     const cause =
       failed ?? (unknown ? { kind: 'failed' as const, message: 'release acknowledgement unconfirmed' } : undefined)
     const failure = cause ? { phase: 'release' as const, cause, blocked: true } : hold.failure
-    saveHold(w, { ...hold, phase: { kind: 'empty' }, retiring: false, failure })
+    saveHold(w, { ...hold, phase: { kind: 'empty' }, retiring: false, retirement: undefined, failure })
     if (cause && target && !hold.failure && hold.declared.failed) {
-      w.because = target.because
+      w.because = hold.retirement ?? []
       tellHold(w, hold, 'releasing', cause)
     }
     return
@@ -2859,6 +2891,8 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
           }
     next = { ...hold, failure, retiring: retiring || blocks || currentFailure, phase: { kind: 'held', applied } }
   }
+  if (next.phase.kind === 'empty') next = { ...next, retirement: undefined }
+  else if (next.retiring && !next.retirement) next = { ...next, retirement: phase.requested.because }
   if (left || (!changing && (!obtained || quarantine))) {
     decideHold(w, next)
     // A later update may already have settled. Follow the exit order,
@@ -2882,16 +2916,11 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
 
 /** A generation and each of its updates have their own cause, retained until delivery. */
 const reported = (w: Working, input: Extract<Input, { kind: 'reported' }>, type: string): void => {
-  const { hold: id, event, operation, viaHold, viaOperation } = input
+  const { hold: id, event, operation, via } = input
   const hold = reporting(w, id, operation)
   if (!hold || w.refusing) return
-  let because = operation === undefined ? hold.origin : must(hold.target).because
-  if (viaHold !== undefined) {
-    const caller = w.cfg.holds.find((h) => h.id === viaHold)
-    if (caller && viaHold === viaOperation) because = [...because, ...caller.origin]
-    else if (caller?.phase.kind === 'updating' && caller.phase.operation === viaOperation)
-      because = [...because, ...caller.phase.requested.because]
-  }
+  const listener = operation === undefined ? hold.origin : must(hold.target).because
+  const because = via ? [...listener, ...via] : listener
   w.queue.push({
     ref: hold.ref,
     item: {
@@ -3695,8 +3724,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
   reported: {
     hold: count,
     operation: (value) => value === undefined || count(value),
-    viaHold: (value) => value === undefined || count(value),
-    viaOperation: (value) => value === undefined || count(value),
+    via: (value) => value === undefined || Array.isArray(value),
   },
   released: { hold: count, unconfirmed: flag },
 }
@@ -3843,7 +3871,11 @@ const advance = (history: History, config: Config, given: Input, unit: Unit = (r
   let givenIsTable = true
   try {
     if (input.kind === 'event' || input.kind === 'reported') {
-      if (input.kind === 'event' && input.origin !== undefined)
+      if (input.kind === 'reported' && input.via !== undefined) {
+        const pair = history.input(given, { event: input.event, via: input.via })
+        if (!validCauses(pair.via)) throw new Refused('invalid resource cause')
+        Object.assign(input, pair)
+      } else if (input.kind === 'event' && input.origin !== undefined)
         Object.assign(input, history.input(given, { event: input.event, origin: input.origin }))
       else Object.assign(input, { event: history.input(given, input.event, 'event') })
       eventType = eventOf(input.event).type

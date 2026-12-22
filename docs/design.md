@@ -744,9 +744,12 @@ Settled in it, each a claim in [claims.md](claims.md):
   An update can report only while running. Delivery checks ownership again after postponement.
   A report from a successful update can still be handled for that applied revision.
   A listener installed by `acquire` keeps its generation lifetime even when an update calls it.
-  The host records the caller separately so that postponement preserves the cause. This also
-  covers an acquisition, update or replacement release that reaches another hold's listener
-  through a shared event bus. A synchronous retirement listener carries the same cause.
+  When one resource calls another's listener, the report also carries the cause of that call.
+  Cancellation follows the edit that superseded the operation. Retirement and release follow
+  the exit, replacement or failure that initiated cleanup. A later selection cannot change
+  that cause, even if publication, ordered release or the release failure itself must wait.
+  For example, leaving a state by a user action can safely trigger a new selection through
+  a cleanup listener, even when an earlier report caused entry into that state.
   Another task can use the same listener independently while the call waits. The host tracks
   synchronous calls and follows async calls where the platform supplies async context
   (`AsyncContext.Variable` or Node's `AsyncLocalStorage` via `process.getBuiltinModule`).

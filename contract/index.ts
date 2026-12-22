@@ -1120,10 +1120,8 @@ export type Input = {
         readonly event: AnyEvent
         /** An update's own report expires with its revision. */
         readonly operation?: number
-        /** When a different resource call invoked the listener, capture that cause as well.
-         * The listener's own hold and optional operation still decide authority. */
-        readonly viaHold?: number
-        readonly viaOperation?: number
+        /** Slot IDs from the action that invoked this listener. Its own authority is unchanged. */
+        readonly via?: readonly number[]
       }
     /** A release has ended. A host-diagnosed acknowledgement failure leaves handoff unconfirmed. */
     | { readonly kind: 'released'; readonly hold: number; readonly outcome: Settled; readonly unconfirmed?: true }
@@ -1196,6 +1194,11 @@ export interface StepLog {
   readonly sent: readonly Sent[]
 }
 
+/** A lifecycle decision's immutable chain of changing slots. Omitted for independent actions. */
+interface ResourceEffect {
+  readonly causes?: readonly number[]
+}
+
 /** One thing for the runtime to do, once the step that made it may leave. They are in the order to do them. */
 export type Output =
   /**
@@ -1221,24 +1224,24 @@ export type Output =
    * Each event it reports is a `reported` input. `release` is what gives it back: a `release` output names it
    * again, and it is here so that a runtime can give back what it holds when no step will ask it to.
    */
-  | {
+  | (ResourceEffect & {
       readonly kind: 'acquire'
       readonly hold: number
       readonly ref: string
       readonly fn: Acquire
       readonly input: unknown
       readonly release: (held: unknown) => unknown
-    }
+    })
   /** Reconfigure the current generation. Its reports are tied to this operation. */
-  | {
+  | (ResourceEffect & {
       readonly kind: 'update'
       readonly hold: number
       readonly operation: number
       readonly fn: Update
       readonly input: unknown
-    }
+    })
   /** One final decision per changed slot, staged before callbacks of the publishing step. */
-  | {
+  | (ResourceEffect & {
       readonly kind: 'availability'
       readonly slot: number
       readonly hold: number
@@ -1248,11 +1251,11 @@ export type Output =
       /** On exit, issue release only after this generation's release has been issued or abandoned. */
       readonly after?: number
       readonly retiring?: true
-    }
+    })
   /** Abort the signal of the work or the acquire with this id. It is still owed its `settled` or `acquired`. */
-  | { readonly kind: 'abort'; readonly id: number }
+  | (ResourceEffect & { readonly kind: 'abort'; readonly id: number })
   /** Call `fn` with what is kept under `hold`, and say how it ended as `released`. */
-  | { readonly kind: 'release'; readonly hold: number; readonly fn: (held: unknown) => unknown }
+  | (ResourceEffect & { readonly kind: 'release'; readonly hold: number; readonly fn: (held: unknown) => unknown })
   /** Follow a view of the store for the state at `ref`, and hand over its rows as `view` inputs. */
   | {
       readonly kind: 'follow'

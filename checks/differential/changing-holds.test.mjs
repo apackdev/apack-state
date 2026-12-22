@@ -116,6 +116,37 @@ for (const kernel of [core, reference]) {
     )
     only(b.event('s', 'CHANGE'), 'release')
   })
+  test(name + ': a replayed report keeps the issuing cause after settlement and through postponement', () => {
+    const b = bench(kernel)
+    const state = define({
+      data: { x: 0 },
+      initial: 'waiting',
+      holds: { item: { ...methods, from: ['x'], args: (d) => d.x, update() {} }, listener: methods },
+      states: { waiting: { postpones: ['SELF'] }, ready: {} },
+      internal: { SELF: () => ({ data: { x: 2 } }) },
+      on: { MOVE: () => ({ data: { x: 1 } }), READY: () => ({ at: 'ready' }) },
+    })
+    const [item, listener] = calls(b.start('s', state))
+    b.step(inputOf(item))
+    b.step(inputOf(listener))
+    const op = only(b.event('s', 'MOVE'), 'update')
+    equal(op.causes, [item.hold])
+    ok(Object.isFrozen(op.causes))
+    b.step(inputOf(op))
+    const report = { kind: 'reported', hold: listener.hold, event: { type: 'SELF' } }
+    for (const via of [['bad'], Array(1), Object.assign([item.hold], { [Symbol.iterator]: 8 }), [-1]]) {
+      const invalid = b.step({ ...report, via })
+      ok(only(invalid, 'defect').message.includes('resource cause'))
+    }
+    const via = [...op.causes]
+    b.step({ ...report, via })
+    via.length = 0
+    const result = b.event('s', 'READY')
+    equal(b.read('s').data.x, 2)
+    ok(only(result, 'defect').message.includes('circle'))
+    equal(calls(result), [])
+  })
+
   test(name + ': delayed update reports require the same active revision when taken out of postponement', () => {
     for (const stale of [true, false]) {
       const b = bench(kernel)

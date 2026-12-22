@@ -1,8 +1,9 @@
 // One adapter can call a listener installed by a different hold. Do not infer
 // the caller from pending operations. The same listener can notify independently.
+type Token = { call?: Invocation }
 interface Context {
-  run<T>(token: Invocation, invoke: () => T): T
-  get(): Invocation | undefined
+  run<T>(token: Token, invoke: () => T): T
+  get(): Token | undefined
 }
 
 interface Platform {
@@ -10,14 +11,14 @@ interface Platform {
   process?: {
     getBuiltinModule?: (name: 'node:async_hooks') =>
       | {
-          AsyncLocalStorage?: new () => Pick<Context, 'run'> & { getStore(): Invocation | undefined }
+          AsyncLocalStorage?: new () => Pick<Context, 'run'> & { getStore(): Token | undefined }
         }
       | undefined
   }
 }
 
 // Resolve once, on the first resource call. Keep platform types and imports out of
-// the package API. A context inherited by a long-lived task holds only IDs.
+// the package API. A detached task keeps only an empty token after settlement.
 export function resourceContext(platform: Platform): Context {
   try {
     const Variable = platform.AsyncContext?.Variable
@@ -42,7 +43,7 @@ export function resourceContext(platform: Platform): Context {
 
   // Without async context, a report after await must use the update's own
   // reporter for portable attribution. Never guess from a pending promise.
-  let active: Invocation | undefined
+  let active: Token | undefined
   return {
     run(token, invoke) {
       const prior = active
@@ -65,9 +66,11 @@ export class Invocation {
   private readonly owner: symbol
   readonly hold: number
   readonly id: number
-  private active = true
+  readonly causes: readonly number[] | undefined
+  private readonly token: Token = { call: this }
 
-  constructor(owner: symbol, hold: number, id = hold) {
+  constructor(owner: symbol, hold: number, id = hold, causes?: readonly number[]) {
+    this.causes = causes
     this.owner = owner
     this.hold = hold
     this.id = id
@@ -75,15 +78,15 @@ export class Invocation {
 
   run<T>(invoke: () => T): T {
     context ??= resourceContext(globalThis as Platform)
-    return context.run(this, invoke)
+    return context.run(this.token, invoke)
   }
 
   end(): void {
-    this.active = false
+    delete this.token.call
   }
 
   static current(owner: symbol): Invocation | undefined {
-    const call = context?.get()
-    return call?.active && call.owner === owner ? call : undefined
+    const call = context?.get()?.call
+    return call?.owner === owner ? call : undefined
   }
 }

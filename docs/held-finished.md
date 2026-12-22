@@ -336,11 +336,14 @@ can schedule it.
 4. An acquire's `report` is tied to the generation, including while acquiring. A failed acquisition
    loses it before error capture, even when acknowledgement is delayed. The live host accepts
    reports only through the adapter's callback. Recorded reports can still replay in the kernel.
-   When one resource call invokes another listener, record the caller (`viaHold` and
-   `viaOperation`) alongside the listener's authority. Merge their causes at receipt and
-   preserve them through postponement. This covers acquisition, update and release across
-   holds in the same host. A replacement release keeps the target that triggered it even if
-   later edits arrive. Include synchronous retirement listeners. Settlement ends the association
+   Freeze the issuing decision's slot IDs on the instruction (`causes`). When a resource calls
+   a different listener, record those IDs on the report (`via`). Only the listener's own
+   generation and revision authorize delivery. Combine both causes at receipt and preserve
+   them through postponement and replay. Supersession follows the new edit, including a
+   selection that failed. Capture retirement once, including an independent exit's empty chain.
+   Use it for retirement listeners, delayed release and its failure handler. Looking up the
+   generation or latest target later can invent or erase feedback.
+   Settlement ends the association
    even if the scheduler still holds the receipt. A pending call alone cannot establish causation.
    The host follows synchronous calls, its own thenable resolution and continuations with
    platform async context. Use the update's own `report` after `await` for portable attribution.

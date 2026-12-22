@@ -797,14 +797,13 @@ export const host = outsideHandler((ports: Ports): Host => {
   const listener = (hold: number, operation?: number) =>
     revocableReport((event) => {
       const caller = Invocation.current(resourceOwner)
-      const via =
-        caller && caller.id !== (operation ?? hold) ? { viaHold: caller.hold, viaOperation: caller.id } : undefined
-      send({ kind: 'reported', hold, event, ...(operation === undefined ? {} : { operation }), ...via })
+      const via = caller && caller.id !== (operation ?? hold) ? caller.causes : undefined
+      send({ kind: 'reported', hold, event, ...(operation === undefined ? {} : { operation }), ...(via && { via }) })
     })
 
-  const retireSignal = (hold: number, controller: Aborts, id = hold) => {
+  const retireSignal = (hold: number, controller: Aborts, causes: readonly number[] | undefined, id = hold) => {
     if (controller.signal.aborted) return
-    const call = new Invocation(resourceOwner, hold, id)
+    const call = new Invocation(resourceOwner, hold, id, causes)
     try {
       call.run(() => abort(controller))
     } finally {
@@ -1179,10 +1178,15 @@ export const host = outsideHandler((ports: Ports): Host => {
     safe('defect', () => outside.defect?.({ message }))
   }
 
-  const releaseOne = (hold: number, holding: Holding, handle: NonNullable<Holding['handle']>): void => {
+  const releaseOne = (
+    hold: number,
+    holding: Holding,
+    handle: NonNullable<Holding['handle']>,
+    causes?: readonly number[],
+  ): void => {
     const { release } = holding
     revokeReports(holding)
-    retireSignal(hold, holding.retiring)
+    retireSignal(hold, holding.retiring, causes)
     if (handle === 'abandoned') {
       // Observation failed while the adapter could still be using the handle.
       // The update already reported the risk. Account for the release debt
@@ -1200,7 +1204,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     landing++
     holding.operation = resourceCall(
       'release',
-      new Invocation(resourceOwner, hold),
+      new Invocation(resourceOwner, hold, hold, causes),
       dispatch,
       holding.simulation,
       () => release(handle.value),
@@ -1238,11 +1242,11 @@ export const host = outsideHandler((ports: Ports): Host => {
   // A published release clears the dependency at issue, even if its adapter
   // takes time. On closure no further instructions can arrive. Follow just
   // this exit's ready suffix, stopping at the next unfinished operation.
-  const giveBack = (hold: number, holding: Holding): void => {
+  const giveBack = (hold: number, holding: Holding, causes?: readonly number[]): void => {
     while (!holding.waiting && !holding.operation && holding.handle) {
       const next = holding.nextRelease
       delete holding.nextRelease
-      releaseOne(hold, holding, holding.handle)
+      releaseOne(hold, holding, holding.handle, causes)
       if (next === undefined) return
       const successor = holdings.get(next)
       if (!successor) return
@@ -1737,7 +1741,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         landing++
         holding.operation = resourceCall(
           kind,
-          new Invocation(resourceOwner, hold, id),
+          new Invocation(resourceOwner, hold, id, output.causes),
           dispatch,
           holding.simulation,
           () => {
@@ -1808,23 +1812,23 @@ export const host = outsideHandler((ports: Ports): Host => {
       case 'availability': {
         if (output.supersede !== undefined && output.supersede !== output.hold) {
           const controller = signals.get(output.supersede)
-          if (controller) retireSignal(output.hold, controller, output.supersede)
+          if (controller) retireSignal(output.hold, controller, output.causes, output.supersede)
         }
         if (output.retiring) {
           const holding = holdings.get(output.hold)
-          if (holding) retireSignal(output.hold, holding.retiring)
+          if (holding) retireSignal(output.hold, holding.retiring, output.causes)
         }
         break
       }
       case 'release': {
         const holding = holdings.get(output.hold)
-        if (holding?.handle) giveBack(output.hold, holding)
+        if (holding?.handle) giveBack(output.hold, holding, output.causes)
         else missingHandle(output.hold)
         break
       }
       case 'abort': {
         const retiring = holdings.get(output.id)?.retiring
-        if (retiring) retireSignal(output.id, retiring)
+        if (retiring) retireSignal(output.id, retiring, output.causes)
         const signal = signals.get(output.id) ?? landedWork.get(output.id)
         landedWork.delete(output.id)
         pendingAborts.delete(output.id)
@@ -1832,7 +1836,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         live.delete(output.id)
         batches.delete(output.id)
         if (signal !== undefined) {
-          if (retiring) retireSignal(output.id, signal)
+          if (retiring) retireSignal(output.id, signal, output.causes)
           else abort(signal)
         }
         abandon(output.id, ended('the work that asked was dropped'))
