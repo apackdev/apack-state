@@ -92,6 +92,8 @@ The adapter knows when coverage is effective and performs a post-arm read to clo
 Every opening gets a plain object shared by its tickets. The scan adapter keys pending reads by
 that object, so two owners of one definition can close the same path independently. This uses
 [the existing handover identity guarantee](row-18/decisions.md#which-snapshot-to-reuse).
+Only own properties are paths. The tests open, resample and close relative filenames such as
+`constructor`, `toString` and `__proto__` and check that a late hint cannot reopen them.
 The state checks both the opening revision and the order of requests across single and batch reads.
 An opening sample delivered late is useful only for comparison. A hint while that baseline is
 unknown requires a fresh registration on the next successful sample, even if both stats saw the

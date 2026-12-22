@@ -40,6 +40,10 @@ interface Disk {
   stat(path: string): Signature | Promise<Signature>
 }
 
+// A resolver may return any string, including a name inherited from Object.prototype.
+const own = <T>(table: Readonly<Record<string, T>>, path: string) =>
+  Object.hasOwn(table, path) ? table[path] : undefined
+
 // Keep the physical state of this one watcher. A cancelled update may have armed only some paths.
 const synchronize = (watcher: Watcher, armed: (path: string, revision: number) => void) => {
   // A rejection can follow a physical change. Clear uncertain paths before trusting coverage again.
@@ -47,7 +51,7 @@ const synchronize = (watcher: Watcher, armed: (path: string, revision: number) =
   return async (wanted: Read<Watched>, signal: Signal) => {
     for (const [path, revision] of current) {
       if (signal.aborted) return
-      if (revision !== null && wanted[path] === revision) continue
+      if (revision !== null && own(wanted, path) === revision) continue
       current.set(path, null)
       await watcher.unwatch(path)
       current.delete(path)
@@ -145,10 +149,10 @@ type Asks = { CHECK: { answer: undefined } }
 const issue = (data: Read<Shape['data']>, paths = Object.keys(data.watched)) => {
   const files = { ...data.files }
   const tickets = paths.map((path) => {
-    const file = files[path]!
+    const file = own(files, path)!
     const request = file.request + 1
     files[path] = { ...file, request }
-    return { opening: file.opening, request, revision: data.watched[path]! }
+    return { opening: file.opening, request, revision: own(data.watched, path)! }
   })
   return { tickets, files }
 }
@@ -192,7 +196,7 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
     on: {
       OPEN: ({ path: openedAs }, { data, call }) => {
         const path = disk.resolve(openedAs)
-        const file = data.files[path]
+        const file = own(data.files, path)
         if (file) return { data: { files: { ...data.files, [path]: { ...file, openedAs } } } }
         const revision = data.next + 1
         const opening = { path }
@@ -207,8 +211,8 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
       },
       CLOSE: ({ path: name }, { data, cancel, call }) => {
         const path = disk.resolve(name)
-        const { [path]: revision, ...watched } = data.watched
-        if (revision === undefined) return
+        if (!Object.hasOwn(data.watched, path) || !Object.hasOwn(data.files, path)) return
+        const { [path]: _, ...watched } = data.watched
         const { [path]: closed, ...files } = data.files
         cancel('read', path)
         call('forget', closed!.opening)
@@ -253,19 +257,20 @@ export const openFiles = (disk: Disk, initial: readonly string[] = []) => {
     }),
     internal: {
       FS_EVENT: ({ path, revision }, { data, call }) => {
-        const file = data.files[path]
-        if (!file || (revision !== undefined && data.watched[path] !== revision)) return
+        const file = own(data.files, path)
+        if (!file || (revision !== undefined && own(data.watched, path) !== revision)) return
         const { tickets, files } = issue(data, [path])
         // A native hint before the first signature can mean the inode was replaced
         // before either stat sampled it. Only the latest successful read may rearm.
-        if (revision === undefined && file.signature === undefined) files[path] = { ...files[path]!, uncertain: true }
+        if (revision === undefined && file.signature === undefined)
+          files[path] = { ...own(files, path)!, uncertain: true }
         call('read', path, tickets[0]!)
         return { data: { files } }
       },
       SAMPLED: ({ ticket: { opening, request, revision }, result }, { data, report, now }) => {
         const { path } = opening
-        const file = data.files[path]
-        if (data.watched[path] !== revision || file?.opening !== opening || file.request !== request) return
+        const file = own(data.files, path)
+        if (own(data.watched, path) !== revision || file?.opening !== opening || file.request !== request) return
         if ('failure' in result)
           return { data: { files: { ...data.files, [path]: { ...file, failure: result.failure } } } }
         const { signature: before = result.baseline, openedAs } = file

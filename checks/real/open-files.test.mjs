@@ -53,6 +53,70 @@ for (const [label, start] of [
   ['reference', runtime(reference)],
   ['core (package)', system],
 ]) {
+  const paths = ['constructor', 'toString', '__proto__', '/project/constructor', 'file']
+  for (const path of paths) {
+    test(`${label} watches, reopens and closes the literal path ${path}`, async (t) => {
+      let hint
+      let current = signature(1)
+      const added = []
+      const removed = []
+      const seen = editor(t, start, {
+        ...inert,
+        stat: () => current,
+        watch: (changed) => {
+          hint = changed
+          return {
+            async add(name) {
+              added.push(name)
+            },
+            unwatch(name) {
+              removed.push(name)
+            },
+            close() {},
+          }
+        },
+      })
+      await seen.sys.settled()
+      await seen.send('OPEN', path)
+      await seen.sys.settled()
+      equal([added, seen.data().watched, seen.data().files[path]?.opening], [[path], { [path]: 1 }, { path }])
+      await seen.send('OPEN', path)
+      current = signature(2)
+      hint(path)
+      await seen.sys.settled()
+      equal(seen.notices(), [{ path, mtimeMs: 2, changeType: 'change' }])
+      await seen.send('REOPEN', path)
+      await seen.sys.settled()
+      equal([added, removed, seen.data().watched], [[path, path], [path], { [path]: 2 }])
+      await seen.send('CLOSE', path)
+      await seen.sys.settled()
+      // A late hint or repeated CLOSE for an absent path must do nothing.
+      hint(path)
+      await seen.send('CLOSE', path)
+      await seen.sys.settled()
+      equal([removed, seen.data().watched, seen.data().files, seen.defects], [[path, path], {}, {}, []])
+    })
+  }
+
+  test(`${label} CHECK and CHECK_ALL preserve paths named after Object.prototype properties`, async (t) => {
+    let current = signature(1)
+    const seen = editor(t, start, { ...inert, stat: () => current }, paths)
+    await seen.sys.settled()
+    current = signature(2)
+    ok((await seen.check()).ok)
+    await seen.sys.settled()
+    for (const path of paths) equal(seen.data().files[path].signature, current)
+    current = signature(3)
+    await seen.send('CHECK_ALL')
+    await seen.sys.settled()
+    for (const path of paths) equal(seen.data().files[path].signature, current)
+    for (const table of [seen.data().watched, seen.data().files]) {
+      equal(Object.keys(table), paths)
+      equal(Object.getPrototypeOf(table), Object.prototype)
+    }
+    equal(seen.defects, [])
+  })
+
   test(`${label} closing a path in one owner cannot cancel another owner's check of the same path`, async (t) => {
     const sys = start({ clock })
     t.after(() => sys.close())
