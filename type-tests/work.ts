@@ -370,6 +370,15 @@ declare const list: <T>() => T[]
 declare const setting: <T extends string>() => T
 declare const settingFor: <T extends string>(input: unknown) => T
 declare const row: <T extends User>() => T
+interface Comparable {
+  valueOf(): string | number
+}
+declare class Titled {
+  // oxlint-disable-next-line unicorn/no-thenable -- what no `then` can be asked of
+  private then: string
+  title: string
+}
+declare const later: <T>() => T | Promise<T>
 declare const mixed: () => number | Promise<string>
 declare const mixedNone: () => number | null | Promise<string>
 declare const mixedNothing: () => void | Promise<string>
@@ -396,6 +405,8 @@ export const wider = reading({
     nothing: load({ work: mixedNothing, done: (outcome: Outcome<void | string>) => void outcome }),
     any: load({ work: list, done: anything }),
     anyText: load({ work: setting, done: anything }),
+    // A `then` that is no function is a field as any other
+    named: load({ work: later, done: (outcome: Outcome<{ then: string }>) => void outcome }),
     unfollowed: load({ work: fetched, done: (outcome: Outcome<{ then?: undefined; n: number }>) => void outcome }),
     record: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: records }),
     optional: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: named }),
@@ -434,6 +445,10 @@ export const saidWrong = reading({
     genericGiven: load({ from: ['ids'], args: ({ ids }) => ids, work: keptFor, done: cancelled }),
     // @ts-expect-error nor what only may be followed
     genericMaybe: load({ work: kept, done: (outcome: Outcome<{ then?: () => void }>) => void outcome }),
+    // @ts-expect-error nor what may be a function, though it is not said to be one
+    genericObject: load({ work: kept, done: (outcome: Outcome<{ then: object }>) => void outcome }),
+    // @ts-expect-error nor one that is made with `new`
+    genericNew: load({ work: kept, done: (outcome: Outcome<{ then: new () => User }>) => void outcome }),
     // @ts-expect-error nor what only the promise has
     only: load({ work: cancellable, done: cancel }),
     // @ts-expect-error with `args` too
@@ -446,6 +461,12 @@ export const saidWrong = reading({
     limited: load({ work: setting, done: users }),
     // @ts-expect-error with `args` too
     limitedGiven: load({ from: ['ids'], args: ({ ids }) => ids, work: settingFor, done: users }),
+    // @ts-expect-error nor what has a `then` that is no function
+    limitedThen: load({ work: setting, done: (outcome: Outcome<{ then: string; id: string }>) => void outcome }),
+    // @ts-expect-error nor what has one that is not for others
+    limitedPrivate: load({ work: setting, done: (outcome: Outcome<Titled>) => void outcome }),
+    // @ts-expect-error nor may it say what text and numbers have in common of work that gives neither
+    common: load({ work: () => ({ q: 1 }), done: (outcome: Outcome<Comparable>) => void outcome }),
     // @ts-expect-error nor a list where it gives a row
     limitedRow: load({ work: row, done: (outcome: Outcome<User[]>) => void outcome }),
     // @ts-expect-error nor may it say what may be a promise of anything

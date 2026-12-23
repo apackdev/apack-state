@@ -1059,16 +1059,19 @@ type Ended<Out> = Outcome<Awaited<Out>>
  * neither is known of a `T`.
  */
 type Said<Out> = [Followed<Out>] extends [false] ? unknown : never
+/** Whether it has a `then` that is a function, or may be one, as an `object` may. */
 type Followed<Out> = Out extends unknown
   ? Required<Out> extends { then: infer Then }
-    ? Then extends (...given: never) => unknown
+    ? Then extends Function
       ? true
-      : false
+      : (() => void) extends Then
+        ? true
+        : false
     : false
   : never
 /**
- * Its word is not inferred from the work, by an index the compiler puts off: under `NoInfer` it takes work limited to
- * text for any object. Where the `done` says nothing, neither does this.
+ * Its word is not inferred from the work, by an index the compiler puts off: under `NoInfer` TypeScript 6 and 7 take work
+ * limited to text for any object. Where the `done` says nothing, neither does this.
  */
 type Promising<In, Out, P, N extends Net, B> = (
   this: void,
@@ -1076,11 +1079,17 @@ type Promising<In, Out, P, N extends Net, B> = (
   scope: WorkGiven<P, N, B>,
 ) => Promised<[Out][Out extends unknown ? 0 : never]>
 type Promised<Out> = unknown extends Out ? unknown : Unfollowed<Out> | PromiseLike<Out>
-/** An `Out` with no `then`. What is said to be `{}` is anything but nothing, and is written out, as it has no field. */
+/**
+ * An `Out` that cannot be followed. `{}` is anything but nothing and is written out, since with a field that need not be
+ * there it would have nothing in common with most of that. What such a field cannot be added to is as it is: `null`, or
+ * what says a `then` that is no function.
+ */
 type Unfollowed<Out> = Out extends unknown
-  ? [string | number] extends [Out]
+  ? [string | number, keyof Out] extends [Out, never]
     ? string | number | bigint | boolean | symbol | (object & { readonly then?: never })
-    : Out & ({ readonly then?: never } | void | null)
+    : [Out & { readonly then?: never }] extends [never]
+      ? Out
+      : Out & ({ readonly then?: never } | void)
   : never
 
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
