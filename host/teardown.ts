@@ -60,7 +60,7 @@ export interface Timed {
   until?: Deadline
   /** The timer it waits on, until that has fired. */
   due?: Due<Timed>
-  /** Its time has come, whatever a clock says. */
+  /** Its time has come, whatever a clock says, and it has not ended. */
   past?: true
 }
 
@@ -83,6 +83,13 @@ export const deadlines = <T extends Timed>(
   come: (those: readonly T[]) => void,
 ): Deadlines<T> => {
   const dues = new Map<number, Due<T>>()
+  /** What is looked at once more has a timer apart from the deadlines, as one of those can fire in the same turn. */
+  let looks: Due<T> | undefined
+
+  const forget = (due: Due<T>): void => {
+    if (looks === due) looks = undefined
+    else dues.delete(due.at)
+  }
 
   const leave = (one: T): void => {
     const { due } = one
@@ -90,33 +97,27 @@ export const deadlines = <T extends Timed>(
     delete one.due
     due.on.delete(one)
     if (due.on.size > 0) return
-    dues.delete(due.at)
+    forget(due as Due<T>)
     due.cancel?.()
   }
 
-  const wait = (one: T, { at, ms }: Deadline): void => {
-    const shared = dues.get(at)
-    if (shared) {
-      one.due = shared
-      shared.on.add(one)
-      return
-    }
-    const due: Due<T> = { at, on: new Set([one]) }
+  const wait = (one: T, due: Due<T>): void => {
     one.due = due
-    dues.set(at, due)
-    const left = at - elapsed()
+    due.on.add(one)
+  }
+
+  const begin = (due: Due<T>, ms: number): void => {
     let fired = false
-    // A clock that ran backwards gives no more than the limit was
-    const cancel = timer(left > 0 ? Math.min(left, ms) : 0, () => {
+    const cancel = timer(ms, () => {
       fired = true
-      if (dues.get(at) === due) dues.delete(at)
       const those = [...due.on]
+      forget(due)
       due.on.clear()
       for (const each of those) {
         each.past = true
         delete each.due
       }
-      if (those.length > 0) come(those)
+      come(those)
     })
     // It can fire before it has given a way to take it back
     if (!fired) due.cancel = cancel
@@ -127,14 +128,26 @@ export const deadlines = <T extends Timed>(
       if (one.until && one.until.at <= deadline.at) return
       leave(one)
       one.until = deadline
-      wait(one, deadline)
+      const { at, ms } = deadline
+      const shared = dues.get(at)
+      if (shared) return wait(one, shared)
+      const due: Due<T> = { at, on: new Set() }
+      wait(one, due)
+      dues.set(at, due)
+      const left = at - elapsed()
+      // A clock that ran backwards gives no more than the limit was
+      begin(due, left > 0 ? Math.min(left, ms) : 0)
     },
     again: (one) => {
-      if (one.until && !one.due) wait(one, one.until)
+      leave(one)
+      if (looks) return wait(one, looks)
+      wait(one, (looks = { at: elapsed(), on: new Set() }))
+      begin(looks, 0)
     },
     over: (one) => {
       leave(one)
       delete one.until
+      delete one.past
     },
     passed: (one) => one.past === true || (one.until !== undefined && elapsed() >= one.until.at),
   }

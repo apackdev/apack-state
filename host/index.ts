@@ -1336,7 +1336,10 @@ export const host = outsideHandler((ports: Ports): Host => {
       portFault('release', hold),
     )
     holding.operation = call
-    call.start()
+    if (!due.passed(holding)) return call.start()
+    // Whatever has it called with no time left, it is called now, and has the turn it is called in to end
+    call.takeOver()
+    if (holding.operation === call) due.again(holding)
   }
 
   /** Its release was asked for, or the system has closed. All that hear of it are told now, whatever it waits for. */
@@ -1350,7 +1353,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       holding.owed = () => releaseOne(hold, holding, handle, causes)
     }
     settleDebts(holding)
-    // Asked for with no time left, it is looked at once more and not waited for
+    // Asked for with no time left while it is in use, it is given up on and not waited for
     if (holding.past) due.again(holding)
   }
 
@@ -1373,14 +1376,15 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (!holding.leaving) {
       holding.leaving = true
       if (holding.users?.size) {
-        const grace: Grace = { kind: 'grace', holding }
+        const now = elapsed()
+        const grace: Grace = { kind: 'grace', holding, since: now }
         holding.grace = grace
         holding.unused = () => {
           delete holding.grace
           delete holding.unused
           due.over(grace)
         }
-        due.give(grace, { at: elapsed() + teardown.borrowGraceMs, ms: teardown.borrowGraceMs })
+        due.give(grace, { at: now + teardown.borrowGraceMs, ms: teardown.borrowGraceMs })
       }
     }
     due.give(holding, deadline)
@@ -1414,7 +1418,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     const count = holding.users?.size
     if (!grace || !count) return
     const { ref, of } = nameOf(hold, `hold ${hold}`)
-    const { ms } = grace.until!
+    const ms = Math.round(elapsed() - grace.since)
     holding.unused?.()
     tell(`${of('')} has ${count} still borrowing it, ${ms} ms after it was to be given back`, undefined, ref)
   }

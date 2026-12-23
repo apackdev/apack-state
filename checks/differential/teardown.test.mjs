@@ -631,6 +631,217 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
   })
 
   // holds: held.teardown-budget
+  // holds: held.abandonment-visible
+  test(`${name}: a release first called as what is before it is given up on has that turn to end, and one that takes longer no more`, async (t) => {
+    for (const scheduled of [false, true]) {
+      const clock = withTurns()
+      const looks = []
+      const { h, defects } = make(kernel, t, {
+        clock: { ...clock, after: (ms, run) => (ms === 0 && looks.push(ms), clock.after(ms, run)) },
+        // One that never runs a release it is given
+        ...(scheduled && {
+          calls: (what, _id, job, landed) => {
+            if (what === 'release') return
+            void Promise.resolve(job()).then((value) => landed({ ok: true, value }))
+          },
+        }),
+      })
+      const log = []
+      const one = (called, release) => ({ acquire: () => 1, release: () => (log.push(called), release()) })
+      h.start(
+        's',
+        define({
+          holds: {
+            stuck: one('stuck', nothing),
+            quick: one('quick', nothing),
+            ends: one('ends', async () => {}),
+            slower: one('slower', async () => {
+              for (let i = 0; i < 20; i++) await undefined
+            }),
+            fails: one('fails', () => Promise.reject(new Error('no'))),
+            hangs: one('hangs', () => new Promise(nothing)),
+            last: one('last', async () => {}),
+          },
+          run: { work: borrower('stuck').work },
+        }),
+      )
+      await turn()
+      const stopped = track(h.stop('s'))
+      await turn()
+      assert.deepEqual(log, [], 'they wait for the one in use')
+      clock.advance(10_000)
+      const all = ['quick', 'ends', 'slower', 'fails', 'hangs', 'last']
+      assert.deepEqual(log, all, 'each is called, and nothing that is in use')
+      assert.equal(stopped.now, 'waits')
+      // Nor does another stop with no time at all take that turn away, or give one more
+      void h.stop(undefined, { withinMs: 0 })
+      assert.equal(looks.length, 1, 'they are looked at together, once')
+      await turn()
+      await turn()
+      const listed = stopped.now.map((line) => /hold (\w+)|run/.exec(line)?.[1] ?? 'work')
+      assert.deepEqual(listed.sort(), ['fails', 'hangs', 'stuck', 'work'], stopped.now.join('; '))
+      for (const named of ['stuck', 'hangs'])
+        assert.equal(
+          defects.filter((said) => said.includes(`gave up on releasing hold ${named} `)).length,
+          1,
+          defects.join('; '),
+        )
+      assert.equal(defects.filter((said) => said.includes('gave up on releasing')).length, 2)
+      assert.deepEqual([looks.length, clock.pending(), log], [1, 0, all])
+    }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: what is told to end at the same moment as what had no time left has a turn of its own`, async (t) => {
+    const clock = withTurns()
+    let looks = 0
+    const { h } = make(kernel, t, {
+      clock: { ...clock, after: (ms, run) => ((looks += ms === 0 ? 1 : 0), clock.after(ms, run)) },
+    })
+    const holding = (release) =>
+      define({
+        holds: { stuck: { acquire: () => 1, release: nothing }, next: { acquire: () => 1, release } },
+        run: { work: borrower('stuck').work },
+      })
+    // No time passes from one to the next, so each has the deadline that the one before it had
+    for (const [release, after] of [
+      [() => new Promise(nothing), 2],
+      [async () => {}, 2],
+      [nothing, 1],
+      [() => new Promise(nothing), 2],
+    ]) {
+      h.start('s', holding(release))
+      await turn()
+      looks = 0
+      const stopped = track(h.stop('s', { withinMs: 0 }))
+      for (let i = 0; i < 4; i++) await turn()
+      assert.equal(stopped.now.length, release.toString().includes('Promise') ? 3 : 2, `${release}: ${stopped.now}`)
+      assert.equal(looks, after, 'one for its deadline, and one where a release did not end as it was called')
+    }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: an update that ended by its deadline unacknowledged leaves the next stop all of its time`, async (t) => {
+    const kept = []
+    const { h, clock, defects } = make(kernel, t, {
+      // It runs an update and never says that it did
+      calls: (what, _id, job, landed) => {
+        const value = job()
+        if (what === 'update') kept.push(() => landed({ ok: true, value }))
+        else landed({ ok: true, value })
+      },
+    })
+    const log = []
+    h.start(
+      's',
+      define({
+        data: { key: 1 },
+        holds: {
+          a: {
+            ...follows,
+            acquire: () => 1,
+            update: nothing,
+            release: () => (log.push('release'), new Promise(nothing)),
+          },
+        },
+        on: SET,
+      }),
+    )
+    await turn()
+    void h.send('s', { type: 'SET', key: 2 })
+    void h.send('s', { type: 'SET', key: 3 })
+    clock.advance(10_000)
+    await turn()
+    assert.deepEqual([kept.length, defects], [2, []], 'the first is taken as it ended, and the next is under way')
+    kept[1]()
+    const stopped = track(h.stop('s'))
+    clock.advance(9_999)
+    await turn()
+    assert.deepEqual([stopped.now, log], ['waits', ['release']])
+    clock.advance(1)
+    await turn()
+    assert.equal(stopped.now.length, 1)
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a later stop with less time has a borrower reported by then, and not once more after`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    h.start(
+      's',
+      define({ holds: { a: { acquire: () => 1, release: nothing } }, run: { work: borrower('a').work } }),
+      undefined,
+      'one',
+    )
+    await turn()
+    void h.drain('one')
+    clock.advance(100)
+    const stopped = track(h.stop('s', { withinMs: 200 }))
+    clock.advance(199)
+    await turn()
+    assert.deepEqual([stopped.now, defects], ['waits', []])
+    clock.advance(1)
+    await turn()
+    const overdue = () => defects.filter((said) => said.includes('after it was to be given back'))
+    assert.match(overdue().join('; '), /^s: hold a .* has 1 still borrowing it, 300 ms after it was to be given back$/)
+    assert.equal(stopped.now.length, 2)
+    clock.advance(10_000)
+    await turn()
+    assert.equal(overdue().length, 1)
+    assert.equal(clock.pending(), 0)
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a release called past its own deadline has a turn though the timer of that deadline fires in the same one`, async (t) => {
+    let at = 0
+    const timers = new Set()
+    const clock = {
+      now: () => 0,
+      elapsed: () => at,
+      after: (ms, run) => {
+        const timer = { due: at + ms, run, look: ms === 0 }
+        timers.add(timer)
+        return () => void timers.delete(timer)
+      },
+    }
+    /** All that is due fires in one turn, as after a machine has slept. What is to be looked at in a turn has its own. */
+    const fire = (look) => {
+      for (const timer of [...timers].sort((a, b) => a.due - b.due))
+        if (timer.look === look && timer.due <= at && timers.delete(timer)) timer.run()
+    }
+    const { h, defects } = make(kernel, t, { clock })
+    const b = borrower('a')
+    const log = []
+    h.start(
+      's',
+      define({
+        data: { key: 1 },
+        holds: {
+          a: { ...follows, acquire: () => 1, release: nothing },
+          b: { acquire: () => 1, release: async () => void log.push('release b') },
+        },
+        run: { work: b.work },
+        on: SET,
+      }),
+    )
+    await turn()
+    // The first is replaced, so it had to end sooner than what the stop then has follow it
+    void h.send('s', { type: 'SET', key: 2 })
+    at = 100
+    const stopped = track(h.stop('s'))
+    await turn()
+    at = 60_000
+    fire(false)
+    assert.deepEqual(log, ['release b'])
+    await turn()
+    fire(true)
+    await turn()
+    assert.equal(stopped.now.filter((line) => line.includes('hold b')).length, 0, stopped.now.join('; '))
+    assert.equal(stopped.now.filter((line) => line.includes('hold a')).length, 1)
+    assert.equal(defects.filter((said) => said.includes('hold b')).length, 0, defects.join('; '))
+    assert.equal(timers.size, 0)
+  })
+
+  // holds: held.teardown-budget
   test(`${name}: a store that takes all the time leaves a release none, and does not have it called before`, async (t) => {
     const { store, publish } = delayed()
     const log = []
@@ -896,10 +1107,10 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       at += jump
       publish()
       await turn()
-      assert.deepEqual(asked, [jump > 0 ? 0 : 500])
-      // One that runs what it is given twice has it run once
-      runs[0]()
-      runs[0]()
+      // With no time left when it is called, the release is looked at apart from its deadline
+      assert.deepEqual(asked, jump > 0 ? [0, 0] : [500])
+      // One that runs what was taken back, and what it is given twice, has each run once
+      for (const run of [...runs, ...runs]) run()
       publish()
       publish()
       await turn()

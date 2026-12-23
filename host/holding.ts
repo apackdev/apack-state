@@ -14,6 +14,8 @@ export type Tell = (message: string, error?: unknown, ref?: string) => void
 /** How long its borrowers are waited for before they are reported. */
 export interface Grace extends Timed {
   readonly kind: 'grace'
+  /** When its instance was to be given back. */
+  readonly since: number
   readonly holding: Holding
 }
 
