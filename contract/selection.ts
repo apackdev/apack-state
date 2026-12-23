@@ -30,6 +30,14 @@ export function uncertain(failure: WorkFailure | undefined): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'HOLD_RELEASE_UNCONFIRMED'
 }
 
+/** Why nothing is acquired in place of a hold the host gave up on: as an adapter says its cleanup is uncertain. */
+export const givenUp = (why: string): WorkFailure =>
+  Object.freeze({
+    kind: 'failed',
+    message: why,
+    error: Object.freeze({ name: 'Error', message: why, code: 'HOLD_RELEASE_UNCONFIRMED' }),
+  })
+
 export const feedback = (where: string, name: string, from: readonly string[]): string =>
   `${where}: hold ${name} would change its own inputs in a circle (${from.join(', ')})`
 

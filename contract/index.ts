@@ -1178,6 +1178,14 @@ export type Input = {
       }
     /** A release has ended. A host-diagnosed acknowledgement failure leaves handoff unconfirmed. */
     | { readonly kind: 'released'; readonly hold: number; readonly outcome: Settled; readonly unconfirmed?: true }
+    /**
+     * The host no longer waits for something that was told to end and has not: work that was dropped, or the call under
+     * way for a hold that is being given back, or the update named that was superseded. It may be running still, so
+     * this is no evidence that it ended. Nothing more is owed for it, every stop and drain it was owed to lists it
+     * in what was given up, a defect says `why`, and nothing is acquired in place of the hold. What was not told to
+     * end is not given up on, and what comes back from it later is not taken.
+     */
+    | { readonly kind: 'abandoned'; readonly id: number; readonly operation?: number; readonly why: string }
   )
 
 /** An input without its time. */
@@ -1376,7 +1384,9 @@ export type Output =
   | { readonly kind: 'trace'; readonly about: 'ignored' | 'kept' | 'dropped' | 'gone'; readonly line: string }
   /**
    * A stop an input asked for has finished: every piece of work it dropped has settled and everything held is
-   * released. `request` is the token that stop was asked with, where it had one.
+   * released, or was `abandoned`. `gaveUp` lists the answers and writes it dropped, and apart from those what nobody
+   * can say has ended or been given back: what was abandoned, and what a release or a failed cleanup left uncertain.
+   * `request` is the token that stop was asked with, where it had one.
    */
   | {
       readonly kind: 'stopped'
@@ -1386,12 +1396,13 @@ export type Output =
     }
   /**
    * A state its starter stopped has given back everything it left: its work has settled and what it held is
-   * released. No input asked for it and nothing waits for it, and another run may be at `ref` by now.
+   * released, or was `abandoned`. `gaveUp` is as a stop's. No input asked for it and nothing waits for it, and another
+   * run may be at `ref` by now.
    */
   | { readonly kind: 'ended'; readonly ref: string; readonly gaveUp: readonly string[] }
   /**
-   * A drain has finished: everything the owner's states launched has settled and everything held is released.
-   * `request` is the token that drain was asked with, where it had one.
+   * A drain has finished: everything the owner's states launched has settled and everything held is released, or was
+   * `abandoned`. `gaveUp` is as a stop's. `request` is the token that drain was asked with, where it had one.
    */
   | {
       readonly kind: 'drained'
@@ -1411,7 +1422,10 @@ export interface Config {
 export interface Stepped {
   /** Work whose outcome this step gave up. Aborting its signal alone need not give up its outcome. */
   readonly discarded?: readonly number[]
-  /** This landing entered its failed handler or emitted a defect for this hold's failure. */
+  /**
+   * This landing entered its failed handler or emitted a defect for this hold's failure, or it was `abandoned` and
+   * emitted the defect that says so.
+   */
   readonly holdFailureReported?: true
   readonly config: Config
   readonly outputs: readonly Output[]
@@ -1510,6 +1524,15 @@ export interface Gate {
   idle(gate: GateConfig): boolean
 }
 
+/** One thing that is owed, as a diagnostic names it. */
+export interface Owed {
+  readonly ref: string
+  readonly owner: string | undefined
+  readonly what: string
+  /** Whether it was told to end, so that it can be `abandoned`: work was dropped, or a hold's call under way withdrawn. */
+  readonly ending: boolean
+}
+
 export interface Kernel {
   readonly gate: Gate
   create(setup?: Setup): Config
@@ -1524,6 +1547,13 @@ export interface Kernel {
    * every state, for an owner, for an asker or for what is not there, and for what is no input.
    */
   stateOf(config: Config, input: Untimed): string | undefined
+  /**
+   * What is owed under a number: the work, or the generation of a hold, that has not settled or been given back. `what`
+   * names it within the state at `ref`. `undefined` where nothing is.
+   */
+  owed(config: Config, id: number): Owed | undefined
+  /** Whether the stop or the drain asked for with the token `request`, not finished yet, waits for what is owed as `id`. */
+  covers(config: Config, request: number, id: number): boolean
   /** What work launched with `borrows` is bound to under `name`, or `undefined` where nothing it may borrow is. */
   binding(borrows: Borrows, name: string): HoldBinding | undefined
   /** Every running state by its address, in a map with no prototype. */

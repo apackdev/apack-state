@@ -5,7 +5,7 @@
 // fails is undone by putting back the configuration it began with and cutting off what it added to the step's
 // outputs and queue.
 import { declarationsOf, isDeclaration } from '../contract/definition.ts'
-import { causedBy, feedback, select, uncertain, validCauses } from '../contract/selection.ts'
+import { causedBy, feedback, givenUp, select, uncertain, validCauses } from '../contract/selection.ts'
 import {
   CaptureError as Refused,
   stepping,
@@ -1080,6 +1080,10 @@ function* leave(
     const owned = w.cfg.holds.filter((hold) => hold.entry === entry)
     const opening = owned.filter((hold) => !hold.obtained).sort((a, b) => a.slot - b.slot)
     for (const hold of [...opening, ...owned.filter((hold) => hold.obtained)]) {
+      const { failure } = hold
+      // Whoever stops it is told what an earlier failure left uncertain, though nothing of it may be owed now
+      if (stopping && failure?.blocked && (failure.phase === 'release' || uncertain(failure.cause)))
+        gaveUp.push(unreturned(hold))
       // Whether what is given back after it has to wait for it. A private one given back already was never lent
       const { kind } = hold.phase
       const there = kind === 'held' || kind === 'updating' || (kind === 'releasing' && announced(hold.declared))
@@ -2526,20 +2530,44 @@ const drain = (w: Working): void => {
 const owes = (w: Working, run: number): boolean =>
   w.cfg.work.some((work) => work.line.includes(run)) || w.cfg.holds.some((hold) => hold.line.includes(run))
 
+/** What is owed under the states of a run, by the runs it is owed under and whoever they belong to. */
+interface Debt {
+  readonly line: readonly number[]
+  readonly owner: string | undefined
+}
+
+/** Whether a stop or a drain waits for something: a drain for all of its owner's, a stop for what the runs it covers left. */
+const covers = (stopping: Stopping, { line, owner }: Debt): boolean =>
+  stopping.owner === undefined ? stopping.runs.some((run) => line.includes(run)) : stopping.owner === owner
+
+/** Every stop and every drain that waits for something is told once that it was given up, or may not have ended. */
+const giveUp = (w: Working, debt: Debt, what: string): void => {
+  w.cfg = {
+    ...w.cfg,
+    stopping: w.cfg.stopping.map((stopping) =>
+      covers(stopping, debt) && !stopping.gaveUp.includes(what)
+        ? { ...stopping, gaveUp: [...stopping.gaveUp, what] }
+        : stopping,
+    ),
+  }
+}
+
+/** A piece of work within its state: by what declares it, its key and its number. */
+const workOf = ({ kind, name, key, id }: WorkEntry): string =>
+  `${kind === 'write' || kind === 'run' ? kind : `${kind} ${name}`}${key === undefined ? '' : `[${key}]`} (work ${id})`
+/** A hold within its state: by its name and which acquisition of it this is. */
+const holdOf = ({ name, id }: HoldEntry): string => `hold ${name} (generation ${id})`
+const unreturned = (hold: HoldEntry): string => `${hold.where}'s ${holdOf(hold)}, not confirmed given back`
+const ofOwner = (owner: string | undefined): string => (owner === undefined ? '' : ` of owner ${owner}`)
+
 /** Says a stop or a drain has finished, once nothing it waits for is still owed. */
 const joined = (w: Working): void => {
   const departing = w.cfg.departing.filter(({ run }) => owes(w, run))
   if (departing.length < w.cfg.departing.length) w.cfg = { ...w.cfg, departing }
   for (const stopping of w.cfg.stopping) {
     const { owner } = stopping
-    // A drain waits for everything of its owner's, a stop for what ran under the runs it covers
-    const theirs = (owed: { readonly owner: string | undefined }): boolean => owed.owner === owner
-    if (
-      owner === undefined
-        ? stopping.runs.some((run) => owes(w, run))
-        : w.cfg.work.some(theirs) || w.cfg.holds.some(theirs)
-    )
-      continue
+    const theirs = (owed: Debt): boolean => covers(stopping, owed)
+    if (w.cfg.work.some(theirs) || w.cfg.holds.some(theirs)) continue
     if (stopping.child) w.out.push({ kind: 'ended', ref: must(stopping.ref), gaveUp: stopping.gaveUp })
     else if (owner === undefined)
       w.out.push({ kind: 'stopped', ref: stopping.ref, gaveUp: stopping.gaveUp, ...stopping.request })
@@ -2967,7 +2995,8 @@ const decideHold = (w: Working, hold: HoldEntry, last?: number): void => {
         ...(left || retiring ? { retiring: true } : {}),
       })
   }
-  if (phase.kind === 'empty' && (left || !announced(declared))) removeHold(w, next)
+  // One nothing can be said of is kept only for what its exit has to say of it
+  if (phase.kind === 'empty' && (left || (!announced(declared) && !hold.failure?.blocked))) removeHold(w, next)
   else saveHold(w, next)
 }
 
@@ -3018,6 +3047,66 @@ const tellHold = (
   )
 }
 
+/**
+ * Has what follows a hold on its exit given back, which waited for its update. A later update may already have
+ * settled, so this goes on in the exit's order up to the first handle that is still being changed.
+ */
+const releaseAfter = (w: Working, id: number): void => {
+  let prior = id
+  for (;;) {
+    const waiting = w.cfg.holds.find((item) => item.after === prior)
+    if (!waiting) break
+    decideHold(w, { ...waiting, after: undefined })
+    if (waiting.phase.kind === 'updating') break
+    prior = waiting.id
+  }
+}
+
+/** Whether a hold is being given back, or the update under way for it was superseded. */
+const ending = ({ left, retiring, phase }: HoldEntry): boolean =>
+  left || retiring || (phase.kind === 'updating' && phase.superseded)
+
+/**
+ * The host gave up on what it was told to end. The debt goes, and with a hold every right to acquire another in its
+ * place. Only what was told to end can be given up on.
+ */
+const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'abandoned' }>): void => {
+  const work = w.cfg.work.find((work) => work.id === id)
+  if (work && !work.flying) {
+    w.cfg = { ...w.cfg, work: w.cfg.work.filter((other) => other !== work) }
+    giveUp(w, work, `${work.where}'s ${workOf(work)}, still running`)
+    return holdDefect(w, work.ref, `${work.where}: gave up on its ${workOf(work)}${ofOwner(work.owner)}: ${why}`)
+  }
+  const hold = w.cfg.holds.find((item) => item.id === id)
+  if (!hold) return
+  const { phase, left, target, declared } = hold
+  if (phase.kind === 'empty' || phase.kind === 'held' || !ending(hold)) return
+  if (operation !== (phase.kind === 'updating' ? phase.operation : undefined)) return
+  giveUp(w, hold, unreturned(hold))
+  holdDefect(w, hold.ref, `${hold.where}: gave up on ${phase.kind} ${holdOf(hold)}${ofOwner(hold.owner)}: ${why}`)
+  if (left) {
+    removeHold(w, hold)
+    // What follows it now waits for what it waited for, or for nothing
+    if (hold.after === undefined) return releaseAfter(w, id)
+    const { after } = hold
+    w.cfg = { ...w.cfg, holds: w.cfg.holds.map((item) => (item.after === id ? { ...item, after } : item)) }
+    return
+  }
+  const cause = givenUp(why)
+  const during = ({ acquiring: 'acquire', updating: 'update', releasing: 'release' } as const)[phase.kind]
+  saveHold(w, {
+    ...hold,
+    phase: { kind: 'empty' },
+    retiring: false,
+    retirement: undefined,
+    failure: { phase: during, cause, blocked: true },
+  })
+  if (target && !hold.failure && declared.failed) {
+    w.because = hold.retirement ?? (phase.kind === 'updating' ? phase.requested.because : [])
+    tellHold(w, hold, phase.kind, cause)
+  }
+}
+
 type HoldLanding = Extract<Input, { kind: 'acquired' | 'updated' | 'released' }>
 
 const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void => {
@@ -3030,9 +3119,10 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
     if (phase.kind !== 'releasing') return
     const unknown = input.unconfirmed || malformed
     if (failed && !unknown) holdDefect(w, ref, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`)
-    if (left || !announced(hold.declared)) return removeHold(w, hold)
+    if (failed || unknown) giveUp(w, hold, unreturned(hold))
     const cause =
       failed ?? (unknown ? { kind: 'failed' as const, message: 'release acknowledgement unconfirmed' } : undefined)
+    if (left || (!cause && !announced(hold.declared))) return removeHold(w, hold)
     const failure = cause ? { phase: 'release' as const, cause, blocked: true } : hold.failure
     saveHold(w, { ...hold, phase: { kind: 'empty' }, retiring: false, retirement: undefined, failure })
     if (cause && target && !hold.failure && hold.declared.failed) {
@@ -3068,6 +3158,7 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
       : hold.failure
   if (changing && obsolete && failed && uncertain(failed) && !fault)
     holdDefect(w, ref, `${hold.where}: ${phase.kind} ${hold.name} failed: ${failed.message}`)
+  if (uncertain(failed)) giveUp(w, hold, unreturned(hold))
   const notify = !left && !retiring && !quarantine && !skip
   const obtained = phase.kind === 'acquiring' && !skip && !failed
   let next: HoldEntry
@@ -3097,18 +3188,7 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
   else if (next.retiring && !next.retirement) next = { ...next, retirement: phase.requested.because }
   if (left || (!announced(hold.declared) && (!obtained || quarantine))) {
     decideHold(w, next)
-    // A later update may already have settled. Follow the exit order,
-    // stopping at the first handle that is still being changed.
-    if (left && phase.kind === 'updating' && hold.after === undefined) {
-      let prior = hold.id
-      for (;;) {
-        const waiting = w.cfg.holds.find((item) => item.after === prior)
-        if (!waiting) break
-        decideHold(w, { ...waiting, after: undefined })
-        if (waiting.phase.kind === 'updating') break
-        prior = waiting.id
-      }
-    }
+    if (left && phase.kind === 'updating' && hold.after === undefined) releaseAfter(w, hold.id)
   } else saveHold(w, next, obtained)
   if (notify && (obtained || currentFailure)) {
     w.because = phase.requested.because
@@ -3946,6 +4026,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
     via: (value) => value === undefined || Array.isArray(value),
   },
   released: { hold: count, unconfirmed: flag },
+  abandoned: { id: count, operation: (value) => value === undefined || count(value), why: text },
 }
 
 const checkEnvelope = (fields: Readonly<Record<string, unknown>>): string | undefined => {
@@ -4190,6 +4271,9 @@ const advance = (
     case 'released':
       landedHold(w, input, read.wrong !== undefined)
       break
+    case 'abandoned':
+      abandoned(w, input)
+      break
     case 'reported':
       reported(w, input, must(eventType))
       break
@@ -4267,6 +4351,14 @@ const sizeOf = (config: Config): number => {
   return size
 }
 
+const owed: Kernel['owed'] = (config, id) => {
+  const { work, holds } = open(config)
+  const piece = work.find((one) => one.id === id)
+  if (piece) return Object.freeze({ ref: piece.ref, owner: piece.owner, what: workOf(piece), ending: !piece.flying })
+  const hold = holds.find((one) => one.id === id && one.phase.kind !== 'empty')
+  return hold && Object.freeze({ ref: hold.ref, owner: hold.owner, what: holdOf(hold), ending: ending(hold) })
+}
+
 /** The state an input is for: the one it names, or the one that has what it comes back from. */
 const stateOf: Kernel['stateOf'] = (config, given) => {
   const cfg = open(config)
@@ -4306,6 +4398,8 @@ const stateOf: Kernel['stateOf'] = (config, given) => {
       const { hold: id } = input
       return cfg.holds.find((hold) => hold.id === id && hold.phase.kind !== 'empty')?.ref
     }
+    case 'abandoned':
+      return owed(config, input.id)?.ref
     default:
       return undefined
   }
@@ -4323,6 +4417,12 @@ export const reference: Kernel = {
   },
   run: (config, ref) => open(config).running[ref]?.run,
   stateOf,
+  owed,
+  covers: (config, request, id) => {
+    const { stopping, work, holds } = open(config)
+    const debt = work.find((one) => one.id === id) ?? holds.find((one) => one.id === id && one.phase.kind !== 'empty')
+    return debt !== undefined && stopping.some((one) => one.request?.request === request && covers(one, debt))
+  },
   binding: (borrows, name) => {
     const bound = (borrows as unknown as readonly Bound[]).find((one) => one.name === name)
     return bound && Object.freeze({ slot: bound.slot, revision: bound.revision })

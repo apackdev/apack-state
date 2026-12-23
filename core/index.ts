@@ -95,7 +95,7 @@ import {
   unpack,
   type Change as Envelope,
 } from '../contract/change.ts'
-import { causedBy, feedback, select, uncertain, validCauses } from '../contract/selection.ts'
+import { causedBy, feedback, givenUp, select, uncertain, validCauses } from '../contract/selection.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
 import { ascending, drop, each, empty, get, isMap, type Key, type PMap, put } from './map.ts'
@@ -843,6 +843,36 @@ const crossOff = (w: Working, line: readonly number[], owner: string | undefined
     theirs.tops.size === 0 ? drop(w.s.owners, owner) : put(w.s.owners, owner, { ...theirs, owed: 0, drains: empty() })
 }
 
+/** What is owed under the states of a run, by the runs it is owed under and whoever they belong to. */
+type Debt = Pick<WorkEntry | HoldEntry, 'line' | 'owner'>
+
+/**
+ * Every stop and every drain that waits for something is told once that it was given up, or may not have ended. It
+ * comes before `crossOff`, which ends their wait, and costs by the depth of the line and by who waits.
+ */
+const giveUp = (w: Working, { line, owner }: Debt, what: string): void => {
+  const tell = (waiting: PMap<true> | undefined): void => {
+    if (waiting === undefined) return
+    each(waiting, (_true, id) => {
+      const stopping = must(get(w.s.stopping, id))
+      if (stopping.gaveUp.includes(what)) return
+      w.s.stopping = put(w.s.stopping, id, { ...stopping, gaveUp: [...stopping.gaveUp, what] })
+    })
+  }
+  for (const run of line) tell(get(w.s.waits, run))
+  if (owner !== undefined) tell(get(w.s.owners, owner)?.drains)
+}
+
+/** A piece of work within its state: by what declares it, its key and its number. */
+const workOf = ({ kind, name, key, id }: WorkEntry): string => {
+  const what = kind === 'write' || kind === 'run' ? kind : `${kind} ${name}`
+  return `${what}${key === undefined ? '' : `[${key}]`} (work ${id})`
+}
+/** A hold within its state: by its name and which acquisition of it this is. */
+const holdOf = ({ name, id }: HoldEntry): string => `hold ${name} (generation ${id})`
+const unreturned = (h: HoldEntry): string => `${h.where}'s ${holdOf(h)}, not confirmed given back`
+const ofOwner = (owner: string | undefined): string => (owner === undefined ? '' : ` of owner ${owner}`)
+
 /** The token whoever asked for a stop or a drain gave, as the field that says it again, or no field. */
 const tokenOf = (request: number | undefined): { readonly request?: number } =>
   request === undefined ? {} : { request }
@@ -982,6 +1012,10 @@ function* leave(w: Working, ref: string, depth: number, stopping: boolean, gaveU
     const holds = level.holds.filter(Boolean).map((id) => must(get(w.s.holds, id)))
     if (holds.length > 1) holds.sort((a, b) => a.since - b.since || a.selection.slot - b.selection.slot)
     for (let hold of holds) {
+      const { blocked, failure } = hold.selection
+      // Whoever stops it is told what an earlier failure left uncertain, though nothing of it may be owed now
+      if (stopping && blocked && failure && (failure.phase === 'release' || uncertain(failure.cause)))
+        gaveUp.push(unreturned(hold))
       if (!hold.retirement) hold = { ...hold, retirement: w.tracing ?? NO_PLACES }
       // Link just the suffix blocked behind an update. No sibling waits
       // for release completion, and separate exits have separate lists.
@@ -3167,31 +3201,36 @@ const holdDefect = (w: Working, ref: string, message: string): void => {
   defect(w, message, { ref })
 }
 
+/**
+ * Gives back a hold whose state was left, and then what follows it on its exit, which waited for its update. A later
+ * update may have settled first, so this goes on up to the next that is under way.
+ */
+const releaseFrom = (w: Working, first: HoldEntry): void => {
+  let item = first
+  for (;;) {
+    const { slot } = item.selection
+    if (item.status === 'updating') {
+      w.s.holds = put(w.s.holds, slot, { ...item, after: undefined })
+      break
+    }
+    w.out.push({ kind: 'release', hold: item.id, fn: item.hold.release, ...causedBy(item.retirement) })
+    w.s.holds = put(w.s.holds, slot, { ...item, status: 'releasing', after: undefined, nextRelease: undefined })
+    if (item.nextRelease === undefined) break
+    item = must(get(w.s.holds, item.nextRelease))
+  }
+}
+
 // Retain the slot across physical landings. Install the new obligation before a callback can exit.
 const landed = (w: Working, h: HoldEntry, s: Selection, status: 'vacant' | 'held'): void => {
   if (s.left && status === 'held') {
-    // Transfer the in-flight debt to release. A later update may have
-    // settled first. Issue each ready successor until the next live update.
-    let item: HoldEntry = {
+    // Transfer the in-flight debt to release.
+    const item: HoldEntry = {
       ...h,
       status: 'held',
       selection: { slot: s.slot, revision: s.revision, left: true, retiring: true },
     }
-    if (item.after !== undefined) {
-      w.s.holds = put(w.s.holds, s.slot, item)
-      return
-    }
-    for (;;) {
-      const { slot } = item.selection
-      if (item.status === 'updating') {
-        w.s.holds = put(w.s.holds, slot, { ...item, after: undefined })
-        break
-      }
-      w.out.push({ kind: 'release', hold: item.id, fn: item.hold.release, ...causedBy(item.retirement) })
-      w.s.holds = put(w.s.holds, slot, { ...item, status: 'releasing', after: undefined, nextRelease: undefined })
-      if (item.nextRelease === undefined) break
-      item = must(get(w.s.holds, item.nextRelease))
-    }
+    if (item.after !== undefined) w.s.holds = put(w.s.holds, s.slot, item)
+    else releaseFrom(w, item)
     return
   }
   w.s.busy--
@@ -3217,6 +3256,7 @@ const obtained = (
 ): void => {
   const { target, cancelled } = must(s.flight)
   const blocked = (retire && !skipped) || uncertain(failed)
+  if (uncertain(failed)) giveUp(w, h, unreturned(h))
   const obsolete = cancelled || s.retiring
   if (obsolete && uncertain(failed) && !retire && follows(h.hold))
     holdDefect(w, h.ref, `${h.where}: acquiring ${h.name} failed: ${must(failed).message}`)
@@ -3268,6 +3308,7 @@ const updated = (
   const current = failed && !cancelled && !skipped && !retire && !s.left
   const success = !cancelled && !failed && !retire && !skipped
   const blocked = (retire && !skipped) || uncertain(failed)
+  if (uncertain(failed)) giveUp(w, h, unreturned(h))
   if ((cancelled || s.left) && uncertain(failed) && !retire)
     holdDefect(w, h.ref, `${h.where}: updating ${h.name} failed: ${must(failed).message}`)
   const cause = failed ?? { kind: 'failed' as const, message: 'unconfirmed lifecycle call' }
@@ -3300,6 +3341,7 @@ const returned = (
 ): void => {
   const waiting = !s.left && !s.failure && !s.blocked && s.target !== undefined
   const blocked = !!(s.blocked || unconfirmed || failed)
+  if (unconfirmed || failed) giveUp(w, h, unreturned(h))
   const cause =
     failed ?? (unconfirmed ? { kind: 'failed' as const, message: 'release acknowledgement unconfirmed' } : undefined)
   landed(w, h, { ...s, retiring: false, blocked, failure: cause ? { phase: 'release', cause } : s.failure }, 'vacant')
@@ -3387,6 +3429,50 @@ const released = (w: Working, id: number, failed: WorkFailure | undefined, uncon
   if (failed !== undefined && !unconfirmed)
     holdDefect(w, hold.ref, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`)
   returned(w, hold, hold.selection, failed, unconfirmed)
+}
+
+/** Whether a hold is being given back, or the update under way for it was superseded. */
+const ending = ({ status, selection: s }: HoldEntry): boolean =>
+  !!(s.left || s.retiring || (status === 'updating' && s.flight?.cancelled))
+
+/**
+ * The host gave up on what it was told to end. The debt goes, and with a hold every right to acquire another in its
+ * place. Only what was told to end can be given up on.
+ */
+const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'abandoned' }>): void => {
+  const work = get(w.s.work, id)
+  if (work && !work.flying) {
+    giveUp(w, work, `${work.where}'s ${workOf(work)}, still running`)
+    w.s.work = drop(w.s.work, id)
+    w.s.busy--
+    crossOff(w, work.line, work.owner)
+    return holdDefect(w, work.ref, `${work.where}: gave up on its ${workOf(work)}${ofOwner(work.owner)}: ${why}`)
+  }
+  const h = generation(w, id)
+  if (!h) return
+  const { status, selection: s } = h
+  const during = { acquiring: 'acquire', updating: 'update', releasing: 'release' } as const
+  if ((status !== 'acquiring' && status !== 'updating' && status !== 'releasing') || !ending(h)) return
+  if (operation !== (status === 'updating' ? must(s.flight).id : undefined)) return
+  giveUp(w, h, unreturned(h))
+  holdDefect(w, h.ref, `${h.where}: gave up on ${status} ${holdOf(h)}${ofOwner(h.owner)}: ${why}`)
+  if (s.left && status === 'updating') {
+    // What follows it waited for its update, and now waits for what it waited for, or for nothing
+    const next = h.nextRelease === undefined ? undefined : must(get(w.s.holds, h.nextRelease))
+    if (h.after !== undefined) {
+      const prior = must(generation(w, h.after))
+      w.s.holds = put(w.s.holds, prior.selection.slot, { ...prior, nextRelease: h.nextRelease })
+      if (next) w.s.holds = put(w.s.holds, next.selection.slot, { ...next, after: h.after })
+    } else if (next) releaseFrom(w, next)
+  }
+  const waiting = !s.left && !s.failure && !s.blocked && s.target !== undefined
+  const cause = givenUp(why)
+  const failure = { phase: during[status], cause }
+  landed(w, h, { ...s, retiring: false, blocked: true, failure }, 'vacant')
+  if (waiting && h.hold.failed) {
+    w.tracing = h.retirement ?? s.flight?.target.because
+    tellHold(w, h, cause)
+  }
 }
 
 // ---- Starting and stopping ----
@@ -4478,6 +4564,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
     via: (value) => value === undefined || Array.isArray(value),
   },
   released: { hold: count, unconfirmed: (value) => value === undefined || value === true },
+  abandoned: { id: count, operation: (value) => value === undefined || count(value), why: text },
 })
 
 const ENVELOPE_RULES = new Map(Object.entries(SAYS).map(([kind, fields]) => [kind, Object.entries(fields)]))
@@ -4779,6 +4866,9 @@ const advance = (
         !!input.skipped,
       )
       break
+    case 'abandoned':
+      abandoned(w, input)
+      break
     case 'reported':
       reported(w, input, must(eventType))
       break
@@ -4868,6 +4958,28 @@ const sizeOf = (config: Config): number => {
   return size
 }
 
+/** The work or the generation that is owed under a number. */
+const owedIn = (cfg: Cfg, id: number): WorkEntry | HoldEntry | undefined => {
+  const hold = generationIn(cfg, id)
+  return get(cfg.work, id) ?? (hold?.status === 'vacant' ? undefined : hold)
+}
+
+const covers = (config: Config, request: number, id: number): boolean => {
+  const { stopping, waits, owners } = open(config)
+  const debt = owedIn(open(config), id)
+  if (debt === undefined) return false
+  let waiting: number | undefined
+  each(stopping, (one, at) => {
+    if (one.request === request) waiting = at as number
+  })
+  if (waiting === undefined) return false
+  const stop = waiting
+  const has = (those: PMap<true> | undefined): boolean => those !== undefined && get(those, stop) !== undefined
+  return (
+    debt.line.some((run) => has(get(waits, run))) || (debt.owner !== undefined && has(get(owners, debt.owner)?.drains))
+  )
+}
+
 /** The kernel. */
 /** The state an input is for. What comes back from outside is looked up by its number, as the step would. */
 const stateOf: Kernel['stateOf'] = (config, given) => {
@@ -4904,6 +5016,8 @@ const stateOf: Kernel['stateOf'] = (config, given) => {
       const hold = generationIn(cfg, input.hold)
       return hold?.status === 'vacant' ? undefined : hold?.ref
     }
+    case 'abandoned':
+      return owedIn(cfg, input.id)?.ref
     default:
       return undefined
   }
@@ -4916,6 +5030,17 @@ export const core: Kernel = {
   read: (config, ref) => get(open(config).running, ref)?.value,
   run: (config, ref) => get(open(config).running, ref)?.run,
   stateOf,
+  owed: (config, id) => {
+    const debt = owedIn(open(config), id)
+    if (debt === undefined) return undefined
+    const { ref, owner } = debt
+    return Object.freeze(
+      'hold' in debt
+        ? { ref, owner, what: holdOf(debt), ending: ending(debt) }
+        : { ref, owner, what: workOf(debt), ending: !debt.flying },
+    )
+  },
+  covers,
   binding: (borrows, name): HoldBinding | undefined => {
     const { names, bound } = borrows as unknown as Lent
     return name in names ? get(bound, name) : undefined

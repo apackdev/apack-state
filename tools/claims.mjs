@@ -767,7 +767,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.confirmed-handoff',
-    says: 'Replacement waits for published, confirmed release. Uncertain ownership blocks automatic replacement for this declaration until exit. Late or repeated settlements cannot pay a different debt. A clean failure requires different valid arguments before retry.',
+    says: 'Replacement waits for published, confirmed release. Uncertain ownership blocks automatic replacement for this declaration until exit. Uncertain covers a teardown that was given up on. Late or repeated settlements cannot pay a different debt. A clean failure requires different valid arguments before retry.',
     from: 'docs/held-finished.md, Failure and recovery',
     needs: PROTOCOL,
   },
@@ -785,13 +785,13 @@ export const CLAIMS = [
   },
   {
     id: 'held.released-in-order',
-    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. What is still being acquired is released as it lands, in no order of its own. An outstanding update delays later releases on the same exit until it settles or skips, and a borrow delays them until it ends, as it does its own. Everything the exit lets go of is told so at once. The host preserves a published exit’s release order when the gate closes, independently of other exits.',
+    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. What is still being acquired is released as it lands, in no order of its own. An outstanding update delays later releases on the same exit until it settles, skips or is given up on, and a borrow delays them until it ends or its instance is given up on, as it does its own. Everything the exit lets go of is told so at once. The host preserves a published exit’s release order when the gate closes, independently of other exits.',
     from: 'review of pull request 195',
     needs: BEHAVIOUR,
   },
   {
     id: 'held.release-is-awaited',
-    says: 'A release is awaited, and whatever waits for its state to be gone waits for it.',
+    says: 'A release is awaited, and whatever waits for its state to be gone waits for it, until it has settled or was given up on.',
     from: `${RFC} §2.6, §11.1`,
     needs: PROTOCOL,
   },
@@ -818,6 +818,18 @@ export const CLAIMS = [
     says: 'A borrow lasts from just before its callback is called until what it returned has settled, and ends before `use` settles with the same value or error. A release waits for every borrow of its instance and an update for none. The callback’s signal aborts when its work is cancelled, dropped or lands, or when the instance retires, and only retirement aborts `retiring`, once, before any borrow is waited for. Landing takes back what still waits, even while progress delays its step. Once work is cancelled or has landed it borrows nothing, which wins over an exit in the same step. Work that holds a borrow never waits for another: that rejects as `HOLD_BUSY`. Borrowing takes no step and writes nothing.',
     from: 'docs/held-finished.md, Grant or wait and Two cancellation scopes',
     needs: { model: 3, ...HOSTED },
+  },
+  {
+    id: 'held.teardown-budget',
+    says: 'What a system told to end has one deadline to end by: 10,000 ms after it was told, or `teardown.timeoutMs`. That is work that was dropped, an acquire that was aborted, an update that was superseded, a borrow whose work has ended or whose instance retires, and a release with all it waits for. A stop or a drain gives all it waits for the deadline counted from its own request, `withinMs` after it where that is sooner. Of the deadlines that apply to one thing the earliest holds, through every phase it goes through, and nothing extends it: no later request, no phase, no close. A borrower still there `teardown.borrowGraceMs` after its instance retired, 1,000 ms or less where less is left, is reported once with its count, and is still waited for. A deadline is measured on the clock’s elapsed time, not on its wall time. Waiting for the store to be durable spends it and is not cut short by it. Work not yet begun by its deadline or by a close never begins, nor do an acquire or an update once they are told to end.',
+    from: 'docs/held-finished.md, One budget and When permission to start ends',
+    needs: { conformance: 1, model: 3, ...HOSTED },
+  },
+  {
+    id: 'held.abandonment-visible',
+    says: 'What has not ended by its deadline is given up on, and is never counted as ended. A defect names its owner, its state, what it is, the phase and why, once. Every stop and every drain that waited for it lists it once in `gaveUp`, apart from the answers and writes it dropped, as it does a release that failed or could not be confirmed. Nothing is acquired in place of a hold that was given up on for as long as its state is there. A handle is never released while a borrow or an update still uses it: the releases behind it on its exit go on in order, and it is released once when the last user returns. A handle that arrives late is released once. What fails late is reported once, apart from the first report, and nothing that ends late settles anything a second time. `settled()` resolves once everything has ended or was given up on, so a closed system reports the same as defects.',
+    from: 'docs/held-finished.md, Accounting after the deadline',
+    needs: { conformance: 1, model: 3, ...HOSTED },
   },
 
   // ---- Timers ----
@@ -1004,7 +1016,7 @@ export const CLAIMS = [
   // ---- Drain and stop ----
   {
     id: 'drain.waits-for-everything',
-    says: 'A drain of an owner ends only when every piece of work and every release under that owner has settled.',
+    says: 'A drain of an owner ends only when every piece of work and every release under that owner has settled or was given up on, and it lists what was given up on.',
     from: `${RFC} §5.1, §11.1`,
     needs: PROTOCOL,
   },
@@ -1199,7 +1211,7 @@ export const CLAIMS = [
   },
   {
     id: 'door.cleanup-waited',
-    says: 'When a drain resolves, every cleanup registered while work was running or draining has settled: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work. If delivery loses its consumer, the host reports the cleanup failure once.',
+    says: 'When a drain resolves and lists nothing as still running or not confirmed given back, every cleanup registered while work was running or draining has settled: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work. If delivery loses its consumer, the host reports the cleanup failure once.',
     from: 'held-at-the-edge execution plan, row 7',
     needs: { real: 5 },
   },

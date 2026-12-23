@@ -1520,6 +1520,13 @@ const drawInput = (rng, flight, index) => {
     flight.shapes.delete(to)
     return { kind: 'stop', ref: to, ...request }
   }
+  // holds: held.abandonment-visible
+  if (roll < 0.98) {
+    // Of anything on its way, told to end or not, and of what is over
+    const list = rng.pick([flight.work, flight.acquiring, flight.releasing, flight.used])
+    const id = list.length > 0 && rng.chance(0.95) ? rng.pick(list) : rng.below(60)
+    return { kind: 'abandoned', id, why: 'late', ...(rng.chance(0.1) ? { operation: rng.below(60) } : {}) }
+  }
   // holds: answer.done-while-active
   return { kind: 'asker-gone', from: rng.pick(ASKERS) }
 }

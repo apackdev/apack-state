@@ -1,0 +1,454 @@
+// What a host gives up on. A kernel is told only that nobody waits any longer for something that was told to end. It
+// takes nothing back that ended, and says to whoever waited that this may not have.
+import { define, type AnyEvent, type Hold, type Output } from '../contract/index.ts'
+import { bench, logOf, of, only, type Bench, type Case } from './bench.ts'
+import { equal, ok } from './expect.ts'
+
+const OK = { ok: true } as const
+const WHY = 'it had not ended in 10 ms'
+const nothing = (): void => {}
+const thing: Hold = { acquire: nothing, release: nothing }
+/** A hold that follows the field of its own name. */
+const follows = (name: string, more: Partial<Hold> = {}): Hold => ({
+  ...thing,
+  from: [name],
+  args: (data) => data[name],
+  ...more,
+})
+const set = (name: string, value: unknown): AnyEvent => ({ type: 'SET', name, value }) as AnyEvent
+const SET = {
+  SET: (event: AnyEvent) => {
+    const { name, value } = event as AnyEvent & { name: string; value: unknown }
+    return { data: { [name]: value } }
+  },
+}
+
+const giveUp = (b: Bench, id: number, operation?: number): readonly Output[] =>
+  b.step({ kind: 'abandoned', id, why: WHY, ...(operation === undefined ? {} : { operation }) })
+const acquired = (b: Bench, hold: number): readonly Output[] => b.step({ kind: 'acquired', hold, outcome: OK })
+const messages = (outputs: readonly Output[]): string[] => of(outputs, 'defect').map(({ message }) => message)
+/** Each stop, drain and child state that has finished, with what it gave up. */
+const over = (outputs: readonly Output[]) =>
+  outputs.flatMap((one) =>
+    one.kind === 'stopped' || one.kind === 'drained' || one.kind === 'ended'
+      ? [[one.kind === 'ended' ? one.ref : one.request, one.gaveUp]]
+      : [],
+  )
+/** What is released, in order. */
+const releases = (outputs: readonly Output[]): number[] => of(outputs, 'release').map(({ hold }) => hold)
+const unmoved = (b: Bench, act: () => readonly Output[], why: string): void => {
+  const { config } = b
+  equal(act(), [], why)
+  ok(b.config === config, `${why}, and nothing changed`)
+}
+
+/** Each launch by what a diagnostic calls it, without its number. */
+const launched = (b: Bench, outputs: readonly Output[]): Map<string, number> =>
+  new Map(
+    of(outputs, 'launch').map(({ work }) => [
+      (b.kernel.owed(b.config, work)?.what ?? '').replace(` (work ${work})`, ''),
+      work,
+    ]),
+  )
+
+export const abandoned: readonly Case[] = [
+  // holds: held.abandonment-visible
+  {
+    name: 'work that was dropped and is given up on ends every wait for it, listed apart from the answer it dropped',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const state = define({
+        write: { work: nothing, done: nothing },
+        run: { work: nothing },
+        calls: { fetch: { kind: 'each', work: nothing } },
+        loads: { user: { args: () => 'u', work: nothing, done: nothing } },
+        answers: { SAVE: { work: nothing } },
+        on: { GO: (_event, { call }) => call('fetch', undefined, 'k') },
+      })
+      const start = { kind: 'start', ref: 's', state, owner: 'pack' } as const
+      const works = launched(b, b.step(start))
+      for (const [what, id] of launched(b, b.event('s', 'GO'))) works.set(what, id)
+      for (const [what, id] of launched(b, b.ask('s', 'SAVE', 'me'))) works.set(what, id)
+      equal([...works.keys()].sort(), ['answer SAVE', 'call fetch[k]', 'load user', 'run', 'write'], 'each is named')
+      for (const id of works.values()) equal(kernel.owed(b.config, id)?.ending, false, 'nothing was told to end')
+      for (const id of works.values()) unmoved(b, () => giveUp(b, id), 'what was not dropped is not given up on')
+
+      equal(over(b.step({ kind: 'stop', ref: 's', request: 1 })), [], 'the stop waits')
+      equal(over(b.step({ kind: 'drain', owner: 'pack', request: 2 })), [], 'and so does the drain')
+      const save = works.get('answer SAVE') as number
+      equal(
+        kernel.owed(b.config, save),
+        { ref: 's', owner: 'pack', what: `answer SAVE (work ${save})`, ending: true },
+        'it is owed',
+      )
+      const first = giveUp(b, save)
+      equal(messages(first), [`s: gave up on its answer SAVE (work ${save}) of owner pack: ${WHY}`], 'it is a defect')
+      equal([only(first, 'defect').ref, logOf(first)], ['s', undefined], 'of its state, and no handler runs')
+      equal(kernel.owed(b.config, save), undefined, 'nothing is owed for it')
+      unmoved(b, () => giveUp(b, save), 'it is given up on once')
+      unmoved(b, () => b.settle(save), 'and what comes back from it is not taken')
+
+      const running = [`s's answer SAVE (work ${save}), still running`]
+      for (const what of ['call fetch[k]', 'load user', 'run']) {
+        const id = works.get(what) as number
+        equal(over(giveUp(b, id)), [], 'the rest is waited for')
+        running.push(`s's ${what} (work ${id}), still running`)
+      }
+      equal(
+        over(b.settle(works.get('write') as number)),
+        [
+          [1, ["s's write", "s's answer SAVE", ...running]],
+          [2, running],
+        ],
+        'both end with the last of it, which settled and is not said to be running',
+      )
+      ok(kernel.idle(b.config), 'nothing is in flight')
+      b.step(start)
+      ok(b.read('s') !== undefined, 'and the owner may start again')
+    },
+  },
+
+  // holds: held.abandonment-visible
+  {
+    name: 'a hold that is given up on in any phase is listed once by whatever waited for it, and was not given back',
+    run: (kernel) => {
+      const state = define({
+        data: { a: 1 },
+        holds: { a: follows('a', { update: nothing }) },
+        on: SET,
+      })
+      for (const phase of ['acquiring', 'updating', 'releasing']) {
+        const b = bench(kernel)
+        const hold = only(b.step({ kind: 'start', ref: 's', state, owner: 'pack' }), 'acquire').hold
+        let operation: number | undefined
+        if (phase !== 'acquiring') acquired(b, hold)
+        if (phase === 'updating') operation = only(b.event('s', set('a', 2)), 'update').operation
+        equal(kernel.owed(b.config, hold)?.ending, false, `${phase}: it was not told to end`)
+        unmoved(b, () => giveUp(b, hold, operation), `${phase}: what was not told to end is not given up on`)
+        b.step({ kind: 'stop', ref: 's', request: 1 })
+        b.step({ kind: 'drain', owner: 'pack', request: 2 })
+        unmoved(b, () => giveUp(b, hold, 99), `${phase}: nor is an update that is not the one under way`)
+        if (phase === 'updating') unmoved(b, () => giveUp(b, hold), 'an update is given up on by its own number')
+        const what = `hold a (generation ${hold})`
+        equal(kernel.owed(b.config, hold), { ref: 's', owner: 'pack', what, ending: true }, 'it is owed')
+        const given = giveUp(b, hold, operation)
+        equal(messages(given), [`s: gave up on ${phase} ${what} of owner pack: ${WHY}`], `${phase}: it is a defect`)
+        equal(releases(given), [], `${phase}: nothing is asked to give it back`)
+        const list = [`s's ${what}, not confirmed given back`]
+        equal(
+          over(given),
+          [
+            [1, list],
+            [2, list],
+          ],
+          `${phase}: both waits end`,
+        )
+        ok(kernel.idle(b.config), 'nothing is in flight')
+        equal(kernel.owed(b.config, hold), undefined, `${phase}: nothing is owed for it`)
+        const late = [
+          { kind: 'acquired', hold, outcome: OK },
+          { kind: 'released', hold, outcome: OK },
+          { kind: 'updated', hold, operation: operation ?? 99, outcome: OK },
+          { kind: 'abandoned', id: hold, why: WHY },
+        ] as const
+        for (const input of late) unmoved(b, () => b.step(input), `${phase}: a late ${input.kind} is not taken`)
+      }
+    },
+  },
+
+  // holds: held.abandonment-visible
+  {
+    name: 'an update that is given up on as its state is left lets what follows it on the exit go, in order',
+    run: (kernel) => {
+      const names = ['a', 'b', 'c', 'd', 'e'] as const
+      const enter = () => {
+        const b = bench(kernel)
+        const started = b.start(
+          's',
+          define({
+            data: { a: 1, b: 1, c: 1, d: 1, e: 1 },
+            holds: {
+              a: follows('a', { update: nothing }),
+              b: follows('b', { update: nothing }),
+              c: follows('c', { update: nothing }),
+              d: follows('d', { update: nothing }),
+              e: { ...thing, private: true },
+            },
+            on: SET,
+          }),
+        )
+        const holds = of(started, 'acquire').map(({ hold }) => hold)
+        for (const hold of holds) acquired(b, hold)
+        const at = (name: (typeof names)[number]) => holds[names.indexOf(name)] as number
+        const update = (name: (typeof names)[number]) => only(b.event('s', set(name, 2)), 'update').operation
+        return { b, at, update }
+      }
+      // The first and the third are being changed
+      const { b, at, update } = enter()
+      const [one, three] = [update('a'), update('c')]
+      equal(releases(b.step({ kind: 'stop', request: 1 })), [], 'all wait for the first')
+      equal(releases(giveUp(b, at('a'), one)), [at('b')], 'the next goes, and what follows it waits for the third')
+      equal(releases(giveUp(b, at('c'), three)), [at('d'), at('e')], 'which lets go of the rest')
+      const [left, ...others] = [at('e'), at('d'), at('b')]
+      for (const hold of others) equal(over(b.step({ kind: 'released', hold, outcome: OK })), [], 'one is left')
+      equal(
+        over(b.step({ kind: 'released', hold: left as number, outcome: OK })),
+        [[1, ['a', 'c'].map((name) => `s's hold ${name} (generation ${at(name as 'a')}), not confirmed given back`)]],
+        'the two that were given up on are listed, and the rest were given back',
+      )
+
+      // One in the middle is given up on first: what follows it still waits for what it waited for
+      const other = enter()
+      const [first, middle] = [other.update('a'), other.update('c')]
+      other.b.step({ kind: 'stop', request: 1 })
+      equal(releases(giveUp(other.b, other.at('c'), middle)), [], 'nothing goes ahead of the first')
+      equal(
+        releases(other.b.step({ kind: 'updated', hold: other.at('a'), operation: first, outcome: OK })),
+        [other.at('a'), other.at('b'), other.at('d'), other.at('e')],
+        'and then all go in order, without it',
+      )
+      // One between two that are given up on in turn, and what waited for it then waits for the one before it
+      const four = bench(kernel)
+      const each = follows('a', { update: nothing })
+      const chain = define({ data: { a: 1 }, holds: { w: each, x: each, y: each, z: thing }, on: SET })
+      const [w0, w1, w2, w3] = of(four.start('s', chain), 'acquire').map((one) => one.hold) as [
+        number,
+        number,
+        number,
+        number,
+      ]
+      for (const id of [w0, w1, w2, w3]) acquired(four, id)
+      const [o1, o2, o3] = of(four.event('s', set('a', 2)), 'update').map((one) => one.operation)
+      four.step({ kind: 'stop', request: 1 })
+      equal(releases(giveUp(four, w1, o2)), [], 'one in the middle lets nothing go')
+      equal(releases(giveUp(four, w2, o3)), [], 'nor does the one behind it, which waits for the one ahead of it now')
+      equal(releases(giveUp(four, w0, o1)), [w3], 'and the first lets go what was behind them all')
+
+      // The last of an exit has nothing behind it, whichever is given up on first
+      for (const reversed of [false, true]) {
+        const last = bench(kernel)
+        const hold = follows('a', { update: nothing })
+        const state = define({ data: { a: 1 }, holds: { x: hold, y: thing, z: hold }, on: SET })
+        const [x, y, z] = of(last.start('s', state), 'acquire').map((one) => one.hold) as [number, number, number]
+        for (const id of [x, y, z]) acquired(last, id)
+        const [early, final] = of(last.event('s', set('a', 2)), 'update').map((one) => one.operation)
+        last.step({ kind: 'stop', request: 1 })
+        if (reversed) equal(releases(giveUp(last, z, final)), [], 'it lets nothing go ahead of the first')
+        equal(releases(giveUp(last, x, early)), [y], 'and the one between them goes with the first')
+        if (!reversed) equal(releases(giveUp(last, z, final)), [], 'it has nothing to let go')
+        equal(over(last.step({ kind: 'released', hold: y, outcome: OK })).length, 1, 'and that is all of it')
+      }
+    },
+  },
+
+  // holds: held.confirmed-handoff
+  // holds: held.abandonment-visible
+  {
+    name: 'nothing is acquired in place of a hold that was given up on, and its state is told where it wanted one',
+    run: (kernel) => {
+      const failures: unknown[] = []
+      const watched = (more: Partial<Hold>) =>
+        define({
+          data: { a: 1 },
+          holds: {
+            a: follows('a', {
+              args: ({ a }) => (a === 'none' ? new Map() : a),
+              failed: (failure) => {
+                failures.push([failure.message, (failure.error as { code?: unknown }).code])
+              },
+              ...more,
+            }),
+          },
+          on: SET,
+        })
+      const phases = {
+        // Superseded with no update, it is told to stop and another waits for it
+        acquire: (b: Bench) => {
+          const { hold } = only(b.start('s', watched({})), 'acquire')
+          only(b.event('s', set('a', 2)), 'abort')
+          return [hold] as const
+        },
+        release: (b: Bench) => {
+          const { hold } = only(b.start('s', watched({})), 'acquire')
+          acquired(b, hold)
+          equal(releases(b.event('s', set('a', 2))), [hold], 'it is given back for another')
+          return [hold] as const
+        },
+        update: (b: Bench) => {
+          const { hold } = only(b.start('s', watched({ update: nothing })), 'acquire')
+          acquired(b, hold)
+          const { operation } = only(b.event('s', set('a', 2)), 'update')
+          unmoved(b, () => giveUp(b, hold, operation), 'the update its state wants is not given up on')
+          b.event('s', set('a', 3))
+          return [hold, operation] as const
+        },
+      }
+      for (const [phase, reach] of Object.entries(phases)) {
+        const b = bench(kernel)
+        const [hold, operation] = reach(b)
+        failures.length = 0
+        const given = giveUp(b, hold, operation)
+        const { failure, status } = only(given, 'availability')
+        equal([status, failure?.phase, failure?.cause.message], ['failed', phase, WHY], `${phase}: it is not there`)
+        equal(
+          failures,
+          [[WHY, 'HOLD_RELEASE_UNCONFIRMED']],
+          `${phase}: its state is told once, as of any uncertain one`,
+        )
+        equal(messages(given).length, 1, `${phase}: and it is one defect`)
+        equal([of(given, 'acquire'), releases(given)], [[], []], `${phase}: nothing takes its place`)
+        ok(kernel.idle(b.config), `${phase}: nothing is in flight`)
+        const again = b.event('s', set('a', 9))
+        equal([of(again, 'acquire'), of(again, 'update')], [[], []], `${phase}: nor does a later selection`)
+        equal(only(again, 'availability').failure?.phase, phase, `${phase}: which cannot be served either`)
+        equal(
+          over(b.step({ kind: 'stop', request: 1 })),
+          [[1, [`s's hold a (generation ${hold}), not confirmed given back`]]],
+          `${phase}: a later stop says so, though nothing is owed for it`,
+        )
+        equal(over(b.step({ kind: 'stop', request: 2 })), [[2, []]], `${phase}: and one after that has nothing to say`)
+        b.start('s', watched({}))
+        ok(kernel.read(b.config, 's') !== undefined, `${phase}: another run of the state has a slot of its own`)
+      }
+
+      // Kept while it is acquired, to be changed once it is there: nobody told it to end
+      const b = bench(kernel)
+      const { hold } = only(b.start('s', watched({ update: nothing })), 'acquire')
+      equal(of(b.event('s', set('a', 2)), 'abort'), [], 'it is not told to end')
+      unmoved(b, () => giveUp(b, hold), 'so it is not given up on')
+      equal(kernel.owed(b.config, hold)?.ending, false, 'and is not said to be ending')
+
+      // Its state wants nothing there by now, since what it selects is no value, so it is told nothing more
+      for (const reach of [phases.acquire, phases.release]) {
+        const d = bench(kernel)
+        const [gone] = reach(d)
+        d.event('s', set('a', 'none'))
+        failures.length = 0
+        const given = giveUp(d, gone)
+        equal([failures, messages(given).length], [[], 1], 'a state that wants none is not told it cannot have it')
+      }
+
+      // With nobody declared to be told, it is the one defect
+      const c = bench(kernel)
+      const silent = define({ data: { a: 1 }, holds: { a: follows('a') }, on: SET })
+      const other = only(c.start('s', silent), 'acquire').hold
+      c.event('s', set('a', 2))
+      equal(messages(giveUp(c, other)).length, 1, 'one defect says it')
+    },
+  },
+
+  // holds: held.abandonment-visible
+  {
+    name: 'a release that failed or could not be confirmed is listed once by whatever waited for it',
+    run: (kernel) => {
+      const failure = { kind: 'failed', message: 'no' } as const
+      const unsure = { ...failure, error: { code: 'HOLD_RELEASE_UNCONFIRMED' } } as const
+      const state = define({ data: { a: 1 }, holds: { a: follows('a', { update: nothing }) }, on: SET })
+      const line = (hold: number) => [`s's hold a (generation ${hold}), not confirmed given back`]
+      for (const [how, input] of Object.entries({
+        failed: { outcome: { ok: false, failure } },
+        unconfirmed: { outcome: OK, unconfirmed: true },
+      } as const)) {
+        const b = bench(kernel)
+        const { hold } = only(b.start('s', state), 'acquire')
+        acquired(b, hold)
+        b.step({ kind: 'stop', request: 1 })
+        equal(over(b.step({ kind: 'released', hold, ...input })), [[1, line(hold)]], `a release that ${how}`)
+      }
+
+      // An acquire that failed cleanly left nothing. One that says it could not clean up did
+      for (const [outcome, listed] of [
+        [failure, false],
+        [unsure, true],
+      ] as const) {
+        const b = bench(kernel)
+        const { hold } = only(b.start('s', state), 'acquire')
+        b.step({ kind: 'stop', request: 1 })
+        equal(
+          over(b.step({ kind: 'acquired', hold, outcome: { ok: false, failure: outcome } })),
+          [[1, listed ? line(hold) : []]],
+          'an acquire that failed',
+        )
+      }
+
+      // An update that could not clean up, and then the release that follows it fails too: one hold, one line
+      const b = bench(kernel)
+      const { hold } = only(b.start('s', state), 'acquire')
+      acquired(b, hold)
+      const { operation } = only(b.event('s', set('a', 2)), 'update')
+      b.step({ kind: 'stop', request: 1 })
+      equal(
+        over(b.step({ kind: 'updated', hold, operation, outcome: { ok: false, failure: unsure } })),
+        [],
+        'one waits',
+      )
+      equal(over(b.step({ kind: 'released', hold, outcome: { ok: false, failure } })), [[1, line(hold)]], 'it is one')
+
+      // Before the stop, and still being given back as it is taken
+      const c = bench(kernel)
+      const early = only(c.start('s', state), 'acquire').hold
+      acquired(c, early)
+      const change = only(c.event('s', set('a', 2)), 'update').operation
+      equal(
+        releases(c.step({ kind: 'updated', hold: early, operation: change, outcome: { ok: false, failure: unsure } })),
+        [early],
+        'it is given back',
+      )
+      c.step({ kind: 'stop', request: 1 })
+      equal(over(c.step({ kind: 'released', hold: early, outcome: OK })), [[1, line(early)]], 'the doubt stays')
+
+      // One whose acquire nobody confirmed was given back, and that is all a later stop needs to know
+      const d = bench(kernel)
+      const doubted = only(d.start('s', state), 'acquire').hold
+      equal(releases(d.step({ kind: 'acquired', hold: doubted, outcome: OK, retire: true })), [doubted], 'it goes back')
+      d.step({ kind: 'released', hold: doubted, outcome: OK })
+      equal(over(d.step({ kind: 'stop', request: 1 })), [[1, []]], 'it was given back, so nothing is in doubt')
+    },
+  },
+
+  // holds: held.teardown-budget
+  {
+    name: 'a kernel says which stop and which drain waits for what is owed, and nothing once it is over',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const state = define({ run: { work: nothing }, holds: { h: thing } })
+      const begin = (ref: string, owner: string) => {
+        const started = b.step({ kind: 'start', ref, state, owner })
+        const { hold } = only(started, 'acquire')
+        acquired(b, hold)
+        return [only(started, 'launch').work, hold] as const
+      }
+      const covered = (request: number, ids: readonly number[]) => ids.map((id) => kernel.covers(b.config, request, id))
+      const old = begin('s', 'one')
+      equal(covered(1, old), [false, false], 'nobody waits yet')
+      b.step({ kind: 'stop', ref: 's', request: 1 })
+      const next = begin('s', 'two')
+      const child = only(
+        b.step({
+          kind: 'start',
+          ref: 'p',
+          owner: 'two',
+          state: define({ starts: { kid: { state: { run: { work: nothing } } } } }),
+        }),
+        'launch',
+      ).work
+      b.step({ kind: 'stop', ref: 's', request: 2 })
+      b.step({ kind: 'drain', owner: 'two', request: 3 })
+      b.step({ kind: 'stop', request: 4 })
+      const all = [...old, ...next, child]
+      equal(covered(1, all), [true, true, false, false, false], 'a stop waits for the run it stopped')
+      equal(covered(2, all), [false, false, true, true, false], 'and one of the next run for that')
+      equal(covered(3, all), [false, false, true, true, true], 'a drain for all of its owner, what it started included')
+      equal(covered(4, all), [true, true, true, true, true], 'a stop of everything for all of it')
+      equal([covered(5, all), kernel.covers(b.config, 4, 999)], [all.map(() => false), false], 'and nobody else')
+      b.settle(old[0])
+      equal(covered(1, all), [false, true, false, false, false], 'what has settled is waited for no more')
+      b.step({ kind: 'released', hold: old[1], outcome: OK })
+      equal(
+        [covered(1, all), kernel.owed(b.config, old[1])],
+        [all.map(() => false), undefined],
+        'nor what was released',
+      )
+    },
+  },
+]

@@ -1,6 +1,7 @@
 // The conformance suite: the contract as cases. Each takes a kernel and throws where it does not do what the
 // contract says; `// holds:` above a case names the claim it is evidence for. The reference is run against it first,
 // and every kernel after.
+import { abandoned } from './abandoned.ts'
 import { asks } from './asks.ts'
 import type { Case } from './bench.ts'
 import { borrow } from './borrow.ts'
@@ -53,6 +54,7 @@ export const cases: readonly Case[] = [
   ...edges,
   ...reconcile,
   ...drain,
+  ...abandoned,
   ...exits,
   ...forwarding,
   ...kept,
