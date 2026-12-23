@@ -3,7 +3,7 @@
 // the host or a configuration, so a promise that never settles keeps neither.
 import type { revocableReport } from '../contract/ports.ts'
 import type { Aborts, Instance, Loan } from './borrow.ts'
-import { detachReason, safeReason } from './reasons.ts'
+import { safeReason } from './reasons.ts'
 import { Invocation } from './resource-context.ts'
 import { type Late, resourceCall, type ResourceCall, type ResourceKind, type Simulation } from './resource.ts'
 import type { Timed } from './teardown.ts'
@@ -147,7 +147,6 @@ export const giveUpOnLoan = (loan: Loan): boolean => {
   if (loan.overdue) return false
   loan.overdue = true
   loan.over = () => returned(loan)
-  detachReason(loan.signal)
   loan.user.cut?.()
   return true
 }

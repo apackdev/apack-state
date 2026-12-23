@@ -4,12 +4,12 @@
 import type { Outcome, Work, WorkScope } from '../contract/index.ts'
 import { outsideHandler } from '../contract/change.ts'
 import { entryPoints } from '../contract/ports.ts'
-import { type HoldFailure, workEntry, type WorkReturn } from '../contract/work.ts'
+import { workEntry, type WorkReturn } from '../contract/work.ts'
 import { type Borrower, refuseUse } from './borrow.ts'
 import { landingOf } from './handover.ts'
 import type { Tell } from './holding.ts'
 import type { Landed } from './index.ts'
-import { detachError, detachReason, safeReason } from './reasons.ts'
+import { detachError, safeReason } from './reasons.ts'
 import type { Timed } from './teardown.ts'
 
 // A port sees only the job's public return. The built-in scheduler can also use a door's observation. Raw work has none.
@@ -56,14 +56,33 @@ const scopeOf = (signal: WorkScope['signal'], now: () => Reach): WorkScope =>
     ask: (...given: Parameters<WorkScope['ask']>) => now().ask(...given),
   })
 
-const calling = (fn: Work, input: unknown, signal: WorkScope['signal'], now: () => Reach, holdFailure: HoldFailure) =>
+const calling = (fn: Work, input: unknown, signal: WorkScope['signal'], now: () => Reach) =>
   outsideHandler((): JobResult => {
     const scope = scopeOf(signal, now)
     const invoke = workEntry(fn)
-    return invoke ? invoke(input, scope, holdFailure) : { kind: 'unchecked', value: fn(input, scope) }
+    return invoke
+      ? invoke(input, scope, (report) => now().holdFailure(report))
+      : { kind: 'unchecked', value: fn(input, scope) }
   })
 
-type Failure = { readonly report: () => void; readonly error: unknown }
+/** Has what reports a cleanup's failure say `heard` of the error it reports, as well as whoever is told of it. */
+const reporting = (reach: Reach, heard: (error: unknown) => void): Reach => {
+  let reports = false
+  return {
+    ...reach,
+    defect: (error) => {
+      if (reports) heard(error)
+      reports = false
+      reach.defect(error)
+    },
+    holdFailure: (report) =>
+      reach.holdFailure(() => {
+        reports = true
+        report()
+        reports = false
+      }),
+  }
+}
 
 export const jobOf = (
   { work, ref, input, fn }: { readonly work: number; readonly ref: string; readonly input: unknown; readonly fn: Work },
@@ -71,27 +90,23 @@ export const jobOf = (
   signal: WorkScope['signal'],
   reach: Reach,
 ): Job => {
-  let far = reach
+  /** What a cleanup of its own failed with, once that was reported. Its outcome fails with it too, unless it did itself. */
+  let said: { readonly error: unknown } | undefined
+  const heard = (error: unknown): void => {
+    said = { error }
+    // Work that is still there keeps it
+    detachError(error)
+  }
+  let far = reporting(reach, heard)
   let begun = false
   let over = false
-  /** The cleanup of its own that failed. Its outcome fails with it too, unless the work itself did. */
-  let failure: Failure | undefined
-  let call: (() => JobResult) | undefined = calling(
-    fn,
-    input,
-    signal,
-    () => far,
-    (report, error) => {
-      failure = { report, error }
-      far.holdFailure(report)
-    },
-  )
+  let call: (() => JobResult) | undefined = calling(fn, input, signal, () => far)
 
   const cut = (what = ''): void => {
-    far = afterwards(ref, what, far.ended(), far.tell, () => failure)
-    detachReason(signal)
-    // Work that is still there keeps it too
-    detachError(failure?.error)
+    far = reporting(
+      afterwards(ref, what, far.ended(), far.tell, (error) => said !== undefined && Object.is(said.error, error)),
+      heard,
+    )
   }
   const landed = (how: Landed): void => {
     if (over) return
@@ -108,10 +123,9 @@ export const jobOf = (
     const invoke = call
     call = undefined
     if (over || !invoke) return NOTHING
-    if (!far.may()) {
-      skip()
-      return NOTHING
-    }
+    if (!far.may()) skip()
+    // Asking can read a clock, and that can call in and land it too
+    if (over) return NOTHING
     begun = true
     return invoke()
   }
@@ -134,7 +148,7 @@ const afterwards = (
   what: string,
   ended: Outcome,
   tell: Tell,
-  failed: () => Failure | undefined,
+  said: (error: unknown) => boolean,
 ): Reach => ({
   ended: () => ended,
   tell,
@@ -148,10 +162,8 @@ const afterwards = (
   landed: (packet) => {
     // A scheduler can say anything of it, and nothing is run to hear it
     const how = landingOf({ parent: packet })
-    if (how.ok) return
-    const failure = failed()
-    // Reported before it was given up on, or since, that is all there is to say of it
-    if (failure && Object.is(failure.error, how.error)) failure.report()
-    else tell(`${what} was given up on, and failed later: ${safeReason(how.error)}`, how.error, ref)
+    // A cleanup's failure is its outcome too, and was reported as it was given up on or since
+    if (how.ok || said(how.error)) return
+    tell(`${what} was given up on, and failed later: ${safeReason(how.error)}`, how.error, ref)
   },
 })

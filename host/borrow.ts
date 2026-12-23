@@ -210,7 +210,9 @@ export const lending = <I extends Instance>(lender: Lender<I>) => {
     // What is no name is not printed, since printing it could call out
     const called = typeof name === 'string' ? name : `a ${typeof name}`
     if (typeof callback !== 'function') {
-      reject(new TypeError(`borrowing ${called} takes a function to call with it`))
+      const error = new TypeError(`borrowing ${called} takes a function to call with it`)
+      detachError(error)
+      reject(error)
       return given
     }
     if (by.ended) return refuseUse(name)

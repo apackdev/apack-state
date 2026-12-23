@@ -12,10 +12,6 @@ export const detachError = (error: unknown): void => {
   }
 }
 
-/** As `detachError`, of why a signal was aborted. */
-export const detachReason = (signal: object | undefined): void =>
-  detachError((signal as { readonly reason?: unknown } | undefined)?.reason)
-
 export const safeText = (value: unknown): string => {
   try {
     return String(value)
