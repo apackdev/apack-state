@@ -129,10 +129,10 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   `child` was still used. With both in one state, the second was released before the first. A borrow held back its own
   release and none that its exit gives back after it.
 
-- Return from a callback a thenable whose resolver a handler calls, with an object whose `then` raises an event. A native
-  promise read that `then` on the handler's stack, and the event it raised was committed. What work returns had always
-  been followed outside any handler, and what a callback returns now is by the same code. A thenable that settles with
-  itself was followed for ever, and is now refused as a cycle.
+- Return from a callback a thenable whose resolver a handler calls, with an object whose `then` raises an event. A
+  native promise read that `then` on the handler's stack, and the event it raised was committed. What work returns
+  had always been followed outside any handler, and what a callback returns now is by the same code. A thenable that
+  settles with itself was followed for ever, and is now refused as a cycle.
 - Throw from `args` an error whose message is another each time it is read. The defect and the reason a borrow was
   refused each read it, so the two differed, for a write and a run too. It is read once, and both say that. The error is
   handed on as it was thrown.
