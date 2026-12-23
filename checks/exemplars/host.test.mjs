@@ -113,13 +113,13 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     h.send('s', { type: 'BACK' })
     await h.turn()
     assert.deepEqual(at, [])
-    h.advance(29)
+    h.advance(9)
+    assert.deepEqual(at, [])
+    // More than one comes due in one move, and one is set by another as it expires
+    h.advance(21)
     assert.deepEqual(at, [
       ['early', 10],
       ['next', 20],
-    ])
-    h.advance(1)
-    assert.deepEqual(at.slice(2), [
       ['late', 30],
       ['same', 30],
     ])
@@ -144,6 +144,38 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     assert.deepEqual([ended.toString.ok, ended.toString.failure.kind], [false, 'unavailable'])
     assert.equal(h.defects().length, 1)
     assert.match(h.defects()[0], /broken/)
+  })
+
+  test(`${name}: whatever went wrong is reported, by the kernel, by the host and by what the host calls`, async () => {
+    const unreadable = Object.defineProperty(new Error(), 'message', {
+      get() {
+        throw new Error('cannot be read')
+      },
+    })
+    const peer = () => {
+      throw unreadable
+    }
+    const h = host(kernel, { peer }, () => {
+      throw new Error('no such view')
+    })
+    const on = {
+      THROW: () => {
+        throw new Error('in a handler')
+      },
+    }
+    const run = {
+      work: async (_input, { ask, defect }) => {
+        defect(new Error('beside its outcome'))
+        await ask({ peer: 'peer' }, 'GET', {})
+      },
+    }
+    h.start('s', define({ on, run, follows: { rows: { feature: 'f', view: 'v', updated: () => {} } } }))
+    h.send('s', { type: 'THROW' })
+    await h.settled()
+    const said = h.defects()
+    for (const what of ['in a handler', 'beside its outcome', 'no such view', 'an unreadable error'])
+      assert.equal(said.filter((one) => one.includes(what)).length, 1, `${what}: ${said.join(' | ')}`)
+    assert.equal(said.length, 4)
   })
 
   test(`${name}: a view that has its rows as it is followed is given up by what they change, and heard no more`, async () => {

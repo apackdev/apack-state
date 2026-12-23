@@ -23,7 +23,7 @@ const unreadable = () =>
 
 /**
  * Opens A and then selects B, and says what happened to each. `a` is what differs for A: `subscribing` and
- * `unsubscribing` are waited for, `starting`, `stopping` and `closing` are done in place of what does nothing wrong,
+ * `unsubscribing` are waited for, as `staging` is, `starting`, `stopping` and `closing` are done in place of what does nothing wrong,
  * and `making` is done before a watcher is made.
  */
 const running = async (t, kernel, a = {}) => {
@@ -38,8 +38,8 @@ const running = async (t, kernel, a = {}) => {
       log.push(`open ${directory}`)
       return {
         noteChanged: () => log.push(`note ${directory}`),
-        stageFiles: async () => {},
-        readStatus: async () => ({ 'a.ts': false }),
+        stageFiles: async () => await a.staging,
+        readStatus: async () => (log.push(`read ${directory}`), { 'a.ts': false, ...a.files }),
         close: async () => {
           log.push(`close ${directory}`)
           if (directory === 'A') await a.closing?.()
@@ -54,6 +54,7 @@ const running = async (t, kernel, a = {}) => {
       return {
         unsubscribe: async () => {
           log.push(`unsubscribe ${directory}`)
+          if (directory === 'A') void a.ending?.()
           if (directory === 'A') await a.unsubscribing
           log.push(`unsubscribed ${directory}`)
         },
@@ -96,10 +97,15 @@ const running = async (t, kernel, a = {}) => {
       void sys.send(at.git, { type: 'SELECT', directory })
       await turns()
     },
+    stage: (...paths) => {
+      const { selection } = sys.read(at.panel).data
+      void sys.send(at.panel, { type: 'STAGE', selection, paths })
+    },
     settled: () => sys.settled(),
     shown: () => sys.read(at.panel).data,
     failure: () => sys.read(at.git).data.failure,
     check: () => sys.ask(at.git, 'CHECK').outcome,
+    ask: (ref, what, args) => sys.ask(at[ref], what, args).outcome,
   }
   await app.select('A')
   return app
@@ -112,9 +118,10 @@ const among = (log, ...of) => log.filter((said) => of.includes(said))
 
 for (const [name, kernel] of Object.entries({ reference, core })) {
   test(`${name}: a watch that lands after its watcher gave up is ended before the repository is closed`, async (t) => {
-    const landing = Promise.withResolvers()
+    const [landing, ending] = [Promise.withResolvers(), Promise.withResolvers()]
     const app = await running(t, kernel, {
       subscribing: landing.promise,
+      unsubscribing: ending.promise,
       // It stops waiting, as one with a limit of its own does, and never learns of the subscription
       starting: (watch) => {
         // Both may end it: it ends what it is late to hear of, as the session does
@@ -128,6 +135,9 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     await app.select('B')
     assert.deepEqual(among(app.log, 'close A', 'open B'), [])
     landing.resolve()
+    await turns()
+    assert.deepEqual(among(app.log, 'unsubscribe A', 'close A', 'open B'), ['unsubscribe A'], 'its end is waited for')
+    ending.resolve()
     await app.settled()
     const order = ['subscribed A', 'unsubscribe A', 'unsubscribed A', 'close A', 'open B']
     assert.deepEqual(among(app.log, ...order), order)
@@ -266,11 +276,75 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     assert.deepEqual(looked, [{ ignore: ['dist'] }])
     await app.select('B')
     assert.deepEqual(among(app.log, 'close A', 'open B'), [], 'and is waited for as the rest is')
+    // A loop of the watcher's own goes on past its stop
+    void subscription.check({ ignore: [] })
+    await assert.rejects(subscription.check({ ignore: [] }), /being closed/)
+    assert.equal(looked.length, 1, 'but none is begun by then')
     looking.resolve()
     await app.settled()
     assert.deepEqual(among(app.log, 'close A', 'open B'), ['close A', 'open B'])
+    const throws = await running(t, kernel, {
+      looking: fails('not now'),
+      starting: async (watch) => (subscription = await watch()),
+    })
+    await assert.rejects(subscription.check({ ignore: [] }), /not now/)
+    await throws.select('B')
+    await throws.settled()
+    assert.equal(throws.failure(), null, 'one that fails is its watcher to hear of')
     // A watcher closes one that cannot be, and opens it again
     await running(t, kernel, { starting: async (watch) => (subscription = await watch()) })
     assert.ok(!('check' in subscription))
+  })
+
+  test(`${name}: one that says something as it ends is ended once`, async (t) => {
+    let again
+    const app = await running(t, kernel, {
+      starting: async (watch) => {
+        const subscription = await watch()
+        again = () => subscription.unsubscribe()
+      },
+      stopping: () => again(),
+      ending: () => again(),
+    })
+    await app.select('B')
+    await app.settled()
+    assert.deepEqual(among(app.log, 'unsubscribe A', 'close A', 'open B'), ['unsubscribe A', 'close A', 'open B'])
+  })
+
+  test(`${name}: what is read while a click is under way takes back no mark, and is read again however that ends`, async (t) => {
+    for (const failing of [false, true]) {
+      const staging = Promise.withResolvers()
+      const files = { 'a.ts': false }
+      const app = await running(t, kernel, { files, staging: staging.promise })
+      app.stage('a.ts')
+      await turns()
+      app.git.changed(['a.ts'])
+      await turns()
+      const reads = () => among(app.log, 'read A').length
+      assert.equal(reads(), 2)
+      assert.deepEqual(app.shown().files, { 'a.ts': true })
+      if (failing) staging.reject(new Error('locked'))
+      else {
+        files['a.ts'] = true
+        staging.resolve()
+      }
+      await app.settled()
+      assert.ok(reads() > 2)
+      assert.deepEqual([app.shown().files, app.shown().error], [{ 'a.ts': !failing }, failing ? 'locked' : null])
+    }
+  })
+
+  test(`${name}: what another than the panel stages is read by its owner, and shown`, async (t) => {
+    for (const failing of [false, true]) {
+      const files = { 'a.ts': false }
+      const staging = failing ? Promise.reject(new Error('locked')) : undefined
+      staging?.catch(() => {})
+      const app = await running(t, kernel, { files, staging })
+      files['a.ts'] = true
+      const ended = await app.ask('code', 'STAGE', { selection: 1, paths: ['a.ts'] })
+      assert.equal(ended.ok, !failing)
+      await app.settled()
+      assert.deepEqual(app.shown().files, { 'a.ts': true }, 'one that failed may have staged some')
+    }
   })
 }

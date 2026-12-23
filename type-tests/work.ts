@@ -1,6 +1,6 @@
 // What work is given and what it reports, each refusal under the `@ts-expect-error` that fails the build if it
 // compiles. Nothing here runs.
-import { state, type Work } from '../door/index.ts'
+import { state, type Outcome, type Work } from '../door/index.ts'
 
 type Ids = { data: { id: string; ids: string[]; bytes: number } }
 const ids = state<Ids>()
@@ -338,3 +338,8 @@ export const nested = ids({
       },
     }),
 })
+
+// An outcome a program makes or passes on is of what it holds, for a program written for any
+export const gave = <T>(value: T): Outcome<T> => ({ ok: true, value })
+export const mapped = <T, U>(outcome: Outcome<T>, by: (value: T) => U): Outcome<U> =>
+  outcome.ok ? { ok: true, value: by(outcome.value) } : outcome

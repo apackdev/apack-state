@@ -1042,10 +1042,13 @@ export const prepared: {
   <In, N>(input: In & Settled<In>, next: N): PreparedWith<In, N>
 } = (input: unknown, next?: unknown) => preparedPlain(input as never, next as never) as never
 
-/** What work gave, or how it failed. A promise is followed, so what it gave is never one. */
+/** What work gave, or how it failed. */
 export type Outcome<Out> =
-  | { readonly ok: true; readonly value: Awaited<Out> }
+  | { readonly ok: true; readonly value: Out }
   | { readonly ok: false; readonly failure: WorkFailure }
+
+/** How work written to give `Out` ended. A promise is followed, so what a `done` is handed is never one. */
+type Ended<Out> = Outcome<Awaited<Out>>
 
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
 type Answer<Q extends AskShape> = Settled<Q['answer'] | Read<Q['answer']>>
@@ -1177,7 +1180,7 @@ interface Phases<
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Outcome<NoInfer<Out>>,
+    outcome: Ended<NoInfer<Out>>,
     scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: NoInfer<Handed<In>> },
   ) => Res
 }
@@ -1198,7 +1201,7 @@ interface DirectPhases<
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Outcome<NoInfer<Out>>,
+    outcome: Ended<NoInfer<Out>>,
     scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: ArgsOf<Q> },
   ) => Res
 }
@@ -1420,8 +1423,8 @@ type OwnOptions<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kin
   /** A step for each update the work reports, in the order it reported them and before its `done`. */
   readonly progress?: (this: void, update: Reports<At<R, H>>, scope: Scope<R, H, E, I>) => Next<R, H> | void
 } & (Kind extends 'write'
-  ? { readonly done: (this: void, outcome: Outcome<NoInfer<Out>>, scope: Scope<R, H, E, I>) => Next<R, H> | void }
-  : { readonly done?: (this: void, outcome: Outcome<NoInfer<Out>>, scope: Scope<R, H, E, I>) => Next<R, H> | void })
+  ? { readonly done: (this: void, outcome: Ended<NoInfer<Out>>, scope: Scope<R, H, E, I>) => Next<R, H> | void }
+  : { readonly done?: (this: void, outcome: Ended<NoInfer<Out>>, scope: Scope<R, H, E, I>) => Next<R, H> | void })
 
 type OwnBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind extends 'write' | 'run'> = {
   <Out = unknown>(own: OwnOptions<R, H, E, I, Kind, undefined, Out> & { readonly args?: undefined }): Built<Kind>
@@ -1626,7 +1629,7 @@ interface Load<
   readonly work: Work<In, Out, P, NetOf<R>, Lent<R, H>>
   /** Each surely sets no field the load is asked from. */
   readonly done: Delivering<
-    Outcome<Out>,
+    Ended<Out>,
     Keyed<R, H, E, I, KeyOf<Many>>,
     Done,
     H,
@@ -1894,7 +1897,7 @@ type OwnCall<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind, 
   /** A step for each update the work reports, in the order reported and before its `done`. */
   readonly progress?: (this: void, update: P, scope: CallScope<R, H, E, I, Kind, In>) => Next<R, H> | void
   /** A step once the work has settled, while the state is active. Without it, work that fails is a defect. */
-  readonly done?: (this: void, outcome: Outcome<Out>, scope: CallScope<R, H, E, I, Kind, In>) => Next<R, H> | void
+  readonly done?: (this: void, outcome: Ended<Out>, scope: CallScope<R, H, E, I, Kind, In>) => Next<R, H> | void
 }
 
 /**

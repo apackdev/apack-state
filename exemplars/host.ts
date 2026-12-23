@@ -65,7 +65,14 @@ const handMoved = (): Clock & { readonly advance: (ms: number) => void } => {
   }
 }
 
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+/** What was thrown, in words: an error may fail as it is read, and is reported all the same. */
+const messageOf = (error: unknown): string => {
+  try {
+    return error instanceof Error ? `${error.message}` : String(error)
+  } catch {
+    return 'an unreadable error'
+  }
+}
 
 export const host = (kernel: Kernel, peers: Peers = {}, views?: Views): Host => {
   const outputs: Output[] = []

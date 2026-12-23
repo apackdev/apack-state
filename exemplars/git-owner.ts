@@ -90,8 +90,14 @@ const accounted = (subscribe: Subscribe) => {
     begun.add(settled)
     return doing
   }
+  /** Begins nothing of what is being closed, whoever still asks and whether they look at how it went. */
+  const begin = <T>(job: () => Promise<T>): Promise<T> => {
+    if (!closed) return following(job())
+    const refused = Promise.reject<T>(new Error('its repository is being closed'))
+    refused.catch(() => {})
+    return refused
+  }
   const make = async (...args: Parameters<Subscribe>): Promise<Subscription> => {
-    if (closed) throw new Error('its repository is being closed')
     const made = await subscribe(...args)
     let ended: Promise<void> | undefined
     const end = async (): Promise<void> => {
@@ -103,10 +109,11 @@ const accounted = (subscribe: Subscribe) => {
       }
     }
     const subscription: Subscription = {
-      ...(made.check && { check: (options) => following(made.check!(options)) }),
+      ...(made.check && { check: (options) => begin(async () => await made.check!(options)) }),
       unsubscribe: () => {
         open.delete(subscription)
-        return (ended ??= following(end()))
+        // From a job of its own, so that a subscription that says something as it ends is not ended by that again
+        return (ended ??= following(Promise.resolve().then(end)))
       },
     }
     open.add(subscription)
@@ -115,8 +122,8 @@ const accounted = (subscribe: Subscribe) => {
     return subscription
   }
   return {
-    subscribe: (...args: Parameters<Subscribe>): Promise<Subscription> => following(make(...args)),
-    /** Makes no more. */
+    subscribe: (...args: Parameters<Subscribe>): Promise<Subscription> => begin(() => make(...args)),
+    /** Begins no more. */
     close: (): void => void (closed = true),
     /** Ends what is left, settles once every one has ended, and throws where any did not. */
     joined: async (): Promise<void> => {
@@ -136,17 +143,15 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
   const repository = await git.repository(directory)
   const watches = accounted(git.subscribe)
   let watcher: GitWatcher | undefined
+  let watching = true
   let stopped: Promise<void> | undefined
 
   /** Stops the watcher once, and says to whoever asks how that went. */
   const stop = (): Promise<void> => {
     if (stopped) return stopped
+    watching = false
     watches.close()
-    stopped = inTurn(
-      () => watcher?.setChangeCallback(() => {}),
-      () => watcher?.stopWatching(),
-      watches.joined,
-    )
+    stopped = inTurn(() => watcher?.stopWatching(), watches.joined)
     // It is joined as the repository is closed, and is no error of the program meanwhile
     stopped.catch(() => {})
     return stopped
@@ -158,6 +163,8 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
     if (signal.aborted) throw new Error('another was selected')
     watcher = git.watcher(directory, repository, watches.subscribe)
     watcher.setChangeCallback((paths) => {
+      // It may say so still, while it stops and after
+      if (!watching) return
       // Noted before anyone is told, so whoever reads next reads what changed
       repository.noteChanged(paths)
       report({ type: 'CHANGED', selection: id })
@@ -184,7 +191,7 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
     readStatus: (): Promise<Files> => repository.readStatus(),
     /** Looks for what no event told of, and says whether anything watches to look. */
     check: async (): Promise<boolean> => {
-      if (stopped) return false
+      if (!watching) return false
       await watcher?.check()
       return true
     },
