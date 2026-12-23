@@ -191,6 +191,7 @@ const running = async (t, start, real) => {
     ask: (name, what, args = {}) => sys.ask(at[name], what, args).outcome,
     read: (name) => sys.read(at[name]),
     select: (directory) => sys.send(at.git, { type: 'SELECT', directory }),
+    close: () => sys.send(at.git, { type: 'CLOSE' }),
     stage: (...paths) => sys.send(at.panel, { type: 'STAGE', paths }),
     shown: () => sys.read(at.panel).data,
     until: (what, is) => until(what, () => is(sys.read(at.panel).data)),
@@ -377,6 +378,56 @@ for (const [name, start] of [
       ['open', 'close'],
       'the repository is closed all the same, and nothing is opened in its place',
     )
+  })
+
+  test(`${name}: one that was closed is confirmed closed before the next is opened, whenever that is selected`, async (t) => {
+    for (const fails of [false, true])
+      for (const again of ['while it closes', 'once it has']) {
+        const [a, b] = await Promise.all([disposable(t), disposable(t)])
+        let end
+        const ending = new Promise(
+          (resolve, reject) => (end = () => (fails ? reject(new Error('still open')) : resolve())),
+        )
+        const real = platform({ unsubscribe: (directory) => (directory === a.directory ? ending : undefined) })
+        const app = await running(t, start, real)
+        // Whatever becomes of the test, it ends before the system is waited for
+        last(t, () => end())
+        const whats = (...of) => real.log.map(([what]) => what).filter((what) => of.includes(what))
+        app.select(a.directory)
+        await app.until('A is shown', ({ files }) => 'a.ts' in files)
+        app.close()
+        await until('its watch is told to end', () => whats('unsubscribe').length > 0)
+        assert.deepEqual(app.shown(), { selection: null, files: {}, staging: 0, error: null })
+        for (const [what, args] of [['STAGE', { selection: 1, paths: ['a.ts'] }], ['CHECK']])
+          assert.equal(
+            (await app.ask('git', what, args)).failure.kind,
+            'unavailable',
+            'with none selected none answers',
+          )
+        if (again === 'once it has') {
+          end()
+          await app.settled()
+          // Nothing has asked for the session since, so it is the hold that says so
+          assert.equal(app.read('git').data.failure?.includes('still open') ?? false, fails)
+        }
+        app.select(b.directory)
+        await sleep(30)
+        if (again === 'while it closes') {
+          assert.deepEqual([whats('open', 'close'), real.live.size], [['open'], 1], 'the first is still closing')
+          end()
+        }
+        if (fails) {
+          await until('it is said why', () => app.read('git').data.failure?.includes('still open'))
+          await app.settled()
+          assert.deepEqual(whats('open', 'close'), ['open', 'close'], 'nothing is opened in its place')
+          assert.deepEqual([app.shown().selection, app.shown().files], [2, {}])
+          assert.ok(app.defects.some((text) => text.includes('still open')))
+        } else {
+          await app.until('B is shown', ({ files }) => 'a.ts' in files)
+          assert.deepEqual(whats('open', 'unsubscribed', 'close'), ['open', 'unsubscribed', 'close', 'open'])
+          assert.deepEqual([app.read('git').data.failure, app.defects], [null, []])
+        }
+      }
   })
 
   test(`${name}: nothing of a session is in what is read, answered or logged`, async (t) => {

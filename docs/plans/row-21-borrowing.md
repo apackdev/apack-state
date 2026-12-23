@@ -46,12 +46,14 @@ it, beside another borrower, and across two holds. What should happen is worked 
 asked of the host. They visit 65,082 and 25,949 orders on each kernel.
 
 [The Git owner](../../exemplars/git-owner.ts) keeps a repository and its watcher as one session. It was written
-without widening the door. [Its tests](../../checks/real/git-owner.test.mjs) run it over disposable repositories with
-real Git. A filter that waits for a file holds `git add` in the middle, so a switch can come before dispatch, during
-it and after it. They read each index to see which repository a write reached. The watcher there is a controlled one.
-It does as the pinned `@apackdev/git` does where that matters: an error closes a watch, and how closing went is
-dropped. The package itself is not run here, and the exemplar's session has no queue of its own, so a switch inside
-such a queue is not tried.
+without widening the door. The session is held by neither `closed` nor `open` but by what both are in, and is nothing
+while none is selected. So one that is selected after another was closed waits for that to have closed, and nothing is
+opened after one that could not be. [Its tests](../../checks/real/git-owner.test.mjs) run it over disposable
+repositories with real Git. A filter that waits for a file holds `git add` in the middle, so a switch can come before
+dispatch, during it and after it. They read each index to see which repository a write reached. The watcher there is a
+controlled one. It does as the pinned `@apackdev/git` does where that matters: an error closes a watch, and how
+closing went is dropped. The package itself is not run here, and the exemplar's session has no queue of its own, so a
+switch inside such a queue is not tried.
 
 An abort listener is written `() => void close()`. One that returns the promise of `close` has its rejection thrown by
 Node, where no caller can catch it.
@@ -115,6 +117,8 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 | `held.borrow-lifetime` | Call each `then` on the stack that settled the last | `neither whoever asks nor whoever settles what a callback returned calls what comes of it` |
 | `held.borrow-lifetime` | Refuse nothing that waits as the first borrow begins | `work that borrows waits for nothing else, in whatever order…` |
 | `held.borrow-lifetime` | Look through what waits at every grant | The same, and `what one piece of work asks for at once costs each the same…` |
+| None, the Git owner | Hold the Git owner's session in `open` | `one that was closed is confirmed closed before the next is opened…`, and the exemplar |
+| None, the exemplars' host | Count a borrower in the exemplars' host once its callback has returned | `the host the exemplars run on counts a borrow from before its callback is called…` |
 | `held.released-in-order` | Give back whatever nobody borrows, whatever is before it | `what is borrowed or updated delays what a stop gives back after it…`, and the same for a drain and a move |
 | `held.released-in-order` | Follow nothing where what an exit names was given back already | `one that a change let go and gave back delays nothing…` |
 | `held.released-in-order` | Name a private hold that was given back unconfirmed | `one that was given back unconfirmed hides nobody's place…` |
@@ -132,6 +136,12 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 - Throw from `args` an error whose message is another each time it is read. The defect and the reason a borrow was
   refused each read it, so the two differed, for a write and a run too. It is read once, and both say that. The error is
   handed on as it was thrown.
+- Close the Git owner's repository and select another while the first still closes. The session was held by `open`, so
+  entering that state again opened a second beside the first, also where the first had failed to close. Two exits of a
+  state are independent, and so are the holds each entry makes.
+- Stop a state from inside a borrow's callback, before it first waits. The host the exemplars run on counted a borrower
+  once its callback had returned, so the handle was given back before its last use and its signal never aborted. The
+  system's host counts it before.
 - Ask for one hold 2,000 times at once. Every grant looked at all that still waited, which was 2,001,000 looks.
 - Select again while a hold's acquire fails, then leave. The host recorded the failure under the generation's number,
   though the kernel says it under the slot's, and kept that record for good. The same was left behind by a `failed`

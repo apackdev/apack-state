@@ -65,8 +65,8 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
   const queued = new Set<number>()
   /** What each slot was last said to be, by the first hold in it. */
   const slots = new Map<number, Slot>()
-  /** Who borrows each hold, with how each is told to stop. */
-  const users = new Map<number, Map<Promise<unknown>, () => void>>()
+  /** Who borrows each hold, each by what settles as its borrow is over, with how it is told to stop. */
+  const users = new Map<number, Map<Promise<void>, () => void>>()
   /** What each hold is given back after, where its exit says so before its release does. */
   const behind = new Map<number, number>()
   /** When each hold that is to be given back is free to be: nobody borrows it, nor what is given back before it. */
@@ -360,14 +360,17 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
             if (now.status === 'ready') {
               const controller = new AbortController()
               const stop = () => controller.abort()
-              const using = (async () => await callback(held.get(now.hold), { signal: controller.signal }))()
-              const others = users.get(now.hold) ?? new Map<Promise<unknown>, () => void>()
+              // Counted before it is called, since what it calls may retire what it is lent
+              let over!: () => void
+              const using = new Promise<void>((resolve) => (over = resolve))
+              const others = users.get(now.hold) ?? new Map<Promise<void>, () => void>()
               users.set(now.hold, others.set(using, stop))
               borrowed.add(stop)
               look()
               try {
-                return await using
+                return await callback(held.get(now.hold), { signal: controller.signal })
               } finally {
+                over()
                 others.delete(using)
                 borrowed.delete(stop)
               }
@@ -488,7 +491,7 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         const after = output.after ?? behind.get(hold)
         const ready = (async () => {
           if (after !== undefined) await free.get(after)
-          await Promise.allSettled(users.get(hold)?.keys() ?? [])
+          await Promise.all(users.get(hold)?.keys() ?? [])
         })()
         free.set(hold, ready)
         later(

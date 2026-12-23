@@ -736,6 +736,9 @@ watcher retains it and can still use it during a check. The change callback call
 for that watcher's lifetime.
 
 Give one owner a selection-scoped `RepositorySession` that owns the repository and its watcher.
+Hold it where neither closing nor selecting leaves it, with a selection that can be nothing. A hold of
+the state that has one selected is let go as that state is left, and entering it again acquires
+another beside the one still closing.
 Pass the whole acquire scope to `openSession`. Use `signal` for setup, `retiring` to stop admission
 and `report` to notify after invalidation. Use the same repository for staging, invalidation and
 refresh. The parent asks this owner to check. The commit machine asks it to stage. Both pass
