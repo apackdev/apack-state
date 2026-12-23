@@ -10,7 +10,7 @@ to end a time to end by. [The design](../held-finished.md#bounding-teardown) say
 |---|---|
 | [Deadlines](../../host/teardown.ts) | Which of the times given to one thing holds, and when its time has come. It knows nothing of what it counts |
 | [Host](../../host/index.ts) | What is told to end and when, what has ended, and what is given up on. It has the only clock |
-| Kernel | What a stop or drain waits for (`covers`), that nothing is acquired in place of what was given up on, and what each request lists |
+| Kernel | What a stop or drain waits for (`awaited`), that nothing is acquired in place of what was given up on, and what each request lists |
 | Runtime and package | Which limits are none, and that a stop's own limit can only shorten the system's |
 
 The kernel is told of no time. `abandoned` is an input as `settled` is, and a kernel ignores one for what was not told
@@ -20,14 +20,21 @@ to end.
 
 A second `stop` of an address used to be over at once while the first still waited for its cleanup. It now waits for
 that cleanup too, as [the design](../held-finished.md#bounding-teardown) has it, and says what was given up on in it.
-The answers and writes the first one dropped stay in the first one's list. This is in a commit of its own, `61e9a24f`,
-and can be taken out by itself.
+The answers and writes the first one dropped stay in the first one's list.
+
+This was made in a commit of its own, `61e9a24f`, but `git revert` does not take it out: what came after it conflicts in
+`core/index.ts`, `reference/index.ts` and `host/index.ts`. The behaviour is one line in the `stop` of each kernel, the
+one that adds what is `departing` to what the stop waits for. With `covered` empty there in core, and `departing` empty
+in the reference, a second stop settles alone again. This was tried in a copy. Then what `61e9a24f` changed in the
+claims, in `conformance/drain.ts` and in `checks/differential/host.test.mjs` goes back by hand, and so do the later
+cases that fail without it, in which one stop joins or shortens another: in `conformance/abandoned.ts`,
+`models/teardown.ts`, `checks/package/teardown.test.mjs` and `checks/differential/teardown.test.mjs`.
 
 ## Reproduce
 
 ```sh
 npm run conformance
-node --test checks/models/{lifecycle,models}.test.mjs checks/differential/{abandoned,teardown}.test.mjs
+node --test checks/models/{lifecycle,models}.test.mjs checks/differential/{abandoned,teardown,teardown-random}.test.mjs
 node --test checks/package/teardown.test.mjs checks/real/teardown.test.mjs
 node --test checks/core/teardown-cost.test.mjs
 npm run package:smoke
@@ -36,7 +43,10 @@ npm run package:smoke
 [The cases](../../conformance/abandoned.ts) say what a kernel does as it is told that nobody waits any longer. [A
 seeded comparison](../../checks/differential/abandoned.test.mjs) has both kernels told so at any point of a program and
 compares every output. [The host's tests](../../checks/differential/teardown.test.mjs) run on both kernels with a clock
-that moves only when it is told to.
+that moves only when it is told to. [Programs drawn from a seed](../../checks/differential/teardown-random.test.mjs)
+stop, drain, restart and close states whose adapters and work may never end, over a store that is slow to be durable and
+a scheduler that is late. Each wait has to end by its limit, each handle to go back once and never in use, and both
+kernels to say the same. 2,800 seeds pass, and 150 of them are run with the checks.
 
 [The models](../../models/teardown.ts) run a system with limits under every order of a call ending, time running out
 and the step between them being published. A stop and a drain of the same state overlap in 1,244 orders each way
@@ -60,25 +70,29 @@ the machine is. The first three columns are the head before the series and each 
 |---|---:|---:|---:|---:|
 | Edit, no holds | 313 | 315 | 319 | 319 |
 | Edit, 100 holds that do not follow it | 281 | 279 | 283 | 283 |
-| Ask that work answers | 540 | 542 | 550 | 555 |
-| Enter and leave, for each hold of 100 | 554.6 | 587.6 | 719.7 | 735.8 |
-| Enter and leave a state with work | 1,089 | 1,098 | 1,122 | 1,147 |
-| Stop with one hold | 417 | 439 | 449 | 544 |
-| Drain with one hold | 425 | 450 | 460 | 540 |
-| Close, for each hold of 100 | 16.2 | 23.2 | 26.2 | 38.3 |
+| Ask that work answers | 540 | 542 | 550 | 586 |
+| Enter and leave, for each hold of 100 | 554.6 | 587.6 | 719.7 | 734.8 |
+| Enter and leave a state with work | 1,089 | 1,098 | 1,122 | 1,166 |
+| Stop with one hold | 417 | 439 | 449 | 649 |
+| Drain with one hold | 425 | 450 | 460 | 644 |
+| Close, for each hold of 100 | 16.2 | 23.2 | 26.2 | 37.3 |
 
-Of what a stop gained, 66 blocks came with the change to what was merged and the rest with its time.
+Of what a stop gained, 66 blocks came with the change to what was merged, and about 105 with keeping what is owed under
+each run by its number. That is how a stop finds what it waits for, and the rest is its time.
 
-A stop does not look at what it does not wait for:
+A stop looks at nothing it does not wait for, whether it has less time than what is ending already or not:
 
 | Blocks for one stop | Varied | 1 | 100 | 1,000 |
 |---|---|---:|---:|---:|
-| Of a state with a hold | Other states that hold something | 725 | 704 | 766 |
-| Of a state with a hold | Other states that hold nothing | 553 | 572 | 608 |
-| Of a state with a hold | Others told to end together, still ending | 605 | 702 | 819 |
+| Of a state with a hold | Other states that hold something | 839 | 816 | 875 |
+| Of a state with a hold | Other states that hold nothing | 621 | 682 | 704 |
+| Of a state with a hold | Others told to end together, still ending | 727 | 850 | 953 |
+| With 5 ms for it | Others still ending, each by a stop of its own | 834 | 1,005 | 1,228 |
+| With 5 ms for it | The same, each with a little less time than the last | 829 | 1,000 | 1,225 |
 
-What growth there is comes from the depth of the kernel's maps. Giving back each of 100 holds takes 281 blocks, and each
-of 1,000 takes 292. What one exit gives back has one timer, and what gives nothing back sets none.
+What growth there is comes from the depth of the kernel's maps. Giving back each of 100 holds takes 332 blocks, and each
+of 1,000 takes 366. A stop of everything with less time takes 25 for each hold of one state that is ending already, and
+122 to 133 for each of as many states. What one exit gives back has one timer, and what gives nothing back sets none.
 
 Microseconds, as the median and the 10th and 90th percentiles of 30 batches. Each number is the median of five runs,
 each head in a process of its own and the heads in turn. Other programs kept the machine busy, so these are weaker than
@@ -86,27 +100,27 @@ the counts:
 
 | Kernel | One | `1e7af99e` | `5d16c076` | `265aa956` | Here |
 |---|---|---:|---:|---:|---:|
-| Core | Edit, no holds | 15.2 (13.7–20.7) | 16.4 (15.1–19.6) | 17.7 (15.9–22.2) | 17.6 (16.3–21.4) |
-| Core | Edit beside a hold | 15.1 (13.7–17.8) | 15.4 (14.3–17.9) | 17.3 (15.4–21.0) | 16.5 (15.4–18.7) |
-| Core | Stop, 1 other state | 18.8 (16.8–22.7) | 32.6 (31.0–35.7) | 34.9 (32.0–38.4) | 37.5 (34.9–42.1) |
-| Core | Stop, 100 others | 17.9 (15.7–22.8) | 32.1 (30.1–36.3) | 34.6 (31.8–38.2) | 36.7 (34.0–43.1) |
-| Core | Stop, 1,000 others | 17.2 (15.1–19.3) | 35.3 (32.0–42.1) | 36.1 (32.9–44.6) | 37.3 (34.6–42.4) |
-| Reference | Edit, no holds | 37.3 (28.7–48.5) | 36.7 (30.9–43.1) | 39.0 (32.0–52.3) | 39.4 (31.4–58.4) |
-| Reference | Edit beside a hold | 28.9 (25.6–33.2) | 32.7 (27.5–41.2) | 35.0 (30.0–48.4) | 34.9 (28.8–44.5) |
-| Reference | Stop, 1 other state | 30.0 (24.6–36.6) | 55.5 (48.7–66.9) | 57.1 (48.7–72.1) | 66.2 (56.0–96.9) |
-| Reference | Stop, 100 others | 77.9 (74.3–82.1) | 118.7 (103.5–133.5) | 123.6 (113.9–137.3) | 122.9 (113.6–159.4) |
+| Core | Edit, no holds | 15.8 (13.6–49.9) | 17.2 (15.7–20.6) | 16.6 (15.0–21.2) | 17.1 (15.6–21.4) |
+| Core | Edit beside a hold | 16.2 (14.2–40.5) | 16.3 (14.2–18.9) | 16.0 (14.7–17.8) | 16.1 (15.2–18.6) |
+| Core | Stop, 1 other state | 20.4 (17.5–80.8) | 33.0 (31.2–36.8) | 33.7 (31.8–38.0) | 36.4 (34.1–39.2) |
+| Core | Stop, 100 others | 18.0 (16.1–33.2) | 32.1 (30.5–34.5) | 32.9 (31.1–36.2) | 36.9 (35.1–41.9) |
+| Core | Stop, 1,000 others | 18.0 (16.1–50.5) | 33.7 (31.9–36.4) | 34.7 (32.3–39.1) | 37.7 (35.3–42.8) |
+| Reference | Edit, no holds | 38.5 (30.0–109.9) | 36.2 (28.6–48.8) | 34.9 (31.2–46.6) | 37.0 (30.0–47.4) |
+| Reference | Edit beside a hold | 36.1 (27.8–54.3) | 31.5 (26.9–46.0) | 32.9 (27.6–40.8) | 31.0 (27.2–42.6) |
+| Reference | Stop, 1 other state | 32.5 (26.4–57.4) | 55.0 (49.2–62.5) | 51.7 (46.6–61.7) | 59.6 (52.7–73.7) |
+| Reference | Stop, 100 others | 80.0 (73.1–95.0) | 108.4 (99.5–125.6) | 125.6 (113.5–144.8) | 128.8 (115.9–141.3) |
 
 `tools/holds-bench.mjs` was run six times against `265aa956`, three with each head first. Over its 22 rows the median
-here is between 0.93 and 1.04 of what it was. The edit of one field with no holds is 3.9 µs on both with core, and 5.9
-and 5.7 with the reference. With one order alone that row differed by a quarter, so one run of it says nothing.
+here is between 0.96 and 1.09 of what it was. The edit of one field with no holds is 3.7 µs on both with core, and 5.8
+on both with the reference.
 
 Heap for each of 2,000 states that run, each with a hold and work, and what is left of each once all have stopped,
 with forced GC, as the median of five:
 
 | | `1e7af99e` | `5d16c076` | `265aa956` | Here |
 |---|---:|---:|---:|---:|
-| Bytes while it runs | 7,424 | 8,565 | 9,376 | 10,121 |
-| Bytes once it has stopped | 68 | 54 | 47 | 53 |
+| Bytes while it runs | 7,424 | 8,565 | 9,376 | 10,404 |
+| Bytes once it has stopped | 68 | 54 | 47 | 64 |
 
 What is left moves by more than that between runs of one head. With a call that never ends, and with a scheduler that
 never runs what it was given, nothing of the host, its data, its clock or its handles is reachable once it was given up
@@ -117,11 +131,11 @@ Instantiations by `tsc --noEmit --extendedDiagnostics` over `type-tests/*.ts`, w
 
 | TypeScript | `1e7af99e` | `5d16c076` | `265aa956` | Here, the same files | Here |
 |---|---:|---:|---:|---:|---:|
-| 5.7.3 | 3,129,794 | 3,153,536 | 3,286,759 | 3,288,317 | 3,288,384 |
-| 6.0.3 | 2,145,916 | 2,162,951 | 2,238,177 | 2,239,568 | 2,239,596 |
-| 7.0.2 | 2,355,487 | 2,380,413 | 2,468,437 | 2,470,221 | 2,470,272 |
+| 5.7.3 | 3,129,794 | 3,153,536 | 3,286,759 | 3,288,164 | 3,288,231 |
+| 6.0.3 | 2,145,916 | 2,162,951 | 2,238,177 | 2,239,443 | 2,239,471 |
+| 7.0.2 | 2,355,487 | 2,380,413 | 2,468,437 | 2,470,096 | 2,470,147 |
 
-Each head has its own files. With the files of `1e7af99e` this one takes 3,219,157, 2,190,370 and 2,412,872.
+Each head has its own files. With the files of `1e7af99e` this one takes 3,219,004, 2,190,245 and 2,412,745.
 
 ## What would break these guarantees
 
@@ -134,17 +148,27 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `held.teardown-budget` | Have a stop shorten the time of work it does not wait for | `work is given less time by a stop of its own state and by no other` |
 | `held.teardown-budget` | Have a close give one stop's time to everything | `a close takes the time of a stop of one state for that state alone` |
 | `held.teardown-budget` | Begin work that a scheduler held until the system closed | `nothing begins once a system has begun to close…` |
+| `held.teardown-budget` | Give up on a release in the turn it is first called in | `a release first called as what is before it is given up on…` |
+| `held.teardown-budget` | Look at every unfinished stop to find one by its token | `a stop with a shorter limit costs the same…` |
 | `held.teardown-budget` | Look no more at a release that is asked for past its time | `a release that a step held by the store asks for too late…` |
 | `held.teardown-budget` | Leave a timer for what has ended | `a borrower that returns before it is reported is not, and leaves no timer` |
 | `held.abandonment-visible` | Release a handle that an update may still use | `a handle that an unreadable late end may still use is given back by nobody` |
 | `held.abandonment-visible` | Keep the reason of an abort with its stack unread | `work that never ends keeps nothing of the system that gave up on it…` |
 
-Of 88 such changes to the host, 87 fail a test. The other takes away a guard older than this row, by which a release
-cannot be skipped, and nothing asks for one to be. Changes that no test could tell from what was there were
-removed from the host and the kernels.
+Of 98 such changes to the host, 97 fail a test. The other takes away a guard older than this row, by which a release
+cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one.
+Changes that no test could tell from what was there were removed from the host and the kernels.
 
 ## Minimal failures
 
+- Borrow a hold for ever, with two more behind it whose release is `async () => {}`, and stop. At the deadline the
+  first was given up on and the other two were called, and then given up on in the same instant though each ended a
+  microtask later. One that is called with no time left has that turn, whichever way it came to be called.
+- Stop 1,000 states whose release hangs, then 1,000 others with a shorter limit. It took 19.5 s: each stop asked the
+  kernel of everything that was ending whether it waited for that, and each answer looked through every unfinished
+  stop. The kernel now lists what a request waits for, and the same takes 34 ms.
+- Have a stop shorten the time of a hold that is in use. Its borrower was reported as there for as long as the new
+  limit gave, and not for as long as it had been.
 - Stop a state while the store has not made durable the step that ends its update, and let the deadline pass. The
   release is asked for by a step that comes only after that. With a borrower still there it was called for by nobody
   again, and the stop never ended. It is looked at once more as it is asked for.

@@ -493,8 +493,10 @@ and a release with whatever it waits for. What a state wants still has none, how
 - **A deadline is measured on the clock's `elapsed()`**, and on its `now()` only where it has none. A clock that throws
   as a timer is set costs that deadline: a fault says so, and what it was for is waited for as long as it takes.
 - **At the deadline each thing is looked at again.** What never began never will, and is not reported. What has ended
-  and was not acknowledged is taken as it ended. A release that is queued is called, and has the turn it is called
-  in to end. Anything else is given up on.
+  and was not acknowledged is taken as it ended. A release that is called with no time left, as one that was queued or
+  that waited behind a hold given up on just now, is called without its scheduler and has the turn it is called in to
+  end. It is looked at once after that and never again. Anything else is given up on. A clock moved by hand past the
+  deadline has no such turn, so what ends only in a later microtask is given up on by it.
 - **To give up is to stop waiting.** One defect names the state, its owner, what it is with its number, the phase and
   why. Each stop and drain that waited for it lists it once in what it gives, beside the answers and writes it
   dropped. The kernel is told by the input `abandoned`, and acquires nothing in place of that hold.
@@ -1338,7 +1340,7 @@ Reconciling, in the contract and the reference:
 - **`abandoned` says that a host waits no longer** for work that was dropped, or for the call under way of a hold that
   is being given back. It is owed no more, every stop and drain that waited for it lists it, and its slot is blocked
   until its state is left. A kernel ignores it for what was not told to end. `Kernel.owed` names what is owed under a
-  number and `Kernel.covers` says whether a stop or drain waits for it.
+  number, and `Kernel.awaited` lists all that a stop or drain waits for by those numbers, lowest first.
 
 Not there yet: peers beyond an event sent to one. A change written as an edit of the data is the door's, and the
 kernel is given the fields the edit changed.
