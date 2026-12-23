@@ -85,6 +85,8 @@ export const jobOf = (
     call = undefined
     far.landed(how)
     borrower.cut = cut
+    // What never began has given its scope to nobody, and a scheduler can keep it for ever
+    if (!begun) cut()
     for (const loan of borrower.active ?? []) if (loan.overdue) cut()
   }
   const skip = (): void => landed({ ok: false, error: new Error('it was told to end before it began') })

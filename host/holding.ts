@@ -89,7 +89,6 @@ export const releaseLate = (holding: Holding, what: string, tell: Tell): void =>
   const { hold, simulation, release } = holding
   const handle = usable(holding)
   // One whose update could not be read may be in use still, by whoever nobody can ask
-  delete holding.handle
   if (!handle) return
   const said = (error: unknown): void =>
     tell(`${what} was given up on, and its release failed: ${safeReason(error)}`, error)

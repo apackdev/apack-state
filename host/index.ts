@@ -1277,7 +1277,6 @@ export const host = outsideHandler((ports: Ports): Host => {
   const forget = (holding: Holding): void => {
     holdings.delete(holding.hold)
     due.over(holding)
-    holding.unused?.()
   }
 
   const releaseOne = (
@@ -1338,8 +1337,6 @@ export const host = outsideHandler((ports: Ports): Host => {
     )
     holding.operation = call
     call.start()
-    // Begun with no time left, it is looked at once more and not waited for
-    if (holding.past && holding.operation === call) due.again(holding)
   }
 
   /** Its release was asked for, or the system has closed. All that hear of it are told now, whatever it waits for. */
@@ -1353,6 +1350,8 @@ export const host = outsideHandler((ports: Ports): Host => {
       holding.owed = () => releaseOne(hold, holding, handle, causes)
     }
     settleDebts(holding)
+    // Asked for with no time left, it is looked at once more and not waited for
+    if (holding.past) due.again(holding)
   }
 
   // ---- What was told to end, and what it has to end by ----
@@ -1369,22 +1368,10 @@ export const host = outsideHandler((ports: Ports): Host => {
   /** Until when what is told to end now is waited for, where nothing gives it less. */
   const fromNow = (now = elapsed()): Deadline => ({ at: now + teardown.timeoutMs, ms: teardown.timeoutMs })
 
-  /** One of what is being given back is waited for with that, and one that was given up on by nobody. */
-  const endLoan = (loan: Loan, deadline: Deadline): void => {
-    if (!loan.overdue && !(loan.instance as Holding).leaving) due.give(loan, deadline)
-  }
-
-  const endJob = (job: Job, deadline: Deadline): void => {
-    due.give(job, deadline)
-    for (const loan of job.borrower.active ?? []) endLoan(loan, deadline)
-  }
-
   /** It is to be given back. Its borrowers have a while of their own before they are reported. */
   const endHold = (holding: Holding, deadline: Deadline): void => {
     if (!holding.leaving) {
       holding.leaving = true
-      // They are waited for with it from here on
-      for (const loan of holding.users ?? []) due.over(loan)
       if (holding.users?.size) {
         const grace: Grace = { kind: 'grace', holding }
         holding.grace = grace
@@ -1403,7 +1390,7 @@ export const host = outsideHandler((ports: Ports): Host => {
   /** A stop or a drain leaves no longer than `deadline` to all that it waits for. */
   const tighten = (covered: Config, request: number, deadline: Deadline): void => {
     for (const one of due.after(deadline.at)) {
-      if (one.kind === 'work' && kernel.covers(covered, request, one.work)) endJob(one, deadline)
+      if (one.kind === 'work' && kernel.covers(covered, request, one.work)) due.give(one, deadline)
       if (one.kind !== 'hold' || !kernel.covers(covered, request, one.hold)) continue
       if (one.leaving) endHold(one, deadline)
       else due.give(one, deadline)
@@ -1446,8 +1433,6 @@ export const host = outsideHandler((ports: Ports): Host => {
     }`
     let waited = 1
     for (const loan of borrowed) {
-      // What is being given back waits for it still
-      if ((loan.instance as Holding).leaving) continue
       due.over(loan)
       if (giveUpOnLoan(loan)) waited++
     }
@@ -1465,7 +1450,6 @@ export const host = outsideHandler((ports: Ports): Host => {
     const { hold, until } = holding
     const kind = call?.kind ?? 'release'
     const { of } = nameOf(hold, `hold ${hold}`)
-    overstayed(holding)
     const count = holding.users?.size ?? 0
     const why = `it did not end within ${until!.ms} ms${
       count > 0 ? `, and has ${count} still borrowing it` : call ? '' : ', and waits for what is given back before it'
@@ -1681,7 +1665,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       let deadline = fromNow()
       for (const { all, until } of finishing.values()) if (all && until.at < deadline.at) deadline = until
       for (const holding of holdings.values()) endHold(holding, deadline)
-      for (const job of jobs.values()) endJob(job, deadline)
+      for (const job of jobs.values()) due.give(job, deadline)
       for (const [request, { all, until }] of finishing) if (!all) tighten(config, request, until)
     }
     for (const holding of holdings.values()) retire(holding)
@@ -2018,8 +2002,7 @@ export const host = outsideHandler((ports: Ports): Host => {
                 // What it borrows still is to end now too, by when it had to itself
                 let deadline: Deadline | undefined
                 for (const loan of borrower.active ?? []) {
-                  endLoan(loan, (deadline ??= fromNow()))
-                  if (until) endLoan(loan, until)
+                  if (!loan.overdue) due.give(loan, (deadline ??= until ?? fromNow()))
                   loan.abort()
                 }
               })
@@ -2316,17 +2299,13 @@ export const host = outsideHandler((ports: Ports): Host => {
           // the log hook, must already see every revocation and published target.
           let step: StepLog | undefined
           let decided: Set<number> | undefined
-          // What this step tells to end has one deadline, that of whoever asked for it where that is sooner
+          // What this step tells to end has one deadline, that of whoever asked for it where somebody did
           const asker = leftStep?.request === undefined ? undefined : finishing.get(leftStep.request)?.until
-          let shared: Deadline | undefined
-          const deadline = (): Deadline => {
-            if (shared) return shared
-            const full = fromNow()
-            return (shared = asker && asker.at < full.at ? asker : full)
-          }
+          let shared = asker
+          const deadline = (): Deadline => (shared ??= fromNow())
           for (const id of leftStep?.discarded ?? []) {
             const job = jobs.get(id)
-            if (job) endJob(job, deadline())
+            if (job) due.give(job, deadline())
           }
           for (const item of output.outputs) {
             if (item.kind === 'log') step = item.step

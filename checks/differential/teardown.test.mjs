@@ -277,6 +277,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       [300, undefined, 300],
       [300, 5_000, 300],
       [undefined, 60_000, 10_000],
+      [60_000, 60_000, 10_000],
     ]) {
       const o = outside()
       const { h, clock } = make(kernel, t)
@@ -874,6 +875,447 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.equal(clock.pending(), 0)
   })
 
+  // holds: held.teardown-budget
+  test(`${name}: a clock is asked for no less than nothing and no more than the limit, wherever it jumps`, async (t) => {
+    for (const jump of [1e6, -1e6]) {
+      let at = 1e7
+      const asked = []
+      const runs = []
+      const { store, publish } = delayed()
+      const clock = {
+        now: () => 0,
+        elapsed: () => at,
+        after: (ms, run, purpose) => (purpose === 'teardown' && (asked.push(ms), runs.push(run)), nothing),
+      }
+      const { h, defects } = make(kernel, t, { clock, store, sync: { softMs: 60_000, hardMs: 90_000 } })
+      h.start('s', define({ holds: { a: { acquire: () => 1, release: () => new Promise(nothing) } } }))
+      publish()
+      await turn()
+      publish()
+      void h.stop('s', { withinMs: 500 })
+      at += jump
+      publish()
+      await turn()
+      assert.deepEqual(asked, [jump > 0 ? 0 : 500])
+      // One that runs what it is given twice has it run once
+      runs[0]()
+      runs[0]()
+      publish()
+      publish()
+      await turn()
+      assert.equal(defects.length, 1, defects.join('; '))
+    }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: what ended in its time has all of the next one it is given`, async (t) => {
+    const o = outside()
+    const { h, clock, defects } = make(kernel, t)
+    h.start(
+      's',
+      define({
+        data: { key: 1 },
+        holds: { a: { ...o.hold('a', { quick: ['acquire'] }), ...follows, update: o.work } },
+        on: SET,
+      }),
+    )
+    await turn()
+    void h.send('s', { type: 'SET', key: 2 })
+    void h.send('s', { type: 'SET', key: 3 })
+    clock.advance(5_000)
+    await o.end('work')
+    assert.equal(clock.pending(), 0, 'the update that was superseded is over')
+    await o.end('work')
+    clock.advance(4_000)
+    const stopped = track(h.stop('s'))
+    clock.advance(9_999)
+    await turn()
+    assert.deepEqual([stopped.now, defects], ['waits', []])
+    clock.advance(1)
+    await turn()
+    assert.equal(stopped.now.length, 1)
+  })
+
+  // holds: held.teardown-budget
+  // holds: held.abandonment-visible
+  test(`${name}: a release that a step held by the store asks for too late has no time, and is looked at once`, async (t) => {
+    for (const how of ['ends', 'hangs', 'in use']) {
+      const { store, publish } = delayed()
+      const o = outside()
+      const b = borrower('a')
+      const { h, clock, defects } = make(kernel, t, { store, sync: { softMs: 60_000, hardMs: 90_000 } })
+      const step = async () => (publish(), await turn())
+      h.start(
+        's',
+        define({
+          data: { key: 1 },
+          holds: {
+            a: {
+              ...o.hold('a', { quick: how === 'hangs' ? ['acquire'] : ['acquire', 'release'] }),
+              ...follows,
+              update: o.work,
+            },
+          },
+          ...(how === 'in use' && { run: { work: b.work } }),
+          on: SET,
+        }),
+      )
+      for (let i = 0; i < 3; i++) await step()
+      void h.send('s', { type: 'SET', key: 2 })
+      await step()
+      const stopped = track(h.stop('s', { withinMs: 1_000 }))
+      await step()
+      assert.deepEqual(o.log, ['acquire a', 'work'])
+      // Its update ends in time, and the step that then has it released is durable only after that
+      await o.end('work')
+      clock.advance(1_000)
+      await turn()
+      const before = defects.length
+      assert.equal(before, how === 'in use' ? 1 : 0, 'a borrower is reported, and no release that nobody asked for yet')
+      await step()
+      assert.equal(o.log.length, how === 'in use' ? 2 : 3, 'then it is called at once')
+      clock.advance(0)
+      for (let i = 0; i < 4; i++) await step()
+      assert.equal(stopped.now.length, how === 'ends' ? 0 : how === 'hangs' ? 1 : 2, `${how}: ${defects.join('; ')}`)
+      if (how === 'hangs') assert.match(defects[0], /gave up on releasing hold a .* within 1000 ms$/)
+      if (how === 'in use') assert.match(defects.join('\n'), /gave up on releasing hold a .* has 1 still borrowing it/)
+      if (how === 'in use') {
+        b.uses[0].ended.resolve()
+        await turn()
+        assert.equal(o.log.at(-1), 'release a')
+      }
+      assert.equal(clock.pending(), 0)
+    }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a borrower that returns before it is reported is not, and leaves no timer`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    const o = outside()
+    const b = borrower('a')
+    h.start('s', define({ holds: { a: o.hold('a', { quick: ['acquire', 'release'] }) }, answers: { USE: b } }))
+    void h.ask('s', 'USE').outcome
+    await turn()
+    const hangs = o.hold('b', { quick: ['acquire'] })
+    h.start('t', define({ holds: { b: hangs } }))
+    await turn()
+    void h.stop()
+    assert.equal(clock.pending(), 2, 'one for its borrower and one for them all')
+    clock.advance(500)
+    b.uses[0].ended.resolve()
+    await turn()
+    assert.equal(clock.pending(), 1)
+    assert.equal(o.log.includes('release a'), true)
+    clock.advance(600)
+    assert.deepEqual(defects, [])
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: work is given less time by a stop of its own state and by no other`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    for (const ref of ['s', 't']) h.start(ref, define({ run: { work: () => new Promise(nothing) } }), undefined, 'both')
+    const both = track(h.drain('both'))
+    const one = track(h.stop('s', { withinMs: 100 }))
+    clock.advance(100)
+    await turn()
+    assert.deepEqual([one.now.length, both.now], [1, 'waits'])
+    assert.match(defects.join(), /^s: gave up on its run \(work \d+\) of owner both/)
+    clock.advance(9_899)
+    await turn()
+    assert.equal(both.now, 'waits')
+    clock.advance(1)
+    await turn()
+    assert.equal(both.now.length, 2)
+  })
+
+  // holds: held.teardown-budget
+  // holds: held.abandonment-visible
+  test(`${name}: work that was dropped is given up on with what it borrows, and whoever else borrows it goes on`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    const o = outside()
+    const [mine, other] = [borrower('a'), borrower('a')]
+    h.start(
+      's',
+      define({
+        data: {},
+        holds: { a: o.hold('a', { quick: ['acquire', 'release'] }) },
+        initial: 'x',
+        states: { x: { run: { work: mine.work }, on: { NEXT: () => ({ at: 'y' }) } }, y: {} },
+        answers: { USE: { work: other.work } },
+      }),
+    )
+    void h.ask('s', 'USE').outcome
+    await turn()
+    const { signal } = mine.uses[0]
+    void h.send('s', { type: 'NEXT' })
+    assert.equal(signal.aborted, true)
+    clock.advance(10_000)
+    await turn()
+    assert.equal(defects.length, 1, defects.join('; '))
+    const work = Number(/work (\d+)/.exec(defects[0])[1])
+    assert.match(defects[0], /^s:x: gave up on its run .* within 10000 ms, and still borrows a$/)
+    assert.equal(h.signal(work), undefined, 'nothing is kept of it')
+    assert.deepEqual([other.uses[0].signal.aborted, clock.pending()], [false, 0])
+    // What is left is the other, once that is over nothing is waited for though the first is there still
+    const settled = track(h.settled())
+    const stopped = track(h.stop('s'))
+    other.uses[0].ended.resolve()
+    await turn()
+    assert.deepEqual([settled.now, o.log], ['waits', ['acquire a']], 'the hold waits for whoever has it')
+    mine.uses[0].ended.resolve()
+    await turn()
+    assert.deepEqual(o.log, ['acquire a', 'release a'])
+    clock.advance(10_000)
+    await turn()
+    assert.deepEqual(
+      [settled.now, stopped.now.length],
+      [undefined, 2],
+      'the answer it dropped, and its work that never ends',
+    )
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: nothing waits any longer for work that was given up on while it borrows what is held still`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    const b = borrower('a')
+    h.start(
+      's',
+      define({
+        holds: { a: { acquire: () => 'a', release: nothing } },
+        initial: 'x',
+        states: { x: { run: { work: b.work }, on: { NEXT: () => ({ at: 'y' }) } }, y: {} },
+      }),
+    )
+    await turn()
+    void h.send('s', { type: 'NEXT' })
+    const settled = track(h.settled())
+    clock.advance(9_999)
+    await turn()
+    assert.equal(settled.now, 'waits')
+    clock.advance(1)
+    await turn()
+    assert.deepEqual([settled.now, defects.length], [undefined, 1])
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a borrow that outlived its work keeps its time though what it borrows is given back later`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    h.start(
+      's',
+      define({
+        holds: { a: { acquire: () => 'a', release: nothing } },
+        run: {
+          work: (_input, { use }) => new Promise((ended) => void use('a', () => (ended(), new Promise(nothing)))),
+        },
+      }),
+    )
+    await turn()
+    clock.advance(5_000)
+    const stopped = track(h.stop('s'))
+    clock.advance(1_000)
+    assert.match(defects.join(), /has 1 still borrowing it, 1000 ms after/)
+    clock.advance(4_000)
+    await turn()
+    assert.match(defects[1], /^s: gave up on a borrow of hold a .* by work of s: .* within 10000 ms$/)
+    assert.equal(stopped.now, 'waits', 'which the release waits for until its own')
+    clock.advance(5_000)
+    await turn()
+    assert.equal(stopped.now.length, 1)
+    assert.match(defects[2], /gave up on releasing hold a .* and has 1 still borrowing it$/)
+    await h.settled()
+    assert.equal(clock.pending(), 0)
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a close takes the time of a stop of one state for that state alone`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    for (const ref of ['s', 't'])
+      h.start(ref, define({ holds: { a: { acquire: () => ref, release: () => new Promise(nothing) } } }))
+    await turn()
+    void h.stop('s', { withinMs: 300 })
+    h.close('over')
+    const settled = track(h.settled())
+    clock.advance(300)
+    await turn()
+    assert.deepEqual([defects.length, settled.now], [1, 'waits'])
+    assert.match(defects[0], /^s: .* within 300 ms$/)
+    clock.advance(9_700)
+    await turn()
+    assert.deepEqual([defects.length, settled.now], [2, undefined])
+    assert.match(defects[1], /^t: .* within 10000 ms$/)
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: nothing begins once a system has begun to close, though what it aborts runs what was queued`, async (t) => {
+    const queue = []
+    const { h, defects } = make(kernel, t, { calls: (_what, _id, job, landed) => queue.push([job, landed]) })
+    let ran = 0
+    const drain = () => {
+      for (const [job, landed] of queue.splice(0)) landed({ ok: true, value: job() })
+    }
+    h.start(
+      'first',
+      define({
+        run: { work: (_input, { signal }) => (signal.addEventListener('abort', drain), new Promise(nothing)) },
+      }),
+    )
+    const running = queue.splice(0)
+    void running[0][0]()
+    h.start('second', define({ run: { work: () => void ran++ } }))
+    assert.equal(queue.length, 1)
+    h.close('over')
+    assert.deepEqual([queue.length, ran, defects], [0, 0, []])
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a borrow has what is left of the time of its work, where that was told to end before it landed`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    const ends = deferred()
+    h.start(
+      's',
+      define({
+        holds: { a: { acquire: () => 'a', release: nothing } },
+        initial: 'x',
+        states: {
+          x: {
+            run: { work: (_input, { use }) => (void use('a', () => new Promise(nothing)), ends.promise) },
+            on: { NEXT: () => ({ at: 'y' }) },
+          },
+          y: {},
+        },
+      }),
+    )
+    await turn()
+    void h.send('s', { type: 'NEXT' })
+    clock.advance(6_000)
+    ends.resolve()
+    await turn()
+    clock.advance(3_999)
+    await turn()
+    assert.deepEqual(defects, [])
+    clock.advance(1)
+    await turn()
+    assert.match(
+      defects.join(),
+      /^s: gave up on a borrow of hold a \(generation \d+\) by work of s: .* within 10000 ms$/,
+    )
+    await h.settled()
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a borrow that outlives its work and ends in time is not reported, and leaves no timer`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    const wait = deferred()
+    h.start(
+      's',
+      define({
+        holds: { a: { acquire: () => 'a', release: nothing } },
+        run: { work: (_input, { use }) => new Promise((ended) => void use('a', () => (ended(), wait.promise))) },
+      }),
+    )
+    await turn()
+    assert.equal(clock.pending(), 1)
+    clock.advance(9_999)
+    wait.resolve()
+    await turn()
+    assert.equal(clock.pending(), 0)
+    await h.settled()
+    clock.advance(10_000)
+    assert.deepEqual([defects, h.idle()], [[], true])
+  })
+
+  // holds: held.abandonment-visible
+  test(`${name}: a handle that an unreadable late end may still use is given back by nobody`, async (t) => {
+    for (const how of ['reads', 'cannot be read']) {
+      const { h, clock, defects } = make(kernel, t)
+      const log = []
+      let end
+      h.start(
+        's',
+        define({
+          data: { key: 1 },
+          holds: {
+            a: {
+              ...follows,
+              acquire: () => 'a',
+              release: (held) => void log.push(held),
+              // oxlint-disable-next-line unicorn/no-thenable -- a promise of its own can end as what cannot be read
+              update: () => ({ then: (resolve) => (end = resolve) }),
+            },
+          },
+          on: SET,
+        }),
+      )
+      await turn()
+      void h.send('s', { type: 'SET', key: 2 })
+      await turn()
+      void h.stop('s')
+      clock.advance(10_000)
+      await turn()
+      assert.equal(defects.length, 1)
+      end(
+        how === 'reads'
+          ? undefined
+          : // oxlint-disable-next-line unicorn/no-thenable -- one whose end nobody can read
+            Object.defineProperty({}, 'then', {
+              get: () => {
+                throw new Error('no')
+              },
+            }),
+      )
+      await turn()
+      await turn()
+      assert.deepEqual([log, defects.length], how === 'reads' ? [['a'], 1] : [[], 2])
+      if (how !== 'reads') assert.match(defects[1], /was given up on, and its update failed later: unreadable update/)
+    }
+  })
+
+  // holds: held.abandonment-visible
+  test(`${name}: a scheduler that never runs what it is given keeps nothing of a system that has ended`, async () => {
+    setFlagsFromString('--expose-gc')
+    const gc = runInNewContext('gc')
+    for (const way of ['stop', 'close']) {
+      const queue = []
+      const run = async () => {
+        const clock = manualClock()
+        const work = () => assert.fail('it never runs')
+        const h = host({
+          kernel,
+          clock,
+          store: atOnce(),
+          calls: (...given) => queue.push(given),
+          outside: { defect: nothing },
+        })
+        h.start(
+          's',
+          define({
+            holds: { a: { acquire: () => 1, release: nothing } },
+            run: { work },
+          }),
+        )
+        await turn()
+        assert.equal(queue.length, 2)
+        if (way === 'stop') void h.stop()
+        else h.close('over')
+        clock.advance(10_000)
+        await turn()
+        await h.settled()
+        return [new WeakRef(h), new WeakRef(clock), new WeakRef(work)]
+      }
+      const refs = await run()
+      for (let tries = 0; tries < 10 && refs.some((ref) => ref.deref()); tries++) {
+        await turn()
+        gc()
+      }
+      assert.deepEqual(
+        refs.map((ref) => ref.deref() === undefined),
+        [true, true, true],
+        `the host, its clock and its work, after a ${way}`,
+      )
+      assert.equal(queue.length, 2)
+    }
+  })
+
   // Each of these is kept for ever by a program that never ends it, with all it was handed
   const kept = {
     work: (keep) => ({ run: { work: (_input, scope) => keep(scope) } }),
@@ -881,7 +1323,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     update: (keep) => ({
       holds: { a: { ...follows, acquire: () => 1, release: nothing, update: (_held, _key, scope) => keep(scope) } },
     }),
-    release: (keep) => ({ holds: { a: { acquire: () => 1, release: (held) => keep(held) } } }),
+    release: (keep, probe) => ({ holds: { a: { acquire: () => probe({ a: 1 }), release: () => keep(undefined) } } }),
     'a borrow': (keep) => ({
       holds: { a: { acquire: () => 1, release: nothing } },
       run: { work: (_input, scope) => scope.use('a', (_held, borrow) => keep([scope, borrow])) },
@@ -907,6 +1349,8 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
             return promise
           }
           const defects = []
+          const handles = []
+          const probe = (handle) => (handles.push(new WeakRef(handle)), handle)
           const run = async () => {
             const clock = manualClock()
             const calls = (_what, _id, job, landed) => {
@@ -921,7 +1365,10 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
               outside: { defect: ({ message }) => void defects.push(message) },
             })
             const data = { key: 1, held: { probe: 1 } }
-            h.start('s', define({ data, on: { SET: (event) => ({ data: { key: event.key } }) }, ...shape(keep) }))
+            h.start(
+              's',
+              define({ data, on: { SET: (event) => ({ data: { key: event.key } }) }, ...shape(keep, probe) }),
+            )
             await turn()
             for (const key of [2, 3]) await h.send('s', { type: 'SET', key })
             await turn()
@@ -933,7 +1380,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
             await h.settled()
             assert.ok(defects.length > 0)
             assert.equal(clock.pending(), 0)
-            return [new WeakRef(h), seen, new WeakRef(clock)]
+            return [new WeakRef(h), seen, new WeakRef(clock), ...handles]
           }
           const refs = await run()
           for (let tries = 0; tries < 10 && refs.some((ref) => ref.deref()); tries++) {
@@ -943,8 +1390,8 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           assert.ok(held.length > 0)
           assert.deepEqual(
             refs.map((ref) => ref.deref() === undefined),
-            [true, true, true],
-            'the host, its data and its clock',
+            refs.map(() => true),
+            'the host, its data, its clock and what was held',
           )
         })
       }

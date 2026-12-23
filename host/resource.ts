@@ -181,13 +181,11 @@ export function resourceCall(
   function abandon(then: Late) {
     late = then
     ended = true
-    detach?.()
     // A call that never settles keeps this scope. Leave nothing in it that leads back to the host.
     adapter = undefined
     finish = undefined
     capture = undefined
     endReports = undefined
-    detach = undefined
     closed = () => true
     abort = fault = () => {}
   }

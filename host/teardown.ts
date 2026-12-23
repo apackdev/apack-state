@@ -110,7 +110,6 @@ export const deadlines = <T extends Timed>(
     let fired = false
     // A clock that ran backwards gives no more than the limit was
     const cancel = timer(left > 0 ? Math.min(left, ms) : 0, () => {
-      if (fired) return
       fired = true
       if (dues.get(at) === due) dues.delete(at)
       const those = [...due.on]
@@ -130,7 +129,7 @@ export const deadlines = <T extends Timed>(
       if (one.until && one.until.at <= deadline.at) return
       leave(one)
       one.until = deadline
-      if (!one.past) wait(one, deadline)
+      wait(one, deadline)
     },
     again: (one) => {
       if (one.until && !one.due) wait(one, one.until)
@@ -138,7 +137,6 @@ export const deadlines = <T extends Timed>(
     over: (one) => {
       leave(one)
       delete one.until
-      delete one.past
     },
     passed: (one) => one.past === true || (one.until !== undefined && elapsed() >= one.until.at),
     after: (at) => [...dues.values()].filter((due) => due.at > at).flatMap((due) => [...due.on]),
