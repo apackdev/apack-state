@@ -364,6 +364,22 @@ export const said = reading({
     many: many({ args: () => 1, work: fetchedFor, done: users }),
   }),
 })
+// What it says may be wider than what the work gives
+export const wider = reading({
+  data: { n: 0, ids: [] },
+  calls: ({ single, each, many }) => ({
+    one: single({
+      work: async (_none, { signal }) => (signal.aborted ? 0 : 1),
+      done: (outcome: Outcome<{}>) => (outcome.ok ? { data: { n: outcome.value.toString().length } } : undefined),
+    }),
+    keyed: each({
+      args: () => 1,
+      work: async (_n: number): Promise<number | null> => null,
+      done: (outcome: Outcome<number | string | null>) => void outcome,
+    }),
+    many: many({ work: () => 1, done: (outcome: Outcome<{}>) => void outcome }),
+  }),
+})
 declare const promised: (outcome: Outcome<Promise<number>>) => void
 declare const text: (outcome: Outcome<string>) => void
 declare const anything: (outcome: Outcome<{}>) => void
@@ -374,6 +390,7 @@ declare const cancellable: () => Cancellable
 declare const cancelled: (outcome: Outcome<Cancellable>) => void
 declare const thenable: () => { then(done: (value: number) => void): void; id: string }
 declare const thenabled: (outcome: Outcome<{ then(done: (value: number) => void): void; id: string }>) => void
+declare const cancel: (outcome: Outcome<{ cancel(): void }>) => void
 declare const found: (input: number) => Promise<string | undefined>
 /** A helper that is told what its `done` says has to have its work say so. */
 export const helping = <T>(done: (outcome: Outcome<T>) => void) =>
@@ -390,6 +407,12 @@ export const saidWrong = reading({
     other: load({ work: async () => 1, done: text }),
     // @ts-expect-error nor a promise with more to it
     more: load({ work: cancellable, done: cancelled }),
+    // @ts-expect-error nor one that work which may give anything is said to
+    genericMore: load({ work: kept, done: cancelled }),
+    // @ts-expect-error nor what only the promise has
+    only: load({ work: cancellable, done: cancel }),
+    // @ts-expect-error with `args` too
+    onlyGiven: load({ from: ['ids'], args: ({ ids }) => ids.length, work: cancellable, done: cancel }),
     // @ts-expect-error nor what else can be followed
     followed: load({ work: thenable, done: thenabled }),
     // @ts-expect-error nor may work that gives nothing be said to give something
@@ -422,7 +445,20 @@ export const saidWrong = reading({
     more: single({ work: cancellable, done: cancelled }),
     // @ts-expect-error with `args` too
     moreGiven: single({ args: () => 1, work: cancellable, done: cancelled }),
+    // @ts-expect-error nor what only the promise has
+    only: single({ work: cancellable, done: cancel }),
+    // @ts-expect-error with `args` too
+    onlyGiven: many({ args: () => 1, work: cancellable, done: cancel }),
     // @ts-expect-error nor may work that gives nothing be said to give something
     nothing: single({ work: async () => {}, done: (outcome: Outcome<{}>) => void (outcome.ok && outcome.value) }),
+    // @ts-expect-error with `args` too, where what is done is a block
+    nothingGiven: single({
+      args: () => 1,
+      // @ts-expect-error which leaves what it is given unsaid too
+      work: async (_n) => {},
+      done: (outcome: Outcome<{}>) => {
+        if (outcome.ok) outcome.value.toString()
+      },
+    }),
   }),
 })

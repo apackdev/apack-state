@@ -1054,12 +1054,18 @@ type Ended<Out> = Outcome<Awaited<Out>>
  * Work generic in its result says nothing of what it gives, and `Ended` keeps the compiler from reading that out of a
  * `done` that does. So a form that takes the `done` at its word is tried after the one that takes both as they are.
  * What the work gives is held to that word, and the promise it is would pass for more than what it settles with. So a
- * `done` is refused that says a promise, by `Settles`, or what any promise is too, as `{}` and `object`, by `Apart`. A
- * helper generic in what its own `done` says has to say what its work gives, `work: get<T>`, as neither is known of a `T`.
+ * `done` is refused that says a promise, by `Settles`, or what any promise is too, as `{}` and `object`, by `Apart`, or
+ * what only the promise its work gives is, as something to `cancel`, by `Followed`. A helper generic in what its own
+ * `done` says has to say what its work gives, `work: get<T>`, as none of these is known of a `T`.
  */
-type Said<Out> = Apart<Out> & Settles<Out>
+type Said<Out> = Apart<Out> & Settles<Out> & Followed<Out>
 type Apart<Out> = [Promise<never>] extends [unknown extends Out ? never : Out] ? never : unknown
 type Settles<Out> = [Out] extends [Awaited<Out>] ? unknown : never
+type Followed<Out> = {
+  readonly work: (input: never, scope: never) => (Out & Unfollowed) | PromiseLike<Out>
+}
+/** What is handed on as it is, having no `then`. */
+type Unfollowed = { readonly then?: never } | void | null | undefined
 
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
 type Answer<Q extends AskShape> = Settled<Q['answer'] | Read<Q['answer']>>
@@ -2101,7 +2107,7 @@ export interface Called<Kind extends string, In> extends Built<`call ${Kind}`> {
 type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind extends string> = {
   // What its work is handed is what `args` makes, inferred from `args` and from what the work says it takes alike
   <In = Nothing, Args = unknown, Out = unknown, P = never>(
-    call: OwnCall<R, H, E, I, Kind, In, P, Work<Args, Out, P, NetOf<R>, Lent<R, H>>, Ended<Out>> & {
+    call: OwnCall<R, H, E, I, Kind, In, P, Work<Args, Out, P, NetOf<R>, Lent<R, H>>, Ended<NoInfer<Out>>> & {
       readonly args: CallArgs<R, H, Kind, In, Args>
     },
   ): Called<Kind, In>
