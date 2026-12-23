@@ -823,7 +823,7 @@ export const CLAIMS = [
     id: 'held.teardown-budget',
     says: 'What a system told to end has one deadline to end by: 10,000 ms after it was told, or `teardown.timeoutMs`. That is work that was dropped, an acquire that was aborted, an update that was superseded, a borrow whose work has ended or whose instance retires, and a release with all it waits for. A stop or a drain gives all it waits for the deadline counted from its own request, `withinMs` after it where that is sooner. Of the deadlines that apply to one thing the earliest holds, through every phase it goes through, and nothing extends it: no later request, no phase, no close. A borrower still there `teardown.borrowGraceMs` after its instance retired, 1,000 ms or less where less is left, is reported once with its count, and is still waited for. A deadline is measured on the clock’s elapsed time, not on its wall time. Waiting for the store to be durable spends it and is not cut short by it. Work not yet begun by its deadline or by a close never begins, nor do an acquire or an update once they are told to end.',
     from: 'docs/held-finished.md, One budget and When permission to start ends',
-    needs: { conformance: 1, model: 3, ...HOSTED },
+    needs: { conformance: 1, model: 3, ...HOSTED, ...PACKAGE, ...PACKAGE_TYPES },
   },
   {
     id: 'held.abandonment-visible',

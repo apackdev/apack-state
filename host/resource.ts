@@ -96,6 +96,7 @@ export function resourceCall(
     if (late) {
       const tell = late
       late = undefined
+      simulation.ended?.(kind, result.ok)
       tell(result, unobserved)
       return receipt
     }

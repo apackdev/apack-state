@@ -1456,3 +1456,39 @@ test('explore tracks individual operations on one hold and detects pending updat
   strictEqual(repeated.error?.message, result.failure.error.message)
   await everyOrder(scenario(false))
 })
+
+// holds: package.explore-one-system
+test('time runs out for what was told to end only where a scenario says so, and then at every moment it can', async () => {
+  const lists = new Map()
+  const scenario = ({ system, schedule }) => {
+    let gaveUp
+    let released = 0
+    const s = system.start(
+      's',
+      state()({
+        holds: { h: { acquire: () => 1, release: () => (released++, schedule.work('it is released', undefined)) } },
+      }),
+    )
+    schedule.does('user', ['stops', () => void system.stop(s, { withinMs: 5 }).then((lines) => (gaveUp = lines))])
+    return () => {
+      // It may be told to stop before it was acquired
+      ok(released === 1 || (released === 0 && gaveUp.length === 0))
+      lists.set(gaveUp?.length, (lists.get(gaveUp?.length) ?? 0) + 1)
+    }
+  }
+  const expects = (defect) => defect.message.includes('gave up on releasing hold h')
+  const without = await everyOrder(scenario)
+  ok(without.complete)
+  deepStrictEqual([[...lists.keys()], without.times], [[0], [0]], 'nothing is given up on, and no time passes')
+  lists.clear()
+  const within = await everyOrder(scenario, { teardown: {}, expects })
+  ok(within.complete && within.orderings > without.orderings)
+  deepStrictEqual(
+    [[...lists.keys()].sort(), within.times],
+    [
+      [0, 1],
+      [0, 5],
+    ],
+  )
+  ok((await explore(scenario, { teardown: {} })).failure, 'and one that is given up on fails what does not expect it')
+})
