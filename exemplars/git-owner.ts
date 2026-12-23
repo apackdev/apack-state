@@ -112,8 +112,13 @@ const accounted = (subscribe: Subscribe) => {
       ...(made.check && { check: (options) => begin(async () => await made.check!(options)) }),
       unsubscribe: () => {
         open.delete(subscription)
-        // From a job of its own, so that a subscription that says something as it ends is not ended by that again
-        return (ended ??= following(Promise.resolve().then(end)))
+        if (ended) return ended
+        // Kept before it is begun, so one that says something as it ends is not ended by that again. And begun at once, so
+        // that one asked for next is asked for after it
+        let settle!: (how: Promise<void>) => void
+        ended = following(new Promise<void>((resolve) => (settle = resolve)))
+        settle(end())
+        return ended
       },
     }
     open.add(subscription)

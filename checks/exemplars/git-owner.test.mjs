@@ -296,6 +296,20 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     assert.ok(!('check' in subscription))
   })
 
+  test(`${name}: a watch is ended before one that is asked for after it`, async (t) => {
+    let again
+    const app = await running(t, kernel, {
+      starting: async (watch) => {
+        const subscription = await watch()
+        // Where a tree takes one watch at a time, the second would be refused
+        again = () => (void subscription.unsubscribe(), watch())
+      },
+    })
+    await again()
+    const order = ['subscribe A', 'unsubscribe A', 'subscribe A']
+    assert.deepEqual(among(app.log, 'subscribe A', 'unsubscribe A'), order)
+  })
+
   test(`${name}: one that says something as it ends is ended once`, async (t) => {
     let again
     const app = await running(t, kernel, {

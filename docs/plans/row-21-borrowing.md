@@ -152,10 +152,11 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 - Give up on a watch before it has opened, then close its repository. The watch was counted only once it had opened, so
   the repository was closed under it and the next was opened. It is counted from when it is asked for, and ended as it
   lands. A stop that failed was forgotten, so its session was closed as if nothing had been left.
-- Ask the Git owner to stage from elsewhere than the panel, and have it fail once some of it is staged. The owner raised
-  a read and returned a refusal, which took the read back, so what was staged was not shown. The refusal is kept now.
-- Let a watcher's own loop go on checking its subscription after its stop. A check was still taken, so its repository was
-  never closed, or was closed under one. None is begun once the session is closing.
+- Ask the Git owner to stage from elsewhere than the panel, and have it fail once some of it is staged. The owner
+  raised a read and returned a refusal, which took the read back, so what was staged was not shown. The refusal is kept
+  now.
+- Let a watcher's own loop go on checking its subscription after its stop. A check was still taken, so its repository
+  was never closed, or was closed under one. None is begun once the session is closing.
 - Watch through `@apackdev/git` with a directory newly ignored. A subscription was handed on without its `check`, so
   the watcher closed the watch and opened another, and heard nothing between.
 - Return an asynchronous callback's result from a helper generic in it. `use` and `done` were typed as giving a promise
