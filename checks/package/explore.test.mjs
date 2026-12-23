@@ -1492,3 +1492,32 @@ test('time runs out for what was told to end only where a scenario says so, and 
   )
   ok((await explore(scenario, { teardown: {} })).failure, 'and one that is given up on fails what does not expect it')
 })
+
+// holds: package.explore-one-system
+test('where no scenario says that time runs out, none that passes takes an order away or does anything unasked', async () => {
+  const orders = async (ms) => {
+    const seen = new Set()
+    const { complete, orderings } = await everyOrder(({ system, schedule }) => {
+      const log = []
+      const s = system.start(
+        's',
+        state()({
+          holds: { h: { acquire: () => 1, release: () => void log.push('release') } },
+          run: { work: () => void log.push('work') },
+        }),
+      )
+      schedule.does(
+        'user',
+        ['stops', () => void system.stop(s).then(() => log.push('stopped'))],
+        ['acts', () => log.push('act')],
+      )
+      // Something of the scenario's own, which has nothing to do with the stop
+      schedule.clock.after(ms, () => {})
+      return () => void seen.add(log.join())
+    })
+    return { complete, orderings, seen: [...seen].sort() }
+  }
+  const brief = await orders(1)
+  ok(brief.complete && brief.seen.some((order) => order.indexOf('act') < order.indexOf('release')))
+  for (const ms of [10_000, 1_000_000]) deepStrictEqual(await orders(ms), brief)
+})

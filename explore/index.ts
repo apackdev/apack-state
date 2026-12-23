@@ -415,7 +415,8 @@ const buildScenario =
         clock: s.clock,
         calls: s.calls,
         ...(options.limits === undefined ? {} : { limits: options.limits }),
-        ...(options.teardown === undefined ? {} : { teardown: options.teardown }),
+        // A deadline nothing here fires is none: one that passed unheard would have what is owed done outside the schedule
+        teardown: options.teardown ?? { timeoutMs: Number.MAX_SAFE_INTEGER },
         ...(deliver === undefined ? {} : { deliver: (delivery, run) => deliver(delivery, run) }),
         ...(frame === undefined ? {} : { frame: (run) => frame(run) }),
         ...(options.views === undefined ? {} : { views: options.views }),
