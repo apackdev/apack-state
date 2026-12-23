@@ -378,6 +378,7 @@ declare class Titled {
   private then: string
   title: string
 }
+declare const frozen: <T>() => Readonly<T>
 declare const later: <T>() => T | Promise<T>
 declare const mixed: () => number | Promise<string>
 declare const mixedNone: () => number | null | Promise<string>
@@ -407,6 +408,9 @@ export const wider = reading({
     anyText: load({ work: setting, done: anything }),
     // A `then` that is no function is a field as any other
     named: load({ work: later, done: (outcome: Outcome<{ then: string }>) => void outcome }),
+    namedMaybe: load({ work: later, done: (outcome: Outcome<{ then?: string }>) => void outcome }),
+    // One that may be handed nothing takes what gives a copy
+    frozen: load({ work: frozen, done: (outcome: Outcome<{ n: number } | void>) => void outcome }),
     unfollowed: load({ work: fetched, done: (outcome: Outcome<{ then?: undefined; n: number }>) => void outcome }),
     record: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: records }),
     optional: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: named }),

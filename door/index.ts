@@ -1081,15 +1081,17 @@ type Promising<In, Out, P, N extends Net, B> = (
 type Promised<Out> = unknown extends Out ? unknown : Unfollowed<Out> | PromiseLike<Out>
 /**
  * An `Out` that cannot be followed. `{}` is anything but nothing and is written out, since with a field that need not be
- * there it would have nothing in common with most of that. What such a field cannot be added to is as it is: `null`, or
- * what says a `then` that is no function.
+ * there it would have nothing in common with most of that. What such a field cannot be added to is as it is: nothing,
+ * or what says a `then` that is no function.
  */
 type Unfollowed<Out> = Out extends unknown
-  ? [string | number, keyof Out] extends [Out, never]
+  ? [string, keyof Out] extends [Out, never]
     ? string | number | bigint | boolean | symbol | (object & { readonly then?: never })
-    : [Out & { readonly then?: never }] extends [never]
+    : Out extends void
       ? Out
-      : Out & ({ readonly then?: never } | void)
+      : [Out & { readonly then?: never }] extends [never]
+        ? Out
+        : Out & ({ readonly then?: never } | void)
   : never
 
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
