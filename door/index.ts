@@ -1051,12 +1051,15 @@ export type Outcome<Out> =
 type Ended<Out> = Outcome<Awaited<Out>>
 
 /**
- * Refuses a `done` that says what a promise is too: a promise, `{}` or `object`. Work generic in its result says nothing
- * of what it gives, and `Ended` keeps the compiler from reading that out of a `done` that does. So a form that takes the
- * `done` at its word is tried after the one that takes both as they are, and what the work gives, held to that word,
- * would pass for one of these as the promise it is. A `done` that says nothing has nothing to refuse.
+ * Work generic in its result says nothing of what it gives, and `Ended` keeps the compiler from reading that out of a
+ * `done` that does. So a form that takes the `done` at its word is tried after the one that takes both as they are.
+ * What the work gives is held to that word, and the promise it is would pass for more than what it settles with. So a
+ * `done` is refused that says a promise, by `Settles`, or what any promise is too, as `{}` and `object`, by `Apart`. A
+ * helper generic in what its own `done` says has to say what its work gives, `work: get<T>`, as neither is known of a `T`.
  */
-type Said<Out> = [Promise<never>] extends [unknown extends Out ? never : Out] ? never : unknown
+type Said<Out> = Apart<Out> & Settles<Out>
+type Apart<Out> = [Promise<never>] extends [unknown extends Out ? never : Out] ? never : unknown
+type Settles<Out> = [Out] extends [Awaited<Out>] ? unknown : never
 
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
 type Answer<Q extends AskShape> = Settled<Q['answer'] | Read<Q['answer']>>
@@ -1634,7 +1637,7 @@ interface Load<
   Done,
   Reported,
   W = Work<In, Out, P, NetOf<R>, Lent<R, H>>,
-  Given = Ended<Out>,
+  Given = Ended<NoInfer<Out>>,
 > {
   readonly args?: A & ((this: void, ...given: ArgsGiven<DataAt<R, H>, From, Many>) => Asked<In>)
   readonly work: W

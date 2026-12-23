@@ -369,8 +369,15 @@ declare const text: (outcome: Outcome<string>) => void
 declare const anything: (outcome: Outcome<{}>) => void
 declare const something: (outcome: Outcome<object>) => void
 declare const promisedAny: (outcome: Outcome<Promise<any>>) => void
-declare const cancelled: (outcome: Outcome<Promise<number> & { cancel(): void }>) => void
+type Cancellable = Promise<number> & { cancel(): void }
+declare const cancellable: () => Cancellable
+declare const cancelled: (outcome: Outcome<Cancellable>) => void
+declare const thenable: () => { then(done: (value: number) => void): void; id: string }
+declare const thenabled: (outcome: Outcome<{ then(done: (value: number) => void): void; id: string }>) => void
 declare const found: (input: number) => Promise<string | undefined>
+/** A helper that is told what its `done` says has to have its work say so. */
+export const helping = <T>(done: (outcome: Outcome<T>) => void) =>
+  state<{ data: { n: number } }>()({ data: { n: 0 }, loads: (load) => ({ told: load({ work: fetched<T>, done }) }) })
 // holds: work.result-is-awaited
 export const saidWrong = reading({
   data: { n: 0, ids: [] },
@@ -382,7 +389,13 @@ export const saidWrong = reading({
     // @ts-expect-error nor is it handed text by work that gives a number
     other: load({ work: async () => 1, done: text }),
     // @ts-expect-error nor a promise with more to it
-    more: load({ work: fetched, done: cancelled }),
+    more: load({ work: cancellable, done: cancelled }),
+    // @ts-expect-error nor what else can be followed
+    followed: load({ work: thenable, done: thenabled }),
+    // @ts-expect-error nor may work that gives nothing be said to give something
+    nothing: load({ work: async () => {}, done: (outcome: Outcome<{}>) => void (outcome.ok && outcome.value) }),
+    // @ts-expect-error nor a number be said an object where it is said
+    inline: load({ work: async () => 1, done: (outcome: Outcome<object>) => void (outcome.ok && outcome.value) }),
     // @ts-expect-error nor a promise of what may be anything
     loose: load({ work: fetched, done: promisedAny }),
     // @ts-expect-error nor may it say what the promise is, where what that gives is not
@@ -405,5 +418,11 @@ export const saidWrong = reading({
     missing: single({ args: () => 1, work: found, done: anything }),
     // @ts-expect-error which goes for an object
     number: single({ work: async () => 1, done: something }),
+    // @ts-expect-error nor a promise with more to it
+    more: single({ work: cancellable, done: cancelled }),
+    // @ts-expect-error with `args` too
+    moreGiven: single({ args: () => 1, work: cancellable, done: cancelled }),
+    // @ts-expect-error nor may work that gives nothing be said to give something
+    nothing: single({ work: async () => {}, done: (outcome: Outcome<{}>) => void (outcome.ok && outcome.value) }),
   }),
 })
