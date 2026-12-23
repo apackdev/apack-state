@@ -3314,10 +3314,26 @@ function* stopAlone(w: Working, r: Running, order: Leaving = {}): Teardown {
 }
 
 /** The states an input started, the last started first. */
-const tops = (w: Working): Running[] =>
-  Object.values(w.cfg.running)
+const tops = (cfg: Cfg): Running[] =>
+  Object.values(cfg.running)
     .filter((r) => r.starter === undefined)
     .sort((a, b) => b.run - a.run)
+
+/**
+ * What a stop is of: the states it stops, and what was stopped before it and is still owed something. A stop of
+ * everything waits for all of that too, and one of an address does where nothing runs now. One that does run there is
+ * all that a stop of its address is for.
+ */
+const stopOf = (
+  cfg: Cfg,
+  ref: string | undefined,
+): { readonly stopped: readonly Running[]; readonly departing: Cfg['departing'] } => {
+  const named = ref === undefined ? undefined : cfg.running[ref]
+  return {
+    stopped: ref === undefined ? tops(cfg) : named === undefined ? [] : [named],
+    departing: cfg.departing.filter((one) => ref === undefined || (named === undefined && one.ref === ref)),
+  }
+}
 
 /** The token a stop or a drain was asked with, as the field that says it again, or no field. */
 const tokenOf = ({ request }: { readonly request?: number }): { readonly request?: number } =>
@@ -3333,10 +3349,7 @@ const stop = (w: Working, ref: string | undefined, request: { readonly request?:
     // The stop stopped nothing, and has finished: what a state started says `ended` when it ends, so this is not that
     return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
   }
-  const stopped = ref === undefined ? tops(w) : named === undefined ? [] : [named]
-  // What was stopped before this and is still owed something is waited for too: by a stop of everything, and by a stop
-  // of an address where nothing runs now. One that does run there is all that a stop of its address is for.
-  const departing = w.cfg.departing.filter((one) => ref === undefined || (named === undefined && one.ref === ref))
+  const { stopped, departing } = stopOf(w.cfg, ref)
   // A stop of nothing has finished, and leaves the configuration the one it was given
   if (stopped.length === 0 && departing.length === 0)
     return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
@@ -3349,7 +3362,7 @@ const stop = (w: Working, ref: string | undefined, request: { readonly request?:
 
 /** Stops every state an owner's starts began. Until all of it is settled, a start for that owner is refused. */
 const drainOwner = (w: Working, owner: string, request: { readonly request?: number }): void => {
-  const theirs = tops(w).filter((r) => r.owner === owner)
+  const theirs = tops(w.cfg).filter((r) => r.owner === owner)
   const owed = (one: { readonly owner: string | undefined }): boolean => one.owner === owner
   // A drain of nothing has finished, and leaves the configuration the one it was given
   if (theirs.length === 0 && !w.cfg.work.some(owed) && !w.cfg.holds.some(owed)) {
@@ -4358,14 +4371,10 @@ const sizeOf = (config: Config): number => {
 /** What a stop or a drain would cover if a step took it now: as `stop` and `drainOwner` have it. */
 const wouldCover = (cfg: Cfg, of: Covers): Pick<Stopping, 'owner' | 'runs'> => {
   if ('owner' in of) return { owner: of.owner, runs: [] }
-  const { ref } = of
-  const named = ref === undefined ? undefined : cfg.running[ref]
-  const stopped = named === undefined ? (ref === undefined ? Object.values(cfg.running) : []) : [named]
-  const departing = cfg.departing.filter((one) => ref === undefined || (named === undefined && one.ref === ref))
-  return {
-    owner: undefined,
-    runs: [...stopped.filter((r) => r.starter === undefined), ...departing].map(({ run }) => run),
-  }
+  const { stopped, departing } = stopOf(cfg, of.ref)
+  // One that another started is its starter's alone to stop
+  const runs = [...stopped.filter((r) => r.starter === undefined), ...departing].map(({ run }) => run)
+  return { owner: undefined, runs }
 }
 
 const owed: Kernel['owed'] = (config, id) => {

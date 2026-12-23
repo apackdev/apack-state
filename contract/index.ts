@@ -1560,7 +1560,8 @@ export interface Kernel {
   /**
    * All that a stop or a drain asked for with the token `request` and not finished yet waits for, each once by the
    * number it is owed under, lowest first. It costs by how much that is, whatever else is under way. Of one that no
-   * step has taken, given as what it is of, it is what that would wait for if one took it now.
+   * step has taken, given as what it is of, it is what that would wait for if one took it now. A stop of everything
+   * costs by how many states run as well, as nothing has gone through them yet.
    */
   awaited(config: Config, request: number | Covers): readonly number[]
   /** What work launched with `borrows` is bound to under `name`, or `undefined` where nothing it may borrow is. */

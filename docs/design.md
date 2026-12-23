@@ -509,8 +509,9 @@ and a release with whatever it waits for. What a state wants still has none, how
 - **What comes late settles nothing.** A handle is given back once. A failure is one more defect, `… was given up on,
   and failed later: …`.
 - **What never settles is handed nothing that keeps the system**: neither the host, a configuration, the clock nor a
-  handle is reached from it, from a signal it was given or from an error the host made. An error that work makes itself
-  is another matter. An engine keeps what it was made under until its stack is read, and that can be the host.
+  handle is reached from it, from a signal it was given, or from an error the host gave as the reason for one or as an
+  answer to `use` or `ask`. An error made while work runs is another matter, whether work made it or misused what it
+  was given. An engine keeps what it was made under until its stack is read, and that can be the host.
 - **A borrower that is there after its grace** is reported once with how many there are, and is waited for still. One
   that ends in time after all leaves that defect and no entry in a list.
 - **What `stop` and `drain` give is for a person to read.** It says what the host did not see end. It does not say

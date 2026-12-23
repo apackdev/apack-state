@@ -542,6 +542,13 @@ export const abandoned: readonly Case[] = [
       // Its owner is owed nothing though one of its states runs still, so a drain of it is over at once
       equal(of(c.step({ kind: 'drain', owner: 'one', request: 8 }), 'drained').length, 1, 'it is over')
       equal(kernel.awaited(c.config, 8), [], 'with nothing to wait for')
+
+      // What failed to be acquired has nothing to give back
+      const d = bench(kernel)
+      const { hold } = only(d.step({ kind: 'start', ref: 's', state: define({ holds: { h: thing } }) }), 'acquire')
+      equal(kernel.awaited(d.config, {}), [hold], 'it is waited for as it is acquired')
+      d.step({ kind: 'acquired', hold, outcome: { ok: false, failure: { kind: 'failed', message: 'no' } } })
+      equal(kernel.awaited(d.config, {}), [], 'and is not once that failed')
     },
   },
 ]
