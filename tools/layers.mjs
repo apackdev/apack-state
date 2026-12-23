@@ -27,7 +27,7 @@ export const LAYERS = {
   },
   exemplars: {
     is: 'What apack needs, written the way apack would write it',
-    sees: ['contract', 'door', 'conformance'],
+    sees: ['contract', 'door', 'conformance', 'host'],
   },
   host: {
     is: 'A kernel driven over a store, a clock and what is outside, each of them a port',

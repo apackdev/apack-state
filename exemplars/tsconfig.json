@@ -14,6 +14,9 @@
     },
     {
       "path": "../conformance"
+    },
+    {
+      "path": "../host"
     }
   ]
 }

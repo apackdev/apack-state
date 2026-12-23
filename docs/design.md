@@ -1618,8 +1618,10 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   and none where it is one, and a system's `sys.child(handle, name, key)` and a window's `child(name, key)` take the
   same and give a handle typed as that state. Where no shape on the path says, `child` takes any name.
 
-An exemplar is something apack does today, written on the door and run on the reference by a small host
-(`exemplars/host.ts`) that does what each output asks. Five are here, and what each settled:
+An exemplar is something apack does today, written on the door and run on both kernels by the system's own host.
+`exemplars/host.ts` gives that a store that keeps nothing, a clock moved by hand, and peers and views that are
+functions. It does nothing a host does: it was once a second host, which had to be told again of each rule the first
+had, and was found behind it more than once. Some of them, and what each settled:
 
 | Exemplar | apack today | Here |
 |---|---|---|

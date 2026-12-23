@@ -52,8 +52,11 @@ opened after one that could not be. [Its tests](../../checks/real/git-owner.test
 repositories with real Git. A filter that waits for a file holds `git add` in the middle, so a switch can come before
 dispatch, during it and after it. They read each index to see which repository a write reached. The watcher there is a
 controlled one. It does as the pinned `@apackdev/git` does where that matters: an error closes a watch, and how
-closing went is dropped. The package itself is not run here, and the exemplar's session has no queue of its own, so a
-switch inside such a queue is not tried.
+closing went is dropped. [Its other tests](../../checks/exemplars/git-owner.test.mjs) end a session whose parts fail,
+are late or cannot be read, over a table in place of Git. The package itself is not run here. The owner was run over
+version 0.1.0 of it from an apack checkout, on both kernels and with both of its ways to watch a tree: it staged where
+it was clicked, its watch went on through a check that changed what is ignored, and every watch was closed before its
+repository. The exemplar's session has no queue of its own, so a switch inside such a queue is not tried.
 
 An abort listener is written `() => void close()`. One that returns the promise of `close` has its rejection thrown by
 Node, where no caller can catch it.
@@ -118,7 +121,6 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 | `held.borrow-lifetime` | Refuse nothing that waits as the first borrow begins | `work that borrows waits for nothing else, in whatever order…` |
 | `held.borrow-lifetime` | Look through what waits at every grant | The same, and `what one piece of work asks for at once costs each the same…` |
 | None, the Git owner | Hold the Git owner's session in `open` | `one that was closed is confirmed closed before the next is opened…`, and the exemplar |
-| None, the exemplars' host | Count a borrower in the exemplars' host once its callback has returned | `the host the exemplars run on counts a borrow from before its callback is called…` |
 | `held.released-in-order` | Give back whatever nobody borrows, whatever is before it | `what is borrowed or updated delays what a stop gives back after it…`, and the same for a drain and a move |
 | `held.released-in-order` | Follow nothing where what an exit names was given back already | `one that a change let go and gave back delays nothing…` |
 | `held.released-in-order` | Name a private hold that was given back unconfirmed | `one that was given back unconfirmed hides nobody's place…` |
@@ -141,7 +143,19 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   state are independent, and so are the holds each entry makes.
 - Stop a state from inside a borrow's callback, before it first waits. The host the exemplars run on counted a borrower
   once its callback had returned, so the handle was given back before its last use and its signal never aborted. The
-  system's host counts it before.
+  system's host counts it before. The host of their own also gave back a hold before one ahead of it that was still
+  borrowed, where that one was to be replaced, and read what a callback returned inside the handler that settled it.
+  They run on the system's host now.
+- Select another repository, and click a file of the first while it is still on the screen. The panel sent the click
+  with the selection it had by then, so a file of the same name was staged in the other. A click now says the selection
+  its files were shown with.
+- Give up on a watch before it has opened, then close its repository. The watch was counted only once it had opened, so
+  the repository was closed under it and the next was opened. It is counted from when it is asked for, and ended as it
+  lands. A stop that failed was forgotten, so its session was closed as if nothing had been left.
+- Watch through `@apackdev/git` with a directory newly ignored. A subscription was handed on without its `check`, so
+  the watcher closed the watch and opened another, and heard nothing between.
+- Return an asynchronous callback's result from a helper generic in it. `use` and `done` were typed as giving a promise
+  of what they give, so calling `then` on it compiled and failed.
 - Ask for one hold 2,000 times at once. Every grant looked at all that still waited, which was 2,001,000 looks.
 - Select again while a hold's acquire fails, then leave. The host recorded the failure under the generation's number,
   though the kernel says it under the slot's, and kept that record for good. The same was left behind by a `failed`

@@ -83,7 +83,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
     pushes.push([name, args])
     return `${ask} to ${name}`
   }
-  const h = host(kernel, undefined, { github: remote('github'), gitlab: remote('gitlab') })
+  const h = host(kernel, { github: remote('github'), gitlab: remote('gitlab') })
   h.start(
     'editor',
     editor((path, text) => void written.push([path, text])),
