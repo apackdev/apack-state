@@ -70,6 +70,9 @@ All runners accept `RunOptions`:
 - **Durability timing.** A prompt store response runs on its own lane and can race application timers. The model
   assumes that response meets its sync deadline. To test a deadline, set `store.setSyncAnswer({ kind: 'never' })`
   or choose `{ kind: 'late', afterMs: 1500 }`. A cancelled application timer can still fire with `lateTimers: true`.
+- **`teardown`**: the limits on teardown, on the schedule's clock. Only where it is given does time run out for what was
+  told to end, at any moment from the start of the wait. Without it nothing is given up on, and a fake that never lets
+  go is reported as pending.
 - **Runtime options:** `name`, `limits`, `deliver`, `frame`, `views`, `log`.
 - **Defect and fault gates:**
   - `expects?: (this: void, defect: Defect) => boolean`: defects for which `expects` returns `true` are permitted; any

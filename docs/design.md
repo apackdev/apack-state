@@ -475,6 +475,50 @@ A loop, and the only code that awaits:
 3. Give the step's outputs and the commit's number to the gate.
 4. Do what the gate lets go. What that brings back, work settling, a timer expiring, is an input.
 
+### Teardown
+
+What a system told to end has a deadline to end by (`held.teardown-budget`, `held.abandonment-visible`). That is
+work that was dropped, an acquire that was aborted, an update that was superseded, a borrow that outlived its work,
+and a release with whatever it waits for. What a state wants still has none, however long it takes.
+
+| Limit | Where | Counted from | Default |
+|---|---|---|---|
+| `teardown.timeoutMs` | an option of the system | the stop or drain that asked, or else the step that let it go | 10,000 ms |
+| `withinMs` | `stop(of, { withinMs })` and `drain(owner, { withinMs })` | the call | the system's, which it can only shorten |
+| `teardown.borrowGraceMs` | an option of the system | the step that retires the instance | 1,000 ms, or what is left |
+
+- **One deadline is shared by all that was told to end at once**, through each phase, and has one timer. Of two that
+  apply to one thing the earlier holds. A later request, another phase and a close can bring it forward and never
+  put it back. A later stop brings it forward for what that stop waits for and for nothing else.
+- **A deadline is measured on the clock's `elapsed()`**, and on its `now()` only where it has none. A clock that throws
+  as a timer is set costs that deadline: a fault says so, and what it was for is waited for as long as it takes.
+- **At the deadline each thing is looked at again.** What never began never will, and is not reported. What has ended
+  and was not acknowledged is taken as it ended. A release that is queued is called, and has the turn it is called
+  in to end. Anything else is given up on.
+- **To give up is to stop waiting.** One defect names the state, its owner, what it is with its number, the phase and
+  why. Each stop and drain that waited for it lists it once in what it gives, beside the answers and writes it
+  dropped. The kernel is told by the input `abandoned`, and acquires nothing in place of that hold.
+- **What is in use is never released**, even then. What its exit gives back after it goes on, in order. It is
+  released once, when the last borrow or update that has it returns, and nothing waits for that.
+- **What comes late settles nothing.** A handle is given back once. A failure is one more defect, `… was given up on,
+  and failed later: …`.
+- **What never settles keeps nothing of the system**: neither the host, a configuration, the clock nor a handle.
+- **A borrower that is there after its grace** is reported once with how many there are, and is waited for still. One
+  that ends in time after all leaves that defect and no entry in a list.
+- **What `stop` and `drain` give is for a person to read.** It says what the host did not see end. It does not say
+  that something exclusive is free. The adapter that owns it has to, as
+  [the owner of real processes](../checks/real/teardown.test.mjs) does for each session.
+- **`settled()`** resolves once everything has ended or was given up on. After a `close()`, which ends nothing by a
+  step, the defects are the only account of what did not end.
+
+The limits bound what the host waits for, and nothing else. A store that is not durable yet spends them and is not
+cut short by them, since nothing is released before the step that lets it go has left: its own bounds are `sync`'s.
+Code that never returns to the event loop is not interrupted. A deadline that has not come keeps a Node process
+alive, and is taken back once nothing waits for it.
+
+A `stop` can be over before a cleanup that returned nothing to wait for has been heard of by its state, though it has
+been called.
+
 ### Route synchronization
 
 Use one `useRouteSync` per router in component setup or after the router is ready. Independent pushes in one
@@ -1288,7 +1332,13 @@ Reconciling, in the contract and the reference:
 - **A drain** stops every state its owner's start inputs began, with what they started, and ends when no work and
   nothing held under that owner is left, whichever stop left it. Until then a start for that owner is refused. An
   owner is a name the host gives a start; the kernel reads nothing into it.
-- **A stop waits for everything under the states it stopped**, the work and holds of what they started included.
+- **A stop waits for everything under the states it stopped**, the work and holds of what they started included. One
+  that finds an address empty waits for what still leaves it, and a stop of everything for all that is owed when it is
+  taken. Each finishes once, with what it gave up.
+- **`abandoned` says that a host waits no longer** for work that was dropped, or for the call under way of a hold that
+  is being given back. It is owed no more, every stop and drain that waited for it lists it, and its slot is blocked
+  until its state is left. A kernel ignores it for what was not told to end. `Kernel.owed` names what is owed under a
+  number and `Kernel.covers` says whether a stop or drain waits for it.
 
 Not there yet: peers beyond an event sent to one. A change written as an edit of the data is the door's, and the
 kernel is given the fields the edit changed.
@@ -1531,7 +1581,8 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
 - **Full holds get two cancellation scopes.** An update receives a signal for that call. Acquisition
   also gets `retiring` for the generation, so a watcher can stay live across canceled updates.
   A full hold can keep one handle up to date or release and replace it. See
-  [the lifetime protocol](held-finished.md#lifecycle-protocol). Teardown deadlines remain planned work.
+  [the lifetime protocol](held-finished.md#lifecycle-protocol). [A deadline](#teardown) bounds how long
+  either is waited for once it is told to end.
 - **Work borrows what is held with `use(name, callback)`** (`held.borrow-scope`, `held.borrow-target`,
   `held.borrow-lifetime`). The callback is given the handle and a signal, and a release waits until what it
   returned has settled. Every kind of work has `use`: an answer's, a call's, a load's, a run's and a write's. No step,
@@ -1549,8 +1600,8 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   - **One piece of work never waits for a hold while it has another**: that is `HOLD_BUSY`, since each could wait for
     the other. What is ready is lent beside what is already borrowed.
   - **A borrower that does not finish holds up the release of what it has**, and so a stop, a drain and the next
-    acquire, for as long as it takes. It is told by its signal. Nothing bounds it before
-    [row 22](plans/held-at-the-edge-execution.md#22-bound-teardown-and-verify-migration-readiness).
+    acquire, up to [the deadline](#teardown). It is told by its signal. Past that its instance is released once it
+    returns, and never before.
 - **A short hold is a function in `holds`**: `hold((data, { signal, report }) => cleanup)` compiles into a contract
   `Hold` whose `args` hands the state's data, whose `acquire` checks that the sync or async return is a cleanup
   function or `undefined`, and whose `release` aborts its signal once, then calls that cleanup and returns its result
@@ -2050,12 +2101,12 @@ apack's two validators run on it from a copy, outside this repository, of `valid
   handler rules each option `STATE_KEYS` says runs in a step or is a function of the state's data, and nothing it says
   runs outside one. Its message still names `scope.broadcast`, which the rewrite has not got; no case reads it.
 
-## Designed and awaiting implementation
+## Built and awaiting evidence
 
 [Resource lifetimes](held-finished.md) specifies when a live hold follows its inputs, how work borrows
-a resource and how long teardown waits. The first two are built. The
-[implementation rows](plans/held-at-the-edge-execution.md#19-resource-lifetimes) track the remaining work.
-The contract above describes the current runtime.
+a resource and how long teardown waits. All three are built. The defaults of teardown, 10,000 and 1,000 ms, are
+provisional: apack has not been run with a slow unload or shutdown, and
+[the record of row 22](plans/row-22-teardown.md#what-is-not-known) says what that run has to show.
 
 ## Open
 
@@ -2079,6 +2130,17 @@ about one of these.
   does, and Node throws what such a promise rejects with where no caller can catch it. It is written
   `() => void close()`, and the types do not refuse the other, since a function that gives something is taken where
   one that gives nothing is asked for.
+- **What waits behind a hold that is in use.** On one exit it waits up to the whole deadline, and goes on as the hold in
+  use is given up on. It could go on once the grace for borrowers is over, which gives it time of its own to end in
+  and gives up the order sooner.
+- **An entry for what one stop gave up, in a later one.** A stop lists what it waited for itself. One that is asked for
+  after another gave up on something does not mention it, and finds only that its slot is blocked where that state was
+  still there.
+- **A borrow that outlives its work.** It is reported as a defect of its own when its time is over, and its instance
+  stays as it was for whoever else borrows it. A stop of the state that did the work waits for the instance and not
+  for that borrow by itself.
+- **Whether a stop should give more than lines of text.** The type stays `readonly string[]`. No case here had to read
+  one to decide on exclusive reuse, since the adapter could say for itself.
 - **Timer names are plain strings at the door**, where the names in `postpones` are checked.
 
 ## Decided while the owner was away
