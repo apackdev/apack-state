@@ -347,6 +347,7 @@ export const mapped = <T, U>(outcome: Outcome<T>, by: (value: T) => U): Outcome<
 // Work generic in what it gives says nothing of it, and a `done` that says it is held to it as work that does is
 declare const fetched: <T>() => Promise<T>
 declare const kept: <T>() => T
+declare const keptFor: <T>(input: unknown) => T
 declare const fetchedFor: <T>(input: unknown) => Promise<T>
 type User = { id: string }
 const users = (outcome: Outcome<User>) => (outcome.ok ? { data: { n: outcome.value.id.length } } : undefined)
@@ -364,7 +365,13 @@ export const said = reading({
     many: many({ args: () => 1, work: fetchedFor, done: users }),
   }),
 })
-// What it says may be wider than what the work gives
+// What it says may be wider than what the work gives, may be a record, and may have no field that has to be there
+declare const mixed: () => number | Promise<string>
+declare const mixedNone: () => number | null | Promise<string>
+declare const mixedNothing: () => void | Promise<string>
+declare const records: (outcome: Outcome<Record<string, number>>) => void
+declare const named: (outcome: Outcome<{ name?: string }>) => void
+declare const listed: <T extends object>(input: unknown) => Promise<T>
 export const wider = reading({
   data: { n: 0, ids: [] },
   calls: ({ single, each, many }) => ({
@@ -377,7 +384,14 @@ export const wider = reading({
       work: async (_n: number): Promise<number | null> => null,
       done: (outcome: Outcome<number | string | null>) => void outcome,
     }),
-    many: many({ work: () => 1, done: (outcome: Outcome<{}>) => void outcome }),
+    many: many({ args: () => 1, work: () => 1, done: (outcome: Outcome<{}>) => void outcome }),
+  }),
+  loads: (load) => ({
+    either: load({ work: mixed, done: (outcome: Outcome<number | string>) => void outcome }),
+    none: load({ work: mixedNone, done: (outcome: Outcome<number | null | string>) => void outcome }),
+    nothing: load({ work: mixedNothing, done: (outcome: Outcome<void | string>) => void outcome }),
+    record: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: records }),
+    optional: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: named }),
   }),
 })
 declare const promised: (outcome: Outcome<Promise<number>>) => void
@@ -409,10 +423,20 @@ export const saidWrong = reading({
     more: load({ work: cancellable, done: cancelled }),
     // @ts-expect-error nor one that work which may give anything is said to
     genericMore: load({ work: kept, done: cancelled }),
+    // @ts-expect-error with `args` too
+    genericGiven: load({ from: ['ids'], args: ({ ids }) => ids, work: keptFor, done: cancelled }),
+    // @ts-expect-error nor what only may be followed
+    genericMaybe: load({ work: kept, done: (outcome: Outcome<{ then?: () => void }>) => void outcome }),
     // @ts-expect-error nor what only the promise has
     only: load({ work: cancellable, done: cancel }),
     // @ts-expect-error with `args` too
     onlyGiven: load({ from: ['ids'], args: ({ ids }) => ids.length, work: cancellable, done: cancel }),
+    // @ts-expect-error nor may what it says have nothing in common with what the work gives
+    unlike: load({ work: async () => ({ data: 1 }), done: named }),
+    // @ts-expect-error whether that is an object or not
+    unlikeText: load({ work: async () => 'x', done: named }),
+    // @ts-expect-error nor may it say what may be a promise of anything
+    maybe: load({ work: kept, done: (outcome: Outcome<string | Promise<any>>) => void outcome }),
     // @ts-expect-error nor what else can be followed
     followed: load({ work: thenable, done: thenabled }),
     // @ts-expect-error nor may work that gives nothing be said to give something
@@ -445,19 +469,29 @@ export const saidWrong = reading({
     more: single({ work: cancellable, done: cancelled }),
     // @ts-expect-error with `args` too
     moreGiven: single({ args: () => 1, work: cancellable, done: cancelled }),
+    // @ts-expect-error nor one that work which may give anything is said to
+    genericMore: single({ work: kept, done: cancelled }),
+    // @ts-expect-error with `args` too
+    genericGiven: single({ args: () => 1, work: keptFor, done: cancelled }),
     // @ts-expect-error nor what only the promise has
     only: single({ work: cancellable, done: cancel }),
     // @ts-expect-error with `args` too
     onlyGiven: many({ args: () => 1, work: cancellable, done: cancel }),
     // @ts-expect-error nor may work that gives nothing be said to give something
     nothing: single({ work: async () => {}, done: (outcome: Outcome<{}>) => void (outcome.ok && outcome.value) }),
-    // @ts-expect-error with `args` too, where what is done is a block
     nothingGiven: single({
       args: () => 1,
-      // @ts-expect-error which leaves what it is given unsaid too
+      // @ts-expect-error with `args` too, where what is done is a block
       work: async (_n) => {},
       done: (outcome: Outcome<{}>) => {
         if (outcome.ok) outcome.value.toString()
+      },
+    }),
+    nothingHeld: single({
+      // @ts-expect-error and without, where what is done looks at its state
+      work: async (_none) => {},
+      done: (outcome: Outcome<{}>, { data }) => {
+        if (outcome.ok && data.n === 0) outcome.value.toString()
       },
     }),
   }),
