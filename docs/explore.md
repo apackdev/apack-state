@@ -72,7 +72,7 @@ All runners accept `RunOptions`:
   or choose `{ kind: 'late', afterMs: 1500 }`. A cancelled application timer can still fire with `lateTimers: true`.
 - **`teardown`**: the limits on teardown, on the schedule's clock. Only where it is given does time run out for what was
   told to end, at any moment from the start of the wait. Without it nothing is given up on, and a fake that never lets
-  go is reported as pending.
+  go is reported as pending. A `withinMs` that a scenario gives a stop or a drain counts for nothing then.
 - **Runtime options:** `name`, `limits`, `deliver`, `frame`, `views`, `log`.
 - **Defect and fault gates:**
   - `expects?: (this: void, defect: Defect) => boolean`: defects for which `expects` returns `true` are permitted; any

@@ -17,6 +17,7 @@ import type {
   Limits,
   Outcome,
   Output,
+  Owed,
   Signal,
   StepLog,
   Time,
@@ -50,7 +51,7 @@ import {
   usable,
   waitable,
 } from './holding.ts'
-import { detachReason, safeReason, safeText } from './reasons.ts'
+import { detachError, safeReason, safeText } from './reasons.ts'
 import { resourceCall, type ResourceCall, type ResourceKind } from './resource.ts'
 import { type Deadline, deadlines, limitOf, type StopOptions, teardownOf, type TeardownOptions } from './teardown.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
@@ -64,7 +65,22 @@ export type Body = Input extends infer I ? (I extends unknown ? Omit<I, 'at'> : 
  * What makes a signal, which every place a program runs has. It is named here as far as it is used, since this
  * layer is compiled against no one of them.
  */
-declare const AbortController: new () => Aborts
+declare const AbortController: new () => {
+  readonly signal: Aborts['signal'] & { readonly reason?: unknown }
+  readonly abort: () => void
+}
+
+/** Whoever keeps its signal keeps the text of why it was aborted, and not what aborted it. */
+const aborting = (): Aborts => {
+  const controller = new AbortController()
+  return {
+    signal: controller.signal,
+    abort: () => {
+      controller.abort()
+      detachError(controller.signal.reason)
+    },
+  }
+}
 
 // ---- The ports ----
 
@@ -871,7 +887,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         ? { status, revision, instance: holding, handle: handle.value }
         : { status: 'failed', revision, failure: unsaid }
     },
-    controller: () => new AbortController(),
+    controller: aborting,
     unknown: ({ ref }, message) =>
       safe('defect', () => outside.defect?.({ message: `the work of ${ref} ${message}`, ref })),
     began: () => {
@@ -891,7 +907,13 @@ export const host = outsideHandler((ports: Ports): Host => {
   /** What waits for each stop and each drain asked for, by its token, and whether it is a stop of everything. */
   const finishing = new Map<
     number,
-    { readonly settle: (gaveUp: readonly string[]) => void; readonly all: boolean; readonly until: Deadline }
+    {
+      readonly settle: (gaveUp: readonly string[]) => void
+      readonly all: boolean
+      readonly until: Deadline
+      /** Whether it waits for this, until a step has taken it and the kernel says so. */
+      covers?: (owed: Owed | undefined) => boolean
+    }
   >()
   let lastRequest = 0
   /** How many of those are stops of everything. */
@@ -1339,16 +1361,15 @@ export const host = outsideHandler((ports: Ports): Host => {
   /** Until when what is told to end now is waited for, where nothing gives it less. */
   const fromNow = (now = elapsed()): Deadline => ({ at: now + teardown.timeoutMs, ms: teardown.timeoutMs })
 
-  /** It is to be given back. Whether nothing said so before. */
-  const leaves = (holding: Holding): boolean => {
-    if (holding.leaving) return false
-    return (holding.leaving = true)
-  }
-  /** By when it is to be given back. Its borrowers have a while of their own before they are reported. */
-  const endHold = (holding: Holding, deadline: Deadline, first = leaves(holding)): void => {
-    if (first) {
+  /**
+   * It is to be given back by then. Its borrowers have a while of their own before they are reported. A clock can call
+   * in as it is read, so what is there is looked at after.
+   */
+  const endHold = (holding: Holding, deadline: Deadline): void => {
+    if (!holding.leaving) {
+      holding.leaving = true
+      const now = holding.users?.size ? elapsed() : 0
       if (holding.users?.size) {
-        const now = elapsed()
         const grace: Grace = { kind: 'grace', holding, since: now }
         holding.grace = grace
         holding.unused = () => {
@@ -1359,6 +1380,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         due.give(grace, { at: now + teardown.borrowGraceMs, ms: teardown.borrowGraceMs })
       }
     }
+    if (holdings.get(holding.hold) !== holding) return
     due.give(holding, deadline)
     if (holding.grace) due.give(holding.grace, deadline)
   }
@@ -1366,8 +1388,12 @@ export const host = outsideHandler((ports: Ports): Host => {
   /** A stop or a drain leaves no longer than `deadline` to all that it waits for. */
   const tighten = (covered: Config, request: number, deadline: Deadline): void => {
     // Most stops give all there is no less than it has, and look at none of it
-    if (!due.longer(deadline.at)) return
-    for (const id of kernel.awaited(covered, request)) {
+    if (due.longer(deadline.at)) shorten(kernel.awaited(covered, request), deadline)
+  }
+
+  /** What is owed under each of these numbers has to end by then. */
+  const shorten = (ids: Iterable<number>, deadline: Deadline): void => {
+    for (const id of ids) {
       const one = jobs.get(id) ?? holdings.get(id)
       // It can have ended with the kernel not told yet
       if (!one) continue
@@ -1434,7 +1460,6 @@ export const host = outsideHandler((ports: Ports): Host => {
       count > 0 ? `, and has ${count} still borrowing it` : call ? '' : ', and waits for what is given back before it'
     }`
     forget(holding)
-    const signal = call && signals.get(call.id)?.signal
     if (call) signals.delete(call.id)
     failedAcquires.delete(hold)
     delete holding.operation
@@ -1449,8 +1474,6 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
     const what = of('')
     call?.abandon(late(holding, kind, what, tell))
-    detachReason(signal)
-    detachReason(holding.retiring.signal)
     abandoned(hold, `${of(`gave up on ${PHASES[kind]} `)}: ${why}`, why, kind === 'update' ? call!.id : undefined)
     if (call?.kind === 'release') delete holding.handle
     else {
@@ -1646,7 +1669,16 @@ export const host = outsideHandler((ports: Ports): Host => {
       const deadline = fromNow()
       for (const holding of holdings.values()) endHold(holding, deadline)
       for (const job of jobs.values()) due.give(job, deadline)
-      for (const [request, { until }] of finishing) tighten(config, request, until)
+      for (const [request, { until, covers }] of finishing) {
+        if (covers) {
+          // No step took it, so the kernel has nothing under its number, but it was asked for all the same
+          const ids = [...jobs.keys(), ...holdings.keys()]
+          shorten(
+            ids.filter((id) => covers(kernel.owed(config, id))),
+            until,
+          )
+        } else tighten(config, request, until)
+      }
     }
     for (const holding of holdings.values()) retire(holding)
     for (const signal of signals.values()) abort(signal)
@@ -1717,7 +1749,11 @@ export const host = outsideHandler((ports: Ports): Host => {
     progress: ((updates: readonly unknown[]) => void) | undefined,
   ): Promise<Outcome> => {
     const peer = to === null || typeof to !== 'object' ? undefined : (to as { readonly peer?: unknown }).peer
-    if (typeof peer !== 'string') throw new Error(`work ${work}: what it asked is neither a name, a peer nor a root`)
+    if (typeof peer !== 'string') {
+      const error = new Error(`work ${work}: what it asked is neither a name, a peer nor a root`)
+      detachError(error)
+      throw error
+    }
     return new Promise((resolve) => {
       if (closed !== undefined) {
         resolve({ ok: false, failure: { kind: closed, message: 'the system has stopped' } })
@@ -1890,7 +1926,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         for (const told of subscribers) safe('subscriber', () => told(output.changed))
         break
       case 'launch': {
-        const controller = new AbortController()
+        const controller = aborting()
         const signal = controller.signal
         const { work } = output
         const borrower: Borrower = { ref: output.ref, borrows: output.borrows }
@@ -2015,7 +2051,7 @@ export const host = outsideHandler((ports: Ports): Host => {
                 release: output.release,
                 fixed: output.fixed,
                 simulation: {},
-                retiring: new AbortController(),
+                retiring: aborting(),
                 reports: listener(hold),
               }
             : holdings.get(hold)
@@ -2023,7 +2059,7 @@ export const host = outsideHandler((ports: Ports): Host => {
           if (kind === 'update') missingHandle(hold, output.operation)
           break
         }
-        const controller = new AbortController()
+        const controller = aborting()
         const signal = controller.signal
         signals.set(id, controller)
         if (kind === 'acquire') holdings.set(hold, holding)
@@ -2285,16 +2321,14 @@ export const host = outsideHandler((ports: Ports): Host => {
           const deadline = (): Deadline => (shared ??= fromNow())
           // A clock is the program's, and can call in: it is asked nothing until all that this step takes back has been
           const timed: (() => void)[] = []
-          const timedHold = (id: number, holding: Holding): void => {
-            const first = leaves(holding)
-            timed.push(() => {
-              if (holdings.get(id) === holding) endHold(holding, deadline(), first)
-            })
+          const timedHold = (holding: Holding): void => {
+            timed.push(() => endHold(holding, deadline()))
           }
           for (const id of leftStep?.discarded ?? []) {
             timed.push(() => {
+              const by = deadline()
               const job = jobs.get(id)
-              if (job) due.give(job, deadline())
+              if (job) due.give(job, by)
             })
           }
           for (const item of output.outputs) {
@@ -2308,7 +2342,7 @@ export const host = outsideHandler((ports: Ports): Host => {
               revokeReports(holding)
               if (holding) {
                 holding.retired = true
-                timedHold(id, holding)
+                timedHold(holding)
               }
               if (item.kind === 'release' && item.after !== undefined) follow(id, item.after)
               if (item.kind === 'abort') holding?.operation?.skip()
@@ -2324,7 +2358,7 @@ export const host = outsideHandler((ports: Ports): Host => {
               if (item.after !== undefined) follow(item.hold, item.after)
               if (item.retiring) {
                 revokeReports(holding)
-                if (holding) timedHold(item.hold, holding)
+                if (holding) timedHold(holding)
               }
               const id = item.supersede
               if (id === undefined) continue
@@ -2336,7 +2370,8 @@ export const host = outsideHandler((ports: Ports): Host => {
               if (id !== item.hold) {
                 timed.push(() => {
                   // One that was not begun has been skipped by now
-                  if (holding!.operation === call) due.give(holding!, deadline())
+                  const by = deadline()
+                  if (holding!.operation === call) due.give(holding!, by)
                 })
               }
               call.skip()
@@ -2694,6 +2729,9 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (ended === undefined || stepped === undefined || !Number.isFinite(ended.commit)) {
       return failCommit('unknown', new Error('the store did not commit the step cleanly'), input, waiter, taken)
     }
+    if ((input.kind === 'stop' || input.kind === 'drain') && input.request !== undefined) {
+      delete finishing.get(input.request)?.covers
+    }
     const commit = ended.commit
     lastCommit = Math.max(lastCommit, commit)
     // The work an answer launched is delivered as the ask it answers, whichever input began the step
@@ -2833,7 +2871,13 @@ export const host = outsideHandler((ports: Ports): Host => {
       }
       const request = ++lastRequest
       const all = input.kind === 'stop' && input.ref === undefined
-      finishing.set(request, { settle: resolve, all, until })
+      const covers = (owed: Owed | undefined): boolean => {
+        if (all) return true
+        if (input.kind === 'drain') return owed?.owner === input.owner
+        // What it started runs beneath it
+        return owed?.ref === input.ref || owed?.ref.startsWith(`${input.ref}/`) === true
+      }
+      finishing.set(request, { settle: resolve, all, until, covers })
       if (all) stopsOfAll++
       send({ ...input, request })
     })

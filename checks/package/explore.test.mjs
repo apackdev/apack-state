@@ -1495,11 +1495,12 @@ test('time runs out for what was told to end only where a scenario says so, and 
 
 // holds: package.explore-one-system
 test('where no scenario says that time runs out, none that passes takes an order away or does anything unasked', async () => {
-  const orders = async (ms) => {
+  const orders = async (ms, limit, end = (system, s, given) => system.stop(s, given)) => {
     const seen = new Set()
     const { complete, orderings } = await everyOrder(({ system, schedule }) => {
       const log = []
-      const s = system.start(
+      const s = system.startFor(
+        'me',
         's',
         state()({
           holds: { h: { acquire: () => 1, release: () => void log.push('release') } },
@@ -1508,7 +1509,7 @@ test('where no scenario says that time runs out, none that passes takes an order
       )
       schedule.does(
         'user',
-        ['stops', () => void system.stop(s).then(() => log.push('stopped'))],
+        ['stops', () => void end(system, s, limit).then(() => log.push('stopped'))],
         ['acts', () => log.push('act')],
       )
       // Something of the scenario's own, which has nothing to do with the stop
@@ -1519,5 +1520,13 @@ test('where no scenario says that time runs out, none that passes takes an order
   }
   const brief = await orders(1)
   ok(brief.complete && brief.seen.some((order) => order.indexOf('act') < order.indexOf('release')))
-  for (const ms of [10_000, 1_000_000]) deepStrictEqual(await orders(ms), brief)
+  deepStrictEqual(await orders(10_000), brief)
+  // Nor does a limit of one stop or drain, which has nothing to run out on
+  deepStrictEqual(await orders(1_000, { withinMs: 100 }), brief)
+  deepStrictEqual(await orders(1_000, { withinMs: 100 }, (system, _s, given) => system.drain('me', given)), brief)
+  // One that is no limit is an error all the same
+  await rejects(
+    everyOrder(({ system }) => void system.stop(undefined, { withinMs: -1 })),
+    /withinMs is -1/,
+  )
 })

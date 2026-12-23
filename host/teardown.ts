@@ -124,7 +124,10 @@ export const deadlines = <T extends Timed>(
       come(those)
     })
     // It can fire before it has given a way to take it back
-    if (!fired) due.cancel = cancel
+    if (fired) return
+    // And a clock can call in, so all that waited on it can have ended by now
+    if (due.on.size > 0) due.cancel = cancel
+    else cancel?.()
   }
 
   return {
@@ -146,7 +149,7 @@ export const deadlines = <T extends Timed>(
     again: (one) => {
       leave(one)
       if (looks) return wait(one, looks)
-      wait(one, (looks = { at: elapsed(), on: new Set() }))
+      wait(one, (looks = { at: -Infinity, on: new Set() }))
       begin(looks, 0)
     },
     over: (one) => {
@@ -154,7 +157,10 @@ export const deadlines = <T extends Timed>(
       delete one.until
       delete one.past
     },
-    passed: (one) => one.past === true || (one.until !== undefined && elapsed() >= one.until.at),
+    passed: (one) => {
+      const { until } = one
+      return one.past === true || (until !== undefined && elapsed() >= until.at)
+    },
     longer: (at) => latest > at,
   }
 }

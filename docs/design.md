@@ -489,7 +489,9 @@ and a release with whatever it waits for. What a state wants still has none, how
 
 - **One deadline is shared by all that was told to end at once**, through each phase, and has one timer. Of two that
   apply to one thing the earlier holds. A later request, another phase and a close can bring it forward and never
-  put it back. A later stop brings it forward for what that stop waits for and for nothing else.
+  put it back. A later stop brings it forward for what that stop waits for and for nothing else. One that no step took
+  before the system closed, as where the store failed in it, does so for all it names and what that started.
+- **A clock can call in as it is read.** What ends then has no deadline and leaves no timer.
 - **A deadline is measured on the clock's `elapsed()`**, and on its `now()` only where it has none. A clock that throws
   as a timer is set costs that deadline: a fault says so, and what it was for is waited for as long as it takes.
 - **At the deadline each thing is looked at again.** What never began never will, and is not reported. What has ended
@@ -506,7 +508,8 @@ and a release with whatever it waits for. What a state wants still has none, how
   released once, when the last borrow or update that has it returns, and nothing waits for that.
 - **What comes late settles nothing.** A handle is given back once. A failure is one more defect, `… was given up on,
   and failed later: …`.
-- **What never settles keeps nothing of the system**: neither the host, a configuration, the clock nor a handle.
+- **What never settles keeps nothing of the system**: neither the host, a configuration, the clock nor a handle. Nor
+  does a program that keeps a signal it was given, or an error the host made for its work.
 - **A borrower that is there after its grace** is reported once with how many there are, and is waited for still. One
   that ends in time after all leaves that defect and no entry in a list.
 - **What `stop` and `drain` give is for a person to read.** It says what the host did not see end. It does not say

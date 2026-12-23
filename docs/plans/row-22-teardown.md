@@ -203,6 +203,15 @@ removed from the host and the kernels.
   the clock and to the launch's input. What never began is now cut from its host as it lands.
 - Let a borrow outlive its work past its time, then let the work land. It was given a second timer.
 - Give a system a clock whose cancel throws. The throw came out of `stop`.
+- Stop everything within 300 ms, and have the store fail in that step. The system closed and gave everything 10,000 ms,
+  as the kernel had nothing under a request it never took. What such a request names is found by its address or owner.
+- Have a scheduler land work as the clock is read for its deadline. The deadline was given to what had ended: 10 s later
+  it was given up on, and `settled()` never resolved. An update that was wanted could be given up on so.
+- Keep the signal of an acquire, an update or a borrow that was aborted and ended in time, or the error of a `use` or an
+  `ask` that was refused as it was made. Each kept the clock, and some the host. A stack is
+  read as its error is made or its signal aborted, which adds about 5 µs to an abort's 4.
+- Raise `Error.stackTraceLimit`. With the 10 it is by default a cleanup's error stops short of the host, so a test at
+  the default does not find that it keeps it. The tests raise it.
 - Return an outcome that cannot be read, from an update that was given up on. Nobody can say that it has ended, so its
   handle is released by nobody, and one more defect says so.
 
