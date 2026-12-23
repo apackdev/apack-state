@@ -815,7 +815,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.borrow-lifetime',
-    says: 'A borrow lasts from just before its callback is called until what it returned has settled, and ends before `use` settles with the same value or error. A release waits for every borrow of its instance and an update for none. The callback’s signal aborts when its work is cancelled, dropped or lands, or when the instance retires, and only retirement aborts `retiring`, once, before any borrow is waited for. Landing takes back what still waits, even while progress delays its step. Once work is cancelled or has landed it borrows nothing, which wins over an exit in the same step. Work that holds a borrow never waits for another: that rejects as `HOLD_BUSY`. Borrowing takes no step and writes nothing.',
+    says: 'A borrow lasts from just before its callback is called until what it returned has settled, and ends before `use` settles with the same value or error. What it returned is followed as what work returns is: every link of it outside whatever handler settles the one before. A release waits for every borrow of its instance and an update for none. The callback’s signal aborts when its work is cancelled, dropped or lands, or when the instance retires, and only retirement aborts `retiring`, once, before any borrow is waited for. Landing takes back what still waits, even while progress delays its step. Once work is cancelled or has landed it borrows nothing, which wins over an exit in the same step. Work that holds a borrow never waits for another: that rejects as `HOLD_BUSY`. Borrowing takes no step and writes nothing.',
     from: 'docs/held-finished.md, Grant or wait and Two cancellation scopes',
     needs: { model: 3, ...HOSTED },
   },

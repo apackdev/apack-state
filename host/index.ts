@@ -29,11 +29,12 @@ import { targetOf } from '../contract/index.ts'
 import { outsideHandler, inspectingResult } from '../contract/change.ts'
 import { entryPoints, revocableReport } from '../contract/ports.ts'
 import type { Adapter } from '../contract/ownership.ts'
-import { acquireEntry, adopt, inspectThenable, workEntry, type WorkReturn } from '../contract/work.ts'
+import { acquireEntry, inspectThenable, workEntry, type WorkReturn } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { mirrors, suspendMirrors } from '../contract/mirrors.ts'
 import { uncertain } from '../contract/selection.ts'
 import { type Aborts, type Borrower, type Instance, lending } from './borrow.ts'
+import { later, whenThere } from './landing.ts'
 import { Invocation } from './resource-context.ts'
 import { resourceCall, type ResourceCall, type ResourceKind, type Simulation } from './resource.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
@@ -655,10 +656,6 @@ type JobKind = Parameters<Calls>[0]
 type JobResult = WorkReturn | { readonly kind: 'unchecked'; readonly value: unknown }
 const unchecked = (value: unknown): JobResult => ({ kind: 'unchecked', value })
 
-const later = (run: () => void): void => {
-  void Promise.resolve().then(run)
-}
-
 const direct = (handovers: Handovers) => (what: JobKind, job: () => JobResult, landed: (how: Landed) => void) => {
   let result: JobResult
   try {
@@ -680,30 +677,7 @@ const direct = (handovers: Handovers) => (what: JobKind, job: () => JobResult, l
   // Isolate every link, while keeping native promise order and the original receiver.
   const read = result.kind === 'value' ? result : inspectThenable(result.value)
   if (read.kind === 'threw') return later(() => failure(read.error))
-  if (read.kind === 'then') {
-    const { target, fn } = read
-    const native = Promise.prototype.then
-    if (fn === native) {
-      try {
-        if ((target as object).constructor === Promise) {
-          Reflect.apply(native, target, [success, failure])
-          return
-        }
-      } catch (error) {
-        return later(() => failure(error))
-      }
-    }
-    return later(() =>
-      adopt(
-        target,
-        fn,
-        (value) => later(() => success(value)),
-        (error) => later(() => failure(error)),
-        undefined,
-        later,
-      ),
-    )
-  }
+  if (read.kind === 'then') return whenThere(read, landed)
   const gave = read.value
   // Resource handles stay opaque. Only a work result can hand over editable data.
   if (what !== 'work' || gave === null || typeof gave !== 'object') return later(() => success(gave))

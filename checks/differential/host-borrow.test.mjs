@@ -979,6 +979,194 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.deepEqual(defects, [])
   })
 
+  // holds: held.borrow-lifetime
+  test(`${name}: what a callback returned is followed outside the handler that settles it, link by link`, async (t) => {
+    for (const typed of [true, false]) {
+      const { h, defects } = make(kernel, t)
+      const seen = []
+      const log = []
+      let settles
+      let raise
+      /** What says, each time its `then` is read, whether that could raise an event of a handler that is running. */
+      const link = (what, then) => ({
+        // oxlint-disable-next-line unicorn/no-thenable -- it is read to be told on whose stack that is
+        get then() {
+          try {
+            raise({ type: 'EDIT' })
+            seen.push(`${what} raised`)
+          } catch {
+            seen.push(what)
+          }
+          return then
+        },
+      })
+      const w = worker()
+      const item = { acquire: () => 'handle', release: () => void log.push('released') }
+      const shape = {
+        data: { n: 0 },
+        on: {
+          SETTLE: (_event, scope) => {
+            raise = scope.raise
+            settles()
+          },
+        },
+        internal: { EDIT: () => ({ data: { n: 42 } }) },
+      }
+      h.start(
+        's',
+        typed
+          ? state()({ ...shape, holds: (hold) => ({ item: hold(item) }), run: (run) => run({ work: w.work }) })
+          : define({ ...shape, holds: { item }, run: { work: w.work } }),
+      )
+      await turn()
+      const { scope } = w.jobs[0]
+      const inHandler = async (then) => {
+        settles = then
+        await h.send('s', { type: 'SETTLE' })
+        await turn()
+      }
+
+      const thrown = { any: 'value' }
+      for (const [end, want] of [
+        [({ yes }) => yes(7), { gave: 7 }],
+        [({ no }) => no(thrown), { threw: thrown }],
+      ]) {
+        const settlers = []
+        const pending = (yes, no) => void settlers.push({ yes, no })
+        let signal
+        // oxlint-disable-next-line unicorn/no-thenable -- a library's own promise, whose resolver a handler may call
+        const first = { then: pending }
+        const ended = scope
+          .use('item', (_held, given) => ((signal = given.signal), first))
+          .then(
+            (gave) => ({ gave }),
+            (threw) => ({ threw }),
+          )
+        await turn()
+        for (const what of ['second', 'third']) await inHandler(() => settlers.at(-1).yes(link(what, pending)))
+        assert.equal(settlers.length, 3)
+        assert.equal(signal.aborted, false)
+        await inHandler(() => end(settlers.at(-1)))
+        assert.deepEqual(await ended, want)
+      }
+      assert.deepEqual(seen.splice(0), ['second', 'third', 'second', 'third'], 'each is read once, and by no handler')
+
+      // One that is no promise is what `use` gives. The promise `use` gave reads its `then` once more, as any does
+      let yes
+      // oxlint-disable-next-line unicorn/no-thenable -- as above
+      const given = scope.use('item', () => ({ then: (resolve) => (yes = resolve) }))
+      await turn()
+      const last = link('last')
+      await inHandler(() => yes(last))
+      seen.length = 0
+      assert.equal(h.read('s').data.n, 0)
+      // It is awaited in a box, since awaiting it reads it as well
+      assert.equal((await given.then((value) => [value]))[0], last)
+      assert.deepEqual([h.read('s').data.n, defects, h.faults], [0, [], []])
+
+      // It is borrowed until the last link has settled, and not until the first has
+      const settlers = []
+      const pending = (resolve) => void settlers.push(resolve)
+      // oxlint-disable-next-line unicorn/no-thenable -- as above
+      const held = track(scope.use('item', () => ({ then: pending })))
+      await turn()
+      void h.stop('s')
+      settlers[0](link('second', pending))
+      await turn()
+      assert.deepEqual([log, held.now], [[], 'waits'])
+      settlers[1](1)
+      await turn()
+      assert.deepEqual([log, held.now], [['released'], { gave: 1 }])
+      w.jobs[0].resolve()
+    }
+  })
+
+  // holds: held.borrow-lifetime
+  test(`${name}: neither whoever asks nor whoever settles what a callback returned calls what comes of it`, async (t) => {
+    const { h } = make(kernel, t)
+    const w = worker()
+    const log = []
+    const hold = { acquire: () => 'handle', release: () => void log.push('released') }
+    const [settlers, thrown] = [[], new Error('no')]
+    // oxlint-disable-next-line unicorn/no-thenable -- a library's own promise, which says when it is asked for its value
+    const link = () => ({ then: (yes, no) => (log.push('then'), settlers.push({ yes, no })) })
+    const by = async (act) => {
+      act()
+      const during = log.splice(0)
+      await turn()
+      return [during, log.splice(0)]
+    }
+    const start = async (key) => {
+      h.start(key, define({ holds: { item: hold }, run: { work: w.work } }))
+      await turn()
+      return w.jobs.at(-1).scope
+    }
+    for (const end of [({ yes }) => yes(1), ({ no }) => no(thrown)]) {
+      const scope = await start('s')
+      const lent = () => (void h.stop('s'), link())
+      let ended
+      assert.deepEqual(await by(() => (ended = track(scope.use('item', lent)))), [[], ['then']])
+      assert.deepEqual(await by(() => settlers.at(-1).yes(link())), [[], ['then']])
+      assert.deepEqual(await by(() => end(settlers.at(-1))), [[], ['released']])
+      assert.notEqual(ended.now, 'waits')
+      w.jobs.at(-1).resolve()
+      await turn()
+    }
+    for (const how of [
+      () => {
+        throw thrown
+      },
+      () => 1,
+      // oxlint-disable-next-line unicorn/no-thenable -- as above
+      () => Object.defineProperty({}, 'then', { get: assert.fail }),
+    ]) {
+      const scope = await start('s')
+      const lent = () => (void h.stop('s'), how())
+      assert.deepEqual(await by(() => track(scope.use('item', lent))), [[], ['released']])
+      w.jobs.at(-1).resolve()
+      await turn()
+    }
+  })
+
+  // holds: held.borrow-lifetime
+  test(`${name}: what a callback returned that cannot be followed ends its borrow, and is why it failed`, async (t) => {
+    const { h, defects } = make(kernel, t)
+    const w = worker()
+    const log = []
+    const item = { acquire: () => 'handle', release: () => void log.push('released') }
+    h.start('s', define({ holds: { item }, run: { work: w.work } }))
+    await turn()
+    const thrown = { any: 'value' }
+    const fails = () => {
+      throw thrown
+    }
+    /* oxlint-disable unicorn/no-thenable -- what a library's own promise may do */
+    const circle = { then: (yes) => yes(circle) }
+    const own = Object.assign(Promise.reject(thrown), { constructor: Object })
+    for (const [what, returned] of Object.entries({
+      'a then that cannot be read': Object.defineProperty({}, 'then', { get: fails }),
+      'a then that throws': { then: fails },
+      'one that settles with such a one': { then: (yes) => yes(Object.defineProperty({}, 'then', { get: fails })) },
+      'a promise of another class': own,
+      'a promise whose class cannot be read': Object.defineProperty(Promise.resolve(), 'constructor', { get: fails }),
+    }))
+      assert.equal(await w.jobs[0].scope.use('item', () => returned).then(assert.fail, (error) => error), thrown, what)
+    const cycle = await w.jobs[0].scope.use('item', () => circle).then(assert.fail, (error) => error)
+    assert.ok(cycle instanceof TypeError)
+    // It settles once, however often it is told to
+    const twice = { then: (yes, no) => (yes(1), no(thrown), yes(2), fails()) }
+    // The first read says that this is no promise, which ends the borrow. What reads it next follows it as any other
+    let reads = 0
+    const turns = Object.defineProperty({}, 'then', { get: () => (++reads > 1 ? (yes) => yes(3) : undefined) })
+    /* oxlint-enable unicorn/no-thenable */
+    assert.equal(await w.jobs[0].scope.use('item', () => twice), 1)
+    assert.deepEqual([await w.jobs[0].scope.use('item', () => turns), reads], [3, 2])
+    void h.stop('s')
+    await turn()
+    assert.deepEqual([log, defects, h.faults], [['released'], [], []])
+    w.jobs[0].resolve()
+  })
+
   // holds: held.borrow-target
   test(`${name}: an answer borrows what was selected as it was prepared, whatever its change selects`, async (t) => {
     const { h } = make(kernel, t)

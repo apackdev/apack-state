@@ -11,6 +11,7 @@ import vm from 'node:vm'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { host } from '../../host/index.ts'
+import { reference } from '../../reference/index.ts'
 import { sim } from '../../sim/index.ts'
 
 const session = new Session()
@@ -41,11 +42,11 @@ const collected = async (refs) => {
 }
 
 const clock = { now: () => 0, after: () => () => {} }
-const make = (t, store = sim({ clock, later() {} }).store) => {
+const make = (t, store = sim({ clock, later() {} }).store, kernel = core) => {
   let transactions = 0
   const defects = []
   const h = host({
-    kernel: core,
+    kernel,
     clock,
     store: { ...store, step: (run) => (transactions++, store.step(run)) },
     outside: { defect: ({ message }) => defects.push(message) },
@@ -194,6 +195,38 @@ test('a step that decides one hold looks only at who waits for that one', (t) =>
     h.close('done')
     return cost
   }))
+
+for (const [name, kernel] of Object.entries({ core, reference }))
+  test(`${name}: what one piece of work asks for at once costs each the same, however many it asks for`, async (t) => {
+    const costs = []
+    for (const asked of [1, 100, 1000, 2000]) {
+      let ready
+      let lent = 0
+      const { h, defects } = make(undefined, undefined, kernel)
+      h.start(
+        's',
+        define({
+          holds: { item: { acquire: () => new Promise((resolve) => (ready = resolve)), release: () => {} } },
+          run: {
+            work: (_input, { use }) => Promise.all(Array.from({ length: asked }, () => use('item', () => lent++))),
+          },
+        }),
+      )
+      await settle()
+      equal(lent, 0)
+      const cost = await blocksRun(async () => {
+        ready({})
+        await settle()
+      })
+      equal([lent, defects], [asked, []])
+      h.close('done')
+      costs.push(cost)
+    }
+    // Each grant looking at all that still wait would be half as many looks as there are, for each of them
+    const each = (costs[3] - costs[1]) / 1900
+    t.diagnostic(`1, 100, 1000 and 2000: ${costs.join(', ')} blocks, ${each.toFixed(1)} for each more`)
+    ok(each < 100, `each of them costs ${each} blocks`)
+  })
 
 test('borrowing writes nothing and takes no step', async (t) => {
   const counts = []

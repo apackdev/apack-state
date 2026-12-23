@@ -950,8 +950,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   including when a clock fires before returning its cancellation function.
   A thenable can settle synchronously in a different handler. Resolving, rejecting, following
   another thenable, notifying an immediate listener and draining cleanup on abort all suspend
-  that handler. Typed and raw work, acquisition and release share this rule. The host keeps
-  each then call in its own promise job. A direct call can follow synchronous links immediately.
+  that handler. Typed and raw work, what a borrow's callback returns, acquisition and release share
+  this rule. The host keeps each then call in its own promise job. A direct call can follow
+  synchronous links immediately. The promise `use` gives reads the `then` of what it is settled with
+  once more, as every promise does, in a job no handler runs in. The borrow is over by then, so an
+  object whose `then` is a function only on that second read is followed as the language follows it.
   A thenable that removes its `then` method can resolve to itself as a plain value or handle.
   The tools check uses TypeScript declarations to flag unguarded calls and callbacks at these
   interfaces. Tests exercise synchronous reentry, including calls through dynamic providers.

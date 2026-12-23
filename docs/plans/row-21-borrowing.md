@@ -24,7 +24,7 @@ one exit gives back in a line, and calls the next once nothing is before it and 
 
 ```sh
 npm run conformance
-node --test checks/differential/{borrow-bindings,host-borrow}.test.mjs
+node --test checks/differential/{borrow-bindings,borrow-orders,host-borrow}.test.mjs
 node --test checks/core/borrow-cost.test.mjs checks/real/git-owner.test.mjs
 npm run package:smoke
 ```
@@ -33,6 +33,11 @@ npm run package:smoke
 seeded comparison](../../checks/differential/borrow-bindings.test.mjs) draws 1,500 programs and compares the binding
 of every launch and every output. [The host's tests](../../checks/differential/host-borrow.test.mjs) run on both
 kernels.
+
+[Every order of five acts](../../checks/differential/borrow-orders.test.mjs), 59,049 of them, is run over what lends
+alone. One piece of work asks for either of two holds, or for one while it has the other, or gives one back. Each hold
+becomes ready or stops being so, and turns pass between. After every act, work that borrows has nothing left to wait
+for that was not woken.
 
 [The models](../../models/borrow.ts) run every order of publishing, settling and waking for each short script. In
 `target` the work is launched before, between and after selections of A, B and C, with an update or a replacement, and
@@ -60,11 +65,17 @@ add at least one block for each.
 | Counted | Varied | 1 | 100 | 1,000 |
 |---|---|---:|---:|---:|
 | Launch and its binding | Holds in sight | 168 | 179 | 171 |
-| Grant and return | Holds in sight | 575 | 557 | 537 |
-| Grant and return | Others borrowing the same | 583 | 637 | 723 |
-| Grant and return | Others borrowing another | 570 | 624 | 724 |
+| Grant and return | Holds in sight | 585 | 567 | 547 |
+| Grant and return | Others borrowing the same | 593 | 647 | 733 |
+| Grant and return | Others borrowing another | 579 | 633 | 733 |
 | Cancel one that waits | Others waiting | 416 | 501 | 554 |
 | A step that decides one hold | Others waiting for another | 509 | 560 | 613 |
+
+One piece of work that asks for one hold many times at once runs 36 blocks for each, of 100 as of 2,000: 72,484 for
+2,000. Work begins to wait only while it borrows nothing, so what it has waiting is looked through as the first of what
+it borrows together begins, and not again. What waits by then is refused, and what was woken looks again in its own
+turn, so each wait is looked at once. For all 531,441 orders of six acts the outcome after every act is the one it is
+where each grant looks through them.
 
 What growth there is comes from the depth of the kernel's maps. The same work takes 91 store transactions with a
 borrow and 91 without. The kernel's configuration is as large after 1,000 selections as after one. With forced GC
@@ -99,6 +110,10 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 | `held.borrow-target` | Grant what was woken without looking whether its work is over | `a borrow that was woken looks again…` |
 | `held.borrow-lifetime` | Leave a borrow registered once it is over | `work that borrows never waits for another…` |
 | `held.borrow-lifetime` | Abort only the acquire's signal at close | `closing refuses what waits…` |
+| `held.borrow-lifetime` | Hand what a callback returned to a native promise | `what a callback returned is followed outside the handler that settles it…` |
+| `held.borrow-lifetime` | Call each `then` on the stack that settled the last | `neither whoever asks nor whoever settles what a callback returned calls what comes of it` |
+| `held.borrow-lifetime` | Refuse nothing that waits as the first borrow begins | `work that borrows waits for nothing else, in whatever order…` |
+| `held.borrow-lifetime` | Look through what waits at every grant | The same, and `what one piece of work asks for at once costs each the same…` |
 | `held.released-in-order` | Give back whatever nobody borrows, whatever is before it | `what is borrowed or updated delays what a stop gives back after it…`, and the same for a drain and a move |
 | `held.released-in-order` | Follow nothing where what an exit names was given back already | `one that a change let go and gave back delays nothing…` |
 | `held.released-in-order` | Name a private hold that was given back unconfirmed | `one that was given back unconfirmed hides nobody's place…` |
@@ -109,6 +124,11 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   `child` was still used. With both in one state, the second was released before the first. A borrow held back its own
   release and none that its exit gives back after it.
 
+- Return from a callback a thenable whose resolver a handler calls, with an object whose `then` raises an event. A native
+  promise read that `then` on the handler's stack, and the event it raised was committed. What work returns had always
+  been followed outside any handler, and what a callback returns now is by the same code. A thenable that settles with
+  itself was followed for ever, and is now refused as a cycle.
+- Ask for one hold 2,000 times at once. Every grant looked at all that still waited, which was 2,001,000 looks.
 - Select again while a hold's acquire fails, then leave. The host recorded the failure under the generation's number,
   though the kernel says it under the slot's, and kept that record for good. The same was left behind by a `failed`
   handler that leaves its state, and by an acquire that failed after the system had closed. A failure is now kept only
