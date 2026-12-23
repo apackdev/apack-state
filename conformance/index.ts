@@ -3,6 +3,7 @@
 // and every kernel after.
 import { asks } from './asks.ts'
 import type { Case } from './bench.ts'
+import { borrow } from './borrow.ts'
 import { calls } from './calls.ts'
 import { data } from './data.ts'
 import { drain } from './drain.ts'
@@ -43,6 +44,7 @@ export const cases: readonly Case[] = [
   ...unbound,
   ...postpone,
   ...held,
+  ...borrow,
   ...timers,
   ...calls,
   ...host,

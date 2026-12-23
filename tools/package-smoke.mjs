@@ -105,6 +105,14 @@ export const watcher = state<{ data: { path: string; note: string } }>()({
     }),
   }),
 })
+type Page = { load: (url: string, options: { signal: AbortSignal }) => Promise<string> }
+export const borrower = state<{ holds: { page: Page } }>()({
+  holds: (hold) => ({ page: hold({ acquire: (): Page => ({ load: async (url) => url }), release() {} }) }),
+  run: (run) => run({
+    // What work is given to stop a borrow with is what the platform's own calls take
+    work: (_input, { use }) => use('page', (page, { signal }) => page.load('/', { signal })),
+  }),
+})
 export const told = net.state<{ data: { kid: Started | null } }, { type: 'GO' }>()({
   data: { kid: null },
   on: { GO: (_event, { tell }) => tell('log', { type: 'LINE', line: '' }) },
@@ -151,6 +159,65 @@ for (const [name, expected, n] of [['GET', 7, 1], ['SAVE', 12, 2], ['FROM_WORK',
 const denied = await sys.ask(h, 'DENY')
 if (denied.ok || denied.failure.kind !== 'denied') throw new Error('wrapped refusal lost its declared kind')
 sys.close()
+`
+// Compiled with the libraries a project has by default and with those of the language alone, and run.
+const BORROW = `
+import { state, system, type InferShape } from '@apackdev/state'
+import { defectGuard, manualClock } from '@apackdev/state/testing'
+interface Reader { read(path: string): Promise<string>; close(): void }
+const log: string[] = []
+const open = (root: string): Reader => ({
+  read: async (path) => root + path,
+  close: () => { log.push('closed ' + root) },
+})
+const data = { root: '/a' }
+export const files = state<InferShape<{ data: typeof data }> & { holds: { reader: Reader } }, { type: 'MOVE'; root: string }, {
+  READ: { args: { path: string }; answer: string }
+}>()({
+  data,
+  holds: (hold) => ({
+    reader: hold({
+      from: ['root'],
+      args: ({ root }) => root,
+      acquire: async (root, { retiring }) => {
+        retiring.addEventListener('abort', () => { log.push('retiring ' + root) }, { once: true })
+        return open(root)
+      },
+      release: (reader) => reader.close(),
+    }),
+  }),
+  on: { MOVE: ({ root }) => ({ data: { root } }) },
+  answers: (answer) => ({
+    READ: answer({
+      work: ({ path }, { use }) => use('reader', async (reader, { signal }) => {
+        const stop = () => { log.push('told') }
+        signal.addEventListener('abort', stop, { once: true })
+        const text: string = await reader.read(path)
+        signal.removeEventListener('abort', stop)
+        // @ts-expect-error the handle has the type its shape gives
+        void reader.write
+        return text
+      }),
+    }),
+  }),
+  run: (run) => run({
+    work: async (_input, { use }) => {
+      // @ts-expect-error nothing is held under this name
+      const refused = await use('writer', () => 'lent').catch((error: { code: string }) => error.code)
+      log.push(refused)
+    },
+  }),
+})
+const guard = defectGuard()
+const sys = system({ clock: manualClock(), onDefect: guard.onDefect })
+const at = sys.start('files', files)
+const first = await sys.ask(at, 'READ', { path: '/x' })
+await sys.send(at, { type: 'MOVE', root: '/b' })
+const second = await sys.ask(at, 'READ', { path: '/x' })
+if (!first.ok || !second.ok || first.value + second.value !== '/a/x/b/x') throw new Error('it did not borrow what was selected')
+await sys.stop(at)
+sys.close()
+if (log.join() !== 'HOLD_UNKNOWN,retiring /a,closed /a,retiring /b,closed /b') throw new Error(log.join())
 `
 const VUE = `
 import { createApp, effectScope, nextTick, ref } from 'vue'
@@ -491,6 +558,12 @@ const TSCONFIG = {
   include: ['*.ts'],
 }
 
+/** The same with no library but the language's own, so nothing names a DOM or a Node type. */
+const ES_TSCONFIG = {
+  compilerOptions: { ...TSCONFIG.compilerOptions, lib: ['es2022'], outDir: 'declared-es' },
+  include: ['borrow.run.ts'],
+}
+
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'apack-state-consumer-'))
 try {
   let tarball = process.argv[2] && path.resolve(process.argv[2])
@@ -504,12 +577,15 @@ try {
     fs.mkdirSync(dir)
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, private: true, type: 'module' }))
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify(TSCONFIG))
+    fs.writeFileSync(path.join(dir, 'tsconfig.es.json'), JSON.stringify(ES_TSCONFIG))
     npm(['install', '--no-audit', '--no-fund', '--no-package-lock', ...installs], dir)
     for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(dir, file), text)
     for (const file of Object.keys(files)) if (file.endsWith('.mjs') || file.endsWith('.run.ts')) node([file], dir)
     // Check literal inference and declaration emit on each supported compiler.
     for (const compiler of ['typescript-5.7', 'typescript-6', 'typescript']) {
-      node([path.join(root, 'node_modules', compiler, 'bin', 'tsc'), '-p', '.'], dir)
+      const tsc = path.join(root, 'node_modules', compiler, 'bin', 'tsc')
+      node([tsc, '-p', '.'], dir)
+      if (files['borrow.run.ts']) node([tsc, '-p', 'tsconfig.es.json'], dir)
       for (const decl of checkDeclared) {
         const emitted = fs.readFileSync(path.join(dir, 'declared', decl), 'utf8')
         if (emitted.includes('/dist/'))
@@ -526,8 +602,9 @@ try {
       'no-orderings.mjs': BARE_NO_ORDERINGS,
       'types.ts': TYPES,
       'answers.run.ts': ANSWERS,
+      'borrow.run.ts': BORROW,
     },
-    ['types.d.ts', 'answers.run.d.ts'],
+    ['types.d.ts', 'answers.run.d.ts', 'borrow.run.d.ts'],
   )
   if (fs.existsSync(path.join(bare, 'node_modules', 'vue'))) throw new Error('the bare consumer was given vue')
   if (fs.existsSync(path.join(bare, 'node_modules', 'typescript')))

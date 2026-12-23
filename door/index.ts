@@ -95,6 +95,11 @@ export interface Shape {
   readonly arms?: Readonly<Record<string, ArmShape>>
   /** Its standing reads a handler may launch again, by name. A read the shape does not name is not launched again. */
   readonly loads?: Readonly<Record<string, LoadShape>>
+  /**
+   * What its holds lend to work, by name: the type of the handle each acquires. Its own work and that of the states
+   * inside it borrow it with `use`. A hold the shape does not name is held as any other, and `use` does not name it.
+   */
+  readonly holds?: object
 }
 
 /**
@@ -697,8 +702,8 @@ type Delivering<T, S, N, H extends string, C extends string, A, D extends string
 
 // ---- What is called, set and read again by name ----
 
-/** The three tables of names a shape declares. */
-type Tables = 'calls' | 'arms' | 'loads'
+/** The tables of names a shape declares. */
+type Tables = 'calls' | 'arms' | 'loads' | 'holds'
 
 /** What the shape `S` declares itself under `T`. */
 type Declares<S, T extends Tables> = S extends { readonly [K in T]: infer D } ? (D extends object ? D : None) : None
@@ -706,6 +711,9 @@ type Declares<S, T extends Tables> = S extends { readonly [K in T]: infer D } ? 
 /** What the states on the path `P` under `S` declare under `T`, `S`'s own included: what a handler there may name. */
 type DeclaredAt<S, T extends Tables, P extends string> = Declares<S, T> &
   (P extends '' ? None : P extends `${infer K}.${infer Rest}` ? DeclaredAt<Sub<S, K>, T, Rest> : Declares<Sub<S, P>, T>)
+
+/** What work of the state at `H` may borrow: the handle of each hold its shape or that of a state above it names. */
+type Lent<R, H extends string> = DeclaredAt<R, 'holds', H>
 
 /** The names the states above the one at `P` under `S` declare under `T`, and not the state's own. */
 type Above<S, T extends Tables, P extends string> = P extends ''
@@ -1048,12 +1056,13 @@ type Ends<R, H extends string, Q extends AskShape> =
   | Forwarding<Q>
   | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
 
+declare const LENT: unique symbol
 /**
  * What work is given beside its input: a signal, a way to ask a state of its system, a way to report `P` where it has
  * a type of progress, what to run as it ends and a way to report what its outcome cannot carry. Where it has no type
- * of progress, `progress` is nothing to call, and work is called without one.
+ * of progress, `progress` is nothing to call, and work is called without one. `B` is what it may borrow, by name.
  */
-export type WorkGiven<P, N extends Net = never> = {
+export type WorkGiven<P, N extends Net = never, B = None> = {
   readonly signal: Dropped
   readonly ask: Ask<N>
   /**
@@ -1073,7 +1082,32 @@ export type WorkGiven<P, N extends Net = never> = {
   : {
       /** What it reports may be what it read from data, as it is. */
       readonly progress: (update: P | Read<P>) => void
-    })
+    }) &
+  // There is no `use` where there is nothing to borrow, and work written for that is work of any state
+  ([keyof B] extends [never]
+    ? unknown
+    : {
+        /**
+         * Borrows what the state this is the work of, or one above it, holds under `name`, where its shape names it.
+         * The handle is the one selected as this work's input was, waited for where it is not ready. It is the
+         * callback's until what that returns has settled, which is what this gives: let nothing use it later. A
+         * borrow that cannot be made rejects with a `code` and calls nothing.
+         */
+        readonly use: <K extends keyof B & string, Out>(
+          name: K,
+          callback: (this: void, held: B[K], scope: BorrowScope) => Out | PromiseLike<Out>,
+        ) => Promise<Out>
+        /** Work written for one handle is no work of a state that holds another under its name. */
+        readonly [LENT]?: B
+      })
+
+/** A signal with a way to listen to it, on every platform. */
+type Cancelled = Dropped extends Cancellation ? Dropped : Cancellation
+
+interface BorrowScope {
+  /** Aborted when the work is dropped or ends, and when what is borrowed is to be let go. */
+  readonly signal: Cancelled
+}
 
 /**
  * Work: a value in and a value out. It is given a signal, a way to report progress and a way to ask, and nothing of
@@ -1082,10 +1116,10 @@ export type WorkGiven<P, N extends Net = never> = {
  * An answer passes its declared arguments or prepared input to work. The value is frozen at runtime
  * even when its declared type allows mutation. Copy any fields an outside function will change.
  */
-export type Work<In, Out, P = never, N extends Net = never> = (
+export type Work<In, Out, P = never, N extends Net = never, B = None> = (
   this: void,
   input: In,
-  scope: WorkGiven<P, N>,
+  scope: WorkGiven<P, N, B>,
 ) => Out | PromiseLike<Out>
 
 declare const BUILT: unique symbol
@@ -1139,7 +1173,7 @@ interface Phases<
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
   /** The input is frozen. Work reports progress to whoever asked. */
-  readonly work: Work<Handed<In>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<Handed<In>, Out, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
@@ -1160,7 +1194,7 @@ interface DirectPhases<
 > {
   readonly prepare?: undefined
   /** The input is frozen. Work reports progress to whoever asked. */
-  readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
@@ -1194,14 +1228,14 @@ interface PhasesNoDone<
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
   /** The input is frozen. Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
-  readonly work: Work<Handed<In>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<Handed<In>, Out, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
   readonly done?: undefined
 }
 
-interface DirectPhasesNoDone<R, Q extends AskShape, Out> {
+interface DirectPhasesNoDone<R, H extends string, Q extends AskShape, Out> {
   readonly prepare?: undefined
   /** The input is frozen. Without `done`, the work's value is the answer and a work failure ends the ask `failed`. */
-  readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>>
+  readonly work: Work<ArgsOf<Q>, Out, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
   readonly done?: undefined
 }
 
@@ -1237,7 +1271,7 @@ type AnswerPromise<T> = PromiseLike<T> & (T | object)
 type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I extends AnyEvent> = {
   /** Promised answers without `done`, with or without `prepare`. */
   <K extends keyof A & string, const Out extends Answer<A[NoInfer<K>]> = Answer<A[NoInfer<K>]>>(
-    phases: DirectPhasesNoDone<R, A[NoInfer<K>], AnswerPromise<Out>>,
+    phases: DirectPhasesNoDone<R, H, A[NoInfer<K>], AnswerPromise<Out>>,
   ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   <
     K extends keyof A & string,
@@ -1252,7 +1286,7 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
   ): TwoPhase<R, H, E, A, I, K, IsUnion<K> extends true ? AnswerResult<Res> : Answer<A[K]>>
   /** Key-less two-phase answer without `prepare` or `done`: `work`'s value is the answer. */
   <K extends keyof A & string, const Out = Answer<A[NoInfer<K>]>>(
-    phases: DirectPhasesNoDone<R, A[NoInfer<K>], Out>,
+    phases: DirectPhasesNoDone<R, H, A[NoInfer<K>], Out>,
   ): TwoPhase<R, H, E, A, I, K, Awaited<Out>>
   /** Key-less two-phase answer with `prepare` and without `done`: `work`'s value is the answer. */
   <K extends keyof A & string, In = ArgsOf<A[NoInfer<K>]>, const Out = Answer<A[NoInfer<K>]>>(
@@ -1298,7 +1332,7 @@ interface HoldScope<E extends AnyEvent, I extends AnyEvent> {
 
 interface AcquireScope<E extends AnyEvent, I extends AnyEvent> extends HoldScope<E, I> {
   /** Aborted when this instance retires, even if acquisition finished long ago. */
-  readonly retiring: Dropped extends Cancellation ? Dropped : Cancellation
+  readonly retiring: Cancelled
 }
 
 interface HoldOptions<R, H extends string, E extends AnyEvent, I extends AnyEvent, In, Held> {
@@ -1348,21 +1382,28 @@ type SelectedHold<
   ? { readonly from: From }
   : { readonly update?: undefined })
 
+declare const HELD: unique symbol
+/** A full hold a builder made, carrying the type of its handle. A short one carries none, so no shape can name it. */
+interface Lending<Held> extends Built<'hold'> {
+  readonly [HELD]: Held
+}
+
 type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = {
   <Held = unknown>(
-    hold:
-      | ShortHold<R, H, E, I>
-      | (HoldOptions<R, H, E, I, undefined, Held> & {
-          readonly from?: readonly [] | undefined
-          readonly args?: undefined
-          readonly update?: undefined
-        }),
-  ): Built<'hold'>
+    hold: HoldOptions<R, H, E, I, undefined, Held> & {
+      readonly from?: readonly [] | undefined
+      readonly args?: undefined
+      readonly update?: undefined
+    },
+  ): Lending<Awaited<Held>>
+  // After the first, so that a handler with no parameters is typed by what a full hold takes. The compiler types it
+  // once, and as part of a short hold the state it moves to would be any string
+  (hold: ShortHold<R, H, E, I>): Built<'hold'>
   // Keep an earlier acquire annotation as a source of inference and allow an
   // undefined selection when acquire comes first.
   <In = undefined, Held = unknown, const From extends HoldFields<R, H> = undefined>(
     hold: HoldOptions<R, H, E, I, In, Held> & SelectedHold<R, H, E, I, In, Held, From>,
-  ): Built<'hold'>
+  ): Lending<Awaited<Held>>
   // TypeScript can check a named update before an inline selector. Try again
   // with args as the sole source of In. The temporary never fits any parameter
   // until inference finishes. Check the callback as a whole so all its overloads
@@ -1370,12 +1411,12 @@ type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = 
   <In = never, Held = unknown, const From extends HoldFields<R, H> = undefined>(
     hold: HoldOptions<R, H, E, I, NoInfer<In>, Held> &
       SelectedHold<R, H, E, I, In, Held, From> & { readonly update: unknown },
-  ): Built<'hold'>
+  ): Lending<Awaited<Held>>
 }
 
 type OwnOptions<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind extends 'write' | 'run', In, Out> = {
   /** What it reports is what the shape of its state says its work's progress is. */
-  readonly work: Work<In, Out, Reports<At<R, H>>, NetOf<R>>
+  readonly work: Work<In, Out, Reports<At<R, H>>, NetOf<R>, Lent<R, H>>
   /** A step for each update the work reports, in the order it reported them and before its `done`. */
   readonly progress?: (this: void, update: Reports<At<R, H>>, scope: Scope<R, H, E, I>) => Next<R, H> | void
 } & (Kind extends 'write'
@@ -1582,7 +1623,7 @@ interface Load<
   Reported,
 > {
   readonly args?: A & ((this: void, ...given: ArgsGiven<DataAt<R, H>, From, Many>) => Asked<In>)
-  readonly work: Work<In, Out, P, NetOf<R>>
+  readonly work: Work<In, Out, P, NetOf<R>, Lent<R, H>>
   /** Each surely sets no field the load is asked from. */
   readonly done: Delivering<
     Outcome<Out>,
@@ -1849,7 +1890,7 @@ type Policy<Kind> = Kind extends 'single'
     : { readonly whenPending?: undefined; readonly concurrency?: number | undefined }
 
 type OwnCall<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind, In, Args, Out, P> = Policy<Kind> & {
-  readonly work: Work<Args, Out, P, NetOf<R>>
+  readonly work: Work<Args, Out, P, NetOf<R>, Lent<R, H>>
   /** A step for each update the work reports, in the order reported and before its `done`. */
   readonly progress?: (this: void, update: P, scope: CallScope<R, H, E, I, Kind, In>) => Next<R, H> | void
   /** A step once the work has settled, while the state is active. Without it, work that fails is a defect. */
@@ -2244,6 +2285,31 @@ type LoadsKey<R, H extends string, S, E extends AnyEvent, I extends AnyEvent> = 
       }
     : { readonly loads: Why<'load', R, H, keyof Declares<S, 'loads'> & string, 'pending'> }
 
+/** The names a hold of the state at `H`, whose shape is `S`, may not take: those a state above or below it lends. */
+type FreeHoldsNot<R, H extends string, S> =
+  | Above<R, 'holds', H>
+  | (S extends { readonly states: infer C } ? { [K in keyof C]: Everywhere<C[K], 'holds'> }[keyof C] : never)
+
+type HoldTable<R, H extends string, S> = Readonly<Record<string, Built<'hold'>>> & {
+  readonly [
+    K in FreeHoldsNot<R, H, S>
+  ]?: Refused<`hold ${K} is declared by a state above or below this one, and one path declares a hold name once`>
+}
+
+type HoldsKey<R, H extends string, S, E extends AnyEvent, I extends AnyEvent> = [keyof Declares<S, 'holds'>] extends [
+  never,
+]
+  ? { readonly holds?: (this: void, hold: HoldBuilder<R, H, E, I>) => HoldTable<R, H, S> }
+  : {
+      /** What it holds, by name: each its shape names, in full, as its handle is what work borrows, and any other. */
+      readonly holds: (
+        this: void,
+        hold: HoldBuilder<R, H, E, I>,
+      ) => HoldTable<R, H, S> & {
+        readonly [K in keyof Declares<S, 'holds'>]: Lending<Declares<S, 'holds'>[K]>
+      }
+    }
+
 // ---- A definition ----
 
 declare const GIVEN_FIELD: unique symbol
@@ -2288,7 +2354,7 @@ type InferDataFields<D> = [DataKeysOf<D>] extends [never] ? {} : { readonly data
 /**
  * Infers a `Shape` from a data/states specification where required entry fields use `givenOf<T>()`: splits
  * `givenOf<T>()` fields into `Shape['given']`, keeps initialized fields in `Shape['data']`, and recursively infers
- * nested `states`, while preserving `initial`, `progress`, `reports`, `starts`, `calls`, `arms`, and `loads`.
+ * nested `states`, while preserving `initial`, `progress`, `reports`, `starts`, `calls`, `arms`, `loads` and `holds`.
  */
 export type InferShape<T> = (T extends { readonly data: infer D extends object }
   ? InferDataFields<D> & InferGivenFields<D>
@@ -2297,7 +2363,7 @@ export type InferShape<T> = (T extends { readonly data: infer D extends object }
   (T extends { readonly states: infer S extends Readonly<Record<string, unknown>> }
     ? { readonly states: { readonly [K in keyof S]: InferShape<S[K]> } }
     : {}) &
-  Pick<T, Extract<keyof T, 'initial' | 'progress' | 'reports' | 'starts' | 'calls' | 'arms' | 'loads'>>
+  Pick<T, Extract<keyof T, 'initial' | 'progress' | 'reports' | 'starts' | 'calls' | 'arms' | 'loads' | 'holds'>>
 
 type DataKey<S> = keyof Own<S> extends never
   ? { readonly data?: undefined }
@@ -2354,7 +2420,6 @@ export type Typed<R, H extends string, S, E extends AnyEvent, A extends Asks, I 
       | ((this: void, answer: AnswerBuilder<R, H, E, A, I>) => BuiltAnswers<R, H, E, A, I>)
     /** Names kept, unhandled, while this state is active. */
     readonly postpones?: readonly (E['type'] | (keyof A & string))[]
-    readonly holds?: (this: void, hold: HoldBuilder<R, H, E, I>) => Readonly<Record<string, Built<'hold'>>>
     readonly write?: (this: void, write: OwnBuilder<R, H, E, I, 'write'>) => Built<'write'>
     readonly run?: (this: void, run: OwnBuilder<R, H, E, I, 'run'>) => Built<'run'>
     /** Views of the store this one follows, by name. */
@@ -2378,7 +2443,8 @@ export type Typed<R, H extends string, S, E extends AnyEvent, A extends Asks, I 
     readonly entered?: (this: void, scope: Scope<R, H, E, I>) => Next<R, H> | void | Undone
     /** A step run as the state is left, in the step that leaves it: it gives nothing back and waits for nothing. */
     readonly exit?: (this: void, scope: Scope<R, H, E, I>) => undefined
-  } & CallsKey<R, H, S, E, I> &
+  } & HoldsKey<R, H, S, E, I> &
+  CallsKey<R, H, S, E, I> &
   ArmsKey<R, H, S, E, I> &
   LoadsKey<R, H, S, E, I>
 
@@ -2493,6 +2559,8 @@ const calling =
     const made: Record<string, unknown> = {
       ...present(policy),
       kind,
+      // Only its box is undone, so what it may borrow is what was selected when it was called
+      ...(own && noArgs(args) && { bare: true }),
       args: aimed && typeof asked === 'function' ? aim(built[0] as Fn, asked as Fn, kind, along) : asked,
       // An ask's work reports what the ask reports, each update as its own, where the call has a step for it
       work: own

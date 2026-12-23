@@ -579,3 +579,109 @@ test('the host the exemplars run on runs unfollow cleanup when a view pushes syn
     equal(h.defects(), [], `${label}: zero defects`)
   }
 })
+
+// It refuses what the system's host refuses, so an exemplar that borrows what it may not is told so here as well
+for (const [name, kernel] of Object.entries({ reference, core })) {
+  test(`the host the exemplars run on refuses to lend as the system's does, on ${name}`, async () => {
+    for (const [want, end] of Object.entries({
+      HOLD_SUPERSEDED: (h) => h.send('s', { type: 'SET', id: 'b' }),
+      HOLD_FAILED: (_h, acquires) => acquires.shift().reject(new Error('no')),
+      WORK_DROPPED: (h) => h.send('s', { type: 'CANCEL' }),
+      HOLD_LEFT: (h) => h.stop('s'),
+    })) {
+      const h = host(kernel)
+      const acquires = []
+      const seen = { waits: 'waits' }
+      // What is acquired once the test is over is there at once
+      let over
+      let scope
+      let finish
+      const work = (_input, given) => ((scope = given), new Promise((resolve) => (finish = resolve)))
+      h.start(
+        's',
+        define({
+          data: { id: 'a' },
+          holds: {
+            item: {
+              from: ['id'],
+              args: ({ id }) => id,
+              acquire: () => over || new Promise((resolve, reject) => acquires.push({ resolve, reject })),
+              release: () => {},
+            },
+          },
+          calls: { go: { kind: 'single', whenPending: 'ignore', work } },
+          on: {
+            GO: (_event, { call }) => call('go'),
+            CANCEL: (_event, { cancel }) => cancel('go'),
+            SET: ({ id }) => ({ data: { id } }),
+          },
+        }),
+      )
+      h.send('s', { type: 'GO' })
+      await h.turn()
+      let called = 0
+      const borrowed = scope.use('item', () => called++)
+      borrowed.then(
+        () => (seen.waits = 'given'),
+        ({ code }) => (seen.waits = code),
+      )
+      await h.turn()
+      equal(seen.waits, 'waits')
+      end(h, acquires)
+      await h.turn()
+      // Its state is left with its work, and the system tells work that it was dropped first
+      equal([seen.waits, called], [want === 'HOLD_LEFT' ? 'WORK_DROPPED' : want, 0], want)
+      over = {}
+      finish()
+      for (const { resolve } of acquires) resolve({})
+      await h.settled()
+    }
+  })
+
+  test(`the host the exemplars run on tells a borrow that its hold is retired, or its work dropped, on ${name}`, async () => {
+    for (const event of ['SET', 'CANCEL']) {
+      const h = host(kernel)
+      let scope
+      let done
+      const log = []
+      const work = (_input, given) => ((scope = given), new Promise((resolve) => (done = resolve)))
+      h.start(
+        's',
+        define({
+          data: { id: 'a' },
+          holds: {
+            item: {
+              from: ['id'],
+              args: ({ id }) => id,
+              acquire: (id) => id,
+              release: (id) => void log.push(`release ${id}`),
+            },
+          },
+          calls: { go: { kind: 'single', whenPending: 'ignore', work } },
+          on: {
+            GO: (_event, { call }) => call('go'),
+            CANCEL: (_event, { cancel }) => cancel('go'),
+            SET: () => ({ data: { id: 'b' } }),
+          },
+        }),
+      )
+      await h.turn()
+      h.send('s', { type: 'GO' })
+      await h.turn()
+      const borrowed = scope.use(
+        'item',
+        (item, { signal }) =>
+          new Promise((resolve) =>
+            signal.addEventListener('abort', () => (log.push(`told of ${item}`), resolve()), { once: true }),
+          ),
+      )
+      await h.turn()
+      equal(log, [])
+      h.send('s', { type: event })
+      await borrowed
+      done()
+      await h.settled()
+      equal(log, event === 'SET' ? ['told of a', 'release a'] : ['told of a'])
+    }
+  })
+}

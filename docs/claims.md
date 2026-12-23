@@ -12,11 +12,11 @@ kind’s suite exports where it has a suite, and in a file the kind’s project 
 
 | Stage | Is | Needs | Held |
 |---|---|---|---|
-| 1 | The contract and the reference | 115 | 115 |
-| 2 | Exemplars and the typed door | 67 | 67 |
-| 3 | Models | 28 | 28 |
-| 4 | The kernel and the simulated host | 124 | 124 |
-| 5 | The runtime | 59 | 59 |
+| 1 | The contract and the reference | 117 | 117 |
+| 2 | Exemplars and the typed door | 69 | 69 |
+| 3 | Models | 30 | 30 |
+| 4 | The kernel and the simulated host | 127 | 127 |
+| 5 | The runtime | 61 | 61 |
 | 6 | apack moves | 35 | 35 |
 
 ## Kinds of evidence
@@ -199,6 +199,9 @@ kind’s suite exports where it has a suite, and in a file the kind’s project 
 | `held.released-in-order` | Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. An outstanding update delays later release instructions on the same exit until it settles or skips. The host preserves a published exit’s release order when the gate closes, independently of other exits. | review of pull request 195 | conformance, by stage 1: `conformance/held.ts`<br>differential, by stage 4: `checks/differential/changing-holds.test.mjs`, `checks/differential/host-updates.test.mjs`, `checks/differential/kernel.test.mjs` |
 | `held.release-is-awaited` | A release is awaited, and whatever waits for its state to be gone waits for it. | settled-writes RFC §2.6, §11.1 | conformance, by stage 1: `conformance/held.ts`<br>model, by stage 3: `models/index.ts`<br>differential, by stage 4: `checks/differential/kernel.test.mjs` |
 | `held.reports-while-held` | Only the live adapter may report. Its generation reports from acquisition until failure or retirement. An update reports only during that operation. A postponed update report remains valid only while its revision is current. Each is handled as an event the state raised, and is judged when its turn comes: one reported after the state was left takes no step, and one that was kept is dropped if the state has been left by the time it is handled. | docs/design.md, What the contract has so far | conformance, by stage 1: `conformance/held.ts`<br>differential, by stage 4: `checks/differential/host-updates.test.mjs`, `checks/differential/kernel.test.mjs` |
+| `held.borrow-scope` | Only work borrows, with `use(name, callback)`. It names a full hold of the state that declared the work or of a state above it, whichever states are active below. A started state has its own scope. A short hold is private, whatever layer it is asked through. A private or unknown name rejects as `HOLD_UNKNOWN` and is a defect. One path cannot declare a hold name twice, a short or unlisted hold included, and states beside each other can. The typed door gives each handle the type its shape declares. No step, selector, lifecycle handler or adapter is given `use`. | docs/held-finished.md, Visibility and typing | conformance, by stage 1: `conformance/borrow.ts`<br>differential, by stage 4: `checks/differential/host-borrow.test.mjs`<br>types, by stage 2: `type-tests/borrow.ts`<br>exemplar, by stage 2: `exemplars/index.ts` |
+| `held.borrow-target` | Work can borrow only the selection its input was chosen with: by `prepare`, before its change; at dispatch, for an answer without one and for a call whose author wrote `args`; at issue, for a call without; and as they are selected, for a write, a run and a load, whose polls keep it while their input does. Taking it runs no selector. It is never moved to another selection. A borrow waits for that revision alone, is granted only once a published step made it ready, and rejects as `HOLD_SUPERSEDED`, `HOLD_FAILED` with the phase and cause, or `HOLD_LEFT` where it cannot be. An intermediate selection of one step, and one whose arguments recur after another was selected, are superseded. | docs/held-finished.md, Binding the request and Grant or wait | conformance, by stage 1: `conformance/borrow.ts`<br>model, by stage 3: `models/index.ts`<br>differential, by stage 4: `checks/differential/borrow-bindings.test.mjs`, `checks/differential/host-borrow.test.mjs`<br>real, by stage 5: `checks/real/git-owner.test.mjs` |
+| `held.borrow-lifetime` | A borrow lasts from just before its callback is called until what it returned has settled, and ends before `use` settles with the same value or error. A release waits for every borrow of its instance and an update for none. The callback’s signal aborts when its work is cancelled, dropped or lands, or when the instance retires, and only retirement aborts `retiring`, once, before any borrow is waited for. Landing takes back what still waits, even while progress delays its step. Once work is cancelled or has landed it borrows nothing, which wins over an exit in the same step. Work that holds a borrow never waits for another: that rejects as `HOLD_BUSY`. Borrowing takes no step and writes nothing. | docs/held-finished.md, Grant or wait and Two cancellation scopes | model, by stage 3: `models/index.ts`<br>differential, by stage 4: `checks/differential/host-borrow.test.mjs`<br>real, by stage 5: `checks/real/git-owner.test.mjs` |
 
 ## Timers
 

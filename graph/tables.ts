@@ -80,7 +80,7 @@ export const STATE_KEYS = {
       steps: { done: 1, progress: 1 },
       ofData: [],
       outside: ['args', 'work'],
-      values: ['concurrency', 'kind', 'whenPending'],
+      values: ['concurrency', 'kind', 'whenPending', 'bare'],
     },
   },
   holds: {
@@ -90,7 +90,7 @@ export const STATE_KEYS = {
       steps: { acquired: 0, failed: 1 },
       ofData: ['args'],
       outside: ['acquire', 'update', 'release'],
-      values: ['from'],
+      values: ['from', 'private'],
     },
   },
   write: { holds: 'entry', built: true, options: OWN_WORK },

@@ -584,6 +584,8 @@ interface ShortHeld {
  * and returning its result so the host waits on an asynchronous cleanup.
  */
 const shortHold = (acquire: Fn): Table => ({
+  // Its handle is only its own cleanup, which no work may be lent
+  private: true,
   args: (data: Data) => data,
   acquire: wrapAcquire((input, hostScope, call) => {
     // Setup can fail before the host learns of it. Detach before notifying listeners.

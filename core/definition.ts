@@ -92,6 +92,8 @@ export interface Node {
   /** The calls that may be called from it. Chained. */
   readonly calls: Table<Called>
   readonly holds: readonly (readonly [string, Hold])[]
+  /** The names work of it may borrow: those it and the states above it hold that are not private. Chained. */
+  readonly lends: Table<true> | undefined
   readonly write: Write | undefined
   readonly run: Run | undefined
   readonly setup: Def['setup']
@@ -150,6 +152,8 @@ interface Names {
   readonly sorts: Map<string, { readonly where: string; readonly sort: string }>
   /** Those the states above the one being read declare, and where. */
   readonly above: ReadonlyMap<string, string>
+  /** The holds the states above declare, and where. */
+  readonly holds: ReadonlyMap<string, string>
 }
 const TABLES = Object.freeze([
   'on',
@@ -198,6 +202,8 @@ const uncallable = (def: Def, where: string): string | undefined => {
     if (!maybe(hold['args']) || !maybe(hold['acquired']) || !maybe(hold['failed']))
       return `${where} holds ${name} with an args, acquired or failed that is not a function`
     if (!maybe(hold['update'])) return `${where} holds ${name} with an update that is not a function`
+    if (hold['private'] !== undefined && hold['private'] !== true)
+      return `${where} holds ${name} as private with ${String(hold['private'])}, which is not true`
     const from = hold['from']
     if (from !== undefined && !(Array.isArray(from) && from.every((field) => typeof field === 'string')))
       return `${where} holds ${name} from what is not a list of fields`
@@ -236,6 +242,8 @@ const uncallable = (def: Def, where: string): string | undefined => {
     if (!fn(call['work'])) return `${where} calls ${name} with no work`
     if (!maybe(call['args']) || !maybe(call['progress']) || !maybe(call['done']))
       return `${where} calls ${name} with an args, progress or done that is not a function`
+    if (call['bare'] !== undefined && call['bare'] !== true)
+      return `${where} calls ${name} as bare with ${String(call['bare'])}, which is not true`
     const whenPending = call['whenPending']
     if (whenPending !== undefined) {
       if (kind === 'many') return `${where} calls ${name} with a whenPending, which a many call does not take`
@@ -302,7 +310,7 @@ const build = (
   writes: string | undefined,
   /** The definitions reached as states another starts, each read once however often it is reached. */
   seen: Map<Def, Slot>,
-  names: Names = { sorts: new Map(), above: new Map() },
+  names: Names = { sorts: new Map(), above: new Map(), holds: new Map() },
 ): Node | string => {
   if (!table(def)) return `${where} is not a definition`
   if (decl(def, 'write') !== undefined) {
@@ -341,6 +349,13 @@ const build = (
       }
       declared.push({ kind, name, declared: one as Declared, from, child: undefined })
     }
+  }
+  // A path declares a hold name once, a private one's included, so a name is one hold wherever it is asked for
+  const held = new Map(names.holds)
+  for (const [name] of holds) {
+    const above = held.get(name)
+    if (above !== undefined) return `${where} holds ${name}, which ${above} above it holds already`
+    held.set(name, where)
   }
   const below = new Map(names.above)
   for (const kind of NAMED) {
@@ -424,6 +439,14 @@ const build = (
     for (const name of Object.keys(callable)) set(calls, name, { depth, call: callable[name] as Call })
   }
 
+  let lends = above?.lends
+  const lent = holds.filter(([, hold]) => !hold.private)
+  if (lent.length > 0) {
+    const table = chained(above?.lends)
+    for (const [name] of lent) set(table, name, true)
+    lends = Object.freeze(table)
+  }
+
   const starts = chained(above?.starts)
   const loads = chained(above?.loads)
   const reads = chained(above?.reads)
@@ -462,6 +485,7 @@ const build = (
     arms: Object.freeze(arms),
     calls: Object.freeze(calls),
     holds,
+    lends,
     write: decl(def, 'write'),
     run: decl(def, 'run'),
     setup: decl(def, 'setup'),
@@ -483,7 +507,7 @@ const build = (
         node,
         writes,
         seen,
-        { sorts: names.sorts, above: below },
+        { sorts: names.sorts, above: below, holds: held },
       )
       if (typeof made === 'string') return made
       set(states, name, made)

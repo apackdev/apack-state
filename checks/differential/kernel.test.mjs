@@ -12,7 +12,10 @@ import { answered, define, defined, FORWARD_WORK, given, prepared } from '../../
 import { History, execute } from '../../contract/ownership.ts'
 import { core } from '../../core/index.ts'
 import { reference } from '../../reference/index.ts'
+import { readBindings } from './bindings.mjs'
 
+/** The names anything here is held under, and one that nothing is. */
+const HELD = ['h', 'h1', 'h2', 'watch', 'nothing']
 const SEQUENCES = Number(process.env.SEQUENCES ?? 12000)
 const FIRST = Number(process.env.SEED ?? 1)
 const LENGTH = 48
@@ -1914,7 +1917,8 @@ const sequence = (seed, seen) => {
         const checkpoint = replayThisStep && side.kernel === core ? side.history.fork() : undefined
         const stepped = untouched(() => execute(side.history, side.kernel, before, given, unitOf(side, mode, every)))
         side.config = stepped.config
-        return { ...stepped, before, checkpoint, calls, kept, made }
+        const outputs = readBindings(side.kernel, stepped.outputs, HELD)
+        return { ...stepped, outputs, before, checkpoint, calls, kept, made }
       } catch (error) {
         return { threw: String(error) }
       } finally {
@@ -1986,7 +1990,7 @@ const sequence = (seed, seen) => {
       rows = replay.rows
       stashed = ours.kept
       const again = execute(ours.checkpoint, core, ours.before, forAgain, unitOf(replay, mode, every))
-      deepStrictEqual(again.outputs, ours.outputs, `a configuration was written to: ${where}`)
+      deepStrictEqual(readBindings(core, again.outputs, HELD), ours.outputs, `a configuration was written to: ${where}`)
       deepStrictEqual(
         core.snapshot(again.config),
         core.snapshot(ours.config),
@@ -2094,7 +2098,7 @@ const both = (name, inputs, setup) => {
     const [theirs, ours] = sides.map((side) => {
       const stepped = untouched(() => execute(side.history, side.kernel, side.config, copy(input)))
       side.config = stepped.config
-      return stepped.outputs
+      return readBindings(side.kernel, stepped.outputs, HELD)
     })
     deepStrictEqual(ours, theirs, `the outputs differ: ${where}`)
     deepStrictEqual(frozenness(ours), frozenness(theirs), `what the outputs hold is not as frozen: ${where}`)

@@ -1,0 +1,114 @@
+# Row 21 scoped borrowing
+
+[Row 21](held-at-the-edge-execution.md#21-borrow-a-resource-in-work) lets work use what a state holds. [The
+design](../held-finished.md#borrowing) says what a borrow is, and [what is built](../design.md) how it is kept.
+Teardown budgets and `borrowGraceMs` are the next row's. Until then a borrow that never ends holds up the release of
+what it has.
+
+## Who decides what
+
+| Part | Decides |
+|---|---|
+| Kernel | Which selection each launch is bound to (`borrows`, read by `binding`), and what each slot is (`availability`) |
+| [Host](../../host/borrow.ts) | Whether a borrow is granted, waits or is refused, from those two alone |
+| Door | Which names a piece of work can ask for, and the type of each handle |
+
+The host takes no step for a borrow. An acquire of what never changes is marked `fixed`, since a kernel past its limit
+on steps says nothing of one that failed, and whoever acquired it then has to.
+
+## Reproduce
+
+```sh
+npm run conformance
+node --test checks/differential/{borrow-bindings,host-borrow}.test.mjs
+node --test checks/core/borrow-cost.test.mjs checks/real/git-owner.test.mjs
+npm run package:smoke
+```
+
+[The cases](../../conformance/borrow.ts) say what a launch is bound to and what is said of a slot, on each kernel. [A
+seeded comparison](../../checks/differential/borrow-bindings.test.mjs) draws 1,500 programs and compares the binding
+of every launch and every output. [The host's tests](../../checks/differential/host-borrow.test.mjs) run on both
+kernels.
+
+[The models](../../models/borrow.ts) run every order of publishing, settling and waking for each short script. In
+`target` the work is launched before, between and after selections of A, B and C, with an update or a replacement, and
+with the store's watermark behind. In `lifetime` it borrows as its state is left, beside another borrower, and across
+two holds. What should happen is worked out from the published trace and not asked of the host. They visit 65,082 and
+1,618 orders on each kernel.
+
+[The Git owner](../../exemplars/git-owner.ts) keeps a repository and its watcher as one session. It was written
+without widening the door. [Its tests](../../checks/real/git-owner.test.mjs) run it over disposable repositories with
+real Git. A filter that waits for a file holds `git add` in the middle, so a switch can come before dispatch, during
+it and after it. They read each index to see which repository a write reached. The watcher there is a controlled one.
+It does as the pinned `@apackdev/git` does where that matters: an error closes a watch, and how closing went is
+dropped. The package itself is not run here, and the exemplar's session has no queue of its own, so a switch inside
+such a queue is not tried.
+
+An abort listener is written `() => void close()`. One that returns the promise of `close` has its rejection thrown by
+Node, where no caller can catch it.
+
+## Cost
+
+Node 24.16.0 counts the blocks of code that run. The counts move by a few from run to run, and do not depend on how
+fast or busy the machine is. Each row is one borrow or one step, with 1, 100 and 1,000 of what is varied. A scan would
+add at least one block for each.
+
+| Counted | Varied | 1 | 100 | 1,000 |
+|---|---|---:|---:|---:|
+| Launch and its binding | Holds in sight | 168 | 179 | 171 |
+| Grant and return | Holds in sight | 575 | 557 | 537 |
+| Grant and return | Others borrowing the same | 583 | 637 | 723 |
+| Grant and return | Others borrowing another | 570 | 624 | 724 |
+| Cancel one that waits | Others waiting | 416 | 501 | 554 |
+| A step that decides one hold | Others waiting for another | 509 | 560 | 613 |
+
+What growth there is comes from the depth of the kernel's maps. The same work takes 91 store transactions with a
+borrow and 91 without. The kernel's configuration is as large after 1,000 selections as after one. With forced GC
+nothing of a borrow is reachable after success, rejection, cancellation, waiting, retirement, drain or close. No map
+or set of the host grows as states are entered and left.
+
+A step of a program without holds runs one block more for an edit (203 to 204), 11 more for a call (1,666 to 1,677)
+and four more for an ask (154 to 158) than at base `5d16c076`. With a hold that follows a field, an edit of that field
+goes from 255 to 280 blocks, and an edit of another from 185 to 188.
+
+Instantiations by `tsc --noEmit --extendedDiagnostics` over `type-tests/*.ts`, with the settings of
+`tsconfig.base.json`, first with the base's own files and then with [the new one](../../type-tests/borrow.ts):
+
+| TypeScript | Base | Here, the same files | With the new file |
+|---|---:|---:|---:|
+| 5.7.3 | 3,153,593 | 3,234,490 | 3,286,781 |
+| 6.0.3 | 2,162,987 | 2,201,087 | 2,238,183 |
+| 7.0.2 | 2,380,449 | 2,429,772 | 2,468,443 |
+
+## What would break these guarantees
+
+Each of these was changed in a copy of the tree, and failed the check beside it.
+
+| Claim | Change | What fails |
+|---|---|---|
+| `held.borrow-scope` | Bind work to what is held below its own state | `work sees what the state that declared it holds and those above…` |
+| `held.borrow-target` | Bind a bare call at dispatch | `prepare binds before its change…` |
+| `held.borrow-target` | Give each launch of a poll a new binding | `a poll borrows what its input was selected with…` |
+| `held.borrow-target` | Treat a selection made only within a step as the one that recurred | `what was selected only within a step is lent to nobody…` |
+| `held.borrow-target` | Keep what a handler changed though it was taken back | `a handler that is taken back leaves no binding…` |
+| `held.borrow-target` | Grant what was woken without looking whether its work is over | `a borrow that was woken looks again…` |
+| `held.borrow-lifetime` | Leave a borrow registered once it is over | `work that borrows never waits for another…` |
+| `held.borrow-lifetime` | Abort only the acquire's signal at close | `closing refuses what waits…` |
+
+## Minimal failures
+
+- Select again while a hold's acquire fails, then leave. The host recorded the failure under the generation's number,
+  though the kernel says it under the slot's, and kept that record for good. The same was left behind by a `failed`
+  handler that leaves its state, and by an acquire that failed after the system had closed. A failure is now kept only
+  for what never changes, and only until the step that takes it is published.
+- Declare a full hold whose `acquired` takes no parameters and moves to another state. With the short hold as the
+  builder's first overload the compiler typed that state as any string, and the graph no longer had the move. The full
+  hold's overload comes first.
+- Forge the receipt of an acquire past the limit on steps. The kernel gives back what was acquired and says no more, and
+  work that waited for it waited until its state was left. It is now refused as `HOLD_FAILED`, as below the limit.
+- Let work fail while a borrow it did not await is open. The borrow is aborted with it, and its rejection was one that
+  nobody handled, which ends a Node process.
+- Refresh the status before the answer to a stage has arrived. The first panel ignored what it was told and showed the
+  old list for good. It now asks again once its last stage is done, as apack does.
+- Remove a repository's directory while `git add` still waits in it. The test hung about one run in two. What was made
+  last is now taken down first.

@@ -346,6 +346,37 @@ export interface WorkScope extends Signalled {
    * not the work is still live.
    */
   readonly defect: (error: unknown) => void
+  /**
+   * Borrows what the state that declared this work, or one above it, holds under `name`: the instance of the very
+   * selection the work's input was chosen with, waited for where it is not ready. `callback` is given the handle and
+   * must finish with it before what it returns settles, which is what this gives. A release waits for it. A borrow
+   * that cannot be granted rejects with a `BorrowError`, and the callback is never called.
+   */
+  readonly use: <T>(name: string, callback: Borrowing<T>) => PromiseLike<Awaited<T>>
+}
+
+/** What a borrow is given beside the handle. */
+export interface BorrowScope {
+  /** Aborted when the work that borrows is cancelled or lands, and when the instance retires. */
+  readonly signal: Cancellation
+}
+
+export type Borrowing<T> = (held: unknown, scope: BorrowScope) => T
+
+/**
+ * Why a borrow was refused. `WORK_DROPPED`: the work was cancelled or has landed. `HOLD_UNKNOWN`: nothing the work can
+ * see is held under that name, or it is a short hold's, which is private. `HOLD_LEFT`: the state that held it was left.
+ * `HOLD_SUPERSEDED`: another selection was made since the work's input was. `HOLD_FAILED`: that selection failed.
+ * `HOLD_BUSY`: it would have to wait while this work already borrows something, which could wait for itself.
+ */
+export type BorrowCode = 'WORK_DROPPED' | 'HOLD_UNKNOWN' | 'HOLD_LEFT' | 'HOLD_SUPERSEDED' | 'HOLD_FAILED' | 'HOLD_BUSY'
+
+/** What a refused borrow rejects with. One that `HOLD_FAILED` says in what phase, and why. */
+export interface BorrowError extends Error {
+  readonly code: BorrowCode
+  readonly phase?: HoldFailure['phase']
+  /** The failure of that phase, with what was thrown as its `error`. */
+  readonly cause?: WorkFailure
 }
 
 /** Work: a value in, a value out, a promise of one, or a throw. It is never called by a kernel. */
@@ -420,6 +451,15 @@ export type WorkOutcome =
 export type Settled = { readonly ok: true } | { readonly ok: false; readonly failure: WorkFailure }
 
 /**
+ * Why a selection cannot be served: its `args` failed (`select`), a call of the adapter did, or the system had taken
+ * every step its limit allows before it was ready (`limit`).
+ */
+export interface HoldFailure {
+  readonly phase: 'select' | 'acquire' | 'update' | 'release' | 'limit'
+  readonly cause: WorkFailure
+}
+
+/**
  * An ask whose answer waits for work. `prepare` runs in the step the ask arrives in and returns what the work is
  * given (the ask's `args` where there is no `prepare`), `prepared(input, next)` to change as well, or `answered(...)`
  * to answer at once and launch nothing. `done`, where declared, runs in a step of its own once the work has settled,
@@ -472,6 +512,8 @@ export interface Hold {
   readonly acquired?: (scope: StepScope) => Next | void
   /** Receives current acquisition and update failures, plus failed teardown while awaiting replacement. */
   readonly failed?: (failure: WorkFailure, scope: StepScope) => Next | void
+  /** Work cannot borrow it. What the door makes of a short hold is private, since its handle is only its cleanup. */
+  readonly private?: true
 }
 
 /**
@@ -563,6 +605,11 @@ export interface Call {
   readonly concurrency?: number
   /** A part of the step that calls it: what its work is given. Without it, the work is given `input`. */
   readonly args?: (input: unknown, data: Data, key: string | undefined) => unknown
+  /**
+   * `args` only unpacks `input`, as the door's does where its author wrote none. The call then borrows what was
+   * selected when it was called, as one with no `args` does, and not what is once its `args` has run.
+   */
+  readonly bare?: true
   readonly work: Work
   /** Takes each update the work reports, in a step, in the order reported. */
   readonly progress?: (update: unknown, scope: CallScope) => Next | void
@@ -1201,6 +1248,21 @@ export interface StepLog {
   readonly sent: readonly Sent[]
 }
 
+declare const BORROWS: unique symbol
+/** What work may borrow, as a value only the kernel that launched it reads. It keeps no configuration. */
+export interface Borrows {
+  readonly [BORROWS]: never
+}
+
+/**
+ * The selection of a hold that work is bound to: that of its slot at `revision`, which no later one replaces. A
+ * `revision` of 0 was selected and replaced within one step, so it is superseded wherever the slot is.
+ */
+export interface HoldBinding {
+  readonly slot: number
+  readonly revision: number
+}
+
 /** A lifecycle decision's immutable chain of changing slots. Omitted for independent actions. */
 interface ResourceEffect {
   readonly causes?: readonly number[]
@@ -1217,6 +1279,8 @@ export type Output =
   /**
    * Call `fn(input, { signal })`, and say how it ended as `settled`. The work of an answer names the ask it answers
    * by its asker's token, as `asked`, so a runtime can say whose a later step about it is. Other work names none.
+   * `borrows` is what it may borrow, as it was when `input` was chosen: `binding` reads it. There is none where
+   * neither its state nor one above it holds anything that is not private.
    */
   | {
       readonly kind: 'launch'
@@ -1225,6 +1289,7 @@ export type Output =
       readonly fn: Work
       readonly input: unknown
       readonly asked?: string
+      readonly borrows?: Borrows
     }
   /**
    * Call `fn(input, { signal, report })`, keep what it gives under `hold`, and say how it ended as `acquired`.
@@ -1238,6 +1303,11 @@ export type Output =
       readonly fn: Acquire
       readonly input: unknown
       readonly release: (held: unknown) => unknown
+      /**
+       * Work can borrow it and it never changes. No step past the limit says that it failed, or that it was given back
+       * since how it was acquired was not confirmed, so whoever acquires it has to.
+       */
+      readonly fixed?: true
     })
   /** Reconfigure the current generation. Its reports are tied to this operation. */
   | (ResourceEffect & {
@@ -1247,13 +1317,19 @@ export type Output =
       readonly fn: Update
       readonly input: unknown
     })
-  /** One final decision per changed slot, staged before callbacks of the publishing step. */
+  /**
+   * One final decision per changed slot, staged before callbacks of the publishing step. A `failed` one says why.
+   * A hold that never changes is said only what its other outputs and its host do not say already. It is pending from
+   * its `acquire`, and left by its `abort` or `release` if it had not failed. Past the limit on steps nothing is said
+   * of an acquire that failed. Of a private one nothing is said, unless its release has to wait for another's.
+   */
   | (ResourceEffect & {
       readonly kind: 'availability'
       readonly slot: number
       readonly hold: number
       readonly revision: number
       readonly status: 'pending' | 'ready' | 'failed' | 'left'
+      readonly failure?: HoldFailure
       readonly supersede?: number
       /** On exit, issue release only after this generation's release has been issued or abandoned. */
       readonly after?: number
@@ -1437,6 +1513,8 @@ export interface Kernel {
    * every state, for an owner, for an asker or for what is not there, and for what is no input.
    */
   stateOf(config: Config, input: Untimed): string | undefined
+  /** What work launched with `borrows` is bound to under `name`, or `undefined` where nothing it may borrow is. */
+  binding(borrows: Borrows, name: string): HoldBinding | undefined
   /** Every running state by its address, in a map with no prototype. */
   snapshot(config: Config): Readonly<Record<string, Value>>
   /**

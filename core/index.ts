@@ -25,7 +25,10 @@ import {
   given,
   type Handled,
   type Handler,
+  type Borrows,
   type Hold,
+  type HoldBinding,
+  type HoldFailure,
   type Input,
   isAnswered,
   isForwarded,
@@ -165,6 +168,7 @@ interface Waiting {
   readonly input: unknown
   /** What its work is given. */
   readonly given: unknown
+  readonly borrows: Lent | undefined
 }
 
 /**
@@ -222,6 +226,8 @@ interface Running {
   readonly line: readonly number[]
   /** Whoever the state an input started belongs to, and so everything started under it. */
   readonly owner: string | undefined
+  /** What each hold on its path that work may borrow has selected, by name. */
+  readonly bound: PMap<Bound>
 }
 
 /** Work that was launched and has not settled. Not `flying`, it was dropped and is only waited for. */
@@ -288,10 +294,12 @@ interface Selection {
   readonly retiring?: boolean
   readonly left?: boolean
   readonly blocked?: boolean
-  readonly failure?:
-    | { readonly phase: 'acquire' | 'release' | 'update'; readonly input?: Captured; readonly cause: WorkFailure }
-    | undefined
+  readonly failure?: (HoldFailure & { readonly input?: Captured }) | undefined
+  /** Why there is no target, where its args gave none. */
+  readonly invalid?: WorkFailure | undefined
+  /** What was last said of the slot, or is known without being said. */
   readonly status?: Availability['status']
+  readonly said?: WorkFailure | undefined
   /** Index of the output reserved at entry, consumed in this step's selection pass. */
   readonly reservation?: number | undefined
 }
@@ -312,7 +320,7 @@ interface HoldEntry {
   /** Only an update can delay issuing subsequent releases on this exit. */
   readonly after?: number | undefined
   readonly nextRelease?: number | undefined
-  readonly changing?: Selection
+  readonly selection: Selection
   readonly hold: Hold
   /** When it came to be held, among everything kept in order; 0 until then. */
   readonly since: number
@@ -382,6 +390,7 @@ interface Wanted {
   readonly key: string | undefined
   readonly args: Captured
   readonly at: number
+  readonly borrows?: Lent | undefined
 }
 
 /** One thing a declaration has live: a state it started, a view it follows or a read it launched. */
@@ -396,6 +405,8 @@ interface Live {
   readonly held: unknown
   /** The deliveries that led to it being asked, each by `heardAs`: what it delivers may not ask any of them again. */
   readonly because: readonly string[]
+  /** What a read may borrow each time it is asked again with the same. */
+  readonly borrows: Lent | undefined
 }
 
 /** The delivery a step began with, which everything the step does follows from. */
@@ -512,6 +523,25 @@ interface Calling {
   readonly name: string
   readonly input: unknown
   readonly key: string | undefined
+  /** What a call whose author wrote no `args` may borrow, as it was called. */
+  readonly borrows: Lent | undefined
+}
+
+/**
+ * The selection of a hold, as what is launched is bound to it. One made of fields this step changed has no number
+ * until the step has made its last change. Until then it is this step's own to write to, and holds what the fields
+ * held: whatever was bound to it meanwhile keeps the very object, so nothing has to be found to be told.
+ */
+interface Bound {
+  readonly slot: number
+  revision: number
+  values?: readonly unknown[]
+}
+
+/** What work may borrow: the names its state sees, and the hold each is bound to. A launch shares both. */
+interface Lent {
+  readonly names: NonNullable<Node['lends']>
+  readonly bound: PMap<Bound>
 }
 
 interface Working {
@@ -585,6 +615,8 @@ interface Working {
   doing: Cause | undefined
   /** Where in `handled` each handler of this step is, by its count. */
   readonly places: number[]
+  /** What this step bound to fields it had changed, to be numbered as it ends. */
+  readonly bindings: Bound[]
   /**
    * The delivery of a follow or a load this step began with. Whatever the step does follows from it, raised events
    * included, so nothing the step does may ask it again, nor what led to it being asked.
@@ -939,14 +971,13 @@ function* leave(
   if (level.holds.length > 0) {
     // Those still being acquired first, as declared, then those held, in the order they came to be
     const holds = level.holds.filter(Boolean).map((id) => must(get(w.s.holds, id)))
-    if (holds.length > 1)
-      holds.sort((a, b) => a.since - b.since || (a.changing?.slot ?? a.id) - (b.changing?.slot ?? b.id))
+    if (holds.length > 1) holds.sort((a, b) => a.since - b.since || a.selection.slot - b.selection.slot)
     for (let hold of holds) {
       if (!hold.retirement) hold = { ...hold, retirement: w.tracing ?? NO_PLACES }
       // Link just the suffix blocked behind an update. No sibling waits
       // for release completion, and separate exits have separate lists.
       if (hold.status === 'updating' || (hold.status === 'held' && order.tail !== undefined)) {
-        const slot = hold.changing?.slot ?? hold.id
+        const { slot } = hold.selection
         if (order.tail !== undefined) {
           const prior = must(get(w.s.holds, order.tail))
           w.s.holds = put(w.s.holds, order.tail, { ...prior, nextRelease: slot })
@@ -954,39 +985,7 @@ function* leave(
         }
         order.tail = slot
       }
-      if (hold.changing) {
-        depart(w, hold, hold.changing)
-        continue
-      }
-      if (hold.status === 'held') {
-        if (hold.after !== undefined) {
-          // Revoke entry-only reports immediately, even though release must wait.
-          w.out.push({
-            kind: 'availability',
-            ...causedBy(hold.retirement),
-            slot: hold.id,
-            hold: hold.id,
-            revision: 1,
-            status: 'left',
-            after: hold.after,
-            retiring: true,
-          })
-          w.s.holds = put(w.s.holds, hold.id, hold)
-        } else {
-          w.out.push({ kind: 'release', hold: hold.id, fn: hold.hold.release, ...causedBy(hold.retirement) })
-          w.s.holds = put(w.s.holds, hold.id, { ...hold, status: 'releasing' })
-        }
-        w.s.busy++
-      } else if (begunHere(w, hold.id)) {
-        // One this step began to acquire is never acquired, and is owed nothing
-        w.withdrawn.push(hold.id)
-        w.s.holds = drop(w.s.holds, hold.id)
-        w.s.busy--
-        crossOff(w, hold.line, hold.owner)
-      } else {
-        w.out.push({ kind: 'abort', id: hold.id, ...causedBy(hold.retirement) })
-        w.s.holds = put(w.s.holds, hold.id, { ...hold, status: 'leaving' })
-      }
+      depart(w, hold, hold.selection)
     }
   }
 
@@ -1021,14 +1020,14 @@ const captureArgs = (w: Working, input: unknown, subject: string, starts = false
   return args
 }
 
-/** What `args` makes of a state's data, or that it threw: a defect, and the declaration asks for nothing. */
+/** What `args` makes of a state's data, or how it failed: a defect, and the declaration asks for nothing. */
 const argsOf = (
   w: Working,
   r: Running,
   level: Level,
   what: string,
   args: ((data: Data) => unknown) | undefined,
-): { readonly input: unknown } | undefined => {
+): { readonly input: unknown; readonly failed?: undefined } | { readonly failed: WorkFailure } => {
   if (args === undefined) return { input: undefined }
   try {
     const input = args(visible(r, level.node.depth))
@@ -1039,9 +1038,13 @@ const argsOf = (
       ...(isRefused(error) ? {} : { error }),
       inStep: true,
     })
-    return undefined
+    return { failed: unselected(error) }
   }
 }
+
+/** Why there is nothing to acquire with, as whoever would borrow it is told. */
+const unselected = (error: unknown): WorkFailure =>
+  Object.freeze({ kind: 'failed', message: textOf(error), ...(isRefused(error) ? {} : { error }) })
 
 const OWN_WORK = Object.freeze(['write', 'run'] as const)
 const NO_READS: Node['reads'][string] = Object.freeze([])
@@ -1070,16 +1073,31 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
   let work = level.work
   let write = 0
 
+  let { bound } = r
+
   for (const [name, hold] of node.holds) {
-    const dynamic = !!hold.from?.length
+    const dynamic = follows(hold)
     const made = dynamic ? { input: undefined } : argsOf(w, r, level, `hold ${name}`, hold.args)
-    // Keep positions stable for the compiled field index, including after an entry-only failure.
-    if (made === undefined) {
+    // Keep positions stable for the compiled field index. What no work can ask for is not kept to say why it failed.
+    if (made.failed && hold.private) {
       holds.push(0)
       continue
     }
     const id = nextId(w)
-    if (dynamic) markHold(w, id)
+    const target = { revision: 1, input: undefined, because: w.tracing ?? NO_PLACES }
+    const selection: Selection = dynamic
+      ? { slot: id, revision: 0, reservation: w.out.length }
+      : made.failed
+        ? { slot: id, revision: 1, dependencies: NO_FIELDS, invalid: made.failed }
+        : {
+            slot: id,
+            revision: 1,
+            dependencies: NO_FIELDS,
+            target,
+            flight: { id, target, cancelled: false },
+            status: 'pending',
+          }
+    if (dynamic || made.failed) markHold(w, id)
     w.s.holds = put(w.s.holds, id, {
       id,
       run: r.run,
@@ -1087,17 +1105,20 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
       depth,
       where,
       name,
-      status: 'acquiring',
+      status: made.failed ? 'vacant' : 'acquiring',
       ...(w.tracing && { origin: w.tracing }),
-      ...(dynamic ? { changing: { slot: id, revision: 0, reservation: w.out.length } } : {}),
+      selection,
       hold,
       since: 0,
       line: r.line,
       owner: r.owner,
     })
     holds.push(id)
+    if (!hold.private) bound = put(bound, name, dynamic ? unnumbered(w, id, hold, r.data) : numbered(id, 1))
+    if (made.failed) continue
     owe(w, r.line, r.owner)
     w.s.busy++
+    // For one that follows its fields this only keeps the place, and what it has selected takes it or nothing does
     w.out.push({
       kind: 'acquire',
       hold: id,
@@ -1105,6 +1126,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
       fn: hold.acquire,
       input: made.input,
       release: hold.release,
+      ...(!hold.private && { fixed: true as const }),
       ...causedBy(w.tracing),
     })
   }
@@ -1113,7 +1135,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
     const declared = node[kind]
     if (declared === undefined) continue
     const made = argsOf(w, r, level, kind, declared.args)
-    if (made === undefined) continue
+    if (made.failed) continue
     const id = nextId(w)
     w.s.work = put(w.s.work, id, {
       id,
@@ -1145,7 +1167,14 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
     if (kind === 'write') write = id
     owe(w, r.line, r.owner)
     w.s.busy++
-    w.out.push({ kind: 'launch', work: id, ref, fn: declared.work, input: made.input })
+    w.out.push({
+      kind: 'launch',
+      work: id,
+      ref,
+      fn: declared.work,
+      input: made.input,
+      ...borrowing(node.lends && { names: node.lends, bound }),
+    })
   }
 
   // What it declares to follow from its data is asked once the step has handled everything
@@ -1170,7 +1199,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
   })
 
   if (holds.length > 0 || work !== level.work || decls.length > 0) {
-    setRunning(w, { ...r, levels: withLevel(r.levels, depth, { ...level, holds, work, write, decls }) })
+    setRunning(w, { ...r, bound, levels: withLevel(r.levels, depth, { ...level, holds, work, write, decls }) })
   }
 
   const setup = node.setup
@@ -1207,6 +1236,66 @@ const wrote = (w: Working, r: Running, fields: readonly string[], keep: number, 
         }
       }
     }
+  }
+}
+
+/** What work of the state at `depth` may borrow just now, or `undefined` where nothing on its path is lent. */
+const lentAt = (r: Running, depth: number): Lent | undefined => {
+  const names = must(r.levels[depth]).node.lends
+  return names && { names, bound: r.bound }
+}
+
+/** How a launch says what its work may borrow. */
+const borrowing = (lent: Lent | undefined): { readonly borrows?: Borrows } =>
+  lent === undefined ? {} : { borrows: lent as unknown as Borrows }
+
+/** Whether a hold is selected again as its fields change. */
+const follows = (hold: Hold): boolean => !!hold.from?.length
+const NO_FIELDS: readonly unknown[] = Object.freeze([])
+const valuesOf = (hold: Hold, data: Data): readonly unknown[] => (hold.from ?? []).map((field) => data[field])
+const sameValues = (one: readonly unknown[], other: readonly unknown[] | undefined): boolean =>
+  other !== undefined && one.every((value, at) => Object.is(value, other[at]))
+
+const numbered = (slot: number, revision: number): Bound => Object.freeze({ slot, revision })
+
+/** Binds to what a hold will have selected of its fields as they are in `data`, if they are so as the step ends. */
+const unnumbered = (w: Working, slot: number, hold: Hold, data: Data): Bound => {
+  const bound: Bound = { slot, revision: 0, values: valuesOf(hold, data) }
+  w.bindings.push(bound)
+  return bound
+}
+
+/**
+ * What is bound once `fields` are as in `next`, for the states at depths up to `keep`: each hold selected from one
+ * that changed is bound anew, to what it had selected where all it is selected from is as it was then.
+ */
+const rebound = (w: Working, r: Running, fields: readonly string[], keep: number, next: Data): PMap<Bound> => {
+  let { bound } = r
+  const reads = leafOf(r).reads
+  const changed = new Set<number>()
+  for (const field of fields) {
+    for (const { depth, index, hold } of reads[field] ?? NO_READS) {
+      if (hold && depth <= keep && !Object.is(r.data[field], next[field]))
+        changed.add(must(must(r.levels[depth]).holds[index]))
+    }
+  }
+  for (const id of changed) {
+    const { hold, name, selection } = must(get(w.s.holds, id))
+    if (hold.private) continue
+    const { slot, revision, dependencies } = selection
+    const kept = sameValues(valuesOf(hold, next), dependencies)
+    bound = put(bound, name, kept ? numbered(slot, revision) : unnumbered(w, slot, hold, next))
+  }
+  return bound
+}
+
+/** Numbers what this step bound: what it is not as in the end was replaced within the step, and is superseded. */
+const number = (w: Working): void => {
+  for (const bound of w.bindings) {
+    const selection = get(w.s.holds, bound.slot)?.selection
+    if (selection && sameValues(must(bound.values), selection.dependencies)) bound.revision = selection.revision
+    delete bound.values
+    Object.freeze(bound)
   }
 }
 
@@ -1272,11 +1361,14 @@ const place = (w: Working, r: Running, root: Node, keep: number, target: readonl
   for (let depth = r.levels.length - 1; depth > keep; depth--) takeDown(leave(w, r.ref, depth, false, gaveUp, order))
   const stays = get(w.s.running, r.ref) ?? r
   const levels = [...stays.levels.slice(0, keep + 1), ...entered]
+  let bound = keep < 0 ? stays.bound : rebound(w, { ...stays, data: r.data }, Object.keys(give), keep, kept)
+  for (const { node } of stays.levels.slice(keep + 1)) for (const [name] of node.holds) bound = drop(bound, name)
   // What is in flight is shown as it was until the step ends, when what may have changed is made anew
   const { pending, armed } = stays.value
   setRunning(w, {
     ...stays,
     levels,
+    bound,
     data: kept,
     value: freezeOwned(reader, { at: node.at, data: kept, pending, armed }),
   })
@@ -1416,13 +1508,15 @@ const make = (w: Working, ref: string, { at, give }: Taken, setupDepth?: number)
       data[field] = value
     }
     const kept = freezeOwned(reader, data)
+    const keep = setupDepth ?? r.levels.length - 1
     setRunning(w, {
       ...r,
       data: kept,
+      bound: rebound(w, r, fields, keep, kept),
       value: freezeOwned(reader, { at: leaf.at, data: kept, pending: r.value.pending, armed: r.value.armed }),
     })
     w.changes.push({ ref, fields, moved: false })
-    wrote(w, r, fields, setupDepth ?? r.levels.length - 1, kept)
+    wrote(w, r, fields, keep, kept)
     return
   }
 
@@ -1531,7 +1625,14 @@ const fill = (w: Working, ref: string, depth: number, entry: number, kind: 'call
     work = put(work, next.id, true)
     w.s.busy++
     owe(w, r.line, r.owner)
-    w.out.push({ kind: 'launch', work: next.id, ref, fn: declared.work, input: next.given })
+    w.out.push({
+      kind: 'launch',
+      work: next.id,
+      ref,
+      fn: declared.work,
+      input: next.given,
+      ...borrowing(next.borrows),
+    })
   }
   if (head === slot.head) return
   const now = current(w, ref)
@@ -1687,7 +1788,8 @@ const dispatch = (w: Working, from: number): void => {
         for (const id of flying.sort((a, b) => a - b)) takeBack(w, id)
         unwait(w, ref, depth, name, waiting)
       }
-      queue(w, ref, depth, 'call', name, { id: nextId(w), key, input: calling.input, given })
+      const borrows = calling.borrows ?? lentAt(r, depth)
+      queue(w, ref, depth, 'call', name, { id: nextId(w), key, input: calling.input, given, borrows })
       continue
     }
     for (const id of flying.sort((a, b) => a - b)) takeBack(w, id)
@@ -1922,13 +2024,14 @@ function within<T>(
       named(`the call ${name}`, call.kind === 'each', key, false)
       // Resolve finished drafts now, before the handler can edit the input again.
       const captured = captureEmission(w.history, invocation, input, 'input')
-      w.calling.push({ kind: 'call', ref, depth: declared, entry, name, input: captured, key })
+      const borrows = call.args && !call.bare ? undefined : lentAt(current(w, ref), declared)
+      w.calling.push({ kind: 'call', ref, depth: declared, entry, name, input: captured, key, borrows })
     }),
     cancel: held((name, key) => {
       alive()
       const { call, depth: declared, entry } = callAt(name)
       named(`the call ${name}`, call.kind === 'each', key, true)
-      w.calling.push({ kind: 'cancel', ref, depth: declared, entry, name, input: undefined, key })
+      w.calling.push({ kind: 'cancel', ref, depth: declared, entry, name, input: undefined, key, borrows: undefined })
     }),
     report: held((event) => {
       alive()
@@ -2247,6 +2350,7 @@ const launchAnswer = (
   input: unknown,
   answer: TwoPhase | undefined,
   forward: ForwardTarget | undefined,
+  borrows?: Lent,
 ): void => {
   const id = nextId(w)
   const now = current(w, ref)
@@ -2282,7 +2386,15 @@ const launchAnswer = (
   setRunning(w, { ...now, levels: withLevel(now.levels, asked.depth, { ...level, work: put(level.work, id, true) }) })
   if (asked.from !== undefined) askWork(w, asked.from, asked.by, id, true)
   // Its work answers the ask, so the launch names it: the host runs what settles it inside that ask's delivery
-  w.out.push({ kind: 'launch', work: id, ref, fn, input, ...(asked.from === undefined ? {} : { asked: asked.from }) })
+  w.out.push({
+    kind: 'launch',
+    work: id,
+    ref,
+    fn,
+    input,
+    ...(asked.from === undefined ? {} : { asked: asked.from }),
+    ...borrowing(borrows),
+  })
 }
 
 const ownData = (value: Forwarded & Checked, key: string): Checked => {
@@ -2366,11 +2478,11 @@ const keep = (w: Working, r: Running, depth: number, queued: Queued): void => {
 // Check both at intake and when an event comes out of postponement.
 const reporting = (w: Working, id: number, operation?: number): HoldEntry | undefined => {
   const h = generation(w, id)
-  if (!h || h.after !== undefined || h.changing?.retiring || !['acquiring', 'held', 'updating'].includes(h.status))
+  if (!h || h.after !== undefined || h.selection.retiring || !['acquiring', 'held', 'updating'].includes(h.status))
     return undefined
   if (operation === undefined) return h
-  const s = h.changing
-  if (!s || !(s.report === operation || (h.status === 'updating' && s.flight?.id === operation && !s.flight.cancelled)))
+  const s = h.selection
+  if (!(s.report === operation || (h.status === 'updating' && s.flight?.id === operation && !s.flight.cancelled)))
     return undefined
   return h
 }
@@ -2470,6 +2582,8 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
         return
       }
       let input = item.args
+      // What its input is chosen with, which a change beside it comes after
+      const borrows = lentAt(r, depth)
       const prepare = answerer.prepare
       if (prepare !== undefined) {
         const result = within(
@@ -2499,7 +2613,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
           throw new Refused(`the prepare of ${item.name} left the state that answers it`)
         }
       }
-      launchAnswer(w, r.ref, asked, answerer.work, input, answerer, undefined)
+      launchAnswer(w, r.ref, asked, answerer.work, input, answerer, undefined, borrows)
     },
     (error, declared) => {
       ended.outcome = failedAsk(w, record, error, declared)
@@ -2761,7 +2875,7 @@ const expired = (w: Working, id: number): void => {
       live: put(drop(d.live, was), again, { ...live, id: again }),
       keys: put(d.keys, keyOf(live.key), again),
     })
-    const waiting = { id: again, key: live.key, input: undefined, given: live.args }
+    const waiting = { id: again, key: live.key, input: undefined, given: live.args, borrows: live.borrows }
     return queue(w, d.ref, d.depth, 'load', timer.name, waiting)
   }
   const { expired } = arm
@@ -2804,7 +2918,7 @@ const causesOf = (
   const add = (ids: readonly number[] | undefined) => {
     if (!ids) return
     for (const id of ids) {
-      const live = get(w.s.holds, id)?.changing
+      const live = get(w.s.holds, id)?.selection
       if (live && !live.left) causes.add(id)
     }
   }
@@ -2828,14 +2942,18 @@ const forget = (w: Working, h: HoldEntry, s: Selection): void => {
 }
 
 const depart = (w: Working, h: HoldEntry, s: Selection): void => {
-  if (s.reservation !== undefined) {
+  const { slot, revision, flight } = s
+  // One entered in this step is never acquired and is owed nothing, and nothing has been said of it
+  if (slot > w.since) {
     w.withdrawn.push(h.id)
     forget(w, h, s)
+    if (h.status === 'vacant') return
     w.s.busy--
     crossOff(w, h.line, h.owner)
     return
   }
-  const { slot, revision, flight } = s
+  // Whoever is told that one which never changes is aborted or released has nothing more to be told
+  const outputs = w.out.length
   if (h.status === 'vacant') forget(w, h, s)
   else {
     let status = h.status
@@ -2846,8 +2964,13 @@ const depart = (w: Working, h: HoldEntry, s: Selection): void => {
       }
       w.s.busy++
     } else if (status === 'acquiring' && !s.retiring) w.out.push({ kind: 'abort', id: h.id, ...causedBy(h.retirement) })
-    w.s.holds = put(w.s.holds, slot, { ...h, status, changing: { slot, revision, left: true, retiring: true, flight } })
+    w.s.holds = put(w.s.holds, slot, {
+      ...h,
+      status,
+      selection: { slot, revision, left: true, retiring: true, flight },
+    })
   }
+  if (h.after === undefined && !follows(h.hold) && (h.hold.private || w.out.length > outputs)) return
   w.out.push({
     kind: 'availability',
     ...causedBy(h.retirement),
@@ -2863,15 +2986,15 @@ const depart = (w: Working, h: HoldEntry, s: Selection): void => {
 
 const chooseHold = (w: Working, h: HoldEntry, s: Selection): Selection => {
   const data = current(w, h.ref).data
-  const from = must(h.hold.from)
+  const from = h.hold.from ?? []
   const before = s.dependencies
-  if (before && from.every((field, i) => Object.is(data[field], before[i]))) return s
-  const dependencies = from.map((field) => data[field])
+  const dependencies = valuesOf(h.hold, data)
+  if (sameValues(dependencies, before)) return s
   const revision = s.revision + 1
   const edits = get(w.s.affected, s.slot)
   const causes = causesOf(w, h.origin, from, edits === true ? undefined : edits, before, dependencies)
   const because = causes.has(s.slot) ? [...causes] : [...causes, s.slot]
-  const invalid = { ...s, dependencies, revision, target: undefined, report: undefined, invalidatedBy: because }
+  const without = { ...s, dependencies, revision, target: undefined, report: undefined, invalidatedBy: because }
   let input: Captured
   try {
     input = captureArgs(w, select(h.hold, data), `the args of hold ${h.name}`)
@@ -2881,17 +3004,18 @@ const chooseHold = (w: Working, h: HoldEntry, s: Selection): Selection => {
       ...(isRefused(error) ? {} : { error }),
       inStep: true,
     })
-    return invalid
+    return { ...without, invalid: unselected(error) }
   }
   if (s.target && (Object.is(input, s.target.input) || same(input, s.target.input))) return { ...s, dependencies }
   if (causes.has(s.slot)) {
-    defect(w, feedback(h.where, h.name, from), { ref: h.ref, inStep: true })
-    return invalid
+    const message = feedback(h.where, h.name, from)
+    defect(w, message, { ref: h.ref, inStep: true })
+    return { ...without, invalid: Object.freeze({ kind: 'failed', message }) }
   }
   const target = { revision, input, because }
   // Invalidation consumes a revision but does not select a different valid target.
   const failure = s.blocked || (s.failure && same(input, s.failure.input)) ? s.failure : undefined
-  return { ...invalid, target, failure, invalidatedBy: undefined }
+  return { ...without, target, failure, invalid: undefined, invalidatedBy: undefined }
 }
 
 // Consume only this step's affected declarations. An initial acquisition keeps its entry position
@@ -2899,10 +3023,17 @@ const chooseHold = (w: Working, h: HoldEntry, s: Selection): Selection => {
 const reconcileHolds = (w: Working): void => {
   for (const slot of ascending(w.s.affected)) {
     const h = get(w.s.holds, slot)
-    if (!h?.changing || h.changing.left) continue
-    decide(w, h, h.changing)
+    if (h && !h.selection.left) decide(w, h, h.selection)
   }
   w.s.affected = empty()
+}
+
+const LIMIT: WorkFailure = Object.freeze({ kind: 'failed', message: 'the system takes no more steps' })
+
+/** Why a selection cannot be served. What a failure left uncertain outlives the selection that met it. */
+const failureOf = ({ failure, invalid, blocked }: Selection): HoldFailure => {
+  if (failure && (blocked || !invalid)) return { phase: failure.phase, cause: failure.cause }
+  return invalid ? { phase: 'select', cause: invalid } : { phase: 'limit', cause: LIMIT }
 }
 
 const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
@@ -2978,6 +3109,7 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
       })
     }
   }
+  const failure = availability === 'failed' ? failureOf(s) : undefined
   if (s !== previous || status !== h.status || previous.status !== availability) {
     w.s.holds = put(w.s.holds, slot, {
       ...h,
@@ -2986,13 +3118,16 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
       status,
       origin,
       retirement,
-      changing: { ...s, status: availability },
+      selection: { ...s, status: availability, said: failure?.cause },
     })
   }
+  // Of one that never changes, its host knows an acquire that failed, and is told why where a step is still taken
+  if (!follows(h.hold) && (h.hold.private || (w.refusing && failure?.phase === 'acquire'))) return
   if (
     id !== h.id ||
     revision !== previous.revision ||
     availability !== previous.status ||
+    failure?.cause !== previous.said ||
     supersede !== undefined ||
     (status !== h.status && status === 'releasing')
   ) {
@@ -3003,6 +3138,7 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
       hold: id,
       revision,
       status: availability,
+      ...(failure && { failure }),
       ...(supersede !== undefined ? { supersede } : {}),
       ...(s.retiring ? { retiring: true } : {}),
     })
@@ -3022,14 +3158,14 @@ const landed = (w: Working, h: HoldEntry, s: Selection, status: 'vacant' | 'held
     let item: HoldEntry = {
       ...h,
       status: 'held',
-      changing: { slot: s.slot, revision: s.revision, left: true, retiring: true },
+      selection: { slot: s.slot, revision: s.revision, left: true, retiring: true },
     }
     if (item.after !== undefined) {
       w.s.holds = put(w.s.holds, s.slot, item)
       return
     }
     for (;;) {
-      const slot = item.changing?.slot ?? item.id
+      const { slot } = item.selection
       if (item.status === 'updating') {
         w.s.holds = put(w.s.holds, slot, { ...item, after: undefined })
         break
@@ -3050,7 +3186,7 @@ const landed = (w: Working, h: HoldEntry, s: Selection, status: 'vacant' | 'held
   const since = status === 'held' && h.status === 'acquiring' ? ++w.s.order : h.since
   const retirement =
     status === 'vacant' ? undefined : (h.retirement ?? (s.retiring ? s.flight?.target.because : undefined))
-  w.s.holds = put(w.s.holds, s.slot, { ...h, status, since, retirement, changing: { ...s, flight: undefined } })
+  w.s.holds = put(w.s.holds, s.slot, { ...h, status, since, retirement, selection: { ...s, flight: undefined } })
   markHold(w, s.slot)
 }
 
@@ -3065,11 +3201,11 @@ const obtained = (
   const { target, cancelled } = must(s.flight)
   const blocked = (retire && !skipped) || uncertain(failed)
   const obsolete = cancelled || s.retiring
-  if (obsolete && uncertain(failed) && !retire)
+  if (obsolete && uncertain(failed) && !retire && follows(h.hold))
     holdDefect(w, h.ref, `${h.where}: acquiring ${h.name} failed: ${must(failed).message}`)
+  const cause = failed ?? { kind: 'failed' as const, message: 'unconfirmed lifecycle call' }
   if (skipped || failed) {
     const current = failed && !skipped && !obsolete && !s.left && !retire
-    const cause = failed ?? { kind: 'failed' as const, message: 'unconfirmed lifecycle call' }
     landed(
       w,
       h,
@@ -3078,19 +3214,23 @@ const obtained = (
         blocked,
         retiring: false,
         failure:
-          current || blocked || (retire && !obsolete) ? { phase: 'acquire', input: target.input, cause } : undefined,
+          // One that never changes has nothing else to be acquired with after a call that was never made
+          current || blocked || ((retire || !follows(h.hold)) && !obsolete)
+            ? { phase: 'acquire', input: target.input, cause }
+            : undefined,
       },
       'vacant',
     )
     if (current) {
-      w.tracing = target.because
+      w.tracing = h.origin
       tellHold(w, h, failed)
     }
   } else {
     const retiring = retire || s.retiring || s.left || false
-    landed(w, h, { ...s, applied: target, retiring, blocked }, 'held')
+    const failure = blocked ? { phase: 'acquire' as const, input: target.input, cause } : s.failure
+    landed(w, h, { ...s, applied: target, retiring, blocked, failure }, 'held')
     if (!retiring) {
-      w.tracing = target.because
+      w.tracing = h.origin
       tellHold(w, h, undefined)
     }
   }
@@ -3105,9 +3245,9 @@ const updated = (
   skipped: boolean,
 ): void => {
   const h = generation(w, id)
-  const s = h?.changing
-  if (!h || h.status !== 'updating' || !s || s.flight?.id !== operation) return
-  const { target, cancelled } = s.flight
+  if (!h || h.status !== 'updating' || h.selection.flight?.id !== operation) return
+  const s = h.selection
+  const { target, cancelled } = must(s.flight)
   const current = failed && !cancelled && !skipped && !retire && !s.left
   const success = !cancelled && !failed && !retire && !skipped
   const blocked = (retire && !skipped) || uncertain(failed)
@@ -3163,54 +3303,7 @@ const acquired = (
   const hold = generation(w, id)
   if (hold === undefined || (hold.status !== 'acquiring' && hold.status !== 'leaving')) return
 
-  if (hold.changing) return obtained(w, hold, hold.changing, failed, retire || malformed, skipped)
-  if (skipped) {
-    retire = true
-    failed = { kind: 'failed', message: 'not invoked' }
-  }
-  if (retire && hold.status === 'acquiring') {
-    // A port fault may retire the hold while its declaring level is still live.
-    // Keep release debt on the run, but never abort or release this hold again on exit.
-    const r = current(w, hold.ref)
-    const level = must(r.levels[hold.depth])
-    setRunning(w, {
-      ...r,
-      levels: withLevel(r.levels, hold.depth, {
-        ...level,
-        holds: level.holds.map((other) => (other === id ? 0 : other)),
-      }),
-    })
-  }
-  if (hold.status === 'leaving' || retire) {
-    if (failed === undefined) {
-      w.s.holds = put(w.s.holds, id, { ...hold, status: 'releasing' })
-      w.out.push({ kind: 'release', hold: id, fn: hold.hold.release, ...causedBy(hold.retirement ?? hold.origin) })
-    } else {
-      w.s.holds = drop(w.s.holds, id)
-      w.s.busy--
-      crossOff(w, hold.line, hold.owner)
-    }
-    return
-  }
-
-  // One being acquired belongs to a state that is still entered
-  const r = current(w, hold.ref)
-  w.s.busy--
-  if (failed === undefined) w.s.holds = put(w.s.holds, id, { ...hold, status: 'held', since: ++w.s.order })
-  else {
-    const level = must(r.levels[hold.depth])
-    w.s.holds = drop(w.s.holds, id)
-    crossOff(w, hold.line, hold.owner)
-    setRunning(w, {
-      ...r,
-      levels: withLevel(r.levels, hold.depth, {
-        ...level,
-        holds: level.holds.map((other) => (other === id ? 0 : other)),
-      }),
-    })
-  }
-  w.tracing = hold.origin
-  tellHold(w, hold, failed)
+  obtained(w, hold, hold.selection, failed, retire || (malformed && follows(hold.hold)), skipped)
 }
 
 const tellHold = (w: Working, hold: HoldEntry, failed: WorkFailure | undefined, phase = 'acquiring'): void => {
@@ -3252,10 +3345,10 @@ const reported = (w: Working, input: Extract<Input, { kind: 'reported' }>, type:
   const { hold: id, event, operation, via } = input
   const hold = reporting(w, id, operation)
   if (hold === undefined || w.refusing) return
-  const s = hold.changing
+  const s = hold.selection
   // Delivery authority belongs to the listener. Its caller's cause is
   // already fixed, even if a different operation now owns that slot.
-  const own = operation === undefined ? hold.origin : (s?.flight?.target ?? s?.applied)?.because
+  const own = operation === undefined ? hold.origin : (s.flight?.target ?? s.applied)?.because
   // A listener and its caller may descend from the very same selection.
   // Repeated exits must not double that chain on every delivery.
   let tracing = own
@@ -3263,7 +3356,7 @@ const reported = (w: Working, input: Extract<Input, { kind: 'reported' }>, type:
     const slots = new Set(own)
     for (const slot of via) slots.add(slot)
     tracing = [...slots].filter((slot) => {
-      const active = get(w.s.holds, slot)?.changing
+      const active = get(w.s.holds, slot)?.selection
       return active && !active.left
     })
     if (!tracing.length) tracing = undefined
@@ -3276,10 +3369,7 @@ const released = (w: Working, id: number, failed: WorkFailure | undefined, uncon
   if (hold === undefined || hold.status !== 'releasing') return
   if (failed !== undefined && !unconfirmed)
     holdDefect(w, hold.ref, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`)
-  if (hold.changing) return returned(w, hold, hold.changing, failed, unconfirmed)
-  w.s.holds = drop(w.s.holds, id)
-  w.s.busy--
-  crossOff(w, hold.line, hold.owner)
+  returned(w, hold, hold.selection, failed, unconfirmed)
 }
 
 // ---- Starting and stopping ----
@@ -3354,7 +3444,7 @@ const start = (
     const line = starter === undefined ? [run] : [...starter.line, run]
     place(
       w,
-      { ref, run, levels: [], data: NO_DATA, value, kept: empty(), starter: starter?.ref, line, owner },
+      { ref, run, levels: [], data: NO_DATA, value, kept: empty(), starter: starter?.ref, line, owner, bound: empty() },
       root,
       -1,
       [],
@@ -3626,6 +3716,7 @@ const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl 
     const asked: (string | undefined)[] = []
     let wanted = empty<Wanted>()
     const starts = declaration.kind === 'starts'
+    const borrows = declaration.kind === 'loads' ? lentAt(r, d.depth) : undefined
     const causes =
       starts && (d.origin || d.edits) ? causesOf(w, d.origin, declaration.from, d.edits, d.values, values) : undefined
     const origin = causes?.size ? [...causes] : undefined
@@ -3636,7 +3727,7 @@ const evaluate = (w: Working, d: Decl, again = false, threw?: () => void): Decl 
       // restarts. Equal arguments keep the cause of this key's request.
       const prior = starts ? get(d.wanted, keyOf(key)) : undefined
       const by = prior && (prior.origin || origin) && same(prior.args, item.args) ? prior.origin : origin
-      wanted = put(wanted, keyOf(key), { ...item, at: asked.length, ...(by && { origin: by }) })
+      wanted = put(wanted, keyOf(key), { ...item, at: asked.length, borrows, ...(by && { origin: by }) })
       asked.push(key)
     })
     const selection = { values, asked, wanted, begun: 0 }
@@ -3673,7 +3764,9 @@ const askAgain = (w: Working, d: Decl, key: string, threw: () => void): Decl => 
   const { r, declaration, where } = declarationOf(w, d)
   try {
     const item = askFor(w, declaration, visible(r, d.depth), key)
-    const wanted = item === undefined ? drop(d.wanted, keyOf(key)) : put(d.wanted, keyOf(key), { ...item, at: so.at })
+    const borrows = declaration.kind === 'loads' ? lentAt(r, d.depth) : undefined
+    const wanted =
+      item === undefined ? drop(d.wanted, keyOf(key)) : put(d.wanted, keyOf(key), { ...item, at: so.at, borrows })
     return setDecl(w, d.place, { wanted })
   } catch (error) {
     unasked(w, d, declaration, where, error)
@@ -3750,6 +3843,7 @@ const begin = (w: Working, d: Decl, item: Wanted): void => {
       ref,
       held: args,
       because: w.hearing === undefined ? [] : [...w.hearing.because, w.hearing.id],
+      borrows: item.borrows,
     }
     setDecl(w, d.place, { live: put(now.live, id, one), keys: put(now.keys, keyOf(key), id) })
   }
@@ -3774,7 +3868,14 @@ const begin = (w: Working, d: Decl, item: Wanted): void => {
   const every = pollOf(declaration.declared as Loads)
   // One that waits before its first read is read when its timer expires, unless this step asks it again
   if (every?.after === true && !w.again?.has(againOf(d.place, key))) poll(w, d, key, every.ms)
-  else queue(w, d.ref, d.depth, 'load', declaration.name, { id, key, input: undefined, given: args })
+  else
+    queue(w, d.ref, d.depth, 'load', declaration.name, {
+      id,
+      key,
+      input: undefined,
+      given: args,
+      borrows: item.borrows,
+    })
   live(id, undefined)
 }
 
@@ -4513,6 +4614,7 @@ const advance = (
     begun: cfg,
     finished: [],
     calling: [],
+    bindings: [],
     doing: undefined,
     places: [],
     hearing: undefined,
@@ -4678,6 +4780,7 @@ const advance = (
   if (w.reloads.length !== kept.length || w.reloads.some((reload, at) => reload !== kept[at]))
     w.s.reloads = Object.freeze([...w.reloads])
   if (w.s.affected.size) reconcileHolds(w)
+  number(w)
   join(w)
   const result = finish(w, config)
   if (!w.discarded?.length && !w.holdFailureReported) return result
@@ -4783,6 +4886,10 @@ export const core: Kernel = {
   read: (config, ref) => get(open(config).running, ref)?.value,
   run: (config, ref) => get(open(config).running, ref)?.run,
   stateOf,
+  binding: (borrows, name): HoldBinding | undefined => {
+    const { names, bound } = borrows as unknown as Lent
+    return name in names ? get(bound, name) : undefined
+  },
   snapshot,
   idle: (config) => open(config).busy === 0,
   size: sizeOf,

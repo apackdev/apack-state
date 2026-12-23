@@ -32,6 +32,7 @@ the log of how many do, never their count.
 | `work`, `holds`, `timers` | Maps from the number an output named to its entry, which holds its depth | `log n` |
 | `askers` | A map from an asker's token to its work in flight and what is kept for it | `log n`, then what it is owed |
 | `askedBy` | The same, from the id of work that asked: an ask made by work is under both | `log n`, then what it is owed |
+| `bound` | For each hold on a running state's path that is not private, what it has selected: its slot and revision | `log` of how many are held there |
 | A chain | The asks a piece of work answers at the end of, each link sharing the one above | One link for each launch |
 | A line | A run and the runs it was started under, outermost first, held by what is owed under them | `s` a start |
 | `under` | For each run, how much is owed under it: its own work and holds, and one for each owing state it started | `log n` |
@@ -70,7 +71,8 @@ the log of how many do, never their count.
 | Work or a hold coming to be owed, or settling | One count, and `s` more only for the first or the last owed under a run |
 | A `start` input's address | A lookup for each `/` in it, and one for what runs under it. No state is looked at |
 | `drain` | What that owner's states own. No other owner's state is looked at, and its end is found by a count. Drains that wait together share what they keep, however many steps are held. `checks/core/cost.test.mjs` weighs it |
-| A write to a field | A lookup for each field written, then one mark for each declaration that is asked from it |
+| A write to a field | A lookup for each field written, then one mark for each declaration that is asked from it, and one binding made for each hold that is |
+| `binding` | One lookup by name, then `log` of how many are held |
 | Reconciling | The declarations marked, sorted by place. One whose fields hold what they held is not asked |
 | A declaration asked | Its `each`, and its `args` for each key, then `log` of its keys to begin or end each that differs |
 | A state starting another | What entering its path costs: its definition was read with its starter's |
@@ -141,6 +143,13 @@ that changes no field a declaration is asked from, and enters no state, reconcil
   An operation landing visits its own slot. Keep the applied input, the pending operation and the last
   requested input. Slot numbers survive replacement. A separate map routes subsequent generation ids
   to the slot so an old completion or postponed report cannot affect the new owner.
+- **A launch shares what its work may borrow.** A running state keeps one map from name to what that hold has selected,
+  its slot and its revision, and each launch keeps that map and the table of names its node was compiled with. Neither
+  is copied or looked through for a launch, however many holds there are. A change binds anew only the holds that read a
+  field it wrote. What is bound to fields the step has changed is one small record, which the step numbers as it ends,
+  so everything that was bound to it meanwhile has the number and no selector is run for it.
+  `checks/core/borrow-cost.test.mjs` counts this, and the host's grant and return, with 1, 100 and 1,000 holds and
+  borrowers.
 - **What a declaration has live is under its key and under its id.** What comes back names an id and what the
   data asks for names a key, so each finds its own without the declaration's other keys being looked at.
 - **A state a state starts was read with it.** A definition and every definition it starts are checked and read
