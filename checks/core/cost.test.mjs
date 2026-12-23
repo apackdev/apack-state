@@ -1,12 +1,14 @@
 // What a step of the core costs, by how often its code runs. A count is the same on a busy computer as on an idle
 // one, so it says how a cost grows where a time could only suggest it. `core/README.md` says what each is to be.
 // It counts the core's own code and the callbacks it gives, and does not see how long a built-in such as `includes`
-// looks inside one call. The last counts a host's own code the same way.
+// looks inside one call. The last ones count a host's own code the same way, and weigh what held steps keep.
 //
 //   node --test checks/core/cost.test.mjs
 import { ok } from 'node:assert'
 import { Session } from 'node:inspector/promises'
 import { test } from 'node:test'
+import v8 from 'node:v8'
+import vm from 'node:vm'
 import { define } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { host } from '../../host/index.ts'
@@ -148,4 +150,32 @@ test('closing a host costs the same however many stops and drains have finished'
   t.diagnostic(`100: ${few} blocks, 400: ${more}`)
   ok(few > 0, 'the count sees the work')
   ok(more / few < 1.5, 'nothing is kept of one that has finished')
+})
+
+v8.setFlagsFromString('--expose-gc')
+const gc = vm.runInNewContext('gc')
+/** The bytes in use once nothing more can be collected. */
+const inUse = () => {
+  gc()
+  gc()
+  return process.memoryUsage().heapUsed
+}
+
+test('drains that wait together keep by how many there are, though every step is held', (t) => {
+  // As a gate keeps them until the store is durable: a list copied for each drain would be kept once for each
+  const weigh = (n) => {
+    const state = define({ data: {}, run: { work: () => {} } })
+    const held = [core.step(core.create(), { kind: 'start', at: 0, ref: 's', state, owner: 'o' }).config]
+    const before = inUse()
+    for (let at = 1; at <= n; at++) held.push(core.step(held[at - 1], { kind: 'drain', at, owner: 'o' }).config)
+    const kept = inUse() - before
+    ok(!core.idle(held[n]) && core.idle(core.create()), 'they wait still')
+    return kept
+  }
+  weigh(100)
+  const few = weigh(1000)
+  const more = weigh(4000)
+  t.diagnostic(`1000: ${few} bytes, 4000: ${more}, ${(more / few).toFixed(2)} times`)
+  // Four times as many keep four times as much, and a little for the depth of a map. A list for each is near 16
+  ok(more / few < 7, `four times as many keep ${(more / few).toFixed(2)} times as much`)
 })

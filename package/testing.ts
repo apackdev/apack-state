@@ -2,6 +2,7 @@
 // defect, two systems joined as a backend and its window are, and runs of events drawn from a seed.
 
 import type { AnyEvent, Def } from '../contract/index.ts'
+import { endedOf } from '../host/index.ts'
 import { answered, state, type Asks, type Read, type Shape, type State } from '../door/index.ts'
 import {
   CommitFailed,
@@ -484,7 +485,9 @@ export const checkStore = async (options: CheckStoreOptions): Promise<readonly S
     violations: string[],
   ): ReturnType<Store['step']> => {
     const before = writes
-    const ended = rawStore.step(run)
+    // Read once, as a host reads it, and what was read is what the system is given: a field can say something else, or
+    // throw, when it is read again, and then what is judged here would not be what the system took
+    const ended = endedOf(rawStore.step(run))
     if (ended.kind !== 'committed') return ended
     if (!Number.isFinite(ended.commit)) {
       violations.push(`store.step() returned non-finite commit (${String(ended.commit)})`)

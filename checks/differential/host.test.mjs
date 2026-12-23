@@ -834,6 +834,86 @@ for (const [name, kernel] of kernels) {
     }
   })
 
+  // holds: host.store-runs-step
+  test(`${name}: what a store gives back for a step is read once, and a step it cannot be read of has failed`, async () => {
+    const why = new Error('disk full')
+    const thrown = new Error('it cannot be read')
+    // Each field reads once and then says otherwise, and `UNREAD` throws
+    const UNREAD = Symbol('unread')
+    const result = (fields) => {
+      const reads = {}
+      const given = {}
+      for (const [field, value] of Object.entries(fields)) {
+        const get = () => {
+          reads[field] = (reads[field] ?? 0) + 1
+          if (value === UNREAD) throw thrown
+          return reads[field] === 1 ? value : 'read again'
+        }
+        Object.defineProperty(given, field, { get, enumerable: true })
+      }
+      return { given, reads }
+    }
+    const unclean = 'the store did not commit the step cleanly'
+    // What it gives back, how the step then ended, and why where that is not what it gave
+    const cases = [
+      [{ kind: 'committed', commit: 2 }, 'committed'],
+      [{ kind: 'aborted', why }, 'aborted', why],
+      [{ kind: 'unknown', why }, 'unknown', why],
+      [{ kind: 'lost', durable: 1, why }, 'lost', why],
+      [{ kind: UNREAD }, 'unknown', thrown],
+      [{ kind: 'committed', commit: UNREAD }, 'unknown', thrown],
+      [{ kind: 'lost', durable: UNREAD, why }, 'unknown', thrown],
+      // How it ended is known without its why
+      [{ kind: 'aborted', why: UNREAD }, 'aborted', thrown],
+      [{ kind: 'unknown', why: UNREAD }, 'unknown', thrown],
+      [{ kind: 'lost', durable: 1, why: UNREAD }, 'lost', thrown],
+      [{ kind: 'committed', commit: Number.NaN }, 'unknown', unclean],
+      [{ kind: 'committed', commit: '2' }, 'unknown', unclean],
+      [{ kind: 'done' }, 'unknown', unclean],
+      [null, 'unknown', 'the store gave back no step outcome'],
+      [undefined, 'unknown', 'the store gave back no step outcome'],
+      ['committed', 'unknown', 'the store gave back no step outcome'],
+    ]
+    const state = define({ data: { n: 0 }, on: { ADD: (_event, { data }) => ({ data: { n: data.n + 1 } }) } })
+    for (const [fields, kind, cause] of cases) {
+      const what = JSON.stringify(fields, (_key, value) => (typeof value === 'symbol' ? 'unread' : value))
+      const { given, reads } =
+        fields !== null && typeof fields === 'object' ? result(fields) : { given: fields, reads: {} }
+      const defects = []
+      let failing = false
+      const h = host({
+        kernel,
+        store: {
+          watermark: false,
+          step: (run) => (run((unit) => unit()), failing ? given : { kind: 'committed', commit: 1 }),
+          committed: () => 1,
+          durable: () => 1,
+          watch: () => () => {},
+        },
+        clock: { now: () => 0, after: () => () => {} },
+        outside: { defect: (defect) => void defects.push(defect) },
+      })
+      h.start('s', state)
+      failing = true
+      const sent = await h.send('s', { type: 'ADD' }).then(
+        () => 'committed',
+        (error) => {
+          ok(error instanceof CommitFailed, `${what}: it is said to have failed to commit, and not ${error}`)
+          equal(typeof cause === 'string' ? error.cause.message : error.cause, cause, `${what}: and why`)
+          return error.kind
+        },
+      )
+      const failed = kind !== 'committed'
+      equal(
+        [sent, h.closed(), defects.length, h.read('s').data.n],
+        [kind, failed, failed ? 1 : 0, failed ? 0 : 1],
+        `${what}: a step that failed leaves one defect, a closed system and what a reader saw`,
+      )
+      if (kind === 'aborted' || kind === 'unknown') equal(defects[0].ref, 's', `${what}: the defect names its state`)
+      for (const [field, times] of Object.entries(reads)) equal(times, 1, `${what}: ${field} is read once`)
+    }
+  })
+
   // holds: host.stop-settles-its-own
   test(`${name}: of two stops of the same thing, each settles as it finishes and with what it gave up`, async () => {
     const turn = () => new Promise((resolve) => setImmediate(resolve))

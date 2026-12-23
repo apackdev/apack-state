@@ -372,8 +372,8 @@ interface Owner {
   readonly tops: PMap<string>
   /** How much work and how many holds of its states have not settled. */
   readonly owed: number
-  /** The drains that wait for that to reach nothing. */
-  readonly drains: readonly number[]
+  /** The drains that wait for that to reach nothing, by the place each was given in order. */
+  readonly drains: PMap<true>
 }
 
 /** One thing a declaration asks for, under one key: `at` is its place among the keys its `each` gave. */
@@ -796,9 +796,9 @@ const crossOff = (w: Working, line: readonly number[], owner: string | undefined
     w.s.owners = put(w.s.owners, owner, { ...theirs, owed: theirs.owed - 1 })
     return
   }
-  for (const drain of theirs.drains) w.finished.push(drain)
+  for (const drain of ascending(theirs.drains)) w.finished.push(drain)
   w.s.owners =
-    theirs.tops.size === 0 ? drop(w.s.owners, owner) : put(w.s.owners, owner, { ...theirs, owed: 0, drains: [] })
+    theirs.tops.size === 0 ? drop(w.s.owners, owner) : put(w.s.owners, owner, { ...theirs, owed: 0, drains: empty() })
 }
 
 /** The token whoever asked for a stop or a drain gave, as the field that says it again, or no field. */
@@ -3316,7 +3316,7 @@ const taken = (w: Working, ref: string, owner: string | undefined, top = false):
   const shared = top ? shares(w, ref) : undefined
   if (shared !== undefined)
     return `${ref} and ${shared} would share the addresses under one of them, which are for what that one starts`
-  if (owner !== undefined && (get(w.s.owners, owner)?.drains.length ?? 0) > 0)
+  if (owner !== undefined && (get(w.s.owners, owner)?.drains.size ?? 0) > 0)
     return `${ref} belongs to ${owner}, which is draining`
   return undefined
 }
@@ -3364,7 +3364,7 @@ const start = (
   return get(w.s.running, ref)?.run
 }
 
-const NO_OWNER: Owner = Object.freeze({ tops: empty<string>(), owed: 0, drains: Object.freeze([]) })
+const NO_OWNER: Owner = Object.freeze({ tops: empty<string>(), owed: 0, drains: empty<true>() })
 
 const compileSafe = (state: Def, ref: string): Node | string => {
   try {
@@ -3411,7 +3411,7 @@ function* stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: nu
     const theirs = must(get(w.s.owners, r.owner))
     const tops = drop(theirs.tops, r.run)
     w.s.owners =
-      tops.size === 0 && theirs.owed === 0 && theirs.drains.length === 0
+      tops.size === 0 && theirs.owed === 0 && theirs.drains.size === 0
         ? drop(w.s.owners, r.owner)
         : put(w.s.owners, r.owner, { ...theirs, tops })
   }
@@ -3488,7 +3488,7 @@ const drainOwner = (w: Working, owner: string, request: number | undefined): voi
   if (theirs === undefined) return void w.out.push({ kind: 'drained', owner, gaveUp, ...tokenOf(request) })
   const id = ++w.s.order
   w.s.stopping = put(w.s.stopping, id, { ref: undefined, owner, gaveUp, request, runs: 0, child: false })
-  w.s.owners = put(w.s.owners, owner, { ...theirs, drains: [...theirs.drains, id] })
+  w.s.owners = put(w.s.owners, owner, { ...theirs, drains: put(theirs.drains, id, true) })
 }
 
 // ---- What a state declares follows from its data ----
