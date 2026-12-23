@@ -280,3 +280,61 @@ export const unargued = [
     }),
   }),
 ]
+
+// What work gave is typed as what its promise settles with, in every form that is handed an outcome
+type Reading = { data: { n: number; ids: string[] }; calls: { one: 'single'; keyed: { each: string }; many: 'many' } }
+type ReadingAsks = { Plain: { answer: number }; Prepared: { answer: number } }
+const reading = state<Reading, never, ReadingAsks>()
+// holds: work.result-is-awaited
+export const awaited = <T>(read: () => T) =>
+  reading({
+    data: { n: 0, ids: [] },
+    run: (run) =>
+      run({ work: () => read(), done: (outcome) => void (outcome.ok && (outcome.value satisfies Awaited<T>)) }),
+    write: (write) =>
+      write({ work: () => read(), done: (outcome) => void (outcome.ok && (outcome.value satisfies Awaited<T>)) }),
+    loads: (load) => ({
+      first: load({ work: () => read(), done: (outcome) => void (outcome.ok && (outcome.value satisfies Awaited<T>)) }),
+      every: load({
+        each: 'ids',
+        work: () => read(),
+        done: (outcome) => void (outcome.ok && (outcome.value satisfies Awaited<T>)),
+      }),
+    }),
+    calls: ({ single, each, many }) => ({
+      one: single({ work: () => read(), done: (outcome) => void (outcome.ok && (outcome.value satisfies Awaited<T>)) }),
+      keyed: each({ work: () => read(), done: (outcome) => void (outcome.ok && (outcome.value satisfies Awaited<T>)) }),
+      many: many({ work: () => read(), done: (outcome) => void (outcome.ok && (outcome.value satisfies Awaited<T>)) }),
+    }),
+    answers: (answer) => ({
+      Plain: answer({
+        work: () => read(),
+        done: (outcome) => {
+          if (outcome.ok) outcome.value satisfies Awaited<T>
+          return 0
+        },
+      }),
+      Prepared: answer({
+        prepare: () => 1,
+        work: () => read(),
+        done: (outcome) => {
+          if (outcome.ok) outcome.value satisfies Awaited<T>
+          return 0
+        },
+      }),
+    }),
+  })
+// holds: work.result-is-awaited
+export const nested = ids({
+  data,
+  run: (run) =>
+    run<Promise<number>>({
+      work: async () => 1,
+      done: (outcome) => {
+        if (!outcome.ok) return
+        outcome.value satisfies number
+        // @ts-expect-error it is the number, and no promise of one
+        void outcome.value.then
+      },
+    }),
+})

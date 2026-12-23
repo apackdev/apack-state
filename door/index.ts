@@ -1042,9 +1042,9 @@ export const prepared: {
   <In, N>(input: In & Settled<In>, next: N): PreparedWith<In, N>
 } = (input: unknown, next?: unknown) => preparedPlain(input as never, next as never) as never
 
-/** What work gave, or how it failed. */
+/** What work gave, or how it failed. A promise is followed, so what it gave is never one. */
 export type Outcome<Out> =
-  | { readonly ok: true; readonly value: Out }
+  | { readonly ok: true; readonly value: Awaited<Out> }
   | { readonly ok: false; readonly failure: WorkFailure }
 
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
@@ -1096,7 +1096,7 @@ export type WorkGiven<P, N extends Net = never, B = None> = {
         readonly use: <K extends keyof B & string, Out>(
           name: K,
           callback: (this: void, held: B[K], scope: BorrowScope) => Out | PromiseLike<Out>,
-        ) => Promise<Out>
+        ) => Promise<Awaited<Out>>
         /** Work written for one handle is no work of a state that holds another under its name. */
         readonly [LENT]?: B
       })

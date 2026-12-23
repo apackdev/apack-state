@@ -13,7 +13,7 @@ kind’s suite exports where it has a suite, and in a file the kind’s project 
 | Stage | Is | Needs | Held |
 |---|---|---|---|
 | 1 | The contract and the reference | 117 | 117 |
-| 2 | Exemplars and the typed door | 69 | 69 |
+| 2 | Exemplars and the typed door | 70 | 70 |
 | 3 | Models | 30 | 30 |
 | 4 | The kernel and the simulated host | 127 | 127 |
 | 5 | The runtime | 61 | 61 |
@@ -120,6 +120,7 @@ kind’s suite exports where it has a suite, and in a file the kind’s project 
 |---|---|---|---|
 | `work.declared` | Whatever waits is declared work. The kernel launches it after the step that asks for it commits, unless that step has also dropped it, and what it gives is applied in a step of its own. | settled-writes RFC §2.6 rule 2 | conformance, by stage 1: `conformance/work.ts`<br>differential, by stage 4: `checks/differential/kernel.test.mjs` |
 | `work.value-in-value-out` | Work is given a value, a signal, a way to report progress and a way to ask another system, and gives a value back. Reading or changing its state from work does not compile. | settled-writes RFC §2.4, §2.6 rule 4, §11 rule 3 | types, by stage 2: `type-tests/door.ts`, `type-tests/work.ts` |
+| `work.result-is-awaited` | A promise work gives is followed to what it settles with, and so is one a borrow’s callback gives, as both are when they run. The value of an outcome, wherever a `done` is handed one, and of what `use` gives is typed so, never as a promise, and in generic code as `Awaited` of its type. | second review of pull request 300 | types, by stage 2: `type-tests/borrow.ts`, `type-tests/work.ts` |
 | `work.progress-typed` | What work reports is of the type its state or its ask declares, or that its own scope or the handler of what it reports is written with, and the handler of what a write or a run reports takes what its state declares. Work that has none of these reports nothing, and has no value to hand on in its place. The handler of what a load for each key reports is given that key, and one with no key is given none. | legacy type-tests/own-work.ts; legacy type-tests/answers.ts | types, by stage 2: `type-tests/answers.ts`, `type-tests/work.ts` |
 | `work.dropped-is-awaited` | Work that is dropped has its signal aborted and what it gives ignored, and is not counted as ended before its promise settles. | settled-writes RFC §2.6 | conformance, by stage 1: `conformance/progress.ts`, `conformance/work.ts`<br>model, by stage 3: `models/index.ts`<br>differential, by stage 4: `checks/differential/host.test.mjs`, `checks/differential/kernel.test.mjs` |
 | `work.standing-or-settled` | Standing work, a state’s reads and its `run`, is dropped when its state is left. Settled work, an answer and a write, has its `done` run for as long as its state is active. | settled-writes RFC §2.6 rule 3 | conformance, by stage 1: `conformance/reconcile.ts`<br>model, by stage 3: `models/index.ts`<br>differential, by stage 4: `checks/differential/kernel.test.mjs` |

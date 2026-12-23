@@ -468,6 +468,12 @@ export const CLAIMS = [
     needs: TYPES,
   },
   {
+    id: 'work.result-is-awaited',
+    says: 'A promise work gives is followed to what it settles with, and so is one a borrow’s callback gives, as both are when they run. The value of an outcome, wherever a `done` is handed one, and of what `use` gives is typed so, never as a promise, and in generic code as `Awaited` of its type.',
+    from: 'second review of pull request 300',
+    needs: TYPES,
+  },
+  {
     id: 'work.progress-typed',
     says: 'What work reports is of the type its state or its ask declares, or that its own scope or the handler of what it reports is written with, and the handler of what a write or a run reports takes what its state declares. Work that has none of these reports nothing, and has no value to hand on in its place. The handler of what a load for each key reports is given that key, and one with no key is given none.',
     from: `${LEGACY_TYPES}/own-work.ts; ${LEGACY_TYPES}/answers.ts`,
