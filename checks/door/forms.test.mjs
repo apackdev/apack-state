@@ -3232,3 +3232,72 @@ for (const [name, kernel] of kernels) {
     equal(defects.length - before, 2, `each stop a defect: ${defects.slice(before).join('; ')}`)
   })
 }
+
+// The door unpacks what a call was given with a function of its own, which is no `args` of its author's
+for (const [name, kernel] of kernels) {
+  test(`${name}: a typed call without args borrows what was selected as it was made, and one with args as it is sent`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    const got = {}
+    const work = (of) => async (_input, scope) => {
+      got[of] = await scope.use('item', (item) => item).catch(({ code }) => code)
+    }
+    const forms = {}
+    const s = sys.start(
+      's',
+      state()({
+        data: { id: 'a' },
+        holds: (hold) => ({
+          item: hold({ from: ['id'], args: ({ id }) => id, acquire: (id) => `item ${id}`, release() {} }),
+        }),
+        calls: ({ single, each, many }) => {
+          for (const [kind, build] of Object.entries({ single, each, many })) {
+            forms[`${kind} without`] = build({ work: work(`${kind} without`) })
+            forms[`${kind} undefined`] = build({ args: undefined, work: work(`${kind} undefined`) })
+            forms[`${kind} with`] = build({ args: () => 1, work: work(`${kind} with`) })
+          }
+          return forms
+        },
+        on: {
+          GO: (_event, { call }) => {
+            for (const of of Object.keys(forms)) {
+              if (of.startsWith('each')) call(of, 'key')
+              else call(of)
+            }
+            return { data: { id: 'b' } }
+          },
+        },
+      }),
+    )
+    await sys.settled()
+    await sys.send(s, { type: 'GO' })
+    await sys.settled()
+    const without = 'HOLD_SUPERSEDED'
+    equal(
+      got,
+      Object.fromEntries(Object.keys(forms).map((of) => [of, of.endsWith(' with') ? 'item b' : without])),
+      'whatever the kind',
+    )
+    equal([Object.keys(got).length, defects], [9, []])
+  })
+
+  test(`${name}: work borrows a full hold and never a short one`, async (t) => {
+    const { sys, defects } = make(t, kernel)
+    const got = []
+    sys.start(
+      's',
+      state()({
+        data: {},
+        holds: (hold) => ({ short: hold(() => () => {}), full: hold({ acquire: () => 'full', release() {} }) }),
+        run: (run) =>
+          run({
+            work: async (_input, { use }) => {
+              for (const of of ['short', 'full']) got.push(await use(of, (held) => held).catch(({ code }) => code))
+            },
+          }),
+      }),
+    )
+    await sys.settled()
+    equal(got, ['HOLD_UNKNOWN', 'full'])
+    equal(defects.length, 1, 'and asking for the short one is a mistake that is reported')
+  })
+}

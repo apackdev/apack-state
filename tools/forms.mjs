@@ -52,7 +52,8 @@ export const SCOPE_MEMBERS = {
   CallFrom: ['data', 'child', 'key', 'input'],
   AnswerScope: [...BASE_SCOPE_MEMBERS, 'refuse', 'forward'],
   AnswerDoneScope: [...BASE_SCOPE_MEMBERS, 'refuse', 'forward', 'args', 'input'],
-  WorkGiven: ['signal', 'ask', 'defer', 'defect', 'progress'],
+  WorkGiven: ['signal', 'ask', 'defer', 'defect', 'progress', 'use'],
+  BorrowScope: ['signal'],
   HoldScope: ['signal', 'report'],
   AcquireScope: ['signal', 'report', 'retiring'],
 }
@@ -577,6 +578,12 @@ const buildProbe = (program, source, decls) => {
     named('CallScope', 'CallScope', [...scope, "'each'", 'number'])
     named('CallFrom', 'CallFrom', [shape, "''", "'each'", 'number'])
     named('WorkGiven', 'WorkGiven', ['string', net])
+    // Work has `use` as something to call only where its state holds something it may borrow
+    if (decls.get('WorkGiven')?.typeParameters?.length > 2) {
+      const lent = `Door.WorkGiven<string, ${net}, { h: number }>`
+      emit('WorkGiven', lent)
+      emit('BorrowScope', `Parameters<Parameters<${lent}['use']>[1]>[1]`)
+    }
     named('AnswerScope', 'AnswerScope', [...scope, "Asks['Q'] & " + extra, "'Q'"])
     if (symbols.has('state')) emit('builder', 'typeof Door.state' + typeArgs(params, arity(value('state'))))
     if (extraDeclaration) emit('builder', 'typeof Door.__stateConstraint' + typeArgs(params, arity(constraint)))

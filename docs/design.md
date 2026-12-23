@@ -830,11 +830,21 @@ Settled in it, each a claim in [claims.md](claims.md):
   at stage 4 and the real one at stage 5, not by a case of the suite, which could only be vacuous.
 - **The order holds are given back in.** Leaving a state aborts what it was still acquiring, in the order declared,
   then releases what it holds, in the order each came to be held. States are left innermost first, so across states
-  what was entered last is given back first. An outstanding update delays its own release and later
-  release instructions on that exit. Retirement is immediate. Once the update settles or skips, issue
-  each ready release in order without waiting for earlier releases to complete. If the gate closes,
-  the host preserves the order of a published exit. An unpublished exit imposes no ordering on
-  emergency cleanup. Separate exits can make progress independently.
+  what was entered last is given back first. An outstanding update or a borrow delays its own release and every later
+  one on that exit. Retirement is immediate for all of them. Once the update settles or skips and the borrow ends,
+  each release that is ready is called in order, without waiting for earlier ones to complete. What a change had let go
+  before the exit, and is still borrowed, keeps its place in that order. If the gate closes, the host preserves the
+  order of a published exit. An unpublished exit imposes no ordering on emergency cleanup, whether what is held is being
+  updated, borrowed or neither. Separate exits can make progress independently.
+
+  The kernel does not know of borrows. Each `release`, or the `availability` that says its slot was left, names in
+  `after` what its exit gives back just before it, and the host waits for that one's release to be called.
+
+  Acquisitions still open at an exit have no release order between them, nor with what was held: each is released as it
+  lands. A state stopped in the turn it started can so give back what is held above before what is held inside. Nothing
+  is lent of them after the exit, so no borrower sees it. And only what one exit lets go of is ordered. A state that is
+  given the id of a handle another started state holds is promised no order between the two. One that has to use it
+  safely borrows it, from the state that holds it or from inside that.
 - **Limits.** The budget is looked at before each handler a step begins, from its queue or a batch of progress,
   and a move's exits run whole. A step that has a handler to begin once it has run `budget` handlers is halted, and
   its defect says how many it ran. The exits a move runs count against the budget, but a move is not halted partway,
@@ -940,8 +950,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   including when a clock fires before returning its cancellation function.
   A thenable can settle synchronously in a different handler. Resolving, rejecting, following
   another thenable, notifying an immediate listener and draining cleanup on abort all suspend
-  that handler. Typed and raw work, acquisition and release share this rule. The host keeps
-  each then call in its own promise job. A direct call can follow synchronous links immediately.
+  that handler. Typed and raw work, what a borrow's callback returns, acquisition and release share
+  this rule. The host keeps each then call in its own promise job. A direct call can follow
+  synchronous links immediately. The promise `use` gives reads the `then` of what it is settled with
+  once more, as every promise does, in a job no handler runs in. The borrow is over by then, so an
+  object whose `then` is a function only on that second read is followed as the language follows it.
   A thenable that removes its `then` method can resolve to itself as a plain value or handle.
   The tools check uses TypeScript declarations to flag unguarded calls and callbacks at these
   interfaces. Tests exercise synchronous reentry, including calls through dynamic providers.
@@ -1521,8 +1534,26 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
 - **Full holds get two cancellation scopes.** An update receives a signal for that call. Acquisition
   also gets `retiring` for the generation, so a watcher can stay live across canceled updates.
   A full hold can keep one handle up to date or release and replace it. See
-  [the lifetime protocol](held-finished.md#lifecycle-protocol). Borrowing and teardown deadlines
-  remain planned work.
+  [the lifetime protocol](held-finished.md#lifecycle-protocol). Teardown deadlines remain planned work.
+- **Work borrows what is held with `use(name, callback)`** (`held.borrow-scope`, `held.borrow-target`,
+  `held.borrow-lifetime`). The callback is given the handle and a signal, and a release waits until what it
+  returned has settled. Every kind of work has `use`: an answer's, a call's, a load's, a run's and a write's. No step,
+  selector, lifecycle handler or adapter has it.
+  - **It borrows the selection its input was chosen with**, and never a later one. The kernel says with each
+    launch what that was, and the host asks it by name through `Kernel.binding`. So a file staged as the user switches
+    repository is staged where it was clicked, or is refused as `HOLD_SUPERSEDED`.
+  - **Whether it is granted, waits or is refused** follows from that and from what each published step said of the
+    slot. It takes no step, writes no row and gives the kernel no input. Nothing says in a log that it happened.
+  - **A name is one hold along a path.** A state below may not hold a name one above it holds, a short hold's
+    included, so there is no shadowing for the types and the runtime to disagree on. States beside each other may.
+  - **What can be borrowed is typed by `Shape.holds`**, which names each full hold's handle. A full hold that is not
+    listed there works as before and has no typed name. A short hold is `private` in the contract, and no name reaches
+    it.
+  - **One piece of work never waits for a hold while it has another**: that is `HOLD_BUSY`, since each could wait for
+    the other. What is ready is lent beside what is already borrowed.
+  - **A borrower that does not finish holds up the release of what it has**, and so a stop, a drain and the next
+    acquire, for as long as it takes. It is told by its signal. Nothing bounds it before
+    [row 22](plans/held-at-the-edge-execution.md#22-bound-teardown-and-verify-migration-readiness).
 - **A short hold is a function in `holds`**: `hold((data, { signal, report }) => cleanup)` compiles into a contract
   `Hold` whose `args` hands the state's data, whose `acquire` checks that the sync or async return is a cleanup
   function or `undefined`, and whose `release` aborts its signal once, then calls that cleanup and returns its result
@@ -2025,7 +2056,7 @@ apack's two validators run on it from a copy, outside this repository, of `valid
 ## Designed and awaiting implementation
 
 [Resource lifetimes](held-finished.md) specifies when a live hold follows its inputs, how work borrows
-a resource and how long teardown waits. The
+a resource and how long teardown waits. The first two are built. The
 [implementation rows](plans/held-at-the-edge-execution.md#19-resource-lifetimes) track the remaining work.
 The contract above describes the current runtime.
 
@@ -2036,6 +2067,21 @@ about one of these.
 
 - **A handler above a state has to give that state's given fields** whenever it moves, since the door cannot tell
   whether the move enters the state or stays in it.
+- **What a borrow is told as the system closes.** One that waits is refused as `HOLD_LEFT`, and one asked for after that
+  as `WORK_DROPPED`, since its work was dropped. The [table](held-finished.md#grant-or-wait) read from the top gives
+  `WORK_DROPPED` for both.
+- **A hold's name that no shape lists.** One path declares a name once, and the types refuse a second only where
+  `Shape.holds` names it. Where a state and one inside it both hold an unlisted `x`, it compiles, and is refused as it
+  is started.
+- **An adapter whose handle has no type.** `acquire: () => JSON.parse(text)` gives nothing a shape's handle can be
+  told from, so a hold the shape names is refused until what it acquires is given a type.
+- **A borrow that ends badly once its work is over.** Its promise rejects with the callback's own error for whoever
+  listens, and is no unhandled rejection where nobody does, as with one that still waited. An error that has nothing to
+  do with the cancellation is as quiet.
+- **An abort listener that returns a promise.** `retiring.addEventListener('abort', close)` returns what `close`
+  does, and Node throws what such a promise rejects with where no caller can catch it. It is written
+  `() => void close()`, and the types do not refuse the other, since a function that gives something is taken where
+  one that gives nothing is asked for.
 - **Timer names are plain strings at the door**, where the names in `postpones` are checked.
 
 ## Decided while the owner was away

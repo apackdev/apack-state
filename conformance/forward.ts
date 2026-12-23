@@ -27,6 +27,7 @@ const call = (
     progress: progress ?? (() => {}),
     ask: ask ?? (() => unanswered),
     defect: () => {},
+    use: () => unanswered as never,
   })
 
 /** Every function reachable anywhere in a value (walking objects, arrays, maps, sets, and symbols). */

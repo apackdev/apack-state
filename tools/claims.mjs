@@ -699,7 +699,7 @@ export const CLAIMS = [
   },
   {
     id: 'reconcile.args-that-throw',
-    says: 'Where the `args` of a declaration throws, one defect is reported, what that declaration had live goes on as it was, and `args` is not called again for the same values.',
+    says: 'Where the `args` of a declaration throws, one defect is reported with what it threw, whose message is read once, what that declaration had live goes on as it was, and `args` is not called again for the same values.',
     from: `${GUARANTEES}, Atomicity and delivery`,
     needs: BEHAVIOUR,
   },
@@ -785,7 +785,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.released-in-order',
-    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. An outstanding update delays later release instructions on the same exit until it settles or skips. The host preserves a published exit’s release order when the gate closes, independently of other exits.',
+    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. What is still being acquired is released as it lands, in no order of its own. An outstanding update delays later releases on the same exit until it settles or skips, and a borrow delays them until it ends, as it does its own. Everything the exit lets go of is told so at once. The host preserves a published exit’s release order when the gate closes, independently of other exits.',
     from: 'review of pull request 195',
     needs: BEHAVIOUR,
   },
@@ -800,6 +800,24 @@ export const CLAIMS = [
     says: 'Only the live adapter may report. Its generation reports from acquisition until failure or retirement. An update reports only during that operation. A postponed update report remains valid only while its revision is current. Each is handled as an event the state raised, and is judged when its turn comes: one reported after the state was left takes no step, and one that was kept is dropped if the state has been left by the time it is handled.',
     from: 'docs/design.md, What the contract has so far',
     needs: BEHAVIOUR,
+  },
+  {
+    id: 'held.borrow-scope',
+    says: 'Only work borrows, with `use(name, callback)`. It names a full hold of the state that declared the work or of a state above it, whichever states are active below. A started state has its own scope. A short hold is private, whatever layer it is asked through. A private or unknown name rejects as `HOLD_UNKNOWN` and is a defect. One path cannot declare a hold name twice, a short or unlisted hold included, and states beside each other can. The typed door gives each handle the type its shape declares. No step, selector, lifecycle handler or adapter is given `use`.',
+    from: 'docs/held-finished.md, Visibility and typing',
+    needs: { ...BEHAVIOUR, ...TYPES, exemplar: 2 },
+  },
+  {
+    id: 'held.borrow-target',
+    says: 'Work can borrow only the selection its input was chosen with: by `prepare`, before its change; at dispatch, for an answer without one and for a call whose author wrote `args`; at issue, for a call without; and as they are selected, for a write, a run and a load, whose polls keep it while their input does. Taking it runs no selector. It is never moved to another selection. A borrow waits for that revision alone, is granted only once a published step made it ready, and rejects as `HOLD_SUPERSEDED`, `HOLD_FAILED` with the phase and cause, which for arguments that threw is what their defect says, or `HOLD_LEFT` where it cannot be. An intermediate selection of one step, and one whose arguments recur after another was selected, are superseded.',
+    from: 'docs/held-finished.md, Binding the request and Grant or wait',
+    needs: { ...PROTOCOL, real: 5 },
+  },
+  {
+    id: 'held.borrow-lifetime',
+    says: 'A borrow lasts from just before its callback is called until what it returned has settled, and ends before `use` settles with the same value or error. What it returned is followed as what work returns is: every link of it outside whatever handler settles the one before. A release waits for every borrow of its instance and an update for none. The callback’s signal aborts when its work is cancelled, dropped or lands, or when the instance retires, and only retirement aborts `retiring`, once, before any borrow is waited for. Landing takes back what still waits, even while progress delays its step. Once work is cancelled or has landed it borrows nothing, which wins over an exit in the same step. Work that holds a borrow never waits for another: that rejects as `HOLD_BUSY`. Borrowing takes no step and writes nothing.',
+    from: 'docs/held-finished.md, Grant or wait and Two cancellation scopes',
+    needs: { model: 3, ...HOSTED },
   },
 
   // ---- Timers ----

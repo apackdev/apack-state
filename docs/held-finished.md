@@ -3,8 +3,8 @@
 **Design for [RFC §6.4](rfcs/held-at-the-edge-where-next.md#64-what-is-held-finished).**
 [Row 19](plans/held-at-the-edge-execution.md#19-resource-lifetimes) settles the design. Rows 20–22 build it.
 [Row 20](plans/row-20-lifecycle.md) implements changing holds, serial updates and confirmed replacement.
-[Today's runtime](design.md) keeps handles in the host. Borrowing and bounded teardown remain design for
-rows 21 and 22. The examples using `use` and `Shape.holds` describe those later rows.
+[Row 21](plans/row-21-borrowing.md) implements `use` and `Shape.holds`. [Today's runtime](design.md) keeps
+handles in the host. Bounded teardown remains design for row 22.
 
 A file watcher needs to change what it watches without losing events. A Git operation needs to borrow
 the repository it was prepared for, even if the user switches projects while it waits. These problems
@@ -182,10 +182,11 @@ returning `undefined` owes one `release(undefined)`. A missing result must never
    Issue the ready releases in order without waiting for each to complete. Independent exits do
    not share this queue. A blocked borrower can delay completion of its own release.
 
-An exit that publishes while an update is outstanding names each delayed release's predecessor
-in the `after` field of its `left` availability output. This is a generation id, which can differ
-from the slot after a retry. Stage these links only when the exit publishes. Issuing a release
-or accounting for an abandoned handle clears its successor's wait. If the gate closes, including
+An exit names each release's predecessor in the `after` field of its `release` output or, where an
+update delays the instruction, of its `left` availability output. This is a generation id, which can differ
+from the slot after a retry. Stage these links only when the exit publishes. Calling a release
+or accounting for an abandoned handle clears its successor's wait. A release that waits for a borrow
+has not been called, so it delays its successors as an update does. If the gate closes, including
 on store loss, the host continues each published exit in order without another step. It uses the
 actual settlement of each update, even if the landing has yet to publish. A hung update can
 delay its own exit, while cleanup from another exit proceeds independently. A dropped exit never
@@ -735,6 +736,9 @@ watcher retains it and can still use it during a check. The change callback call
 for that watcher's lifetime.
 
 Give one owner a selection-scoped `RepositorySession` that owns the repository and its watcher.
+Hold it where neither closing nor selecting leaves it, with a selection that can be nothing. A hold of
+the state that has one selected is let go as that state is left, and entering it again acquires
+another beside the one still closing.
 Pass the whole acquire scope to `openSession`. Use `signal` for setup, `retiring` to stop admission
 and `report` to notify after invalidation. Use the same repository for staging, invalidation and
 refresh. The parent asks this owner to check. The commit machine asks it to stage. Both pass

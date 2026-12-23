@@ -4,6 +4,7 @@ import { run as actions } from './actions.ts'
 import { run as entityOpening } from './entity-opening.ts'
 import { run as flowRuns } from './flow-runs.ts'
 import { run as forwarding } from './forwarding.ts'
+import { run as gitOwner } from './git-owner.ts'
 import { run as library } from './library.ts'
 import { run as listing } from './listing.ts'
 import { run as openFiles } from './open-files.ts'
@@ -24,6 +25,11 @@ export const exemplars: readonly Exemplar[] = [
   // holds: held.declared
   // holds: held.follows-fields
   { name: 'a watcher held for as long as its state runs, reporting what changes', run: openFiles },
+  // holds: held.borrow-scope
+  {
+    name: 'a repository and its watcher held as one session, which staging, checking and reading borrow',
+    run: gitOwner,
+  },
   // holds: write.is-a-state
   { name: 'a write of a state’s own, with the next one postponed and none cancelled', run: transaction },
   { name: 'a read that a newer one replaces, with no handler cancelling it', run: listing },

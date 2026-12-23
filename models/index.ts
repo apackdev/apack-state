@@ -1,4 +1,5 @@
 // Every model: a small system run under every order its parts can land in, with what must hold in each.
+import { lifetime, target } from './borrow.ts'
 import { changing } from './changing.ts'
 import { ended, ends, kept } from './asks.ts'
 import { clockAndCallsFaults, storeMemberFaults, storeStepFaults, watcherAnomalies } from './faults.ts'
@@ -32,6 +33,16 @@ export const models: readonly Model[] = [
   {
     name: 'each published operation agrees with the independent slot model through mutation, failure and exit',
     run: changing,
+  },
+  // holds: held.borrow-target
+  {
+    name: 'work borrows the very selection its input was chosen with, or is refused as what was published says',
+    run: target,
+  },
+  // holds: held.borrow-lifetime
+  {
+    name: 'a borrow is waited for before its instance is released, and work never waits for one while it has another',
+    run: lifetime,
   },
   // holds: held.declared
   // holds: held.release-is-awaited

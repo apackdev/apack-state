@@ -66,7 +66,10 @@ import {
   forwarding,
   given,
   type Handled,
+  type Borrows,
   type Hold,
+  type HoldBinding,
+  type HoldFailure,
   type Input,
   isAnswered,
   isForwarded,
@@ -184,10 +187,8 @@ interface Applied {
   readonly revision: number
 }
 
-interface HoldFailure {
+interface Failed extends HoldFailure {
   readonly input?: unknown
-  readonly phase: 'acquire' | 'update' | 'release'
-  readonly cause: WorkFailure
   readonly blocked: boolean
 }
 
@@ -212,7 +213,9 @@ interface HoldEntry {
   readonly revision: number
   readonly target: Selection | undefined
   /** A clean failure is cleared only by a fresh target. Uncertain ownership blocks every replacement. */
-  readonly failure: HoldFailure | undefined
+  readonly failure: Failed | undefined
+  /** Why there is no target, where its args gave none. */
+  readonly invalid?: WorkFailure | undefined
   /** Once the system takes no more handlers, a settling operation can no longer publish readiness. */
   readonly exhausted?: true
   /** Also true after a confirmed release until the next acquisition begins. */
@@ -222,6 +225,17 @@ interface HoldEntry {
   readonly line: readonly number[]
   readonly owner: string | undefined
 }
+
+/**
+ * A hold that work is bound to. While its step runs, what a changing hold's fields held stands for the selection made
+ * of them: the revision that has is known only once the step has made its last change.
+ */
+interface Bound extends HoldBinding {
+  readonly name: string
+  readonly values?: readonly unknown[]
+}
+/** What work may borrow. `undefined` where nothing its state or one above it holds can be. */
+type Bindings = readonly Bound[] | undefined
 
 interface TimerEntry {
   readonly id: number
@@ -246,6 +260,7 @@ interface Waiting {
   /** What a call was called with, and what its work is given. */
   readonly input: unknown
   readonly given: unknown
+  readonly borrows: Bindings
 }
 
 /** What a handler asked of a call, done once the handler has returned and its change is made. */
@@ -257,6 +272,8 @@ interface Calling {
   readonly name: string
   readonly input: unknown
   readonly key: string | undefined
+  /** What is bound as it is called, where its author wrote no `args`. */
+  readonly borrows: Bindings
 }
 
 /** The handler that raised, told or reported an event: the step it ran in, and which of that step's handlers. */
@@ -344,6 +361,8 @@ interface Live {
   readonly held: unknown
   /** The deliveries that led to it being asked, each by `heardAs`: what it delivers may not ask any of them again. */
   readonly because: readonly string[]
+  /** What a read may borrow, each time it is asked again with the same. */
+  readonly borrows?: Bindings
 }
 
 /** The delivery a step began with, which everything the step does follows from. */
@@ -477,6 +496,7 @@ type Wanted = readonly {
   readonly origin?: readonly number[] | undefined
   readonly key: string | undefined
   readonly args: Captured
+  readonly borrows?: Bindings
 }[]
 
 const must = <T>(value: T | undefined): T => {
@@ -592,6 +612,8 @@ const uncallable = (def: Def, where: string): string | undefined => {
     if (!maybe(hold['args']) || !maybe(hold['acquired']) || !maybe(hold['failed']))
       return `${where} holds ${name} with an args, acquired or failed that is not a function`
     if (!maybe(hold['update'])) return `${where} holds ${name} with an update that is not a function`
+    if (hold['private'] !== undefined && hold['private'] !== true)
+      return `${where} holds ${name} as private with ${String(hold['private'])}, which is not true`
     const from = hold['from']
     if (from !== undefined && !(Array.isArray(from) && from.every((field) => typeof field === 'string')))
       return `${where} holds ${name} from what is not a list of fields`
@@ -630,6 +652,8 @@ const uncallable = (def: Def, where: string): string | undefined => {
     if (!fn(call['work'])) return `${where} calls ${name} with no work`
     if (!maybe(call['args']) || !maybe(call['progress']) || !maybe(call['done']))
       return `${where} calls ${name} with an args, progress or done that is not a function`
+    if (call['bare'] !== undefined && call['bare'] !== true)
+      return `${where} calls ${name} as bare with ${String(call['bare'])}, which is not true`
     const whenPending = call['whenPending']
     if (whenPending !== undefined) {
       if (kind === 'many') return `${where} calls ${name} with a whenPending, which a many call does not take`
@@ -711,6 +735,8 @@ interface Names {
   readonly sorts: Map<string, { readonly where: string; readonly sort: string }>
   /** Those the states above the one being checked declare, and where. */
   readonly above: ReadonlyMap<string, string>
+  /** The holds the states above declare, and where. */
+  readonly holds: ReadonlyMap<string, string>
 }
 
 const wrong = (
@@ -719,7 +745,7 @@ const wrong = (
   where: string,
   writes?: string,
   seen = new Set<Def>(),
-  names: Names = { sorts: new Map(), above: new Map() },
+  names: Names = { sorts: new Map(), above: new Map(), holds: new Map() },
 ): string | undefined => {
   if (!table(def)) return `${where} is not a definition`
   if (decl(def, 'write') !== undefined) {
@@ -740,6 +766,12 @@ const wrong = (
           return `${where} ${kind} ${name} from the field ${field}, which neither it nor a state above it declares`
       }
     }
+  }
+  const holds = new Map(names.holds)
+  for (const name of Object.keys(decl(def, 'holds') ?? {})) {
+    const above = holds.get(name)
+    if (above !== undefined) return `${where} holds ${name}, which ${above} above it holds already`
+    holds.set(name, where)
   }
   const below = new Map(names.above)
   for (const kind of NAMED) {
@@ -777,6 +809,7 @@ const wrong = (
     const found = wrong(own(states, name) as Def, [...above, ...fields], `${where}.${name}`, writes, seen, {
       sorts: names.sorts,
       above: below,
+      holds,
     })
     if (found !== undefined) return found
   }
@@ -963,6 +996,12 @@ const takeDown = (first: Teardown): void => {
   }
 }
 
+/** What one exit has given back so far: the last that waits for an update, and the last of all. */
+interface Leaving {
+  tail?: number
+  last?: number
+}
+
 /**
  * Takes down what the entries in `leaving` of the running state at `ref` own, innermost first: the states each
  * started are stopped, its exits run, timers are taken back, standing work is dropped, what is held is released,
@@ -974,7 +1013,7 @@ function* leave(
   leaving: readonly number[],
   stopping: boolean,
   gaveUp: string[],
-  order: { tail?: number } = {},
+  order: Leaving = {},
 ): Teardown {
   for (const entry of leaving) {
     // What it declared ends with it, and the states it started first: they are inside it
@@ -1039,13 +1078,20 @@ function* leave(
     const owned = w.cfg.holds.filter((hold) => hold.entry === entry)
     const opening = owned.filter((hold) => !hold.obtained).sort((a, b) => a.slot - b.slot)
     for (const hold of [...opening, ...owned.filter((hold) => hold.obtained)]) {
-      if (begunHere(w, hold.id)) {
+      // Whether what is given back after it has to wait for it. A private one given back already was never lent
+      const { kind } = hold.phase
+      const there = kind === 'held' || kind === 'updating' || (kind === 'releasing' && announced(hold.declared))
+      // One entered in this step has had nothing of it said, whether or not its args gave what to acquire it with
+      if (hold.slot > w.since) {
         w.withdrawn.push(hold.id)
         removeHold(w, hold)
       } else if (hold.phase.kind === 'updating' || (order.tail !== undefined && hold.phase.kind === 'held')) {
-        decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true, after: order.tail })
+        decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true, after: order.tail }, order.last)
         order.tail = hold.id
-      } else decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true })
+      } else {
+        decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true }, there ? order.last : undefined)
+      }
+      if (there) order.last = hold.id
     }
 
     for (const kept of w.cfg.kept.filter((kept) => kept.parent === entry))
@@ -1081,31 +1127,92 @@ const captureArgs = (w: Working, input: unknown, subject: string, starts = false
   return args
 }
 
-/** What `args` makes of a state's data, or that it threw: a defect, and the declaration asks for nothing. */
+/** What `args` makes of a state's data, or how it failed: a defect, and the declaration asks for nothing. */
 const argsOf = (
   w: Working,
   r: Running,
   depth: number,
   what: string,
   args: ((data: Data) => unknown) | undefined,
-): { readonly input: unknown } | undefined => {
+): { readonly input: unknown; readonly failed?: undefined } | { readonly failed: WorkFailure } => {
   if (args === undefined) return { input: undefined }
   try {
     const input = args(visible(r, depth))
     return { input: captureArgs(w, input, `the args of ${what}`) }
   } catch (error) {
+    const failed = selectFailure(error)
     defect(
       w,
-      `${whereOf(r.ref, r.path.slice(0, depth))}: the args of its ${what} threw, so it was not started: ${textOf(error)}`,
+      `${whereOf(r.ref, r.path.slice(0, depth))}: the args of its ${what} threw, so it was not started: ${failed.message}`,
       {
         ref: r.ref,
         ...(isRefused(error) ? {} : { error }),
         inStep: true,
       },
     )
-    return undefined
+    return { failed }
   }
 }
+
+/** Why there is nothing to acquire with, as whoever would borrow it is told. Its defect says the same: it is read once. */
+const selectFailure = (error: unknown): WorkFailure =>
+  Object.freeze({ kind: 'failed', message: textOf(error), ...(isRefused(error) ? {} : { error }) })
+
+/** The fields a changing hold is selected from, as they are now. */
+const valuesOf = (state: Running, hold: HoldEntry): readonly unknown[] =>
+  (hold.declared.from ?? []).map((field) => state.data[field])
+const sameValues = (a: readonly unknown[], b: readonly unknown[] | undefined): boolean =>
+  b !== undefined && a.every((value, i) => Object.is(value, b[i]))
+
+/**
+ * What work declared at `depth` may borrow, as its input is chosen: every hold of its state and those above it that is
+ * not private. One whose fields were changed since it was selected is bound to what they hold now.
+ */
+const bindings = (w: Working, r: Running, depth: number): Bindings => {
+  const path = r.entered.slice(0, depth + 1)
+  const seen = w.cfg.holds.filter((hold) => path.includes(hold.entry) && !hold.declared.private)
+  if (seen.length === 0) return undefined
+  return seen.map((hold) => {
+    const { name, slot, revision } = hold
+    const values = valuesOf(r, hold)
+    if (!hold.declared.from?.length || sameValues(values, hold.values)) return { name, slot, revision }
+    return { name, slot, revision: 0, values }
+  })
+}
+
+/**
+ * Gives what this step bound to fields it had changed the revision that was selected of them in the end. Where they
+ * hold something else by then, that selection was never made: it is superseded, whatever its args would have been.
+ */
+const bindFinal = (w: Working): void => {
+  const final = (borrows: Bindings): Bindings =>
+    borrows?.map((bound) => {
+      const { name, slot, values } = bound
+      if (values === undefined) return bound
+      const hold = w.cfg.holds.find((one) => one.slot === slot)
+      return { name, slot, revision: hold && sameValues(values, hold.values) ? hold.revision : 0 }
+    })
+  /** The list as it is where nothing in it was bound so: a step that did nothing gives back what it was given. */
+  const each = <T extends { readonly borrows?: unknown }>(list: readonly T[]): readonly T[] => {
+    const open = (one: T): boolean => (one.borrows as Bindings)?.some((bound) => bound.values) ?? false
+    return list.some(open)
+      ? list.map((one) => (open(one) ? { ...one, borrows: final(one.borrows as Bindings) } : one))
+      : list
+  }
+  const waiting = each(w.cfg.waiting)
+  if (waiting !== w.cfg.waiting) w.cfg = { ...w.cfg, waiting }
+  for (const d of w.cfg.decls) {
+    const [wanted, live] = [each(d.wanted), each(d.live)]
+    if (wanted !== d.wanted || live !== d.live) setDecl(w, d, { wanted, live })
+  }
+  const launches = w.out.flatMap((output) => (output.kind === 'launch' ? [output] : []))
+  const bound = each(launches)
+  for (const [i, launch] of launches.entries()) w.out[w.out.indexOf(launch)] = must(bound[i])
+}
+
+/** How a launch says what its work may borrow. */
+const borrowing = (borrows: Bindings): { readonly borrows?: Borrows } =>
+  borrows === undefined ? {} : { borrows: borrows as unknown as Borrows }
 
 /** A move a `setup` gave, made once everything its move enters has been entered: by the state it was entered as. */
 interface SetupMove {
@@ -1130,8 +1237,10 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
     // A changing hold reserves its position now. Only the final data of the step supplies its input.
     const changing = !!hold.from?.length
     const made = changing ? { input: undefined } : argsOf(w, r, depth, `hold ${name}`, hold.args)
-    if (made === undefined) continue
+    // What no work can ask for is not kept to say why it is not there
+    if (made.failed && hold.private) continue
     const id = nextId(w)
+    const waits = changing || made.failed !== undefined
     const target = { revision: 1, input: undefined, because: w.because }
     w.cfg = {
       ...w.cfg,
@@ -1147,19 +1256,21 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
           where,
           name,
           declared: hold,
-          phase: changing ? { kind: 'empty' } : { kind: 'acquiring', requested: target, superseded: false },
+          phase: waits ? { kind: 'empty' } : { kind: 'acquiring', requested: target, superseded: false },
           left: false,
           retiring: false,
           values: undefined,
           revision: changing ? 0 : 1,
-          target: changing ? undefined : target,
+          target: waits ? undefined : target,
           failure: undefined,
+          invalid: made.failed,
           obtained: false,
           line: r.line,
           owner: r.owner,
         },
       ],
     }
+    if (made.failed) continue
     w.out.push({
       kind: 'acquire',
       hold: id,
@@ -1167,6 +1278,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
       fn: hold.acquire,
       input: made.input,
       release: hold.release,
+      ...(!hold.private && { fixed: true as const }),
       ...causedBy(w.because),
     })
   }
@@ -1175,7 +1287,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
     const declared = decl(def, kind)
     if (declared === undefined) continue
     const made = argsOf(w, r, depth, kind, declared.args)
-    if (made === undefined) continue
+    if (made.failed) continue
     const id = nextId(w)
     w.cfg = {
       ...w.cfg,
@@ -1204,7 +1316,14 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
         },
       ],
     }
-    w.out.push({ kind: 'launch', work: id, ref, fn: declared.work, input: made.input })
+    w.out.push({
+      kind: 'launch',
+      work: id,
+      ref,
+      fn: declared.work,
+      input: made.input,
+      ...borrowing(bindings(w, r, depth)),
+    })
   }
 
   // What it declares to follow from its data is asked once the step has handled everything
@@ -1506,7 +1625,14 @@ const fill = (w: Working, ref: string, entry: number, kind: 'call' | 'load', nam
       forward: undefined,
     }
     w.cfg = { ...w.cfg, waiting: w.cfg.waiting.filter((one) => one !== next), work: [...w.cfg.work, work] }
-    w.out.push({ kind: 'launch', work: next.id, ref, fn: declared.work, input: next.given })
+    w.out.push({
+      kind: 'launch',
+      work: next.id,
+      ref,
+      fn: declared.work,
+      input: next.given,
+      ...borrowing(next.borrows),
+    })
   }
 }
 
@@ -1596,7 +1722,8 @@ const dispatch = (w: Working, from: number): void => {
         takeBack(w, flying)
         w.cfg = { ...w.cfg, waiting: w.cfg.waiting.filter((one) => !waiting.includes(one)) }
       }
-      queue(w, { id: nextId(w), kind: 'call', ref, entry, name, key, input: calling.input, given })
+      const borrows = calling.borrows ?? bindings(w, r, depth)
+      queue(w, { id: nextId(w), kind: 'call', ref, entry, name, key, input: calling.input, given, borrows })
       continue
     }
     takeBack(w, flying)
@@ -1793,13 +1920,15 @@ function within<T>(
       keyed(`the call ${name}`, call.kind === 'each', key, false)
       // Resolve finished drafts now, before the handler can edit the input again.
       const captured = captureEmission(w.history, invocation, input, 'input')
-      w.calling.push({ kind: 'call', ref, entry, name, input: captured, key })
+      const now = current(w, ref)
+      const borrows = call.args && !call.bare ? undefined : bindings(w, now, now.entered.indexOf(entry))
+      w.calling.push({ kind: 'call', ref, entry, name, input: captured, key, borrows })
     }),
     cancel: held((name, key) => {
       alive()
       const { call, entry } = callAt(name)
       keyed(`the call ${name}`, call.kind === 'each', key, true)
-      w.calling.push({ kind: 'cancel', ref, entry, name, input: undefined, key })
+      w.calling.push({ kind: 'cancel', ref, entry, name, input: undefined, key, borrows: undefined })
     }),
     report: held((event) => {
       alive()
@@ -2094,7 +2223,8 @@ const launchAnswer = (
   asked: Asked,
   fn: Work,
   input: unknown,
-  forward: ForwardTarget | undefined,
+  borrows: Bindings,
+  forward?: ForwardTarget,
 ): void => {
   const r = current(w, ref)
   const id = nextId(w)
@@ -2126,7 +2256,15 @@ const launchAnswer = (
     ],
   }
   // Its work answers the ask, so the launch names it: the host runs what settles it inside that ask's delivery
-  w.out.push({ kind: 'launch', work: id, ref, fn, input, ...(asked.from === undefined ? {} : { asked: asked.from }) })
+  w.out.push({
+    kind: 'launch',
+    work: id,
+    ref,
+    fn,
+    input,
+    ...(asked.from === undefined ? {} : { asked: asked.from }),
+    ...borrowing(borrows),
+  })
 }
 
 const ownData = (value: Forwarded & Checked, key: string): Checked => {
@@ -2170,7 +2308,7 @@ const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcom
   if (target !== undefined) {
     if (!current(w, ref).entered.includes(asked.entry))
       throw new Refused(`the change beside the forwarded answer to ${asked.name} left the state that answers it`)
-    return void launchAnswer(w, ref, asked, FORWARD_WORK, target, target)
+    return void launchAnswer(w, ref, asked, FORWARD_WORK, target, undefined, target)
   }
   return { ok: true, value: answer }
 }
@@ -2302,6 +2440,8 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
           return
         }
         let input = item.args
+        // What its input is chosen with, which a change beside it comes after
+        const borrows = bindings(w, r, depth)
         const prepare = answerer.prepare
         if (prepare !== undefined) {
           const result = within(
@@ -2331,7 +2471,7 @@ const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void
             throw new Refused(`the prepare of ${item.name} left the state that answers it`)
           }
         }
-        launchAnswer(w, r.ref, asked, answerer.work, input, undefined)
+        launchAnswer(w, r.ref, asked, answerer.work, input, borrows)
       },
       (error, declared) => {
         ended.outcome = failedAsk(w, record, error, declared)
@@ -2589,6 +2729,7 @@ const expired = (w: Working, id: number): void => {
       key: live.key,
       input: undefined,
       given: live.args,
+      borrows: live.borrows,
     })
   }
   const r = current(w, timer.ref)
@@ -2625,10 +2766,11 @@ const desired = (w: Working, hold: HoldEntry): HoldEntry => {
   const { declared, name, where, ref, slot } = hold
   const from = must(declared.from)
   const state = current(w, ref)
-  const values = from.map((field) => state.data[field])
-  if (hold.values && values.every((value, i) => Object.is(value, hold.values?.[i]))) return hold
+  const values = valuesOf(state, hold)
+  if (sameValues(values, hold.values)) return hold
   const revision = hold.revision + 1
   let failure = hold.failure
+  let invalid: WorkFailure | undefined
   let target: Selection | undefined
   // Postponed events with unrelated causes can run together. For each changed
   // dependency use its last actual edit since this declaration entered.
@@ -2650,32 +2792,49 @@ const desired = (w: Working, hold: HoldEntry): HoldEntry => {
     const input = captureArgs(w, select(declared, data), `the args of hold ${name}`)
     if (hold.target && (Object.is(hold.target.input, input) || same(hold.target.input, input)))
       return { ...hold, values }
-    if (causes.has(slot)) defect(w, feedback(where, name, from), { ref, inStep: true })
-    else {
+    if (causes.has(slot)) {
+      const message = feedback(where, name, from)
+      invalid = Object.freeze({ kind: 'failed', message })
+      defect(w, message, { ref, inStep: true })
+    } else {
       target = { revision, input, because }
       if (failure && !failure.blocked && !same(input, failure.input)) failure = undefined
     }
   } catch (error) {
-    defect(w, `${where}: hold ${name} could not select its args: ${textOf(error)}`, {
+    invalid = selectFailure(error)
+    defect(w, `${where}: hold ${name} could not select its args: ${invalid.message}`, {
       ref,
       ...(isRefused(error) ? {} : { error }),
       inStep: true,
     })
   }
-  return { ...hold, revision, target, values, failure, invalidatedBy: target ? undefined : because }
+  return { ...hold, revision, target, values, failure, invalid, invalidatedBy: target ? undefined : because }
 }
+
+/** A selection that cannot be served, and why. What a failure left uncertain outlives the selection that met it. */
+const failureOf = ({ failure, invalid, exhausted }: HoldEntry): HoldFailure | undefined => {
+  if (failure?.blocked || (failure && !invalid)) return { phase: failure.phase, cause: failure.cause }
+  if (invalid) return { phase: 'select', cause: invalid }
+  return exhausted && { phase: 'limit', cause: LIMIT }
+}
+const LIMIT: WorkFailure = Object.freeze({ kind: 'failed', message: 'the system takes no more steps' })
 
 const readiness = (hold: HoldEntry) => {
   if (hold.left) return 'left'
-  if (hold.exhausted || hold.failure || !hold.target) return 'failed'
+  if (failureOf(hold)) return 'failed'
   return hold.phase.kind === 'held' ? 'ready' : 'pending'
 }
+
+/** Whether anything is said of a slot: of one that follows its fields, and of one that work can borrow. */
+const announced = (declared: Hold): boolean => !!declared.from?.length || !declared.private
 
 /**
  * Derive one next operation for a slot. An acquisition can finish into a different request if the
  * instance supports updates. Once it starts retiring, even a return to the same input needs a new id.
+ * Where its state is being left, `last` is what that gives back just before it.
  */
-const decideHold = (w: Working, hold: HoldEntry): void => {
+const decideHold = (w: Working, hold: HoldEntry, last?: number): void => {
+  const after = last === undefined ? {} : { after: last }
   const { slot, declared, ref, revision, target, left } = hold
   const changing = !!declared.from?.length
   const entering = slot > w.since
@@ -2745,7 +2904,7 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
       retiring = true
       retirement ??= decision ?? []
       if (hold.after !== undefined) break
-      w.out.push({ kind: 'release', hold: id, fn: declared.release, ...causedBy(retirement) })
+      w.out.push({ kind: 'release', hold: id, fn: declared.release, ...after, ...causedBy(retirement) })
       phase = { kind: 'releasing' }
       break
     }
@@ -2762,14 +2921,25 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
     retirement,
     ...(w.refusing && { exhausted: true as const }),
   }
-  if (changing || hold.after !== undefined) {
+  if (announced(declared) || hold.after !== undefined) {
     const before = w.begun.holds.find((old) => old.slot === slot)
     const status = readiness(next)
-    if (
+    const failure = status === 'failed' ? failureOf(next) : undefined
+    // Of one that never changes, only what no other output or outcome says
+    const known =
+      !changing &&
+      hold.after === undefined &&
+      (status === 'pending' ||
+        (status === 'left' && w.out.some((o) => (o.kind === 'abort' ? o.id : o.kind === 'release' && o.hold) === id)) ||
+        (w.refusing && failure?.phase === 'acquire'))
+    if (known) {
+      // The host has it from the acquire, its end or its release
+    } else if (
       !before ||
       before.id !== id ||
       before.revision !== revision ||
       readiness(before) !== status ||
+      (failure && failureOf(before)?.cause !== failure.cause) ||
       (!left && phase.kind === 'releasing' && before.phase.kind !== 'releasing') ||
       supersede !== undefined
     )
@@ -2780,24 +2950,25 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
         hold: id,
         revision,
         status,
+        ...(failure && { failure }),
         ...(supersede === undefined ? {} : { supersede }),
-        ...(hold.after === undefined ? {} : { after: hold.after }),
+        ...after,
         ...(left || retiring ? { retiring: true } : {}),
       })
   }
-  if (phase.kind === 'empty' && (left || !changing)) removeHold(w, next)
+  if (phase.kind === 'empty' && (left || !announced(declared))) removeHold(w, next)
   else saveHold(w, next)
 }
 
-/** Scan every changing declaration independently of the ordinary reconciliation loop. */
+/** Scan every declaration something is said of, independently of the ordinary reconciliation loop. */
 const finishHolds = (w: Working): void => {
   if (!w.cfg.holds.length) return
-  const entries = w.cfg.holds.filter((h) => !h.left && h.declared.from?.length).sort((a, b) => a.slot - b.slot)
+  const entries = w.cfg.holds.filter((h) => !h.left && announced(h.declared)).sort((a, b) => a.slot - b.slot)
   // A landing may change the phase without touching data. A single membership set
   // avoids scanning the entire previous array again for every unchanged declaration.
   const before = new Set(w.begun.holds)
   for (const hold of entries) {
-    const next = desired(w, hold)
+    const next = hold.declared.from?.length ? desired(w, hold) : hold
     if (!before.has(next)) decideHold(w, next)
   }
 }
@@ -2848,7 +3019,7 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
     if (phase.kind !== 'releasing') return
     const unknown = input.unconfirmed || malformed
     if (failed && !unknown) holdDefect(w, ref, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`)
-    if (left || !changing) return removeHold(w, hold)
+    if (left || !announced(hold.declared)) return removeHold(w, hold)
     const cause =
       failed ?? (unknown ? { kind: 'failed' as const, message: 'release acknowledgement unconfirmed' } : undefined)
     const failure = cause ? { phase: 'release' as const, cause, blocked: true } : hold.failure
@@ -2875,8 +3046,8 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
   const obsolete = left || retiring || phase.superseded
   const blocks = quarantine || uncertain(failed)
   const currentFailure = !obsolete && !skip && !!failed
-  const failure: HoldFailure | undefined =
-    blocks || currentFailure || (!obsolete && skip && fault)
+  const failure: Failed | undefined =
+    blocks || currentFailure || (!obsolete && skip && (fault || !changing))
       ? {
           phase: phase.kind === 'acquiring' ? 'acquire' : 'update',
           input: phase.requested.input,
@@ -2913,7 +3084,7 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
   }
   if (next.phase.kind === 'empty') next = { ...next, retirement: undefined }
   else if (next.retiring && !next.retirement) next = { ...next, retirement: phase.requested.because }
-  if (left || (!changing && (!obtained || quarantine))) {
+  if (left || (!announced(hold.declared) && (!obtained || quarantine))) {
     decideHold(w, next)
     // A later update may already have settled. Follow the exit order,
     // stopping at the first handle that is still being changed.
@@ -3029,7 +3200,7 @@ const start = (w: Working, ref: string, state: Def, give: Fields, by: Starter, g
  * Stops one running state: leaves every state on its path, innermost first, and what it started with them. What is
  * given up is added to `gaveUp`.
  */
-function* stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: number } = {}): Teardown {
+function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {}): Teardown {
   yield leave(w, r.ref, [...r.entered].reverse().concat(r.run), true, gaveUp, order)
   setRunning(w, undefined, r.ref)
   w.handled.push({ ref: r.ref, kind: 'stop', name: 'stop', outcome: 'ok' })
@@ -3037,7 +3208,7 @@ function* stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: nu
 }
 
 /** Stops a state its starter no longer asks for, while the starter goes on: a stop of its own, said when it ends. */
-function* stopAlone(w: Working, r: Running, order: { tail?: number } = {}): Teardown {
+function* stopAlone(w: Working, r: Running, order: Leaving = {}): Teardown {
   const gaveUp: string[] = []
   yield stopState(w, r, gaveUp, order)
   w.cfg = {
@@ -3161,7 +3332,10 @@ const askFor = (
   const none = noArgs(given)
   const args = none ? (d.kind === 'loads' ? undefined : DECLARED_NO_ARGS) : given(data, key)
   if (!none && (args === undefined || args === null || args === false)) return undefined
-  return { key, args: captureArgs(w, args, 'its args', d.kind === 'starts') }
+  const captured = captureArgs(w, args, 'its args', d.kind === 'starts')
+  if (d.kind !== 'loads') return { key, args: captured }
+  const r = current(w, d.ref)
+  return { key, args: captured, borrows: bindings(w, r, r.entered.indexOf(d.entry)) }
 }
 
 /** A declaration that could not be asked is a defect, and what it has live goes on. */
@@ -3371,7 +3545,7 @@ const begin = (w: Working, d: Decl, item: Wanted[number]): void => {
     if (every?.after && !w.again.has(JSON.stringify([d.entry, d.name, item.key]))) poll(w, d, item.key, every.ms)
     else {
       const waiting = { kind: 'load', ref: d.ref, entry: d.entry, name: d.name, key: item.key } as const
-      queue(w, { ...waiting, id, input: undefined, given: item.args })
+      queue(w, { ...waiting, id, input: undefined, given: item.args, borrows: item.borrows })
     }
   }
   const now = declaredAt(w, d.entry, d.kind, d.name)
@@ -4031,6 +4205,7 @@ const advance = (
     w.cfg = { ...w.cfg, reloads: [...w.reloads] }
   // A handler budget halt still publishes its edits. Nothing else needs to run to reconcile them.
   finishHolds(w)
+  bindFinal(w)
   joined(w)
   const result = finish(w, config)
   if (!w.discarded?.length && !w.holdFailureReported) return result
@@ -4133,6 +4308,10 @@ export const reference: Kernel = {
   },
   run: (config, ref) => open(config).running[ref]?.run,
   stateOf,
+  binding: (borrows, name) => {
+    const bound = (borrows as unknown as readonly Bound[]).find((one) => one.name === name)
+    return bound && Object.freeze({ slot: bound.slot, revision: bound.revision })
+  },
   snapshot,
   idle: (config) => {
     const cfg = open(config)
