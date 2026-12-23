@@ -1051,12 +1051,12 @@ export type Outcome<Out> =
 type Ended<Out> = Outcome<Awaited<Out>>
 
 /**
- * Work that says nothing of what it gives, as a function generic in its result does, beside a `done` that says it.
- * `Ended` keeps the compiler from reading `Out` out of that `done`, so a form that takes these two is tried after the
- * one that takes them as they are, and has it from there. It refuses a `done` that says it is handed a promise.
+ * Refuses a `done` that says what a promise is too: a promise, `{}` or `object`. Work generic in its result says nothing
+ * of what it gives, and `Ended` keeps the compiler from reading that out of a `done` that does. So a form that takes the
+ * `done` at its word is tried after the one that takes both as they are, and what the work gives, held to that word,
+ * would pass for one of these as the promise it is. A `done` that says nothing has nothing to refuse.
  */
-type SaidWork<In, Out, P, N extends Net, B> = Work<In, NoInfer<Out>, P, N, B>
-type Said<Out> = [Out] extends [Awaited<Out>] ? unknown : never
+type Said<Out> = [Promise<never>] extends [unknown extends Out ? never : Out] ? never : unknown
 
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
 type Answer<Q extends AskShape> = Settled<Q['answer'] | Read<Q['answer']>>
@@ -1840,7 +1840,7 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         undefined,
         Done,
         Reported,
-        SaidWork<undefined, Out, P, NetOf<R>, Lent<R, H>>,
+        Work<undefined, Out, P, NetOf<R>, Lent<R, H>>,
         Outcome<Out>
       > & {
         readonly args?: undefined
@@ -1874,7 +1874,7 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         A,
         Done,
         Reported,
-        SaidWork<In, Out, P, NetOf<R>, Lent<R, H>>,
+        Work<In, Out, P, NetOf<R>, Lent<R, H>>,
         Outcome<Out>
       > & {
         readonly args: A & ((this: void, ...given: ArgsGiven<DataAt<R, H>, From, Many>) => Asked<In>)
@@ -2108,15 +2108,15 @@ type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Ki
       readonly args?: undefined
     },
   ): Called<Kind, In>
-  // Work generic in what it gives, with and without `args`
-  <In = Nothing, Args = unknown, Out = unknown, P = never>(
-    call: OwnCall<R, H, E, I, Kind, In, P, SaidWork<Args, Out, P, NetOf<R>, Lent<R, H>>, Outcome<Out>> & {
-      readonly args: CallArgs<R, H, Kind, In, Args>
+  // Work generic in what it gives, without `args` and with. The last is the one a compiler explains
+  <In = Nothing, Out = unknown, P = never>(
+    call: OwnCall<R, H, E, I, Kind, In, P, Work<CallHanded<In>, Out, P, NetOf<R>, Lent<R, H>>, Outcome<Out>> & {
+      readonly args?: undefined
     } & Said<Out>,
   ): Called<Kind, In>
-  <In = Nothing, Out = unknown, P = never>(
-    call: OwnCall<R, H, E, I, Kind, In, P, SaidWork<CallHanded<In>, Out, P, NetOf<R>, Lent<R, H>>, Outcome<Out>> & {
-      readonly args?: undefined
+  <In = Nothing, Args = unknown, Out = unknown, P = never>(
+    call: OwnCall<R, H, E, I, Kind, In, P, Work<Args, Out, P, NetOf<R>, Lent<R, H>>, Outcome<Out>> & {
+      readonly args: CallArgs<R, H, Kind, In, Args>
     } & Said<Out>,
   ): Called<Kind, In>
   // An ask of whom a function of what the call is made from gives, held to every target it may give

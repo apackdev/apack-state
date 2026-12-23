@@ -366,6 +366,11 @@ export const said = reading({
 })
 declare const promised: (outcome: Outcome<Promise<number>>) => void
 declare const text: (outcome: Outcome<string>) => void
+declare const anything: (outcome: Outcome<{}>) => void
+declare const something: (outcome: Outcome<object>) => void
+declare const promisedAny: (outcome: Outcome<Promise<any>>) => void
+declare const cancelled: (outcome: Outcome<Promise<number> & { cancel(): void }>) => void
+declare const found: (input: number) => Promise<string | undefined>
 // holds: work.result-is-awaited
 export const saidWrong = reading({
   data: { n: 0, ids: [] },
@@ -376,6 +381,16 @@ export const saidWrong = reading({
     plain: load({ work: async () => 1, done: promised }),
     // @ts-expect-error nor is it handed text by work that gives a number
     other: load({ work: async () => 1, done: text }),
+    // @ts-expect-error nor a promise with more to it
+    more: load({ work: fetched, done: cancelled }),
+    // @ts-expect-error nor a promise of what may be anything
+    loose: load({ work: fetched, done: promisedAny }),
+    // @ts-expect-error nor may it say what the promise is, where what that gives is not
+    missing: load({ from: ['ids'], args: ({ ids }) => ids.length, work: found, done: anything }),
+    // @ts-expect-error which goes for an object
+    number: load({ work: async () => 1, done: something }),
+    // @ts-expect-error and with `args`, where a promise is said
+    given: load({ from: ['ids'], args: ({ ids }) => ids.length, work: fetchedFor, done: promised }),
   }),
   calls: ({ single, each, many }) => ({
     // @ts-expect-error a `done` is handed no promise, whatever it says
@@ -384,5 +399,11 @@ export const saidWrong = reading({
     keyed: each({ args: () => 1, work: async () => 1, done: promised }),
     // @ts-expect-error nor is it handed text by work that gives a number
     many: many({ work: async () => 1, done: text }),
+    // @ts-expect-error nor a promise of what may be anything
+    loose: single({ args: () => 1, work: fetchedFor, done: promisedAny }),
+    // @ts-expect-error nor may it say what the promise is, where what that gives is not
+    missing: single({ args: () => 1, work: found, done: anything }),
+    // @ts-expect-error which goes for an object
+    number: single({ work: async () => 1, done: something }),
   }),
 })
