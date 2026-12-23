@@ -510,6 +510,51 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     }
   })
 
+  test(`${name}: a click takes back the marks it made and no other, whatever it names and in whatever order they end`, async (t) => {
+    for (const [first, second, left] of [
+      [['a.ts'], ['b.ts'], ['b.ts']],
+      [['b.ts'], ['a.ts'], ['a.ts']],
+      [['a.ts', 'a.ts'], ['a.ts'], ['a.ts']],
+      [['b.ts', 'b.ts'], ['a.ts'], ['a.ts']],
+    ]) {
+      const a = { files: { 'a.ts': false, 'b.ts': false } }
+      const app = await running(t, kernel, a)
+      const [one, other] = [Promise.withResolvers(), Promise.withResolvers()]
+      const under = () => Object.keys(app.shown().files).filter((path) => app.shown().files[path])
+      a.staging = one.promise
+      app.stage(...first)
+      await turns()
+      a.staging = other.promise
+      app.stage(...second)
+      await turns()
+      assert.deepEqual(under().sort(), [...new Set([...first, ...second])].sort())
+      one.reject(new Error('locked'))
+      await turns()
+      assert.deepEqual(under(), left, `${first} ended before ${second}`)
+      other.reject(new Error('locked'))
+      await app.settled()
+      assert.deepEqual([under(), app.shown().staging], [[], 0], 'and nothing is left of either')
+    }
+  })
+
+  test(`${name}: a file that is no change once it is staged is not shown, however soon it is read`, async (t) => {
+    const app = await running(t, kernel)
+    const { repository } = app.git
+    app.git.repository = (directory) => {
+      let files = { 'a.ts': false, 'b.ts': false }
+      return {
+        ...repository(directory),
+        stageFiles: async () => void (files = { 'b.ts': false }),
+        // As one that keeps what it read gives it, at once
+        readStatus: async () => files,
+      }
+    }
+    await app.select('B')
+    app.stage('a.ts')
+    await app.settled()
+    assert.deepEqual(app.shown().files, { 'b.ts': false })
+  })
+
   test(`${name}: what is read while a click is under way is shown beside its mark, and as it was where that fails`, async (t) => {
     const files = { 'a.ts': false }
     const app = await running(t, kernel, { files })

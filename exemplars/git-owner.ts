@@ -381,12 +381,14 @@ export const panel = net.define('panel')<PanelShape>()({
   calls: ({ many }) => ({
     stage: many('code', 'STAGE', {
       args: ({ selection, paths }) => ({ selection, paths }),
-      done: (outcome, { input, data }) => {
+      done: (outcome, { input, data, tell }) => {
         if (input.shown !== data.shown) return undefined
         const staging = [...data.staging]
         for (const path of input.paths) staging.splice(staging.indexOf(path), 1)
         // One that failed may have staged some, and says nothing of any until they are read, which may fail too
         if (!outcome.ok) return { data: { staging, error: outcome.failure.message } }
+        // What its owner read after it may have come before this, which then writes over it
+        tell('git', { type: 'READ', selection: input.selection })
         return { data: { files: { ...data.files, ...staged(input.paths) }, staging, error: null } }
       },
     }),
