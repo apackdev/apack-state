@@ -461,7 +461,8 @@ for (const [name, start] of [
         await app.until('A is shown', ({ files }) => 'a.ts' in files)
         app.close()
         await until('its watch is told to end', () => whats('unsubscribe').length > 0)
-        assert.deepEqual(app.shown(), { selection: null, files: {}, staging: 0, error: null })
+        const { shown: _shown, ...left } = app.shown()
+        assert.deepEqual(left, { selection: null, files: {}, staging: 0, error: null })
         for (const [what, args] of [['STAGE', { selection: `1 of ${a.directory}`, paths: ['a.ts'] }], ['CHECK']])
           assert.equal(
             (await app.ask('git', what, args)).failure.kind,
