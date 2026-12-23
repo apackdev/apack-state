@@ -1535,6 +1535,9 @@ export interface Owed {
   readonly ending: boolean
 }
 
+/** What a stop, of an address or of everything, or a drain is of. */
+export type Covers = { readonly ref?: string | undefined } | { readonly owner: string }
+
 export interface Kernel {
   readonly gate: Gate
   create(setup?: Setup): Config
@@ -1556,9 +1559,10 @@ export interface Kernel {
   owed(config: Config, id: number): Owed | undefined
   /**
    * All that a stop or a drain asked for with the token `request` and not finished yet waits for, each once by the
-   * number it is owed under, lowest first. It costs by how much that is, whatever else is under way.
+   * number it is owed under, lowest first. It costs by how much that is, whatever else is under way. Of one that no
+   * step has taken, given as what it is of, it is what that would wait for if one took it now.
    */
-  awaited(config: Config, request: number): readonly number[]
+  awaited(config: Config, request: number | Covers): readonly number[]
   /** What work launched with `borrows` is bound to under `name`, or `undefined` where nothing it may borrow is. */
   binding(borrows: Borrows, name: string): HoldBinding | undefined
   /** Every running state by its address, in a map with no prototype. */

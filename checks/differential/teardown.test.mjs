@@ -1001,6 +1001,52 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
   })
 
   // holds: held.abandonment-visible
+  test(`${name}: a cleanup's failure is said once though reading it, or hearing of it, has the work say something else`, async (t) => {
+    for (const calls of ['as it is read', 'as it is told']) {
+      const clock = manualClock()
+      const defects = []
+      const wait = deferred()
+      let more
+      const again = () => {
+        const say = more
+        more = undefined
+        say?.(new Error('no luck'))
+      }
+      const defect = ({ message }) => {
+        defects.push(message.replace(/^.*?: /, ''))
+        if (calls === 'as it is told') again()
+      }
+      const h = host({ kernel, clock, store: atOnce(), outside: { defect } })
+      t.after(() => h.close('test ended'))
+      const failure = new Error('no cleanup')
+      const stack = () => (calls === 'as it is read' && again(), '')
+      Object.defineProperty(failure, 'stack', { get: stack })
+      const work = (_input, scope) => {
+        more = scope.defect
+        scope.defer(() => {
+          throw failure
+        })
+        return wait.promise
+      }
+      h.start('s', state()({ run: { work } }))
+      await turn()
+      void h.stop()
+      await turn()
+      clock.advance(10_000)
+      await h.settled()
+      wait.resolve()
+      await turn()
+      assert.deepEqual(
+        defects.filter((said) => said.includes('no cleanup')),
+        ['no cleanup'],
+        calls,
+      )
+      assert.equal(defects.filter((said) => said.includes('no luck')).length, 1)
+      assert.equal(defects.length, 3)
+    }
+  })
+
+  // holds: held.abandonment-visible
   test(`${name}: a cleanup that fails once its work was given up on is said though that work never ends`, async (t) => {
     const { h, clock, defects } = make(kernel, t)
     const cleaning = deferred()
@@ -1144,6 +1190,35 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         assert.equal(settled.now, undefined)
         assert.equal(gave().length, 3)
       }
+    }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: one that no step took shortens what it would have waited for and nothing else`, async (t) => {
+    const never = () => new Promise(nothing)
+    const holds = { a: { acquire: () => 1, release: never } }
+    const cases = {
+      'what runs where another did': ['s', ['s'], (h) => (void h.stop('s'), h.start('s', define({ holds })))],
+      'what ran where nothing does': ['s', ['s'], (h) => void h.stop('s')],
+      'what another started, which is not its to stop': ['s/kid', [], nothing],
+    }
+    for (const [what, [ref, shortened, first]] of Object.entries(cases)) {
+      const { h, clock, defects } = make(kernel, t)
+      h.start('s', define({ holds, starts: { kid: { state: define({ run: { work: never } }) } } }))
+      await turn()
+      first(h)
+      await turn()
+      const off = h.subscribe(() => (off(), h.close('over'), void h.stop(ref, { withinMs: 300 })))
+      h.start('other', define({}))
+      await turn()
+      const gave = () => defects.filter((said) => said.includes('gave up on')).map((said) => said.split(':')[0])
+      clock.advance(300)
+      await turn()
+      const kid = what === 'what ran where nothing does' ? ['s/kid'] : []
+      assert.deepEqual(gave().sort(), [...shortened, ...kid], what)
+      clock.advance(9_700)
+      await h.settled()
+      assert.equal(new Set(defects).size, what === 'what runs where another did' ? 3 : 2, defects.join('; '))
     }
   })
 

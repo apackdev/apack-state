@@ -72,10 +72,24 @@ test('both kernels agree on what is given up on, and each wait lists what it wai
         for (const id of one) ok(core.owed(pair[0].config, id)?.ending, `${replay}: ${id} was told to end`)
         return one.includes(input.id ?? input.hold)
       })
+      // What each would wait for if it was taken now, and does once it is
+      const would = [{}, { ref: 's' }, { ref: 't' }, { ref: 's/kid/x' }, { owner: 'one' }, { owner: 'two' }].map(
+        (of) => {
+          const [one, other] = pair.map((b) => b.kernel.awaited(b.config, of))
+          equal(one, other, `${replay}: what ${JSON.stringify(of)} would wait for`)
+          return [JSON.stringify(of), one]
+        },
+      )
+      const asked = input.kind === 'drain' ? { owner: input.owner } : input.kind === 'stop' && { ref: input.ref }
       // What work may borrow is each kernel's own to read
       const [outputs, others] = pair.map((b) => b.step(input).map((output) => ({ ...output, borrows: undefined })))
       equal(outputs, others, replay)
       equal(core.idle(pair[0].config), reference.idle(pair[1].config), replay)
+      const before = asked && new Map(would).get(JSON.stringify(asked))
+      if (before && !of(outputs, 'halt').length) {
+        const still = before.filter((id) => core.owed(pair[0].config, id))
+        equal(core.awaited(pair[0].config, input.request), still, `${replay}: as it was to`)
+      }
       const lost = of(outputs, 'defect').find(({ message }) => message.includes('gave up on'))
       if (input.kind === 'abandoned' && lost) {
         abandoned++

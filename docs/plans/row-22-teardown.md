@@ -204,7 +204,7 @@ removed from the host and the kernels.
 - Let a borrow outlive its work past its time, then let the work land. It was given a second timer.
 - Give a system a clock whose cancel throws. The throw came out of `stop`.
 - Stop everything within 300 ms, and have the store fail in that step. The system closed and gave everything 10,000 ms,
-  as the kernel had nothing under a request it never took. What such a request names is found by its address or owner.
+  as the kernel had nothing under a request it never took. It says now what such a request would have waited for.
 - Have a scheduler land work as the clock is read for its deadline. The deadline was given to what had ended: 10 s later
   it was given up on, and `settled()` never resolved. An update that was wanted could be given up on so.
 - Keep the signal of an acquire, an update or a borrow that was aborted and ended in time, or the error of a `use` or an

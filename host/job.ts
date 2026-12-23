@@ -71,8 +71,10 @@ const reporting = (reach: Reach, heard: (error: unknown) => void): Reach => {
   return {
     ...reach,
     defect: (error) => {
-      if (reports) heard(error)
+      const reported = reports
+      // Before anything that can call in again: reading the stack of what it is, or whoever is told
       reports = false
+      if (reported) heard(error)
       reach.defect(error)
     },
     holdFailure: (report) =>

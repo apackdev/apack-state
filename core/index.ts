@@ -12,6 +12,7 @@ import {
   type Call,
   type Changed,
   type Config,
+  type Covers,
   type Data,
   type Def,
   defined,
@@ -4991,8 +4992,8 @@ const owedIn = (cfg: Cfg, id: number): WorkEntry | HoldEntry | undefined => {
 }
 
 /** What it waits for is found from the runs it stopped, or from its owner's, and nothing else is looked at. */
-const awaited = (config: Config, request: number): readonly number[] => {
-  const { tokens, stopping, under, owners } = open(config)
+const awaited = (config: Config, request: number | Covers): readonly number[] => {
+  const { tokens, stopping, under, owners, running, departing, departed } = open(config)
   const met = new Set<number>()
   const debts: number[] = []
   const todo: number[] = []
@@ -5002,10 +5003,25 @@ const awaited = (config: Config, request: number): readonly number[] => {
     met.add(id as number)
     todo.push(id as number)
   }
-  each(get(tokens, request) ?? empty<true>(), (_, at) => {
-    const { owner, runs } = must(get(stopping, at))
-    each(owner === undefined ? runs : must(get(owners, owner)).owed, reach)
-  })
+  /** By its own run alone, and only where something is owed under it. */
+  const reachRun = ({ run, starter }: Running): void => {
+    if (starter === undefined && get(under, run) !== undefined) reach(true, run)
+  }
+  if (typeof request === 'number') {
+    each(get(tokens, request) ?? empty<true>(), (_, at) => {
+      const { owner, runs } = must(get(stopping, at))
+      each(owner === undefined ? runs : must(get(owners, owner)).owed, reach)
+    })
+  } else if ('owner' in request) each(get(owners, request.owner)?.owed ?? empty<true>(), reach)
+  else if (request.ref === undefined) {
+    each(running, reachRun)
+    each(departing, (_, run) => reach(true, run))
+  } else {
+    // As `stop` has it: one that runs there is all that a stop of its address is for, and its starter's alone to stop
+    const named = get(running, request.ref)
+    if (named !== undefined) reachRun(named)
+    else each(get(departed, request.ref) ?? empty<true>(), reach)
+  }
   for (let id = todo.pop(); id !== undefined; id = todo.pop()) {
     const beneath = get(under, id)
     if (beneath === undefined) debts.push(id)

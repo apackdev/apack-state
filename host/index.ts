@@ -6,6 +6,7 @@ import type {
   AcquireScope,
   AnyEvent,
   Config,
+  Covers,
   Data,
   Def,
   GateConfig,
@@ -17,7 +18,6 @@ import type {
   Limits,
   Outcome,
   Output,
-  Owed,
   Signal,
   StepLog,
   Time,
@@ -911,8 +911,8 @@ export const host = outsideHandler((ports: Ports): Host => {
       readonly settle: (gaveUp: readonly string[]) => void
       readonly all: boolean
       readonly until: Deadline
-      /** Whether it waits for this, until a step has taken it and the kernel says so. */
-      covers?: (owed: Owed | undefined) => boolean
+      /** What it is of, until a step has taken it and the kernel has it by its token. */
+      of?: Covers
     }
   >()
   let lastRequest = 0
@@ -1386,14 +1386,10 @@ export const host = outsideHandler((ports: Ports): Host => {
   }
 
   /** A stop or a drain leaves no longer than `deadline` to all that it waits for. */
-  const tighten = (covered: Config, request: number, deadline: Deadline): void => {
+  const tighten = (covered: Config, request: number | Covers, deadline: Deadline): void => {
     // Most stops give all there is no less than it has, and look at none of it
-    if (due.longer(deadline.at)) shorten(kernel.awaited(covered, request), deadline)
-  }
-
-  /** What is owed under each of these numbers has to end by then. */
-  const shorten = (ids: Iterable<number>, deadline: Deadline): void => {
-    for (const id of ids) {
+    if (!due.longer(deadline.at)) return
+    for (const id of kernel.awaited(covered, request)) {
       const one = jobs.get(id) ?? holdings.get(id)
       // It can have ended with the kernel not told yet
       if (!one) continue
@@ -1669,16 +1665,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       const deadline = fromNow()
       for (const holding of holdings.values()) endHold(holding, deadline)
       for (const job of jobs.values()) due.give(job, deadline)
-      for (const [request, { until, covers }] of finishing) {
-        if (covers) {
-          // No step took it, so the kernel has nothing under its number, but it was asked for all the same
-          const ids = [...jobs.keys(), ...holdings.keys()]
-          shorten(
-            ids.filter((id) => covers(kernel.owed(config, id))),
-            until,
-          )
-        } else tighten(config, request, until)
-      }
+      for (const [request, { until, of }] of finishing) tighten(config, of ?? request, until)
     }
     for (const holding of holdings.values()) retire(holding)
     for (const signal of signals.values()) abort(signal)
@@ -2730,7 +2717,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       return failCommit('unknown', new Error('the store did not commit the step cleanly'), input, waiter, taken)
     }
     if ((input.kind === 'stop' || input.kind === 'drain') && input.request !== undefined) {
-      delete finishing.get(input.request)?.covers
+      delete finishing.get(input.request)?.of
     }
     const commit = ended.commit
     lastCommit = Math.max(lastCommit, commit)
@@ -2871,13 +2858,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       }
       const request = ++lastRequest
       const all = input.kind === 'stop' && input.ref === undefined
-      const covers = (owed: Owed | undefined): boolean => {
-        if (all) return true
-        if (input.kind === 'drain') return owed?.owner === input.owner
-        // What it started runs beneath it
-        return owed?.ref === input.ref || owed?.ref.startsWith(`${input.ref}/`) === true
-      }
-      finishing.set(request, { settle: resolve, all, until, covers })
+      finishing.set(request, { settle: resolve, all, until, of: input })
       if (all) stopsOfAll++
       send({ ...input, request })
     })

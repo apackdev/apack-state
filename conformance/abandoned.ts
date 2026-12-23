@@ -1,6 +1,6 @@
 // What a host gives up on. A kernel is told only that nobody waits any longer for something that was told to end. It
 // takes nothing back that ended, and says to whoever waited that this may not have.
-import { define, type AnyEvent, type Hold, type Output } from '../contract/index.ts'
+import { type Covers, define, type AnyEvent, type Hold, type Output } from '../contract/index.ts'
 import { bench, logOf, of, only, type Bench, type Case } from './bench.ts'
 import { equal, ok } from './expect.ts'
 
@@ -471,9 +471,18 @@ export const abandoned: readonly Case[] = [
         equal(awaited, known, 'each once, lowest first, and nothing else')
         return ids.map((id) => awaited.includes(id))
       }
+      /** Whether that is all that one which no step has taken would wait for. */
+      const would = (of: Covers, ids: readonly number[], what: string) =>
+        equal(
+          kernel.awaited(b.config, of),
+          [...ids].sort((one, other) => one - other),
+          what,
+        )
       const old = begin('s', 'one')
       equal(covered(1, old), [false, false], 'nobody waits yet')
+      would({ ref: 's' }, old, 'though one that is taken now would, for what runs')
       b.step({ kind: 'stop', ref: 's', request: 1 })
+      would({ ref: 's' }, old, 'as for what ran where nothing does')
       const next = begin('s', 'two')
       const child = only(
         b.step({
@@ -484,6 +493,13 @@ export const abandoned: readonly Case[] = [
         }),
         'launch',
       ).work
+      would({ ref: 's' }, next, 'what runs there is all that a stop of its address is for')
+      would({ ref: 'p' }, [child], 'with what it started')
+      would({ ref: 'p/kid' }, [], 'which is for no other to stop')
+      would({ ref: 'q' }, [], 'nothing ran there')
+      would({ owner: 'two' }, [...next, child], 'a drain is for its owner')
+      would({ owner: 'three' }, [], 'and nothing is of another')
+      would({}, [...old, ...next, child], 'and a stop of everything for all')
       b.step({ kind: 'stop', ref: 's', request: 2 })
       b.step({ kind: 'drain', owner: 'two', request: 3 })
       b.step({ kind: 'stop', request: 4 })
@@ -514,6 +530,8 @@ export const abandoned: readonly Case[] = [
       )
       c.settle(works[2]!)
       equal(kernel.awaited(c.config, 7), [], 'nothing is asked')
+      equal(kernel.awaited(c.config, { ref: 'u' }), [], 'and one that runs and is owed nothing is no more than that')
+      equal(kernel.awaited(c.config, {}), [works[0], works[1]], 'nor is it to a stop of everything')
       c.step({ kind: 'stop', ref: 't', request: 7 })
       c.step({ kind: 'stop', ref: 's', request: 7 })
       equal(kernel.awaited(c.config, 7), [works[0], works[1]], 'both')

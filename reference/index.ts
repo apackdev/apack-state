@@ -53,6 +53,7 @@ import {
   type Call,
   type Changed,
   type Config,
+  type Covers,
   type Data,
   type Declared,
   type Def,
@@ -2538,7 +2539,7 @@ interface Debt {
 }
 
 /** Whether a stop or a drain waits for something: a drain for all of its owner's, a stop for what the runs it covers left. */
-const covers = (stopping: Stopping, { line, owner }: Debt): boolean =>
+const covers = (stopping: Pick<Stopping, 'owner' | 'runs'>, { line, owner }: Debt): boolean =>
   stopping.owner === undefined ? stopping.runs.some((run) => line.includes(run)) : stopping.owner === owner
 
 /** Every stop and every drain that waits for something is told once that it was given up, or may not have ended. */
@@ -4354,6 +4355,19 @@ const sizeOf = (config: Config): number => {
   return size
 }
 
+/** What a stop or a drain would cover if a step took it now: as `stop` and `drainOwner` have it. */
+const wouldCover = (cfg: Cfg, of: Covers): Pick<Stopping, 'owner' | 'runs'> => {
+  if ('owner' in of) return { owner: of.owner, runs: [] }
+  const { ref } = of
+  const named = ref === undefined ? undefined : cfg.running[ref]
+  const stopped = named === undefined ? (ref === undefined ? Object.values(cfg.running) : []) : [named]
+  const departing = cfg.departing.filter((one) => ref === undefined || (named === undefined && one.ref === ref))
+  return {
+    owner: undefined,
+    runs: [...stopped.filter((r) => r.starter === undefined), ...departing].map(({ run }) => run),
+  }
+}
+
 const owed: Kernel['owed'] = (config, id) => {
   const { work, holds } = open(config)
   const piece = work.find((one) => one.id === id)
@@ -4432,9 +4446,14 @@ export const reference: Kernel = {
   stateOf,
   owed,
   awaited: (config, request) => {
-    const { stopping, work, holds } = open(config)
-    const waiting = stopping.filter((one) => one.request?.request === request)
-    return [...work, ...holds]
+    const cfg = open(config)
+    const { stopping, work, holds } = cfg
+    const waiting =
+      typeof request === 'number'
+        ? stopping.filter((one) => one.request?.request === request)
+        : [wouldCover(cfg, request)]
+    // One that failed to be acquired is kept for what its state asks next, and is owed nothing
+    return [...work, ...holds.filter(({ phase }) => phase.kind !== 'empty')]
       .filter((debt) => waiting.some((one) => covers(one, debt)))
       .map(({ id }) => id)
       .sort((a, b) => a - b)
