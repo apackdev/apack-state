@@ -23,20 +23,38 @@ import type {
   Unit,
   Value,
   WorkFailure,
-  WorkScope,
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
 import { outsideHandler, inspectingResult } from '../contract/change.ts'
 import { entryPoints, revocableReport } from '../contract/ports.ts'
 import type { Adapter } from '../contract/ownership.ts'
-import { acquireEntry, adopt, inspectThenable, workEntry, type WorkReturn } from '../contract/work.ts'
+import { acquireEntry, adopt, inspectThenable, type WorkValue } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { mirrors, suspendMirrors } from '../contract/mirrors.ts'
 import { uncertain } from '../contract/selection.ts'
-import { type Aborts, type Borrower, type Instance, lending } from './borrow.ts'
+import { type Aborts, type Borrower, lending, type Loan } from './borrow.ts'
+import { type Job, jobOf, type JobResult } from './job.ts'
 import { Invocation } from './resource-context.ts'
-import { resourceCall, type ResourceCall, type ResourceKind, type Simulation } from './resource.ts'
+import {
+  giveUpOn,
+  giveUpOnLoan,
+  type Grace,
+  type Holding,
+  inExitOrder,
+  late,
+  returned,
+  revokeReports,
+  settleDebts,
+  type Tell,
+  usable,
+  waitable,
+} from './holding.ts'
+import { detachReason, safeReason, safeText } from './reasons.ts'
+import { resourceCall, type ResourceCall, type ResourceKind } from './resource.ts'
+import { type Deadline, deadlines, limitOf, type StopOptions, teardownOf, type TeardownOptions } from './teardown.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
+
+export type { StopOptions, TeardownOptions } from './teardown.ts'
 
 /** An input without its time, which the host reads from its clock. */
 export type Body = Input extends infer I ? (I extends unknown ? Omit<I, 'at'> : never) : never
@@ -130,8 +148,11 @@ export interface Clock {
   readonly now: () => Time
   /** Monotonic milliseconds advancing at the rate of `after`. Omit only if `now` already does this. */
   readonly elapsed?: () => number
-  /** Runs `run` once, `ms` from now, and gives a way to take that back. Simulators can identify sync deadlines. */
-  readonly after: (ms: number, run: () => void, purpose?: 'sync', target?: number) => () => void
+  /**
+   * Runs `run` once, `ms` from now, and gives a way to take that back. Simulators can tell the deadlines of a sync and
+   * of a teardown from the timers a state sets.
+   */
+  readonly after: (ms: number, run: () => void, purpose?: 'sync' | 'teardown', target?: number) => () => void
 }
 
 /** How something outside ended: what it gave, or what it threw. */
@@ -252,6 +273,8 @@ export interface Ports {
     /** Hard held-step count bound. Default `16_384`. */
     readonly hardHeld?: number
   }
+  /** How long what was told to end is waited for. */
+  readonly teardown?: TeardownOptions
 }
 
 // ---- What a host is ----
@@ -274,11 +297,14 @@ export interface Host {
   readonly start: (ref: string, state: Def, given?: Data, owner?: string, taken?: (started: boolean) => void) => void
   /**
    * Stops one state an input started, or all of them. It settles, with what was given up, once all is given back, what
-   * an earlier stop left under way included: all of it, or what ran at `ref` where nothing runs there now.
+   * an earlier stop left under way included: all of it, or what ran at `ref` where nothing runs there now. What has not
+   * ended `teardown.timeoutMs` after it was asked for, or `withinMs` where that is sooner, is given up on: it is
+   * reported as a defect and listed here, and is not known to have ended. It can settle before a cleanup that gave
+   * nothing to wait for was seen by anyone else.
    */
-  readonly stop: (ref?: string) => Promise<readonly string[]>
-  /** Stops every state of an owner. It settles, with what was given up, once all they had is given back. */
-  readonly drain: (owner: string) => Promise<readonly string[]>
+  readonly stop: (ref?: string, options?: StopOptions) => Promise<readonly string[]>
+  /** Stops every state of an owner. It settles as `stop` does, once all they had is given back or given up on. */
+  readonly drain: (owner: string, options?: StopOptions) => Promise<readonly string[]>
   /**
    * Sends a state an event. `from` is the step of another system that caused it. When `run` is given, the kernel
    * delivers the event only if that exact run is still running at `to`. It settles once the step the event began
@@ -326,7 +352,10 @@ export interface Host {
   readonly onClose: (told: (why: string) => void) => () => void
   /** Whether the kernel has nothing in flight and the gate holds no step. */
   readonly idle: () => boolean
-  /** Settles once nothing is in flight, nothing is held back and nothing outside is still to land. */
+  /**
+   * Settles once nothing is in flight, nothing is held back and nothing outside is still to land, but for what was
+   * given up on, each of which was reported as a defect.
+   */
   readonly settled: () => Promise<void>
   /** The published decision for a changing hold, independent of its physical handle. */
   readonly availability: (slot: number) => Availability | undefined
@@ -468,27 +497,6 @@ const isErrorLike = (value: unknown, adapter?: Adapter): value is Error => {
     return false
   }
   return false
-}
-
-const safeText = (value: unknown): string => {
-  try {
-    return String(value)
-  } catch {
-    try {
-      return Object.prototype.toString.call(value)
-    } catch {
-      return '[unprintable]'
-    }
-  }
-}
-
-const safeReason = (value: unknown): string => {
-  try {
-    if (value instanceof Error) return safeText(value.message)
-  } catch {
-    // Revoked proxy or throwing instanceof / message getter
-  }
-  return safeText(value)
 }
 
 const hasOutput = (outputs: readonly Output[]): boolean =>
@@ -652,17 +660,47 @@ const resourceFailure = (result: Extract<Landed, { ok: false }>) => {
   return failed(error, { parent: result, resource: { code } })
 }
 
-// A port sees only the job's public return. The built-in scheduler can also
-// use a door's observation. Raw work and resource jobs have none.
-type JobKind = Parameters<Calls>[0]
-type JobResult = WorkReturn | { readonly kind: 'unchecked'; readonly value: unknown }
-const unchecked = (value: unknown): JobResult => ({ kind: 'unchecked', value })
-
 const later = (run: () => void): void => {
   void Promise.resolve().then(run)
 }
 
-const direct = (handovers: Handovers) => (what: JobKind, job: () => JobResult, landed: (how: Landed) => void) => {
+/** Lands what a job gave once it is there. A promise that never settles keeps `landed` and nothing beside it. */
+const whenThere = (
+  read: Exclude<ReturnType<typeof inspectThenable>, WorkValue | { kind: 'threw' }>,
+  landed: (how: Landed) => void,
+): void => {
+  const success = (value: unknown) => landed({ ok: true, value })
+  const failure = (error: unknown) => landed({ ok: false, error })
+  const { target, fn } = read
+  const native = Promise.prototype.then
+  if (fn === native) {
+    try {
+      if ((target as object).constructor === Promise) {
+        Reflect.apply(native, target, [success, failure])
+        return
+      }
+    } catch (error) {
+      return later(() => failure(error))
+    }
+  }
+  later(() =>
+    adopt(
+      target,
+      fn,
+      (value) => later(() => success(value)),
+      (error) => later(() => failure(error)),
+      undefined,
+      later,
+    ),
+  )
+}
+const whenBoxed = (pending: PromiseLike<WorkValue>, landed: (how: Landed) => void): void =>
+  void Promise.resolve(pending).then(
+    ({ value }) => landed({ ok: true, value }),
+    (error: unknown) => landed({ ok: false, error }),
+  )
+
+const direct = (handovers: Handovers) => (job: () => JobResult, landed: (how: Landed) => void) => {
   let result: JobResult
   try {
     result = job()
@@ -670,46 +708,17 @@ const direct = (handovers: Handovers) => (what: JobKind, job: () => JobResult, l
     landed({ ok: false, error })
     return
   }
-  const success = (value: unknown) => landed({ ok: true, value })
-  const failure = (error: unknown) => landed({ ok: false, error })
-  if (result.kind === 'pending') {
-    // Only the box goes through promise resolution. Its contents have already
-    // passed the door's then check and can go straight to capture.
-    void Promise.resolve(result.pending).then(({ value }) => success(value), failure)
-    return
-  }
-  // A raw job or hold can give us a thenable. A native promise resolver would
+  // Only the box goes through promise resolution. Its contents have already
+  // passed the door's then check and can go straight to capture.
+  if (result.kind === 'pending') return whenBoxed(result.pending, landed)
+  // A raw job can give us a thenable. A native promise resolver would
   // inspect the next value on its caller's stack, even inside another handler.
   // Isolate every link, while keeping native promise order and the original receiver.
   const read = result.kind === 'value' ? result : inspectThenable(result.value)
-  if (read.kind === 'threw') return later(() => failure(read.error))
-  if (read.kind === 'then') {
-    const { target, fn } = read
-    const native = Promise.prototype.then
-    if (fn === native) {
-      try {
-        if ((target as object).constructor === Promise) {
-          Reflect.apply(native, target, [success, failure])
-          return
-        }
-      } catch (error) {
-        return later(() => failure(error))
-      }
-    }
-    return later(() =>
-      adopt(
-        target,
-        fn,
-        (value) => later(() => success(value)),
-        (error) => later(() => failure(error)),
-        undefined,
-        later,
-      ),
-    )
-  }
+  if (read.kind === 'threw') return later(() => landed({ ok: false, error: read.error }))
+  if (read.kind === 'then') return whenThere(read, landed)
   const gave = read.value
-  // Resource handles stay opaque. Only a work result can hand over editable data.
-  if (what !== 'work' || gave === null || typeof gave !== 'object') return later(() => success(gave))
+  if (gave === null || typeof gave !== 'object') return later(() => landed({ ok: true, value: gave }))
   try {
     // A pending progress callback can edit the result as soon as this turn drains.
     // Observe it now, leaving delivery in the same microtask as a resolved promise.
@@ -717,11 +726,11 @@ const direct = (handovers: Handovers) => (what: JobKind, job: () => JobResult, l
       const read = history.observe(gave, 'outcome.value', mirrors.direct)
       return (version) => {
         const copy = read(version)
-        later(() => success(copy))
+        later(() => landed({ ok: true, value: copy }))
       }
     })
   } catch (error) {
-    later(() => failure(error))
+    later(() => landed({ ok: false, error }))
   }
 }
 
@@ -744,36 +753,6 @@ interface Delivered {
   readonly delivery: unknown
 }
 
-/** What is held outside for one `acquire`. */
-interface Holding extends Instance {
-  readonly simulation: Simulation
-  readonly reports: ReturnType<typeof revocableReport>
-  update?: ReturnType<typeof revocableReport>
-  readonly retiring: Aborts
-  readonly release: (held: unknown) => unknown
-  operation?: ResourceCall
-  /** On a published exit, what is given back just before this and just after it, until this is given back. */
-  prior?: Holding
-  next?: Holding
-  /** A box distinguishes a real undefined from no handle. */
-  handle?: { value: unknown } | 'abandoned'
-  readonly fixed?: true | undefined
-  /** A published step aborted or released it, and nothing more will be said of it. */
-  retired?: true
-  /** Its release was asked for, and waits for whoever still uses it and for what is given back before it. */
-  owed?: () => void
-  /** It was given back: its release was called, or nobody can call it. */
-  given?: true
-}
-
-/** Whether something can still wait for it to be given back. */
-const waitable = (holding: Holding | undefined): Holding | undefined => (holding?.given ? undefined : holding)
-
-const revokeReports = (holding: Holding | undefined) => {
-  holding?.reports.revoke()
-  holding?.update?.revoke()
-}
-
 /** What a store or a caller that made a landing up is told, where a slot is said to be what nothing here holds. */
 const unsaid: HoldFailure = Object.freeze({
   phase: 'acquire',
@@ -786,7 +765,33 @@ const UNCONFIRMED: WorkFailure = Object.freeze({ kind: 'failed', message: 'uncon
 /** How many of the latest faults a host keeps. */
 const FAULTS_KEPT = 100
 
-const usable = (holding: Holding) => (holding.handle === 'abandoned' ? undefined : holding.handle)
+const keepFault = (faults: unknown[], error: unknown): void => {
+  faults.push(error)
+  if (faults.length > FAULTS_KEPT) faults.shift()
+}
+
+/**
+ * Reports what was given up on, whenever that comes. It is all that what outlives a host may keep of it: whom it
+ * tells, and the list of its faults.
+ */
+const telling = (defect: Outside['defect'], fault: Outside['fault'], faults: unknown[]): Tell =>
+  outsideHandler((message: string, error?: unknown, ref?: string): void => {
+    try {
+      defect?.({ message, ...(ref === undefined ? {} : { ref }), ...(error === undefined ? {} : { error }) })
+    } catch (thrown) {
+      keepFault(faults, thrown)
+      try {
+        fault?.(thrown, 'defect')
+      } catch {
+        // What reports a fault has thrown too, and there is nobody left to tell
+      }
+    }
+  })
+
+/** All that can be told to end by a deadline. */
+type Debt = Job | Holding | Loan | Grace
+
+const PHASES = { acquire: 'acquiring', update: 'updating', release: 'releasing' } as const
 
 export const host = outsideHandler((ports: Ports): Host => {
   const { kernel, store, clock } = ports
@@ -796,6 +801,7 @@ export const host = outsideHandler((ports: Ports): Host => {
   const watch = ports.watch ?? {}
   const name = ports.name ?? 'system'
   const syncBounds = syncBoundsOf(ports.sync)
+  const teardown = teardownOf(ports.teardown)
   let config: Config = kernel.create(ports.limits === undefined ? {} : { limits: ports.limits })
   let shown: Config = config
   let gate: GateConfig = kernel.gate.create({ watermark })
@@ -805,6 +811,7 @@ export const host = outsideHandler((ports: Ports): Host => {
   let asks = 0
   const waiting: (() => void)[] = []
   const faults: unknown[] = []
+  const tell = telling(outside.defect, outside.fault, faults)
   const open = new Map<string, Open>()
   // An envelope can ask or give up a name from a trap before its own name
   // has been read. Commit those name changes in arrival order, once known.
@@ -839,7 +846,10 @@ export const host = outsideHandler((ports: Ports): Host => {
   /** What each piece of work has asked of a peer and not heard back from, as a way to give each up. */
   const asking = new Map<number, Set<(outcome: Outcome) => void>>()
   /** Work that has neither landed nor been dropped, with what it borrows. */
-  const live = new Map<number, Borrower<Holding>>()
+  const live = new Map<number, Borrower>()
+  /** Every piece of work launched that has neither landed nor been given up on. */
+  const jobs = new Map<number, Job>()
+  /** All that is held outside, but for what was given up on. */
   const holdings = new Map<number, Holding>()
   const resourceOwner = Symbol()
   // Keep reporting authority (the listener) separate from causation (the
@@ -863,7 +873,7 @@ export const host = outsideHandler((ports: Ports): Host => {
   /** Aborts what learns that an instance retires, and every borrow of it. Those are not waited for here. */
   const retire = (holding: Holding): void => {
     abort(holding.retiring)
-    for (const user of holding.users ?? []) abort(user)
+    for (const loan of holding.users ?? []) loan.abort()
   }
   const retireHold = (hold: number, holding: Holding, causes: readonly number[] | undefined): void => {
     if (holding.retiring.signal.aborted) return
@@ -875,7 +885,7 @@ export const host = outsideHandler((ports: Ports): Host => {
    * limit says nothing.
    */
   const failedAcquires = new Map<number, WorkFailure>()
-  const loans = lending({
+  const loans = lending<Holding>({
     binding: (borrows, name) => kernel.binding(borrows, name),
     standing: (slot) => {
       const said = availability.get(slot)
@@ -899,7 +909,10 @@ export const host = outsideHandler((ports: Ports): Host => {
     began: () => {
       landing++
     },
-    over: (instance: Holding) => land(() => settleDebts(instance)),
+    over: (loan) => {
+      due.over(loan)
+      land(() => returned(loan))
+    },
   })
   // A failed release or uncertain teardown is a physical fact. Hold only
   // its diagnostic until the gate publishes the kernel's handling of it.
@@ -908,7 +921,10 @@ export const host = outsideHandler((ports: Ports): Host => {
   const views = new Map<number, () => void>()
   const subscribers = new Set<(refs: readonly string[]) => void>()
   /** What waits for each stop and each drain asked for, by its token, and whether it is a stop of everything. */
-  const finishing = new Map<number, { readonly settle: (gaveUp: readonly string[]) => void; readonly all: boolean }>()
+  const finishing = new Map<
+    number,
+    { readonly settle: (gaveUp: readonly string[]) => void; readonly all: boolean; readonly until: Deadline }
+  >()
   let lastRequest = 0
   /** How many of those are stops of everything. */
   let stopsOfAll = 0
@@ -934,6 +950,8 @@ export const host = outsideHandler((ports: Ports): Host => {
     readonly progress?: number
     readonly discarded: readonly number[] | undefined
     readonly unhandled: number | undefined
+    /** The stop or the drain it takes, by its token. */
+    readonly request?: number | undefined
     readonly resource?: { readonly id: number; readonly reported: boolean } | undefined
     /** The hold whose failed acquire it takes. */
     readonly acquired?: number | undefined
@@ -972,8 +990,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     try {
       return run()
     } catch (error) {
-      faults.push(error)
-      if (faults.length > FAULTS_KEPT) faults.shift()
+      keepFault(faults, error)
       try {
         outside.fault?.(error, what)
       } catch {
@@ -981,32 +998,6 @@ export const host = outsideHandler((ports: Ports): Host => {
       }
       return undefined
     }
-  }
-
-  // A broken port can report a result and then throw, or land twice. Balance each launch exactly once.
-  const calls = (what: JobKind, id: number, job: () => JobResult, landed: (how: Landed) => void) => {
-    let finished = false
-    const once = (result: Landed): void => {
-      if (finished) return
-      finished = true
-      landed(result)
-    }
-    safe('calls', () => {
-      try {
-        // An injected scheduler can start or land a job later, even inside a handler.
-        if (dispatch)
-          dispatch(
-            what,
-            id,
-            outsideHandler(() => job().value),
-            outsideHandler(once),
-          )
-        else local(what, job, once)
-      } catch (error) {
-        once({ ok: false, error })
-        throw error
-      }
-    })
   }
 
   const portFault = (kind: ResourceKind, hold: number) =>
@@ -1282,6 +1273,13 @@ export const host = outsideHandler((ports: Ports): Host => {
     safe('defect', () => outside.defect?.({ message }))
   }
 
+  /** Nothing is held under its number any longer, and nobody is waited for on its account. */
+  const forget = (holding: Holding): void => {
+    holdings.delete(holding.hold)
+    due.over(holding)
+    holding.unused?.()
+  }
+
   const releaseOne = (
     hold: number,
     holding: Holding,
@@ -1292,19 +1290,19 @@ export const host = outsideHandler((ports: Ports): Host => {
       // Observation failed while the adapter could still be using the handle.
       // The update already reported the risk. Account for the release debt
       // without invoking user code or giving the kernel a successful handoff.
-      holdings.delete(hold)
-      if (closed === undefined)
-        send({
-          kind: 'released',
-          hold,
-          unconfirmed: true,
-          outcome: { ok: false, failure: { kind: 'failed', message: 'update settlement unknown' } },
-        })
-      return
+      return land(() => {
+        forget(holding)
+        if (closed === undefined)
+          send({
+            kind: 'released',
+            hold,
+            unconfirmed: true,
+            outcome: { ok: false, failure: { kind: 'failed', message: 'update settlement unknown' } },
+          })
+      })
     }
     const { release } = holding
-    landing++
-    holding.operation = resourceCall(
+    const call = resourceCall(
       'release',
       new Invocation(resourceOwner, hold, hold, causes),
       dispatch,
@@ -1315,7 +1313,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       resourceFailure,
       (actual, confirmed) =>
         land(() => {
-          holdings.delete(hold)
+          forget(holding)
           delete holding.handle
           delete holding.operation
           if (!actual.ok) rememberFailure(hold, `releasing hold ${hold} failed: ${actual.failure.message}`)
@@ -1338,7 +1336,10 @@ export const host = outsideHandler((ports: Ports): Host => {
         }),
       portFault('release', hold),
     )
-    holding.operation.start()
+    holding.operation = call
+    call.start()
+    // Begun with no time left, it is looked at once more and not waited for
+    if (holding.past && holding.operation === call) due.again(holding)
   }
 
   /** Its release was asked for, or the system has closed. All that hear of it are told now, whatever it waits for. */
@@ -1347,8 +1348,194 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (!handle) return
     revokeReports(holding)
     retireHold(hold, holding, causes)
-    holding.owed = () => releaseOne(hold, holding, handle, causes)
+    if (!holding.owed) {
+      landing++
+      holding.owed = () => releaseOne(hold, holding, handle, causes)
+    }
     settleDebts(holding)
+  }
+
+  // ---- What was told to end, and what it has to end by ----
+
+  const due = deadlines<Debt>(
+    elapsed,
+    (ms, run) => {
+      const cancel = safe('timer', () => clock.after(ms, outsideHandler(run), 'teardown'))
+      return cancel && (() => safe('timer', cancel))
+    },
+    (those) => turn(() => expire(those)),
+  )
+
+  /** Until when what is told to end now is waited for, where nothing gives it less. */
+  const fromNow = (now = elapsed()): Deadline => ({ at: now + teardown.timeoutMs, ms: teardown.timeoutMs })
+
+  /** One of what is being given back is waited for with that, and one that was given up on by nobody. */
+  const endLoan = (loan: Loan, deadline: Deadline): void => {
+    if (!loan.overdue && !(loan.instance as Holding).leaving) due.give(loan, deadline)
+  }
+
+  const endJob = (job: Job, deadline: Deadline): void => {
+    due.give(job, deadline)
+    for (const loan of job.borrower.active ?? []) endLoan(loan, deadline)
+  }
+
+  /** It is to be given back. Its borrowers have a while of their own before they are reported. */
+  const endHold = (holding: Holding, deadline: Deadline): void => {
+    if (!holding.leaving) {
+      holding.leaving = true
+      // They are waited for with it from here on
+      for (const loan of holding.users ?? []) due.over(loan)
+      if (holding.users?.size) {
+        const grace: Grace = { kind: 'grace', holding }
+        holding.grace = grace
+        holding.unused = () => {
+          delete holding.grace
+          delete holding.unused
+          due.over(grace)
+        }
+        due.give(grace, { at: elapsed() + teardown.borrowGraceMs, ms: teardown.borrowGraceMs })
+      }
+    }
+    due.give(holding, deadline)
+    if (holding.grace) due.give(holding.grace, deadline)
+  }
+
+  /** A stop or a drain leaves no longer than `deadline` to all that it waits for. */
+  const tighten = (covered: Config, request: number, deadline: Deadline): void => {
+    for (const one of due.after(deadline.at)) {
+      if (one.kind === 'work' && kernel.covers(covered, request, one.work)) endJob(one, deadline)
+      if (one.kind !== 'hold' || !kernel.covers(covered, request, one.hold)) continue
+      if (one.leaving) endHold(one, deadline)
+      else due.give(one, deadline)
+    }
+  }
+
+  /** What is owed under a number, as a report names it. */
+  const nameOf = (id: number, otherwise: string) => {
+    const { ref, where, owner, what } = kernel.owed(config, id) ?? {}
+    return {
+      ref,
+      of: (phase: string) =>
+        `${where === undefined ? '' : `${where}: `}${phase}${what ?? otherwise}${owner === undefined ? '' : ` of owner ${owner}`}`,
+    }
+  }
+
+  /** Its borrowers had their while and are there still. They are waited for as before. */
+  const overstayed = (holding: Holding): void => {
+    const { grace, hold } = holding
+    const count = holding.users?.size
+    if (!grace || !count) return
+    const { ref, of } = nameOf(hold, `hold ${hold}`)
+    const { ms } = grace.until!
+    holding.unused?.()
+    tell(`${of('')} has ${count} still borrowing it, ${ms} ms after it was to be given back`, undefined, ref)
+  }
+
+  /** Has the kernel take that something was given up on, or reports it where it takes nothing more. */
+  const abandoned = (id: number, message: string, why: string, operation?: number): void => {
+    rememberFailure(id, message)
+    if (closed === undefined) take({ kind: 'abandoned', id, why, ...(operation === undefined ? {} : { operation }) })
+  }
+
+  const giveUpOnJob = (job: Job): void => {
+    const { work, borrower, until } = job
+    const { of } = nameOf(work, `work ${work}`)
+    const borrowed = [...(borrower.active ?? [])]
+    const why = `it did not end within ${until!.ms} ms${
+      borrowed.length > 0 ? `, and still borrows ${borrowed.map(({ name }) => name).join(' and ')}` : ''
+    }`
+    let waited = 1
+    for (const loan of borrowed) {
+      // What is being given back waits for it still
+      if ((loan.instance as Holding).leaving) continue
+      due.over(loan)
+      if (giveUpOnLoan(loan)) waited++
+    }
+    jobs.delete(work)
+    due.over(job)
+    signals.delete(work)
+    working.delete(work)
+    discarded.delete(work)
+    job.abandon(of('its '))
+    abandoned(work, `${of('gave up on its ')}: ${why}`, why)
+    landing -= waited
+  }
+
+  const giveUpOnHold = (holding: Holding, call: ResourceCall | undefined): void => {
+    const { hold, until } = holding
+    const kind = call?.kind ?? 'release'
+    const { of } = nameOf(hold, `hold ${hold}`)
+    overstayed(holding)
+    const count = holding.users?.size ?? 0
+    const why = `it did not end within ${until!.ms} ms${
+      count > 0 ? `, and has ${count} still borrowing it` : call ? '' : ', and waits for what is given back before it'
+    }`
+    forget(holding)
+    const signal = call && signals.get(call.id)?.signal
+    if (call) signals.delete(call.id)
+    failedAcquires.delete(hold)
+    delete holding.operation
+    delete holding.update
+    revokeReports(holding)
+    retireHold(hold, holding, undefined)
+    let waited = 1
+    // Told first, so that what they were told with is let go of too
+    for (const loan of holding.users ?? []) {
+      due.over(loan)
+      if (giveUpOnLoan(loan)) waited++
+    }
+    const what = of('')
+    call?.abandon(late(holding, kind, what, tell))
+    detachReason(signal)
+    detachReason(holding.retiring.signal)
+    abandoned(hold, `${of(`gave up on ${PHASES[kind]} `)}: ${why}`, why, kind === 'update' ? call!.id : undefined)
+    if (call?.kind === 'release') delete holding.handle
+    else {
+      if (call) holding.changing = true
+      giveUpOn(holding, what, tell)
+    }
+    landing -= waited
+  }
+
+  /**
+   * The time of these has come. Each is looked at again, since it may have ended while this waited its turn. What never
+   * began never will, what has ended and was not acknowledged is taken as it ended, a release that nothing stands in
+   * the way of is called, and anything else is given up on.
+   */
+  const expire = (those: readonly Debt[]): void => {
+    const now = those.filter((one) => one.until && !one.due)
+    for (const one of now) if (one.kind === 'grace') overstayed(one.holding)
+    for (const one of now) {
+      if (one.kind !== 'work' || !one.until) continue
+      if (one.begun()) giveUpOnJob(one)
+      else one.skip()
+    }
+    for (const one of inExitOrder(now.filter((one) => one.kind === 'hold'))) {
+      const call = one.operation
+      if (!one.until || one.due) continue
+      if (call && !call.running()) {
+        call.takeOver()
+        // A release that was called just now is looked at once more
+        if (one.operation === call) due.again(one)
+        if (!one.until || one.due) continue
+      }
+      // With neither, a step still held by the gate is what gives it back
+      if (one.operation || one.owed) giveUpOnHold(one, one.operation)
+    }
+    for (const one of now) {
+      if (one.kind !== 'loan' || !one.until) continue
+      const { hold } = one.instance as Holding
+      const { ref, of } = nameOf(hold, `hold ${hold}`)
+      const { ms } = one.until
+      due.over(one)
+      if (!giveUpOnLoan(one)) continue
+      tell(
+        `${of('gave up on a borrow of ')} by work of ${one.user.ref}: it did not end within ${ms} ms`,
+        undefined,
+        ref,
+      )
+      landing -= 1
+    }
   }
 
   /** Of the exit being staged, the last hold it said it gives back, and what comes after that has to wait for. */
@@ -1365,23 +1552,6 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (!holding || !prior) return
     holding.prior = prior
     prior.next = holding
-  }
-
-  /**
-   * Gives back what is owed and is used by nobody, and then what follows it on its exit, up to one that has to wait
-   * for a borrow, for an update or for its own instruction. A release that was called is not waited for here.
-   */
-  const settleDebts = (holding: Holding | undefined): void => {
-    while (holding?.owed && !holding.prior && !holding.users?.size) {
-      const { owed, next }: Holding = holding
-      // Taken off before it is called, since its release can call back into the host, as to close it
-      delete holding.owed
-      delete holding.next
-      delete next?.prior
-      holding.given = true
-      owed()
-      holding = next
-    }
   }
 
   // Stabilise reads across kernels. A data object usually has one address, so keep that
@@ -1506,6 +1676,14 @@ export const host = outsideHandler((ports: Ports): Host => {
     for (const borrower of live.values()) loans.end(borrower, 'HOLD_LEFT')
     live.clear()
     for (const holding of holdings.values()) revokeReports(holding)
+    if (holdings.size > 0 || jobs.size > 0) {
+      // All that is there has to end by one deadline, or by the one of a stop that covers it
+      let deadline = fromNow()
+      for (const { all, until } of finishing.values()) if (all && until.at < deadline.at) deadline = until
+      for (const holding of holdings.values()) endHold(holding, deadline)
+      for (const job of jobs.values()) endJob(job, deadline)
+      for (const [request, { all, until }] of finishing) if (!all) tighten(config, request, until)
+    }
     for (const holding of holdings.values()) retire(holding)
     for (const signal of signals.values()) abort(signal)
     // Normal settlement releases its controller. Anything still here was
@@ -1529,6 +1707,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (holding.operation) holding.operation.takeOver()
       else giveBack(hold, holding)
     }
+    for (const job of Array.from(jobs.values())) if (!job.begun()) job.skip()
     for (const to of open.keys()) end(to, { ok: false, failure: { kind, message: why } })
     open.clear()
     for (const { settle } of finishing.values()) settle([])
@@ -1749,78 +1928,71 @@ export const host = outsideHandler((ports: Ports): Host => {
       case 'launch': {
         const controller = new AbortController()
         const signal = controller.signal
-        const { work, fn } = output
-        const invoke = workEntry(fn)
-        const holdFailure = (report: () => void) => {
-          if (closed !== undefined || discarded.get(work) === 'published') report()
-          else cleanups.set(work, { report, asker: output.asked })
-        }
-        const borrower: Borrower<Holding> = { ref: output.ref, borrows: output.borrows }
+        const { work } = output
+        const borrower: Borrower = { ref: output.ref, borrows: output.borrows }
         signals.set(work, controller)
         live.set(work, borrower)
         let asked = 0
-        landing += 1
-        calls(
-          'work',
-          work,
-          () => {
-            const scope = entryPoints<WorkScope>({
-              signal,
-              defect: (error) =>
-                safe('defect', () =>
-                  outside.defect?.({
-                    message: `the work of ${output.ref} failed outside its outcome: ${safeReason(error)}`,
-                    ref: output.ref,
-                    error,
-                  }),
-                ),
-              progress: (update) => report(work, update),
-              use: (name, callback) => loans.use(borrower, name, callback),
-              // Asked with nothing, it asks with `{}`, as every form that leaves its arguments out does
-              ask: (to, ask, ...given) => {
-                const args = given.length > 0 ? given[0] : {}
-                const progress = given[1]
-                // A state an input started, asked so, is asked at its address, answered only if such a state runs there
-                const target = typeof to === 'string' ? to : targetOf(to)
-                if (target === undefined || (typeof target !== 'string' && 'peer' in target))
-                  return far(work, target ?? to, ask, args, step, progress)
-                const root = typeof target === 'string' ? undefined : target.root
-                const at = root ?? (target as string)
-                return new Promise((resolve) => {
-                  if (closed !== undefined) {
-                    resolve({ ok: false, failure: { kind: closed, message: 'the system has stopped' } })
-                    return
-                  }
-                  if (!live.has(work)) return resolve(endedByWork())
-                  const input = {
-                    kind: 'ask' as const,
-                    to: at,
-                    name: ask,
-                    args,
-                    from: `work ${work} ask ${++asked}`,
-                    by: work,
-                    ...(root === undefined ? {} : { root: true as const }),
-                  }
-                  const claim = () => {
-                    while (open.has(input.from)) input.from = `work ${work} ask ${++asked}`
-                    open.set(
-                      input.from,
-                      progress === undefined ? { by: work, resolve } : { by: work, resolve, progress },
-                    )
-                    return true
-                  }
-                  if (admissions.length) nestedAsk(input, claim)
-                  else {
-                    claim()
-                    send(input)
-                  }
-                })
-              },
-            })
-            return invoke ? invoke(output.input, scope, holdFailure) : unchecked(fn(output.input, scope))
+        const job = jobOf(output, borrower, signal, {
+          may: () => closed === undefined && !due.passed(job),
+          holdFailure: (report) => {
+            if (closed !== undefined || discarded.get(work) === 'published') report()
+            else cleanups.set(work, { report, asker: output.asked })
           },
-          (raw) =>
+          defect: (error) =>
+            safe('defect', () =>
+              outside.defect?.({
+                message: `the work of ${output.ref} failed outside its outcome: ${safeReason(error)}`,
+                ref: output.ref,
+                error,
+              }),
+            ),
+          progress: (update) => report(work, update),
+          use: (name, callback) => loans.use(borrower, name, callback),
+          // Asked with nothing, it asks with `{}`, as every form that leaves its arguments out does
+          ask: (to, ask, ...given) => {
+            const args = given.length > 0 ? given[0] : {}
+            const progress = given[1]
+            // A state an input started, asked so, is asked at its address, answered only if such a state runs there
+            const target = typeof to === 'string' ? to : targetOf(to)
+            if (target === undefined || (typeof target !== 'string' && 'peer' in target))
+              return far(work, target ?? to, ask, args, step, progress)
+            const root = typeof target === 'string' ? undefined : target.root
+            const at = root ?? (target as string)
+            return new Promise((resolve) => {
+              if (closed !== undefined) {
+                resolve({ ok: false, failure: { kind: closed, message: 'the system has stopped' } })
+                return
+              }
+              if (!live.has(work)) return resolve(endedByWork())
+              const input = {
+                kind: 'ask' as const,
+                to: at,
+                name: ask,
+                args,
+                from: `work ${work} ask ${++asked}`,
+                by: work,
+                ...(root === undefined ? {} : { root: true as const }),
+              }
+              const claim = () => {
+                while (open.has(input.from)) input.from = `work ${work} ask ${++asked}`
+                open.set(input.from, progress === undefined ? { by: work, resolve } : { by: work, resolve, progress })
+                return true
+              }
+              if (admissions.length) nestedAsk(input, claim)
+              else {
+                claim()
+                send(input)
+              }
+            })
+          },
+          ended: endedByWork,
+          tell,
+          landed: (raw) =>
             land(() => {
+              const { until } = job
+              jobs.delete(work)
+              due.over(job)
               // What it waits for is taken back at once, whatever its last progress has yet to wait for
               loans.end(borrower)
               admit(() => {
@@ -1843,10 +2015,29 @@ export const host = outsideHandler((ports: Ports): Host => {
                   (input) => settle(input, asked > 0 && !retiring),
                 )
                 abandon(work, endedByWork())
-                for (const loan of borrower.active ?? []) abort(loan)
+                // What it borrows still is to end now too, by when it had to itself
+                let deadline: Deadline | undefined
+                for (const loan of borrower.active ?? []) {
+                  endLoan(loan, (deadline ??= fromNow()))
+                  if (until) endLoan(loan, until)
+                  loan.abort()
+                }
               })
             }),
-        )
+        })
+        jobs.set(work, job)
+        landing += 1
+        safe('calls', () => {
+          try {
+            // An injected scheduler can start or land a job later, even inside a handler.
+            if (dispatch) dispatch('work', work, outsideHandler(job.value), outsideHandler(job.landed))
+            else local(job.run, job.landed)
+          } catch (error) {
+            // A broken port can throw once it has landed the job. It lands once
+            job.landed({ ok: false, error })
+            throw error
+          }
+        })
         break
       }
       case 'acquire':
@@ -1856,6 +2047,8 @@ export const host = outsideHandler((ports: Ports): Host => {
         const holding: Holding | undefined =
           kind === 'acquire'
             ? {
+                kind: 'hold',
+                hold,
                 release: output.release,
                 fixed: output.fixed,
                 simulation: {},
@@ -1924,7 +2117,8 @@ export const host = outsideHandler((ports: Ports): Host => {
               signals.delete(id)
               if (kind === 'update') delete holding.update
               else if (actual.ok) holding.handle = { value: actual.value }
-              else holdings.delete(hold)
+              else forget(holding)
+              if (!holding.leaving) due.over(holding)
               if (!actual.ok && uncertain(actual.failure))
                 rememberFailure(id, `${kind} of hold ${hold} could not confirm cleanup: ${actual.failure.message}`)
               if (closed !== undefined) return giveBack(hold, holding)
@@ -1981,7 +2175,7 @@ export const host = outsideHandler((ports: Ports): Host => {
           if (retiring) retireSignal(output.id, signal, output.causes)
           else abort(signal)
         }
-        for (const loan of borrower?.active ?? []) abort(loan)
+        for (const loan of borrower?.active ?? []) loan.abort()
         abandon(output.id, ended('the work that asked was dropped'))
         if (progress.get(output.id)?.remaining === 0) waiting.push(() => resumeSettlement(output.id, 'abort'))
         break
@@ -2122,6 +2316,18 @@ export const host = outsideHandler((ports: Ports): Host => {
           // the log hook, must already see every revocation and published target.
           let step: StepLog | undefined
           let decided: Set<number> | undefined
+          // What this step tells to end has one deadline, that of whoever asked for it where that is sooner
+          const asker = leftStep?.request === undefined ? undefined : finishing.get(leftStep.request)?.until
+          let shared: Deadline | undefined
+          const deadline = (): Deadline => {
+            if (shared) return shared
+            const full = fromNow()
+            return (shared = asker && asker.at < full.at ? asker : full)
+          }
+          for (const id of leftStep?.discarded ?? []) {
+            const job = jobs.get(id)
+            if (job) endJob(job, deadline())
+          }
           for (const item of output.outputs) {
             if (item.kind === 'log') step = item.step
             else if (item.kind === 'abort' || item.kind === 'release') {
@@ -2131,7 +2337,10 @@ export const host = outsideHandler((ports: Ports): Host => {
               if (borrower) loans.end(borrower)
               const holding = holdings.get(id)
               revokeReports(holding)
-              if (holding) holding.retired = true
+              if (holding) {
+                holding.retired = true
+                endHold(holding, deadline())
+              }
               if (item.kind === 'release' && item.after !== undefined) follow(id, item.after)
               if (item.kind === 'abort') holding?.operation?.skip()
               // Only one that never changes ends at its first selection with nothing else said
@@ -2144,17 +2353,23 @@ export const host = outsideHandler((ports: Ports): Host => {
               else availability.set(item.slot, Object.freeze({ ...item }))
               const holding = holdings.get(item.hold)
               if (item.after !== undefined) follow(item.hold, item.after)
-              if (item.retiring) revokeReports(holding)
+              if (item.retiring) {
+                revokeReports(holding)
+                if (holding) endHold(holding, deadline())
+              }
               const id = item.supersede
               if (id === undefined) continue
               // A running acquire can be kept and updated. A superseded
               // update loses report authority immediately, before abort.
               if (id !== item.hold) holding?.update?.revoke()
               const call = holding?.operation
-              if (call?.id === id) call.skip()
+              if (call?.id !== id) continue
+              if (id !== item.hold) due.give(holding!, deadline())
+              call.skip()
             }
           }
           exited = undefined
+          if (asker) tighten(output.config, leftStep!.request!, asker)
           const acquired = leftStep?.acquired
           const failure = acquired === undefined ? undefined : failedAcquires.get(acquired)
           if (acquired !== undefined && failure) {
@@ -2538,10 +2753,13 @@ export const host = outsideHandler((ports: Ports): Host => {
       safe('taken', () => taken(started))
     }
     let resource: LeavingStep['resource']
-    if (resourceFailures.size && (input.kind === 'released' || input.kind === 'acquired' || input.kind === 'updated')) {
+    if (
+      resourceFailures.size &&
+      (input.kind === 'released' || input.kind === 'acquired' || input.kind === 'updated' || input.kind === 'abandoned')
+    ) {
       // Bind only the failure already present for this landing. Publishing a
       // successful acquire can itself start a release with the same number.
-      const id = input.kind === 'updated' ? input.operation : input.hold
+      const id = input.kind === 'abandoned' ? input.id : input.kind === 'updated' ? input.operation : input.hold
       if (resourceFailures.has(id)) resource = { id, reported: !!stepped.holdFailureReported }
     }
     const acquired = input.kind === 'acquired' && failedAcquires.has(input.hold) ? input.hold : undefined
@@ -2569,7 +2787,10 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (outstanding) outstanding.remaining++
       else progress.set(input.work, { remaining: 1 })
       leaving.push({ through, waiter, progress: input.work, discarded: stepped.discarded, unhandled })
-    } else leaving.push({ through, waiter, discarded: stepped.discarded, unhandled, resource, acquired })
+    } else {
+      const request = input.kind === 'stop' || input.kind === 'drain' ? input.request : undefined
+      leaving.push({ through, waiter, discarded: stepped.discarded, unhandled, resource, acquired, request })
+    }
     into({
       kind: 'committed',
       commit,
@@ -2628,6 +2849,7 @@ export const host = outsideHandler((ports: Ports): Host => {
   /** Sends an input and waits for what it asks to finish, which has nothing left to wait for once the gate is closed. */
   const waitFor = (
     input: { readonly kind: 'stop'; readonly ref?: string } | { readonly kind: 'drain'; readonly owner: string },
+    until: Deadline,
   ): Promise<readonly string[]> =>
     new Promise((resolve) => {
       if (closed !== undefined) {
@@ -2636,10 +2858,16 @@ export const host = outsideHandler((ports: Ports): Host => {
       }
       const request = ++lastRequest
       const all = input.kind === 'stop' && input.ref === undefined
-      finishing.set(request, { settle: resolve, all })
+      finishing.set(request, { settle: resolve, all, until })
       if (all) stopsOfAll++
       send({ ...input, request })
     })
+
+  /** By when what a stop or a drain asked for now waits for has to end. A limit that is none throws before it stops any. */
+  const asked = (options: StopOptions | undefined): Deadline => {
+    const ms = limitOf(options, teardown.timeoutMs)
+    return { at: elapsed() + ms, ms }
+  }
 
   return entryPoints<Host>({
     start: (ref, state, given, owner, taken) => {
@@ -2653,13 +2881,14 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (taken !== undefined) starting.set(input, taken)
       send(input)
     },
-    stop: (ref) => {
+    stop: (ref, options) => {
+      const until = asked(options)
       if (ref === undefined && closed === undefined && !stopping) {
         stopping = true
         stopRemaining = syncBounds.softMs
         stopWaitingSince = syncAsk === undefined ? undefined : elapsed()
       }
-      const waited = waitFor({ kind: 'stop', ...(ref === undefined ? {} : { ref }) })
+      const waited = waitFor({ kind: 'stop', ...(ref === undefined ? {} : { ref }) }, until)
       if (ref === undefined && closed === undefined && softTimeTripped) {
         turn(() => {
           if (closed === undefined && stopping && softTimeTripped) {
@@ -2669,7 +2898,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       }
       return waited
     },
-    drain: (owner) => waitFor({ kind: 'drain', owner }),
+    drain: (owner, options) => waitFor({ kind: 'drain', owner }, asked(options)),
     send: (to, event, from, run, delivery, adapter) =>
       new Promise<void>((resolve, reject) => {
         // What another system's step caused carries that step as its origin, into the log of the step that takes it
@@ -2802,6 +3031,10 @@ export const host = outsideHandler((ports: Ports): Host => {
               message: `only the host can acknowledge ${input.kind} for hold ${input.hold}`,
             }),
           )
+          return undefined
+        }
+        if (input.kind === 'abandoned') {
+          safe('defect', () => outside.defect?.({ message: `only the host can give up on ${input.id}` }))
           return undefined
         }
         const claim = () => {

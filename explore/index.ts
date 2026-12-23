@@ -13,7 +13,7 @@ import {
 import type { Limits, StepLog, Unit } from '../contract/index.ts'
 import { core } from '../core/index.ts'
 import type { Net } from '../door/index.ts'
-import type { StepEnded, Store, StoreTold } from '../host/index.ts'
+import type { StepEnded, StopOptions, Store, StoreTold, TeardownOptions } from '../host/index.ts'
 import { runtime, type Defect, type System, type Tie, type ViewHost } from '../runtime/index.ts'
 import {
   sim,
@@ -50,11 +50,13 @@ export type {
   SimStore,
   StepEnded,
   StepLog,
+  StopOptions,
   Store,
   StoreMemberFault,
   StoreStepFault,
   StoreTold,
   System,
+  TeardownOptions,
   Tie,
   Unit,
   ViewHost,
@@ -123,6 +125,11 @@ export interface RunOptions {
   readonly loses?: number
   /** Whether a cancelled timer may still fire on its lane. Defaults to `false`. */
   readonly lateTimers?: boolean
+  /**
+   * How long what was told to end is waited for on the schedule's clock, and that this can run out. Without it nothing
+   * is given up on, since every ordering in which a time limit comes first would be one more to run.
+   */
+  readonly teardown?: TeardownOptions
   /** Schedule-driven faults on the simulated store, clock and calls ports (Row 2). */
   readonly faults?: Faults
   /** Kernel step/reconcile limits. */
@@ -390,6 +397,7 @@ const buildScenario =
       ...(options.syncsLater === undefined ? {} : { syncsLater: options.syncsLater }),
       ...(options.loses === undefined ? {} : { loses: options.loses }),
       ...(options.lateTimers === undefined ? {} : { lateTimers: options.lateTimers }),
+      ...(options.teardown === undefined ? {} : { teardown: true }),
       ...(options.faults === undefined ? {} : { faults: options.faults }),
     })
 
@@ -407,6 +415,7 @@ const buildScenario =
         clock: s.clock,
         calls: s.calls,
         ...(options.limits === undefined ? {} : { limits: options.limits }),
+        ...(options.teardown === undefined ? {} : { teardown: options.teardown }),
         ...(deliver === undefined ? {} : { deliver: (delivery, run) => deliver(delivery, run) }),
         ...(frame === undefined ? {} : { frame: (run) => frame(run) }),
         ...(options.views === undefined ? {} : { views: options.views }),

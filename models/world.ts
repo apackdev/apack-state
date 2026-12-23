@@ -4,7 +4,7 @@
 // file is what a model reads of that host: every step taken, every output that left, and how each ask ended.
 import type { Schedule } from '@apackdev/orderings'
 import type { AnyEvent, Data, Def, Kernel, Limits, Outcome, Output, Value } from '../contract/index.ts'
-import { host, type Body, type Ports } from '../host/index.ts'
+import { host, type Body, type Host, type Ports } from '../host/index.ts'
 import { sim, type CrashRecovery, type Faults, type NextStepFault, type SyncAnswer } from '../sim/index.ts'
 
 export type { Body }
@@ -64,6 +64,8 @@ export interface Options {
   readonly lateTimers?: boolean
   /** Whether to collect rejected `event()` promises into `sendRejections` instead of letting them fail unhandled. */
   readonly catchSendRejections?: boolean
+  /** What is told to end runs out of time, by these limits, at any moment the schedule chooses. */
+  readonly teardown?: Ports['teardown']
 }
 
 export interface World {
@@ -84,6 +86,9 @@ export interface World {
   readonly failNext: (how: NextStepFault) => void
   /** Stops the gate, as a runtime does when its system stops. */
   readonly close: (why: string) => void
+  readonly stop: Host['stop']
+  readonly drain: Host['drain']
+  readonly settled: Host['settled']
   /** What a reader sees: the configuration of the last step that left. */
   readonly read: (ref: string) => Value | undefined
   readonly snapshot: () => Readonly<Record<string, Value>>
@@ -133,6 +138,7 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
     watermark: options.watermark === true,
     ...(options.syncsLater === undefined ? {} : { syncsLater: options.syncsLater }),
     lateTimers: options.lateTimers ?? true,
+    ...(options.teardown === undefined ? {} : { teardown: true }),
     ...(options.loses === undefined ? {} : { loses: options.loses }),
     ...(options.syncAnswer === undefined ? {} : { syncAnswer: options.syncAnswer }),
     ...(options.faults === undefined ? {} : { faults: options.faults }),
@@ -181,6 +187,7 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
     },
     ...(options.limits === undefined ? {} : { limits: options.limits }),
     ...(options.sync === undefined ? {} : { sync: options.sync }),
+    ...(options.teardown === undefined ? {} : { teardown: options.teardown }),
     outside: {
       defect: ({ message }) => void defects.push(message),
       trace: (about, line) => void traces.push({ about, line }),
@@ -262,6 +269,9 @@ export const world = (schedule: Schedule, kernel: Kernel, options: Options = {})
       if (options.flushes === true) s.store.flush()
       h.close(why)
     },
+    stop: h.stop,
+    drain: h.drain,
+    settled: h.settled,
     read: h.read,
     snapshot: h.snapshot,
     ahead: h.ahead,

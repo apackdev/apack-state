@@ -67,6 +67,11 @@ export interface Options {
   readonly syncAnswer?: SyncAnswer
   /** Whether a timer that was taken back still expires, as one whose expiry was already on its way does. */
   readonly lateTimers?: boolean
+  /**
+   * Whether what was told to end runs out of time. Without it no such timer is set, since where a schedule lets
+   * everything land each of them would only be one more thing to order, and one it can let happen first.
+   */
+  readonly teardown?: boolean
   /** Schedule-driven faults on the simulated store, clock and calls ports. */
   readonly faults?: Faults
 }
@@ -528,6 +533,7 @@ export const sim = (schedule: Schedule, options: Options = {}): Sim => {
     now: () => schedule.clock.now(),
     elapsed: () => schedule.clock.now(),
     after: (ms, run, purpose, target) => {
+      if (purpose === 'teardown' && options.teardown !== true) return () => {}
       const id = ++timerSeq
       const fire = (): void => {
         run()

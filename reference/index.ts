@@ -4354,9 +4354,19 @@ const sizeOf = (config: Config): number => {
 const owed: Kernel['owed'] = (config, id) => {
   const { work, holds } = open(config)
   const piece = work.find((one) => one.id === id)
-  if (piece) return Object.freeze({ ref: piece.ref, owner: piece.owner, what: workOf(piece), ending: !piece.flying })
+  if (piece)
+    return Object.freeze({
+      ref: piece.ref,
+      where: piece.where,
+      owner: piece.owner,
+      what: workOf(piece),
+      ending: !piece.flying,
+    })
   const hold = holds.find((one) => one.id === id && one.phase.kind !== 'empty')
-  return hold && Object.freeze({ ref: hold.ref, owner: hold.owner, what: holdOf(hold), ending: ending(hold) })
+  return (
+    hold &&
+    Object.freeze({ ref: hold.ref, where: hold.where, owner: hold.owner, what: holdOf(hold), ending: ending(hold) })
+  )
 }
 
 /** The state an input is for: the one it names, or the one that has what it comes back from. */

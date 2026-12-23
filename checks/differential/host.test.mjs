@@ -535,13 +535,17 @@ for (const [name, kernel] of kernels) {
       const s = sim(schedule, { watermark: true })
       const did = []
       let out = 0
+      let working = 0
       const h = host({
         kernel,
         store: s.store,
         clock: s.clock,
         // Count the scheduler's callbacks separately. Close can revoke a queued
         // job or take over a release before its acknowledgement is delivered.
-        calls: (what, id, job, landed) => ((out += 1), s.calls(what, id, job, (how) => ((out -= 1), landed(how)))),
+        calls: (what, id, job, landed) => (
+          (out += 1),
+          s.calls(what, id, job, (how) => ((out -= 1), what === 'work' && (working = 0), landed(how)))
+        ),
       })
       h.start(
         's',
@@ -556,7 +560,7 @@ for (const [name, kernel] of kernels) {
               },
             },
           },
-          run: { work: () => 'ran' },
+          run: { work: () => ((working = 1), 'ran') },
         }),
       )
       let stopped
@@ -572,7 +576,8 @@ for (const [name, kernel] of kernels) {
               if (out) late++
               atRest = {
                 calls: [...did],
-                work: [...s.works.values()].filter((w) => !w.ended).length,
+                // Work the close found unbegun never begins, whenever its scheduler gets to it
+                work: working,
                 holds: [...s.holds.values()].filter((h) => h.owed).length,
               }
             }),

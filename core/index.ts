@@ -5033,11 +5033,11 @@ export const core: Kernel = {
   owed: (config, id) => {
     const debt = owedIn(open(config), id)
     if (debt === undefined) return undefined
-    const { ref, owner } = debt
+    const { ref, where, owner } = debt
     return Object.freeze(
       'hold' in debt
-        ? { ref, owner, what: holdOf(debt), ending: ending(debt) }
-        : { ref, owner, what: workOf(debt), ending: !debt.flying },
+        ? { ref, where, owner, what: holdOf(debt), ending: ending(debt) }
+        : { ref, where, owner, what: workOf(debt), ending: !debt.flying },
     )
   },
   covers,

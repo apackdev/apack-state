@@ -78,7 +78,7 @@ export const abandoned: readonly Case[] = [
       const save = works.get('answer SAVE') as number
       equal(
         kernel.owed(b.config, save),
-        { ref: 's', owner: 'pack', what: `answer SAVE (work ${save})`, ending: true },
+        { ref: 's', where: 's', owner: 'pack', what: `answer SAVE (work ${save})`, ending: true },
         'it is owed',
       )
       const first = giveUp(b, save)
@@ -130,7 +130,7 @@ export const abandoned: readonly Case[] = [
         unmoved(b, () => giveUp(b, hold, 99), `${phase}: nor is an update that is not the one under way`)
         if (phase === 'updating') unmoved(b, () => giveUp(b, hold), 'an update is given up on by its own number')
         const what = `hold a (generation ${hold})`
-        equal(kernel.owed(b.config, hold), { ref: 's', owner: 'pack', what, ending: true }, 'it is owed')
+        equal(kernel.owed(b.config, hold), { ref: 's', where: 's', owner: 'pack', what, ending: true }, 'it is owed')
         const given = giveUp(b, hold, operation)
         equal(messages(given), [`s: gave up on ${phase} ${what} of owner pack: ${WHY}`], `${phase}: it is a defect`)
         equal(releases(given), [], `${phase}: nothing is asked to give it back`)

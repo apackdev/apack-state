@@ -7,6 +7,7 @@ import { loss, prefixEquivalence, stop, watermark, watermarkOrder } from './gate
 import type { Model } from './kit.ts'
 import { coherent, drain, follows, reentry } from './observed.ts'
 import { stale, timers } from './stale.ts'
+import { outOfTime } from './teardown.ts'
 import { dropped, held, standing, write } from './work.ts'
 
 export type { Model } from './kit.ts'
@@ -30,8 +31,9 @@ export const models: readonly Model[] = [
   { name: 'a write holds its state until its done has run, whatever tries to leave it and whenever', run: write },
   // holds: held.serial-updates
   // holds: held.confirmed-handoff
+  // holds: held.abandonment-visible
   {
-    name: 'each published operation agrees with the independent slot model through mutation, failure and exit',
+    name: 'each published operation agrees with the independent slot model through mutation, failure, time running out and exit',
     run: changing,
   },
   // holds: held.borrow-target
@@ -43,6 +45,13 @@ export const models: readonly Model[] = [
   {
     name: 'a borrow is waited for before its instance is released, and work never waits for one while it has another',
     run: lifetime,
+  },
+  // holds: held.teardown-budget
+  // holds: held.abandonment-visible
+  // holds: held.borrow-lifetime
+  {
+    name: 'whenever the time of what was told to end runs out, no wait is longer, and all it held goes back once',
+    run: outOfTime,
   },
   // holds: held.declared
   // holds: held.release-is-awaited

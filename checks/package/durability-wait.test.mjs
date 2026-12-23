@@ -437,7 +437,7 @@ for (const [name, kernel] of [
       if (mode !== 'steady') correction = -100
       flush()
       await nextTurn()
-      assert.equal(timer.pending(), 0)
+      assert.equal(timer.pending(), 1, 'the release has a limit of its own, and nothing waits for the store')
       timer.advance(500)
       assert.equal(sys.closed(), false)
       assert.equal(stopped, false)

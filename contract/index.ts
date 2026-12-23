@@ -1527,6 +1527,8 @@ export interface Gate {
 /** One thing that is owed, as a diagnostic names it. */
 export interface Owed {
   readonly ref: string
+  /** The state it is of: its address, and which of the states inside it. */
+  readonly where: string
   readonly owner: string | undefined
   readonly what: string
   /** Whether it was told to end, so that it can be `abandoned`: work was dropped, or a hold's call under way withdrawn. */
