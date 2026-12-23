@@ -72,6 +72,23 @@ const disposable = async (t, slow = false) => {
   }
 }
 
+/** A store that has each step for good only once it is flushed, so what is read stays behind what was done. */
+const behind = () => {
+  let commit = 0
+  let durable = 0
+  let told
+  return {
+    watermark: true,
+    step: (run) => (run((handler) => handler()), { kind: 'committed', commit: ++commit }),
+    committed: () => commit,
+    durable: () => durable,
+    watch: (tell) => ((told = tell), () => (told = undefined)),
+    flush: () => {
+      if (durable !== commit) told?.durable((durable = commit))
+    },
+  }
+}
+
 /** Real git and a real watch, with what is done to them in order, and where a test says so what goes wrong. */
 const platform = ({ startFails, checkFails, checking = async () => {}, unsubscribe = async () => {} } = {}) => {
   const log = []
@@ -192,7 +209,8 @@ const running = async (t, start, real) => {
     read: (name) => sys.read(at[name]),
     select: (directory) => sys.send(at.git, { type: 'SELECT', directory }),
     close: () => sys.send(at.git, { type: 'CLOSE' }),
-    stage: (...paths) => sys.send(at.panel, { type: 'STAGE', paths }),
+    /** What is clicked is of the selection that was read last, as it is on a screen. */
+    stage: (...paths) => sys.send(at.panel, { type: 'STAGE', selection: sys.read(at.panel).data.selection, paths }),
     shown: () => sys.read(at.panel).data,
     until: (what, is) => until(what, () => is(sys.read(at.panel).data)),
   }
@@ -236,6 +254,51 @@ for (const [name, start] of [
     )
     assert.deepEqual(app.defects, [])
   })
+
+  // The panel's data is ahead of the screen until its store has it for good, and the click is of what is on the screen
+  for (const [since, more] of [
+    ['nothing else', []],
+    ['another repository', ['b']],
+    ['the same one again', ['b', 'a']],
+  ])
+    test(`${name}: a click stages in the repository on the screen or in none, with ${since} selected since`, async (t) => {
+      const repositories = { a: await disposable(t), b: await disposable(t) }
+      const real = platform()
+      const store = behind()
+      const defects = []
+      const sys = start({ clock, store, onDefect: ({ message }) => defects.push(message) })
+      const shows = (what, met) => until(what, () => (store.flush(), met()))
+      last(t, async () => {
+        sys.close()
+        let ended = false
+        void sys.settled().then(() => (ended = true))
+        await shows('it is settled', () => ended)
+      })
+      const at = Object.fromEntries(
+        Object.entries({ panel, git: owner(real.git), commit, code }).map(([ref, one]) => [ref, sys.start(ref, one)]),
+      )
+      const screen = () => sys.read(at.panel)?.data
+      const click = () => void sys.send(at.panel, { type: 'STAGE', selection: screen().selection, paths: ['a.ts'] })
+      const select = (which) => void sys.send(at.git, { type: 'SELECT', directory: repositories[which].directory })
+      const staged = async () => [await repositories.a.staged(), await repositories.b.staged()]
+      select('a')
+      await shows('A is on the screen', () => screen()?.files['a.ts'] === false)
+      for (const which of more) select(which)
+      assert.equal(screen().selection, 1, 'which it still is')
+      click()
+      await shows('the last is on the screen', () => screen().selection === 1 + more.length && 'a.ts' in screen().files)
+      if (more.length === 0) {
+        await shows('it is staged', () => real.log.some(([what]) => what === 'staged'))
+        assert.deepEqual(await staged(), [['a.ts'], []])
+      } else {
+        assert.deepEqual([await staged(), screen().files['a.ts']], [[[], []], false], 'it is staged in neither')
+        click()
+        await shows('what is clicked now is staged', () => real.log.some(([what]) => what === 'staged'))
+        assert.deepEqual(await staged(), more.at(-1) === 'a' ? [['a.ts'], []] : [[], ['a.ts']])
+      }
+      assert.equal(real.log.filter(([what]) => what === 'stage').length, 1)
+      assert.deepEqual(defects, [])
+    })
 
   // holds: held.borrow-target
   test(`${name}: a stage taken for a repository that is replaced before it opens is refused, and begins nothing`, async (t) => {

@@ -4,8 +4,9 @@
 //
 // Here one state owns both as one session, held for the repository that is selected. Work that stages, checks or reads
 // borrows that session, and has the one selected as its input was or none. A selection has a number of its own, so the
-// same directory selected again is another. The panel sends that number with what it asks, through both states that
-// pass its ask on, and marks nothing of one selection with what was asked of another.
+// same directory selected again is another. A click says the number its files were shown with, which the panel holds to
+// its own and sends with what it asks, through both states that pass its ask on. It marks nothing of one selection with
+// what was asked of another.
 import type { Kernel } from '../contract/index.ts'
 import { defineNet, type Read } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
@@ -26,7 +27,10 @@ export interface Repository {
 }
 export interface Subscription {
   unsubscribe(): Promise<void>
+  /** Brings it in line with what is there now. A watcher closes one that has none and opens it again. */
+  check?(options: { readonly ignore: readonly string[] }): Promise<void>
 }
+/** A watcher gives it more than this, which is handed on. */
 export type Subscribe = (directory: string, changed: (error: Error | null) => void) => Promise<Subscription>
 export interface GitWatcher {
   setChangeCallback(callback: (paths: readonly string[]) => void): void
@@ -41,37 +45,84 @@ export interface Git {
   subscribe: Subscribe
 }
 
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : 'an unreadable error')
+/** What went wrong, in words whatever was thrown: an error may fail as it is read. */
+const messageOf = (error: unknown): string => {
+  try {
+    if (error instanceof Error) return `${error.message}`
+  } catch {
+    // Said as any other that cannot be read
+  }
+  return 'an unreadable error'
+}
 
-/** Every subscription that was made, each with how its end went, whoever ended it and whether they looked. */
-const accounted = (subscribe: Subscribe) => {
-  const ending = new Set<Promise<void>>()
+/** Does each in turn, whatever became of those before, and throws what went wrong with any. */
+const inTurn = async (...steps: (() => unknown)[]): Promise<void> => {
   const failures: unknown[] = []
-  let open = 0
-  return {
-    subscribe: async (...args: Parameters<Subscribe>): Promise<Subscription> => {
-      const subscription = await subscribe(...args)
-      open++
-      let ended: Promise<void> | undefined
-      const unsubscribe = (): Promise<void> => {
-        if (ended) return ended
-        ended = (async () => await subscription.unsubscribe())()
-        const seen: Promise<void> = ended
-          .then(
-            () => void open--,
-            (error: unknown) => void failures.push(error),
-          )
-          .finally(() => ending.delete(seen))
-        ending.add(seen)
-        return ended
+  for (const step of steps) {
+    try {
+      await step()
+    } catch (error) {
+      failures.push(error)
+    }
+  }
+  if (failures.length > 0) throw new Error(failures.map(messageOf).join(', and '), { cause: failures[0] })
+}
+
+/**
+ * Every subscription from when it is asked for, each with how its end went, whoever ended it and whether they looked.
+ * A watcher may give up on one that has not been made yet, or drop how the end of one went.
+ */
+const accounted = (subscribe: Subscribe) => {
+  /** Those that were made and that nobody has ended. */
+  const open = new Set<Subscription>()
+  /** What was begun and has not settled: a subscribe, a check or an unsubscribe. None rejects. */
+  const begun = new Set<Promise<void>>()
+  const failures: unknown[] = []
+  let closed = false
+
+  const following = <T>(doing: Promise<T>): Promise<T> => {
+    const settled: Promise<void> = doing
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => begun.delete(settled))
+    begun.add(settled)
+    return doing
+  }
+  const make = async (...args: Parameters<Subscribe>): Promise<Subscription> => {
+    if (closed) throw new Error('its repository is being closed')
+    const made = await subscribe(...args)
+    let ended: Promise<void> | undefined
+    const end = async (): Promise<void> => {
+      try {
+        await made.unsubscribe()
+      } catch (error) {
+        failures.push(error)
+        throw error
       }
-      return { unsubscribe }
-    },
-    /** Settles once every one has ended, and throws where any did not. */
+    }
+    const subscription: Subscription = {
+      ...(made.check && { check: (options) => following(made.check!(options)) }),
+      unsubscribe: () => {
+        open.delete(subscription)
+        return (ended ??= following(end()))
+      },
+    }
+    open.add(subscription)
+    // Whoever asked for it may have stopped waiting, and then nobody else ends it
+    if (closed) void subscription.unsubscribe()
+    return subscription
+  }
+  return {
+    subscribe: (...args: Parameters<Subscribe>): Promise<Subscription> => following(make(...args)),
+    /** Makes no more. */
+    close: (): void => void (closed = true),
+    /** Ends what is left, settles once every one has ended, and throws where any did not. */
     joined: async (): Promise<void> => {
-      while (ending.size > 0) await Promise.all(ending)
+      for (const subscription of open) void subscription.unsubscribe()
+      while (begun.size > 0) await Promise.all(begun)
       if (failures.length > 0) throw new Error(`a watch was not closed: ${failures.map(messageOf).join(', ')}`)
-      if (open > 0) throw new Error(`${open} watches were left open`)
     },
   }
 }
@@ -82,25 +133,26 @@ type Opening = {
 }
 
 const openSession = async (git: Git, { id, directory }: Read<Selection>, { signal, report }: Opening) => {
+  const repository = await git.repository(directory)
   const watches = accounted(git.subscribe)
   let watcher: GitWatcher | undefined
+  let stopped: Promise<void> | undefined
 
-  const stop = async (): Promise<void> => {
-    const stopping = watcher
-    watcher = undefined
-    stopping?.setChangeCallback(() => {})
-    await stopping?.stopWatching()
-    await watches.joined()
+  /** Stops the watcher once, and says to whoever asks how that went. */
+  const stop = (): Promise<void> => {
+    if (stopped) return stopped
+    watches.close()
+    stopped = inTurn(
+      () => watcher?.setChangeCallback(() => {}),
+      () => watcher?.stopWatching(),
+      watches.joined,
+    )
+    // It is joined as the repository is closed, and is no error of the program meanwhile
+    stopped.catch(() => {})
+    return stopped
   }
-  const repository = await git.repository(directory)
   /** Joins what the watcher began before the repository is closed, and closes that whatever became of the watcher. */
-  const close = async (): Promise<void> => {
-    try {
-      await stop()
-    } finally {
-      await repository.close()
-    }
-  }
+  const close = (): Promise<void> => inTurn(stop, () => repository.close())
 
   try {
     if (signal.aborted) throw new Error('another was selected')
@@ -113,8 +165,9 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
     try {
       await watcher.startWatching(signal)
     } catch {
-      // A repository nothing watches is read each time it is asked for
-      await stop()
+      // A repository nothing watches is read each time it is asked for. What was begun may take its time to end, or
+      // fail to, and it is closing that waits for it and says so
+      void stop()
     }
   } catch (cause) {
     try {
@@ -131,8 +184,9 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
     readStatus: (): Promise<Files> => repository.readStatus(),
     /** Looks for what no event told of, and says whether anything watches to look. */
     check: async (): Promise<boolean> => {
+      if (stopped) return false
       await watcher?.check()
-      return watcher !== undefined
+      return true
     },
     close,
   }
@@ -144,7 +198,8 @@ type GitEvents = { type: 'SELECT'; directory: string } | { type: 'READ'; selecti
 type PanelEvents =
   | { type: 'SELECTED'; selection: number | null }
   | { type: 'STATUS'; selection: number; files: Files }
-  | { type: 'STAGE'; paths: string[] }
+  /** With the selection its files were shown for, which may not be the last by when it is handled. */
+  | { type: 'STAGE'; selection: number; paths: string[] }
 type Net = {
   here: {
     git: { events: GitEvents; asks: { STAGE: Stage; CHECK: { answer: boolean } } }
@@ -283,9 +338,11 @@ export const panel = net.define('panel')<PanelShape>()({
     // What was read before a stage that is still under way would take back what that marked
     STATUS: ({ selection, files }, { data }) =>
       selection === data.selection && data.staging === 0 ? { data: { files } } : undefined,
-    STAGE: ({ paths }, { data, call }) => {
-      if (data.selection === null) return undefined
-      call('stage', { selection: data.selection, paths })
+    // What was clicked is of the selection that was on the screen: it is not of another, whose files may have the same
+    // names, nor of the same directory selected again
+    STAGE: ({ selection, paths }, { data, call }) => {
+      if (selection !== data.selection) return undefined
+      call('stage', { selection, paths })
       const files = { ...data.files, ...Object.fromEntries(paths.map((path) => [path, true])) }
       return { data: { files, staging: data.staging + 1 } }
     },
@@ -398,14 +455,16 @@ export const run = async (kernel: Kernel): Promise<void> => {
   await h.settled()
   equal(taken(), ['check /a', 'read /a'], 'and it is read once that is done')
 
-  h.send('panel', { type: 'STAGE', paths: ['a.ts'] })
+  h.send('panel', { type: 'STAGE', selection: 1, paths: ['a.ts'] })
   await h.turn()
   equal(taken(), ['stage a.ts in /a'], 'a file is staged through both states that pass the ask on')
   equal(shown()?.['files'], { 'a.ts': true, 'b.ts': false }, 'and marked before it is')
   // Another repository, and the first again, while git still writes to it
   h.send('git', { type: 'SELECT', directory: '/b' })
   h.send('git', { type: 'SELECT', directory: '/a' })
-  h.send('panel', { type: 'STAGE', paths: ['b.ts'] })
+  h.send('panel', { type: 'STAGE', selection: 1, paths: ['a.ts'] })
+  equal(shown()?.['files'], {}, 'what is clicked as the first is still on the screen marks nothing in the last')
+  h.send('panel', { type: 'STAGE', selection: 3, paths: ['b.ts'] })
   await h.turn()
   equal(taken(), [], 'a write that cannot be stopped is waited for, and nothing is closed or opened under it')
   equal(shown()?.['files'], { 'b.ts': true }, 'and what was marked in the first is no mark in the next')
