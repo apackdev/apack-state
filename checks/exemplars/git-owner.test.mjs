@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { setImmediate as turn } from 'node:timers/promises'
 import { test } from 'node:test'
 import { core } from '../../core/index.ts'
-import { code, commit, owner, panel } from '../../exemplars/git-owner.ts'
+import { code, commit, marked, owner, panel } from '../../exemplars/git-owner.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
 
@@ -117,7 +117,10 @@ const running = async (t, kernel, a = {}) => {
       between?.()
       at.git = sys.start('git', owner(git))
     },
-    shown: () => sys.read(at.panel).data,
+    shown: () => {
+      const { selection, files, staging, error } = sys.read(at.panel).data
+      return { selection, files: marked({ files, staging }), staging: staging.length, error }
+    },
     stop: (ref) => sys.stop(at[ref]),
     tell: (ref, event) => void sys.send(at[ref], event),
     failure: () => sys.read(at.git).data.failure,
@@ -459,6 +462,11 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     await app.settled()
     assert.deepEqual(app.shown().files, { 'a.ts': true, 'b.ts': false })
     assert.equal(app.failure(), 'locked too')
+    // Nor is one marked for what every object has by its name
+    app.stage('constructor', '__proto__')
+    assert.deepEqual(Object.keys(app.shown().files), ['a.ts', 'b.ts', 'constructor', '__proto__'])
+    await app.settled()
+    assert.deepEqual(Object.keys(app.shown().files), ['a.ts', 'b.ts'])
     // Until it can be read again
     reading = undefined
     app.git.changed(['a.ts'])
@@ -466,37 +474,54 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     assert.equal(app.failure(), null)
   })
 
-  test(`${name}: a file that is clicked twice is marked where either stages it, though neither can be read after`, async (t) => {
-    let reading
-    const a = { reading: () => reading?.() }
-    const app = await running(t, kernel, a)
-    const stages = [Promise.withResolvers(), Promise.withResolvers()]
-    for (const { promise } of stages) {
-      a.staging = promise
-      app.stage('a.ts')
-      await turns()
+  test(`${name}: a file that is clicked again and again is marked while any click is under way, and after where one staged it`, async (t) => {
+    // How each click ends, in turn, with none of them read after
+    for (const ends of [
+      [false, true],
+      [true, false],
+      [false, false],
+      [false, true, false],
+      [true, false, true],
+    ]) {
+      let reading
+      const a = { files: { 'a.ts': false }, reading: () => reading?.() }
+      const app = await running(t, kernel, a)
+      const stages = ends.map(() => Promise.withResolvers())
+      const click = async (at) => {
+        a.staging = stages[at].promise
+        app.stage('a.ts')
+        await turns()
+      }
+      await click(0)
+      await click(1)
+      reading = fails('locked too')
+      for (const [at, staged] of ends.entries()) {
+        if (staged) stages[at].resolve()
+        else stages[at].reject(new Error('locked'))
+        await turns()
+        // A third comes once the first has ended
+        if (at === 0 && ends.length > 2) await click(2)
+        const all = at === ends.length - 1
+        assert.deepEqual(app.shown().files, { 'a.ts': !all || ends.includes(true) }, `${ends}, ${at}`)
+      }
+      await app.settled()
+      assert.equal(app.shown().staging, 0)
+      assert.equal(app.shown().error, ends.at(-1) ? null : 'locked', 'and why is said until one goes well')
     }
-    reading = fails('locked too')
-    stages[0].reject(new Error('locked'))
-    await turns()
-    stages[1].resolve()
-    await app.settled()
-    assert.deepEqual(app.shown().files, { 'a.ts': true })
   })
 
-  test(`${name}: what a click had the panel pass over is read again though nobody was there to stage it`, async (t) => {
+  test(`${name}: what is read while a click is under way is shown beside its mark, and as it was where that fails`, async (t) => {
     const files = { 'a.ts': false }
     const app = await running(t, kernel, { files })
     await app.stop('code')
     app.stage('a.ts')
-    files['b.ts'] = false
-    app.tell('panel', { type: 'STATUS', selection: app.shown().selection, files: { ...files } })
-    assert.deepEqual(app.shown().files, { 'a.ts': true })
+    app.tell('panel', { type: 'STATUS', selection: app.shown().selection, files: { ...files, 'b.ts': false } })
+    assert.deepEqual(app.shown().files, { 'a.ts': true, 'b.ts': false })
     await app.settled()
-    assert.notEqual(app.shown().error, null)
-    assert.deepEqual(app.shown().files, files)
+    assert.notEqual(app.shown().error, null, 'nobody was there to stage it')
+    assert.deepEqual(app.shown().files, { 'a.ts': false, 'b.ts': false })
     app.tell('panel', { type: 'STATUS', selection: '1 of B', files: {} })
-    assert.deepEqual(app.shown().files, files, 'and what is of another selection is not shown')
+    assert.deepEqual(app.shown().files, { 'a.ts': false, 'b.ts': false }, 'and what is of another is not shown')
   })
 
   test(`${name}: a stage of what was selected before has nothing read of what is selected now`, async (t) => {

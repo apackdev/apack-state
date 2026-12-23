@@ -350,46 +350,53 @@ export const code = net.define('code')()({
 })
 
 type PanelShape = {
-  /** `shown` is how many selections it was told of. */
-  data: { shown: number; selection: string | null; files: Files; staging: number; error: string | null }
-  /** `marked` is those of `paths` that this marked, and that were not staged already. */
-  calls: { stage: { many: { shown: number; selection: string; paths: string[]; marked: string[] } } }
+  data: {
+    /** How many selections it was told of. */
+    shown: number
+    selection: string | null
+    /** What was last read, and what was staged since. */
+    files: Files
+    /** The path of each file that is being staged, once for each click. */
+    staging: string[]
+    error: string | null
+  }
+  calls: { stage: { many: { shown: number; selection: string; paths: string[] } } }
 }
 
 export const panel = net.define('panel')<PanelShape>()({
-  data: { shown: 0, selection: null, files: {}, staging: 0, error: null },
+  data: { shown: 0, selection: null, files: {}, staging: [], error: null },
   on: {
     SELECTED: ({ selection }, { data }) => ({
-      data: { shown: data.shown + 1, selection, files: {}, staging: 0, error: null },
+      data: { shown: data.shown + 1, selection, files: {}, staging: [], error: null },
     }),
-    // What was read before a stage that is still under way would take back what that marked
-    STATUS: ({ selection, files }, { data }) =>
-      selection === data.selection && data.staging === 0 ? { data: { files } } : undefined,
+    STATUS: ({ selection, files }, { data }) => (selection === data.selection ? { data: { files } } : undefined),
     // What was clicked is of the selection that was on the screen: it is not of another, whose files may have the same
     // names, nor of the same directory selected again
     STAGE: ({ selection, paths }, { data, call }) => {
       if (selection !== data.selection) return undefined
-      call('stage', { shown: data.shown, selection, paths, marked: paths.filter((path) => !data.files[path]) })
-      const files = { ...data.files, ...Object.fromEntries(paths.map((path) => [path, true])) }
-      return { data: { files, staging: data.staging + 1 } }
+      call('stage', { shown: data.shown, selection, paths })
+      return { data: { staging: [...data.staging, ...paths] } }
     },
   },
   calls: ({ many }) => ({
     stage: many('code', 'STAGE', {
       args: ({ selection, paths }) => ({ selection, paths }),
-      done: (outcome, { input, data, tell }) => {
+      done: (outcome, { input, data }) => {
         if (input.shown !== data.shown) return undefined
-        // What was read since may have come while this was still under way, and was not taken
-        if (data.staging === 1) tell('git', { type: 'READ', selection: input.selection })
-        // One that failed may have staged some, and is no mark of any until it is read, which may fail too. What was
-        // staged before it is so still
-        const ended = outcome.ok ? input.paths : input.marked
-        const files = { ...data.files, ...Object.fromEntries(ended.map((path) => [path, outcome.ok])) }
-        const error = outcome.ok ? null : outcome.failure.message
-        return { data: { files, staging: data.staging - 1, error } }
+        const staging = [...data.staging]
+        for (const path of input.paths) staging.splice(staging.indexOf(path), 1)
+        // One that failed may have staged some, and says nothing of any until they are read, which may fail too
+        if (!outcome.ok) return { data: { staging, error: outcome.failure.message } }
+        return { data: { files: { ...data.files, ...staged(input.paths) }, staging, error: null } }
       },
     }),
   }),
+})
+const staged = (paths: readonly string[]): Files => Object.fromEntries(paths.map((path) => [path, true]))
+/** Each file as the panel shows it: what is being staged is marked before it is, and stays so until the last click ends. */
+export const marked = ({ files, staging }: Read<Pick<PanelShape['data'], 'files' | 'staging'>>): Files => ({
+  ...files,
+  ...staged(staging),
 })
 
 /** A `Git` over a table of repositories, each of whose calls is ended by whoever drives it. */
@@ -462,7 +469,10 @@ export const run = async (kernel: Kernel): Promise<void> => {
   h.start('git', owner(git))
   h.start('commit', commit)
   h.start('code', code)
-  const shown = () => h.read('panel')?.data
+  const shown = () => {
+    const { selection, files, staging, error } = h.read('panel')!.data as PanelShape['data']
+    return { selection, files: marked({ files, staging }), staging: staging.length, error }
+  }
   const taken = () => log.splice(0)
   /** Ends the write that git is at, once it is at one. */
   const staged = async () => {
@@ -475,7 +485,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
   equal(taken(), ['open /a', 'watch /a', 'read /a'], 'one session opens a repository and watches it')
   equal(
     shown(),
-    { shown: 1, selection: '1 of /a', files: { 'a.ts': false, 'b.ts': false }, staging: 0, error: null },
+    { selection: '1 of /a', files: { 'a.ts': false, 'b.ts': false }, staging: 0, error: null },
     'and the panel shows it',
   )
 
@@ -490,22 +500,22 @@ export const run = async (kernel: Kernel): Promise<void> => {
   h.send('panel', { type: 'STAGE', selection: '1 of /a', paths: ['a.ts'] })
   await h.turn()
   equal(taken(), ['stage a.ts in /a'], 'a file is staged through both states that pass the ask on')
-  equal(shown()?.['files'], { 'a.ts': true, 'b.ts': false }, 'and marked before it is')
+  equal(shown().files, { 'a.ts': true, 'b.ts': false }, 'and marked before it is')
   // Another repository, and the first again, while git still writes to it
   h.send('git', { type: 'SELECT', directory: '/b' })
   h.send('git', { type: 'SELECT', directory: '/a' })
   h.send('panel', { type: 'STAGE', selection: '1 of /a', paths: ['a.ts'] })
-  equal(shown()?.['files'], {}, 'what is clicked as the first is still on the screen marks nothing in the last')
+  equal(shown().files, {}, 'what is clicked as the first is still on the screen marks nothing in the last')
   h.send('panel', { type: 'STAGE', selection: '3 of /a', paths: ['b.ts'] })
   await h.turn()
   equal(taken(), [], 'a write that cannot be stopped is waited for, and nothing is closed or opened under it')
-  equal(shown()?.['files'], { 'b.ts': true }, 'and what was marked in the first is no mark in the next')
+  equal(shown().files, { 'b.ts': true }, 'and what was marked in the first is no mark in the next')
   await staged()
   await staged()
   await h.settled()
   equal(
     shown(),
-    { shown: 3, selection: '3 of /a', files: { 'a.ts': false, 'b.ts': true }, staging: 0, error: null },
+    { selection: '3 of /a', files: { 'a.ts': false, 'b.ts': true }, staging: 0, error: null },
     'which has only its own',
   )
   const handed = ['unwatch /a', 'close /a', 'open /a', 'watch /a']
@@ -523,11 +533,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
   taken()
   const end = slowly()
   h.send('git', { type: 'CLOSE' })
-  equal(
-    shown(),
-    { shown: 6, selection: null, files: {}, staging: 0, error: null },
-    'the panel is told that none is selected',
-  )
+  equal(shown(), { selection: null, files: {}, staging: 0, error: null }, 'the panel is told that none is selected')
   const none = [await h.ask('git', 'STAGE', { selection: '4 of /a', paths: ['b.ts'] }), await h.ask('git', 'CHECK')]
   equal(
     none.map((outcome) => outcome.ok || outcome.failure.kind),

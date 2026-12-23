@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { code, commit, owner, panel } from '../../exemplars/git-owner.ts'
+import { code, commit, marked, owner, panel } from '../../exemplars/git-owner.ts'
 import { state, system } from '../../package/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
@@ -211,7 +211,10 @@ const running = async (t, start, real) => {
     close: () => sys.send(at.git, { type: 'CLOSE' }),
     /** What is clicked is of the selection that was read last, as it is on a screen. */
     stage: (...paths) => sys.send(at.panel, { type: 'STAGE', selection: sys.read(at.panel).data.selection, paths }),
-    shown: () => sys.read(at.panel).data,
+    shown: () => {
+      const { selection, files, staging, error } = sys.read(at.panel).data
+      return { selection, files: marked({ files, staging }), staging: staging.length, error }
+    },
     until: (what, is) => until(what, () => is(sys.read(at.panel).data)),
   }
 }
@@ -461,8 +464,7 @@ for (const [name, start] of [
         await app.until('A is shown', ({ files }) => 'a.ts' in files)
         app.close()
         await until('its watch is told to end', () => whats('unsubscribe').length > 0)
-        const { shown: _shown, ...left } = app.shown()
-        assert.deepEqual(left, { selection: null, files: {}, staging: 0, error: null })
+        assert.deepEqual(app.shown(), { selection: null, files: {}, staging: 0, error: null })
         for (const [what, args] of [['STAGE', { selection: `1 of ${a.directory}`, paths: ['a.ts'] }], ['CHECK']])
           assert.equal(
             (await app.ask('git', what, args)).failure.kind,
