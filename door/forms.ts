@@ -482,7 +482,7 @@ export const deferring =
     const failed = (threw: Threw) => {
       if (failure) return
       failure = threw
-      holdFailure?.(report)
+      holdFailure?.(report, threw.error)
     }
     const deferred = cleanups((error) => (settled ? scope.defect(error) : failed({ threw: true, error })), failed)
     const unlisten = onAbort(scope.signal, outsideHandler(deferred.run))

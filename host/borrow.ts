@@ -11,6 +11,7 @@ import type {
   HoldFailure,
 } from '../contract/index.ts'
 import { whenCalled } from './landing.ts'
+import { detachError } from './reasons.ts'
 import type { Timed } from './teardown.ts'
 
 export interface Aborts {
@@ -78,12 +79,16 @@ export interface Lender<I extends Instance = Instance> {
   readonly over: (loan: Loan) => void
 }
 
-const refusal = (code: BorrowCode, message: string, failure?: HoldFailure): BorrowError =>
-  Object.assign(new Error(message, failure && { cause: failure.cause }), {
+const refusal = (code: BorrowCode, message: string, failure?: HoldFailure): BorrowError => {
+  const error = Object.assign(new Error(message, failure && { cause: failure.cause }), {
     name: 'BorrowError',
     code,
     ...(failure && { phase: failure.phase }),
   }) as BorrowError
+  // Its work can keep it for ever
+  detachError(error)
+  return error
+}
 
 /**
  * Calls the callback and has the borrow end before whoever asked for it is told. It is outside `lending`, so that one

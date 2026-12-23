@@ -9,7 +9,9 @@ export type WorkReturn =
   | WorkValue
   | { readonly kind: 'pending'; readonly pending: PromiseLike<WorkValue>; readonly value: PromiseLike<unknown> }
 
-export type InvokeWork = (input: unknown, scope: WorkScope, holdFailure?: (report: () => void) => void) => WorkReturn
+/** Given a cleanup that failed, and what reports it as a defect, once however often it is called. */
+export type HoldFailure = (report: () => void, error: unknown) => void
+export type InvokeWork = (input: unknown, scope: WorkScope, holdFailure?: HoldFailure) => WorkReturn
 
 // Rebuilding a definition in any compatible installation reuses the exact
 // wrapper's entry point. No per-call state belongs to the signal or result.

@@ -703,8 +703,9 @@ export const checkTransactionOption = (options: object): void => {
   if ('transact' in options) throw new TypeError('Options.transact was removed. Use volatile or provide a store.')
 }
 
-// Made out here since whatever a system gave up on can report to it for ever, and is to keep nothing else of the system
-const defectsOf = (options: Options) => outsideHandler((told: Defect): void => options.onDefect?.(told))
+// Made out here, of nothing but what it calls: whatever a system gave up on can report to it for ever, and is to keep
+// nothing else of the system, nor of its options
+const defectsOf = (onDefect: Options['onDefect']) => outsideHandler((told: Defect): void => onDefect?.(told))
 
 /** Makes `system` for a kernel. */
 export const runtime = (kernel: Kernel) =>
@@ -713,7 +714,7 @@ export const runtime = (kernel: Kernel) =>
     const peers = new Map<string, Peer>()
     /** Each port that is attached, with how many times: it is told once, and parted when each has been taken back. */
     const attached = new Map<Port, number>()
-    const defect = defectsOf(options)
+    const defect = defectsOf(options.onDefect)
     const fault = (error: unknown, what: string): void => {
       try {
         options.onFault?.(error, what)

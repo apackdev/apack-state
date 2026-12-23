@@ -4,11 +4,12 @@
 import type { Outcome, Work, WorkScope } from '../contract/index.ts'
 import { outsideHandler } from '../contract/change.ts'
 import { entryPoints } from '../contract/ports.ts'
-import { workEntry, type WorkReturn } from '../contract/work.ts'
+import { type HoldFailure, workEntry, type WorkReturn } from '../contract/work.ts'
 import { type Borrower, refuseUse } from './borrow.ts'
+import { landingOf } from './handover.ts'
 import type { Tell } from './holding.ts'
 import type { Landed } from './index.ts'
-import { detachReason, safeReason } from './reasons.ts'
+import { detachError, detachReason, safeReason } from './reasons.ts'
 import type { Timed } from './teardown.ts'
 
 // A port sees only the job's public return. The built-in scheduler can also use a door's observation. Raw work has none.
@@ -55,14 +56,14 @@ const scopeOf = (signal: WorkScope['signal'], now: () => Reach): WorkScope =>
     ask: (...given: Parameters<WorkScope['ask']>) => now().ask(...given),
   })
 
-const calling = (fn: Work, input: unknown, signal: WorkScope['signal'], now: () => Reach) =>
+const calling = (fn: Work, input: unknown, signal: WorkScope['signal'], now: () => Reach, holdFailure: HoldFailure) =>
   outsideHandler((): JobResult => {
     const scope = scopeOf(signal, now)
     const invoke = workEntry(fn)
-    return invoke
-      ? invoke(input, scope, (report) => now().holdFailure(report))
-      : { kind: 'unchecked', value: fn(input, scope) }
+    return invoke ? invoke(input, scope, holdFailure) : { kind: 'unchecked', value: fn(input, scope) }
   })
+
+type Failure = { readonly report: () => void; readonly error: unknown }
 
 export const jobOf = (
   { work, ref, input, fn }: { readonly work: number; readonly ref: string; readonly input: unknown; readonly fn: Work },
@@ -73,11 +74,24 @@ export const jobOf = (
   let far = reach
   let begun = false
   let over = false
-  let call: (() => JobResult) | undefined = calling(fn, input, signal, () => far)
+  /** The cleanup of its own that failed. Its outcome fails with it too, unless the work itself did. */
+  let failure: Failure | undefined
+  let call: (() => JobResult) | undefined = calling(
+    fn,
+    input,
+    signal,
+    () => far,
+    (report, error) => {
+      failure = { report, error }
+      far.holdFailure(report)
+    },
+  )
 
   const cut = (what = ''): void => {
-    far = afterwards(ref, what, far.ended(), far.tell)
+    far = afterwards(ref, what, far.ended(), far.tell, () => failure)
     detachReason(signal)
+    // Work that is still there keeps it too
+    detachError(failure?.error)
   }
   const landed = (how: Landed): void => {
     if (over) return
@@ -115,23 +129,29 @@ export const jobOf = (
 }
 
 /** What work that was given up on reaches: what fails is still told, and all else is refused or heard by nobody. */
-const afterwards = (ref: string, what: string, ended: Outcome, tell: Tell): Reach => {
-  let said = false
-  return {
-    ended: () => ended,
-    tell,
-    may: () => false,
-    progress: () => {},
-    use: (name) => refuseUse(name),
-    ask: () => Promise.resolve(ended),
-    defect: (error) => tell(`the work of ${ref} failed outside its outcome: ${safeReason(error)}`, error, ref),
-    // Its outcome tells nobody of this failure now
-    holdFailure: (report) => {
-      said = true
-      report()
-    },
-    landed: (how) => {
-      if (!how.ok && !said) tell(`${what} was given up on, and failed later: ${safeReason(how.error)}`, how.error, ref)
-    },
-  }
-}
+const afterwards = (
+  ref: string,
+  what: string,
+  ended: Outcome,
+  tell: Tell,
+  failed: () => Failure | undefined,
+): Reach => ({
+  ended: () => ended,
+  tell,
+  may: () => false,
+  progress: () => {},
+  use: (name) => refuseUse(name),
+  ask: () => Promise.resolve(ended),
+  defect: (error) => tell(`the work of ${ref} failed outside its outcome: ${safeReason(error)}`, error, ref),
+  // Its outcome tells nobody of this failure now
+  holdFailure: (report) => report(),
+  landed: (packet) => {
+    // A scheduler can say anything of it, and nothing is run to hear it
+    const how = landingOf({ parent: packet })
+    if (how.ok) return
+    const failure = failed()
+    // Reported before it was given up on, or since, that is all there is to say of it
+    if (failure && Object.is(failure.error, how.error)) failure.report()
+    else tell(`${what} was given up on, and failed later: ${safeReason(how.error)}`, how.error, ref)
+  },
+})
