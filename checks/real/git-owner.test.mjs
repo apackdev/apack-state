@@ -452,14 +452,15 @@ for (const [name, start] of [
       app.select(b.directory)
       await until('the write is given up on', () => app.defects.some((said) => said.includes('gave up on')))
       await until('it is said why', () => app.read('git').data.failure !== null)
-      const refused = await app.ask('code', 'STAGE', { selection: 2, paths: ['a.ts'] })
+      const refused = await app.ask('code', 'STAGE', { selection: app.shown().selection, paths: ['a.ts'] })
       assert.equal(refused.failure.kind, 'failed')
       const still = [['open'], 1, []]
       const now = async () => [whats('open', 'unsubscribe', 'close'), real.live.size, await b.staged()]
       assert.deepEqual(await now(), still, 'git writes to the first still, so it is open and is the only one')
+      const last = app.shown().selection
       app.select(a.directory)
       // What was asked of the first is wanted still where nothing closed it between them, so this does not settle yet
-      await until('and again', () => app.read('git').data.selection === 3 && app.read('git').data.failure !== null)
+      await until('and again', () => app.shown().selection !== last && app.read('git').data.failure !== null)
       assert.deepEqual(await now(), still, 'nor does the same directory open again')
       a.go()
       await until('it is closed', () => real.live.size === 0)
