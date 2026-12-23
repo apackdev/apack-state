@@ -1339,10 +1339,14 @@ export const host = outsideHandler((ports: Ports): Host => {
   /** Until when what is told to end now is waited for, where nothing gives it less. */
   const fromNow = (now = elapsed()): Deadline => ({ at: now + teardown.timeoutMs, ms: teardown.timeoutMs })
 
-  /** It is to be given back. Its borrowers have a while of their own before they are reported. */
-  const endHold = (holding: Holding, deadline: Deadline): void => {
-    if (!holding.leaving) {
-      holding.leaving = true
+  /** It is to be given back. Whether nothing said so before. */
+  const leaves = (holding: Holding): boolean => {
+    if (holding.leaving) return false
+    return (holding.leaving = true)
+  }
+  /** By when it is to be given back. Its borrowers have a while of their own before they are reported. */
+  const endHold = (holding: Holding, deadline: Deadline, first = leaves(holding)): void => {
+    if (first) {
       if (holding.users?.size) {
         const now = elapsed()
         const grace: Grace = { kind: 'grace', holding, since: now }
@@ -1474,6 +1478,8 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (!one.until || one.due) continue
       if (call && !call.running()) {
         call.takeOver()
+        // It has settled, and reading how can move the clock: it goes on from there as that has been read
+        if (call.settling()) continue
         // A release that was called just now is looked at once more
         if (one.operation === call) due.again(one)
         if (!one.until || one.due) continue
@@ -1636,12 +1642,11 @@ export const host = outsideHandler((ports: Ports): Host => {
     live.clear()
     for (const holding of holdings.values()) revokeReports(holding)
     if (holdings.size > 0 || jobs.size > 0) {
-      // All that is there has to end by one deadline, or by the one of a stop that covers it
-      let deadline = fromNow()
-      for (const { all, until } of finishing.values()) if (all && until.at < deadline.at) deadline = until
+      // All that is there has to end by one deadline, and what a stop or a drain waits for by that one's too
+      const deadline = fromNow()
       for (const holding of holdings.values()) endHold(holding, deadline)
       for (const job of jobs.values()) due.give(job, deadline)
-      for (const [request, { all, until }] of finishing) if (!all) tighten(config, request, until)
+      for (const [request, { until }] of finishing) tighten(config, request, until)
     }
     for (const holding of holdings.values()) retire(holding)
     for (const signal of signals.values()) abort(signal)
@@ -2278,9 +2283,19 @@ export const host = outsideHandler((ports: Ports): Host => {
           const asker = leftStep?.request === undefined ? undefined : finishing.get(leftStep.request)?.until
           let shared = asker
           const deadline = (): Deadline => (shared ??= fromNow())
+          // A clock is the program's, and can call in: it is asked nothing until all that this step takes back has been
+          const timed: (() => void)[] = []
+          const timedHold = (id: number, holding: Holding): void => {
+            const first = leaves(holding)
+            timed.push(() => {
+              if (holdings.get(id) === holding) endHold(holding, deadline(), first)
+            })
+          }
           for (const id of leftStep?.discarded ?? []) {
-            const job = jobs.get(id)
-            if (job) due.give(job, deadline())
+            timed.push(() => {
+              const job = jobs.get(id)
+              if (job) due.give(job, deadline())
+            })
           }
           for (const item of output.outputs) {
             if (item.kind === 'log') step = item.step
@@ -2293,7 +2308,7 @@ export const host = outsideHandler((ports: Ports): Host => {
               revokeReports(holding)
               if (holding) {
                 holding.retired = true
-                endHold(holding, deadline())
+                timedHold(id, holding)
               }
               if (item.kind === 'release' && item.after !== undefined) follow(id, item.after)
               if (item.kind === 'abort') holding?.operation?.skip()
@@ -2309,7 +2324,7 @@ export const host = outsideHandler((ports: Ports): Host => {
               if (item.after !== undefined) follow(item.hold, item.after)
               if (item.retiring) {
                 revokeReports(holding)
-                if (holding) endHold(holding, deadline())
+                if (holding) timedHold(item.hold, holding)
               }
               const id = item.supersede
               if (id === undefined) continue
@@ -2318,11 +2333,17 @@ export const host = outsideHandler((ports: Ports): Host => {
               if (id !== item.hold) holding?.update?.revoke()
               const call = holding?.operation
               if (call?.id !== id) continue
-              if (id !== item.hold) due.give(holding!, deadline())
+              if (id !== item.hold) {
+                timed.push(() => {
+                  // One that was not begun has been skipped by now
+                  if (holding!.operation === call) due.give(holding!, deadline())
+                })
+              }
               call.skip()
             }
           }
           exited = undefined
+          for (const give of timed) give()
           if (asker) tighten(output.config, leftStep!.request!, asker)
           const acquired = leftStep?.acquired
           const failure = acquired === undefined ? undefined : failedAcquires.get(acquired)

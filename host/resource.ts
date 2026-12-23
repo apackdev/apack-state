@@ -18,6 +18,8 @@ export interface ResourceCall {
   takeOver: () => void
   /** Whether the adapter was called and has not settled, whatever the scheduler has said of it. */
   running: () => boolean
+  /** Whether how it settled is being read, which can call out. It ends as that returns, and is not to be given up on. */
+  settling: () => boolean
   /**
    * Nobody waits for it any longer: `late` is told how it settles, if it does, and whether that could be read. It
    * keeps nothing of what waited.
@@ -67,6 +69,7 @@ export function resourceCall(
   const receipt = Symbol()
   const { hold, id } = invocation
   let started = false
+  let settling = false
   let actual: ResourceResult | undefined
   let unobserved = false
   let takeover = false
@@ -100,8 +103,10 @@ export function resourceCall(
       tell(result, unobserved)
       return receipt
     }
+    settling = true
     endReports?.()
     actual = result.ok ? result : invocation.immediate(() => capture!(result, unobserved))
+    settling = false
     complete()
     return receipt
   }
@@ -176,7 +181,7 @@ export function resourceCall(
     } else skip()
   }
 
-  const running = () => started && !actual && !ended
+  const running = () => started && !settling && !actual && !ended
 
   function abandon(then: Late) {
     late = then
@@ -237,5 +242,5 @@ export function resourceCall(
     }
   })
 
-  return { kind, id, start, skip, takeOver, running, abandon }
+  return { kind, id, start, skip, takeOver, running, settling: () => settling, abandon }
 }
