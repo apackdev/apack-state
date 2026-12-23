@@ -107,24 +107,23 @@ of 1,000 takes 343. A stop of everything with less time takes 25 for each hold o
 
 Microseconds, as the median and the 10th and 90th percentiles of 30 batches. Each number is the median of five runs,
 each head in a process of its own and the heads in turn. Other programs kept the machine busy, so these are weaker than
-the counts. These and the bench below were taken on `b1572ee6`. What came after it takes about 60 blocks off each of
-these stops and leaves the edits as they were:
+the counts:
 
-| Kernel | One | `1e7af99e` | `5d16c076` | `265aa956` | Here |
+| Kernel | One | `1e7af99e` | `5d16c076` | `60dcd74a` | Here |
 |---|---|---:|---:|---:|---:|
-| Core | Edit, no holds | 15.8 (13.6–49.9) | 17.2 (15.7–20.6) | 16.6 (15.0–21.2) | 17.1 (15.6–21.4) |
-| Core | Edit beside a hold | 16.2 (14.2–40.5) | 16.3 (14.2–18.9) | 16.0 (14.7–17.8) | 16.1 (15.2–18.6) |
-| Core | Stop, 1 other state | 20.4 (17.5–80.8) | 33.0 (31.2–36.8) | 33.7 (31.8–38.0) | 36.4 (34.1–39.2) |
-| Core | Stop, 100 others | 18.0 (16.1–33.2) | 32.1 (30.5–34.5) | 32.9 (31.1–36.2) | 36.9 (35.1–41.9) |
-| Core | Stop, 1,000 others | 18.0 (16.1–50.5) | 33.7 (31.9–36.4) | 34.7 (32.3–39.1) | 37.7 (35.3–42.8) |
-| Reference | Edit, no holds | 38.5 (30.0–109.9) | 36.2 (28.6–48.8) | 34.9 (31.2–46.6) | 37.0 (30.0–47.4) |
-| Reference | Edit beside a hold | 36.1 (27.8–54.3) | 31.5 (26.9–46.0) | 32.9 (27.6–40.8) | 31.0 (27.2–42.6) |
-| Reference | Stop, 1 other state | 32.5 (26.4–57.4) | 55.0 (49.2–62.5) | 51.7 (46.6–61.7) | 59.6 (52.7–73.7) |
-| Reference | Stop, 100 others | 80.0 (73.1–95.0) | 108.4 (99.5–125.6) | 125.6 (113.5–144.8) | 128.8 (115.9–141.3) |
+| Core | Edit, no holds | 14.7 (13.3–19.4) | 16.8 (15.2–19.4) | 19.6 (16.0–24.1) | 17.6 (15.5–21.2) |
+| Core | Edit beside a hold | 14.6 (13.9–16.6) | 16.5 (14.6–20.4) | 17.2 (15.1–19.4) | 16.5 (15.4–19.9) |
+| Core | Stop, 1 other state | 17.9 (16.6–20.6) | 34.3 (32.1–37.6) | 36.1 (34.0–43.7) | 37.4 (34.4–42.4) |
+| Core | Stop, 100 others | 17.9 (16.3–20.0) | 32.7 (31.0–36.1) | 36.5 (32.3–42.5) | 39.9 (35.0–47.1) |
+| Core | Stop, 1,000 others | 17.5 (16.1–19.6) | 34.8 (32.9–39.2) | 39.8 (34.5–47.1) | 37.0 (35.7–40.4) |
+| Reference | Edit, no holds | 37.2 (31.0–51.2) | 37.2 (30.2–47.7) | 41.6 (32.0–58.0) | 38.2 (31.3–52.2) |
+| Reference | Edit beside a hold | 31.4 (26.4–46.9) | 31.1 (27.8–40.7) | 36.9 (29.9–51.2) | 33.8 (28.1–51.0) |
+| Reference | Stop, 1 other state | 32.7 (25.8–39.5) | 56.1 (45.7–73.0) | 61.3 (51.5–80.4) | 62.3 (52.8–74.8) |
+| Reference | Stop, 100 others | 81.2 (73.1–96.5) | 116.4 (104.6–128.0) | 135.4 (118.2–157.8) | 122.8 (111.4–147.1) |
 
-`tools/holds-bench.mjs` was run six times against `265aa956`, three with each head first. Over its 22 rows the median
-here is between 0.96 and 1.09 of what it was. The edit of one field with no holds is 3.7 µs on both with core, and 5.8
-on both with the reference.
+`tools/holds-bench.mjs` was run six times against `60dcd74a`, three with each head first. Over its 22 rows the median
+here is between 0.94 and 1.02 of what it was. The edit of one field with no holds is 3.8 µs there and 3.6 here with
+core, and 5.8 and 5.6 with the reference.
 
 Heap for each of 2,000 states that run, each with a hold and work, and what is left of each once all have stopped,
 with forced GC, as the median of five:
