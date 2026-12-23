@@ -362,8 +362,8 @@ interface Stopping {
   readonly gaveUp: readonly string[]
   /** The token the input that asked for it gave. */
   readonly request: number | undefined
-  /** How many of the runs it stopped are still owed something. A drain waits by its owner instead. */
-  readonly runs: number
+  /** Those of the runs it stopped that are still owed something. A drain waits by its owner instead. */
+  readonly runs: PMap<true>
   /** Whether it is a state its starter stopped, which no input asked for. */
   readonly child: boolean
 }
@@ -378,8 +378,8 @@ interface Reload {
 interface Owner {
   /** The states an input started for it that run, by run, each with its address. */
   readonly tops: PMap<string>
-  /** How much work and how many holds of its states have not settled. */
-  readonly owed: number
+  /** Those of its states an input started, by run, under which something is owed. */
+  readonly owed: PMap<true>
   /** The drains that wait for that to reach nothing, by the place each was given in order. */
   readonly drains: PMap<true>
 }
@@ -477,10 +477,11 @@ interface Cfg {
   /** What each piece of work that asked is owed, by its id. An ask made by work is under both. */
   readonly askedBy: PMap<Asker>
   /**
-   * What is owed under each run, where anything is: its own work and holds that have not settled, and one for each
-   * state it started under which something is owed. A run that is owed nothing is not here.
+   * What is owed under each run, where anything is: its own work and holds that have not settled, and the run of each
+   * state it started under which something is owed, all by number. A run that is owed nothing is not here, and one
+   * number is never given twice, so what is found here under a number of its own is a run.
    */
-  readonly under: PMap<number>
+  readonly under: PMap<PMap<true>>
   /** The stops that wait for each stopped run, while something is owed under it. */
   readonly waits: PMap<PMap<true>>
   /** Where each stopped run ran, while something is owed under it, and those runs by where they ran. */
@@ -488,6 +489,8 @@ interface Cfg {
   readonly departed: PMap<PMap<true>>
   /** The stops and drains that have not finished, by the place each was given in order. */
   readonly stopping: PMap<Stopping>
+  /** Those by the token each was asked with, where it had one. */
+  readonly tokens: PMap<PMap<true>>
   /** What belongs to each owner, by its name. */
   readonly owners: PMap<Owner>
   /**
@@ -792,16 +795,18 @@ const gone = (w: Working, asker: Asker | undefined, told?: (name: string) => Out
  * was owed something already is counted above it, so this ends at the first such run: it costs one entry, and the
  * depth of the line only for the first thing owed under it.
  */
-const owe = (w: Working, line: readonly number[], owner: string | undefined): void => {
+const owe = (w: Working, id: number, line: readonly number[], owner: string | undefined): void => {
+  let owed = id
   for (let at = line.length - 1; at >= 0; at--) {
     const run = must(line[at])
-    const count = get(w.s.under, run)
-    w.s.under = put(w.s.under, run, (count ?? 0) + 1)
-    if (count !== undefined) break
+    const others = get(w.s.under, run)
+    w.s.under = put(w.s.under, run, put(others ?? empty<true>(), owed, true))
+    if (others !== undefined) return
+    owed = run
   }
   if (owner === undefined) return
   const theirs = must(get(w.s.owners, owner))
-  w.s.owners = put(w.s.owners, owner, { ...theirs, owed: theirs.owed + 1 })
+  w.s.owners = put(w.s.owners, owner, { ...theirs, owed: put(theirs.owed, owed, true) })
 }
 
 /**
@@ -809,15 +814,17 @@ const owe = (w: Working, line: readonly number[], owner: string | undefined): vo
  * started it in turn, and each stop that waited for it, and for nothing else that is still owed, has
  * finished. So has every drain of an owner that is owed nothing more. What has finished is said by `join`.
  */
-const crossOff = (w: Working, line: readonly number[], owner: string | undefined): void => {
+const crossOff = (w: Working, id: number, line: readonly number[], owner: string | undefined): void => {
+  let owed = id
   for (let at = line.length - 1; at >= 0; at--) {
     const run = must(line[at])
-    const count = must(get(w.s.under, run))
-    if (count > 1) {
-      w.s.under = put(w.s.under, run, count - 1)
-      break
+    const rest = drop(must(get(w.s.under, run)), owed)
+    if (rest.size > 0) {
+      w.s.under = put(w.s.under, run, rest)
+      return
     }
     w.s.under = drop(w.s.under, run)
+    owed = run
     const ref = get(w.s.departing, run)
     if (ref === undefined) continue
     w.s.departing = drop(w.s.departing, run)
@@ -828,19 +835,23 @@ const crossOff = (w: Working, line: readonly number[], owner: string | undefined
     w.s.waits = drop(w.s.waits, run)
     for (const stop of ascending(stops)) {
       const stopping = must(get(w.s.stopping, stop))
-      w.s.stopping = put(w.s.stopping, stop, { ...stopping, runs: stopping.runs - 1 })
-      if (stopping.runs === 1) w.finished.push(stop)
+      const runs = drop(stopping.runs, run)
+      w.s.stopping = put(w.s.stopping, stop, { ...stopping, runs })
+      if (runs.size === 0) w.finished.push(stop)
     }
   }
   if (owner === undefined) return
   const theirs = must(get(w.s.owners, owner))
-  if (theirs.owed > 1) {
-    w.s.owners = put(w.s.owners, owner, { ...theirs, owed: theirs.owed - 1 })
+  const rest = drop(theirs.owed, owed)
+  if (rest.size > 0) {
+    w.s.owners = put(w.s.owners, owner, { ...theirs, owed: rest })
     return
   }
   for (const drain of ascending(theirs.drains)) w.finished.push(drain)
   w.s.owners =
-    theirs.tops.size === 0 ? drop(w.s.owners, owner) : put(w.s.owners, owner, { ...theirs, owed: 0, drains: empty() })
+    theirs.tops.size === 0
+      ? drop(w.s.owners, owner)
+      : put(w.s.owners, owner, { ...theirs, owed: rest, drains: empty() })
 }
 
 /** What is owed under the states of a run, by the runs it is owed under and whoever they belong to. */
@@ -893,11 +904,25 @@ const join = (w: Working): void => {
   for (const id of w.finished) {
     const { ref, owner, gaveUp, child, request } = must(get(w.s.stopping, id))
     w.s.stopping = drop(w.s.stopping, id)
+    if (request !== undefined) {
+      const others = drop(must(get(w.s.tokens, request)), id)
+      w.s.tokens = others.size === 0 ? drop(w.s.tokens, request) : put(w.s.tokens, request, others)
+    }
     if (child) w.out.push({ kind: 'ended', ref: must(ref), gaveUp })
     else if (owner === undefined) w.out.push(stoppedOf(ref, gaveUp, request))
     else w.out.push({ kind: 'drained', owner, gaveUp, ...tokenOf(request) })
   }
   w.finished.length = 0
+}
+
+/** A stop or a drain has begun, and is kept until `join` says it has finished. Gives its place. */
+const beginStop = (w: Working, stopping: Stopping): number => {
+  const id = ++w.s.order
+  const { request } = stopping
+  w.s.stopping = put(w.s.stopping, id, stopping)
+  if (request !== undefined)
+    w.s.tokens = put(w.s.tokens, request, put(get(w.s.tokens, request) ?? empty<true>(), id, true))
+  return id
 }
 
 // ---- Leaving and entering ----
@@ -1164,7 +1189,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
     holds.push(id)
     if (!hold.private) bound = put(bound, name, dynamic ? unnumbered(w, id, hold, r.data) : numbered(id, 1))
     if (made.failed) continue
-    owe(w, r.line, r.owner)
+    owe(w, id, r.line, r.owner)
     w.s.busy++
     // For one that follows its fields this only keeps the place, and what it has selected takes it or nothing does
     w.out.push({
@@ -1213,7 +1238,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
     })
     work = put(work, id, true)
     if (kind === 'write') write = id
-    owe(w, r.line, r.owner)
+    owe(w, id, r.line, r.owner)
     w.s.busy++
     w.out.push({
       kind: 'launch',
@@ -1673,7 +1698,7 @@ const fill = (w: Working, ref: string, depth: number, entry: number, kind: 'call
     })
     work = put(work, next.id, true)
     w.s.busy++
-    owe(w, r.line, r.owner)
+    owe(w, next.id, r.line, r.owner)
     w.out.push({
       kind: 'launch',
       work: next.id,
@@ -2431,7 +2456,7 @@ const launchAnswer = (
     progress: undefined,
   })
   w.s.busy++
-  owe(w, now.line, now.owner)
+  owe(w, id, now.line, now.owner)
   setRunning(w, { ...now, levels: withLevel(now.levels, asked.depth, { ...level, work: put(level.work, id, true) }) })
   if (asked.from !== undefined) askWork(w, asked.from, asked.by, id, true)
   // Its work answers the ask, so the launch names it: the host runs what settles it inside that ask's delivery
@@ -2712,7 +2737,7 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
   if (work === undefined) return
   w.s.work = drop(w.s.work, id)
   w.s.busy--
-  crossOff(w, work.line, work.owner)
+  crossOff(w, id, work.line, work.owner)
   // Work that was dropped is only what a stop or a drain waited for, which is said as the step ends
   if (!work.flying) return
 
@@ -3000,7 +3025,7 @@ const depart = (w: Working, h: HoldEntry, s: Selection, last?: number): void => 
     forget(w, h, s)
     if (h.status === 'vacant') return
     w.s.busy--
-    crossOff(w, h.line, h.owner)
+    crossOff(w, h.id, h.line, h.owner)
     return
   }
   // Whoever is told that one which never changes is aborted or released has nothing more to be told
@@ -3102,7 +3127,7 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
         w.s.generations = put(w.s.generations, id, slot)
         status = 'acquiring'
         since = 0
-        owe(w, h.line, h.owner)
+        owe(w, id, h.line, h.owner)
         w.s.busy++
       }
       const call = {
@@ -3122,7 +3147,7 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
     } else if (reservation !== undefined) {
       w.withdrawn.push(id)
       w.s.busy--
-      crossOff(w, h.line, h.owner)
+      crossOff(w, h.id, h.line, h.owner)
       status = 'vacant'
     }
     s = { ...s, reservation: undefined }
@@ -3235,7 +3260,7 @@ const landed = (w: Working, h: HoldEntry, s: Selection, status: 'vacant' | 'held
   }
   w.s.busy--
   if (status === 'vacant') {
-    crossOff(w, h.line, h.owner)
+    crossOff(w, h.id, h.line, h.owner)
     if (s.left) return forget(w, h, s)
     if (s.slot !== h.id) w.s.generations = drop(w.s.generations, h.id)
   }
@@ -3445,7 +3470,7 @@ const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'a
     giveUp(w, work, `${work.where}'s ${workOf(work)}, still running`)
     w.s.work = drop(w.s.work, id)
     w.s.busy--
-    crossOff(w, work.line, work.owner)
+    crossOff(w, id, work.line, work.owner)
     return holdDefect(w, work.ref, `${work.where}: gave up on its ${workOf(work)}${ofOwner(work.owner)}: ${why}`)
   }
   const h = generation(w, id)
@@ -3557,7 +3582,7 @@ const start = (
   return get(w.s.running, ref)?.run
 }
 
-const NO_OWNER: Owner = Object.freeze({ tops: empty<string>(), owed: 0, drains: empty<true>() })
+const NO_OWNER: Owner = Object.freeze({ tops: empty<string>(), owed: empty<true>(), drains: empty<true>() })
 
 const compileSafe = (state: Def, ref: string): Node | string => {
   try {
@@ -3608,7 +3633,7 @@ function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {
     const theirs = must(get(w.s.owners, r.owner))
     const tops = drop(theirs.tops, r.run)
     w.s.owners =
-      tops.size === 0 && theirs.owed === 0 && theirs.drains.size === 0
+      tops.size === 0 && theirs.owed.size === 0 && theirs.drains.size === 0
         ? drop(w.s.owners, r.owner)
         : put(w.s.owners, r.owner, { ...theirs, tops })
   }
@@ -3628,15 +3653,12 @@ const stopping = (
   child: boolean,
   request?: number,
 ): void => {
-  const id = ++w.s.order
-  let runs = 0
-  for (const run of covered) {
-    if (get(w.s.under, run) === undefined) continue
-    w.s.waits = put(w.s.waits, run, put(get(w.s.waits, run) ?? empty<true>(), id, true))
-    runs++
-  }
-  w.s.stopping = put(w.s.stopping, id, { ref, owner: undefined, gaveUp, request, runs, child })
-  if (runs === 0) w.finished.push(id)
+  const owed = covered.filter((run) => get(w.s.under, run) !== undefined)
+  let runs = empty<true>()
+  for (const run of owed) runs = put(runs, run, true)
+  const id = beginStop(w, { ref, owner: undefined, gaveUp, request, runs, child })
+  for (const run of owed) w.s.waits = put(w.s.waits, run, put(get(w.s.waits, run) ?? empty<true>(), id, true))
+  if (owed.length === 0) w.finished.push(id)
 }
 
 /** Stops a state its starter no longer asks for, while the starter goes on: a stop of its own, said when it ends. */
@@ -3688,8 +3710,7 @@ const drainOwner = (w: Working, owner: string, request: number | undefined): voi
   }
   const theirs = get(w.s.owners, owner)
   if (theirs === undefined) return void w.out.push({ kind: 'drained', owner, gaveUp, ...tokenOf(request) })
-  const id = ++w.s.order
-  w.s.stopping = put(w.s.stopping, id, { ref: undefined, owner, gaveUp, request, runs: 0, child: false })
+  const id = beginStop(w, { ref: undefined, owner, gaveUp, request, runs: empty(), child: false })
   w.s.owners = put(w.s.owners, owner, { ...theirs, drains: put(theirs.drains, id, true) })
 }
 
@@ -4282,6 +4303,7 @@ const KEYS = Object.freeze([
   'departing',
   'departed',
   'stopping',
+  'tokens',
   'owners',
   'above',
   'decls',
@@ -4511,11 +4533,12 @@ const create = (setup: Setup = {}): Config =>
       timers: empty<TimerEntry>(),
       askers: empty<Asker>(),
       askedBy: empty<Asker>(),
-      under: empty<number>(),
+      under: empty<PMap<true>>(),
       waits: empty<PMap<true>>(),
       departing: empty<string>(),
       departed: empty<PMap<true>>(),
       stopping: empty<Stopping>(),
+      tokens: empty<PMap<true>>(),
       owners: empty<Owner>(),
       above: empty<PMap<string>>(),
       decls: empty<Decl>(),
@@ -4964,20 +4987,28 @@ const owedIn = (cfg: Cfg, id: number): WorkEntry | HoldEntry | undefined => {
   return get(cfg.work, id) ?? (hold?.status === 'vacant' ? undefined : hold)
 }
 
-const covers = (config: Config, request: number, id: number): boolean => {
-  const { stopping, waits, owners } = open(config)
-  const debt = owedIn(open(config), id)
-  if (debt === undefined) return false
-  let waiting: number | undefined
-  each(stopping, (one, at) => {
-    if (one.request === request) waiting = at as number
+/** What it waits for is found from the runs it stopped, or from its owner's, and nothing else is looked at. */
+const awaited = (config: Config, request: number): readonly number[] => {
+  const { tokens, stopping, under, owners } = open(config)
+  const met = new Set<number>()
+  const debts: number[] = []
+  const todo: number[] = []
+  // A state is reached by its own run and by that of the state that started it, and is looked under once
+  const reach = (_: true, id: number | string): void => {
+    if (met.has(id as number)) return
+    met.add(id as number)
+    todo.push(id as number)
+  }
+  each(get(tokens, request) ?? empty<true>(), (_, at) => {
+    const { owner, runs } = must(get(stopping, at))
+    each(owner === undefined ? runs : must(get(owners, owner)).owed, reach)
   })
-  if (waiting === undefined) return false
-  const stop = waiting
-  const has = (those: PMap<true> | undefined): boolean => those !== undefined && get(those, stop) !== undefined
-  return (
-    debt.line.some((run) => has(get(waits, run))) || (debt.owner !== undefined && has(get(owners, debt.owner)?.drains))
-  )
+  for (let id = todo.pop(); id !== undefined; id = todo.pop()) {
+    const beneath = get(under, id)
+    if (beneath === undefined) debts.push(id)
+    else each(beneath, reach)
+  }
+  return debts.sort((a, b) => a - b)
 }
 
 /** The kernel. */
@@ -5040,7 +5071,7 @@ export const core: Kernel = {
         : { ref, where, owner, what: workOf(debt), ending: !debt.flying },
     )
   },
-  covers,
+  awaited,
   binding: (borrows, name): HoldBinding | undefined => {
     const { names, bound } = borrows as unknown as Lent
     return name in names ? get(bound, name) : undefined

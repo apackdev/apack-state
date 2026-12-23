@@ -1554,8 +1554,11 @@ export interface Kernel {
    * names it within the state at `ref`. `undefined` where nothing is.
    */
   owed(config: Config, id: number): Owed | undefined
-  /** Whether the stop or the drain asked for with the token `request`, not finished yet, waits for what is owed as `id`. */
-  covers(config: Config, request: number, id: number): boolean
+  /**
+   * All that a stop or a drain asked for with the token `request` and not finished yet waits for, each once by the
+   * number it is owed under, lowest first. It costs by how much that is, whatever else is under way.
+   */
+  awaited(config: Config, request: number): readonly number[]
   /** What work launched with `borrows` is bound to under `name`, or `undefined` where nothing it may borrow is. */
   binding(borrows: Borrows, name: string): HoldBinding | undefined
   /** Every running state by its address, in a map with no prototype. */

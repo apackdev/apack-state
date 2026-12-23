@@ -418,7 +418,12 @@ export const abandoned: readonly Case[] = [
         acquired(b, hold)
         return [only(started, 'launch').work, hold] as const
       }
-      const covered = (request: number, ids: readonly number[]) => ids.map((id) => kernel.covers(b.config, request, id))
+      const covered = (request: number, ids: readonly number[]) => {
+        const awaited = kernel.awaited(b.config, request)
+        const known = [...ids].sort((one, other) => one - other).filter((id) => awaited.includes(id))
+        equal(awaited, known, 'each once, lowest first, and nothing else')
+        return ids.map((id) => awaited.includes(id))
+      }
       const old = begin('s', 'one')
       equal(covered(1, old), [false, false], 'nobody waits yet')
       b.step({ kind: 'stop', ref: 's', request: 1 })
@@ -440,7 +445,11 @@ export const abandoned: readonly Case[] = [
       equal(covered(2, all), [false, false, true, true, false], 'and one of the next run for that')
       equal(covered(3, all), [false, false, true, true, true], 'a drain for all of its owner, what it started included')
       equal(covered(4, all), [true, true, true, true, true], 'a stop of everything for all of it')
-      equal([covered(5, all), kernel.covers(b.config, 4, 999)], [all.map(() => false), false], 'and nobody else')
+      equal(
+        covered(5, all),
+        all.map(() => false),
+        'and nobody else',
+      )
       b.settle(old[0])
       equal(covered(1, all), [false, true, false, false, false], 'what has settled is waited for no more')
       b.step({ kind: 'released', hold: old[1], outcome: OK })
@@ -449,6 +458,25 @@ export const abandoned: readonly Case[] = [
         [all.map(() => false), undefined],
         'nor what was released',
       )
+
+      // Whoever asks may use one token twice, and is told what either waits for
+      const c = bench(kernel)
+      const idle = define({ run: { work: nothing } })
+      const works = ['s', 't', 'u'].map(
+        (ref) => only(c.step({ kind: 'start', ref, state: idle, owner: 'one' }), 'launch').work,
+      )
+      c.settle(works[2]!)
+      equal(kernel.awaited(c.config, 7), [], 'nothing is asked')
+      c.step({ kind: 'stop', ref: 't', request: 7 })
+      c.step({ kind: 'stop', ref: 's', request: 7 })
+      equal(kernel.awaited(c.config, 7), [works[0], works[1]], 'both')
+      c.settle(works[0]!)
+      equal(kernel.awaited(c.config, 7), [works[1]], 'and the other once one is over')
+      c.settle(works[1]!)
+      equal(kernel.awaited(c.config, 7), [], 'and nothing then')
+      // Its owner is owed nothing though one of its states runs still, so a drain of it is over at once
+      equal(of(c.step({ kind: 'drain', owner: 'one', request: 8 }), 'drained').length, 1, 'it is over')
+      equal(kernel.awaited(c.config, 8), [], 'with nothing to wait for')
     },
   },
 ]

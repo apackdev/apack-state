@@ -4428,10 +4428,13 @@ export const reference: Kernel = {
   run: (config, ref) => open(config).running[ref]?.run,
   stateOf,
   owed,
-  covers: (config, request, id) => {
+  awaited: (config, request) => {
     const { stopping, work, holds } = open(config)
-    const debt = work.find((one) => one.id === id) ?? holds.find((one) => one.id === id && one.phase.kind !== 'empty')
-    return debt !== undefined && stopping.some((one) => one.request?.request === request && covers(one, debt))
+    const waiting = stopping.filter((one) => one.request?.request === request)
+    return [...work, ...holds]
+      .filter((debt) => waiting.some((one) => covers(one, debt)))
+      .map(({ id }) => id)
+      .sort((a, b) => a - b)
   },
   binding: (borrows, name) => {
     const bound = (borrows as unknown as readonly Bound[]).find((one) => one.name === name)

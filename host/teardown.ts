@@ -73,8 +73,6 @@ export interface Deadlines<T extends Timed> {
   readonly over: (one: T) => void
   /** Whether its time has come, though its timer may be late. */
   readonly passed: (one: T) => boolean
-  /** All that have longer than until `at`. */
-  readonly after: (at: number) => T[]
 }
 
 export const deadlines = <T extends Timed>(
@@ -139,6 +137,5 @@ export const deadlines = <T extends Timed>(
       delete one.until
     },
     passed: (one) => one.past === true || (one.until !== undefined && elapsed() >= one.until.at),
-    after: (at) => [...dues.values()].filter((due) => due.at > at).flatMap((due) => [...due.on]),
   }
 }

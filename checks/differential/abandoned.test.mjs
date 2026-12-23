@@ -67,9 +67,10 @@ test('both kernels agree on what is given up on, and each wait lists what it wai
     const step = (input) => {
       const replay = `SEED=${seed}, ${JSON.stringify(input)}`
       const covering = [...waits.keys()].filter((request) => {
-        const by = pair.map((b) => b.kernel.covers(b.config, request, input.id ?? input.hold ?? -1))
-        equal(by[0], by[1], `${replay}: who waits`)
-        return by[0]
+        const [one, other] = pair.map((b) => b.kernel.awaited(b.config, request))
+        equal(one, other, `${replay}: what is waited for`)
+        for (const id of one) ok(core.owed(pair[0].config, id)?.ending, `${replay}: ${id} was told to end`)
+        return one.includes(input.id ?? input.hold)
       })
       // What work may borrow is each kernel's own to read
       const [outputs, others] = pair.map((b) => b.step(input).map((output) => ({ ...output, borrows: undefined })))

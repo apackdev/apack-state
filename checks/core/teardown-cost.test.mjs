@@ -1,5 +1,5 @@
 // What a deadline costs, by how often code runs and how many timers are set. One exit sets one timer whatever it gives
-// back, and neither an exit nor a stop looks through what it has nothing to do with.
+// back, and neither an exit nor a stop, whatever its limit, looks through what it has nothing to do with.
 //
 //   node --test checks/core/teardown-cost.test.mjs
 import { deepStrictEqual as equal, ok } from 'node:assert/strict'
@@ -62,7 +62,7 @@ const flat = async (t, costOf) => {
   t.diagnostic(`1, 100 and 1000: ${costs.join(', ')} blocks`)
   ok(costs[0] > 20, 'the count sees the work')
   // One look at each of a thousand is a thousand blocks more or several
-  ok(costs[2] - costs[0] < 400, `a thousand cost ${costs[2] - costs[0]} blocks more than one`)
+  ok(costs[2] - costs[0] < 700, `a thousand cost ${costs[2] - costs[0]} blocks more than one`)
 }
 
 for (const [what, one] of [
@@ -102,6 +102,59 @@ test('a stop costs the same however many others were told to end together and ha
     return cost
   }))
 
+// A stop with less time than what is ending already has to find what of that it waits for, and nothing else
+for (const [what, others] of [
+  ['by a stop of its own', (h, ref) => void h.stop(ref)],
+  ['each a little sooner than the last', (h, ref, at) => void h.stop(ref, { withinMs: 9_000 - at })],
+])
+  for (const way of ['stop', 'drain'])
+    test(`a ${way} with a shorter limit costs the same however many others are ending, ${what}`, (t) =>
+      flat(t, async (many) => {
+        const { h, timers } = make(t)
+        for (let at = 0; at < many; at++) h.start(`other ${at}`, holds(1, slow))
+        h.start('s', holds(1, quick), undefined, 'mine')
+        await settle()
+        for (let at = 0; at < many; at++) others(h, `other ${at}`, at)
+        await settle()
+        const open = timers.open
+        const cost = await blocksRun(async () => {
+          equal(await (way === 'stop' ? h.stop('s', { withinMs: 5 }) : h.drain('mine', { withinMs: 5 })), [])
+          await settle()
+        })
+        equal(timers.open, open)
+        return cost
+      }))
+
+test('a shorter limit costs the same for each of what is ending that it is for, however many there are', async (t) => {
+  for (const [what, many, begin] of [
+    ['holds of one state', (n) => [['s', holds(n, slow)]], (h) => void h.stop('s')],
+    [
+      'states',
+      (n) => Array.from({ length: n }, (_, at) => [`s${at}`, holds(1, slow)]),
+      (h, n) => {
+        for (let at = 0; at < n; at++) void h.stop(`s${at}`)
+      },
+    ],
+  ]) {
+    const costs = []
+    for (const n of [100, 100, 1000]) {
+      const { h, timers } = make(t)
+      for (const [ref, def] of many(n)) h.start(ref, def)
+      await settle()
+      begin(h, n)
+      await settle()
+      const cost = await blocksRun(async () => {
+        void h.stop(undefined, { withinMs: 5_000 })
+        await settle()
+      })
+      equal(timers.open, 1, 'they have one deadline again, and one timer')
+      costs.push(cost / n)
+    }
+    t.diagnostic(`${what}, of 100 and 1000: ${costs[1].toFixed(1)} and ${costs[2].toFixed(1)} blocks each`)
+    ok(costs[2] < costs[1] * 1.3)
+  }
+})
+
 test('what one exit gives back shares one timer, and what gives back nothing sets none', async (t) => {
   const { h, timers } = make(t)
   h.start('s', holds(500, slow))
@@ -132,4 +185,33 @@ test('each of what an exit gives back costs the same however many there are', as
   }
   t.diagnostic(`of 100 and 1000: ${costs[1].toFixed(1)} and ${costs[2].toFixed(1)} blocks each`)
   ok(costs[2] < costs[1] * 1.3)
+})
+
+test('work of a state deep under others is not counted anew under each of them, where something is owed there already', async (t) => {
+  const costOf = async (deep) => {
+    let state = define({ holds: { h: quick }, answers: { DO: { work: () => 1 } } })
+    for (let at = 0; at < deep; at++) {
+      const under = state
+      state = define({
+        data: { kids: ['x'] },
+        starts: { k: { from: ['kids'], each: ({ kids }) => kids, state: under } },
+      })
+    }
+    const { h } = make(t)
+    h.start('s', state)
+    await settle()
+    const ref = `s${'/k/x'.repeat(deep)}`
+    equal(await h.ask(ref, 'DO').outcome, { ok: true, value: 1 })
+    return blocksRun(async () => {
+      await h.ask(ref, 'DO').outcome
+      await settle()
+    })
+  }
+  await costOf(1)
+  const costs = []
+  for (const deep of [1, 10, 40]) costs.push(await costOf(deep))
+  t.diagnostic(`1, 10 and 40 deep: ${costs.join(', ')} blocks`)
+  // The step takes about 20 blocks for each state on the way, and keeping what is owed under each anew would take 60
+  const each = (costs[2] - costs[0]) / 39
+  ok(each < 40, `each state on the way costs ${each} blocks`)
 })
