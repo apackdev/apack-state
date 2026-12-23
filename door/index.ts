@@ -1050,6 +1050,14 @@ export type Outcome<Out> =
 /** How work written to give `Out` ended. A promise is followed, so what a `done` is handed is never one. */
 type Ended<Out> = Outcome<Awaited<Out>>
 
+/**
+ * Work that says nothing of what it gives, as a function generic in its result does, beside a `done` that says it.
+ * `Ended` keeps the compiler from reading `Out` out of that `done`, so a form that takes these two is tried after the
+ * one that takes them as they are, and has it from there. It refuses a `done` that says it is handed a promise.
+ */
+type SaidWork<In, Out, P, N extends Net, B> = Work<In, NoInfer<Out>, P, N, B>
+type Said<Out> = [Out] extends [Awaited<Out>] ? unknown : never
+
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
 type Answer<Q extends AskShape> = Settled<Q['answer'] | Read<Q['answer']>>
 
@@ -1094,7 +1102,8 @@ export type WorkGiven<P, N extends Net = never, B = None> = {
          * Borrows what the state this is the work of, or one above it, holds under `name`, where its shape names it.
          * The handle is the one selected as this work's input was, waited for where it is not ready. It is the
          * callback's until what that returns has settled, which is what this gives: let nothing use it later. A
-         * borrow that cannot be made rejects with a `code` and calls nothing.
+         * borrow that cannot be made rejects with a `code` and calls nothing. What stands in for it says no `async`,
+         * which the compiler types as a promise of what the callback returned: it returns the promise it is given.
          */
         readonly use: <K extends keyof B & string, Out>(
           name: K,
@@ -1624,12 +1633,14 @@ interface Load<
   A,
   Done,
   Reported,
+  W = Work<In, Out, P, NetOf<R>, Lent<R, H>>,
+  Given = Ended<Out>,
 > {
   readonly args?: A & ((this: void, ...given: ArgsGiven<DataAt<R, H>, From, Many>) => Asked<In>)
-  readonly work: Work<In, Out, P, NetOf<R>, Lent<R, H>>
+  readonly work: W
   /** Each surely sets no field the load is asked from. */
   readonly done: Delivering<
-    Ended<Out>,
+    Given,
     Keyed<R, H, E, I, KeyOf<Many>>,
     Done,
     H,
@@ -1803,6 +1814,73 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         readonly args: A & ((this: void, ...given: ArgsGiven<DataAt<R, H>, From, Many>) => Asked<In>)
       } & Pace<Many>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
+  // Work generic in what it gives
+  <
+    Out = unknown,
+    P = never,
+    K extends keyof DataAt<R, H> & string = never,
+    Many extends KeysField<DataAt<R, H>> | undefined = undefined,
+    const From extends Nameable<DataAt<R, H>, K, Many> | undefined = Unwritten<K, Many>,
+    Name extends string = string,
+    Done extends Next<R, H> | void = Next<R, H> | void,
+    Reported extends Next<R, H> | void = Next<R, H> | void,
+  >(
+    load: Asking<From, Many> &
+      Load<
+        R,
+        H,
+        E,
+        I,
+        From,
+        Many,
+        undefined,
+        Out,
+        P,
+        Name,
+        undefined,
+        Done,
+        Reported,
+        SaidWork<undefined, Out, P, NetOf<R>, Lent<R, H>>,
+        Outcome<Out>
+      > & {
+        readonly args?: undefined
+      } & Pace<Many> &
+      Said<Out>,
+  ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
+  <
+    In = undefined,
+    Out = unknown,
+    P = never,
+    K extends keyof DataAt<R, H> & string = never,
+    Many extends KeysField<DataAt<R, H>> | undefined = undefined,
+    const From extends Nameable<DataAt<R, H>, K, Many> | undefined = Unwritten<K, Many>,
+    Name extends string = string,
+    A = unknown,
+    Done extends Next<R, H> | void = Next<R, H> | void,
+    Reported extends Next<R, H> | void = Next<R, H> | void,
+  >(
+    load: Asking<From, Many> &
+      Load<
+        R,
+        H,
+        E,
+        I,
+        From,
+        Many,
+        In,
+        Out,
+        P,
+        Name,
+        A,
+        Done,
+        Reported,
+        SaidWork<In, Out, P, NetOf<R>, Lent<R, H>>,
+        Outcome<Out>
+      > & {
+        readonly args: A & ((this: void, ...given: ArgsGiven<DataAt<R, H>, From, Many>) => Asked<In>)
+      } & Pace<Many> &
+      Said<Out>,
+  ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
 }
 
 /** Loads that ask, by whom they ask and what: in a net, a name of it and an ask that answers; with none, any. */
@@ -1892,12 +1970,12 @@ type Policy<Kind> = Kind extends 'single'
     ? { readonly whenPending?: 'ignore' | 'restart' | undefined; readonly concurrency?: number | undefined }
     : { readonly whenPending?: undefined; readonly concurrency?: number | undefined }
 
-type OwnCall<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind, In, Args, Out, P> = Policy<Kind> & {
-  readonly work: Work<Args, Out, P, NetOf<R>, Lent<R, H>>
+type OwnCall<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind, In, P, W, Given> = Policy<Kind> & {
+  readonly work: W
   /** A step for each update the work reports, in the order reported and before its `done`. */
   readonly progress?: (this: void, update: P, scope: CallScope<R, H, E, I, Kind, In>) => Next<R, H> | void
   /** A step once the work has settled, while the state is active. Without it, work that fails is a defect. */
-  readonly done?: (this: void, outcome: Ended<Out>, scope: CallScope<R, H, E, I, Kind, In>) => Next<R, H> | void
+  readonly done?: (this: void, outcome: Given, scope: CallScope<R, H, E, I, Kind, In>) => Next<R, H> | void
 }
 
 /**
@@ -2020,11 +2098,26 @@ export interface Called<Kind extends string, In> extends Built<`call ${Kind}`> {
 type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind extends string> = {
   // What its work is handed is what `args` makes, inferred from `args` and from what the work says it takes alike
   <In = Nothing, Args = unknown, Out = unknown, P = never>(
-    call: OwnCall<R, H, E, I, Kind, In, Args, Out, P> & { readonly args: CallArgs<R, H, Kind, In, Args> },
+    call: OwnCall<R, H, E, I, Kind, In, P, Work<Args, Out, P, NetOf<R>, Lent<R, H>>, Ended<Out>> & {
+      readonly args: CallArgs<R, H, Kind, In, Args>
+    },
   ): Called<Kind, In>
   // Or without one what it was called with
   <In = Nothing, Out = unknown, P = never>(
-    call: OwnCall<R, H, E, I, Kind, In, CallHanded<In>, Out, P> & { readonly args?: undefined },
+    call: OwnCall<R, H, E, I, Kind, In, P, Work<CallHanded<In>, Out, P, NetOf<R>, Lent<R, H>>, Ended<Out>> & {
+      readonly args?: undefined
+    },
+  ): Called<Kind, In>
+  // Work generic in what it gives, with and without `args`
+  <In = Nothing, Args = unknown, Out = unknown, P = never>(
+    call: OwnCall<R, H, E, I, Kind, In, P, SaidWork<Args, Out, P, NetOf<R>, Lent<R, H>>, Outcome<Out>> & {
+      readonly args: CallArgs<R, H, Kind, In, Args>
+    } & Said<Out>,
+  ): Called<Kind, In>
+  <In = Nothing, Out = unknown, P = never>(
+    call: OwnCall<R, H, E, I, Kind, In, P, SaidWork<CallHanded<In>, Out, P, NetOf<R>, Lent<R, H>>, Outcome<Out>> & {
+      readonly args?: undefined
+    } & Said<Out>,
   ): Called<Kind, In>
   // An ask of whom a function of what the call is made from gives, held to every target it may give
   <T, Q extends AskedOfAll<NetOf<R>, Targets<T>>, In = Nothing>(

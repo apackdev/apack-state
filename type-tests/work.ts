@@ -343,3 +343,46 @@ export const nested = ids({
 export const gave = <T>(value: T): Outcome<T> => ({ ok: true, value })
 export const mapped = <T, U>(outcome: Outcome<T>, by: (value: T) => U): Outcome<U> =>
   outcome.ok ? { ok: true, value: by(outcome.value) } : outcome
+
+// Work generic in what it gives says nothing of it, and a `done` that says it is held to it as work that does is
+declare const fetched: <T>() => Promise<T>
+declare const kept: <T>() => T
+declare const fetchedFor: <T>(input: unknown) => Promise<T>
+type User = { id: string }
+const users = (outcome: Outcome<User>) => (outcome.ok ? { data: { n: outcome.value.id.length } } : undefined)
+export const said = reading({
+  data: { n: 0, ids: [] },
+  loads: (load) => ({
+    fetched: load({ work: fetched, done: users }),
+    kept: load({ work: kept, done: users }),
+    given: load({ from: ['ids'], args: ({ ids }) => ids.length, work: fetchedFor, done: users }),
+    each: load({ each: 'ids', work: fetchedFor, done: users }),
+  }),
+  calls: ({ single, each, many }) => ({
+    one: single({ work: fetched, done: users }),
+    keyed: each({ work: kept, done: users }),
+    many: many({ args: () => 1, work: fetchedFor, done: users }),
+  }),
+})
+declare const promised: (outcome: Outcome<Promise<number>>) => void
+declare const text: (outcome: Outcome<string>) => void
+// holds: work.result-is-awaited
+export const saidWrong = reading({
+  data: { n: 0, ids: [] },
+  loads: (load) => ({
+    // @ts-expect-error a `done` is handed no promise, whatever it says
+    generic: load({ work: fetched, done: promised }),
+    // @ts-expect-error nor where its work says what it gives
+    plain: load({ work: async () => 1, done: promised }),
+    // @ts-expect-error nor is it handed text by work that gives a number
+    other: load({ work: async () => 1, done: text }),
+  }),
+  calls: ({ single, each, many }) => ({
+    // @ts-expect-error a `done` is handed no promise, whatever it says
+    one: single({ work: fetched, done: promised }),
+    // @ts-expect-error nor where its work says what it gives
+    keyed: each({ args: () => 1, work: async () => 1, done: promised }),
+    // @ts-expect-error nor is it handed text by work that gives a number
+    many: many({ work: async () => 1, done: text }),
+  }),
+})
