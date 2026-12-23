@@ -107,6 +107,7 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 | `held.borrow-target` | Give each launch of a poll a new binding | `a poll borrows what its input was selected with…` |
 | `held.borrow-target` | Treat a selection made only within a step as the one that recurred | `what was selected only within a step is lent to nobody…` |
 | `held.borrow-target` | Keep what a handler changed though it was taken back | `a handler that is taken back leaves no binding…` |
+| `held.borrow-target`, `reconcile.args-that-throw` | Read the message again for the reason a hold failed | `args that throws what says another thing each time it is read has one reason…` |
 | `held.borrow-target` | Grant what was woken without looking whether its work is over | `a borrow that was woken looks again…` |
 | `held.borrow-lifetime` | Leave a borrow registered once it is over | `work that borrows never waits for another…` |
 | `held.borrow-lifetime` | Abort only the acquire's signal at close | `closing refuses what waits…` |
@@ -128,6 +129,9 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   promise read that `then` on the handler's stack, and the event it raised was committed. What work returns had always
   been followed outside any handler, and what a callback returns now is by the same code. A thenable that settles with
   itself was followed for ever, and is now refused as a cycle.
+- Throw from `args` an error whose message is another each time it is read. The defect and the reason a borrow was
+  refused each read it, so the two differed, for a write and a run too. It is read once, and both say that. The error is
+  handed on as it was thrown.
 - Ask for one hold 2,000 times at once. Every grant looked at all that still waited, which was 2,001,000 looks.
 - Select again while a hold's acquire fails, then leave. The host recorded the failure under the generation's number,
   though the kernel says it under the slot's, and kept that record for good. The same was left behind by a `failed`

@@ -699,7 +699,7 @@ export const CLAIMS = [
   },
   {
     id: 'reconcile.args-that-throw',
-    says: 'Where the `args` of a declaration throws, one defect is reported, what that declaration had live goes on as it was, and `args` is not called again for the same values.',
+    says: 'Where the `args` of a declaration throws, one defect is reported with what it threw, whose message is read once, what that declaration had live goes on as it was, and `args` is not called again for the same values.',
     from: `${GUARANTEES}, Atomicity and delivery`,
     needs: BEHAVIOUR,
   },
@@ -809,7 +809,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.borrow-target',
-    says: 'Work can borrow only the selection its input was chosen with: by `prepare`, before its change; at dispatch, for an answer without one and for a call whose author wrote `args`; at issue, for a call without; and as they are selected, for a write, a run and a load, whose polls keep it while their input does. Taking it runs no selector. It is never moved to another selection. A borrow waits for that revision alone, is granted only once a published step made it ready, and rejects as `HOLD_SUPERSEDED`, `HOLD_FAILED` with the phase and cause, or `HOLD_LEFT` where it cannot be. An intermediate selection of one step, and one whose arguments recur after another was selected, are superseded.',
+    says: 'Work can borrow only the selection its input was chosen with: by `prepare`, before its change; at dispatch, for an answer without one and for a call whose author wrote `args`; at issue, for a call without; and as they are selected, for a write, a run and a load, whose polls keep it while their input does. Taking it runs no selector. It is never moved to another selection. A borrow waits for that revision alone, is granted only once a published step made it ready, and rejects as `HOLD_SUPERSEDED`, `HOLD_FAILED` with the phase and cause, which for arguments that threw is what their defect says, or `HOLD_LEFT` where it cannot be. An intermediate selection of one step, and one whose arguments recur after another was selected, are superseded.',
     from: 'docs/held-finished.md, Binding the request and Grant or wait',
     needs: { ...PROTOCOL, real: 5 },
   },
