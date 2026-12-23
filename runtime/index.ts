@@ -283,7 +283,8 @@ export interface System<N extends Net = never> {
     ): Handle<S, E, A>
   }
   /**
-   * Stops one state an input started, or all of them. It settles, with what was given up, once all is given back. A
+   * Stops one state an input started, or all of them. It settles, with what was given up, once all is given back, what
+   * an earlier stop left under way included: all of it, or what ran at that address where nothing runs there now. A
    * state another started is not taken: it is its starter's to stop.
    */
   readonly stop: (

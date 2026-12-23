@@ -1096,8 +1096,10 @@ export type Input = {
         readonly owner?: string
       }
     /**
-     * Stops one state that an input started, with everything it started, or all of them. `request` is a token of
-     * whoever asks, which the `stopped` that finishes it says again: stops can finish out of order.
+     * Stops one state that an input started, with everything it started, or all of them. What was stopped before and is
+     * still owed something is waited for as well: all of it by a stop of everything, and what ran at `ref` by a stop of
+     * an address where nothing runs now. `request` is a token of whoever asks, which the `stopped` that finishes it
+     * says again: stops can finish out of order.
      */
     | { readonly kind: 'stop'; readonly ref?: string; readonly request?: number }
     /**

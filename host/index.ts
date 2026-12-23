@@ -272,7 +272,10 @@ export interface Host {
    * is told of what that step changed, whether the kernel started it there: a start it refuses changes nothing there.
    */
   readonly start: (ref: string, state: Def, given?: Data, owner?: string, taken?: (started: boolean) => void) => void
-  /** Stops one state an input started, or all of them. It settles, with what was given up, once all is given back. */
+  /**
+   * Stops one state an input started, or all of them. It settles, with what was given up, once all is given back, what
+   * an earlier stop left under way included: all of it, or what ran at `ref` where nothing runs there now.
+   */
   readonly stop: (ref?: string) => Promise<readonly string[]>
   /** Stops every state of an owner. It settles, with what was given up, once all they had is given back. */
   readonly drain: (owner: string) => Promise<readonly string[]>

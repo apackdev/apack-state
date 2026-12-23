@@ -409,6 +409,8 @@ interface Cfg {
   readonly waiting: readonly Waiting[]
   readonly kept: readonly Kept[]
   readonly stopping: readonly Stopping[]
+  /** The runs that were stopped, each with where it ran, for as long as anything of theirs is still owed. */
+  readonly departing: readonly { readonly ref: string; readonly run: number }[]
   readonly decls: readonly Decl[]
   /** Reloads a halted step was asked for and did not get to. The next step does them. */
   readonly reloads: readonly Reload[]
@@ -2520,14 +2522,24 @@ const drain = (w: Working): void => {
 
 // ---- What was launched comes back ----
 
-/** Says a stop or a drain has finished, once nothing it dropped is still owed. */
+/** Whether any work or anything held of a run, or of what it started, is still owed. */
+const owes = (w: Working, run: number): boolean =>
+  w.cfg.work.some((work) => work.line.includes(run)) || w.cfg.holds.some((hold) => hold.line.includes(run))
+
+/** Says a stop or a drain has finished, once nothing it waits for is still owed. */
 const joined = (w: Working): void => {
+  const departing = w.cfg.departing.filter(({ run }) => owes(w, run))
+  if (departing.length < w.cfg.departing.length) w.cfg = { ...w.cfg, departing }
   for (const stopping of w.cfg.stopping) {
     const { owner } = stopping
-    // A drain waits for everything of its owner's, a stop for what ran under the states it stopped
-    const under = (owed: { readonly line: readonly number[]; readonly owner: string | undefined }): boolean =>
-      owner === undefined ? stopping.runs.some((run) => owed.line.includes(run)) : owed.owner === owner
-    if (w.cfg.work.some(under) || w.cfg.holds.some(under)) continue
+    // A drain waits for everything of its owner's, a stop for what ran under the runs it covers
+    const theirs = (owed: { readonly owner: string | undefined }): boolean => owed.owner === owner
+    if (
+      owner === undefined
+        ? stopping.runs.some((run) => owes(w, run))
+        : w.cfg.work.some(theirs) || w.cfg.holds.some(theirs)
+    )
+      continue
     if (stopping.child) w.out.push({ kind: 'ended', ref: must(stopping.ref), gaveUp: stopping.gaveUp })
     else if (owner === undefined)
       w.out.push({ kind: 'stopped', ref: stopping.ref, gaveUp: stopping.gaveUp, ...stopping.request })
@@ -3202,6 +3214,7 @@ const start = (w: Working, ref: string, state: Def, give: Fields, by: Starter, g
 function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {}): Teardown {
   yield leave(w, r.ref, [...r.entered].reverse().concat(r.run), true, gaveUp, order)
   setRunning(w, undefined, r.ref)
+  w.cfg = { ...w.cfg, departing: [...w.cfg.departing, { ref: r.ref, run: r.run }] }
   w.handled.push({ ref: r.ref, kind: 'stop', name: 'stop', outcome: 'ok' })
   w.changes.push({ ref: r.ref, fields: [], moved: true })
 }
@@ -3237,14 +3250,16 @@ const stop = (w: Working, ref: string | undefined, request: { readonly request?:
     return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
   }
   const stopped = ref === undefined ? tops(w) : named === undefined ? [] : [named]
+  // What was stopped before this and is still owed something is waited for too: by a stop of everything, and by a stop
+  // of an address where nothing runs now. One that does run there is all that a stop of its address is for.
+  const departing = w.cfg.departing.filter((one) => ref === undefined || (named === undefined && one.ref === ref))
   // A stop of nothing has finished, and leaves the configuration the one it was given
-  if (stopped.length === 0) return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
+  if (stopped.length === 0 && departing.length === 0)
+    return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
   const gaveUp: string[] = []
   for (const r of stopped) takeDown(stopState(w, r, gaveUp))
-  w.cfg = {
-    ...w.cfg,
-    stopping: [...w.cfg.stopping, { ref, owner: undefined, runs: stopped.map((r) => r.run), gaveUp, request }],
-  }
+  const runs = [...departing, ...stopped].map((one) => one.run)
+  w.cfg = { ...w.cfg, stopping: [...w.cfg.stopping, { ref, owner: undefined, runs, gaveUp, request }] }
   joined(w)
 }
 
@@ -3895,6 +3910,7 @@ const create = (setup: Setup = {}): Config =>
     waiting: [],
     kept: [],
     stopping: [],
+    departing: [],
     decls: [],
     reloads: [],
   })

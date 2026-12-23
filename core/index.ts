@@ -481,8 +481,11 @@ interface Cfg {
    * state it started under which something is owed. A run that is owed nothing is not here.
    */
   readonly under: PMap<number>
-  /** The stop each stopped run is waited for by, while something is owed under it. */
-  readonly waits: PMap<number>
+  /** The stops that wait for each stopped run, while something is owed under it. */
+  readonly waits: PMap<PMap<true>>
+  /** Where each stopped run ran, while something is owed under it, and those runs by where they ran. */
+  readonly departing: PMap<string>
+  readonly departed: PMap<PMap<true>>
   /** The stops and drains that have not finished, by the place each was given in order. */
   readonly stopping: PMap<Stopping>
   /** What belongs to each owner, by its name. */
@@ -803,7 +806,7 @@ const owe = (w: Working, line: readonly number[], owner: string | undefined): vo
 
 /**
  * Crosses one piece of work or one hold off what is owed. A run owed nothing more is crossed off the run that
- * started it in turn, and where a stop waited for it, and it was the last that stop waited for, the stop has
+ * started it in turn, and each stop that waited for it, and for nothing else that is still owed, has
  * finished. So has every drain of an owner that is owed nothing more. What has finished is said by `join`.
  */
 const crossOff = (w: Working, line: readonly number[], owner: string | undefined): void => {
@@ -815,12 +818,19 @@ const crossOff = (w: Working, line: readonly number[], owner: string | undefined
       break
     }
     w.s.under = drop(w.s.under, run)
-    const stop = get(w.s.waits, run)
-    if (stop === undefined) continue
+    const ref = get(w.s.departing, run)
+    if (ref === undefined) continue
+    w.s.departing = drop(w.s.departing, run)
+    const others = drop(must(get(w.s.departed, ref)), run)
+    w.s.departed = others.size === 0 ? drop(w.s.departed, ref) : put(w.s.departed, ref, others)
+    const stops = get(w.s.waits, run)
+    if (stops === undefined) continue
     w.s.waits = drop(w.s.waits, run)
-    const stopping = must(get(w.s.stopping, stop))
-    w.s.stopping = put(w.s.stopping, stop, { ...stopping, runs: stopping.runs - 1 })
-    if (stopping.runs === 1) w.finished.push(stop)
+    for (const stop of ascending(stops)) {
+      const stopping = must(get(w.s.stopping, stop))
+      w.s.stopping = put(w.s.stopping, stop, { ...stopping, runs: stopping.runs - 1 })
+      if (stopping.runs === 1) w.finished.push(stop)
+    }
   }
   if (owner === undefined) return
   const theirs = must(get(w.s.owners, owner))
@@ -845,11 +855,11 @@ const stoppedOf = (ref: string | undefined, gaveUp: readonly string[], request: 
 })
 
 /**
- * Says each stop and each drain that has finished. They are in the order they were begun, which is the order they
- * are said in: a state's stop began before the stop of the state that started it, a drain began after every stop
- * under its owner, and what a step begins itself comes after what its input crossed off.
+ * Says each stop and each drain that has finished, in the order they were begun. They are not crossed off in it: a
+ * stop can join what an earlier drain waits for.
  */
 const join = (w: Working): void => {
+  if (w.finished.length > 1) w.finished.sort((a, b) => a - b)
   for (const id of w.finished) {
     const { ref, owner, gaveUp, child, request } = must(get(w.s.stopping, id))
     w.s.stopping = drop(w.s.stopping, id)
@@ -3498,6 +3508,10 @@ function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {
   for (let depth = r.levels.length - 1; depth >= 0; depth--) yield leave(w, r.ref, depth, true, gaveUp, order)
   endKept(w, r.ref, current(w, r.ref).kept, 'the state it was kept under was left')
   w.s.running = drop(w.s.running, r.ref)
+  if (get(w.s.under, r.run) !== undefined) {
+    w.s.departing = put(w.s.departing, r.run, r.ref)
+    w.s.departed = put(w.s.departed, r.ref, put(get(w.s.departed, r.ref) ?? empty<true>(), r.run, true))
+  }
   if (r.starter === undefined) {
     for (const above of over(r.ref)) {
       const rest = drop(must(get(w.s.above, above)), r.run)
@@ -3517,22 +3531,22 @@ function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {
 }
 
 /**
- * A stop of the runs just stopped has begun: it waits for each that is owed something, and has finished where
- * none is. It is said when the step next says what has finished.
+ * A stop that covers `covered`, each stopped just now or before, has begun: it waits for each that is owed
+ * something, and has finished where none is. It is said when the step next says what has finished.
  */
 const stopping = (
   w: Working,
   ref: string | undefined,
-  stopped: readonly Running[],
+  covered: readonly number[],
   gaveUp: string[],
   child: boolean,
   request?: number,
 ): void => {
   const id = ++w.s.order
   let runs = 0
-  for (const r of stopped) {
-    if (get(w.s.under, r.run) === undefined) continue
-    w.s.waits = put(w.s.waits, r.run, id)
+  for (const run of covered) {
+    if (get(w.s.under, run) === undefined) continue
+    w.s.waits = put(w.s.waits, run, put(get(w.s.waits, run) ?? empty<true>(), id, true))
     runs++
   }
   w.s.stopping = put(w.s.stopping, id, { ref, owner: undefined, gaveUp, request, runs, child })
@@ -3543,7 +3557,7 @@ const stopping = (
 function* stopAlone(w: Working, r: Running, order: Leaving = {}): Teardown {
   const gaveUp: string[] = []
   yield stopState(w, r, gaveUp, order)
-  stopping(w, r.ref, [r], gaveUp, true)
+  stopping(w, r.ref, [r.run], gaveUp, true)
 }
 
 const stop = (w: Working, ref: string | undefined, request: number | undefined): void => {
@@ -3563,11 +3577,16 @@ const stop = (w: Working, ref: string | undefined, request: number | undefined):
     })
     stopped.sort((a, b) => b.run - a.run)
   } else if (named !== undefined) stopped.push(named)
+  // What was stopped before this and is still owed something is waited for too: by a stop of everything, and by a stop
+  // of an address where nothing runs now. One that does run there is all that a stop of its address is for.
+  const departing = ref === undefined ? w.s.departing : named === undefined ? get(w.s.departed, ref) : undefined
+  const covered = departing === undefined ? [] : ascending(departing)
   // A stop of nothing has finished, and leaves the configuration the one it was given
-  if (stopped.length === 0) return void w.out.push(stoppedOf(ref, [], request))
+  if (stopped.length === 0 && covered.length === 0) return void w.out.push(stoppedOf(ref, [], request))
   const gaveUp: string[] = []
   for (const r of stopped) takeDown(stopState(w, r, gaveUp))
-  stopping(w, ref, stopped, gaveUp, false, request)
+  for (const r of stopped) covered.push(r.run)
+  stopping(w, ref, covered, gaveUp, false, request)
   join(w)
 }
 
@@ -4174,6 +4193,8 @@ const KEYS = Object.freeze([
   'askedBy',
   'under',
   'waits',
+  'departing',
+  'departed',
   'stopping',
   'owners',
   'above',
@@ -4405,7 +4426,9 @@ const create = (setup: Setup = {}): Config =>
       askers: empty<Asker>(),
       askedBy: empty<Asker>(),
       under: empty<number>(),
-      waits: empty<number>(),
+      waits: empty<PMap<true>>(),
+      departing: empty<string>(),
+      departed: empty<PMap<true>>(),
       stopping: empty<Stopping>(),
       owners: empty<Owner>(),
       above: empty<PMap<string>>(),

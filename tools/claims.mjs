@@ -1074,8 +1074,8 @@ export const CLAIMS = [
   },
   {
     id: 'host.stop-settles-its-own',
-    says: 'The promise a stop gives settles when that stop has finished, with what that stop gave up. A stop can carry a number as its token, and the kernel says it again when that stop has finished, so a stop with nothing left to stop, asked for while an earlier one of the same state or of everything still waits, settles alone. A drain does the same with its own. A stop or a drain given as an input settles nobody’s promise, whatever token it gives, and leaves the time bound of a stop somebody waits for as it is. A stop of everything and a stop of one state are told apart whatever the state’s address is, the empty one included.',
-    from: 'review of master at 1a3ca389; review of pull request 298',
+    says: 'The promise a stop gives settles when that stop has finished, with what that stop gave up. A stop can carry a number as its token, and the kernel says it again when that stop has finished, so each settles as itself, with what it gave up alone. A stop asked for while cleanup of an earlier one is still under way waits for that too: a stop of everything for all that is owed as it is taken, whoever let it go, and a stop of an address where nothing runs now for what is still departing there. A stop of what does run at its address waits for that run and no earlier one. A stop with nothing owed settles at once. A drain settles as itself with its own token. A stop or a drain given as an input settles nobody’s promise, whatever token it gives, and leaves the time bound of a stop somebody waits for as it is. A stop of everything and a stop of one state are told apart whatever the state’s address is, the empty one included.',
+    from: 'review of master at 1a3ca389; review of pull request 298; docs/held-finished.md, One budget',
     needs: BEHAVIOUR,
   },
   {
