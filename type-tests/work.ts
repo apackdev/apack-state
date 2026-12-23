@@ -366,6 +366,10 @@ export const said = reading({
   }),
 })
 // What it says may be wider than what the work gives, may be a record, and may have no field that has to be there
+declare const list: <T>() => T[]
+declare const setting: <T extends string>() => T
+declare const settingFor: <T extends string>(input: unknown) => T
+declare const row: <T extends User>() => T
 declare const mixed: () => number | Promise<string>
 declare const mixedNone: () => number | null | Promise<string>
 declare const mixedNothing: () => void | Promise<string>
@@ -390,6 +394,9 @@ export const wider = reading({
     either: load({ work: mixed, done: (outcome: Outcome<number | string>) => void outcome }),
     none: load({ work: mixedNone, done: (outcome: Outcome<number | null | string>) => void outcome }),
     nothing: load({ work: mixedNothing, done: (outcome: Outcome<void | string>) => void outcome }),
+    any: load({ work: list, done: anything }),
+    anyText: load({ work: setting, done: anything }),
+    unfollowed: load({ work: fetched, done: (outcome: Outcome<{ then?: undefined; n: number }>) => void outcome }),
     record: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: records }),
     optional: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: named }),
   }),
@@ -435,6 +442,12 @@ export const saidWrong = reading({
     unlike: load({ work: async () => ({ data: 1 }), done: named }),
     // @ts-expect-error whether that is an object or not
     unlikeText: load({ work: async () => 'x', done: named }),
+    // @ts-expect-error nor be said an object where all it gives is text, of whatever kind
+    limited: load({ work: setting, done: users }),
+    // @ts-expect-error with `args` too
+    limitedGiven: load({ from: ['ids'], args: ({ ids }) => ids, work: settingFor, done: users }),
+    // @ts-expect-error nor a list where it gives a row
+    limitedRow: load({ work: row, done: (outcome: Outcome<User[]>) => void outcome }),
     // @ts-expect-error nor may it say what may be a promise of anything
     maybe: load({ work: kept, done: (outcome: Outcome<string | Promise<any>>) => void outcome }),
     // @ts-expect-error nor what else can be followed
@@ -469,6 +482,8 @@ export const saidWrong = reading({
     more: single({ work: cancellable, done: cancelled }),
     // @ts-expect-error with `args` too
     moreGiven: single({ args: () => 1, work: cancellable, done: cancelled }),
+    // @ts-expect-error nor be said an object where all it gives is text, of whatever kind
+    limited: single({ work: setting, done: users }),
     // @ts-expect-error nor one that work which may give anything is said to
     genericMore: single({ work: kept, done: cancelled }),
     // @ts-expect-error with `args` too

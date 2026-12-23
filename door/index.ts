@@ -1060,18 +1060,28 @@ type Ended<Out> = Outcome<Awaited<Out>>
  */
 type Said<Out> = [Followed<Out>] extends [false] ? unknown : never
 type Followed<Out> = Out extends unknown
-  ? Required<Out> extends { then: (...given: never) => unknown }
-    ? true
+  ? Required<Out> extends { then: infer Then }
+    ? Then extends (...given: never) => unknown
+      ? true
+      : false
     : false
   : never
-/** Its word is not inferred from the work. Where the `done` says nothing, neither does this. */
+/**
+ * Its word is not inferred from the work, by an index the compiler puts off: under `NoInfer` it takes work limited to
+ * text for any object. Where the `done` says nothing, neither does this.
+ */
 type Promising<In, Out, P, N extends Net, B> = (
   this: void,
   input: In,
   scope: WorkGiven<P, N, B>,
-) => Promised<NoInfer<Out>>
-type Promised<Out> = unknown extends Out ? unknown : (Out & Unfollowed) | PromiseLike<Out>
-type Unfollowed = { readonly then?: never } | void | null
+) => Promised<[Out][Out extends unknown ? 0 : never]>
+type Promised<Out> = unknown extends Out ? unknown : Unfollowed<Out> | PromiseLike<Out>
+/** An `Out` with no `then`. What is said to be `{}` is anything but nothing, and is written out, as it has no field. */
+type Unfollowed<Out> = Out extends unknown
+  ? [string | number] extends [Out]
+    ? string | number | bigint | boolean | symbol | (object & { readonly then?: never })
+    : Out & ({ readonly then?: never } | void | null)
+  : never
 
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
 type Answer<Q extends AskShape> = Settled<Q['answer'] | Read<Q['answer']>>
