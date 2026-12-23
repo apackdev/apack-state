@@ -3187,10 +3187,12 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
   }
   if (next.phase.kind === 'empty') next = { ...next, retirement: undefined }
   else if (next.retiring && !next.retirement) next = { ...next, retirement: phase.requested.because }
+  // It has come to be, so it takes its place among those that have before anything is made of it
+  saveHold(w, next, obtained)
   if (left || (!announced(hold.declared) && (!obtained || quarantine))) {
     decideHold(w, next)
     if (left && phase.kind === 'updating' && hold.after === undefined) releaseAfter(w, hold.id)
-  } else saveHold(w, next, obtained)
+  }
   if (notify && (obtained || currentFailure)) {
     w.because = phase.requested.because
     tellHold(w, hold, phase.kind, failed)

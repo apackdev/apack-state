@@ -406,6 +406,53 @@ export const abandoned: readonly Case[] = [
     },
   },
 
+  // holds: held.abandonment-visible
+  {
+    name: 'a stop lists what was in doubt before it in the order each came to be held, after what never was',
+    run: (kernel) => {
+      const failure = { kind: 'failed', message: 'no', error: { code: 'HOLD_RELEASE_UNCONFIRMED' } } as const
+      const kinds = { private: { ...thing, private: true }, lent: thing, follows: follows('a') } as const
+      for (const [what, hold] of Object.entries(kinds))
+        for (const other of [thing, kinds.private]) {
+          const b = bench(kernel)
+          const names = ['one', 'two', 'three', 'four']
+          const holds = { one: other, two: hold, three: other, four: hold }
+          const began = of(b.start('s', define({ data: { a: 1 }, holds })), 'acquire').map((output) => output.hold)
+          const [one, two, three, four] = began as [number, number, number, number]
+          // The last of each two lands first, and is given back last
+          for (const never of [three, one])
+            b.step({ kind: 'acquired', hold: never, outcome: { ok: false, failure }, retire: true })
+          for (const held of [four, two])
+            equal(releases(b.step({ kind: 'acquired', hold: held, outcome: OK, retire: true })), [held], 'it goes back')
+          for (const held of [two, four]) b.step({ kind: 'released', hold: held, outcome: OK, unconfirmed: true })
+          const lines = [one, three, four, two].map(
+            (hold) => `s's hold ${names[began.indexOf(hold)]} (generation ${hold}), not confirmed given back`,
+          )
+          equal(over(b.step({ kind: 'stop', request: 1 })), [[1, lines]], `two that are ${what}`)
+        }
+
+      // An update that lands makes nothing anew, so it moves nothing
+      const c = bench(kernel)
+      const update = nothing
+      const holds = { a: follows('a', { update }), b: follows('b', { update }) }
+      const pair = of(c.start('s', define({ data: { a: 1, b: 1 }, holds, on: SET })), 'acquire').map(({ hold }) => hold)
+      for (const hold of pair) acquired(c, hold)
+      for (const [name, hold] of [
+        ['b', pair[1]!],
+        ['a', pair[0]!],
+      ] as const) {
+        const { operation } = only(c.event('s', set(name, 2)), 'update')
+        c.step({ kind: 'updated', hold, operation, outcome: { ok: false, failure } })
+        c.step({ kind: 'released', hold, outcome: OK })
+      }
+      equal(
+        over(c.step({ kind: 'stop', request: 1 })),
+        [[1, ['a', 'b'].map((name, at) => `s's hold ${name} (generation ${pair[at]}), not confirmed given back`)]],
+        'the first to be held is first',
+      )
+    },
+  },
+
   // holds: held.teardown-budget
   {
     name: 'a kernel says which stop and which drain waits for what is owed, and nothing once it is over',

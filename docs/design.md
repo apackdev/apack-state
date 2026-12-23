@@ -498,8 +498,10 @@ and a release with whatever it waits for. What a state wants still has none, how
   end. It is looked at once after that and never again. Anything else is given up on. A clock moved by hand past the
   deadline has no such turn, so what ends only in a later microtask is given up on by it.
 - **To give up is to stop waiting.** One defect names the state, its owner, what it is with its number, the phase and
-  why. Each stop and drain that waited for it lists it once in what it gives, beside the answers and writes it
-  dropped. The kernel is told by the input `abandoned`, and acquires nothing in place of that hold.
+  why. Each stop and drain that waited for it lists it once in what it gives, beside the answers and writes it dropped.
+  The kernel is told by the input `abandoned`, and acquires nothing in place of that hold. What was in doubt before a
+  stop is listed as it leaves each state: what never came to be held, as declared, and then the rest in the order each
+  did.
 - **What is in use is never released**, even then. What its exit gives back after it goes on, in order. It is
   released once, when the last borrow or update that has it returns, and nothing waits for that.
 - **What comes late settles nothing.** A handle is given back once. A failure is one more defect, `… was given up on,

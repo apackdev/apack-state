@@ -167,6 +167,7 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `held.teardown-budget` | Look no more at a release that is asked for past its time | `a release that a step held by the store asks for too late…` |
 | `held.teardown-budget` | Leave a timer for what has ended | `a borrower that returns before it is reported is not, and leaves no timer` |
 | `held.abandonment-visible` | Have what follows a borrow's callback reach what lends | `a borrow that gives a thenable that never ends keeps nothing…`, and with each other thing it can give |
+| `held.abandonment-visible` | List what was in doubt as it was declared, not as it came to be held | `a stop lists what was in doubt before it in the order…` |
 | `held.abandonment-visible` | Release a handle that an update may still use | `a handle that an unreadable late end may still use is given back by nobody` |
 | `held.abandonment-visible` | Keep the reason of an abort with its stack unread | `work that never ends keeps nothing of the system that gave up on it…` |
 
@@ -177,6 +178,11 @@ removed from the host and the kernels.
 
 ## Minimal failures
 
+- Hold two things, the first of them private, have the second land first and both be given back unconfirmed, and stop.
+  Core listed them in the order they came to be held and the reference in the order they were declared, as it gave the
+  private one back before it had moved it to its place. Both now list the order they came to be held. No order of up to
+  five things that can come back for two or three holds of five kinds tells the kernels apart, whether a stop, a drain
+  or a move ends it.
 - Stop a hundred times everything that a thousand earlier stops still wait for. With the shorter way for a stop that
   shortens nothing left out, each of the hundred looked at all thousand. The full check found it by the counted cost.
 - Borrow a hold for ever, with two more behind it whose release is `async () => {}`, and stop. At the deadline the
