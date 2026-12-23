@@ -1393,6 +1393,8 @@ export const host = outsideHandler((ports: Ports): Host => {
 
   /** A stop or a drain leaves no longer than `deadline` to all that it waits for. */
   const tighten = (covered: Config, request: number, deadline: Deadline): void => {
+    // Most stops give all there is no less than it has, and look at none of it
+    if (!due.longer(deadline.at)) return
     for (const id of kernel.awaited(covered, request)) {
       const one = jobs.get(id) ?? holdings.get(id)
       // It can have ended with the kernel not told yet

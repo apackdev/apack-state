@@ -764,6 +764,24 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
   })
 
   // holds: held.teardown-budget
+  test(`${name}: a stop shortens what has longer though something told to end after that has less`, async (t) => {
+    const { h, clock } = make(kernel, t)
+    const stuck = define({ holds: { a: { acquire: () => 1, release: () => new Promise(nothing) } } })
+    h.start('long', stuck)
+    h.start('short', stuck)
+    await turn()
+    const long = track(h.stop('long'))
+    void h.stop('short', { withinMs: 100 })
+    const all = track(h.stop(undefined, { withinMs: 500 }))
+    clock.advance(499)
+    await turn()
+    assert.deepEqual([long.now, all.now], ['waits', 'waits'])
+    clock.advance(1)
+    await turn()
+    assert.deepEqual([long.now.length, all.now.length], [1, 2])
+  })
+
+  // holds: held.teardown-budget
   test(`${name}: a later stop with less time has a borrower reported by then, and not once more after`, async (t) => {
     const { h, clock, defects } = make(kernel, t)
     h.start(

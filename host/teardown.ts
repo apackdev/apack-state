@@ -73,6 +73,8 @@ export interface Deadlines<T extends Timed> {
   readonly over: (one: T) => void
   /** Whether its time has come, though its timer may be late. */
   readonly passed: (one: T) => boolean
+  /** Whether anything can have longer than until `at`. Where it says not, nothing has. */
+  readonly longer: (at: number) => boolean
 }
 
 export const deadlines = <T extends Timed>(
@@ -83,6 +85,8 @@ export const deadlines = <T extends Timed>(
   come: (those: readonly T[]) => void,
 ): Deadlines<T> => {
   const dues = new Map<number, Due<T>>()
+  /** No deadline given so far was later. */
+  let latest = -Infinity
   /** What is looked at once more has a timer apart from the deadlines, as one of those can fire in the same turn. */
   let looks: Due<T> | undefined
 
@@ -134,6 +138,7 @@ export const deadlines = <T extends Timed>(
       const due: Due<T> = { at, on: new Set() }
       wait(one, due)
       dues.set(at, due)
+      latest = Math.max(latest, at)
       const left = at - elapsed()
       // A clock that ran backwards gives no more than the limit was
       begin(due, left > 0 ? Math.min(left, ms) : 0)
@@ -150,5 +155,6 @@ export const deadlines = <T extends Timed>(
       delete one.past
     },
     passed: (one) => one.past === true || (one.until !== undefined && elapsed() >= one.until.at),
+    longer: (at) => latest > at,
   }
 }

@@ -73,30 +73,32 @@ the machine is. The first three columns are the head before the series and each 
 | Ask that work answers | 540 | 542 | 550 | 586 |
 | Enter and leave, for each hold of 100 | 554.6 | 587.6 | 719.7 | 734.8 |
 | Enter and leave a state with work | 1,089 | 1,098 | 1,122 | 1,166 |
-| Stop with one hold | 417 | 439 | 449 | 649 |
-| Drain with one hold | 425 | 450 | 460 | 644 |
+| Stop with one hold | 417 | 439 | 449 | 590 |
+| Drain with one hold | 425 | 450 | 460 | 576 |
 | Close, for each hold of 100 | 16.2 | 23.2 | 26.2 | 37.3 |
 
-Of what a stop gained, 66 blocks came with the change to what was merged, and about 105 with keeping what is owed under
+Of what a stop gained, 66 blocks came with the change to what was merged, and about 45 with keeping what is owed under
 each run by its number. That is how a stop finds what it waits for, and the rest is its time.
 
-A stop looks at nothing it does not wait for, whether it has less time than what is ending already or not:
+A stop that gives no less time than all that is ending has looks at none of it. One that gives less looks at what it
+waits for and at nothing else:
 
 | Blocks for one stop | Varied | 1 | 100 | 1,000 |
 |---|---|---:|---:|---:|
-| Of a state with a hold | Other states that hold something | 839 | 816 | 875 |
-| Of a state with a hold | Other states that hold nothing | 621 | 682 | 704 |
-| Of a state with a hold | Others told to end together, still ending | 727 | 850 | 953 |
-| With 5 ms for it | Others still ending, each by a stop of its own | 834 | 1,005 | 1,228 |
+| Of a state with a hold | Other states that hold something | 786 | 756 | 819 |
+| Of a state with a hold | Other states that hold nothing | 579 | 621 | 658 |
+| Of a state with a hold | Others told to end together, still ending | 669 | 784 | 884 |
+| With 5 ms for it | Others still ending, each by a stop of its own | 835 | 1,006 | 1,228 |
 | With 5 ms for it | The same, each with a little less time than the last | 829 | 1,000 | 1,225 |
 
-What growth there is comes from the depth of the kernel's maps. Giving back each of 100 holds takes 332 blocks, and each
-of 1,000 takes 366. A stop of everything with less time takes 25 for each hold of one state that is ending already, and
+What growth there is comes from the depth of the kernel's maps. Giving back each of 100 holds takes 307 blocks, and each
+of 1,000 takes 339. A stop of everything with less time takes 25 for each hold of one state that is ending already, and
 122 to 133 for each of as many states. What one exit gives back has one timer, and what gives nothing back sets none.
 
 Microseconds, as the median and the 10th and 90th percentiles of 30 batches. Each number is the median of five runs,
 each head in a process of its own and the heads in turn. Other programs kept the machine busy, so these are weaker than
-the counts:
+the counts. These and the bench below were taken on `b1572ee6`. What came after it takes about 60 blocks off each of
+these stops and leaves the edits as they were:
 
 | Kernel | One | `1e7af99e` | `5d16c076` | `265aa956` | Here |
 |---|---|---:|---:|---:|---:|
@@ -150,17 +152,21 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `held.teardown-budget` | Begin work that a scheduler held until the system closed | `nothing begins once a system has begun to close…` |
 | `held.teardown-budget` | Give up on a release in the turn it is first called in | `a release first called as what is before it is given up on…` |
 | `held.teardown-budget` | Look at every unfinished stop to find one by its token | `a stop with a shorter limit costs the same…` |
+| `held.teardown-budget` | Have every stop look at all it waits for | `stopping everything costs a host the same…` |
+| `held.teardown-budget` | Compare a stop with the last deadline given, not the latest | `a stop shortens what has longer though…` |
 | `held.teardown-budget` | Look no more at a release that is asked for past its time | `a release that a step held by the store asks for too late…` |
 | `held.teardown-budget` | Leave a timer for what has ended | `a borrower that returns before it is reported is not, and leaves no timer` |
 | `held.abandonment-visible` | Release a handle that an update may still use | `a handle that an unreadable late end may still use is given back by nobody` |
 | `held.abandonment-visible` | Keep the reason of an abort with its stack unread | `work that never ends keeps nothing of the system that gave up on it…` |
 
-Of 98 such changes to the host, 97 fail a test. The other takes away a guard older than this row, by which a release
+Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
 cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one.
 Changes that no test could tell from what was there were removed from the host and the kernels.
 
 ## Minimal failures
 
+- Stop a hundred times everything that a thousand earlier stops still wait for. With the shorter way for a stop that
+  shortens nothing left out, each of the hundred looked at all thousand. The full check found it by the counted cost.
 - Borrow a hold for ever, with two more behind it whose release is `async () => {}`, and stop. At the deadline the
   first was given up on and the other two were called, and then given up on in the same instant though each ended a
   microtask later. One that is called with no time left has that turn, whichever way it came to be called.
