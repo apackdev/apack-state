@@ -233,7 +233,7 @@ for (const [name, start] of [
     app.select(b.directory)
     app.stage('b.ts')
     app.select(a.directory)
-    await until('the last is selected', () => app.shown().selection === 3)
+    await until('the last is selected', () => app.shown().selection === `3 of ${a.directory}`)
     assert.deepEqual(app.shown().files, {}, 'nothing marked in one selection is marked in the next')
     assert.equal(real.live.size, 1, 'the first is open for as long as git writes to it')
     assert.ok(!real.log.some(([what]) => what === 'close'))
@@ -284,9 +284,10 @@ for (const [name, start] of [
       select('a')
       await shows('A is on the screen', () => screen()?.files['a.ts'] === false)
       for (const which of more) select(which)
-      assert.equal(screen().selection, 1, 'which it still is')
+      assert.equal(screen().selection, `1 of ${repositories.a.directory}`, 'which it still is')
       click()
-      await shows('the last is on the screen', () => screen().selection === 1 + more.length && 'a.ts' in screen().files)
+      const newest = `${1 + more.length} of ${repositories[more.at(-1) ?? 'a'].directory}`
+      await shows('the last is on the screen', () => screen().selection === newest && 'a.ts' in screen().files)
       if (more.length === 0) {
         await shows('it is staged', () => real.log.some(([what]) => what === 'staged'))
         assert.deepEqual(await staged(), [['a.ts'], []])
@@ -310,8 +311,8 @@ for (const [name, start] of [
     real.git.subscribe = async (...given) => (await opening, subscribe(...given))
     const app = await running(t, start, real)
     app.select(a.directory)
-    const asked = app.ask('code', 'STAGE', { selection: 1, paths: ['a.ts'] })
-    const again = app.ask('code', 'STAGE', { selection: 9, paths: ['a.ts'] })
+    const asked = app.ask('code', 'STAGE', { selection: `1 of ${a.directory}`, paths: ['a.ts'] })
+    const again = app.ask('code', 'STAGE', { selection: `9 of ${a.directory}`, paths: ['a.ts'] })
     assert.equal((await again).failure.kind, 'superseded', 'a selection it does not have is refused before any work')
     app.select(b.directory)
     const ended = await asked
@@ -394,7 +395,7 @@ for (const [name, start] of [
         await until('it is said why', () => app.read('git').data.failure?.includes('still open'))
         await app.settled()
         assert.equal(real.log.filter(([what]) => what === 'open').length, 1, 'nothing is opened in its place')
-        const refused = await app.ask('code', 'STAGE', { selection: 2, paths: ['a.ts'] })
+        const refused = await app.ask('code', 'STAGE', { selection: `2 of ${b.directory}`, paths: ['a.ts'] })
         assert.equal(refused.failure.kind, 'failed')
         assert.ok(refused.failure.message.includes('release'), refused.failure.message)
       } else {
@@ -461,7 +462,7 @@ for (const [name, start] of [
         app.close()
         await until('its watch is told to end', () => whats('unsubscribe').length > 0)
         assert.deepEqual(app.shown(), { selection: null, files: {}, staging: 0, error: null })
-        for (const [what, args] of [['STAGE', { selection: 1, paths: ['a.ts'] }], ['CHECK']])
+        for (const [what, args] of [['STAGE', { selection: `1 of ${a.directory}`, paths: ['a.ts'] }], ['CHECK']])
           assert.equal(
             (await app.ask('git', what, args)).failure.kind,
             'unavailable',
@@ -483,7 +484,7 @@ for (const [name, start] of [
           await until('it is said why', () => app.read('git').data.failure?.includes('still open'))
           await app.settled()
           assert.deepEqual(whats('open', 'close'), ['open', 'close'], 'nothing is opened in its place')
-          assert.deepEqual([app.shown().selection, app.shown().files], [2, {}])
+          assert.deepEqual([app.shown().selection, app.shown().files], [`2 of ${b.directory}`, {}])
           assert.ok(app.defects.some((text) => text.includes('still open')))
         } else {
           await app.until('B is shown', ({ files }) => 'a.ts' in files)
@@ -499,7 +500,10 @@ for (const [name, start] of [
     const app = await running(t, start, real)
     app.select(a.directory)
     await app.until('A is shown', ({ files }) => 'a.ts' in files)
-    const answers = [await app.ask('code', 'STAGE', { selection: 1, paths: ['a.ts'] }), await app.ask('git', 'CHECK')]
+    const answers = [
+      await app.ask('code', 'STAGE', { selection: `1 of ${a.directory}`, paths: ['a.ts'] }),
+      await app.ask('git', 'CHECK'),
+    ]
     await app.settled()
     const seen = {
       answers,
