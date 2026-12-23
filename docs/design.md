@@ -830,11 +830,21 @@ Settled in it, each a claim in [claims.md](claims.md):
   at stage 4 and the real one at stage 5, not by a case of the suite, which could only be vacuous.
 - **The order holds are given back in.** Leaving a state aborts what it was still acquiring, in the order declared,
   then releases what it holds, in the order each came to be held. States are left innermost first, so across states
-  what was entered last is given back first. An outstanding update delays its own release and later
-  release instructions on that exit. Retirement is immediate. Once the update settles or skips, issue
-  each ready release in order without waiting for earlier releases to complete. If the gate closes,
-  the host preserves the order of a published exit. An unpublished exit imposes no ordering on
-  emergency cleanup. Separate exits can make progress independently.
+  what was entered last is given back first. An outstanding update or a borrow delays its own release and every later
+  one on that exit. Retirement is immediate for all of them. Once the update settles or skips and the borrow ends,
+  each release that is ready is called in order, without waiting for earlier ones to complete. What a change had let go
+  before the exit, and is still borrowed, keeps its place in that order. If the gate closes, the host preserves the
+  order of a published exit. An unpublished exit imposes no ordering on emergency cleanup, whether what is held is being
+  updated, borrowed or neither. Separate exits can make progress independently.
+
+  The kernel does not know of borrows. Each `release`, or the `availability` that says its slot was left, names in
+  `after` what its exit gives back just before it, and the host waits for that one's release to be called.
+
+  Acquisitions still open at an exit have no release order between them, nor with what was held: each is released as it
+  lands. A state stopped in the turn it started can so give back what is held above before what is held inside. Nothing
+  is lent of them after the exit, so no borrower sees it. And only what one exit lets go of is ordered. A state that is
+  given the id of a handle another started state holds is promised no order between the two. One that has to use it
+  safely borrows it, from the state that holds it or from inside that.
 - **Limits.** The budget is looked at before each handler a step begins, from its queue or a batch of progress,
   and a move's exits run whole. A step that has a handler to begin once it has run `budget` handlers is halted, and
   its defect says how many it ran. The exits a move runs count against the budget, but a move is not halted partway,

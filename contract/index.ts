@@ -1321,7 +1321,8 @@ export type Output =
    * One final decision per changed slot, staged before callbacks of the publishing step. A `failed` one says why.
    * A hold that never changes is said only what its other outputs and its host do not say already. It is pending from
    * its `acquire`, and left by its `abort` or `release` if it had not failed. Past the limit on steps nothing is said
-   * of an acquire that failed. Of a private one nothing is said, unless its release has to wait for another's.
+   * of an acquire that failed or was given back since it was not confirmed. Of a private one nothing is said, unless
+   * its release has to wait for another's update.
    */
   | (ResourceEffect & {
       readonly kind: 'availability'
@@ -1331,14 +1332,22 @@ export type Output =
       readonly status: 'pending' | 'ready' | 'failed' | 'left'
       readonly failure?: HoldFailure
       readonly supersede?: number
-      /** On exit, issue release only after this generation's release has been issued or abandoned. */
+      /** As a state is left, what is given back just before this. Its own `release` may say it instead. */
       readonly after?: number
       readonly retiring?: true
     })
   /** Abort the signal of the work or the acquire with this id. It is still owed its `settled` or `acquired`. */
   | (ResourceEffect & { readonly kind: 'abort'; readonly id: number })
-  /** Call `fn` with what is kept under `hold`, and say how it ended as `released`. */
-  | (ResourceEffect & { readonly kind: 'release'; readonly hold: number; readonly fn: (held: unknown) => unknown })
+  /**
+   * Call `fn` with what is kept under `hold`, and say how it ended as `released`. It is called once every borrow of it
+   * has ended, and once the release of `after`, which was given back just before it as their state was left, was called.
+   */
+  | (ResourceEffect & {
+      readonly kind: 'release'
+      readonly hold: number
+      readonly fn: (held: unknown) => unknown
+      readonly after?: number
+    })
   /** Follow a view of the store for the state at `ref`, and hand over its rows as `view` inputs. */
   | {
       readonly kind: 'follow'

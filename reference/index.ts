@@ -996,6 +996,12 @@ const takeDown = (first: Teardown): void => {
   }
 }
 
+/** What one exit has given back so far: the last that waits for an update, and the last of all. */
+interface Leaving {
+  tail?: number
+  last?: number
+}
+
 /**
  * Takes down what the entries in `leaving` of the running state at `ref` own, innermost first: the states each
  * started are stopped, its exits run, timers are taken back, standing work is dropped, what is held is released,
@@ -1007,7 +1013,7 @@ function* leave(
   leaving: readonly number[],
   stopping: boolean,
   gaveUp: string[],
-  order: { tail?: number } = {},
+  order: Leaving = {},
 ): Teardown {
   for (const entry of leaving) {
     // What it declared ends with it, and the states it started first: they are inside it
@@ -1072,14 +1078,20 @@ function* leave(
     const owned = w.cfg.holds.filter((hold) => hold.entry === entry)
     const opening = owned.filter((hold) => !hold.obtained).sort((a, b) => a.slot - b.slot)
     for (const hold of [...opening, ...owned.filter((hold) => hold.obtained)]) {
+      // Whether what is given back after it has to wait for it. A private one given back already was never lent
+      const { kind } = hold.phase
+      const there = kind === 'held' || kind === 'updating' || (kind === 'releasing' && announced(hold.declared))
       // One entered in this step has had nothing of it said, whether or not its args gave what to acquire it with
       if (hold.slot > w.since) {
         w.withdrawn.push(hold.id)
         removeHold(w, hold)
       } else if (hold.phase.kind === 'updating' || (order.tail !== undefined && hold.phase.kind === 'held')) {
-        decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true, after: order.tail })
+        decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true, after: order.tail }, order.last)
         order.tail = hold.id
-      } else decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true })
+      } else {
+        decideHold(w, { ...hold, retirement: hold.retirement ?? w.because, left: true }, there ? order.last : undefined)
+      }
+      if (there) order.last = hold.id
     }
 
     for (const kept of w.cfg.kept.filter((kept) => kept.parent === entry))
@@ -2818,8 +2830,10 @@ const announced = (declared: Hold): boolean => !!declared.from?.length || !decla
 /**
  * Derive one next operation for a slot. An acquisition can finish into a different request if the
  * instance supports updates. Once it starts retiring, even a return to the same input needs a new id.
+ * Where its state is being left, `last` is what that gives back just before it.
  */
-const decideHold = (w: Working, hold: HoldEntry): void => {
+const decideHold = (w: Working, hold: HoldEntry, last?: number): void => {
+  const after = last === undefined ? {} : { after: last }
   const { slot, declared, ref, revision, target, left } = hold
   const changing = !!declared.from?.length
   const entering = slot > w.since
@@ -2889,7 +2903,7 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
       retiring = true
       retirement ??= decision ?? []
       if (hold.after !== undefined) break
-      w.out.push({ kind: 'release', hold: id, fn: declared.release, ...causedBy(retirement) })
+      w.out.push({ kind: 'release', hold: id, fn: declared.release, ...after, ...causedBy(retirement) })
       phase = { kind: 'releasing' }
       break
     }
@@ -2937,7 +2951,7 @@ const decideHold = (w: Working, hold: HoldEntry): void => {
         status,
         ...(failure && { failure }),
         ...(supersede === undefined ? {} : { supersede }),
-        ...(hold.after === undefined ? {} : { after: hold.after }),
+        ...after,
         ...(left || retiring ? { retiring: true } : {}),
       })
   }
@@ -3185,7 +3199,7 @@ const start = (w: Working, ref: string, state: Def, give: Fields, by: Starter, g
  * Stops one running state: leaves every state on its path, innermost first, and what it started with them. What is
  * given up is added to `gaveUp`.
  */
-function* stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: number } = {}): Teardown {
+function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {}): Teardown {
   yield leave(w, r.ref, [...r.entered].reverse().concat(r.run), true, gaveUp, order)
   setRunning(w, undefined, r.ref)
   w.handled.push({ ref: r.ref, kind: 'stop', name: 'stop', outcome: 'ok' })
@@ -3193,7 +3207,7 @@ function* stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: nu
 }
 
 /** Stops a state its starter no longer asks for, while the starter goes on: a stop of its own, said when it ends. */
-function* stopAlone(w: Working, r: Running, order: { tail?: number } = {}): Teardown {
+function* stopAlone(w: Working, r: Running, order: Leaving = {}): Teardown {
   const gaveUp: string[] = []
   yield stopState(w, r, gaveUp, order)
   w.cfg = {

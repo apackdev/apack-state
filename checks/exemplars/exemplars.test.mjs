@@ -684,4 +684,57 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
       equal(log, event === 'SET' ? ['told of a', 'release a'] : ['told of a'])
     }
   })
+
+  test(`the host the exemplars run on gives back in order what one exit lets go of, on ${name}`, async () => {
+    for (const [borrows, updating] of [
+      [true, false],
+      [false, true],
+      [true, true],
+    ]) {
+      const h = host(kernel)
+      const log = []
+      const open = []
+      let scope
+      const pending = () => new Promise((resolve) => open.push(resolve))
+      const hold = (key) => ({ acquire: () => key, release: () => void log.push(key) })
+      h.start(
+        's',
+        define({
+          data: { id: 'a' },
+          holds: { outer: hold('outer') },
+          initial: 'in',
+          states: {
+            in: {
+              holds: {
+                first: { ...hold('first'), from: ['id'], args: ({ id }) => id, update: pending },
+                second: hold('second'),
+              },
+              run: { work: (_input, given) => ((scope = given), pending()) },
+            },
+          },
+          on: { SET: () => ({ data: { id: 'b' } }) },
+        }),
+      )
+      await h.turn()
+      const [work] = open.splice(0)
+      if (borrows) void scope.use('first', pending)
+      if (updating) h.send('s', { type: 'SET' })
+      await h.turn()
+      const ends = open.splice(0)
+      equal(ends.length, Number(borrows) + Number(updating))
+      h.stop('s')
+      await h.turn()
+      await h.turn()
+      // The update first, so that a borrow is then all there is to wait for
+      for (const end of ends.reverse()) {
+        equal(log, [], 'a borrow delays what is behind it, and so does an update')
+        end()
+        await h.turn()
+        await h.turn()
+      }
+      work()
+      await h.settled()
+      equal(log, ['first', 'second', 'outer'])
+    }
+  })
 }

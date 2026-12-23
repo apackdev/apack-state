@@ -304,6 +304,30 @@ test('nothing of a borrow is kept once it is over, however it ended', async (t) 
   }
 })
 
+test('a host keeps nothing of what an exit gave back in order', async (t) => {
+  const { h } = make(t)
+  const refs = []
+  const hold = {
+    acquire: (_input, { retiring }) => {
+      refs.push(new WeakRef(retiring))
+      return {}
+    },
+    release: () => {},
+  }
+  let free
+  const work = (_input, { use }) => use('a', () => new Promise((resolve) => (free = resolve)))
+  h.start('s', define({ holds: { a: hold, b: hold, c: hold }, run: { work } }))
+  await settle()
+  const stopped = h.stop('s')
+  await settle()
+  free()
+  free = undefined
+  await stopped
+  await settle()
+  equal(refs.length, 3)
+  ok(await collected(refs), `${refs.filter((ref) => ref.deref()).length} of 3 are kept`)
+})
+
 test('a host keeps no failure of a hold that was left, whether it failed before or after', async (t) => {
   const { h } = make(t)
   const refs = []

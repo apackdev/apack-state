@@ -749,17 +749,22 @@ interface Holding extends Instance {
   readonly retiring: Aborts
   readonly release: (held: unknown) => unknown
   operation?: ResourceCall
-  /** Only the part of a published exit whose release instructions still wait for an update. */
-  waiting?: true
-  nextRelease?: number
+  /** On a published exit, what is given back just before this and just after it, until this is given back. */
+  prior?: Holding
+  next?: Holding
   /** A box distinguishes a real undefined from no handle. */
   handle?: { value: unknown } | 'abandoned'
   readonly fixed?: true | undefined
   /** A published step aborted or released it, and nothing more will be said of it. */
   retired?: true
-  /** Its release was asked for and waits for whoever still uses it. */
+  /** Its release was asked for, and waits for whoever still uses it and for what is given back before it. */
   owed?: () => void
+  /** It was given back: its release was called, or nobody can call it. */
+  given?: true
 }
+
+/** Whether something can still wait for it to be given back. */
+const waitable = (holding: Holding | undefined): Holding | undefined => (holding?.given ? undefined : holding)
 
 const revokeReports = (holding: Holding | undefined) => {
   holding?.reports.revoke()
@@ -891,13 +896,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     began: () => {
       landing++
     },
-    over: (instance: Holding) =>
-      land(() => {
-        const { owed } = instance
-        if (!owed || instance.users?.size) return
-        delete instance.owed
-        owed()
-      }),
+    over: (instance: Holding) => land(() => settleDebts(instance)),
   })
   // A failed release or uncertain teardown is a physical fact. Hold only
   // its diagnostic until the gate publishes the kernel's handling of it.
@@ -1286,8 +1285,6 @@ export const host = outsideHandler((ports: Ports): Host => {
     handle: NonNullable<Holding['handle']>,
     causes?: readonly number[],
   ): void => {
-    revokeReports(holding)
-    retireHold(hold, holding, causes)
     if (handle === 'abandoned') {
       // Observation failed while the adapter could still be using the handle.
       // The update already reported the risk. Account for the release debt
@@ -1302,16 +1299,6 @@ export const host = outsideHandler((ports: Ports): Host => {
         })
       return
     }
-    if (holding.users?.size) holding.owed = () => callRelease(hold, holding, handle, causes)
-    else callRelease(hold, holding, handle, causes)
-  }
-
-  const callRelease = (
-    hold: number,
-    holding: Holding,
-    handle: { readonly value: unknown },
-    causes: readonly number[] | undefined,
-  ): void => {
     const { release } = holding
     landing++
     holding.operation = resourceCall(
@@ -1351,21 +1338,46 @@ export const host = outsideHandler((ports: Ports): Host => {
     holding.operation.start()
   }
 
-  // A published release clears the dependency at issue, even if its adapter
-  // takes time, or has first to wait for a borrow. On closure no further instructions can arrive. Follow just
-  // this exit's ready suffix, stopping at the next unfinished operation.
+  /** Its release was asked for, or the system has closed. All that hear of it are told now, whatever it waits for. */
   const giveBack = (hold: number, holding: Holding, causes?: readonly number[]): void => {
-    while (!holding.waiting && !holding.operation && holding.handle) {
-      const next = holding.nextRelease
-      delete holding.nextRelease
-      releaseOne(hold, holding, holding.handle, causes)
-      if (next === undefined) return
-      const successor = holdings.get(next)
-      if (!successor) return
-      delete successor.waiting
-      if (closed === undefined) return
-      hold = next
-      holding = successor
+    const { handle } = holding
+    if (!handle) return
+    revokeReports(holding)
+    retireHold(hold, holding, causes)
+    holding.owed = () => releaseOne(hold, holding, handle, causes)
+    settleDebts(holding)
+  }
+
+  /** Of the exit being staged, the last hold it said it gives back, and what comes after that has to wait for. */
+  let exited: { readonly hold: number; readonly holding: Holding | undefined } | undefined
+
+  /**
+   * Has `hold` wait for `after`, which its exit gives back just before it. An exit names them by generation, in
+   * order. One of them may have been given back already, and what follows it then waits for what is before it.
+   */
+  const follow = (hold: number, after: number): void => {
+    const prior = exited?.hold === after ? exited.holding : waitable(holdings.get(after))
+    const holding = waitable(holdings.get(hold))
+    exited = { hold, holding: holding ?? prior }
+    if (!holding || !prior) return
+    holding.prior = prior
+    prior.next = holding
+  }
+
+  /**
+   * Gives back what is owed and is used by nobody, and then what follows it on its exit, up to one that has to wait
+   * for a borrow, for an update or for its own instruction. A release that was called is not waited for here.
+   */
+  const settleDebts = (holding: Holding | undefined): void => {
+    while (holding?.owed && !holding.prior && !holding.users?.size) {
+      const { owed, next }: Holding = holding
+      // Taken off before it is called, since its release can call back into the host, as to close it
+      delete holding.owed
+      delete holding.next
+      delete next?.prior
+      holding.given = true
+      owed()
+      holding = next
     }
   }
 
@@ -2117,6 +2129,7 @@ export const host = outsideHandler((ports: Ports): Host => {
               const holding = holdings.get(id)
               revokeReports(holding)
               if (holding) holding.retired = true
+              if (item.kind === 'release' && item.after !== undefined) follow(id, item.after)
               if (item.kind === 'abort') holding?.operation?.skip()
               // Only one that never changes ends at its first selection with nothing else said
               // One that its own landing gives back has failed, and its state may be there still
@@ -2127,15 +2140,7 @@ export const host = outsideHandler((ports: Ports): Host => {
               if (item.status === 'left') availability.delete(item.slot)
               else availability.set(item.slot, Object.freeze({ ...item }))
               const holding = holdings.get(item.hold)
-              // Only published exits constrain takeover. Use generation ids,
-              // since a replacement may no longer have its slot's original id.
-              if (holding && item.after !== undefined) {
-                const prior = holdings.get(item.after)
-                if (prior) {
-                  prior.nextRelease = item.hold
-                  holding.waiting = true
-                }
-              }
+              if (item.after !== undefined) follow(item.hold, item.after)
               if (item.retiring) revokeReports(holding)
               const id = item.supersede
               if (id === undefined) continue
@@ -2146,6 +2151,7 @@ export const host = outsideHandler((ports: Ports): Host => {
               if (call?.id === id) call.skip()
             }
           }
+          exited = undefined
           const acquired = leftStep?.acquired
           const failure = acquired === undefined ? undefined : failedAcquires.get(acquired)
           if (acquired !== undefined && failure) {

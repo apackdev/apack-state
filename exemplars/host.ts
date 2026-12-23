@@ -67,6 +67,10 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
   const slots = new Map<number, Slot>()
   /** Who borrows each hold, with how each is told to stop. */
   const users = new Map<number, Map<Promise<unknown>, () => void>>()
+  /** What each hold is given back after, where its exit says so before its release does. */
+  const behind = new Map<number, number>()
+  /** When each hold that is to be given back is free to be: nobody borrows it, nor what is given back before it. */
+  const free = new Map<number, Promise<void>>()
   /** How each piece of work has what it borrows stopped. */
   const stops = new Map<number, () => void>()
   /** Each borrow that waits, as a way to look again. */
@@ -469,6 +473,7 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
       case 'availability': {
         const { hold, supersede } = output
         slots.set(output.slot, output)
+        if (output.after !== undefined) behind.set(hold, output.after)
         if (output.retiring) retire(hold)
         if (supersede !== undefined && (supersede !== hold || queued.has(hold))) {
           const signal = signals.get(supersede)
@@ -480,9 +485,15 @@ export const host = (kernel: Kernel, unit?: Unit, peers: Peers = {}, views?: Vie
         const { hold } = output
         ends(hold)
         retire(hold)
+        const after = output.after ?? behind.get(hold)
+        const ready = (async () => {
+          if (after !== undefined) await free.get(after)
+          await Promise.allSettled(users.get(hold)?.keys() ?? [])
+        })()
+        free.set(hold, ready)
         later(
           async () => {
-            await Promise.allSettled(users.get(hold)?.keys() ?? [])
+            await ready
             const value = held.get(hold)
             for (const kept of [held, retiring, users]) kept.delete(hold)
             return output.fn(value)

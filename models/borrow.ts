@@ -2,7 +2,7 @@
 // to end as is worked out again from what was published, in order, and never from what the host decided.
 import { define, prepared, type HoldBinding, type Kernel } from '../contract/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
-import { every, type Model } from './kit.ts'
+import { before, every, kind, when, type Model } from './kit.ts'
 import type { World } from './world.ts'
 
 interface Handle {
@@ -284,6 +284,66 @@ const replaced = (kernel: Kernel): Promise<number> =>
     }
   })
 
+/** One held inside another, borrowed and perhaps updated as its state is left, with the other let go behind it. */
+const ordered = (kernel: Kernel, updates: boolean): Promise<number> =>
+  every(kernel, {}, (w, schedule) => {
+    // What a release throws is only that it failed, so what it finds is looked at in the end
+    const given: string[] = []
+    let using = false
+    let changing = false
+    const hold = (name: string) => ({
+      acquire: () => name,
+      release: () => void given.push(using || changing ? `${name} too early` : name),
+    })
+    const state = define({
+      data: { key: 'A' },
+      holds: { outer: hold('outer') },
+      initial: 'in',
+      states: {
+        in: {
+          holds: {
+            inner: {
+              ...hold('inner'),
+              from: ['key'],
+              args: ({ key }) => key,
+              update: async () => {
+                changing = true
+                await schedule.work('the update is done', undefined)
+                changing = false
+              },
+            },
+          },
+          run: {
+            work: (_input, { use }) =>
+              use('inner', async () => {
+                using = true
+                // With an update as well, there are too many orders for the state to be left at any moment
+                if (updates) {
+                  w.event('s', 'SELECT')
+                  w.send({ kind: 'stop' })
+                }
+                await schedule.work('the borrower is done', undefined)
+                using = false
+              }).then(undefined, (error: unknown) => ok(how(error) !== 'undefined', 'it is refused with a code')),
+          },
+        },
+      },
+      on: { SELECT: () => ({ data: { key: 'B' } }) },
+    })
+    w.start('s', state)
+    if (!updates) schedule.does('user', ['stops', () => w.send({ kind: 'stop' })])
+    return () => {
+      ok(!using && !changing, 'whatever was begun is over')
+      equal(given.length, w.of('release').length, 'each is given back once')
+      ok(!given.includes('inner too early'), 'the inner one is not given back while it is used or updated')
+      const outer = w.of('acquire').find(({ input }) => input === undefined)?.hold
+      const held = when(w, (input) => input.kind === 'acquired' && input.hold === outer)
+      // One still being acquired as its state is left is given back as it lands
+      if (before(held, when(w, kind('stop')))) ok(!given.includes('outer too early'), 'nor is the one around it')
+      equal([w.of('stopped').length, w.idle()], [1, true], 'the stop finishes, and nothing is owed')
+    }
+  })
+
 /** Two that borrow one thing at once, of which one is cancelled at any moment. */
 const beside = (kernel: Kernel): Promise<number> =>
   every(kernel, {}, (w, schedule) => {
@@ -379,4 +439,9 @@ const crossed = (kernel: Kernel): Promise<number> =>
   })
 
 export const lifetime: Model['run'] = async (kernel) =>
-  (await left(kernel)) + (await replaced(kernel)) + (await beside(kernel)) + (await crossed(kernel))
+  (await left(kernel)) +
+  (await replaced(kernel)) +
+  (await ordered(kernel, false)) +
+  (await ordered(kernel, true)) +
+  (await beside(kernel)) +
+  (await crossed(kernel))

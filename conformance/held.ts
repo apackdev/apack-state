@@ -1,5 +1,5 @@
 // What a state holds outside the kernel: acquired after it is entered, released when it is left, and waited for.
-import { define, type AnyEvent } from '../contract/index.ts'
+import { define, type AnyEvent, type Data, type Output } from '../contract/index.ts'
 import { bench, logOf, of, only, type Case } from './bench.ts'
 import { equal, ok } from './expect.ts'
 
@@ -267,6 +267,96 @@ export const held: readonly Case[] = [
           ['release', e],
         ],
         'the two still being acquired, in the order declared, then the three held, in the order they came to be',
+      )
+    },
+  },
+
+  // holds: held.released-in-order
+  {
+    name: 'what is given back as a state is left says what is given back just before it, on that exit and no other',
+    run: (kernel) => {
+      const no = { ok: false, failure: { kind: 'failed', message: 'stuck' } } as const
+      const one = { acquire: () => {}, release: () => {} }
+      const moving = { ...one, from: ['key'], args: (data: Data) => data['key'] }
+      const inner = {
+        slow: one,
+        slowly: moving,
+        odd: { ...one, private: true as const },
+        one,
+        updated: { ...moving, update: () => {} },
+        stuck: moving,
+        moved: moving,
+        last: one,
+      }
+      const state = define({
+        data: { key: 'A' },
+        on: { SET: () => ({ data: { key: 'B' } }) },
+        holds: { outer: one },
+        initial: 'in',
+        states: { in: { holds: inner } },
+      })
+      const b = bench(kernel)
+      const ids = (outputs: readonly Output[]) => of(outputs, 'acquire').map(({ hold }) => hold)
+      const [outer, slow, slowly, odd, first, updated, stuck, moved, last] = ids(b.start('s', state)) as [
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+      ]
+      const [other, another] = ids(b.start('t', define({ holds: { one, two: one } }))) as [number, number]
+      const obtained = (hold: number, more = {}) =>
+        of(b.step({ kind: 'acquired', hold: hold, outcome: OK, ...more }), 'release')
+      for (const hold of [outer, first, updated, stuck, moved]) obtained(hold)
+      equal(
+        obtained(odd, { retire: true }).map(({ hold, after }) => [hold, after]),
+        [[odd, undefined]],
+        'one that was not confirmed is given back at once',
+      )
+      for (const hold of [last, other, another]) obtained(hold)
+      const changed = b.event('s', 'SET')
+      equal(
+        of(changed, 'release').map(({ hold, after }) => [hold, after]),
+        [
+          [stuck, undefined],
+          [moved, undefined],
+        ],
+        'and what a change lets go of is on no exit',
+      )
+      b.step({ kind: 'released', hold: stuck, outcome: no })
+      equal(
+        b
+          .stop()
+          .flatMap((output) =>
+            output.kind === 'release' || output.kind === 'availability' ? [[output.hold, output.after]] : [],
+          ),
+        [
+          [other, undefined],
+          [another, other],
+          [slowly, undefined],
+          [first, undefined],
+          [updated, first],
+          [stuck, undefined],
+          [moved, updated],
+          [last, moved],
+          [outer, last],
+        ],
+        'each in the order it came to be held, innermost first, and after nothing that is not there',
+      )
+      const { operation } = only(changed, 'update')
+      equal(
+        of(b.step({ kind: 'updated', hold: updated, operation, outcome: OK }), 'release').map(({ hold }) => hold),
+        [updated, last, outer],
+        'and what waits for an update is given back in that order too',
+      )
+      equal(
+        obtained(slow).map(({ hold, after }) => [hold, after]),
+        [[slow, undefined]],
+        'and what was still being acquired as it lands',
       )
     },
   },

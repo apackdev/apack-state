@@ -16,6 +16,10 @@ what it has.
 The host takes no step for a borrow. An acquire of what never changes is marked `fixed`, since a kernel past its limit
 on steps says nothing of one that failed, and whoever acquired it then has to.
 
+A borrow delays what its exit gives back after it, as an update does. The kernel does not know of borrows, and one step
+can hold several exits, so each `release` names in `after` what its exit gives back just before it. The host keeps what
+one exit gives back in a line, and calls the next once nothing is before it and nobody borrows it.
+
 ## Reproduce
 
 ```sh
@@ -32,9 +36,9 @@ kernels.
 
 [The models](../../models/borrow.ts) run every order of publishing, settling and waking for each short script. In
 `target` the work is launched before, between and after selections of A, B and C, with an update or a replacement, and
-with the store's watermark behind. In `lifetime` it borrows as its state is left, beside another borrower, and across
-two holds. What should happen is worked out from the published trace and not asked of the host. They visit 65,082 and
-1,618 orders on each kernel.
+with the store's watermark behind. In `lifetime` it borrows as its state is left, inside another hold that is left with
+it, beside another borrower, and across two holds. What should happen is worked out from the published trace and not
+asked of the host. They visit 65,082 and 25,949 orders on each kernel.
 
 [The Git owner](../../exemplars/git-owner.ts) keeps a repository and its watcher as one session. It was written
 without widening the door. [Its tests](../../checks/real/git-owner.test.mjs) run it over disposable repositories with
@@ -67,9 +71,10 @@ borrow and 91 without. The kernel's configuration is as large after 1,000 select
 nothing of a borrow is reachable after success, rejection, cancellation, waiting, retirement, drain or close. No map
 or set of the host grows as states are entered and left.
 
-A step of a program without holds runs one block more for an edit (203 to 204), 11 more for a call (1,666 to 1,677)
+A step of a program without holds runs one block more for an edit (203 to 204), 13 more for a call (1,666 to 1,679)
 and four more for an ask (154 to 158) than at base `5d16c076`. With a hold that follows a field, an edit of that field
-goes from 255 to 280 blocks, and an edit of another from 185 to 188.
+goes from 255 to 280 blocks, and an edit of another from 185 to 188. Leaving a state runs as many blocks for each hold
+as before: 34.1 of 100 and 35.1 of 1,000 at the base, and 35.0 and 34.1 here.
 
 Instantiations by `tsc --noEmit --extendedDiagnostics` over `type-tests/*.ts`, with the settings of
 `tsconfig.base.json`, first with the base's own files and then with [the new one](../../type-tests/borrow.ts):
@@ -94,8 +99,15 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 | `held.borrow-target` | Grant what was woken without looking whether its work is over | `a borrow that was woken looks again…` |
 | `held.borrow-lifetime` | Leave a borrow registered once it is over | `work that borrows never waits for another…` |
 | `held.borrow-lifetime` | Abort only the acquire's signal at close | `closing refuses what waits…` |
+| `held.released-in-order` | Give back whatever nobody borrows, whatever is before it | `what is borrowed or updated delays what a stop gives back after it…`, and the same for a drain and a move |
+| `held.released-in-order` | Follow nothing where what an exit names was given back already | `one that a change let go and gave back delays nothing…` |
+| `held.released-in-order` | Name a private hold that was given back unconfirmed | `one that was given back unconfirmed hides nobody's place…` |
 
 ## Minimal failures
+
+- Hold `parent` in a state and `child` in one inside it, borrow `child` and stop. `parent` was released at once, while
+  `child` was still used. With both in one state, the second was released before the first. A borrow held back its own
+  release and none that its exit gives back after it.
 
 - Select again while a hold's acquire fails, then leave. The host recorded the failure under the generation's number,
   though the kernel says it under the slot's, and kept that record for good. The same was left behind by a `failed`

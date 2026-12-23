@@ -889,20 +889,19 @@ const takeDown = (first: Teardown): void => {
   }
 }
 
+/** What one exit has given back so far: the slot of the last that waits for an update, and the last of all. */
+interface Leaving {
+  tail?: number
+  last?: number
+}
+
 /**
  * Takes down what the entry at `depth` of a running state owns: what it declared ends, the states it started are
  * stopped, its exits run, timers are taken back, work is dropped, what is held is released, and what was kept for
  * the state under it ends. It costs by what the entry owns. The state is still on its path while this runs, so that work
  * which is dropped finds the asks it made where they are kept.
  */
-function* leave(
-  w: Working,
-  ref: string,
-  depth: number,
-  stopping: boolean,
-  gaveUp: string[],
-  order: { tail?: number },
-): Teardown {
+function* leave(w: Working, ref: string, depth: number, stopping: boolean, gaveUp: string[], order: Leaving): Teardown {
   let level = must(current(w, ref).levels[depth])
   // What it declared ends with it, and the states it started first: they are inside it
   for (const place of level.decls) {
@@ -985,7 +984,12 @@ function* leave(
         }
         order.tail = slot
       }
-      depart(w, hold, hold.selection)
+      // What is given back after it has to wait for it, but a private one given back already was never lent
+      const { status } = hold
+      if (status === 'held' || status === 'updating' || (status === 'releasing' && announced(hold.hold))) {
+        depart(w, hold, hold.selection, order.last)
+        order.last = hold.id
+      } else depart(w, hold, hold.selection)
     }
   }
 
@@ -1251,6 +1255,7 @@ const borrowing = (lent: Lent | undefined): { readonly borrows?: Borrows } =>
 
 /** Whether a hold is selected again as its fields change. */
 const follows = (hold: Hold): boolean => !!hold.from?.length
+const announced = (hold: Hold): boolean => follows(hold) || !hold.private
 const NO_FIELDS: readonly unknown[] = Object.freeze([])
 const valuesOf = (hold: Hold, data: Data): readonly unknown[] => (hold.from ?? []).map((field) => data[field])
 const sameValues = (one: readonly unknown[], other: readonly unknown[] | undefined): boolean =>
@@ -2941,8 +2946,10 @@ const forget = (w: Working, h: HoldEntry, s: Selection): void => {
   if (s.slot !== h.id) w.s.generations = drop(w.s.generations, h.id)
 }
 
-const depart = (w: Working, h: HoldEntry, s: Selection): void => {
+/** Lets go of it as its state is left, `last` being what that gives back just before it. */
+const depart = (w: Working, h: HoldEntry, s: Selection, last?: number): void => {
   const { slot, revision, flight } = s
+  const after = last === undefined ? {} : { after: last }
   // One entered in this step is never acquired and is owed nothing, and nothing has been said of it
   if (slot > w.since) {
     w.withdrawn.push(h.id)
@@ -2960,7 +2967,7 @@ const depart = (w: Working, h: HoldEntry, s: Selection): void => {
     if (status === 'held') {
       if (h.after === undefined) {
         status = 'releasing'
-        w.out.push({ kind: 'release', hold: h.id, fn: h.hold.release, ...causedBy(h.retirement) })
+        w.out.push({ kind: 'release', hold: h.id, fn: h.hold.release, ...after, ...causedBy(h.retirement) })
       }
       w.s.busy++
     } else if (status === 'acquiring' && !s.retiring) w.out.push({ kind: 'abort', id: h.id, ...causedBy(h.retirement) })
@@ -2978,7 +2985,7 @@ const depart = (w: Working, h: HoldEntry, s: Selection): void => {
     slot,
     revision,
     status: 'left',
-    ...(h.after === undefined ? {} : { after: h.after }),
+    ...after,
     retiring: true,
     ...(flight && !flight.cancelled ? { supersede: flight.id } : {}),
   })
@@ -3487,7 +3494,7 @@ const startTop = (
  * Stops one running state: leaves every state on its path, innermost first, and what it started with them. What
  * is given up is added to `gaveUp`.
  */
-function* stopState(w: Working, r: Running, gaveUp: string[], order: { tail?: number } = {}): Teardown {
+function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {}): Teardown {
   for (let depth = r.levels.length - 1; depth >= 0; depth--) yield leave(w, r.ref, depth, true, gaveUp, order)
   endKept(w, r.ref, current(w, r.ref).kept, 'the state it was kept under was left')
   w.s.running = drop(w.s.running, r.ref)
@@ -3533,7 +3540,7 @@ const stopping = (
 }
 
 /** Stops a state its starter no longer asks for, while the starter goes on: a stop of its own, said when it ends. */
-function* stopAlone(w: Working, r: Running, order: { tail?: number } = {}): Teardown {
+function* stopAlone(w: Working, r: Running, order: Leaving = {}): Teardown {
   const gaveUp: string[] = []
   yield stopState(w, r, gaveUp, order)
   stopping(w, r.ref, [r], gaveUp, true)

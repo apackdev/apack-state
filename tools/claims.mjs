@@ -785,7 +785,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.released-in-order',
-    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. An outstanding update delays later release instructions on the same exit until it settles or skips. The host preserves a published exit’s release order when the gate closes, independently of other exits.',
+    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. What is still being acquired is released as it lands, in no order of its own. An outstanding update delays later releases on the same exit until it settles or skips, and a borrow delays them until it ends, as it does its own. Everything the exit lets go of is told so at once. The host preserves a published exit’s release order when the gate closes, independently of other exits.',
     from: 'review of pull request 195',
     needs: BEHAVIOUR,
   },

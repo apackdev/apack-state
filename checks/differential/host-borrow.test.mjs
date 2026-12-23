@@ -1029,3 +1029,294 @@ test('a borrow that fails while its work goes on is an error of the program wher
   assert.equal(ran.status, 1)
   assert.match(ran.stderr, /its own/)
 })
+
+const permutations = (list) =>
+  list.length < 2
+    ? [list]
+    : list.flatMap((one, at) => permutations(list.toSpliced(at, 1)).map((others) => [one, ...others]))
+
+for (const [name, kernel] of Object.entries({ core, reference })) {
+  /** A state inside another, holding `a`, `b` and `c` inside `d`. Each is released when `finish` is called. */
+  const nested = (t) => {
+    const made = make(kernel, t)
+    const w = worker()
+    const released = []
+    const updates = {}
+    const retiring = {}
+    const finish = deferred()
+    const hold = (key, updated) => ({
+      from: [key],
+      args: (data) => data[key],
+      acquire: (_, scope) => ((retiring[key] = scope.retiring), key),
+      ...(updated && { update: () => (updates[key] = deferred()).promise }),
+      release: (held) => (released.push(held), finish.promise),
+    })
+    made.h.start(
+      's',
+      define({
+        data: { a: 0, b: 0, c: 0, d: 0, x: 0 },
+        holds: { d: hold('d') },
+        initial: 'in',
+        states: {
+          in: { holds: { a: hold('a', true), b: hold('b', true), x: hold('x'), c: hold('c') }, run: { work: w.work } },
+          out: {},
+        },
+        on: { ...sets, OUT: () => ({ at: 'out' }) },
+      }),
+      {},
+      'owner',
+    )
+    return { ...made, w, released, updates, retiring, finish }
+  }
+  const leave = { stop: (h) => h.stop('s'), drain: (h) => h.drain('owner'), move: (h) => h.send('s', { type: 'OUT' }) }
+
+  // holds: held.released-in-order
+  for (const how of Object.keys(leave))
+    test(`${name}: what is borrowed or updated delays what a ${how} gives back after it, whichever ends first, and closing keeps to that`, async (t) => {
+      const kinds = { a: ['', 'borrow', 'update', 'borrow update'], b: ['', 'borrow', 'update'], d: ['', 'borrow'] }
+      const left = ['a', 'b', 'x', 'c', ...(how === 'move' ? [] : ['d'])]
+      for (const a of kinds.a)
+        for (const b of kinds.b)
+          for (const d of kinds.d) {
+            const busy = Object.entries({ a, b, d }).flatMap(([key, kind]) =>
+              kind.split(' ').flatMap((each) => (each ? [`${each} ${key}`] : [])),
+            )
+            for (const ends of permutations(busy))
+              for (let closes = 0; closes <= ends.length + 1; closes++) {
+                const { h, w, released, updates, retiring, finish, defects } = nested(t)
+                await turn()
+                const { scope } = w.jobs[0]
+                const borrows = {}
+                for (const [key, kind] of Object.entries({ a, b, d }))
+                  if (kind.includes('borrow')) void scope.use(key, () => (borrows[key] = deferred()).promise)
+                for (const [key, kind] of Object.entries({ a, b })) if (kind.includes('update')) set(h, { [key]: 1 })
+                await turn()
+                assert.deepEqual(
+                  [Object.keys(borrows).length, Object.keys(updates).length],
+                  [
+                    busy.filter((one) => one.startsWith('borrow')).length,
+                    busy.filter((one) => one.startsWith('update')).length,
+                  ],
+                )
+                const over = track(Promise.resolve(leave[how](h)))
+                const open = [...ends]
+                const where = `${ends.join(', ')}, closing at ${closes}`
+                const check = () => {
+                  const first = left.findIndex((key) => open.some((one) => one.endsWith(key)))
+                  assert.deepEqual(released, first < 0 ? left : left.slice(0, first), where)
+                }
+                assert.ok(
+                  left.every((key) => retiring[key].aborted),
+                  'all are told at once, however long each waits',
+                )
+                for (let at = 0; ; at++) {
+                  if (at === closes) h.close('closed')
+                  await turn()
+                  // What a move does not leave is held by nothing that closing would keep in order
+                  if (how === 'move' && at >= closes)
+                    assert.deepEqual(
+                      released.filter((key) => key !== 'd'),
+                      left.slice(0, released.filter((key) => key !== 'd').length),
+                      where,
+                    )
+                  else check()
+                  const next = open.shift()
+                  if (next === undefined) break
+                  const [kind, key] = next.split(' ')
+                  ;(kind === 'borrow' ? borrows : updates)[key].resolve()
+                }
+                if (how !== 'move' && closes > ends.length) assert.equal(over.now, 'waits', 'each is waited for')
+                finish.resolve()
+                w.jobs[0].resolve()
+                await h.settled()
+                assert.deepEqual(
+                  released.toSorted(),
+                  ['a', 'b', 'c', 'x', ...(how === 'move' && closes > ends.length ? [] : ['d'])].toSorted(),
+                  where,
+                )
+                assert.deepEqual([defects, h.faults], [[], []], where)
+                h.close('next')
+              }
+          }
+    })
+
+  // holds: held.released-in-order
+  for (const closes of [false, true])
+    test(`${name}: what a change let go and is still borrowed keeps its place as its state is left${closes ? ', and as the system closes' : ''}`, async (t) => {
+      const { h, w, released, finish } = nested(t)
+      await turn()
+      const [x, b] = [deferred(), deferred()]
+      void w.jobs[0].scope.use('x', () => x.promise)
+      void w.jobs[0].scope.use('b', () => b.promise)
+      set(h, { x: 1 })
+      await turn()
+      assert.deepEqual(released, [])
+      void h.stop('s')
+      if (closes) h.close('closed')
+      await turn()
+      assert.deepEqual(released, ['a'])
+      x.resolve()
+      await turn()
+      assert.deepEqual(released, ['a'], 'what is before it is borrowed too')
+      b.resolve()
+      await turn()
+      assert.deepEqual(released, ['a', 'b', 'x', 'c', 'd'])
+      finish.resolve()
+      w.jobs[0].resolve()
+      await h.settled()
+    })
+
+  // holds: held.released-in-order
+  test(`${name}: one that a change let go and gave back delays nothing, and what is before it still does`, async (t) => {
+    const { h, w, released, finish } = nested(t)
+    await turn()
+    const a = deferred()
+    void w.jobs[0].scope.use('a', () => a.promise)
+    set(h, { x: 1 })
+    await turn()
+    assert.deepEqual(released, ['x'], 'its release is still open')
+    void h.stop('s')
+    await turn()
+    assert.deepEqual(released, ['x'])
+    a.resolve()
+    await turn()
+    assert.deepEqual(released, ['x', 'a', 'b', 'c', 'd'])
+    finish.resolve()
+    w.jobs[0].resolve()
+    await h.settled()
+  })
+
+  // holds: held.released-in-order
+  for (const hidden of [false, true])
+    test(`${name}: one that was given back unconfirmed hides nobody's place, ${hidden ? 'private' : 'public'}`, async (t) => {
+      // Only what is acquired second, which is `odd`, comes back with no receipt
+      let acquired = 0
+      const calls = (what, _id, job, landed) => {
+        const odd = what === 'acquire' && ++acquired === 2
+        void Promise.resolve(job()).then(
+          (value) => landed({ ok: true, value: odd ? 'no receipt' : value }),
+          (error) => landed({ ok: false, error }),
+        )
+      }
+      const { h } = make(kernel, t, { calls })
+      const w = worker()
+      const released = []
+      const finish = deferred()
+      const hold = (key) => ({
+        acquire: () => key,
+        failed: () => {},
+        release: (held) => (released.push(held), finish.promise),
+      })
+      h.start(
+        's',
+        define({
+          holds: {
+            first: hold('first'),
+            odd: { ...hold('odd'), ...(hidden && { private: true }) },
+            last: hold('last'),
+          },
+          run: { work: w.work },
+        }),
+      )
+      await turn()
+      await turn()
+      const open = deferred()
+      void w.jobs[0].scope.use('first', () => open.promise)
+      assert.deepEqual(released, ['odd'], 'it is given back at once')
+      void h.stop('s')
+      await turn()
+      assert.deepEqual(released, ['odd'])
+      open.resolve()
+      await turn()
+      assert.deepEqual(released, ['odd', 'first', 'last'])
+      finish.resolve()
+      w.jobs[0].resolve()
+      await h.settled()
+    })
+
+  // holds: held.released-in-order
+  for (const closes of [false, true])
+    test(`${name}: a borrow delays nothing of another exit${closes ? ', and neither as the system closes' : ''}`, async (t) => {
+      const { h } = make(kernel, t)
+      const w = worker()
+      const released = []
+      const one = (key) => ({ acquire: () => key, release: (held) => void released.push(held) })
+      for (const key of ['p', 'q'])
+        h.start(key, define({ holds: { h: one(key), i: one(`${key}2`) }, run: { work: w.work } }))
+      await turn()
+      const open = deferred()
+      void w.jobs[1].scope.use('h', () => open.promise)
+      const stopped = h.stop()
+      if (closes) h.close('closed')
+      await turn()
+      assert.deepEqual(released, ['p', 'p2'])
+      open.resolve()
+      for (const job of w.jobs) job.resolve()
+      await stopped
+      await h.settled()
+      assert.deepEqual(released, ['p', 'p2', 'q', 'q2'])
+    })
+
+  // holds: held.released-in-order
+  for (const how of ['stop', 'close'])
+    test(`${name}: one that closes or stops from the release it is in the middle of gives each back once, in order (${how})`, async (t) => {
+      const { h } = make(kernel, t)
+      const w = worker()
+      const released = []
+      const one = (key) => ({
+        acquire: () => key,
+        release: () => {
+          released.push(key)
+          if (key === 'a') void (how === 'close' ? h.close('closed') : h.stop())
+        },
+      })
+      h.start('s', define({ holds: { a: one('a'), b: one('b'), c: one('c') }, run: { work: w.work } }))
+      await turn()
+      const [a, b] = [deferred(), deferred()]
+      void w.jobs[0].scope.use('a', () => a.promise)
+      void w.jobs[0].scope.use('b', () => b.promise)
+      void h.stop('s')
+      await turn()
+      a.resolve()
+      await turn()
+      assert.deepEqual(released, ['a'])
+      b.resolve()
+      w.jobs[0].resolve()
+      await h.settled()
+      assert.deepEqual(released, ['a', 'b', 'c'])
+    })
+
+  // holds: held.released-in-order
+  for (const lands of [
+    ['parent', 'child'],
+    ['child', 'parent'],
+  ])
+    test(`${name}: what is still being acquired as its state is left is given back as each lands, ${lands[0]} first here, and is never lent`, async (t) => {
+      const { h, defects } = make(kernel, t)
+      const log = []
+      const open = { parent: deferred(), child: deferred() }
+      const hold = (key) => ({ acquire: () => open[key].promise, release: () => void log.push(key) })
+      let borrow
+      h.start(
+        's',
+        define({
+          holds: { parent: hold('parent') },
+          initial: 'in',
+          states: {
+            in: {
+              holds: { child: hold('child') },
+              run: { work: (_, { use }) => ((borrow = track(use('parent', () => log.push('lent')))), undefined) },
+            },
+          },
+        }),
+      )
+      const stopped = track(h.stop('s'))
+      await turn()
+      assert.equal(borrow.now, 'WORK_DROPPED')
+      for (const key of lands) {
+        open[key].resolve(key)
+        await turn()
+      }
+      assert.deepEqual([log, stopped.now, defects], [lands, { gave: [] }, []])
+    })
+}
