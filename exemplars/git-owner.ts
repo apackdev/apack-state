@@ -8,7 +8,7 @@
 // its own and sends with what it asks, through both states that pass its ask on. It marks nothing of one selection with
 // what was asked of another.
 import type { Kernel } from '../contract/index.ts'
-import { defineNet, type Read } from '../door/index.ts'
+import { answered, defineNet, type Read } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
 import { host } from './host.ts'
 
@@ -307,7 +307,8 @@ export const owner = (git: Git) =>
               raise({ type: 'READ', selection: input.selection })
               if (outcome.ok) return [...input.paths]
               if (input.selection !== data.selection) return refuse('superseded', outcome.failure.message)
-              return refuse('failed', outcome.failure.message)
+              // Kept, since a refusal that is thrown takes the read back with it
+              return answered(refuse('failed', outcome.failure.message))
             },
           }),
           CHECK: answer({
