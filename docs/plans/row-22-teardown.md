@@ -61,21 +61,31 @@ what it is told is given up on, and nothing takes its place until it has been ki
 killed some seconds after it is told to end, as a desktop does with its server, stops with a shorter limit and has time
 to say what it left.
 
+[The Git owner](../../checks/real/git-owner.test.mjs) is asked for another repository while `git add` still runs past
+the limit, at once and after it was closed. The write is given up on and its session is not closed under it. Neither
+the other repository nor the same one opens for as long as that owner runs, though git ends and the session is then
+closed. An owner started anew opens it. The ask that staged is wanted still where nothing closed the repository
+between, so it goes on, and `settled()` waits for it.
+
 ## Cost
 
 Node 24.16.0 counts the blocks of code that run. The counts move by a few from run to run and do not depend on how busy
 the machine is. The first three columns are the head before the series and each preceding head.
 
-| One | `1e7af99e` | `5d16c076` | `265aa956` | Here |
+| One | `1e7af99e` | `5d16c076` | `60dcd74a` | Here |
 |---|---:|---:|---:|---:|
 | Edit, no holds | 313 | 315 | 319 | 319 |
 | Edit, 100 holds that do not follow it | 281 | 279 | 283 | 283 |
 | Ask that work answers | 540 | 542 | 550 | 586 |
 | Enter and leave, for each hold of 100 | 554.6 | 587.6 | 719.7 | 734.8 |
-| Enter and leave a state with work | 1,089 | 1,098 | 1,122 | 1,166 |
+| Enter and leave a state with work | 1,089 | 1,095 | 1,124 | 1,167 |
 | Stop with one hold | 417 | 439 | 449 | 590 |
 | Drain with one hold | 425 | 450 | 460 | 576 |
 | Close, for each hold of 100 | 16.2 | 23.2 | 26.2 | 37.3 |
+| Launch and its binding, 100 holds in sight | – | – | 179 | 184 |
+| Borrow and give back, 100 others borrowing the same | – | – | 647 | 696 |
+| Cancel work that waits, 100 others waiting | – | – | 501 | 563 |
+| Each more that one piece of work borrows at once | – | – | 35.9 | 37.9 |
 
 Of what a stop gained, 66 blocks came with the change to what was merged, and about 45 with keeping what is owed under
 each run by its number. That is how a stop finds what it waits for, and the rest is its time.
@@ -85,14 +95,14 @@ waits for and at nothing else:
 
 | Blocks for one stop | Varied | 1 | 100 | 1,000 |
 |---|---|---:|---:|---:|
-| Of a state with a hold | Other states that hold something | 786 | 756 | 819 |
+| Of a state with a hold | Other states that hold something | 786 | 760 | 813 |
 | Of a state with a hold | Other states that hold nothing | 579 | 621 | 658 |
 | Of a state with a hold | Others told to end together, still ending | 669 | 784 | 884 |
 | With 5 ms for it | Others still ending, each by a stop of its own | 835 | 1,006 | 1,228 |
 | With 5 ms for it | The same, each with a little less time than the last | 829 | 1,000 | 1,225 |
 
-What growth there is comes from the depth of the kernel's maps. Giving back each of 100 holds takes 307 blocks, and each
-of 1,000 takes 339. A stop of everything with less time takes 25 for each hold of one state that is ending already, and
+What growth there is comes from the depth of the kernel's maps. Giving back each of 100 holds takes 304 blocks, and each
+of 1,000 takes 343. A stop of everything with less time takes 25 for each hold of one state that is ending already, and
 122 to 133 for each of as many states. What one exit gives back has one timer, and what gives nothing back sets none.
 
 Microseconds, as the median and the 10th and 90th percentiles of 30 batches. Each number is the median of five runs,
@@ -119,25 +129,26 @@ on both with the reference.
 Heap for each of 2,000 states that run, each with a hold and work, and what is left of each once all have stopped,
 with forced GC, as the median of five:
 
-| | `1e7af99e` | `5d16c076` | `265aa956` | Here |
+| | `1e7af99e` | `5d16c076` | `60dcd74a` | Here |
 |---|---:|---:|---:|---:|
-| Bytes while it runs | 7,424 | 8,565 | 9,376 | 10,404 |
-| Bytes once it has stopped | 68 | 54 | 47 | 64 |
+| Bytes while it runs | 7,426 | 8,565 | 9,403 | 10,445 |
+| Bytes once it has stopped | 31 | 32 | 57 | 57 |
 
 What is left moves by more than that between runs of one head. With a call that never ends, and with a scheduler that
 never runs what it was given, nothing of the host, its data, its clock or its handles is reachable once it was given up
-on.
+on. A borrow's callback is tried with six kinds of what it can return: a promise, one of another class, a thenable, and
+three in which one leads to another.
 
 Instantiations by `tsc --noEmit --extendedDiagnostics` over `type-tests/*.ts`, with the settings of
 `tsconfig.base.json`. The last column has the type tests this row adds.
 
-| TypeScript | `1e7af99e` | `5d16c076` | `265aa956` | Here, the same files | Here |
+| TypeScript | `1e7af99e` | `5d16c076` | `60dcd74a` | Here, the same files | Here |
 |---|---:|---:|---:|---:|---:|
-| 5.7.3 | 3,129,794 | 3,153,536 | 3,286,759 | 3,288,164 | 3,288,231 |
-| 6.0.3 | 2,145,916 | 2,162,951 | 2,238,177 | 2,239,443 | 2,239,471 |
-| 7.0.2 | 2,355,487 | 2,380,413 | 2,468,437 | 2,470,096 | 2,470,147 |
+| 5.7.3 | 3,129,794 | 3,153,536 | 3,286,673 | 3,288,042 | 3,288,109 |
+| 6.0.3 | 2,145,916 | 2,162,951 | 2,238,100 | 2,239,331 | 2,239,359 |
+| 7.0.2 | 2,355,487 | 2,380,413 | 2,467,194 | 2,468,687 | 2,468,738 |
 
-Each head has its own files. With the files of `1e7af99e` this one takes 3,219,004, 2,190,245 and 2,412,745.
+Each head has its own files. With the files of `1e7af99e` this one takes 3,218,882, 2,190,133 and 2,411,855.
 
 ## What would break these guarantees
 
@@ -156,12 +167,14 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `held.teardown-budget` | Compare a stop with the last deadline given, not the latest | `a stop shortens what has longer though…` |
 | `held.teardown-budget` | Look no more at a release that is asked for past its time | `a release that a step held by the store asks for too late…` |
 | `held.teardown-budget` | Leave a timer for what has ended | `a borrower that returns before it is reported is not, and leaves no timer` |
+| `held.abandonment-visible` | Have what follows a borrow's callback reach what lends | `a borrow that gives a thenable that never ends keeps nothing…`, and with each other thing it can give |
 | `held.abandonment-visible` | Release a handle that an update may still use | `a handle that an unreadable late end may still use is given back by nobody` |
 | `held.abandonment-visible` | Keep the reason of an abort with its stack unread | `work that never ends keeps nothing of the system that gave up on it…` |
 
 Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
-cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one.
-Changes that no test could tell from what was there were removed from the host and the kernels.
+cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one, and
+so do 11 to how a borrow's callback is called and followed. Changes that no test could tell from what was there were
+removed from the host and the kernels.
 
 ## Minimal failures
 

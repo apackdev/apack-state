@@ -10,6 +10,7 @@ import type {
   HoldBinding,
   HoldFailure,
 } from '../contract/index.ts'
+import { whenCalled } from './landing.ts'
 import type { Timed } from './teardown.ts'
 
 export interface Aborts {
@@ -96,18 +97,15 @@ const call = <T>(
   resolve: (value: Awaited<T>) => void,
   reject: (error: unknown) => void,
 ): void =>
-  void new Promise<Awaited<T>>((settle) => {
-    settle(callback(handle, { signal: loan.signal }) as Awaited<T>)
-  }).then(
-    (value) => {
+  whenCalled(
+    () => callback(handle, { signal: loan.signal }),
+    (how) => {
       ended(loan)
-      resolve(value)
-    },
-    (error: unknown) => {
-      ended(loan)
+      // The promise it gave reads the `then` of this once more, as any would: here, where no handler runs
+      if (how.ok) return resolve(how.value as Awaited<T>)
       // Aborted as its work ended, it is likely to end so, and to that work it no longer matters
       if (loan.user.ended) void given.catch(ignore)
-      reject(error)
+      reject(how.error)
     },
   )
 
@@ -223,12 +221,16 @@ export const lending = <I extends Instance>(lender: Lender<I>) => {
       loan.over = () => lender.over(loan)
       const users = (instance.users ??= new Set())
       const active = (by.active ??= new Set())
+      const first = active.size === 0
       users.add(loan)
       active.add(loan)
       lender.began()
-      // What still waits could now be waiting for this. One that was woken is ready, and is looked at again
-      for (const other of by.waits ?? []) {
-        if (other.wake) refuse(other, 'HOLD_BUSY', 'this work borrows something while it would wait for it')
+      // What still waits could now be waiting for this. One that was woken is ready, and is looked at again. While
+      // something is borrowed nothing begins to wait, so only the first of what is borrowed together finds any
+      if (first) {
+        for (const other of by.waits ?? []) {
+          if (other.wake) refuse(other, 'HOLD_BUSY', 'this work borrows something while it would wait for it')
+        }
       }
       call(callback, handle, loan, given, resolve, reject)
     }

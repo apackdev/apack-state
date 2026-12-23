@@ -520,6 +520,57 @@ export const borrow: readonly Case[] = [
     },
   },
   // holds: held.borrow-target
+  // holds: reconcile.args-that-throw
+  {
+    name: 'args that throws what says another thing each time it is read has one reason, whoever is told of it',
+    run: (kernel) => {
+      const work = nothing
+      let reads = 0
+      const thrown = Object.defineProperty(new Error(), 'message', { get: () => `reason ${++reads}` })
+      const args = (data: { readonly [field: string]: unknown }): never | unknown => {
+        if (data['key'] === '!') throw thrown
+        return data['key']
+      }
+      const from = ['key']
+      const declared: Record<string, Partial<Def>> = {
+        'a hold': { holds: { it: { ...thing, args } } },
+        'a hold that follows': { holds: { it: { ...follows, args } } },
+        'a write': { write: { args, work, done: nothing } },
+        'a run': { run: { args, work } },
+        'a load': { loads: { it: { from, args, work, done: nothing } } },
+        'a follow': { follows: { it: { from, args, feature: 'f', view: 'v', updated: nothing } } },
+        'a start': { starts: { it: { from, args: (data) => (args(data), {}), state: define({}) } } },
+        'a call': { calls: { it: { kind: 'many', args: (_input, data) => args(data), work } } },
+      }
+      for (const [what, parts] of Object.entries(declared)) {
+        for (const later of [false, true]) {
+          const b = bench(kernel)
+          reads = 0
+          b.start(
+            's',
+            define({
+              data: { key: later ? 'A' : '!' },
+              on: { ...moves, CALL: (_event, { call }) => void call('it') },
+              ...parts,
+            }),
+          )
+          if (later) b.event('s', set('!'))
+          if (what === 'a call') b.event('s', 'CALL')
+          // These are asked for their args as they are entered, and not again
+          const asked = !later || !['a hold', 'a write', 'a run'].includes(what)
+          const said = of(b.all, 'defect').map(({ message }) => message.slice(message.indexOf('reason')))
+          equal([reads, said], asked ? [1, ['reason 1']] : [0, []], `${what}, ${later ? 'later' : 'at once'}`)
+          for (const { failure } of of(b.all, 'availability').filter(({ status }) => status === 'failed')) {
+            equal([failure?.phase, failure?.cause.message], ['select', 'reason 1'], `why ${what} cannot be borrowed`)
+            ok(failure?.cause.error === thrown, 'with what was thrown, as it was')
+          }
+          const holds = asked && what.startsWith('a hold') ? 1 : 0
+          equal(of(b.all, 'availability').filter(({ status }) => status === 'failed').length, holds, 'and it is said')
+        }
+      }
+    },
+  },
+  // holds: held.borrow-target
   {
     name: 'a poll borrows what its input was selected with, and only another input or a reload selects again',
     run: (kernel) => {

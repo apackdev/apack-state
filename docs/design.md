@@ -510,8 +510,9 @@ and a release with whatever it waits for. What a state wants still has none, how
 - **What `stop` and `drain` give is for a person to read.** It says what the host did not see end. It does not say
   that something exclusive is free. The adapter that owns it has to, as
   [the owner of real processes](../checks/real/teardown.test.mjs) does for each session.
-- **`settled()`** resolves once everything has ended or was given up on. After a `close()`, which ends nothing by a
-  step, the defects are the only account of what did not end.
+- **`settled()`** resolves once everything has ended or was given up on. What is still wanted has no limit, and it
+  waits for that, as for work whose borrow alone was given up on. After a `close()`, which ends nothing by a step, the
+  defects are the only account of what did not end.
 
 The limits bound what the host waits for, and nothing else. A store that is not durable yet spends them and is not
 cut short by them, since nothing is released before the step that lets it go has left: its own bounds are `sync`'s.
@@ -996,8 +997,11 @@ Settled in it, each a claim in [claims.md](claims.md):
   including when a clock fires before returning its cancellation function.
   A thenable can settle synchronously in a different handler. Resolving, rejecting, following
   another thenable, notifying an immediate listener and draining cleanup on abort all suspend
-  that handler. Typed and raw work, acquisition and release share this rule. The host keeps
-  each then call in its own promise job. A direct call can follow synchronous links immediately.
+  that handler. Typed and raw work, what a borrow's callback returns, acquisition and release share
+  this rule. The host keeps each then call in its own promise job. A direct call can follow
+  synchronous links immediately. The promise `use` gives reads the `then` of what it is settled with
+  once more, as every promise does, in a job no handler runs in. The borrow is over by then, so an
+  object whose `then` is a function only on that second read is followed as the language follows it.
   A thenable that removes its `then` method can resolve to itself as a plain value or handle.
   The tools check uses TypeScript declarations to flag unguarded calls and callbacks at these
   interfaces. Tests exercise synchronous reentry, including calls through dynamic providers.

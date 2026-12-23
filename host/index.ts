@@ -28,12 +28,13 @@ import { targetOf } from '../contract/index.ts'
 import { outsideHandler, inspectingResult } from '../contract/change.ts'
 import { entryPoints, revocableReport } from '../contract/ports.ts'
 import type { Adapter } from '../contract/ownership.ts'
-import { acquireEntry, adopt, inspectThenable, type WorkValue } from '../contract/work.ts'
+import { acquireEntry, inspectThenable, type WorkValue } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
 import { mirrors, suspendMirrors } from '../contract/mirrors.ts'
 import { uncertain } from '../contract/selection.ts'
 import { type Aborts, type Borrower, lending, type Loan } from './borrow.ts'
 import { type Job, jobOf, type JobResult } from './job.ts'
+import { later, whenThere } from './landing.ts'
 import { Invocation } from './resource-context.ts'
 import {
   giveUpOn,
@@ -660,40 +661,7 @@ const resourceFailure = (result: Extract<Landed, { ok: false }>) => {
   return failed(error, { parent: result, resource: { code } })
 }
 
-const later = (run: () => void): void => {
-  void Promise.resolve().then(run)
-}
-
-/** Lands what a job gave once it is there. A promise that never settles keeps `landed` and nothing beside it. */
-const whenThere = (
-  read: Exclude<ReturnType<typeof inspectThenable>, WorkValue | { kind: 'threw' }>,
-  landed: (how: Landed) => void,
-): void => {
-  const success = (value: unknown) => landed({ ok: true, value })
-  const failure = (error: unknown) => landed({ ok: false, error })
-  const { target, fn } = read
-  const native = Promise.prototype.then
-  if (fn === native) {
-    try {
-      if ((target as object).constructor === Promise) {
-        Reflect.apply(native, target, [success, failure])
-        return
-      }
-    } catch (error) {
-      return later(() => failure(error))
-    }
-  }
-  later(() =>
-    adopt(
-      target,
-      fn,
-      (value) => later(() => success(value)),
-      (error) => later(() => failure(error)),
-      undefined,
-      later,
-    ),
-  )
-}
+/** The same for a promise of what a door has read already, whose box alone goes through promise resolution. */
 const whenBoxed = (pending: PromiseLike<WorkValue>, landed: (how: Landed) => void): void =>
   void Promise.resolve(pending).then(
     ({ value }) => landed({ ok: true, value }),

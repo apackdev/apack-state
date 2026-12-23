@@ -1146,20 +1146,21 @@ const argsOf = (
     const input = args(visible(r, depth))
     return { input: captureArgs(w, input, `the args of ${what}`) }
   } catch (error) {
+    const failed = selectFailure(error)
     defect(
       w,
-      `${whereOf(r.ref, r.path.slice(0, depth))}: the args of its ${what} threw, so it was not started: ${textOf(error)}`,
+      `${whereOf(r.ref, r.path.slice(0, depth))}: the args of its ${what} threw, so it was not started: ${failed.message}`,
       {
         ref: r.ref,
         ...(isRefused(error) ? {} : { error }),
         inStep: true,
       },
     )
-    return { failed: selectFailure(error) }
+    return { failed }
   }
 }
 
-/** Why there is nothing to acquire with, as whoever would borrow it is told. */
+/** Why there is nothing to acquire with, as whoever would borrow it is told. Its defect says the same: it is read once. */
 const selectFailure = (error: unknown): WorkFailure =>
   Object.freeze({ kind: 'failed', message: textOf(error), ...(isRefused(error) ? {} : { error }) })
 
@@ -2840,12 +2841,12 @@ const desired = (w: Working, hold: HoldEntry): HoldEntry => {
       if (failure && !failure.blocked && !same(input, failure.input)) failure = undefined
     }
   } catch (error) {
-    defect(w, `${where}: hold ${name} could not select its args: ${textOf(error)}`, {
+    invalid = selectFailure(error)
+    defect(w, `${where}: hold ${name} could not select its args: ${invalid.message}`, {
       ref,
       ...(isRefused(error) ? {} : { error }),
       inStep: true,
     })
-    invalid = selectFailure(error)
   }
   return { ...hold, revision, target, values, failure, invalid, invalidatedBy: target ? undefined : because }
 }

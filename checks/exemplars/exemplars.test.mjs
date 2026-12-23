@@ -685,6 +685,50 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     }
   })
 
+  test(`the host the exemplars run on counts a borrow from before its callback is called, on ${name}`, async () => {
+    for (const ends of ['returns', 'throws', 'rejects']) {
+      const h = host(kernel)
+      const log = []
+      let finish
+      const open = new Promise((resolve) => (finish = resolve))
+      h.start(
+        's',
+        define({
+          holds: {
+            item: { acquire: () => 'item', release: () => void log.push('released') },
+            slow: { acquire: () => new Promise(() => {}), release: () => {} },
+          },
+          run: {
+            work: async (_input, { use }) => {
+              const waits = use('slow', () => log.push('lent')).catch(({ code }) => log.push(code))
+              await use('item', (_held, { signal }) => {
+                // It stops the state it is lent by before it has given anything back
+                h.stop('s')
+                log.push(`told: ${signal.aborted}`)
+                if (ends === 'throws') throw new Error('no')
+                return open.then(() => {
+                  log.push('used')
+                  if (ends === 'rejects') throw new Error('no')
+                })
+              }).catch(({ message }) => log.push(message))
+              await waits
+            },
+          },
+        }),
+      )
+      await h.turn()
+      const called = ['told: true', 'WORK_DROPPED']
+      if (ends === 'throws') equal(log.toSorted(), [...called, 'no', 'released'].toSorted())
+      else {
+        equal(log.toSorted(), called.toSorted(), 'it is not released while its callback goes on')
+        finish()
+        await h.turn()
+        equal(log.slice(2).toSorted(), ['used', ...(ends === 'rejects' ? ['no'] : []), 'released'].toSorted())
+        equal(log[2], 'used')
+      }
+    }
+  })
+
   test(`the host the exemplars run on gives back in order what one exit lets go of, on ${name}`, async () => {
     for (const [borrows, updating] of [
       [true, false],

@@ -29,6 +29,18 @@ const track = (promise) => {
   return seen
 }
 
+/* oxlint-disable unicorn/no-thenable -- what a program returns can be a promise of its own, and lead to another */
+/** What a callback can return that is there only once `end` or `fail` is called, by what `resolve` was handed. */
+const pendings = {
+  'a promise': (keep) => new Promise(keep),
+  'a promise of another class': (keep) => new (class extends Promise {})(keep),
+  'a thenable': (keep) => ({ then: keep }),
+  'a thenable that led to another': (keep) => ({ then: (end) => end({ then: keep }) }),
+  'a promise that led to a thenable': (keep) => new Promise((end) => end({ then: keep })),
+  'a thenable that led to a promise': (keep) => ({ then: (end) => end(new Promise(keep)) }),
+}
+/* oxlint-enable unicorn/no-thenable */
+
 /** The clock a test moves, but for what is to be looked at in a turn, which has the turn it would have on a real one. */
 const withTurns = () => {
   const clock = manualClock()
@@ -1557,6 +1569,15 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       holds: { a: { acquire: () => 1, release: nothing } },
       run: { work: (_input, scope) => scope.use('a', (_held, borrow) => keep([scope, borrow])) },
     }),
+    ...Object.fromEntries(
+      Object.entries(pendings).map(([gives, pending]) => [
+        `a borrow that gives ${gives}`,
+        (keep) => ({
+          holds: { a: { acquire: () => 1, release: nothing } },
+          run: { work: (_input, scope) => scope.use('a', (_held, borrow) => keep([scope, borrow], pending)) },
+        }),
+      ]),
+    ),
     'a borrow of work that has ended': (keep) => ({
       holds: { a: { acquire: () => 1, release: nothing } },
       run: {
@@ -1572,8 +1593,9 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           setFlagsFromString('--expose-gc')
           const gc = runInNewContext('gc')
           const held = []
-          const keep = (scope) => {
-            const promise = new Promise(nothing)
+          const keep = (scope, pending = pendings['a promise']) => {
+            // What it is ended by is kept too, as by whoever was to call it
+            const promise = pending((...ends) => void held.push(...ends))
             held.push(scope, promise)
             return promise
           }
@@ -1626,6 +1648,50 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       }
     }
   }
+
+  // holds: held.borrow-lifetime
+  test(`${name}: a borrow that ends after it was given up on has its handle given back then and once, whatever it gave`, async (t) => {
+    const unreadable = () =>
+      // oxlint-disable-next-line unicorn/no-thenable -- one whose end nobody can read
+      Object.defineProperty({}, 'then', {
+        get: () => {
+          throw new Error('unreadable')
+        },
+      })
+    for (const [gives, pending] of Object.entries(pendings))
+      for (const [how, finish, told] of [
+        ['ends', ([end]) => end('given'), 'given'],
+        ['fails', ([, fail]) => fail(new Error('no')), 'no'],
+        ['ends as what cannot be read', ([end]) => end(unreadable()), 'unreadable'],
+      ]) {
+        const { h, clock, defects } = make(kernel, t)
+        const log = []
+        let ends
+        const use = (_input, scope) =>
+          scope
+            .use('a', () => pending((...both) => void (ends = both)))
+            .then(
+              (value) => log.push(value),
+              ({ message }) => log.push(message),
+            )
+        h.start(
+          's',
+          define({ holds: { a: { acquire: () => 1, release: () => void log.push('released') } }, run: { work: use } }),
+        )
+        await turn()
+        const stopped = track(h.stop('s'))
+        clock.advance(10_000)
+        await turn()
+        const said = `${gives} ${how}`
+        assert.ok(stopped.now.length > 0, said)
+        assert.deepEqual([log, defects.length > 0], [[], true], said)
+        finish(ends)
+        await turn()
+        await turn()
+        assert.deepEqual(log, ['released', told], `${said}: the borrow ends before whoever asked is told`)
+        assert.ok(h.idle())
+      }
+  })
 
   // holds: held.abandonment-visible
   test(`${name}: a borrow given up on before its work has ended keeps nothing of the system either`, async () => {

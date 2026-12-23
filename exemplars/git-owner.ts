@@ -6,7 +6,7 @@
 // borrows that session, and has the one selected as its input was or none. A selection has a number of its own, so the
 // same directory selected again is another. The panel sends that number with what it asks, through both states that
 // pass its ask on, and marks nothing of one selection with what was asked of another.
-import { given, type Kernel } from '../contract/index.ts'
+import type { Kernel } from '../contract/index.ts'
 import { defineNet, type Read } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
 import { host } from './host.ts'
@@ -158,55 +158,63 @@ type Net = {
 const net = defineNet<Net>()
 
 type OwnerShape = {
-  data: { last: number }
+  /** The last selection by its number, with its directory until it is closed. */
+  data: { selection: number; directory: string | null; failure: string | null }
+  holds: { session: RepositorySession | null }
   initial: 'closed'
-  states: {
-    closed: {}
-    open: {
-      given: { selection: Selection }
-      data: { read: number; failure: string | null }
-      holds: { session: RepositorySession }
-    }
-  }
+  states: { closed: {}; open: { data: { read: number } } }
+}
+
+const selecting = (directory: string, { selection }: { readonly selection: number }) => ({
+  selection: selection + 1,
+  directory,
+  failure: null,
+})
+/** Only an open state borrows, and it is bound to what was selected then. */
+const opened = (session: RepositorySession | null): RepositorySession => {
+  if (!session) throw new Error('no repository is selected')
+  return session
 }
 
 /** Owns the repository that is selected: the one place that opens, uses and closes it. */
 export const owner = (git: Git) =>
   net.define('git')<OwnerShape, { type: 'CHANGED'; selection: number }>()({
-    data: { last: 0 },
+    data: { selection: 0, directory: null, failure: null },
     initial: 'closed',
+    // Held by neither state but by what both are in, so one is closed before the next is opened whatever came between
+    // them, and nothing is opened after one that could not be closed
+    holds: (hold) => ({
+      session: hold({
+        from: ['selection', 'directory'],
+        args: ({ selection, directory }) => (directory === null ? null : { id: selection, directory }),
+        acquire: async (selection: Selection | null, scope) => selection && (await openSession(git, selection, scope)),
+        release: (session) => session?.close(),
+        failed: (failure) => ({ data: { failure: failure.message } }),
+      }),
+    }),
     on: {
       SELECT: ({ directory }, { data, tell }) => {
-        const id = data.last + 1
-        tell('panel', { type: 'SELECTED', selection: id })
-        return { at: 'open', data: { last: id, selection: { id, directory } } }
+        const selected = selecting(directory, data)
+        tell('panel', { type: 'SELECTED', selection: selected.selection })
+        return { at: 'open', data: selected }
       },
     },
     states: {
       closed: {},
       open: {
-        data: { selection: given, read: 0, failure: null },
-        holds: (hold) => ({
-          session: hold({
-            from: ['selection'],
-            args: ({ selection }) => selection,
-            acquire: (selection, scope) => openSession(git, selection, scope),
-            release: (session) => session.close(),
-            failed: (failure) => ({ data: { failure: failure.message } }),
-          }),
-        }),
+        data: { read: 0 },
         on: {
-          // The state is kept and only what it has selected changes, so the next is opened once this one is closed
+          // The state is kept, so what was asked of the last selection still ends as it would have
           SELECT: ({ directory }, { data, tell }) => {
-            const id = data.last + 1
-            tell('panel', { type: 'SELECTED', selection: id })
-            return { data: { last: id, selection: { id, directory }, failure: null } }
+            const selected = selecting(directory, data)
+            tell('panel', { type: 'SELECTED', selection: selected.selection })
+            return { data: selected }
           },
           READ: ({ selection }, { data }) =>
-            selection === data.selection.id ? { data: { read: data.read + 1 } } : undefined,
+            selection === data.selection ? { data: { read: data.read + 1 } } : undefined,
           CLOSE: (_event, { tell }) => {
             tell('panel', { type: 'SELECTED', selection: null })
-            return { at: 'closed' }
+            return { at: 'closed', data: { directory: null } }
           },
         },
         internal: {
@@ -216,11 +224,11 @@ export const owner = (git: Git) =>
           // The number is part of what is asked for, so another selection is read anew and by its own session
           status: load({
             from: ['selection', 'read'],
-            args: ({ selection, read }) => ({ selection: selection.id, read }),
-            work: (_input, { use }) => use('session', (session) => session.readStatus()),
+            args: ({ selection, read }) => ({ selection, read }),
+            work: (_input, { use }) => use('session', (session) => opened(session).readStatus()),
             done: (outcome, { data, tell }) => {
               if (!outcome.ok) return { data: { failure: outcome.failure.message } }
-              tell('panel', { type: 'STATUS', selection: data.selection.id, files: outcome.value })
+              tell('panel', { type: 'STATUS', selection: data.selection, files: outcome.value })
               return undefined
             },
           }),
@@ -228,21 +236,21 @@ export const owner = (git: Git) =>
         answers: (answer) => ({
           STAGE: answer({
             prepare: ({ selection, paths }, { data, refuse }) => {
-              if (selection !== data.selection.id) throw refuse('superseded', 'another repository was selected')
+              if (selection !== data.selection) throw refuse('superseded', 'another repository was selected')
               return { selection, paths }
             },
-            work: ({ paths }, { use }) => use('session', (session) => session.stage(paths)),
+            work: ({ paths }, { use }) => use('session', (session) => opened(session).stage(paths)),
             done: (outcome, { input, data, refuse, raise }) => {
               // Read again however it went: a stage that failed may have staged some
               raise({ type: 'READ', selection: input.selection })
               if (outcome.ok) return [...input.paths]
-              if (input.selection !== data.selection.id) return refuse('superseded', outcome.failure.message)
+              if (input.selection !== data.selection) return refuse('superseded', outcome.failure.message)
               return refuse('failed', outcome.failure.message)
             },
           }),
           CHECK: answer({
-            prepare: (_args, { data }) => data.selection.id,
-            work: (_id, { use }) => use('session', (session) => session.check()),
+            prepare: (_args, { data }) => data.selection,
+            work: (_id, { use }) => use('session', (session) => opened(session).check()),
             // What a check finds is read after it, and is read where it failed or nothing watches too
             done: (outcome, { input, raise }) => {
               raise({ type: 'READ', selection: input })
@@ -301,15 +309,22 @@ const scripted = () => {
   const stages: (() => void)[] = []
   let changed: ((paths: readonly string[]) => void) | undefined
   let opening: (() => void) | undefined
+  let unwatching: Promise<void> | undefined
   const git: Git = {
     subscribe: async (directory) => {
       log.push(`watch ${directory}`)
-      return { unsubscribe: async () => void log.push(`unwatch ${directory}`) }
+      return {
+        unsubscribe: async () => {
+          log.push(`unwatch ${directory}`)
+          await unwatching
+        },
+      }
     },
     repository: (directory) => {
       log.push(`open ${directory}`)
-      opening?.()
+      const then = opening
       opening = undefined
+      then?.()
       const files: Files = { 'a.ts': false, 'b.ts': false }
       return {
         noteChanged: (paths) => void log.push(`note ${paths.join()}`),
@@ -342,11 +357,17 @@ const scripted = () => {
     stages,
     /** Does this as the next repository is being opened. */
     asOpening: (then: () => void) => void (opening = then),
+    /** Has no watch end until what this gives is called. */
+    slowly: () => {
+      let end!: () => void
+      unwatching = new Promise((resolve) => (end = resolve))
+      return end
+    },
   }
 }
 
 export const run = async (kernel: Kernel): Promise<void> => {
-  const { git, log, change, stages, asOpening } = scripted()
+  const { git, log, change, stages, asOpening, slowly } = scripted()
   const h = host(kernel)
   h.start('panel', panel)
   h.start('git', owner(git))
@@ -406,10 +427,44 @@ export const run = async (kernel: Kernel): Promise<void> => {
   await h.settled()
   equal(taken(), ['unwatch /a', 'close /a'], 'its watch is confirmed closed before the repository is')
 
+  h.send('git', { type: 'SELECT', directory: '/a' })
+  await h.settled()
+  taken()
+  const end = slowly()
+  h.send('git', { type: 'CLOSE' })
+  equal(shown(), { selection: null, files: {}, staging: 0, error: null }, 'the panel is told that none is selected')
+  const none = [await h.ask('git', 'STAGE', { selection: 4, paths: ['b.ts'] }), await h.ask('git', 'CHECK')]
+  equal(
+    none.map((outcome) => outcome.ok || outcome.failure.kind),
+    ['unavailable', 'unavailable'],
+    'and nobody answers for it',
+  )
+  h.send('git', { type: 'SELECT', directory: '/b' })
+  await h.turn()
+  equal(taken(), ['unwatch /a'], 'one that is selected while the last still closes waits for it as any other does')
+  end()
+  await h.settled()
+  equal(taken(), ['close /a', 'open /b', 'watch /b', 'read /b'], 'and is opened then')
+  h.send('git', { type: 'CLOSE' })
+  await h.settled()
+  taken()
+
   asOpening(() => h.send('git', { type: 'SELECT', directory: '/b' }))
   h.send('git', { type: 'SELECT', directory: '/a' })
   await h.settled()
   const opened = ['open /a', 'close /a', 'open /b', 'watch /b', 'read /b']
   equal(taken(), opened, 'one that is replaced as it opens is closed again, with no watch begun')
+
+  asOpening(() => {
+    throw new Error('no such repository')
+  })
+  h.send('git', { type: 'SELECT', directory: '/c' })
+  await h.settled()
+  const failure = () => h.read('git')?.data['failure']
+  ok(failure(), 'one that could not be opened says so')
+  h.send('git', { type: 'SELECT', directory: '/a' })
+  equal(failure(), null, 'until another is selected')
+  await h.settled()
+  equal(taken().slice(-3), ['open /a', 'watch /a', 'read /a'], 'which is opened, since nothing was left open')
   ok(h.idle() && h.defects().length === 0, `with nothing owed and nothing reported: ${h.defects().join()}`)
 }
