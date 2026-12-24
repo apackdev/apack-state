@@ -89,6 +89,14 @@ const behind = () => {
   }
 }
 
+/** Starts the four that the exemplar is of. */
+const all = (sys, real) => ({
+  panel: sys.start('panel', panel),
+  git: sys.start('git', owner(real.git), { run: '1' }),
+  commit: sys.start('commit', commit),
+  code: sys.start('code', code),
+})
+
 /** Real git and a real watch, with what is done to them in order, and where a test says so what goes wrong. */
 const platform = ({ startFails, checkFails, checking = async () => {}, unsubscribe = async () => {} } = {}) => {
   const log = []
@@ -185,13 +193,6 @@ const platform = ({ startFails, checkFails, checking = async () => {}, unsubscri
     },
   }
 }
-
-const all = (sys, real) => ({
-  panel: sys.start('panel', panel),
-  git: sys.start('git', owner(real.git), { run: '1' }),
-  commit: sys.start('commit', commit),
-  code: sys.start('code', code),
-})
 
 const running = async (t, start, real) => {
   const store = sqliteStore()
