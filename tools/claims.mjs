@@ -469,7 +469,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.result-is-awaited',
-    says: 'A promise work gives is followed to what it settles with, and so is one a borrow’s callback gives, as both are when they run. The value of an outcome, wherever a `done` is handed one, and of what `use` gives is typed so, never as a promise, and in generic code as `Awaited` of its type.',
+    says: 'A promise work gives is followed to what it settles with, and so is one a borrow’s callback gives, as both are when they run. The value of an outcome, wherever a `done` is handed one, and of what `use` gives is typed so, never as a promise, and in generic code as `Awaited` of its type. Of work with several signatures it is what comes of the one that a call with its input picks, or of each that the call may pick where a type does not tell which.',
     from: 'second review of pull request 300',
     needs: TYPES,
   },

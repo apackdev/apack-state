@@ -695,6 +695,8 @@ declare const maybeOptions: { readonly after: number } | undefined
 declare const optionalAfter: { readonly after?: number }
 declare const untypedOptions: any
 declare const eitherOptions: { readonly after: number; readonly whenArmd?: 'ignore' } | { readonly after: number }
+declare const heldOrNone: { whenArmed: 'ignore' } | undefined
+declare const heldAfter: { after: number } | undefined
 declare const eitherOrNone: { readonly whenArmd?: 'ignore' } | undefined
 
 // holds: timer.built-by-kind
@@ -738,6 +740,8 @@ export const timersBuilt = [
       optDyn: { single: 'at arm' }
       optEach: 'each'
       optNone: { single: 'at arm' }
+      optStep: { single: 'at arm' }
+      optHeld: { single: 'at arm' }
       badOptUnion: 'single'
     }
   }>()({
@@ -748,6 +752,10 @@ export const timersBuilt = [
       optDyn: single({ whenArmed: flag ? 'ignore' : 'restart' }),
       optEach: each({ after: 100, expired: flag ? ({ key }) => void key : undefined }),
       optNone: single(undefined),
+      optStep: single(flag ? { whenArmed: 'ignore', expired: ({ data }) => ({ data: { n: data.n + 1 } }) } : undefined),
+      optHeld: single(
+        flag ? { whenArmed: 'ignore', expired: ({ data }) => ({ data: { n: data.n + 1 } }) } : heldOrNone,
+      ),
       // @ts-expect-error a key that is no option is refused where expired may be left out too
       badOptUnion: single({ after: 100, whenArmd: 'ignore', expired: flag ? () => {} : undefined }),
     }),
@@ -778,6 +786,9 @@ export const timersBuilt = [
       badSaidMaybe: { single: 'at arm' }
       badSaidOpen: { single: 'at arm' }
       badSaidMissing: { single: 'at arm' }
+      badStep: { single: 'at arm' }
+      badStepAfter: { single: 'at arm' }
+      badHeldAfter: { single: 'at arm' }
     }
   }>()({
     data: { n: 0 },
@@ -810,6 +821,12 @@ export const timersBuilt = [
       badSaidOpen: single<{ whenArmed?: 'ignore' | 'restart' | undefined } | undefined>({ after: 100 }),
       // @ts-expect-error the `after` too
       badSaidMissing: single<{ after?: undefined; whenArmed?: 'ignore'; expired?(): void } | undefined>({ after: 1 }),
+      // @ts-expect-error a step that may be given is held to its state's data
+      badStep: single(flag ? { whenArmed: 'ignore', expired: ({ data }) => ({ data: { m: data.n } }) } : undefined),
+      // @ts-expect-error and no `after` may be given beside it
+      badStepAfter: single(flag ? { after: 1, expired: ({ data }) => ({ data: { n: data.n } }) } : undefined),
+      // @ts-expect-error nor in its place
+      badHeldAfter: single(flag ? { whenArmed: 'ignore', expired: ({ data }) => ({ data }) } : heldAfter),
     }),
   }),
   state<{

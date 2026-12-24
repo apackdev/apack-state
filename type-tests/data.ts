@@ -1,7 +1,7 @@
 // What a handler is given and what is read from a state: what cannot be assigned, what is handed on as it is, and what
 // a change and a definition hold each field to. Each refusal is under the `@ts-expect-error` that fails the build if
 // it compiles. Nothing here runs.
-import { state, defineNet, type Next, type Outcome } from '../door/index.ts'
+import { answered, prepared, state, defineNet, type Next, type Outcome } from '../door/index.ts'
 import type { System } from '../runtime/index.ts'
 
 declare const sys: System
@@ -256,6 +256,7 @@ export const changingAny = (): Next<any, ''> => ({ data: { n: 1 } })
 const fails = (): never => {
   throw new Error('it always does')
 }
+type CountAsks = { GET: { args: string; answer: number }; PUT: { args: string; answer: number } }
 type Counts = { data: { count: number }; calls: { go: 'single'; keyed: 'each' } }
 // holds: data.change-typed
 export const finished = [
@@ -307,5 +308,34 @@ export const finished = [
     run: (run) => run({ work: fails, done: (_failed) => ({ data: { cuont: 1 } }) }),
     // @ts-expect-error a write of it
     write: (write) => write({ args: () => 1, work: fails, done: (_failed) => ({ data: { cuont: 1 } }) }),
+  }),
+  state<{ data: { count: number } }, never, CountAsks>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      GET: answer({
+        prepare: (at) => prepared(at, { data: { count: 1 } }),
+        work: async (at) => at.length,
+        done: () => answered(1, { data: { count: 1 } }),
+      }),
+      PUT: answer({
+        // @ts-expect-error what an answer hands its work on with
+        prepare: (at) => prepared(at, { data: { cuont: 1 } }),
+        work: async (at) => at.length,
+        done: () => 1,
+      }),
+    }),
+  }),
+  state<{ data: { count: number } }, never, CountAsks>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      // @ts-expect-error and what it ends with
+      GET: answer({ work: async () => 1, done: () => answered(1, { data: { cuont: 1 } }) }),
+      PUT: answer({
+        prepare: (at) => prepared(at),
+        work: async (at) => at.length,
+        // @ts-expect-error with a `prepare` too
+        done: () => answered(1, { data: { cuont: 1 } }),
+      }),
+    }),
   }),
 ]
