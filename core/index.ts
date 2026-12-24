@@ -2471,6 +2471,7 @@ const launchAnswer = (
   forward: ForwardTarget | undefined,
   borrows?: Lent,
 ): void => {
+  const from = must(asked.from)
   const id = nextId(w)
   const now = current(w, ref)
   const level = must(now.levels[asked.depth])
@@ -2489,7 +2490,7 @@ const launchAnswer = (
     decl: 0,
     flying: true,
     aborted: false,
-    from: asked.from,
+    from,
     args: asked.args,
     input,
     by: asked.by,
@@ -2503,7 +2504,7 @@ const launchAnswer = (
   w.s.busy++
   owe(w, id, now.line, now.owner)
   setRunning(w, { ...now, levels: withLevel(now.levels, asked.depth, { ...level, work: put(level.work, id, true) }) })
-  if (asked.from !== undefined) askWork(w, asked.from, asked.by, id, true)
+  askWork(w, from, asked.by, id, true)
   // Its work answers the ask, so the launch names it: the host runs what settles it inside that ask's delivery
   w.out.push({
     kind: 'launch',
@@ -2511,7 +2512,7 @@ const launchAnswer = (
     ref,
     fn,
     input,
-    ...(asked.from === undefined ? {} : { asked: asked.from }),
+    asked: from,
     ...borrowing(borrows),
   })
   // The change made before this can have ended the work that asked
@@ -2559,7 +2560,8 @@ const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcom
   if (target !== undefined) {
     if (current(w, ref).levels[asked.depth]?.entry !== asked.entry)
       throw new Refused(`the change beside the forwarded answer to ${asked.name} left the state that answers it`)
-    return void launchAnswer(w, ref, asked, FORWARD_WORK, target, undefined, target)
+    // Once whoever asked has gone the answer goes nowhere, so nobody is asked for it
+    if (asked.from !== undefined) return void launchAnswer(w, ref, asked, FORWARD_WORK, target, undefined, target)
   }
   return { ok: true, value: answer }
 }

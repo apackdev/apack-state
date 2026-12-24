@@ -296,7 +296,8 @@ export interface AnswerScope extends StepScope {
   readonly refuse: (kind: string, message: string, data?: Data) => Refusal
   /**
    * What to return to answer with the answer of another: the same ask, by name and args, of a state of this
-   * system or of a peer. Its answer is this one's, and so is a refusal, of the kind it was refused as.
+   * system or of a peer. Its answer is this one's, and so is a refusal, of the kind it was refused as. A `done` that
+   * forwards once whoever asked has gone asks nobody.
    */
   readonly forward: (to: string | Peer | Root) => Forwarded
 }

@@ -487,7 +487,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.ask-ends-with-it',
-    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started, and so does one whose own answer ends the work that made it. What was asked for an answer that nobody has a use for since ends with it, however long that goes on. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress.',
+    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started, and so does one whose answer waits for work and is begun by a change that ends the work that asked. One answered at once is answered, though its answer ends that work. What was asked for an answer that nobody has a use for since ends with it, however long that goes on. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress.',
     from: `${RFC} §2.4`,
     needs: BEHAVIOUR,
   },
@@ -611,7 +611,7 @@ export const CLAIMS = [
   },
   {
     id: 'answer.forward',
-    says: '`forward(to)` asks a state of this system, a root or a peer the same ask, by name and arguments, and answers with its outcome: its value, or its refusal, with the kind it was refused as and what that carries. Its entry in the configuration is plain data (`{ to, ask, args }`), not functions. Beside a change in `answered`, a change that leaves the answering state is refused; leaving the state while forwarded ends the ask `abandoned`. What is neither an address, a root nor a peer is refused.',
+    says: '`forward(to)` asks a state of this system, a root or a peer the same ask, by name and arguments, and answers with its outcome: its value, or its refusal, with the kind it was refused as and what that carries. Its entry in the configuration is plain data (`{ to, ask, args }`), not functions. Beside a change in `answered`, a change that leaves the answering state is refused; leaving the state while forwarded ends the ask `abandoned`. A `done` that forwards once whoever asked has gone asks nobody, as its answer goes nowhere. What is neither an address, a root nor a peer is refused.',
     from: 'core-kernel parity, item 6; held-at-the-edge RFC §6.1',
     needs: { ...BEHAVIOUR, ...TYPES },
   },

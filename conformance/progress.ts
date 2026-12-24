@@ -347,6 +347,7 @@ export const progress: readonly Case[] = [
             // Each leaves the state whose work asked it, as it is answered
             QUIT: { prepare: () => prepared(1, { at: 'off' }), work: () => {} },
             CLOSE: { prepare: () => prepared(1, { at: 'off' }), work: () => {}, done: () => 'closed' },
+            NOW: () => answered('now', { at: 'off' }),
             PASS: (_args, { forward }) => answered(forward('slow'), { at: 'off' }),
           },
           states: {
@@ -407,6 +408,10 @@ export const progress: readonly Case[] = [
             equal(of(b.settle(work, gave), 'answer'), [], `${name}: and it answers nobody`)
           }
         }
+        // An answer given at once is given, though it ends the work that asked for it
+        again()
+        const now = askBy(b, by(), 's', 'NOW', 'now')
+        equal([b.read('s')?.at, answersTo(now, 'now').map(kindOf)], ['off', ['ok']], 'one answered at once is answered')
         equal(of(b.all, 'defect'), [], 'nothing of this is a defect')
       }
     },

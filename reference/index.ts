@@ -2235,6 +2235,7 @@ const launchAnswer = (
   borrows: Bindings,
   forward?: ForwardTarget,
 ): void => {
+  const from = must(asked.from)
   const r = current(w, ref)
   const id = nextId(w)
   w.cfg = {
@@ -2254,7 +2255,7 @@ const launchAnswer = (
         owner: r.owner,
         flying: true,
         aborted: false,
-        from: asked.from,
+        from,
         args: asked.args,
         input,
         by: asked.by,
@@ -2271,7 +2272,7 @@ const launchAnswer = (
     ref,
     fn,
     input,
-    ...(asked.from === undefined ? {} : { asked: asked.from }),
+    asked: from,
     ...borrowing(borrows),
   })
   // The change made before this can have ended the work that asked
@@ -2319,7 +2320,8 @@ const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcom
   if (target !== undefined) {
     if (!current(w, ref).entered.includes(asked.entry))
       throw new Refused(`the change beside the forwarded answer to ${asked.name} left the state that answers it`)
-    return void launchAnswer(w, ref, asked, FORWARD_WORK, target, undefined, target)
+    // Once whoever asked has gone the answer goes nowhere, so nobody is asked for it
+    if (asked.from !== undefined) return void launchAnswer(w, ref, asked, FORWARD_WORK, target, undefined, target)
   }
   return { ok: true, value: answer }
 }

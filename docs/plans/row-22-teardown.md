@@ -209,13 +209,16 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `work.ask-ends-with-it` | Leave what an answer launched whose own change ended the work that asked | The same |
 | `work.asks-a-peer` | Give up what work asked of a peer as it is told to end, though a `done` waits for it | `work told to end as its asker left keeps what it asked of a peer…` |
 | `work.asks-a-peer` | Give it up only as the work is told to end, and not as it is dropped after that | The same |
+| `work.asks-a-peer` | Give it up before the step launches what it drops | `work that the step that launches it drops has a deadline…` |
+| `held.teardown-budget` | Give work a deadline before the step launches it, and not after | The same |
+| `answer.forward` | Launch a forward of a `done` whose asker has gone | `a done that forwards once its asker has left asks nobody…` |
 
 Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
 cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one, and
 so do 11 to how a borrow's callback is called and followed. 15 more were made to what a later review had changed, and
 each fails one. So do all 29 to what the review after that had changed. The next review made its own, found 11 that no
 test noticed, and each of those fails one now, as do 12 to what was changed for it, and 13 to what was changed for the
-one after. So do 18 to what was changed in the host for the last, and 16 to what was changed in the kernels and the host
+one after. So do 18 to what was changed in the host for the last, and 23 to what was changed in the kernels and the host
 after it. Lines of the host and the kernels whose absence no test could tell were removed.
 
 ## Minimal failures
@@ -303,6 +306,10 @@ after it. Lines of the host and the kernels whose absence no test could tell wer
 - Have work with a `done` ask another system, and have its asker leave. What it asked was given up, so its `done` heard
   a failure. Asked of its own system it went on, as the design says that it does.
 - Give a system `teardown: []`, or a stop `[]`. Each meant the default, and nothing said so.
+- Have one step launch the work of an answer and drop it, as where an ask was kept behind an event that leaves its
+  state. The work was told to end and had no deadline, since it was not there yet as those were given out. The first
+  change for asks of another system had the same fault: what such work asked there was given up before it was asked.
+- Have a `done` forward once its asker has gone. The forward was launched for nobody, and nothing told it to end.
 
 ## What is not known
 

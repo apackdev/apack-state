@@ -515,7 +515,11 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   is left. The host does the same with what was asked of another system.
 - **An ask is looked at again as it is taken**, and once more after its `prepare` or its forward has made its change.
   The work that asked can have ended while the ask was kept, by what the step handled before it, or by that very change.
-  Then nobody has a use for the answer: nothing is launched for it, or what was launched is told to end at once.
+  Then nobody has a use for the answer: nothing is launched for it, or what was launched is told to end at once. An
+  answer that needs no work is given, though it ends the work that asked. A `done` that forwards once whoever asked has
+  gone asks nobody.
+- **Work can be launched and told to end by one step.** It is begun, and then has all that work told to end later has:
+  a deadline, no more borrows, and what it asked given up. The work of an answer is all that a step can do that to.
 - **What was given up on before a stop or a drain was asked for is owed by nobody**, so that one does not wait for it.
   A hold of a state that is there still is in doubt, and is listed by what leaves that state. Work, and a hold whose
   state was left before, are not, so a stop can give `[]` though one of those has not ended. The defect of when it was

@@ -1833,7 +1833,7 @@ for (const [name, kernel] of kernels) {
     await plain.ask('PLAIN')
     equal(
       heard,
-      ['FIRST given up', 'told to end', 'abandoned', 'abandoned'],
+      ['told to end', 'FIRST given up', 'abandoned', 'abandoned'],
       'with no done nobody waits for it, so what it asked is given up at once, and it asks nothing more',
     )
   })

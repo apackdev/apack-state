@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { setImmediate as turn } from 'node:timers/promises'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
-import { define } from '../../contract/index.ts'
+import { define, prepared } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
 import { state } from '../../door/index.ts'
 import { host } from '../../host/index.ts'
@@ -812,6 +812,91 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         }
         assert.deepEqual([h.idle(), defects.length, clock.pending(), h.faults], [true, done && late ? 0 : 1, 0, []])
       }
+  })
+
+  // holds: held.teardown-budget
+  // holds: work.asks-a-peer
+  test(`${name}: work that the step that launches it drops has a deadline, borrows nothing more and asks nobody`, async (t) => {
+    for (const how of ['its prepare moves', 'its prepare raises what does', 'it was kept before that']) {
+      const clock = withTurns()
+      const [defects, log, peers] = [[], [], []]
+      const h = host({
+        kernel,
+        clock,
+        store: atOnce(),
+        outside: {
+          defect: hears(defects),
+          ask: (_peer, asked) => (peers.push(asked), () => void peers.push(`${asked} given up`)),
+        },
+      })
+      t.after(() => h.close('test ended'))
+      const more = deferred()
+      const said = (what, given) =>
+        given.then(
+          (outcome) => log.push(`${what}: ${outcome?.failure?.kind ?? outcome}`),
+          (error) => log.push(`${what}: ${error.code}`),
+        )
+      const work = async (_input, { ask, use, signal }) => {
+        signal.addEventListener('abort', () => {
+          log.push('told to end')
+          void said('asks then', ask({ peer: 'far' }, 'THEN', undefined))
+          void said('borrows then', use('pool', nothing))
+        })
+        void said('asks', ask({ peer: 'far' }, 'FIRST', undefined))
+        await more.promise
+        void said('asks late', ask({ peer: 'far' }, 'LATE', undefined))
+        void said('borrows late', use('pool', nothing))
+        return new Promise(nothing)
+      }
+      const leave = {
+        'its prepare moves': () => prepared(1, { at: 'off' }),
+        'its prepare raises what does': (_args, { raise }) => (raise({ type: 'LEAVE' }), 1),
+        'it was kept before that': () => 1,
+      }[how]
+      const go = deferred()
+      const kept = how === 'it was kept before that'
+      h.start(
+        's',
+        define({
+          initial: 'on',
+          holds: { pool: { acquire: () => 'pool', release: nothing } },
+          answers: { QUIT: { prepare: leave, work } },
+          states: {
+            on: {
+              initial: kept ? 'busy' : 'free',
+              run: { work: (_input, { ask }) => go.promise.then(() => ask('s', 'QUIT', undefined)) },
+              on: { LEAVE: () => ({ at: 'off' }), FREE: () => ({ at: 'on.free' }) },
+              states: { busy: { postpones: ['QUIT', 'LEAVE'] }, free: {} },
+            },
+            off: {},
+          },
+        }),
+        undefined,
+        'me',
+      )
+      await enough()
+      go.resolve()
+      await enough()
+      if (kept) for (const type of ['LEAVE', 'FREE']) h.send('s', { type })
+      await enough()
+      assert.deepEqual([h.read('s').at, peers], ['off', ['FIRST', 'FIRST given up']], `${how}: a peer is told at once`)
+      more.resolve()
+      await enough()
+      const ended = ['told to end', 'asks then: abandoned', 'borrows then: WORK_DROPPED', 'asks: abandoned']
+      const late = ['asks late: abandoned', 'borrows late: WORK_DROPPED']
+      assert.deepEqual([log.sort(), peers.length], [[...ended, ...late].sort(), 2], `${how}: and it can do no more`)
+      clock.advance(9_999)
+      await enough()
+      assert.deepEqual(defects, [], `${how}: it has as long as anything has`)
+      const settled = track(h.settled())
+      clock.advance(1)
+      await enough()
+      assert.match(
+        defects.join('; '),
+        /^s: gave up on its answer QUIT \(work \d+\) of owner me: it did not end within 10000 ms$/,
+      )
+      assert.deepEqual([settled.now, clock.pending(), h.faults], [undefined, 0, []], `${how}: and then is let go`)
+    }
   })
 
   // holds: held.teardown-budget
