@@ -1061,13 +1061,39 @@ type Giving<In, Gives, P = never, N extends Net = never, B = None> = (
   input: In,
   scope: WorkGiven<P, N, B>,
 ) => Gives
-/** How work that gives this ended. A promise is followed, so what a `done` is handed is never one. */
-type Ended<Gives> = Outcome<NoInfer<Awaited<Gives>>>
+/**
+ * How work that gives this ended. A promise is followed, so what a `done` is handed is never one. The work may be
+ * either of two functions, as `cached ? () => cached : user` is, of which the compiler finds what one gives, so what
+ * each gives is read out of the work.
+ */
+type Ended<Gives, W> = Outcome<NoInfer<Awaited<Gives | GivenBy<W>>>>
+type GivenBy<W> = W extends (...given: never) => infer Gives ? Gives : never
+/**
+ * What a form lets work give: all that it does, whichever of two it is, and what its `done` says. What the `done` says
+ * is all that tells a `get(path)` in work written in place what to be of, and the compiler reads what a function with a
+ * parameter gives once, by the first form that it gets that far with. So the first form names it, and leaves it to what
+ * the `done` is handed to hold the work to that.
+ */
+type OrSaid<Gives, W, Says> = Gives | NoInfer<GivenBy<W>> | NowOrLater<NoInfer<Says>>
+/**
+ * Finds the work as it is written, and what its `done` says that it takes, and asks nothing of either. The compiler
+ * looks at a `done` that says so before it looks at work written in place with a parameter, and nothing is known then
+ * of what that gives. Until it is, a `Gives` stands for what the `done` says. As in `HeldTo`, that what is not found
+ * yet gives itself is how the compiler finds it.
+ */
+type AsWritten<W, Says> = {
+  readonly work: [W] extends [never] ? W : unknown
+  readonly done?: [Says] extends [never] ? (outcome: Outcome<Says>, ...rest: never) => unknown : unknown
+}
 
 /**
  * Work generic in its result says nothing of what it gives, and `Ended` keeps the compiler from reading that out of a
  * `done` that does. So a form that takes the `done` at its word is tried after the one that takes both as they are:
  * `HeldTo` holds the work to it. Nor may a `done` say that it is handed what can be followed, which is `Said`.
+ *
+ * Only a load and a call have such a form. A run, a write and an answer take that work where it says what it gives, as
+ * `work: get<User>`, or is called in work written in place with a parameter, as `work: (path) => get(path)`. In every
+ * form, work written in place with none is read before its `done` is, and has to say it: `work: () => get<User>(path)`.
  *
  * Neither is known of a `T`. A helper generic in what its own `done` says has to say what its work gives, as
  * `work: get<T>`. One generic in what its work gives, `(work: () => T, done: (outcome: Outcome<T>) => void)`, is taken,
@@ -1080,8 +1106,10 @@ type Ended<Gives> = Outcome<NoInfer<Awaited<Gives>>>
  *
  * What a program says of its work itself is taken as it is: `Work<In, Out>` written beside it, or an `Out` given to
  * what builds it. So is a value with a `then` that the compiler does not see is a promise's, as where that is a
- * `Function`, or may be missing. Work of several signatures is taken where any of them fits, as the compiler takes any
- * function.
+ * `Function`, or may be missing. Work of several signatures is taken as the compiler takes any function that has them,
+ * which looks at each with nothing put for a `T` of it. And what is written out in the work of a load, a call, a run or
+ * a write is read as any function's is: `async () => ({ kind: 'a' })` gives a `string`, and `'a' as const` gives an
+ * `'a'`.
  */
 type Said<Out> = [Followed<Out>] extends [false] ? unknown : Refused<SettledSays>
 /** Why a `done` is refused that says it is handed a promise, and work whose promise passes for what it says. */
@@ -1100,48 +1128,76 @@ type Followed<Out> = Out extends unknown
  * What work that fits a `done` taken at its word is held to besides. A promise passes for an `Out` of `{}` itself, or
  * for one of something to `cancel`, whatever it settles with. So work is asked again, by the promises it gives alone:
  * each has to settle with what the `done` takes, and with nothing that is followed in turn. It is asked with what it
- * will be handed, `In`, since that says what it gives where it is generic in it.
+ * will be handed, its input and its scope, since those say what it gives where it is generic in them.
  *
  * It is asked apart from the form, which lets more through. The compiler may read the form's `Out` out of the work and
  * not the `done`, and does not say of a type held to two things at once that what it is given has nothing in common
  * with them, however deep that is. That a `W` or `D` of `never` gives itself is how the compiler finds the two, which
  * are the work and the `done` as they are written. It asks before it has found them too, and is told nothing then.
+ *
+ * A `done` that is generic is given a `name` to have, as every function has one. Given to what is a function and no
+ * more, the compiler puts something for its `T` first, which can be the `object` that the work's own `T` is limited to.
  */
-type HeldTo<W, D, In, Out> = {
-  readonly work: [W] extends [never] ? W : unknown extends W ? unknown : Holding<W, NoInfer<In>, Takes<D, Out>>
-  readonly done?: [D] extends [never] ? D : Said<Takes<D, Out>>
+type HeldTo<W, D, In, Out, Given> = {
+  readonly work: [W] extends [never]
+    ? W
+    : unknown extends W
+      ? unknown
+      : Holding<W, NoInfer<In>, Takes<D, Out>, NoInfer<Given>>
+  readonly done?: ([D] extends [never] ? D : Said<Takes<D, Out>>) & { readonly name?: string }
 }
+/**
+ * Finds which fields a load or a call is written with, `args` among them or not, and has an `args` be there where it is
+ * named. One that may be missing hands the work nothing, which is not what the rest of its type says it is handed.
+ */
+type Naming<Fields extends PropertyKey> = ([Fields] extends [PropertyKey]
+  ? unknown
+  : { readonly [K in Fields]: unknown }) &
+  ('args' extends Fields ? { readonly args: {} } : unknown)
+/**
+ * What work is handed: what its `args` makes, or what it is without one. An `args` with a parameter is not looked at
+ * until the rest has been, and until then what the work takes says it, where what it would be without one is wrong.
+ */
+type Fed<Fields, In, Without = undefined> = 'args' extends Fields ? In : NoInfer<Without>
 /** What a `done` is written to take, or `Out` where it does not say. */
 type Takes<D, Out> = D extends (outcome: infer Taken, ...given: never) => unknown
   ? unknown extends Taken
     ? Out
     : ValueOf<Taken>
   : Out
-/** The value of what a `done` takes, however that is written. What only a failure has gives none. */
-type ValueOf<Taken> = Taken extends { readonly value?: infer Own } ? Own : never
-type Holding<W, In, Out> = [W] extends [Settling<In, Out, Out>]
-  ? SettlesWith<W, In, Out> extends true
+/** The value of what a `done` takes, however that is written. What tells of a failure has none, whatever it says. */
+type ValueOf<Taken> = Taken extends { readonly ok: false }
+  ? never
+  : Taken extends { readonly value?: infer Own }
+    ? Own
+    : never
+/**
+ * Each refusal is what the work should have been, for the compiler to explain, beside a `Refused` that nothing is. Work
+ * that may be either of two is refused whole: told that the one that fits is taken, the compiler would let the other
+ * pass for it, as work that gives a number passes for work that gives any `{}`. And work that gives a promise is told
+ * of a promise alone, since one passes for an `Out` with no field that has to be there, whatever it settles with.
+ */
+type Holding<W, In, Out, Given> = [W] extends [Settling<In, Out, Out, Given>]
+  ? SettlesWith<W, In, Out, Given> extends true
     ? unknown
-    : Settling<In, GivenAtOnce<W>, Out> & Refused<SettledSays>
-  : Settling<In, Out, Out> & Refused<SettledUnlike>
+    : Settling<In, Extract<GivenBy<W>, Unfollowed>, Out, Given> & Refused<SettledSays>
+  : Settling<In, W extends (...given: never) => PromiseLike<unknown> ? never : Out, Out, Given> & Refused<SettledUnlike>
 /** Why work is refused that settles with something else. The compiler says with what, from what is beside this. */
 type SettledUnlike = 'a done takes what its work settles with'
-/** What work gives that is no promise, which is left as it is so that only its promises are explained. */
-type GivenAtOnce<W> = W extends (...given: never) => infer Gives ? (Gives extends Unfollowed ? Gives : never) : never
 /**
  * Asked first as the compiler asks it, which finds what a `T` of the work stands for as it answers: a value it gives
  * has to be an `Out` and no promise. That it settles with no promise is asked apart, since the compiler lets a number
  * pass for something that only may have a `cancel` where it asks for two things at once. Where that finds nothing, as
  * with a table of what its `T` says, what it gives with nothing put for its `T` is looked at instead.
  */
-type SettlesWith<W, In, Out> = [W, W] extends [
-  Settling<In, Unfollowed, Unfollowed>,
-  Settling<In, Out & Unfollowed, Out>,
+type SettlesWith<W, In, Out, Given> = [W, W] extends [
+  Settling<In, Unfollowed, Unfollowed, Given>,
+  Settling<In, Out & Unfollowed, Out, Given>,
 ]
   ? true
-  : Compared<W, In, Out>
+  : Compared<W, In, Out, Given>
 /** Whether nothing it gives slips by. That cannot be told of an `unknown`, which is not taken. */
-type Compared<W, In, Out> = W extends (input: In, scope: never) => infer Gives
+type Compared<W, In, Out, Given> = W extends (input: In, scope: Given) => infer Gives
   ? unknown extends Gives
     ? false
     : true extends Slips<Gives, Out>
@@ -1156,7 +1212,7 @@ type Slips<Gives, Out> = Gives extends unknown
       ? Followed<Settled> | ([Gives] extends [Out] ? true : false)
       : true
   : never
-type Settling<In, Given, Out> = (input: In, scope: never) => Given | PromiseLike<Out>
+type Settling<In, Now, Out, Given> = (input: In, scope: Given) => Now | PromiseLike<Out>
 /** Nothing is this. Beside the work a form takes, it keeps a `T` from being settled before the work is asked. */
 type Unsettled = Refused<'nothing is this'>
 /** What nothing follows: it has no `then`, or one that cannot be called. */
@@ -1275,6 +1331,8 @@ interface Phases<
   K extends string,
   In,
   Gives,
+  W,
+  Says,
   Res extends Ends<R, H, Q> = Ends<R, H, Q>,
 > {
   /**
@@ -1292,11 +1350,11 @@ interface Phases<
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
   /** The input is frozen. Work reports progress to whoever asked. */
-  readonly work: Giving<Handed<In>, Gives, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
+  readonly work: Giving<Handed<In>, OrSaid<Gives, W, Says>, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Ended<Gives>,
+    outcome: Ended<Gives, W>,
     scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: NoInfer<Handed<In>> },
   ) => Res
 }
@@ -1309,15 +1367,17 @@ interface DirectPhases<
   Q extends AskShape,
   K extends string,
   Gives,
+  W,
+  Says,
   Res extends Ends<R, H, Q> = Ends<R, H, Q>,
 > {
   readonly prepare?: undefined
   /** The input is frozen. Work reports progress to whoever asked. */
-  readonly work: Giving<ArgsOf<Q>, Gives, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
+  readonly work: Giving<ArgsOf<Q>, OrSaid<Gives, W, Says>, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
-    outcome: Ended<Gives>,
+    outcome: Ended<Gives, W>,
     scope: AnswerScope<R, H, E, I, Q, K> & { readonly args: ArgsOf<Q>; readonly input: ArgsOf<Q> },
   ) => Res
 }
@@ -1404,9 +1464,11 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
     K extends keyof A & string,
     const Out = unknown,
     Res extends Ends<R, H, A[NoInfer<K>]> = Ends<R, H, A[NoInfer<K>]>,
-    const Gives = NowOrLater<Out>,
+    Says = Out,
+    const Gives = NowOrLater<Says>,
+    W = unknown,
   >(
-    phases: DirectPhases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, Gives, Res>,
+    phases: DirectPhases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, Gives, W, Says, Res> & AsWritten<W, Says>,
   ): TwoPhase<R, H, E, A, I, K, IsUnion<K> extends true ? AnswerResult<Res> : Answer<A[K]>>
   /** Key-less two-phase answer without `prepare` or `done`: `work`'s value is the answer. */
   <K extends keyof A & string, const Out = Answer<A[NoInfer<K>]>>(
@@ -1422,9 +1484,11 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
     In = ArgsOf<A[NoInfer<K>]>,
     Out = unknown,
     Res extends Ends<R, H, A[NoInfer<K>]> = Ends<R, H, A[NoInfer<K>]>,
-    Gives = NowOrLater<Out>,
+    Says = Out,
+    Gives = NowOrLater<Says>,
+    W = unknown,
   >(
-    phases: Phases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, Gives, Res>,
+    phases: Phases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, Gives, W, Says, Res> & AsWritten<W, Says>,
   ): TwoPhase<R, H, E, A, I, K, IsUnion<K> extends true ? AnswerResult<Res> : Answer<A[K]>>
 }
 
@@ -1547,24 +1611,27 @@ type OwnOptions<
   Kind extends 'write' | 'run',
   In,
   Gives,
+  W,
+  Says,
 > = {
   /** What it reports is what the shape of its state says its work's progress is. */
-  readonly work: Giving<In, Gives, Reports<At<R, H>>, NetOf<R>, Lent<R, H>>
+  readonly work: Giving<In, OrSaid<Gives, W, Says>, Reports<At<R, H>>, NetOf<R>, Lent<R, H>>
   /** A step for each update the work reports, in the order it reported them and before its `done`. */
   readonly progress?: (this: void, update: Reports<At<R, H>>, scope: Scope<R, H, E, I>) => Next<R, H> | void
 } & (Kind extends 'write'
-  ? { readonly done: (this: void, outcome: Ended<Gives>, scope: Scope<R, H, E, I>) => Next<R, H> | void }
-  : { readonly done?: (this: void, outcome: Ended<Gives>, scope: Scope<R, H, E, I>) => Next<R, H> | void })
+  ? { readonly done: (this: void, outcome: Ended<Gives, W>, scope: Scope<R, H, E, I>) => Next<R, H> | void }
+  : { readonly done?: (this: void, outcome: Ended<Gives, W>, scope: Scope<R, H, E, I>) => Next<R, H> | void })
 
 type OwnBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind extends 'write' | 'run'> = {
-  <Out = unknown, Gives = NowOrLater<Out>>(
-    own: OwnOptions<R, H, E, I, Kind, undefined, Gives> & { readonly args?: undefined },
+  <Out = unknown, Says = Out, Gives = NowOrLater<Says>, W = unknown>(
+    own: OwnOptions<R, H, E, I, Kind, undefined, Gives, W, Says> & AsWritten<W, Says> & { readonly args?: undefined },
   ): Built<Kind>
-  <In = undefined, Out = unknown, Gives = NowOrLater<Out>>(
-    own: OwnOptions<R, H, E, I, Kind, In, Gives> & {
-      /** A part of a step: what it makes of the data is what the work is given. */
-      readonly args: (this: void, data: Read<DataAt<R, H>>) => Settled<In>
-    },
+  <In = undefined, Out = unknown, Says = Out, Gives = NowOrLater<Says>, W = unknown>(
+    own: OwnOptions<R, H, E, I, Kind, In, Gives, W, Says> &
+      AsWritten<W, Says> & {
+        /** A part of a step: what it makes of the data is what the work is given. */
+        readonly args: (this: void, data: Read<DataAt<R, H>>) => Settled<In>
+      },
   ): Built<Kind>
 }
 
@@ -1913,7 +1980,9 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
     Name extends string = string,
     Done extends Next<R, H> | void = Next<R, H> | void,
     Reported extends Next<R, H> | void = Next<R, H> | void,
-    Gives = NowOrLater<Out>,
+    Says = Out,
+    Gives = NowOrLater<Says>,
+    W = unknown,
   >(
     load: Asking<From, Many> &
       Load<
@@ -1929,11 +1998,12 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         undefined,
         Done,
         Reported,
-        Giving<undefined, Gives, P, NetOf<R>, Lent<R, H>>,
-        Ended<Gives>
+        Giving<undefined, OrSaid<Gives, W, Says>, P, NetOf<R>, Lent<R, H>>,
+        Ended<Gives, W>
       > & {
         readonly args?: undefined
-      } & Pace<Many>,
+      } & Pace<Many> &
+      AsWritten<W, Says>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
   <
     In = undefined,
@@ -1946,7 +2016,9 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
     A = unknown,
     Done extends Next<R, H> | void = Next<R, H> | void,
     Reported extends Next<R, H> | void = Next<R, H> | void,
-    Gives = NowOrLater<Out>,
+    Says = Out,
+    Gives = NowOrLater<Says>,
+    W = unknown,
   >(
     load: Asking<From, Many> &
       Load<
@@ -1962,16 +2034,18 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         A,
         Done,
         Reported,
-        Giving<In, Gives, P, NetOf<R>, Lent<R, H>>,
-        Ended<Gives>
+        Giving<In, OrSaid<Gives, W, Says>, P, NetOf<R>, Lent<R, H>>,
+        Ended<Gives, W>
       > & {
         readonly args: A & ((this: void, ...given: ArgsGiven<DataAt<R, H>, From, Many>) => Asked<In>)
-      } & Pace<Many>,
+      } & Pace<Many> &
+      AsWritten<W, Says>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
   // Work generic in what it gives, with `args` or without: what it is handed is read from them alone, and is nothing
   // where there are none. First with its `T` settled by the compiler, which reads one out of what is made of its
   // fields. Then with its `T` left open until the work is asked, as a promise of any `T` has to be where a `done` takes
-  // `{}`. The last is the one a compiler explains, for work that is not generic too
+  // `{}`. The last is the one a compiler explains, for work that is not generic too, so there what the work is handed
+  // is read from the work as well while its `args` says nothing yet
   <
     In = undefined,
     Out = unknown,
@@ -1985,6 +2059,7 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
     Reported extends Next<R, H> | void = Next<R, H> | void,
     W = unknown,
     D = unknown,
+    Fields extends PropertyKey = never,
   >(
     load: Asking<From, Many> &
       Load<
@@ -2004,7 +2079,8 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         Outcome<Out>
       > &
       Pace<Many> &
-      HeldTo<W, D, In, Out>,
+      Naming<Fields> &
+      HeldTo<W, D, In, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
   <
     In = undefined,
@@ -2019,6 +2095,7 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
     Reported extends Next<R, H> | void = Next<R, H> | void,
     W = unknown,
     D = unknown,
+    Fields extends PropertyKey = never,
   >(
     load: Asking<From, Many> &
       Load<
@@ -2034,11 +2111,12 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         A,
         Done,
         Reported,
-        Unsettled | Work<NoInfer<In>, Out, P, NetOf<R>, Lent<R, H>>,
+        Unsettled | Work<Fed<Fields, In>, Out, P, NetOf<R>, Lent<R, H>>,
         Outcome<Out>
       > &
       Pace<Many> &
-      HeldTo<W, D, In, Out>,
+      Naming<Fields> &
+      HeldTo<W, D, Fed<Fields, In>, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
 }
 
@@ -2256,25 +2334,7 @@ export interface Called<Kind extends string, In> extends Built<`call ${Kind}`> {
  */
 type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kind extends string> = {
   // What its work is handed is what `args` makes, inferred from `args` and from what the work says it takes alike
-  <In = Nothing, Args = unknown, Out = unknown, P = never, Gives = NowOrLater<Out>>(
-    call: OwnCall<R, H, E, I, Kind, In, P, Giving<Args, Gives, P, NetOf<R>, Lent<R, H>>, Ended<Gives>> & {
-      readonly args: CallArgs<R, H, Kind, In, Args>
-    },
-  ): Called<Kind, In>
-  // Or without one what it was called with
-  <In = Nothing, Out = unknown, P = never, Gives = NowOrLater<Out>>(
-    call: OwnCall<R, H, E, I, Kind, In, P, Giving<CallHanded<In>, Gives, P, NetOf<R>, Lent<R, H>>, Ended<Gives>> & {
-      readonly args?: undefined
-    },
-  ): Called<Kind, In>
-  // Work generic in what it gives, with `args` or without, as a load's is
-  <In = Nothing, Args = CallHanded<In>, Out = unknown, P = never, W = unknown, D = unknown>(
-    call: OwnCall<R, H, E, I, Kind, In, P, Work<NoInfer<Args>, Out, P, NetOf<R>, Lent<R, H>>, Outcome<Out>> & {
-      readonly args?: CallArgs<R, H, Kind, In, Args>
-    } & HeldTo<W, D, Args, Out>,
-  ): Called<Kind, In>
-  // And with its `T` left open until it is asked. Of these the last is the one a compiler explains
-  <In = Nothing, Args = CallHanded<In>, Out = unknown, P = never, W = unknown, D = unknown>(
+  <In = Nothing, Args = unknown, Out = unknown, P = never, Says = Out, Gives = NowOrLater<Says>, W = unknown>(
     call: OwnCall<
       R,
       H,
@@ -2283,11 +2343,67 @@ type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Ki
       Kind,
       In,
       P,
-      Unsettled | Work<NoInfer<Args>, Out, P, NetOf<R>, Lent<R, H>>,
+      Giving<Args, OrSaid<Gives, W, Says>, P, NetOf<R>, Lent<R, H>>,
+      Ended<Gives, W>
+    > & {
+      readonly args: CallArgs<R, H, Kind, In, Args>
+    } & AsWritten<W, Says>,
+  ): Called<Kind, In>
+  // Or without one what it was called with
+  <In = Nothing, Out = unknown, P = never, Says = Out, Gives = NowOrLater<Says>, W = unknown>(
+    call: OwnCall<
+      R,
+      H,
+      E,
+      I,
+      Kind,
+      In,
+      P,
+      Giving<CallHanded<In>, OrSaid<Gives, W, Says>, P, NetOf<R>, Lent<R, H>>,
+      Ended<Gives, W>
+    > & {
+      readonly args?: undefined
+    } & AsWritten<W, Says>,
+  ): Called<Kind, In>
+  // Work generic in what it gives, with `args` or without, as a load's is
+  <
+    In = Nothing,
+    Args = CallHanded<In>,
+    Out = unknown,
+    P = never,
+    W = unknown,
+    D = unknown,
+    Fields extends PropertyKey = never,
+  >(
+    call: OwnCall<R, H, E, I, Kind, In, P, Work<NoInfer<Args>, Out, P, NetOf<R>, Lent<R, H>>, Outcome<Out>> & {
+      readonly args?: CallArgs<R, H, Kind, In, Args>
+    } & Naming<Fields> &
+      HeldTo<W, D, Args, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
+  ): Called<Kind, In>
+  // And with its `T` left open until it is asked. Of these the last is the one a compiler explains
+  <
+    In = Nothing,
+    Args = CallHanded<In>,
+    Out = unknown,
+    P = never,
+    W = unknown,
+    D = unknown,
+    Fields extends PropertyKey = never,
+  >(
+    call: OwnCall<
+      R,
+      H,
+      E,
+      I,
+      Kind,
+      In,
+      P,
+      Unsettled | Work<Fed<Fields, Args, CallHanded<In>>, Out, P, NetOf<R>, Lent<R, H>>,
       Outcome<Out>
     > & {
       readonly args?: CallArgs<R, H, Kind, In, Args>
-    } & HeldTo<W, D, Args, Out>,
+    } & Naming<Fields> &
+      HeldTo<W, D, Fed<Fields, Args, CallHanded<In>>, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
   ): Called<Kind, In>
   // An ask of whom a function of what the call is made from gives, held to every target it may give
   <T, Q extends AskedOfAll<NetOf<R>, Targets<T>>, In = Nothing>(

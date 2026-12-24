@@ -1021,3 +1021,291 @@ export const runSometimes = [
     run: (run) => run({ work: () => socket?.close(), done: (outcome: Outcome<number>) => void outcome }),
   }),
 ]
+
+// Work may be either of two functions, whichever is at hand, and what its `done` is handed is what either gives
+declare const works: { fetch: () => Promise<User>; peek: () => User }
+declare const which: 'fetch' | 'peek'
+declare const atHand: User | undefined
+declare const fetchUser: () => Promise<User>
+declare const cancelOrJob: (() => { cancel(): void }) | (() => Cancellable)
+declare const cancelOrJobLater: (() => Promise<{ cancel(): void }>) | (() => Promise<Cancellable>)
+declare const idOf: (outcome: Outcome<User>) => void
+declare const countOrJob: (() => number) | (() => Promise<Cancellable>)
+// holds: work.result-is-awaited
+export const eitherWork = sometimes({
+  data: { n: 0 },
+  run: (run) => run({ work: atHand ? () => atHand : fetchUser }),
+  write: (write) =>
+    write({
+      work: flag ? fetchUser : absent,
+      done: (outcome) => {
+        if (outcome.ok) outcome.value satisfies User | null
+        // @ts-expect-error it may be `null`, which one of the two settles with
+        if (outcome.ok) void outcome.value.id
+      },
+    }),
+  loads: (load) => ({
+    told: load({ work: works[which], done: idOf }),
+    given: load({ args: () => 1, work: works[which], done: (outcome) => void (outcome.ok && outcome.value.id) }),
+    counted: load({ work: countOrJob, done: lengthOf }),
+    unlike: load({
+      work: flag ? save : async () => 'none',
+      done: (outcome) => void (outcome.ok && (outcome.value satisfies string | number)),
+    }),
+  }),
+  calls: ({ single, each }) => ({
+    go: single({ work: atHand ? () => atHand : () => fetchUser(), done: idOf }),
+    each: each({
+      args: () => 1,
+      work: flag ? fetchUser : absent,
+      done: (outcome: Outcome<User | null>) => void outcome,
+    }),
+  }),
+  answers: (answer) => ({
+    GET: answer({ work: flag ? () => 1 : save, done: (outcome) => (outcome.ok ? outcome.value : 0) }),
+    PUT: answer({
+      prepare: () => 1,
+      work: flag ? () => 1 : save,
+      done: (outcome: Outcome<number>) => (outcome.ok ? outcome.value : 0),
+    }),
+  }),
+})
+declare const anyOrCount: (() => Promise<{}>) | (() => Promise<{ name: number }>)
+declare const profileOrCount: (() => Promise<Profile>) | (() => Promise<number>)
+// holds: work.result-is-awaited
+export const eitherWorkWrong = sometimes({
+  data: { n: 0 },
+  // @ts-expect-error one of the two may give no user
+  run: (run) => run({ args: ({ n }) => n, work: flag ? fetchUser : absent, done: idOf }),
+  // @ts-expect-error what one gives has a `cancel`, and what the other settles with has none
+  write: (write) => write({ work: cancelOrJob, done: cancel }),
+  loads: (load) => ({
+    // @ts-expect-error for a load
+    told: load({ work: cancelOrJob, done: cancel }),
+    // @ts-expect-error with `args` too, where both give a promise
+    given: load({ args: () => 1, work: cancelOrJobLater, done: cancel }),
+    // @ts-expect-error nor does one that fits speak for the other, which passes for it
+    counted: load({ work: anyOrCount, done: named }),
+    // @ts-expect-error nor for one that gives nothing like it
+    number: load({ work: profileOrCount, done: named }),
+  }),
+  calls: ({ single, each }) => ({
+    // @ts-expect-error for a call
+    go: single({ work: cancelOrJob, done: cancel }),
+    // @ts-expect-error with `args` too
+    each: each({ args: () => 1, work: cancelOrJobLater, done: cancel }),
+  }),
+  answers: (answer) => ({
+    // @ts-expect-error for an answer
+    GET: answer({ work: cancelOrJob, done: counted }),
+    // @ts-expect-error with `prepare` too
+    PUT: answer({ prepare: () => 1, work: cancelOrJobLater, done: counted }),
+  }),
+})
+
+// Work written in place with what it is handed is read before its `done` is, whatever that says it takes
+declare const lengthOf: (outcome: Outcome<number>) => void
+declare const counts: (outcome: Outcome<number>) => number
+type Lengths = { data: { n: number; at: string }; calls: { go: 'single'; each: 'each' } }
+const lengths = state<
+  Lengths,
+  never,
+  { GET: { args: string; answer: number }; PUT: { args: string; answer: number } }
+>()
+// holds: work.result-is-awaited
+export const inPlace = lengths({
+  data: { n: 0, at: 'a' },
+  run: (run) => run({ work: async (_none, { signal }) => (signal.aborted ? 0 : 1), done: lengthOf }),
+  write: (write) => write({ args: ({ at }) => at, work: async (at) => at.length, done: lengthOf }),
+  loads: (load) => ({
+    scoped: load({ work: async (_none, { signal }) => (signal.aborted ? 0 : 1), done: lengthOf }),
+    given: load({ from: ['at'], args: ({ at }) => at, work: async (at) => at.length, done: lengthOf }),
+  }),
+  calls: ({ single, each }) => ({
+    go: single({ work: async (_none, { signal }) => (signal.aborted ? 0 : 1), done: lengthOf }),
+    each: each({ args: (_key, { at }) => at, work: async (at) => at.length, done: lengthOf }),
+  }),
+  answers: (answer) => ({
+    GET: answer({ work: async (at) => at.length, done: counts }),
+    PUT: answer({ prepare: (at) => at.length, work: async (n) => n + 1, done: counts }),
+  }),
+})
+// holds: work.result-is-awaited
+export const inPlaceWrong = lengths({
+  data: { n: 0, at: 'a' },
+  // @ts-expect-error it is handed text, where that says a number
+  run: (run) => run({ work: async (_none, { signal }) => String(signal.aborted), done: lengthOf }),
+  // @ts-expect-error with `args` too
+  write: (write) => write({ args: ({ at }) => at, work: async (at) => at, done: lengthOf }),
+  loads: (load) => ({
+    // @ts-expect-error for a load
+    given: load({ from: ['at'], args: ({ at }) => at, work: async (at) => at, done: lengthOf }),
+  }),
+  calls: ({ single, each }) => ({
+    // @ts-expect-error for a call
+    go: single({ work: async (_none, { signal }) => String(signal.aborted), done: lengthOf }),
+    // @ts-expect-error with `args` too
+    each: each({ args: (_key, { at }) => at, work: async (at) => at, done: lengthOf }),
+  }),
+  answers: (answer) => ({
+    // @ts-expect-error for an answer
+    GET: answer({ work: async (at) => at, done: counts }),
+    // @ts-expect-error with `prepare` too
+    PUT: answer({ prepare: (at) => at.length, work: async (n) => String(n), done: counts }),
+  }),
+})
+/** What it calls may be generic in what that gives, which is then what the `done` says it takes. */
+declare const getFrom: <T>(path: string) => Promise<T>
+declare const listFrom: <T>(path: string) => Promise<T[]>
+declare const usersOf: (outcome: Outcome<User[]>) => void
+// holds: work.result-is-awaited
+export const calledInPlace = lengths({
+  data: { n: 0, at: 'a' },
+  run: (run) => run({ work: (_none, { signal }) => getFrom(String(signal.aborted)), done: idOf }),
+  write: (write) => write({ args: ({ at }) => at, work: async (at) => getFrom(at), done: idOf }),
+  loads: (load) => ({
+    scoped: load({ work: (_none, { signal }) => getFrom(String(signal.aborted)), done: idOf }),
+    given: load({ from: ['at'], args: ({ at }) => at, work: (at) => getFrom(at), done: idOf }),
+    later: load({ from: ['at'], args: ({ at }) => at, work: async (at) => getFrom(at), done: idOf }),
+    listed: load({ from: ['at'], args: ({ at }) => at, work: (at) => listFrom(at), done: usersOf }),
+  }),
+  calls: ({ single, each }) => ({
+    go: single({ work: (_none, { signal }) => getFrom(String(signal.aborted)), done: idOf }),
+    each: each({ args: (_key, { at }) => at, work: (at) => getFrom(at), done: idOf }),
+  }),
+  answers: (answer) => ({
+    GET: answer({ work: (at) => getFrom(at), done: (outcome: Outcome<User>) => (outcome.ok ? 1 : 0) }),
+    PUT: answer({
+      prepare: (at) => at,
+      work: async (at) => getFrom(at),
+      done: (outcome: Outcome<User>) => (outcome.ok ? 1 : 0),
+    }),
+  }),
+})
+// holds: work.result-is-awaited
+export const calledInPlaceWrong = lengths({
+  data: { n: 0, at: 'a' },
+  // @ts-expect-error what it gives a list of is no user
+  run: (run) => run({ work: (_none, { signal }) => listFrom(String(signal.aborted)), done: idOf }),
+  // @ts-expect-error with `args` too
+  write: (write) => write({ args: ({ at }) => at, work: (at) => listFrom(at), done: idOf }),
+  loads: (load) => ({
+    // @ts-expect-error for a load
+    given: load({ from: ['at'], args: ({ at }) => at, work: (at) => listFrom(at), done: idOf }),
+    // @ts-expect-error nor is a promise what it is of, whatever its `done` says
+    promise: load({ from: ['at'], args: ({ at }) => at, work: (at) => getFrom(at), done: promised }),
+  }),
+  calls: ({ single, each }) => ({
+    // @ts-expect-error for a call
+    go: single({ work: (_none, { signal }) => listFrom(String(signal.aborted)), done: idOf }),
+    // @ts-expect-error with `args` too
+    each: each({ args: (_key, { at }) => at, work: (at) => listFrom(at), done: idOf }),
+  }),
+  answers: (answer) => ({
+    // @ts-expect-error for an answer
+    GET: answer({ work: (at) => listFrom(at), done: (outcome: Outcome<User>) => (outcome.ok ? 1 : 0) }),
+    // @ts-expect-error with `prepare` too
+    PUT: answer({ prepare: (at) => at, work: (at) => getFrom(at), done: (_outcome: Outcome<Promise<User>>) => 1 }),
+  }),
+})
+/** So a helper that reads by a schema may be generic in what that gives. */
+interface Schema<T> {
+  parse(input: unknown): T
+}
+// holds: work.result-is-awaited
+export const schemas = <T, U extends User>(schema: Schema<T>, users: Schema<U>, done: (outcome: Outcome<T>) => void) =>
+  lengths({
+    data: { n: 0, at: 'a' },
+    write: (write) => write({ args: ({ at }) => at, work: async (at) => schema.parse(at), done }),
+    loads: (load) => ({
+      given: load({ from: ['at'], args: ({ at }) => at, work: async (at) => schema.parse(at), done }),
+      limited: load({
+        args: () => 'a',
+        work: async (at) => users.parse(at),
+        done: (outcome: Outcome<U>) => void (outcome.ok && outcome.value.id),
+      }),
+    }),
+    calls: ({ single, each }) => ({
+      go: single({ work: async (_none, { signal }) => schema.parse(signal.aborted), done }),
+      each: each({ args: (_key, { at }) => at, work: async (at) => schema.parse(at), done }),
+    }),
+  })
+
+// What tells of a failure says nothing of the value a success has, though it names one
+type Outcomes<T, None> = { ok: true; value: T; failure?: undefined } | { ok: false; value?: None; failure: unknown }
+declare const toldAny: (outcome: Outcomes<{}, undefined>) => void
+declare const toldAnyOrNull: (outcome: Outcomes<{}, null>) => void
+declare const toldObject: (outcome: Outcomes<object, number>) => void
+declare const nameOf: <T extends { name?: string }>(outcome: Outcome<T>) => void
+/** What it gives is by what its scope is, which it is handed as any work is. */
+declare const stopped: <S extends { signal: { aborted: boolean } }>(
+  input: unknown,
+  scope: S,
+) => Promise<S['signal']['aborted']>
+// holds: work.result-is-awaited
+export const saidInFull = reading({
+  data: { n: 0, ids: [] },
+  loads: (load) => ({
+    any: load({ work: async () => 1, done: toldAny }),
+    object: load({ work: fetchUser, done: toldObject }),
+    stopped: load({ work: stopped, done: (outcome: Outcome<boolean>) => void outcome }),
+    named: load({ args: () => ({ name: 'a' }), work: copyOf, done: nameOf }),
+    // @ts-expect-error work that gives nothing gives no value of a success
+    none: load({ work: async () => undefined, done: toldAny }),
+    // @ts-expect-error nor does one that gives `null`
+    absent: load({ work: absent, done: toldAnyOrNull }),
+    // @ts-expect-error nor is a number an object, though a failure may have one
+    count: load({ work: async () => 1, done: toldObject }),
+    // @ts-expect-error nor is what its scope says it gives
+    stoppedObject: load({ work: stopped, done: something }),
+    // @ts-expect-error nor a copy with a number for a name, though what takes it is generic
+    unnamed: load({ args: () => ({ name: 1 }), work: copyOf, done: nameOf }),
+  }),
+  calls: ({ single, each, many }) => ({
+    one: single({ work: stopped, done: (outcome: Outcome<boolean>) => void outcome }),
+    // @ts-expect-error with `args` too
+    keyed: each({ args: () => ({ name: 1 }), work: copyOf, done: nameOf }),
+    // @ts-expect-error nor what its scope says it gives
+    many: many({ work: stopped, done: something }),
+  }),
+})
+
+// holds: work.result-is-awaited
+export const saidInFullCalled = reading({
+  data: { n: 0, ids: [] },
+  calls: ({ single, each, many }) => ({
+    one: single({ work: async () => 1, done: toldAny }),
+    // @ts-expect-error for a call that gives nothing
+    keyed: each({ work: async () => undefined, done: toldAny }),
+    many: many({ args: () => ({ name: 'a' }), work: copyOf, done: nameOf }),
+  }),
+})
+
+// What work is handed is what its `args` makes, or what it is called with where there is none, and never what the work
+// itself would take
+declare const nameIn: (input: { name: string }) => Promise<User>
+declare const mayMake: { args?: () => { name: string }; work: typeof nameIn; done: typeof idOf }
+declare const makes: { args: () => { name: string }; work: typeof nameIn; done: typeof idOf }
+type Counted = {
+  data: { n: number }
+  calls: { text: { single: { name: string } }; count: { each: { name: number } }; none: 'single'; many: 'many' }
+}
+const handing = state<Counted>()
+// holds: work.result-is-awaited
+export const handed = handing({
+  data: { n: 0 },
+  loads: (load) => ({
+    made: load(makes),
+    any: load({ from: ['n'], args: ({ n }) => String(n), work: getFrom, done: anything }),
+    // @ts-expect-error what may have no `args` may hand it nothing
+    may: load(mayMake),
+  }),
+  calls: ({ single, each, many }) => ({
+    text: single({ work: copyOf, done: named }),
+    // @ts-expect-error a copy of what it is called with has a number for a name
+    count: each({ work: copyOf, done: named }),
+    // @ts-expect-error what may have no `args` may hand it nothing here too
+    none: single(mayMake),
+    many: many(makes),
+  }),
+})

@@ -108,9 +108,9 @@ the type tests of that commit and then with [those it adds](../../type-tests/wor
 
 | TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
 |---|---:|---:|---:|
-| 5.7.3 | 3,286,673 | 3,464,133 | 3,849,961 |
-| 6.0.3 | 2,238,100 | 2,339,169 | 2,589,387 |
-| 7.0.2 | 2,467,194 | 2,577,045 | 2,830,054 |
+| 5.7.3 | 3,286,673 | 3,729,212 | 4,403,992 |
+| 6.0.3 | 2,238,100 | 2,455,242 | 2,854,414 |
+| 7.0.2 | 2,467,194 | 2,700,856 | 3,103,591 |
 
 ## What would break these guarantees
 
@@ -180,6 +180,9 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 - Give a `done` that takes `{}` to work that finds what it gives by the key its `args` hand it, where that key's is
   `null`. The work was read with nothing put for the key, a promise passes for `{}`, and `toString` was called on
   `null`. It is asked with what it will be handed now, so a copy of `{ name: 1 }` is no `{ name?: string }` either.
+- Choose between two works as a load is declared, one that gives something to `cancel` and one that gives a promise
+  that can be cancelled. The compiler takes what one of the two gives for both, so `cancel` was called on a number.
+  What each gives is read out of the work now.
 - Say that a `done` may be handed no outcome, `(outcome?: Outcome<Profile>)`, beside work that gives a part of a profile
   or a promise of a number. What it takes was read only of one that is an `Outcome` as it stands, so the work was held
   to nothing and the `done` was handed `1`.
