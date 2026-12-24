@@ -136,6 +136,30 @@ const disagreeing = {
   work: (input: { readonly n: number }) => input.n,
 }
 
+declare const measured: (path: string) => Promise<number>
+declare const added: (paths: readonly string[]) => void
+const pathed = state<{ data: { n: number }; calls: { one: { single: string }; all: { many: readonly string[] } } }>()
+// A call that is built before it is returned is called with what its work takes, since nothing else says it there
+// holds: call.built-by-kind
+export const builtFirst = pathed({
+  data: { n: 0 },
+  calls: ({ single, many }) => {
+    const one = single({ work: measured, done: (outcome) => (outcome.ok ? { data: { n: outcome.value } } : undefined) })
+    const all = many({ work: added })
+    return { one, all }
+  },
+})
+// holds: call.built-by-kind
+export const builtFirstWrong = pathed({
+  data: { n: 0 },
+  // @ts-expect-error and one whose work takes many paths is not called with one
+  calls: ({ single, many }) => {
+    const one = single({ work: added })
+    const all = many({ work: added })
+    return { one, all }
+  },
+})
+
 // holds: call.built-by-kind
 export const builtByKind = [
   inNet<Typed, never>()({
