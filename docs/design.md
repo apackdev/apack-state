@@ -515,11 +515,13 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   is left. The host does the same with what was asked of another system.
 - **An ask is looked at again as it is taken**, and once more after its `prepare` or its forward has made its change.
   The work that asked can have ended while the ask was kept, by what the step handled before it, or by that very change.
-  Then nobody has a use for the answer: nothing is launched for it, or what was launched is told to end at once. An
-  answer that needs no work is given, though it ends the work that asked. A `done` that forwards once whoever asked has
-  gone asks nobody.
-- **Work can be launched and told to end by one step.** It is begun, and then has all that work told to end later has:
-  a deadline, no more borrows, and what it asked given up. The work of an answer is all that a step can do that to.
+  Then nobody has a use for the answer, unless its `done` waits for it, and nothing is launched for it. An answer that
+  needs no work is given, though it ends the work that asked. A `done` that forwards once whoever asked has gone asks
+  nobody.
+- **Work is launched and told to end by one step only for a `done`.** A step never begins what it ends itself
+  (`step.withdraws-what-it-ends`), a read, a view and the work of an answer included. An answer whose `done` waits still
+  is the one exception: its work is begun and told to end where the step that launches it ends whoever asked. It borrows
+  nothing after that, and has no deadline, as nothing has that a `done` waits for.
 - **What was given up on before a stop or a drain was asked for is owed by nobody**, so that one does not wait for it.
   A hold of a state that is there still is in doubt, and is listed by what leaves that state. Work, and a hold whose
   state was left before, are not, so a stop can give `[]` though one of those has not ended. The defect of when it was
@@ -1185,12 +1187,12 @@ Settled in it, each a claim in [claims.md](claims.md):
   aborted.
 - **A step never begins outside what it ends itself.** What holds for a call holds for everything a step begins: the
   work of an answer whose state a handler the step goes on to run leaves, whether a `prepare` launched it or a
-  `forward`, the `run` of a state it enters and leaves, a timer it sets and takes back, and what a state it enters and
-  leaves holds. None of it is sent, neither its beginning nor its end, so no work runs, nothing is acquired and no
-  timer is set. An asker whose answer's work it was is answered `abandoned`, and that is no defect, since nothing of
-  the answer is left in flight: work that ran before has settled, and the `done` it settled into may be what left,
-  and work begun in the leaving step is withdrawn before it runs. A defect is for a state left while work a step
-  before launched is still in flight, and is not withdrawn.
+  `forward`, the `run` of a state it enters and leaves, a read or a view it asks for anew or no longer, a timer it sets
+  and takes back, and what a state it enters and leaves holds. None of it is sent, neither its beginning nor its end, so
+  no work runs, nothing is acquired and no timer is set. An asker whose answer's work it was is answered `abandoned`,
+  and that is no defect, since nothing of the answer is left in flight: work that ran before has settled, and the `done`
+  it settled into may be what left, and work begun in the leaving step is withdrawn before it runs. A defect is for a
+  state left while work a step before launched is still in flight, and is not withdrawn.
 - **A call belongs to the state that declares it.** Leaving that state, or entering it again, takes back what it has
   in flight and drops what waits for a slot, and their `done` never runs. A `cancel` does the same for the call it
   names, in the order the handler wrote it among its calls, and is undone with the handler as a call is.

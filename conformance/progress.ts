@@ -2,7 +2,7 @@
 // end with it and are bounded in how deep they nest.
 import { answered, define, prepared, type Outcome, type Output } from '../contract/index.ts'
 import { answersTo, bench, logOf, of, only, type Bench, type Case } from './bench.ts'
-import { equal } from './expect.ts'
+import { equal, ok } from './expect.ts'
 
 const kindOf = (outcome: Outcome | undefined): string =>
   outcome === undefined ? 'none' : outcome.ok ? 'ok' : outcome.failure.kind
@@ -396,16 +396,20 @@ export const progress: readonly Case[] = [
           const outputs = askBy(b, asker, 's', name, from)
           equal(b.read('s')?.at, 'off', `${name}: its own answer left the state whose work asked`)
           equal(answersTo(outputs, from).map(kindOf), ['abandoned'], `${name}: it is given up as any the work made`)
-          for (const { work } of of(outputs, 'launch')) {
+          const launched = of(outputs, 'launch').map(({ work }) => work)
+          equal(
+            launched.length,
+            name === 'CLOSE' ? 1 : 0,
+            `${name}: nothing is launched for it but what a done waits for`,
+          )
+          for (const work of launched) {
             equal(
               of(outputs, 'abort').some(({ id }) => id === work),
               true,
-              `${name}: what its answer launched is told to end`,
+              `${name}: which is told to end at once`,
             )
-            equal(kernel.owed(b.config, work)?.ending, name !== 'CLOSE', `${name}: nobody waits for it but a done`)
-            // A forward's work gives how the ask it was forwarded as ended
-            const gave = { ok: true, value: { ok: true, value: 'theirs' } } as const
-            equal(of(b.settle(work, gave), 'answer'), [], `${name}: and it answers nobody`)
+            equal(kernel.owed(b.config, work)?.ending, false, `${name}: and is wanted still`)
+            equal(of(b.settle(work), 'answer'), [], `${name}: though it answers nobody`)
           }
         }
         // An answer given at once is given, though it ends the work that asked for it
@@ -413,6 +417,8 @@ export const progress: readonly Case[] = [
         const now = askBy(b, by(), 's', 'NOW', 'now')
         equal([b.read('s')?.at, answersTo(now, 'now').map(kindOf)], ['off', ['ok']], 'one answered at once is answered')
         equal(of(b.all, 'defect'), [], 'nothing of this is a defect')
+        for (const { work } of of(b.all, 'launch')) b.settle(work)
+        ok(kernel.idle(b.config), 'and nothing of it is owed in the end')
       }
     },
   },

@@ -1388,8 +1388,9 @@ export type Output =
   | { readonly kind: 'trace'; readonly about: 'ignored' | 'kept' | 'dropped' | 'gone'; readonly line: string }
   /**
    * A stop an input asked for has finished: every piece of work it dropped has settled and everything held is
-   * released, or was `abandoned`. `gaveUp` lists the answers and writes it dropped, and apart from those what nobody
-   * can say has ended or been given back: what was abandoned, and what a release or a failed cleanup left uncertain.
+   * released, or was `abandoned`. `gaveUp` lists the answers and writes that had not settled as it came to them, whether
+   * or not their work had begun, and apart from those what nobody can say has ended or been given back: what was
+   * abandoned, and what a release or a failed cleanup left uncertain.
    * `request` is the token that stop was asked with, where it had one.
    */
   | {

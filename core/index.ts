@@ -575,7 +575,7 @@ interface Working {
   /** Cached `event.type` for each `send` output pushed in this step, read once when `tell` accepted it. */
   sendNames?: Map<Output, string>
   /**
-   * What the step began and then ended itself, by id: work it launched, timers it set and holds it began to acquire.
+   * What the step began and then ended itself, by id: work, timers, holds and the views it followed.
    * Neither the beginning nor the end of any of it is sent, so nothing runs for it.
    */
   readonly withdrawn: number[]
@@ -785,6 +785,8 @@ const endAsked = (
     const work = must(get(w.s.work, id))
     const from = must(work.from)
     const unwanted = work.answer?.done === undefined
+    // One this step launched has not left it, so it is taken back and never runs
+    const launched = unwanted && begunHere(w, id)
     if (unwanted) {
       discard(w, id)
       useless.push(id)
@@ -796,7 +798,13 @@ const endAsked = (
       ...must(get(w.s.work, id)),
       from: undefined,
       ...(unwanted && { unwanted: true as const }),
+      ...(launched && { flying: false }),
     })
+    if (!launched) continue
+    const r = current(w, work.ref)
+    const level = must(r.levels[work.depth])
+    setRunning(w, { ...r, levels: withLevel(r.levels, work.depth, { ...level, work: drop(level.work, id) }) })
+    unlaunch(w, id)
   }
   for (const place of ascending(asker.kept)) {
     const at = must(get(asker.kept, place))
@@ -1019,7 +1027,7 @@ function* leave(w: Working, ref: string, depth: number, stopping: boolean, gaveU
     if (kind !== 'loads') {
       for (const id of ascending(declared.live)) {
         if (kind === 'follows') {
-          w.out.push({ kind: 'unfollow', follow: id })
+          unfollow(w, id)
           w.s.follows = drop(w.s.follows, id)
           continue
         }
@@ -1049,7 +1057,9 @@ function* leave(w: Working, ref: string, depth: number, stopping: boolean, gaveU
   each(level.slots, (_slot, name) => touch(w, ref, `p${String(name)}`))
 
   for (const id of ascending(level.work)) {
-    const work = must(get(w.s.work, id))
+    const work = get(w.s.work, id)
+    // Work dropped just now may have been what asked for it
+    if (work === undefined) continue
     discard(w, id)
     abort(w, id)
     // What this work asked is given up with it
@@ -1822,15 +1832,15 @@ const waits = (slot: Slot | undefined, at: string, id: number): InLine | undefin
 }
 
 /**
- * Takes a call back. One this step launched has not left it, so it is not launched at all, and is owed nothing: what
- * a step takes back of its own is never run. One launched before is dropped.
+ * Takes a call or a read back. One this step launched has not left it, so it is not launched at all, and is owed
+ * nothing: what a step takes back of its own is never run. One launched before is dropped.
  */
 const takeBack = (w: Working, id: number): void => {
   dropWork(w, id)
   unlaunch(w, id)
 }
 
-/** Whether this step began what `id` names: launched its work, set its timer or began to acquire its hold. */
+/** Whether this step began what `id` names: its work, its timer, its hold or the view it follows. */
 const begunHere = (w: Working, id: number): boolean => {
   // Each output is read once, however many ids are asked about
   for (; w.seen < w.out.length; w.seen++) {
@@ -1844,6 +1854,7 @@ const begunHere = (w: Working, id: number): boolean => {
 const begins = (output: Output): number | undefined => {
   if (output.kind === 'launch') return output.work
   if (output.kind === 'timer') return output.timer
+  if (output.kind === 'follow') return output.follow
   return output.kind === 'acquire' ? output.hold : undefined
 }
 
@@ -1852,6 +1863,12 @@ const unlaunch = (w: Working, id: number): void => {
   if (!begunHere(w, id)) return
   w.withdrawn.push(id)
   settled(w, id, { ok: true, value: undefined })
+}
+
+/** Stops following a view: one this step began to follow is neither followed nor let go. */
+const unfollow = (w: Working, id: number): void => {
+  w.out.push({ kind: 'unfollow', follow: id })
+  if (begunHere(w, id)) w.withdrawn.push(id)
 }
 
 /** Takes a timer back: one this step set is neither set nor taken back, so it never expires. */
@@ -4091,11 +4108,11 @@ const end = (w: Working, d: Decl, live: Live): void => {
     w.tracing = replacement ? replacement.origin : d.removals && get(d.removals, keyOf(live.key))
     takeDown(stopAlone(w, current(w, must(live.ref))))
   } else if (declaration.kind === 'follows') {
-    w.out.push({ kind: 'unfollow', follow: live.id })
+    unfollow(w, live.id)
     w.s.follows = drop(w.s.follows, live.id)
   } else {
     // A read that settled already is only forgotten
-    if (get(w.s.work, live.id)?.flying === true) dropWork(w, live.id)
+    if (get(w.s.work, live.id)?.flying === true) takeBack(w, live.id)
     // What waits for its timer or for a slot is owed nothing
     const timer = get(must(get(w.s.decls, d.place)).polls, keyOf(live.key))
     if (timer !== undefined) {
@@ -4511,7 +4528,8 @@ const unsent = (w: Working): void => {
       !(output.kind === 'abort' && ids.has(output.id)) &&
       !(output.kind === 'timer' && ids.has(output.timer)) &&
       !(output.kind === 'untimer' && ids.has(output.timer)) &&
-      !(output.kind === 'acquire' && ids.has(output.hold)),
+      !(output.kind === 'acquire' && ids.has(output.hold)) &&
+      !((output.kind === 'follow' || output.kind === 'unfollow') && ids.has(output.follow)),
   )
   w.out.length = 0
   for (const output of kept) w.out.push(output)

@@ -209,8 +209,12 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `work.ask-ends-with-it` | Leave what an answer launched whose own change ended the work that asked | The same |
 | `work.asks-a-peer` | Give up what work asked of a peer as it is told to end, though a `done` waits for it | `work told to end as its asker left keeps what it asked of a peer…` |
 | `work.asks-a-peer` | Give it up only as the work is told to end, and not as it is dropped after that | The same |
-| `work.asks-a-peer` | Give it up before the step launches what it drops | `work that the step that launches it drops has a deadline…` |
-| `held.teardown-budget` | Give work a deadline before the step launches it, and not after | The same |
+| `step.withdraws-what-it-ends` | Launch the work of an answer whose asker the same step ended | `an ask in the queue of a step as the work that asked ends…` |
+| `step.withdraws-what-it-ends` | Launch a read, or follow a view, that the same step asks for anew or no longer | `a read or a view that is asked anew, no longer or not at all…` |
+| `step.withdraws-what-it-ends` | Let a stop leave out an answer or a write that its own step launched, though somebody still waited for it | `a stop lists an answer or a write that its own step launched…` |
+| `step.withdraws-what-it-ends` | Keep the name of work that was taken back in the state that would have run it | `work a step takes back leaves nothing in the state…` |
+| `held.teardown-budget` | Let work borrow that the step that launches it tells to end | `work whose own step ends who asked never runs…` |
+| `held.borrow-lifetime` | Refuse a borrow of cancelled work for what became of its hold | `work that one step cancels as it replaces what the work waits for…` |
 | `answer.forward` | Launch a forward of a `done` whose asker has gone | `a done that forwards once its asker has left asks nobody…` |
 
 Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
@@ -218,7 +222,7 @@ cannot be skipped, and nothing asks for one to be. All 18 to how the kernels fin
 so do 11 to how a borrow's callback is called and followed. 15 more were made to what a later review had changed, and
 each fails one. So do all 29 to what the review after that had changed. The next review made its own, found 11 that no
 test noticed, and each of those fails one now, as do 12 to what was changed for it, and 13 to what was changed for the
-one after. So do 18 to what was changed in the host for the last, and 23 to what was changed in the kernels and the host
+one after. So do 18 to what was changed in the host for the last, and 39 to what was changed in the kernels and the host
 after it. Lines of the host and the kernels whose absence no test could tell were removed.
 
 ## Minimal failures
@@ -306,9 +310,13 @@ after it. Lines of the host and the kernels whose absence no test could tell wer
 - Have work with a `done` ask another system, and have its asker leave. What it asked was given up, so its `done` heard
   a failure. Asked of its own system it went on, as the design says that it does.
 - Give a system `teardown: []`, or a stop `[]`. Each meant the default, and nothing said so.
-- Have one step launch the work of an answer and drop it, as where an ask was kept behind an event that leaves its
-  state. The work was told to end and had no deadline, since it was not there yet as those were given out. The first
-  change for asks of another system had the same fault: what such work asked there was given up before it was asked.
+- Have the change beside an ask end the work that asked, where the answer has no `done`. Its work was launched and told
+  to end by one step, and had no deadline, since it was not there yet as those were given out. It is not launched now.
+- Have a state start another that reports as it starts, and have that report change what a read of the first goes by.
+  The read was launched and told to end by one step, though a step is to begin nothing that it ends itself, and so was a
+  view followed and let go. Both kernels had done that since before this row.
+- Cancel work that waits for a hold, and replace that hold, in one step. Nothing asked that the work hears it was
+  cancelled, and not that its hold was replaced. It did, and now a test asks.
 - Have a `done` forward once its asker has gone. The forward was launched for nobody, and nothing told it to end.
 
 ## What is not known

@@ -1024,7 +1024,7 @@ function* leave(
     // What it declared ends with it, and the states it started first: they are inside it
     for (const declared of w.cfg.decls.filter((declared) => declared.entry === entry)) {
       for (const live of declared.live) {
-        if (declared.kind === 'follows') w.out.push({ kind: 'unfollow', follow: live.id })
+        if (declared.kind === 'follows') unfollow(w, live.id)
         if (declared.kind !== 'starts') continue
         const child = current(w, must(live.ref))
         yield stopping ? stopState(w, child, gaveUp, order) : stopAlone(w, child, order)
@@ -1042,6 +1042,8 @@ function* leave(
     // Oldest first: what waited for a slot is as old as the call or the read that made it
     const dropped = w.cfg.work.filter((work) => work.entry === entry && work.flying).sort((a, b) => a.id - b.id)
     for (const work of dropped) {
+      // Work dropped just now may have been what asked for it
+      if (!w.cfg.work.some((other) => other.id === work.id)) continue
       discard(w, work.id)
       abort(w, work.id)
       gone(w, (_from, by) => by === work.id, workEnded)
@@ -1663,21 +1665,22 @@ const drop = (w: Working, dropped: readonly WorkEntry[]): void => {
 }
 
 /**
- * Takes calls back. One this step launched has not left it, so it is not launched at all, and is owed nothing: what
- * a step takes back of its own is never run. One launched before is dropped.
+ * Takes calls or reads back. One this step launched has not left it, so it is not launched at all, and is owed
+ * nothing: what a step takes back of its own is never run. One launched before is dropped.
  */
 const takeBack = (w: Working, calls: readonly WorkEntry[]): void => {
   drop(w, calls)
   for (const work of calls) unlaunch(w, work.id)
 }
 
-/** Whether this step began what `id` names: launched its work, set its timer or began to acquire its hold. */
+/** Whether this step began what `id` names: its work, its timer, its hold or the view it follows. */
 const begunHere = (w: Working, id: number): boolean =>
   w.out.some(
     (output) =>
       (output.kind === 'launch' && output.work === id) ||
       (output.kind === 'timer' && output.timer === id) ||
-      (output.kind === 'acquire' && output.hold === id),
+      (output.kind === 'acquire' && output.hold === id) ||
+      (output.kind === 'follow' && output.follow === id),
   )
 
 /** Forgets dropped work this step launched: it leaves the step neither launched nor aborted, and is owed nothing. */
@@ -1685,6 +1688,12 @@ const unlaunch = (w: Working, id: number): void => {
   if (!begunHere(w, id)) return
   w.withdrawn.push(id)
   settled(w, id, { ok: true, value: undefined })
+}
+
+/** Stops following a view: one this step began to follow is neither followed nor let go. */
+const unfollow = (w: Working, id: number): void => {
+  w.out.push({ kind: 'unfollow', follow: id })
+  if (begunHere(w, id)) w.withdrawn.push(id)
 }
 
 /** Takes a timer back: one this step set is neither set nor taken back, so it never expires. */
@@ -3686,10 +3695,10 @@ const end = (w: Working, d: Decl, live: Live): void => {
     const replacement = d.wanted.find((item) => item.key === live.key)
     w.because = (replacement ? replacement.origin : live.removal) ?? []
     takeDown(stopAlone(w, current(w, must(live.ref))))
-  } else if (d.kind === 'follows') w.out.push({ kind: 'unfollow', follow: live.id })
+  } else if (d.kind === 'follows') unfollow(w, live.id)
   else {
     const work = w.cfg.work.filter((work) => work.id === live.id && work.flying)
-    drop(w, work)
+    takeBack(w, work)
     // What waits for a slot or for its timer is owed nothing
     const timers = w.cfg.timers.filter(
       (timer) => timer.poll && timer.entry === d.entry && timer.name === d.name && timer.key === live.key,
@@ -3870,10 +3879,12 @@ const endAsked = (
     const left = (work: WorkEntry): WorkEntry => ({
       ...work,
       from: undefined,
-      ...(unwanted.includes(work.id) && { unwanted: true }),
+      ...(unwanted.includes(work.id) && { unwanted: true, flying: !begunHere(w, work.id) }),
     })
     w.cfg = { ...w.cfg, work: w.cfg.work.map((work) => (asked(work) ? left(work) : work)) }
   }
+  // One this step launched has not left it, so it is taken back and never runs
+  for (const id of unwanted) unlaunch(w, id)
   const kept = (kept: Kept): boolean => kept.item.kind === 'ask' && theirs(kept.item.from, kept.item.by)
   for (const one of w.cfg.kept.filter(kept)) {
     const name = one.item.kind === 'ask' ? one.item.name : ''
@@ -3959,7 +3970,8 @@ const unsent = (w: Working): void => {
       !(output.kind === 'abort' && ids.has(output.id)) &&
       !(output.kind === 'timer' && ids.has(output.timer)) &&
       !(output.kind === 'untimer' && ids.has(output.timer)) &&
-      !(output.kind === 'acquire' && ids.has(output.hold)),
+      !(output.kind === 'acquire' && ids.has(output.hold)) &&
+      !((output.kind === 'follow' || output.kind === 'unfollow') && ids.has(output.follow)),
   )
   w.out.length = 0
   for (const output of kept) w.out.push(output)

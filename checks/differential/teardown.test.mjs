@@ -814,89 +814,75 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       }
   })
 
-  // holds: held.teardown-budget
+  // holds: step.withdraws-what-it-ends
   // holds: work.asks-a-peer
-  test(`${name}: work that the step that launches it drops has a deadline, borrows nothing more and asks nobody`, async (t) => {
-    for (const how of ['its prepare moves', 'its prepare raises what does', 'it was kept before that']) {
-      const clock = withTurns()
-      const [defects, log, peers] = [[], [], []]
-      const h = host({
-        kernel,
-        clock,
-        store: atOnce(),
-        outside: {
-          defect: hears(defects),
-          ask: (_peer, asked) => (peers.push(asked), () => void peers.push(`${asked} given up`)),
-        },
-      })
-      t.after(() => h.close('test ended'))
-      const more = deferred()
-      const said = (what, given) =>
-        given.then(
-          (outcome) => log.push(`${what}: ${outcome?.failure?.kind ?? outcome}`),
-          (error) => log.push(`${what}: ${error.code}`),
-        )
-      const work = async (_input, { ask, use, signal }) => {
-        signal.addEventListener('abort', () => {
-          log.push('told to end')
-          void said('asks then', ask({ peer: 'far' }, 'THEN', undefined))
-          void said('borrows then', use('pool', nothing))
-        })
-        void said('asks', ask({ peer: 'far' }, 'FIRST', undefined))
-        await more.promise
-        void said('asks late', ask({ peer: 'far' }, 'LATE', undefined))
-        void said('borrows late', use('pool', nothing))
-        return new Promise(nothing)
-      }
-      const leave = {
-        'its prepare moves': () => prepared(1, { at: 'off' }),
-        'its prepare raises what does': (_args, { raise }) => (raise({ type: 'LEAVE' }), 1),
-        'it was kept before that': () => 1,
-      }[how]
-      const go = deferred()
-      const kept = how === 'it was kept before that'
-      h.start(
-        's',
-        define({
-          initial: 'on',
-          holds: { pool: { acquire: () => 'pool', release: nothing } },
-          answers: { QUIT: { prepare: leave, work } },
-          states: {
-            on: {
-              initial: kept ? 'busy' : 'free',
-              run: { work: (_input, { ask }) => go.promise.then(() => ask('s', 'QUIT', undefined)) },
-              on: { LEAVE: () => ({ at: 'off' }), FREE: () => ({ at: 'on.free' }) },
-              states: { busy: { postpones: ['QUIT', 'LEAVE'] }, free: {} },
-            },
-            off: {},
+  // holds: held.teardown-budget
+  test(`${name}: work whose own step ends who asked never runs, or borrows nothing where a done waits for it`, async (t) => {
+    for (const how of ['its prepare moves', 'its prepare raises what does', 'it was kept before that'])
+      for (const done of [undefined, () => 'done']) {
+        const clock = withTurns()
+        const [defects, log] = [[], []]
+        const h = host({
+          kernel,
+          clock,
+          store: atOnce(),
+          outside: {
+            defect: hears(defects),
+            ask: (_peer, asked) => (log.push(asked), () => void log.push(`${asked} given up`)),
           },
-        }),
-        undefined,
-        'me',
-      )
-      await enough()
-      go.resolve()
-      await enough()
-      if (kept) for (const type of ['LEAVE', 'FREE']) h.send('s', { type })
-      await enough()
-      assert.deepEqual([h.read('s').at, peers], ['off', ['FIRST', 'FIRST given up']], `${how}: a peer is told at once`)
-      more.resolve()
-      await enough()
-      const ended = ['told to end', 'asks then: abandoned', 'borrows then: WORK_DROPPED', 'asks: abandoned']
-      const late = ['asks late: abandoned', 'borrows late: WORK_DROPPED']
-      assert.deepEqual([log.sort(), peers.length], [[...ended, ...late].sort(), 2], `${how}: and it can do no more`)
-      clock.advance(9_999)
-      await enough()
-      assert.deepEqual(defects, [], `${how}: it has as long as anything has`)
-      const settled = track(h.settled())
-      clock.advance(1)
-      await enough()
-      assert.match(
-        defects.join('; '),
-        /^s: gave up on its answer QUIT \(work \d+\) of owner me: it did not end within 10000 ms$/,
-      )
-      assert.deepEqual([settled.now, clock.pending(), h.faults], [undefined, 0, []], `${how}: and then is let go`)
-    }
+        })
+        t.after(() => h.close('test ended'))
+        const ends = deferred()
+        const work = (_input, { ask, use, signal }) => {
+          log.push('runs')
+          void ask({ peer: 'far' }, 'FIRST', undefined)
+          signal.addEventListener('abort', () => {
+            log.push('told to end')
+            use('pool', nothing).catch((error) => log.push(error.code))
+          })
+          return ends.promise
+        }
+        const leave = {
+          'its prepare moves': () => prepared(1, { at: 'off' }),
+          'its prepare raises what does': (_args, { raise }) => (raise({ type: 'LEAVE' }), 1),
+          'it was kept before that': () => 1,
+        }[how]
+        const go = deferred()
+        const kept = how === 'it was kept before that'
+        h.start(
+          's',
+          define({
+            initial: 'on',
+            holds: { pool: { acquire: () => 'pool', release: nothing } },
+            answers: { QUIT: { prepare: leave, work, ...(done && { done }) } },
+            states: {
+              on: {
+                initial: kept ? 'busy' : 'free',
+                run: { work: (_input, { ask }) => go.promise.then(() => ask('s', 'QUIT', undefined)) },
+                on: { LEAVE: () => ({ at: 'off' }), FREE: () => ({ at: 'on.free' }) },
+                states: { busy: { postpones: ['QUIT', 'LEAVE'] }, free: {} },
+              },
+              off: {},
+            },
+          }),
+        )
+        await enough()
+        go.resolve()
+        await enough()
+        if (kept) for (const type of ['LEAVE', 'FREE']) h.send('s', { type })
+        await enough()
+        const settled = track(h.settled())
+        await enough()
+        const said = [`${how}, ${done ? 'a done' : 'no done'}`, h.read('s').at, log, settled.now]
+        if (!done) assert.deepEqual(said, [said[0], 'off', [], undefined], 'nobody waits for it, so it never runs')
+        else {
+          assert.deepEqual(said, [said[0], 'off', ['runs', 'FIRST', 'told to end', 'WORK_DROPPED'], 'waits'])
+          ends.resolve()
+          await enough()
+          assert.deepEqual([log.slice(4), settled.now], [['FIRST given up'], undefined], 'what it asked ends with it')
+        }
+        assert.deepEqual([defects, clock.pending(), h.faults], [[], 0, []], said[0])
+      }
   })
 
   // holds: held.teardown-budget
