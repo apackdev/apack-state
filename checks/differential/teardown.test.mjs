@@ -515,6 +515,28 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         /^s: hold a \(generation \d+\) was given up on, and its acquire failed later: late$/,
       )
 
+      // One that may have left something held says so, and has why as its cause. That is said beside it, as on time
+      const unsure = Object.assign(new Error('unsure', { cause: error }), { code: 'HOLD_RELEASE_UNCONFIRMED' })
+      const plain = new Error('sure', { cause: error })
+      const bare = Object.assign(new Error('bare'), { code: 'HOLD_RELEASE_UNCONFIRMED' })
+      const odd = Object.defineProperty(new Error('odd'), 'cause', { get: () => assert.fail('read') })
+      for (const [how, said] of [
+        [unsure, 'unsure: late'],
+        [plain, 'sure'],
+        [bare, 'bare'],
+        [odd, 'odd'],
+      ]) {
+        const setup = await give((o) => ({ holds: { a: o.hold('a') } }))
+        await setup.o.end('acquire a', undefined, how)
+        const handed = await give((o) => ({ holds: { a: o.hold('a') } }))
+        await handed.o.end('acquire a')
+        await handed.o.end('release a', undefined, how)
+        const ends = [setup, handed].map(({ defects }) =>
+          defects.map((line) => line.replace(/^.* failed(?: later)?: /, '')),
+        )
+        assert.deepEqual(ends, [[said], [said]])
+      }
+
       for (const how of [undefined, error]) {
         const updated = await give(...updating)
         assert.deepEqual(updated.o.log, [], 'an update may be at it still, so it is not released')

@@ -2,6 +2,7 @@
 // deadline goes on from here with a handle, a way to release it once and whoever still uses it. None of that reaches
 // the host or a configuration, so a promise that never settles keeps neither.
 import type { revocableReport } from '../contract/ports.ts'
+import { uncertain } from '../contract/selection.ts'
 import type { Aborts, Instance, Loan } from './borrow.ts'
 import { later } from './landing.ts'
 import { safeReason } from './reasons.ts'
@@ -96,6 +97,18 @@ export const settleDebts = (first: Holding | undefined): void => {
   }
 }
 
+/** Why a call of an adapter failed. What cannot say whether it left something held says why in its cause. */
+const whyFailed = (error: unknown): string => {
+  const why = safeReason(error)
+  try {
+    const { cause } = error as { readonly cause?: unknown }
+    if (cause !== undefined && uncertain({ kind: 'failed', message: why, error })) return `${why}: ${safeReason(cause)}`
+  } catch {
+    // It has no cause that can be read
+  }
+  return why
+}
+
 /** Releases a handle that nothing waits for, once, and reports it where that fails. */
 export const releaseLate = (holding: Holding, { what, ref }: Named, tell: Tell): void => {
   const { hold, simulation, release } = holding
@@ -103,7 +116,7 @@ export const releaseLate = (holding: Holding, { what, ref }: Named, tell: Tell):
   // One whose update could not be read may be in use still, by whoever nobody can ask
   if (!handle) return
   const said = (error: unknown): void =>
-    tell(`${what} was given up on, and its release failed: ${safeReason(error)}`, error, ref)
+    tell(`${what} was given up on, and its release failed: ${whyFailed(error)}`, error, ref)
   resourceCall(
     'release',
     new Invocation(Symbol(), hold),
@@ -138,7 +151,7 @@ export const late =
   (result, unreadable) =>
     later(() => {
       if (!result.ok)
-        tell(`${what} was given up on, and its ${kind} failed later: ${safeReason(result.error)}`, result.error, ref)
+        tell(`${what} was given up on, and its ${kind} failed later: ${whyFailed(result.error)}`, result.error, ref)
       delete holding.changing
       if (kind === 'acquire' && result.ok) holding.handle = { value: result.value }
       if (unreadable) delete holding.handle
