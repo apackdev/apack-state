@@ -365,6 +365,13 @@ export const said = reading({
     many: many({ args: () => 1, work: fetchedFor, done: users }),
   }),
 })
+/** Generic in what both say: its `done` is handed what a `T` settles with. */
+export const paired = <T>(work: () => T, done: (outcome: Outcome<Awaited<T>>) => void) =>
+  ids({ data, loads: (load) => ({ it: load({ work, done }) }) })
+export const pairedLater = paired(
+  async () => 1,
+  (outcome) => void (outcome.ok && outcome.value.toFixed()),
+)
 // What it says may be wider than what the work gives, may be a record, and may have no field that has to be there
 declare const list: <T>() => T[]
 declare const setting: <T extends string>() => T
@@ -380,6 +387,11 @@ declare class Titled {
 }
 declare const frozen: <T>() => Readonly<T>
 declare const later: <T>() => T | Promise<T>
+declare const some: <T>() => Partial<T>
+declare const zeros: <K extends string>() => Record<K, number>
+declare const zerosLater: <K extends string>() => Promise<Record<K, number>>
+declare const usersBy: <K extends string>() => Record<K, User>
+declare const someBy: <K extends string>() => Partial<Record<K, User>>
 declare const mixed: () => number | Promise<string>
 declare const mixedNone: () => number | null | Promise<string>
 declare const mixedNothing: () => void | Promise<string>
@@ -406,6 +418,12 @@ export const wider = reading({
     nothing: load({ work: mixedNothing, done: (outcome: Outcome<void | string>) => void outcome }),
     any: load({ work: list, done: anything }),
     anyText: load({ work: setting, done: anything }),
+    some: load({ work: some, done: (outcome: Outcome<{ id?: string }>) => void outcome }),
+    // Work generic in its keys gives those that its `done` says
+    keys: load({ work: zeros, done: (outcome: Outcome<{ a: number; b: number }>) => void outcome }),
+    keysOf: load({ work: usersBy, done: (outcome: Outcome<{ a: User; b: User }>) => void outcome }),
+    keysMaybe: load({ work: someBy, done: (outcome: Outcome<{ a?: User; b?: User }>) => void outcome }),
+    keysLater: load({ work: zerosLater, done: (outcome: Outcome<{ a: number; b: number }>) => void outcome }),
     // A `then` that is no function is a field as any other
     named: load({ work: later, done: (outcome: Outcome<{ then: string }>) => void outcome }),
     namedMaybe: load({ work: later, done: (outcome: Outcome<{ then?: string }>) => void outcome }),
@@ -423,6 +441,8 @@ declare const something: (outcome: Outcome<object>) => void
 declare const promisedAny: (outcome: Outcome<Promise<any>>) => void
 type Cancellable = Promise<number> & { cancel(): void }
 declare const cancellable: () => Cancellable
+/** Calls what it is given a little later, so what that gives is what its promise settles with, and is followed. */
+declare const lazily: <T>(make: () => T) => () => Promise<T>
 declare const cancelled: (outcome: Outcome<Cancellable>) => void
 declare const thenable: () => { then(done: (value: number) => void): void; id: string }
 declare const thenabled: (outcome: Outcome<{ then(done: (value: number) => void): void; id: string }>) => void
@@ -473,6 +493,14 @@ export const saidWrong = reading({
     common: load({ work: () => ({ q: 1 }), done: (outcome: Outcome<Comparable>) => void outcome }),
     // @ts-expect-error nor a list where it gives a row
     limitedRow: load({ work: row, done: (outcome: Outcome<User[]>) => void outcome }),
+    // @ts-expect-error nor one that a promise settles with, which is followed too
+    twice: load({ work: lazily(cancellable), done: cancel }),
+    // @ts-expect-error with `args` too
+    twiceGiven: load({ from: ['ids'], args: ({ ids }) => ids.length, work: lazily(cancellable), done: cancel }),
+    // @ts-expect-error whatever that is said to be
+    twiceSome: load({ work: lazily(async () => null), done: (outcome: Outcome<{}>) => void outcome }),
+    // @ts-expect-error and for any object
+    twiceObject: load({ work: lazily(cancellable), done: (outcome: Outcome<object>) => void outcome }),
     // @ts-expect-error nor may it say what may be a promise of anything
     maybe: load({ work: kept, done: (outcome: Outcome<string | Promise<any>>) => void outcome }),
     // @ts-expect-error nor what else can be followed

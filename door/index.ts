@@ -1054,11 +1054,17 @@ type Ended<Out> = Outcome<Awaited<Out>>
  * Work generic in its result says nothing of what it gives, and `Ended` keeps the compiler from reading that out of a
  * `done` that does. So a form that takes the `done` at its word is tried after the one that takes both as they are, and
  * holds the work to it: `Promising` is work that gives an `Out`, or a promise that settles with one. A promise is no
- * `Out` itself, though it would pass for `{}`, or for something to `cancel`. Nor may a `done` say that it is handed what
- * can be followed. A helper generic in what its own `done` says has to say what its work gives, `work: get<T>`, as
- * neither is known of a `T`.
+ * `Out` itself, though it would pass for `{}`, or for something to `cancel`, and nor is one that a promise settles
+ * with: that is followed too. Nor may a `done` say that it is handed what can be followed.
+ *
+ * Neither is known of a `T`. A helper generic in what its own `done` says has to say what its work gives, as
+ * `work: get<T>`. One generic in both, `(work: () => T, done: (outcome: Outcome<T>) => void)`, is taken, since the
+ * compiler lets what a `T` settles with pass for a `T`, and its `done` is wrong for work that gives a promise. It has
+ * to take an `Outcome<Awaited<T>>`.
  */
-type Said<Out> = [Followed<Out>] extends [false] ? unknown : never
+type Said<Out> = [Followed<Out>] extends [false] ? unknown : { readonly done: Refused<SettledSays> }
+/** Why a `done` that says it is handed a promise is refused. */
+type SettledSays = 'a done is handed what a promise settles with, and never a promise'
 /** Whether it has a `then` that is a function, or may be one, as an `object` may. */
 type Followed<Out> = Out extends unknown
   ? Required<Out> extends { then: infer Then }
@@ -1078,21 +1084,26 @@ type Promising<In, Out, P, N extends Net, B> = (
   input: In,
   scope: WorkGiven<P, N, B>,
 ) => Promised<[Out][Out extends unknown ? 0 : never]>
-type Promised<Out> = unknown extends Out ? unknown : Unfollowed<Out> | PromiseLike<Out>
+type Promised<Out> = unknown extends Out ? unknown : Unfollowed<Out> | PromiseLike<Unfollowed<Out>>
 /**
  * An `Out` that cannot be followed. `{}` is anything but nothing and is written out, since with a field that need not be
  * there it would have nothing in common with most of that. What such a field cannot be added to is as it is: nothing,
  * or what says a `then` that is no function.
+ *
+ * The field is said twice, for work whose type parameters are read out of this. What gives a `Partial<T>` finds its `T`
+ * in the first. What gives a `Record<K, number>` takes `then` for one of its keys, and gives a number for it.
  */
 type Unfollowed<Out> = Out extends unknown
   ? [string, keyof Out] extends [Out, never]
-    ? string | number | bigint | boolean | symbol | (object & { readonly then?: never })
+    ? string | number | bigint | boolean | symbol | (object & { readonly then?: Uncalled })
     : Out extends void
       ? Out
       : [Out & { readonly then?: never }] extends [never]
         ? Out
-        : Out & ({ readonly then?: never } | void)
+        : Out & ({ readonly then?: never } | { readonly then?: Uncalled } | void)
   : never
+/** What a `then` may be that nothing calls: anything but a function. */
+type Uncalled = null | undefined | string | number | bigint | boolean | symbol | (object & { readonly call?: never })
 
 /** An ask's answer as a step gives it: what it declares, or that as it was read from data. */
 type Answer<Q extends AskShape> = Settled<Q['answer'] | Read<Q['answer']>>
@@ -1138,8 +1149,9 @@ export type WorkGiven<P, N extends Net = never, B = None> = {
          * Borrows what the state this is the work of, or one above it, holds under `name`, where its shape names it.
          * The handle is the one selected as this work's input was, waited for where it is not ready. It is the
          * callback's until what that returns has settled, which is what this gives: let nothing use it later. A
-         * borrow that cannot be made rejects with a `code` and calls nothing. What stands in for it says no `async`,
-         * which the compiler types as a promise of what the callback returned: it returns the promise it is given.
+         * borrow that cannot be made rejects with a `code` and calls nothing. What stands in for it returns the promise
+         * it is given, or `Promise.resolve(callback(…))`. Written as `async`, or as a `then` or a `new Promise` that is
+         * handed what the callback returned, it is typed as a promise of that, which may be a promise itself.
          */
         readonly use: <K extends keyof B & string, Out>(
           name: K,

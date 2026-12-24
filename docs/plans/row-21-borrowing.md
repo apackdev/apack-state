@@ -45,18 +45,20 @@ with the store's watermark behind. In `lifetime` it borrows as its state is left
 it, beside another borrower, and across two holds. What should happen is worked out from the published trace and not
 asked of the host. They visit 65,082 and 25,949 orders on each kernel.
 
-[The Git owner](../../exemplars/git-owner.ts) keeps a repository and its watcher as one session. It was written
-without widening the door. The session is held by neither `closed` nor `open` but by what both are in, and is nothing
-while none is selected. So one that is selected after another was closed waits for that to have closed, and nothing is
-opened after one that could not be. [Its tests](../../checks/real/git-owner.test.mjs) run it over disposable
-repositories with real Git. A filter that waits for a file holds `git add` in the middle, so a switch can come before
-dispatch, during it and after it. They read each index to see which repository a write reached. The watcher there is a
-controlled one. It does as the pinned `@apackdev/git` does where that matters: an error closes a watch, and how
-closing went is dropped. [Its other tests](../../checks/exemplars/git-owner.test.mjs) end a session whose parts fail,
-are late or cannot be read, over a table in place of Git. The package itself is not run here. The owner was run over
-version 0.1.0 of it from an apack checkout, on both kernels and with both of its ways to watch a tree: it staged where
-it was clicked, its watch went on through a check that changed what is ignored, and every watch was closed before its
-repository. The exemplar's session has no queue of its own, so a switch inside such a queue is not tried.
+[The Git owner](../../exemplars/git-owner.ts) keeps a repository and its watcher as one session. It was written without
+widening the door. The session is held by neither `closed` nor `open` but by what both are in, and is nothing while none
+is selected. So one that is selected after another was closed waits for that to have closed, and nothing is opened after
+one that could not be. Both hold for one run of the owner. Another run of a state waits for nothing the one before it
+held, so an owner is started again only once its stop has ended with no failure to close reported. [Its
+tests](../../checks/real/git-owner.test.mjs) run it over disposable repositories with real Git. A filter that waits for
+a file holds `git add` in the middle, so a switch can come before dispatch, during it and after it. They read each index
+to see which repository a write reached. The watcher there is a controlled one. It does as the pinned `@apackdev/git`
+does where that matters: an error closes a watch, and how closing went is dropped. [Its other
+tests](../../checks/exemplars/git-owner.test.mjs) end a session whose parts fail, are late or cannot be read, over a
+table in place of Git. The package itself is not run here. The owner was run over version 0.1.0 of it from an apack
+checkout, on both kernels and with both of its ways to watch a tree: it staged where it was clicked, its watch went on
+through a check that changed what is ignored, and every watch was closed before its repository. The exemplar's session
+has no queue of its own, so a switch inside such a queue is not tried.
 
 An abort listener is written `() => void close()`. One that returns the promise of `close` has its rejection thrown by
 Node, where no caller can catch it.
@@ -100,6 +102,15 @@ Instantiations by `tsc --noEmit --extendedDiagnostics` over `type-tests/*.ts`, w
 | 5.7.3 | 3,153,593 | 3,234,490 | 3,286,781 |
 | 6.0.3 | 2,162,987 | 2,201,087 | 2,238,183 |
 | 7.0.2 | 2,380,449 | 2,429,772 | 2,468,443 |
+
+What `use` and a `done` are typed as was fixed after this row was merged as `b7072fe0`. That has a cost of its own, with
+the type tests of that commit and then with [those it adds](../../type-tests/work.ts):
+
+| TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
+|---|---:|---:|---:|
+| 5.7.3 | 3,286,673 | 3,459,097 | 3,570,040 |
+| 6.0.3 | 2,238,100 | 2,339,943 | 2,411,833 |
+| 7.0.2 | 2,467,194 | 2,577,217 | 2,649,578 |
 
 ## What would break these guarantees
 
@@ -161,6 +172,17 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   the watcher closed the watch and opened another, and heard nothing between.
 - Return an asynchronous callback's result from a helper generic in it. `use` and `done` were typed as giving a promise
   of what they give, so calling `then` on it compiled and failed.
+- Give a `done` that takes something to `cancel` to work that settles with a promise that can be cancelled. That is
+  followed too, so `cancel` was called on a number. The compiler refuses it now, and work generic in the keys of what it
+  gives is taken beside a `done` that says them.
+- Select a directory, start the Git owner again and select it again, then click what was on the screen from before. The
+  owner counts from the beginning, so both were its first selection, and the file was staged. A click says which showing
+  it was made on too.
+- Start the panel again. It showed nothing until another repository was selected, and an owner that was started again
+  left what the last one had on the screen. The panel asks as it starts, and the owner says that it has none.
+- Change files faster than a status is read. Each change began the read anew, so nothing was shown until they stopped.
+  What is read is shown, and read again for all that changed meanwhile.
+- Give `@apackdev/git` no watch. Its watcher starts all the same and logs that, so `CHECK` said that it was watched.
 - Ask for one hold 2,000 times at once. Every grant looked at all that still waited, which was 2,001,000 looks.
 - Select again while a hold's acquire fails, then leave. The host recorded the failure under the generation's number,
   though the kernel says it under the slot's, and kept that record for good. The same was left behind by a `failed`

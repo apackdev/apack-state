@@ -46,7 +46,7 @@ it.
 | `door/` | What a state is written through: the contract, typed by the state's shape, events and asks |
 | `type-tests/` | Programs that must not compile through the door, each beside one that must |
 | `exemplars/` | What apack does today, written on the door and run by the system's host |
-| `checks/` | What runs them: `checks/reference/` the cases and `checks/exemplars/` the exemplars, on the reference |
+| `checks/` | What runs them: `checks/reference/` the cases, on the reference, and `checks/exemplars/` the exemplars, on both kernels |
 | `core/` | The kernel installed by the package |
 | `host/`, `sim/`, `runtime/` | The host, simulated ports and runtime systems |
 | `package/`, `explore/`, `graph/` | Public API, Vue bindings, schedule exploration and static analysis |
