@@ -108,9 +108,9 @@ the type tests of that commit and then with [those it adds](../../type-tests/wor
 
 | TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
 |---|---:|---:|---:|
-| 5.7.3 | 3,286,673 | 3,390,989 | 3,563,368 |
-| 6.0.3 | 2,238,100 | 2,300,141 | 2,412,160 |
-| 7.0.2 | 2,467,194 | 2,538,268 | 2,651,725 |
+| 5.7.3 | 3,286,673 | 3,606,929 | 3,986,322 |
+| 6.0.3 | 2,238,100 | 2,424,943 | 2,670,417 |
+| 7.0.2 | 2,467,194 | 2,672,169 | 2,919,719 |
 
 ## What would break these guarantees
 
@@ -174,18 +174,21 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   of what they give, so calling `then` on it compiled and failed.
 - Give a `done` that takes something to `cancel` to work that settles with a promise that can be cancelled. That is
   followed too, so `cancel` was called on a number. The compiler refuses it now, also where only one of the things the
-  work may settle with is such a promise. A helper that is generic in what it gives is taken beside a `done` that says
-  it.
+  work may settle with is such a promise, and where only one of two promises the work may give settles with one. An
+  answer that has no `done` is not held to that last, and nor is what a hold acquires. A helper that is generic in what
+  it gives is taken beside a `done` that says it.
 - Select a directory, start the Git owner again and select it again, then click what was on the screen from before. The
   owner counts from the beginning, so both were its first selection, and the file was staged. The panel then counted
   what it had shown, which said nothing to the owner of a click already on its way, nor once both were started again.
-  Whoever starts an owner says which run it is now, and a selection says that too.
+  Whoever starts an owner says which run it is now, and a selection says that too. It did so in text that a run and a
+  directory with the same text in their names could give too, and is now told apart whatever they are called.
 - Start the panel again. It showed nothing until another repository was selected, and an owner that was started again
   left what the last one had on the screen. The panel asks as it starts, and the owner says that it has none.
 - Change files, click or check faster than a status is read. Each began the read anew, so nothing was shown until they
   stopped. The session then read in a loop of its own, which clicks and checks still began anew, and which said nothing
   of a read that failed while files changed. The owner has one read under way now. What asks meanwhile is remembered,
-  and one more read follows it for all of that.
+  and one more read follows it for all of that. So one that never ended would hide every change of that selection after
+  it, and nothing would say so.
 - Give `@apackdev/git` no watch. Its watcher starts all the same and logs that, so `CHECK` said that it was watched. It
   said so too where Git's own files were watched and the tree was not. What the repository says of its watches counts
   now, beside whether any is open.
