@@ -1,0 +1,141 @@
+// What a compiler says of a mistake in the work of a state ends with what does not fit: that a user is no number, and
+// not that a form nobody wrote was not met. Whether each is refused is what `type-tests/work.ts` holds.
+//
+//   node --test 'checks/**/*.test.mjs'
+import { deepStrictEqual as equal } from 'node:assert'
+import { execFile } from 'node:child_process'
+import { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url))
+
+const DECLARED = `import { state, type Outcome } from '../../door/index.ts'
+type User = { id: string }
+declare const user: (id: string) => Promise<User>
+declare const userNow: () => Promise<User>
+declare const get: <T>(path: string) => Promise<T>
+declare const copyOf: <T extends object>(input: T) => Promise<Readonly<T>>
+declare const job: () => Promise<Promise<number> & { cancel(): void }>
+declare const users: (outcome: Outcome<User>) => void
+declare const count: (outcome: Outcome<number>) => void
+declare const counts: (outcome: Outcome<number>) => number
+declare const named: (outcome: Outcome<{ name?: string }>) => void
+declare const cancel: (outcome: Outcome<{ cancel(): void }>) => void
+type Shape = { data: { n: number; at: string } }
+const of = state<Shape>()
+const called = state<Shape & { calls: { go: 'single' } }>()
+const keyed = state<Shape & { calls: { go: 'each' } }>()
+const asked = state<Shape, never, { GET: { args: string; answer: number } }>()
+const data = { n: 0, at: '' }
+`
+
+/** The line the first mistake is on, below what they are written with. */
+const FIRST = DECLARED.split('\n').length
+
+const LOAD = (options) => `of({ data, loads: (load) => ({ it: load(${options}) }) })`
+const CALL = (options) => `called({ data, calls: ({ single }) => ({ go: single(${options}) }) })`
+const EACH = (options) => `keyed({ data, calls: ({ each }) => ({ go: each(${options}) }) })`
+const RUN = (options) => `of({ data, run: (run) => run(${options}) })`
+const WRITE = (options) => `of({ data, write: (write) => write(${options}) })`
+const ANSWER = (options) => `asked({ data, answers: (answer) => ({ GET: answer(${options}) }) })`
+
+const USER_NO_NUMBER = `Type 'User' is not assignable to type 'number'.`
+const NUMBER_NO_TEXT = `Type 'number' is not assignable to type 'string'.`
+
+/** Each mistake as somebody would write it, and what the last line of what is said of it has to be. */
+const mistakes = [
+  ['a load whose done takes something else', LOAD('{ work: userNow, done: count }'), USER_NO_NUMBER],
+  [
+    'a load with args, whose done takes something else',
+    LOAD(`{ from: ['at'], args: ({ at }) => at, work: user, done: count }`),
+    USER_NO_NUMBER,
+  ],
+  [
+    'a load whose work takes something else',
+    LOAD(`{ from: ['n'], args: ({ n }) => n, work: user, done: users }`),
+    NUMBER_NO_TEXT,
+  ],
+  [
+    'a load whose work is handed nothing',
+    LOAD('{ work: user, done: users }'),
+    `Type 'undefined' is not assignable to type 'string'.`,
+  ],
+  [
+    'a load that finds what it gives by nothing it is handed',
+    LOAD('{ work: get, done: users }'),
+    `Type 'undefined' is not assignable to type 'string'.`,
+  ],
+  [
+    'a load of a copy with a number for a name',
+    LOAD('{ args: () => ({ name: 1 }), work: copyOf, done: named }'),
+    NUMBER_NO_TEXT,
+  ],
+  [
+    'a load that settles with a promise',
+    LOAD('{ work: job, done: cancel }'),
+    `Type '() => Promise<Promise<number> & { cancel(): void; }>' is not assignable to type 'Refused<"a done is handed what a promise settles with, and never a promise">'.`,
+  ],
+  ['a call whose done takes something else', CALL('{ work: userNow, done: count }'), USER_NO_NUMBER],
+  [
+    'a call with args, whose done takes something else',
+    CALL('{ args: ({ at }) => at, work: user, done: count }'),
+    USER_NO_NUMBER,
+  ],
+  ['a call whose work takes something else', CALL('{ args: ({ n }) => n, work: user, done: users }'), NUMBER_NO_TEXT],
+  [
+    'a call of a copy with a number for a name',
+    CALL('{ args: ({ n }) => ({ name: n }), work: copyOf, done: named }'),
+    NUMBER_NO_TEXT,
+  ],
+  [
+    'a call for each key, whose done takes something else',
+    EACH('{ args: (key, { at }) => at + key, work: user, done: count }'),
+    USER_NO_NUMBER,
+  ],
+  ['a run whose done takes something else', RUN('{ work: userNow, done: count }'), USER_NO_NUMBER],
+  ['a write whose done takes something else', WRITE('{ work: userNow, done: count }'), USER_NO_NUMBER],
+  ['an answer whose done takes something else', ANSWER('{ work: user, done: counts }'), USER_NO_NUMBER],
+]
+
+/** The last line of each thing that one compiler says of each mistake, and what it says of anything else. */
+const saidBy = async (compiler, config) => {
+  const bin = path.join(ROOT, 'node_modules', compiler, 'bin/tsc')
+  const out = await new Promise((settle) =>
+    execFile(process.execPath, [bin, '-p', config, '--pretty', 'false'], { cwd: ROOT }, (_failed, text) =>
+      settle(text),
+    ),
+  )
+  const said = {}
+  for (const each of out.trim().split(/\n(?=\S)/)) {
+    const lines = each.split('\n')
+    const [, at] = /mistakes\.ts\((\d+),/.exec(lines[0]) ?? []
+    const of = mistakes[at - FIRST]?.[0] ?? lines[0]
+    said[of] = [...new Set([...(said[of] ?? []), lines.at(-1).trim()])]
+  }
+  return said
+}
+
+test('what a compiler says of a mistake ends with what does not fit', async (t) => {
+  mkdirSync(path.join(ROOT, 'dist'), { recursive: true })
+  using scratch = mkdtempDisposableSync(path.join(ROOT, 'dist', 'refusals-'))
+  const base = JSON.parse(readFileSync(path.join(ROOT, 'tsconfig.base.json'), 'utf8')).compilerOptions
+  const { erasableSyntaxOnly: _unknownTo57, ...options } = base
+  const config = path.join(scratch.path, 'tsconfig.json')
+  writeFileSync(
+    config,
+    JSON.stringify({
+      compilerOptions: { ...options, composite: false, declaration: false, noEmit: true, rootDir: ROOT },
+      files: ['mistakes.ts'],
+    }),
+  )
+  writeFileSync(path.join(scratch.path, 'mistakes.ts'), DECLARED + mistakes.map(([, code]) => `${code}\n`).join(''))
+  await Promise.all(
+    ['typescript-5.7', 'typescript-6', 'typescript'].map((compiler) =>
+      t.test(compiler, async () => {
+        equal(await saidBy(compiler, config), Object.fromEntries(mistakes.map(([name, , last]) => [name, [last]])))
+      }),
+    ),
+  )
+})
