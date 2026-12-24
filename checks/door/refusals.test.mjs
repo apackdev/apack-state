@@ -20,7 +20,9 @@ declare const copyOf: <T extends object>(input: T) => Promise<Readonly<T>>
 declare const download: () => Promise<number> & { cancel(): void }
 declare const mayDownload: () => { cancel(): void } | (Promise<number> & { cancel(): void })
 declare const job: () => Promise<Promise<number> & { cancel(): void }>
+declare const getOne: <T extends object>(path: string) => Promise<T>
 declare const users: (outcome: Outcome<User>) => void
+declare const userOrNone: (outcome: Outcome<User | null>) => void
 declare const count: (outcome: Outcome<number>) => void
 declare const counts: (outcome: Outcome<number>) => number
 declare const named: (outcome: Outcome<{ name?: string }>) => void
@@ -48,7 +50,10 @@ const NUMBER_NO_TEXT = `Type 'number' is not assignable to type 'string'.`
 const HANDED = 'a done is handed what a promise settles with, and never a promise'
 const NO_PROMISE = (work) => `Type '${work}' is not assignable to type 'Refused<"${HANDED}">'.`
 
-/** Each mistake as somebody would write it, and what the last line of what is said of it has to be. */
+/**
+ * Each mistake as somebody would write it, and what the last line of what is said of it has to be. One that is a
+ * mistake to one compiler alone has what that says, by its name.
+ */
 const mistakes = [
   ['a load whose done takes something else', LOAD('{ work: userNow, done: count }'), USER_NO_NUMBER],
   [
@@ -91,6 +96,16 @@ const mistakes = [
     LOAD('{ work: job, done: cancel }'),
     NO_PROMISE('() => Promise<Promise<number> & { cancel(): void; }>'),
   ],
+  [
+    'a load that calls something generic in place, where only some of what its done takes can be what that gives',
+    LOAD(`{ from: ['at'], args: ({ at }) => at, work: (path) => getOne(path), done: userOrNone }`),
+    { 'typescript-5.7': `Property 'id' is missing in type '{}' but required in type 'User'.` },
+  ],
+  [
+    'a run that does so',
+    RUN(`{ args: ({ at }) => at, work: (path) => getOne(path), done: userOrNone }`),
+    { 'typescript-5.7': `Property 'id' is missing in type '{}' but required in type 'User'.` },
+  ],
   ['a call whose done takes something else', CALL('{ work: userNow, done: count }'), USER_NO_NUMBER],
   [
     'a call with args, whose done takes something else',
@@ -131,6 +146,15 @@ const saidBy = async (compiler, config) => {
   return said
 }
 
+/** What one compiler has to say of each mistake, and of no other. */
+const lastOf = (compiler) =>
+  Object.fromEntries(
+    mistakes.flatMap(([name, , last]) => {
+      const line = typeof last === 'string' ? last : last[compiler]
+      return line === undefined ? [] : [[name, [line]]]
+    }),
+  )
+
 test('what a compiler says of a mistake ends with what does not fit', async (t) => {
   mkdirSync(path.join(ROOT, 'dist'), { recursive: true })
   using scratch = mkdtempDisposableSync(path.join(ROOT, 'dist', 'refusals-'))
@@ -148,7 +172,7 @@ test('what a compiler says of a mistake ends with what does not fit', async (t) 
   await Promise.all(
     ['typescript-5.7', 'typescript-6', 'typescript'].map((compiler) =>
       t.test(compiler, async () => {
-        equal(await saidBy(compiler, config), Object.fromEntries(mistakes.map(([name, , last]) => [name, [last]])))
+        equal(await saidBy(compiler, config), lastOf(compiler))
       }),
     ),
   )

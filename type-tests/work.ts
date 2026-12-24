@@ -1218,6 +1218,7 @@ export const schemas = <T, U extends User>(schema: Schema<T>, users: Schema<U>, 
     data: { n: 0, at: 'a' },
     write: (write) => write({ args: ({ at }) => at, work: async (at) => schema.parse(at), done }),
     loads: (load) => ({
+      scoped: load({ work: async (_none, { signal }) => schema.parse(signal.aborted), done }),
       given: load({ from: ['at'], args: ({ at }) => at, work: async (at) => schema.parse(at), done }),
       limited: load({
         args: () => 'a',
@@ -1309,3 +1310,37 @@ export const handed = handing({
     many: many(makes),
   }),
 })
+
+// A helper generic in a function that it is handed says what that gives, and its `done` is handed what comes of it
+// holds: work.result-is-awaited
+export const ofWhatItGives = <F extends () => unknown>(
+  given: F,
+  done: (outcome: Outcome<Awaited<ReturnType<F>>>) => void,
+  wrong: (outcome: Outcome<string>) => void,
+) =>
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      its: load({ work: () => given() as ReturnType<F>, done }),
+      // @ts-expect-error which nobody knows to be text
+      text: load({ work: () => given() as ReturnType<F>, done: wrong }),
+    }),
+    run: (run) => run({ work: () => given() as ReturnType<F>, done }),
+    // @ts-expect-error nor in a write
+    write: (write) => write({ work: () => given() as ReturnType<F>, done: wrong }),
+  })
+// holds: work.result-is-awaited
+export const laterOfWhatItGives = <F extends () => unknown>(
+  work: () => Promise<ReturnType<F>>,
+  done: (outcome: Outcome<Awaited<ReturnType<F>>>) => void,
+  wrong: (outcome: Outcome<string>) => void,
+) =>
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      its: load({ work, done }),
+      // @ts-expect-error which nobody knows to be text
+      text: load({ work, done: wrong }),
+    }),
+    run: (run) => run({ work, done }),
+  })

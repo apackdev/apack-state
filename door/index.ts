@@ -1072,9 +1072,10 @@ type GivenBy<W> = W extends (...given: never) => infer Gives ? Gives : never
  * What a form lets work give: all that it does, whichever of two it is, and what its `done` says. What the `done` says
  * is all that tells a `get(path)` in work written in place what to be of, and the compiler reads what a function with a
  * parameter gives once, by the first form that it gets that far with. So the first form names it, and leaves it to what
- * the `done` is handed to hold the work to that.
+ * the `done` is handed to hold the work to that. It is named as it is: in a `NoInfer` the compiler sees no union, and
+ * would not leave out the `null` of a `User | null` for a `T` that has to be an object.
  */
-type OrSaid<Gives, W, Says> = Gives | NoInfer<GivenBy<W>> | NowOrLater<NoInfer<Says>>
+type OrSaid<Gives, W, Says> = Gives | NoInfer<GivenBy<W>> | NowOrLater<Says>
 /**
  * Finds the work as it is written, and what its `done` says that it takes, and asks nothing of either. The compiler
  * looks at a `done` that says so before it looks at work written in place with a parameter, and nothing is known then
@@ -1094,6 +1095,7 @@ type AsWritten<W, Says> = {
  * Only a load and a call have such a form. A run, a write and an answer take that work where it says what it gives, as
  * `work: get<User>`, or is called in work written in place with a parameter, as `work: (path) => get(path)`. In every
  * form, work written in place with none is read before its `done` is, and has to say it: `work: () => get<User>(path)`.
+ * So does one with a parameter on TypeScript 5.7, where its `T` cannot be all that the `done` takes.
  *
  * Neither is known of a `T`. A helper generic in what its own `done` says has to say what its work gives, as
  * `work: get<T>`. One generic in what its work gives, `(work: () => T, done: (outcome: Outcome<T>) => void)`, is taken,
@@ -1139,11 +1141,7 @@ type Followed<Out> = Out extends unknown
  * more, the compiler puts something for its `T` first, which can be the `object` that the work's own `T` is limited to.
  */
 type HeldTo<W, D, In, Out, Given> = {
-  readonly work: [W] extends [never]
-    ? W
-    : unknown extends W
-      ? unknown
-      : Holding<W, NoInfer<In>, Takes<D, Out>, NoInfer<Given>>
+  readonly work: [W] extends [never] ? W : unknown extends W ? unknown : Holding<W, NoInfer<In>, Takes<D, Out>, Given>
   readonly done?: ([D] extends [never] ? D : Said<Takes<D, Out>>) & { readonly name?: string }
 }
 /**
