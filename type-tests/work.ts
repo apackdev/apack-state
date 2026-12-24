@@ -398,6 +398,15 @@ declare const mixedNothing: () => void | Promise<string>
 declare const records: (outcome: Outcome<Record<string, number>>) => void
 declare const named: (outcome: Outcome<{ name?: string }>) => void
 declare const listed: <T extends object>(input: unknown) => Promise<T>
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
+declare const table: <V>() => Promise<Record<string, V>>
+declare const tableOf: <K extends string, V>() => Promise<Record<K, V>>
+declare const tableAny: <K extends string>() => Promise<Record<K, unknown>>
+type Kept = { id: string; secret: string }
+declare const without: <K extends keyof Kept>() => Omit<Kept, K>
+declare const parsed: <T extends Json>() => Promise<T>
+declare const parsedText: <T extends Record<string, string>>() => Promise<T>
+declare const orNull: <T>() => Promise<T | null>
 export const wider = reading({
   data: { n: 0, ids: [] },
   calls: ({ single, each, many }) => ({
@@ -417,6 +426,8 @@ export const wider = reading({
     none: load({ work: mixedNone, done: (outcome: Outcome<number | null | string>) => void outcome }),
     nothing: load({ work: mixedNothing, done: (outcome: Outcome<void | string>) => void outcome }),
     any: load({ work: list, done: anything }),
+    // A list has nothing in common with something that only may have a name, and is one of what this may be handed
+    listOr: load({ work: list, done: (outcome: Outcome<{ name?: string } | User[]>) => void outcome }),
     anyText: load({ work: setting, done: anything }),
     some: load({ work: some, done: (outcome: Outcome<{ id?: string }>) => void outcome }),
     // Work generic in its keys gives those that its `done` says
@@ -432,6 +443,18 @@ export const wider = reading({
     unfollowed: load({ work: fetched, done: (outcome: Outcome<{ then?: undefined; n: number }>) => void outcome }),
     record: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: records }),
     optional: load({ from: ['ids'], args: ({ ids }) => ids, work: listed, done: named }),
+    // What a table holds may be any too, or be held to data
+    table: load({ work: table, done: (outcome: Outcome<Record<string, User>>) => void outcome }),
+    tableOf: load({ work: tableOf, done: (outcome: Outcome<{ a: number }>) => void outcome }),
+    tableAny: load({ work: tableAny, done: (outcome: Outcome<{ a: unknown }>) => void outcome }),
+    without: load({ work: without, done: (outcome: Outcome<Omit<Kept, 'secret'>>) => void outcome }),
+    parsed: load({ work: parsed, done: (outcome: Outcome<User>) => void outcome }),
+    parsedText: load({ work: parsedText, done: (outcome: Outcome<{ id: string }>) => void outcome }),
+    // One generic in all it gives is of whatever is said, though a promise of anything would pass for these
+    whatever: load({ work: fetched, done: anything }),
+    object: load({ work: fetched, done: something }),
+    fields: load({ work: fetched, done: (outcome: Outcome<Record<string, any>>) => void outcome }),
+    orNull: load({ work: orNull, done: (outcome: Outcome<{} | null>) => void outcome }),
   }),
 })
 declare const promised: (outcome: Outcome<Promise<number>>) => void
@@ -448,6 +471,8 @@ declare const thenable: () => { then(done: (value: number) => void): void; id: s
 declare const thenabled: (outcome: Outcome<{ then(done: (value: number) => void): void; id: string }>) => void
 declare const cancel: (outcome: Outcome<{ cancel(): void }>) => void
 declare const found: (input: number) => Promise<string | undefined>
+declare const maybeJob: () => Cancellable | { cancel(): void }
+declare const maybeThenable: () => { then?: (done: (value: number) => void) => void; cancel(): void }
 /** A helper that is told what its `done` says has to have its work say so. */
 export const helping = <T>(done: (outcome: Outcome<T>) => void) =>
   state<{ data: { n: number } }>()({ data: { n: 0 }, loads: (load) => ({ told: load({ work: fetched<T>, done }) }) })
@@ -517,6 +542,33 @@ export const saidWrong = reading({
     number: load({ work: async () => 1, done: something }),
     // @ts-expect-error and with `args`, where a promise is said
     given: load({ from: ['ids'], args: ({ ids }) => ids.length, work: fetchedFor, done: promised }),
+    // @ts-expect-error nor what a promise of anything passes for, where that may be nothing
+    orNothing: load({ work: orNull, done: anything }),
+    // @ts-expect-error or is not known
+    unknown: load({ work: async (): Promise<unknown> => null, done: something }),
+    // @ts-expect-error however late it is
+    unknownLater: load({ work: lazily(async (): Promise<unknown> => null), done: anything }),
+    // @ts-expect-error nor what a promise passes for, beside something that is one
+    besides: load({ work: maybeJob, done: cancel }),
+    // @ts-expect-error nor what a promise settles with that may be one
+    besidesLater: load({ work: lazily(maybeJob), done: cancel }),
+    // @ts-expect-error nor what may be followed, though it need not be
+    maybeFollowed: load({ work: maybeThenable, done: cancel }),
+    unlikeNone: load({
+      // @ts-expect-error nor what it has nothing in common with, though it may be handed nothing too
+      work: async () => ({ data: 1 }),
+      done: (outcome: Outcome<{ name?: string } | null>) => void outcome,
+    }),
+    unlikeMissing: load({
+      // @ts-expect-error or may find it missing
+      work: async () => ({ data: 1 }),
+      done: (outcome: Outcome<{ name?: string } | undefined>) => void outcome,
+    }),
+    unlikeNothing: load({
+      // @ts-expect-error or that nothing is given
+      work: async () => ({ data: 1 }),
+      done: (outcome: Outcome<{ name?: string } | void>) => void outcome,
+    }),
   }),
   calls: ({ single, each, many }) => ({
     // @ts-expect-error a `done` is handed no promise, whatever it says
@@ -560,6 +612,61 @@ export const saidWrong = reading({
       work: async (_none) => {},
       done: (outcome: Outcome<{}>, { data }) => {
         if (outcome.ok && data.n === 0) outcome.value.toString()
+      },
+    }),
+  }),
+})
+
+// Work may settle with a value or a promise of one, which is followed as any is: what a `done` is handed is neither
+// typed as that promise nor said to be what only the promise is
+declare const cachedUser: () => User | Promise<User | null>
+const settledUser = lazily(cachedUser)
+// holds: work.result-is-awaited
+export const settledWith = state<{ data: { n: number }; calls: { go: 'single' } }>()({
+  data: { n: 0 },
+  write: (write) =>
+    write({
+      work: settledUser,
+      done: (outcome) => {
+        if (!outcome.ok) return
+        const value: User | null = outcome.value
+        // @ts-expect-error it may be `null`, which the promise settles with
+        void value.id
+      },
+    }),
+  loads: (load) => ({
+    inferred: load({
+      work: settledUser,
+      done: (outcome) => {
+        if (!outcome.ok) return
+        const value: User | null = outcome.value
+        // @ts-expect-error it may be `null`, which the promise settles with
+        void value.id
+      },
+    }),
+    // @ts-expect-error nor is that something
+    said: load({ work: settledUser, done: anything }),
+    // @ts-expect-error nor what only the promise has
+    only: load({ work: lazily(maybeJob), done: (outcome: Outcome<{ cancel(): void }>) => void outcome }),
+  }),
+  calls: ({ single }) => ({
+    // @ts-expect-error which goes for a call
+    go: single({ work: settledUser, done: anything }),
+  }),
+})
+export const answeredWith = state<
+  { data: { n: number } },
+  { type: 'GO' },
+  { GET: { answer: string; refuses: 'none' } }
+>()({
+  data: { n: 0 },
+  answers: (answer) => ({
+    GET: answer({
+      work: settledUser,
+      done: (outcome, { refuse }) => {
+        if (!outcome.ok || !outcome.value) return refuse('none', 'there is none')
+        const value: User = outcome.value
+        return value.id
       },
     }),
   }),

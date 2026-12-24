@@ -108,9 +108,9 @@ the type tests of that commit and then with [those it adds](../../type-tests/wor
 
 | TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
 |---|---:|---:|---:|
-| 5.7.3 | 3,286,673 | 3,459,097 | 3,570,040 |
-| 6.0.3 | 2,238,100 | 2,339,943 | 2,411,833 |
-| 7.0.2 | 2,467,194 | 2,577,217 | 2,649,578 |
+| 5.7.3 | 3,286,673 | 3,390,989 | 3,563,368 |
+| 6.0.3 | 2,238,100 | 2,300,141 | 2,412,160 |
+| 7.0.2 | 2,467,194 | 2,538,268 | 2,651,725 |
 
 ## What would break these guarantees
 
@@ -173,8 +173,9 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 - Return an asynchronous callback's result from a helper generic in it. `use` and `done` were typed as giving a promise
   of what they give, so calling `then` on it compiled and failed.
 - Give a `done` that takes something to `cancel` to work that settles with a promise that can be cancelled. That is
-  followed too, so `cancel` was called on a number. The compiler refuses it now, and work generic in the keys of what it
-  gives is taken beside a `done` that says them.
+  followed too, so `cancel` was called on a number. The compiler refuses it now, also where only one of the things the
+  work may settle with is such a promise. A helper that is generic in what it gives is taken beside a `done` that says
+  it.
 - Select a directory, start the Git owner again and select it again, then click what was on the screen from before. The
   owner counts from the beginning, so both were its first selection, and the file was staged. A click says which showing
   it was made on too.
