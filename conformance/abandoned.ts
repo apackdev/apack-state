@@ -187,6 +187,8 @@ export const abandoned: readonly Case[] = [
       const { b, at, update } = enter()
       const [one, three] = [update('a'), update('c')]
       equal(releases(b.step({ kind: 'stop', request: 1 })), [], 'all wait for the first')
+      equal(kernel.owed(b.config, at('b'))?.ending, true, 'the next was told to end as well')
+      unmoved(b, () => giveUp(b, at('b')), 'and has nothing under way to give up on until it is released')
       equal(releases(giveUp(b, at('a'), one)), [at('b')], 'the next goes, and what follows it waits for the third')
       equal(releases(giveUp(b, at('c'), three)), [at('d'), at('e')], 'which lets go of the rest')
       const [left, ...others] = [at('e'), at('d'), at('b')]
@@ -328,12 +330,52 @@ export const abandoned: readonly Case[] = [
         equal([failures, messages(given).length], [[], 1], 'a state that wants none is not told it cannot have it')
       }
 
+      // Told already that what it wants cannot be had, it is not told again as what was there does not come back
+      const e = bench(kernel)
+      const updated = only(e.start('s', watched({ update: nothing })), 'acquire').hold
+      acquired(e, updated)
+      const { operation } = only(e.event('s', set('a', 2)), 'update')
+      failures.length = 0
+      const cause = { kind: 'failed', message: 'it did not change', error: { name: 'Error' } } as const
+      const out = e.step({ kind: 'updated', hold: updated, operation, outcome: { ok: false, failure: cause } })
+      equal([releases(out), failures], [[updated], [['it did not change', undefined]]], 'it failed, and is given back')
+      equal([messages(giveUp(e, updated)).length, failures.length], [1, 1], 'one defect more, and nothing to its state')
+
       // With nobody declared to be told, it is the one defect
       const c = bench(kernel)
       const silent = define({ data: { a: 1 }, holds: { a: follows('a') }, on: SET })
       const other = only(c.start('s', silent), 'acquire').hold
       c.event('s', set('a', 2))
       equal(messages(giveUp(c, other)).length, 1, 'one defect says it')
+    },
+  },
+
+  // holds: held.abandonment-visible
+  {
+    name: 'what a state selects as it is told that a hold was given up on is caused by what superseded that hold',
+    run: (kernel) => {
+      const state = (more: Partial<Hold>) =>
+        define({
+          data: { a: 1, b: 1 },
+          holds: {
+            a: follows('a', { failed: () => ({ data: { b: 2 } }), ...more }),
+            b: follows('b', { update: nothing }),
+          },
+          on: SET,
+        })
+      for (const [phase, more] of Object.entries({ acquire: {}, update: { update: nothing } })) {
+        const b = bench(kernel)
+        const [first, second] = of(b.start('s', state(more)), 'acquire').map(({ hold }) => hold) as [number, number]
+        acquired(b, second)
+        let operation: number | undefined
+        if (phase === 'update') {
+          acquired(b, first)
+          operation = only(b.event('s', set('a', 2)), 'update').operation
+        }
+        b.event('s', set('a', 3))
+        const { hold, causes } = only(giveUp(b, first, operation), 'update')
+        equal([hold, causes], [second, [first, second]], `${phase}: both holds are among the causes, in order`)
+      }
     },
   },
 

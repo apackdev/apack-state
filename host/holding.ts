@@ -3,6 +3,7 @@
 // the host or a configuration, so a promise that never settles keeps neither.
 import type { revocableReport } from '../contract/ports.ts'
 import type { Aborts, Instance, Loan } from './borrow.ts'
+import { later } from './landing.ts'
 import { safeReason } from './reasons.ts'
 import { Invocation } from './resource-context.ts'
 import { type Late, resourceCall, type ResourceCall, type ResourceKind, type Simulation } from './resource.ts'
@@ -10,6 +11,12 @@ import type { Timed } from './teardown.ts'
 
 /** Reports a fault of the program's own, and never throws. */
 export type Tell = (message: string, error?: unknown, ref?: string) => void
+
+/** What was given up on, as a report names it, and its state where one is known. */
+export interface Named {
+  readonly what: string
+  readonly ref: string | undefined
+}
 
 /** How long its borrowers are waited for before they are reported. */
 export interface Grace extends Timed {
@@ -38,7 +45,10 @@ export interface Holding extends Instance, Timed {
   readonly fixed?: true | undefined
   /** A published step aborted or released it, and nothing more will be said of it. */
   retired?: true
-  /** A published step withdrew it, so its deadline is that of giving it back and not of one superseded update. */
+  /**
+   * A published step withdrew it, so its deadline is for giving it back, and holds on once an update under way has
+   * ended. That can be the deadline that update had, where it was sooner.
+   */
   leaving?: true
   /** Its release was asked for, and waits for whoever still uses it and for what is given back before it. */
   owed?: () => void
@@ -87,13 +97,13 @@ export const settleDebts = (first: Holding | undefined): void => {
 }
 
 /** Releases a handle that nothing waits for, once, and reports it where that fails. */
-export const releaseLate = (holding: Holding, what: string, tell: Tell): void => {
+export const releaseLate = (holding: Holding, { what, ref }: Named, tell: Tell): void => {
   const { hold, simulation, release } = holding
   const handle = usable(holding)
   // One whose update could not be read may be in use still, by whoever nobody can ask
   if (!handle) return
   const said = (error: unknown): void =>
-    tell(`${what} was given up on, and its release failed: ${safeReason(error)}`, error)
+    tell(`${what} was given up on, and its release failed: ${safeReason(error)}`, error, ref)
   resourceCall(
     'release',
     new Invocation(Symbol(), hold),
@@ -113,24 +123,28 @@ export const releaseLate = (holding: Holding, what: string, tell: Tell): void =>
 }
 
 /** Nobody waits for it any longer. What follows it on its exit goes on, and it is given back when it can be. */
-export const giveUpOn = (holding: Holding, what: string, tell: Tell): void => {
+export const giveUpOn = (holding: Holding, named: Named, tell: Tell): void => {
   holding.overdue = true
-  holding.owed = () => releaseLate(holding, what, tell)
+  holding.owed = () => releaseLate(holding, named, tell)
   settleDebts(holding)
 }
 
-/** What becomes of a call that was given up on once it settles, if it ever does. */
+/**
+ * What becomes of a call that was given up on once it settles, if it ever does. It can settle as it is given up on, by
+ * what that aborts, and is heard of once whoever gave it up is done.
+ */
 export const late =
-  (holding: Holding, kind: ResourceKind, what: string, tell: Tell): Late =>
-  (result, unreadable) => {
-    if (!result.ok)
-      tell(`${what} was given up on, and its ${kind} failed later: ${safeReason(result.error)}`, result.error)
-    if (kind === 'release') return
-    delete holding.changing
-    if (kind === 'acquire' && result.ok) holding.handle = { value: result.value }
-    if (unreadable) delete holding.handle
-    settleDebts(holding)
-  }
+  (holding: Holding, kind: ResourceKind, { what, ref }: Named, tell: Tell): Late =>
+  (result, unreadable) =>
+    later(() => {
+      if (!result.ok)
+        tell(`${what} was given up on, and its ${kind} failed later: ${safeReason(result.error)}`, result.error, ref)
+      if (kind === 'release') return
+      delete holding.changing
+      if (kind === 'acquire' && result.ok) holding.handle = { value: result.value }
+      if (unreadable) delete holding.handle
+      settleDebts(holding)
+    })
 
 /** Of a borrow that has ended: its instance is given back where that waited for this alone. */
 export const returned = ({ instance }: Loan): void => {
@@ -143,10 +157,14 @@ export const returned = ({ instance }: Loan): void => {
  * Nobody waits for this borrow any longer but the release of what it borrows. Says whether anybody did. Its callback
  * can have been made where the scope of its work can be reached, and is kept for as long as it does not settle.
  */
-export const giveUpOnLoan = (loan: Loan): boolean => {
+export const giveUpOnLoan = (loan: Loan, { what, ref }: Named, tell: Tell): boolean => {
   if (loan.overdue) return false
   loan.overdue = true
   loan.over = () => returned(loan)
+  loan.late = (error) => {
+    // Work that has not landed is told of it, and what it makes of that is its outcome
+    if (loan.user.cut) tell(`${what} was given up on, and failed later: ${safeReason(error)}`, error, ref)
+  }
   loan.user.cut?.()
   return true
 }

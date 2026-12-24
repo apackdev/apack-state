@@ -27,7 +27,7 @@ import type {
 } from '../contract/index.ts'
 import { targetOf } from '../contract/index.ts'
 import { outsideHandler, inspectingResult } from '../contract/change.ts'
-import { entryPoints, revocableReport } from '../contract/ports.ts'
+import { detachError, entryPoints, revocableReport } from '../contract/ports.ts'
 import type { Adapter } from '../contract/ownership.ts'
 import { acquireEntry, inspectThenable, type WorkValue } from '../contract/work.ts'
 import type { Delivery } from './delivery.ts'
@@ -44,6 +44,7 @@ import {
   type Holding,
   inExitOrder,
   late,
+  type Named,
   returned,
   revokeReports,
   settleDebts,
@@ -51,7 +52,7 @@ import {
   usable,
   waitable,
 } from './holding.ts'
-import { detachError, safeReason, safeText } from './reasons.ts'
+import { safeReason, safeText } from './reasons.ts'
 import { resourceCall, type ResourceCall, type ResourceKind } from './resource.ts'
 import { type Deadline, deadlines, limitOf, type StopOptions, teardownOf, type TeardownOptions } from './teardown.ts'
 import { envelope, Handovers, landingOf, observeBody } from './handover.ts'
@@ -900,7 +901,7 @@ export const host = outsideHandler((ports: Ports): Host => {
   })
   // A failed release or uncertain teardown is a physical fact. Hold only
   // its diagnostic until the gate publishes the kernel's handling of it.
-  const resourceFailures = new Map<number, string>()
+  const resourceFailures = new Map<number, { readonly message: string; readonly ref: string | undefined }>()
   const timers = new Map<number, () => void>()
   const views = new Map<number, () => void>()
   const subscribers = new Set<(refs: readonly string[]) => void>()
@@ -1237,16 +1238,17 @@ export const host = outsideHandler((ports: Ports): Host => {
   }
 
   const finishFailure = (id: number, reported = false): void => {
-    const message = resourceFailures.get(id)
-    if (message === undefined) return
+    const failure = resourceFailures.get(id)
+    if (failure === undefined) return
     resourceFailures.delete(id)
     // A step can log the attempt and diagnose a faulty store unit even
     // though the failed handler never ran. Only its own landing counts.
-    if (!reported) safe('defect', () => outside.defect?.({ message }))
+    if (!reported) tell(failure.message, undefined, failure.ref)
   }
 
-  const rememberFailure = (id: number, message: string): void => {
-    resourceFailures.set(id, message)
+  /** `of` is the number it is owed under, where the failure is taken under another. */
+  const rememberFailure = (id: number, message: string, of = id): void => {
+    resourceFailures.set(id, { message, ref: kernel.owed(config, of)?.ref })
     if (closed !== undefined) finishFailure(id)
   }
 
@@ -1419,6 +1421,18 @@ export const host = outsideHandler((ports: Ports): Host => {
     tell(`${of('')} has ${count} still borrowing it, ${ms} ms after it was to be given back`, undefined, ref)
   }
 
+  const borrowOf = ({ instance, user }: Loan): Named => {
+    const { hold } = instance as Holding
+    const { ref, of } = nameOf(hold, `hold ${hold}`)
+    return { ref, what: `${of('a borrow of ')} by work ${user.work} of ${user.ref}` }
+  }
+
+  /** Nothing is kept any longer for how a piece of work ends. Says whether it was dropped. */
+  const forgetWork = (work: number): boolean => {
+    working.delete(work)
+    return discarded.delete(work)
+  }
+
   /** Has the kernel take that something was given up on, or reports it where it takes nothing more. */
   const abandoned = (id: number, message: string, why: string, operation?: number): void => {
     rememberFailure(id, message)
@@ -1435,13 +1449,12 @@ export const host = outsideHandler((ports: Ports): Host => {
     let waited = 1
     for (const loan of borrowed) {
       due.over(loan)
-      if (giveUpOnLoan(loan)) waited++
+      if (giveUpOnLoan(loan, borrowOf(loan), tell)) waited++
     }
     jobs.delete(work)
     due.over(job)
     signals.delete(work)
-    working.delete(work)
-    discarded.delete(work)
+    forgetWork(work)
     job.abandon(of('its '))
     abandoned(work, `${of('gave up on its ')}: ${why}`, why)
     landing -= waited
@@ -1450,32 +1463,31 @@ export const host = outsideHandler((ports: Ports): Host => {
   const giveUpOnHold = (holding: Holding, call: ResourceCall | undefined): void => {
     const { hold, until } = holding
     const kind = call?.kind ?? 'release'
-    const { of } = nameOf(hold, `hold ${hold}`)
+    const { ref, of } = nameOf(hold, `hold ${hold}`)
+    const named: Named = { ref, what: of('') }
     const count = holding.users?.size ?? 0
     const why = `it did not end within ${until!.ms} ms${
       count > 0 ? `, and has ${count} still borrowing it` : call ? '' : ', and waits for what is given back before it'
     }`
     forget(holding)
-    if (call) signals.delete(call.id)
-    failedAcquires.delete(hold)
     delete holding.operation
-    delete holding.update
     revokeReports(holding)
+    if (call) {
+      signals.delete(call.id)
+      // Before anything is aborted, since that can have it settle there and then
+      if (kind !== 'release') holding.changing = true
+      call.abandon(late(holding, kind, named, tell))
+    }
     retireHold(hold, holding, undefined)
     let waited = 1
     // Told first, so that what they were told with is let go of too
     for (const loan of holding.users ?? []) {
       due.over(loan)
-      if (giveUpOnLoan(loan)) waited++
+      if (giveUpOnLoan(loan, borrowOf(loan), tell)) waited++
     }
-    const what = of('')
-    call?.abandon(late(holding, kind, what, tell))
     abandoned(hold, `${of(`gave up on ${PHASES[kind]} `)}: ${why}`, why, kind === 'update' ? call!.id : undefined)
     if (call?.kind === 'release') delete holding.handle
-    else {
-      if (call) holding.changing = true
-      giveUpOn(holding, what, tell)
-    }
+    else giveUpOn(holding, named, tell)
     landing -= waited
   }
 
@@ -1508,13 +1520,13 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
     for (const one of now) {
       if (one.kind !== 'loan' || !one.until) continue
-      const { hold } = one.instance as Holding
-      const { ref, of } = nameOf(hold, `hold ${hold}`)
       const { ms } = one.until
+      const { hold } = one.instance as Holding
       due.over(one)
-      if (!giveUpOnLoan(one)) continue
+      if (!giveUpOnLoan(one, borrowOf(one), tell)) continue
+      const { ref, of } = nameOf(hold, `hold ${hold}`)
       tell(
-        `${of('gave up on a borrow of ')} by work of ${one.user.ref}: it did not end within ${ms} ms`,
+        `${of('gave up on a borrow of ')} by work ${one.user.work} of ${one.user.ref}: it did not end within ${ms} ms`,
         undefined,
         ref,
       )
@@ -1916,7 +1928,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         const controller = aborting()
         const signal = controller.signal
         const { work } = output
-        const borrower: Borrower = { ref: output.ref, borrows: output.borrows }
+        const borrower: Borrower = { work, ref: output.ref, borrows: output.borrows }
         signals.set(work, controller)
         live.set(work, borrower)
         let asked = 0
@@ -2106,7 +2118,11 @@ export const host = outsideHandler((ports: Ports): Host => {
               else forget(holding)
               if (!holding.leaving) due.over(holding)
               if (!actual.ok && uncertain(actual.failure))
-                rememberFailure(id, `${kind} of hold ${hold} could not confirm cleanup: ${actual.failure.message}`)
+                rememberFailure(
+                  id,
+                  `${kind} of hold ${hold} could not confirm cleanup: ${actual.failure.message}`,
+                  hold,
+                )
               if (closed !== undefined) return giveBack(hold, holding)
               if (!actual.ok && holding.fixed && !holding.retired) failedAcquires.set(hold, actual.failure)
               reserve(() => {
@@ -2734,9 +2750,8 @@ export const host = outsideHandler((ports: Ports): Host => {
     const logged = from && stepped.outputs.find((one) => one.kind === 'log')
     let unhandled: number | undefined
     if (input.kind === 'settled') {
-      working.delete(input.work)
       // With no done, the answer or unhandled-failure defect must leave before it counts.
-      if (!discarded.delete(input.work) && cleanups.has(input.work)) unhandled = input.work
+      if (!forgetWork(input.work) && cleanups.has(input.work)) unhandled = input.work
     }
     // The answer to an ask that was given up may be held still, and the name is that ask's until it has left
     if (input.kind === 'asker-gone' && open.get(input.from)?.going === input) {

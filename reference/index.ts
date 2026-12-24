@@ -4019,7 +4019,8 @@ const describe = (value: unknown): string => {
 }
 const text = (value: unknown): boolean => typeof value === 'string'
 const count = (value: unknown): boolean => typeof value === 'number'
-const token = (value: unknown): boolean => value === undefined || count(value)
+/** One that is no number is not equal to itself, and nothing asked with it could be found again. */
+const token = (value: unknown): boolean => value === undefined || (count(value) && !Number.isNaN(value))
 const flag = (value: unknown): boolean => value === undefined || value === true
 
 /** What each kind of input must say for a step to be taken on it. What it carries is looked at where it is used. */

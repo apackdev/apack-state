@@ -133,8 +133,10 @@ export const deadlines = <T extends Timed>(
   return {
     give: (one, deadline) => {
       if (one.until && one.until.at <= deadline.at) return
-      leave(one)
       one.until = deadline
+      leave(one)
+      // Taking a timer back can call in too, so it can have ended by now, or have less time still
+      if (one.until !== deadline || one.due) return
       const { at, ms } = deadline
       const shared = dues.get(at)
       if (shared) return wait(one, shared)

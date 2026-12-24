@@ -217,12 +217,14 @@ export const drain: readonly Case[] = [
         equal(said(stop(9)), [{ kind: 'stopped', ref, gaveUp: [], request: 9 }], 'one with nothing owed ends at once')
         ok(b.config === config, 'and nothing is remembered of it')
       }
-      const bad = bench(kernel).step({ kind: 'stop', request: 'x' } as never as Body)
-      equal(
-        [of(bad, 'defect').length, of(bad, 'stopped')],
-        [1, []],
-        'a token is a number, and anything else is no stop',
-      )
+      for (const request of ['x', Number.NaN]) {
+        const bad = bench(kernel).step({ kind: 'stop', request } as never as Body)
+        equal(
+          [of(bad, 'defect').length, of(bad, 'stopped')],
+          [1, []],
+          'a token is a number that is equal to itself, and anything else is no stop',
+        )
+      }
       // A stop of what another state started stops nothing, and is said to have ended with its own token too
       const b = bench(kernel)
       b.start('s', define({ starts: { kid: { state: { data: {} } } } }))
@@ -326,13 +328,13 @@ export const drain: readonly Case[] = [
 
       // What has settled is forgotten, however often it goes on
       const d = bench(kernel)
-      const round = (ref: string) => {
+      const round = (ref: string, request: number) => {
         const left = only(d.start(ref, asked), 'launch').work
-        d.step({ kind: 'stop', ref })
+        d.step({ kind: 'stop', ref, request })
         d.settle(left)
         return kernel.size(d.config)
       }
-      equal(round('s'), round('t'), 'a run that was stopped and is owed nothing leaves nothing behind')
+      equal(round('s', 1), round('t', 2), 'a run that was stopped and is owed nothing leaves nothing behind')
     },
   },
 
@@ -398,12 +400,14 @@ export const drain: readonly Case[] = [
         ],
         'and each ends as itself, one that gave no token with none',
       )
-      const bad = b.step({ kind: 'drain', owner: 'o', request: 'x' } as never as Body)
-      equal(
-        [of(bad, 'defect').length, of(bad, 'drained')],
-        [1, []],
-        'a token is a number, and anything else is no drain',
-      )
+      for (const request of ['x', Number.NaN]) {
+        const bad = b.step({ kind: 'drain', owner: 'o', request } as never as Body)
+        equal(
+          [of(bad, 'defect').length, of(bad, 'drained')],
+          [1, []],
+          'a token is a number that is equal to itself, and anything else is no drain',
+        )
+      }
     },
   },
 

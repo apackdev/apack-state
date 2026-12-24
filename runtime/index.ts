@@ -356,7 +356,10 @@ export interface System<N extends Net = never> {
   peer<K extends PeerName<N>>(this: NetArgsDeclared<N>, name: K, peer: Peer<PeerEvent<N, K>>): () => void
   /** Whether nothing is under way and no step is held back. */
   readonly idle: (this: NetArgsDeclared<N>) => boolean
-  /** Settles once nothing is in flight, nothing is held back and nothing outside is still to land. */
+  /**
+   * Settles once nothing is in flight, nothing is held back and nothing outside is still to land, but for what was
+   * given up on, each of which was reported as a defect.
+   */
   readonly settled: (this: NetArgsDeclared<N>) => Promise<void>
   /** Stops the system: what is durable leaves, the rest is dropped, and everything outside is given back. */
   readonly close: (this: NetArgsDeclared<N>, why?: string) => void

@@ -3,13 +3,13 @@
 // one link. Giving the work up cuts the link, and what the work does from then on is told to nobody but a report.
 import type { Outcome, Work, WorkScope } from '../contract/index.ts'
 import { outsideHandler } from '../contract/change.ts'
-import { entryPoints } from '../contract/ports.ts'
+import { detachError, entryPoints } from '../contract/ports.ts'
 import { workEntry, type WorkReturn } from '../contract/work.ts'
 import { type Borrower, refuseUse } from './borrow.ts'
 import { landingOf } from './handover.ts'
 import type { Tell } from './holding.ts'
 import type { Landed } from './index.ts'
-import { detachError, safeReason } from './reasons.ts'
+import { safeReason } from './reasons.ts'
 import type { Timed } from './teardown.ts'
 
 // A port sees only the job's public return. The built-in scheduler can also use a door's observation. Raw work has none.

@@ -49,10 +49,10 @@ a scheduler that is late. Each wait has to end by its limit, each handle to go b
 kernels to say the same. 2,800 seeds pass, and 150 of them are run with the checks.
 
 [The models](../../models/teardown.ts) run a system with limits under every order of a call ending, time running out
-and the step between them being published. A stop and a drain of the same state overlap in 1,244 orders each way
-round. Holds that one exit gives back in order take 24,570 orders over four scripts, and a hold that is replaced takes
-26,361. [The lifecycle model](../../models/lifecycle.ts), which imports neither kernel nor host, can let time run out
-for any call that is to end, and [its driver](../../models/changing.ts) compares 3,726 schedules with it.
+and the step between them being published. A stop and a drain of the same state overlap in 643 orders each way
+round. Holds that one exit gives back in order take 18,441 orders over four scripts, and a hold that is replaced takes
+6,054 over two. [The lifecycle model](../../models/lifecycle.ts), which imports neither kernel nor host, can let time
+run out for any call that is to end, and [its driver](../../models/changing.ts) compares 3,726 schedules with it.
 
 [The real processes](../../checks/real/teardown.test.mjs) are sessions that one adapter owns, each a child process with
 a lock on one resource. The adapter keeps for each session whether it is running, closed or not confirmed, and starts
@@ -147,7 +147,8 @@ Instantiations by `tsc --noEmit --extendedDiagnostics` over `type-tests/*.ts`, w
 | 6.0.3 | 2,145,916 | 2,162,951 | 2,238,100 | 2,239,331 | 2,239,359 |
 | 7.0.2 | 2,355,487 | 2,380,413 | 2,467,194 | 2,468,687 | 2,468,738 |
 
-Each head has its own files. With the files of `1e7af99e` this one takes 3,218,882, 2,190,133 and 2,411,855.
+Each head has its own files. With the files of `1e7af99e` this one takes 3,218,882, 2,190,133 and 2,411,855. All of it
+is this row alone: what was fixed in row 21 since is counted in [its record](row-21-borrowing.md).
 
 ## What would break these guarantees
 
@@ -170,11 +171,15 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `held.abandonment-visible` | List what was in doubt as it was declared, not as it came to be held | `a stop lists what was in doubt before it in the order…` |
 | `held.abandonment-visible` | Release a handle that an update may still use | `a handle that an unreadable late end may still use is given back by nobody` |
 | `held.abandonment-visible` | Keep the reason of an abort with its stack unread | `work that never ends keeps nothing of the system that gave up on it…` |
+| `held.teardown-budget` | Take back a timer before what waits on it has its new time | `what ends as its timer is taken back for a sooner one…` |
+| `held.abandonment-visible` | Listen for a late end only once what waits for it was told to go | `an update that ends as it is told that its instance goes…` |
+| `held.abandonment-visible` | Say nothing of a borrow that failed once its work had landed | `a borrow that fails once it was given up on is said once…` |
+| `held.abandonment-visible` | Leave the state out of a report made after a close | `each report of what was given up on is of the state it was in…` |
 
 Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
 cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one, and
-so do 11 to how a borrow's callback is called and followed. Changes that no test could tell from what was there were
-removed from the host and the kernels.
+so do 11 to how a borrow's callback is called and followed. 15 more were made to what a later review had changed, and
+each fails one. Changes that no test could tell from what was there were removed from the host and the kernels.
 
 ## Minimal failures
 
@@ -212,6 +217,15 @@ removed from the host and the kernels.
   read as its error is made or its signal aborted, which adds about 5 µs to an abort's 4.
 - Raise `Error.stackTraceLimit`. With the 10 it is by default a cleanup's error stops short of the host, so a test at
   the default does not find that it keeps it. The tests raise it.
+- Give up on an update whose thenable settles as the signal of its instance is aborted. That was before anything
+  listened for its late end, so its handle was given back by nobody.
+- Have a clock's cancel land what its timer was for, as a stop gives it less time. The deadline was given to what had
+  ended, as it was once by a clock that was read.
+- Have a borrow fail after both it and its work were given up on, or after its work had landed. Nothing said so. Two
+  borrows of one state had the same words too, so each says the number of its work now.
+- Keep the signal of a short hold. The door makes that one, and its reason kept the clock with a longer stack limit.
+- Ask for a stop with the token `NaN`. Core threw, as no wait asked for with it is found again. Neither kernel takes
+  one.
 - Return an outcome that cannot be read, from an update that was given up on. Nobody can say that it has ended, so its
   handle is released by nobody, and one more defect says so.
 
@@ -226,4 +240,4 @@ there after their grace, what was given up on and in which phase, and what shows
   leave itself time to exit. The test in that shape uses a controlled process, and not apack.
 - The migration gate is open on this.
 - Whether an adapter in apack can say of each session that it is closed or is not confirmed is shown here for processes
-  only. The package `@apackdev/git` was not run.
+  only. The package `@apackdev/git` was not run with a deadline.

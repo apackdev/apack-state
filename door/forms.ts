@@ -31,7 +31,7 @@ import {
   type WorkReturn,
   type WorkValue,
 } from '../contract/work.ts'
-import { revocableReport } from '../contract/ports.ts'
+import { detachError, revocableReport } from '../contract/ports.ts'
 import { edited } from './draft.ts'
 
 type Table = Readonly<Record<string, unknown>>
@@ -544,14 +544,21 @@ const holdSignal = (
   hostSignal: ListenableSignal | undefined,
   revoke: () => void,
 ): { readonly signal: Signal; readonly abort: () => void } => {
-  const Controller = (globalThis as { readonly AbortController?: new () => { signal: Signal; abort: () => void } })
-    .AbortController
+  const Controller = (
+    globalThis as {
+      readonly AbortController?: new () => { signal: Signal & { readonly reason?: unknown }; abort: () => void }
+    }
+  ).AbortController
   let signal: Signal
   let rawAbort: () => void
   if (Controller !== undefined) {
     const controller = new Controller()
     signal = controller.signal
-    rawAbort = () => controller.abort()
+    rawAbort = () => {
+      controller.abort()
+      // Whoever keeps the signal keeps why it was aborted, and not what aborted it
+      detachError(controller.signal.reason)
+    }
   } else {
     const fallback = { aborted: false }
     signal = fallback

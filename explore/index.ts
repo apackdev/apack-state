@@ -439,8 +439,6 @@ const buildScenario =
         closeReason = why
       })
 
-      // Record commit rejections on a side branch so unawaited `void system.send(...)` under store faults
-      // never triggers an unhandled rejection while awaited `await system.send(...)` still rejects with `CommitFailed`.
       if (options.teardown === undefined) {
         const { stop, drain } = sys
         const unlimited = sys as { stop: System<N>['stop']; drain: System<N>['drain'] }
@@ -449,6 +447,8 @@ const buildScenario =
         unlimited.drain = (owner, limit) => (limitOf(limit, NEVER), drain(owner))
       }
 
+      // Record commit rejections on a side branch so unawaited `void system.send(...)` under store faults
+      // never triggers an unhandled rejection while awaited `await system.send(...)` still rejects with `CommitFailed`.
       const rawSend = sys.send
       ;(sys as { send: System<N>['send'] }).send = (to, event) => {
         const sent = rawSend(to, event)

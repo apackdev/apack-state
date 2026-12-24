@@ -860,7 +860,8 @@ type Debt = Pick<WorkEntry | HoldEntry, 'line' | 'owner'>
 
 /**
  * Every stop and every drain that waits for something is told once that it was given up, or may not have ended. It
- * comes before `crossOff`, which ends their wait, and costs by the depth of the line and by who waits.
+ * comes before `crossOff`, which ends their wait. It costs by the depth of the line and by who waits, and for each of
+ * those by how much it lists already.
  */
 const giveUp = (w: Working, { line, owner }: Debt, what: string): void => {
   const tell = (waiting: PMap<true> | undefined): void => {
@@ -4559,7 +4560,8 @@ const describe = (value: unknown): string => {
 }
 const text = (value: unknown): boolean => typeof value === 'string'
 const count = (value: unknown): boolean => typeof value === 'number'
-const token = (value: unknown): boolean => value === undefined || count(value)
+/** One that is no number is not equal to itself, and nothing asked with it could be found again. */
+const token = (value: unknown): boolean => value === undefined || (count(value) && !Number.isNaN(value))
 
 /** What each kind of input must say for a step to be taken on it. What it carries is looked at where it is used. */
 const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => boolean>>>> = Object.freeze({

@@ -10,8 +10,8 @@ import type {
   HoldBinding,
   HoldFailure,
 } from '../contract/index.ts'
+import { detachError } from '../contract/ports.ts'
 import { whenCalled } from './landing.ts'
-import { detachError } from './reasons.ts'
 import type { Timed } from './teardown.ts'
 
 export interface Aborts {
@@ -31,6 +31,8 @@ export interface Loan extends Timed {
   over: () => void
   /** Nobody waits for it any longer but the release of what it borrows. */
   overdue?: true
+  /** Told what it failed with, once it was given up on. */
+  late?: (error: unknown) => void
 }
 
 /** One instance as far as borrowing goes: who uses it now. */
@@ -40,6 +42,7 @@ export interface Instance {
 
 /** One piece of launched work as far as borrowing goes, from its launch until what it borrowed last is given back. */
 export interface Borrower {
+  readonly work: number
   readonly ref: string
   borrows: Borrows | undefined
   /** It was cancelled or has landed, and borrows nothing more. */
@@ -105,6 +108,7 @@ const call = <T>(
   whenCalled(
     () => callback(handle, { signal: loan.signal }),
     (how) => {
+      if (!how.ok) loan.late?.(how.error)
       ended(loan)
       // The promise it gave reads the `then` of this once more, as any would: here, where no handler runs
       if (how.ok) return resolve(how.value as Awaited<T>)

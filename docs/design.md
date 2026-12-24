@@ -491,7 +491,8 @@ and a release with whatever it waits for. What a state wants still has none, how
   apply to one thing the earlier holds. A later request, another phase and a close can bring it forward and never
   put it back. A later stop brings it forward for what that stop waits for and for nothing else. One that no step took
   before the system closed, as where the store failed in it, does so for what it would have waited for.
-- **A clock can call in as it is read.** What ends then has no deadline and leaves no timer.
+- **A clock can call in as it is read, and as a timer is taken back.** What ends then has no deadline and leaves no
+  timer.
 - **A deadline is measured on the clock's `elapsed()`**, and on its `now()` only where it has none. A clock that throws
   as a timer is set costs that deadline: a fault says so, and what it was for is waited for as long as it takes.
 - **At the deadline each thing is looked at again.** What never began never will, and is not reported. What has ended
@@ -507,7 +508,8 @@ and a release with whatever it waits for. What a state wants still has none, how
 - **What is in use is never released**, even then. What its exit gives back after it goes on, in order. It is
   released once, when the last borrow or update that has it returns, and nothing waits for that.
 - **What comes late settles nothing.** A handle is given back once. A failure is one more defect, `… was given up on,
-  and failed later: …`.
+  and failed later: …`. A borrow that fails late is told to its work where that has not ended, and what the work makes
+  of it is how the work ends. Where it has, the borrow is the defect.
 - **What never settles is handed nothing that keeps the system**: neither the host, a configuration, the clock nor a
   handle is reached from it, from a signal it was given, or from an error the host gave as the reason for one or as an
   answer to `use` or `ask`. An error made while work runs is another matter, whether work made it or misused what it
@@ -1636,8 +1638,9 @@ the conformance cases nor the differential has any of it. `door/forms.ts` does t
   the work ends or is dropped, whichever is first: cleanups run one after another, last first, each awaited before the
   next. On a normal end, work settles only once every deferred cleanup has settled, and a cleanup that throws or
   rejects fails the work once every other has settled; when work is dropped, `drain`, `settled`, and `idle` wait until
-  every registered cleanup settles, and a throwing or rejecting cleanup is reported as a defect, never an unhandled
-  rejection. An abort alone does not determine who handles a cleanup error. For example, after `gone()`
+  every registered cleanup settles or is given up on at [its deadline](#teardown), and a throwing or rejecting
+  cleanup is reported as a defect, never an unhandled rejection. An abort alone does not determine who handles a
+  cleanup error. For example, after `gone()`
   the active state's `done` can still receive it. A step records work whose outcome loses its consumer
   in `discarded`. The host reports a cleanup failure once when that loss takes effect, including when
   a final progress callback cancels the job or shutdown prevents delivery. Once `done` receives

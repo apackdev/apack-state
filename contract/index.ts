@@ -1099,13 +1099,13 @@ export type Input = {
      * Stops one state that an input started, with everything it started, or all of them. What was stopped before and is
      * still owed something is waited for as well: all of it by a stop of everything, and what ran at `ref` by a stop of
      * an address where nothing runs now. `request` is a token of whoever asks, which the `stopped` that finishes it
-     * says again: stops can finish out of order.
+     * says again: stops can finish out of order. It is any number that is equal to itself, so not `NaN`.
      */
     | { readonly kind: 'stop'; readonly ref?: string; readonly request?: number }
     /**
      * Stops every state an owner's starts began, and takes no start for that owner until everything they launched
      * has settled and everything they held is released, which a `drained` output says. `request` is a token of whoever
-     * asks, which that output says again.
+     * asks, as a stop's is, which that output says again.
      */
     | { readonly kind: 'drain'; readonly owner: string; readonly request?: number }
     /** The rows of a view a `follow` named. */
@@ -1531,7 +1531,10 @@ export interface Owed {
   readonly where: string
   readonly owner: string | undefined
   readonly what: string
-  /** Whether it was told to end, so that it can be `abandoned`: work was dropped, or a hold's call under way withdrawn. */
+  /**
+   * Whether it was told to end: work was dropped, or a hold or the update under way for it withdrawn. What was not
+   * cannot be `abandoned`. Nor can a hold that waits for another on its exit, until something is under way for it.
+   */
   readonly ending: boolean
 }
 
