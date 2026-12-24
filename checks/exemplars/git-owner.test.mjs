@@ -108,14 +108,24 @@ const running = async (t, kernel, a = {}) => {
       void sys.send(at.git, { type: 'SELECT', directory })
       await turns()
     },
-    stage: (...paths) => app.click(sys.read(at.panel).data.selection, ...paths),
-    click: (selection, ...paths) => void sys.send(at.panel, { type: 'STAGE', selection, paths }),
+    /** What a click says of the screen it is made on. */
+    screen: () => {
+      const { shown, selection } = sys.read(at.panel).data
+      return { shown, selection }
+    },
+    stage: (...paths) => app.click(app.screen(), ...paths),
+    click: (screen, ...paths) => void sys.send(at.panel, { type: 'STAGE', ...screen, paths }),
     settled: () => sys.settled(),
     /** Starts the owner again, under a panel that stays as it is. */
     restart: async (between) => {
       await sys.stop(at.git)
       between?.()
       at.git = sys.start('git', owner(git))
+    },
+    /** Starts what is not the owner again. */
+    again: async (ref) => {
+      await sys.stop(at[ref])
+      at[ref] = sys.start(ref, { panel, commit, code }[ref])
     },
     shown: () => {
       const { selection, files, staging, error } = sys.read(at.panel).data
@@ -273,7 +283,7 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
       stopping: () => {},
       subscribing: landing.promise,
     })
-    assert.deepEqual(await app.check(), { ok: true, value: true })
+    assert.deepEqual(await app.check(), { ok: true, value: false }, 'nothing watches yet')
     assert.ok(checked)
     await app.select('B')
     assert.deepEqual(among(app.log, 'close A', 'open B'), [])
@@ -391,20 +401,163 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
   })
 
   test(`${name}: a click on what an owner that has been started again does not have open is taken by nobody`, async (t) => {
+    for (const next of ['A', 'B']) {
+      const app = await running(t, kernel)
+      const clicked = app.screen()
+      await app.restart()
+      await app.select(next)
+      assert.deepEqual(app.shown().files, { 'a.ts': false })
+      assert.equal(app.screen().selection === clicked.selection, next === 'A', 'its owner counts from the beginning')
+      app.click(clicked, 'a.ts')
+      assert.equal(app.shown().staging, 0, 'and marks nothing')
+      await app.settled()
+      assert.deepEqual(among(app.log, 'stage A', 'stage B'), [])
+      if (next === 'B') {
+        const passed = await app.ask('code', 'STAGE', { selection: clicked.selection, paths: ['a.ts'] })
+        assert.equal(passed.failure.kind, 'superseded', 'nor by the owner, where the panel let it by')
+      }
+      app.stage('a.ts')
+      await app.settled()
+      assert.deepEqual(among(app.log, 'stage A', 'stage B'), [`stage ${next}`])
+    }
+  })
+
+  test(`${name}: whichever of the panel and the owner starts again, the panel shows what is selected`, async (t) => {
     const app = await running(t, kernel)
-    const clicked = app.shown().selection
-    await app.restart()
-    await app.select('B')
-    assert.deepEqual(app.shown().files, { 'a.ts': false })
-    app.click(clicked, 'a.ts')
-    const passed = await app.ask('code', 'STAGE', { selection: clicked, paths: ['a.ts'] })
-    assert.equal(passed.failure.kind, 'superseded', 'nor by the owner, where the panel let it by')
     await app.settled()
-    assert.deepEqual(among(app.log, 'stage A', 'stage B'), [])
-    assert.deepEqual(app.shown().files, { 'a.ts': false }, 'and marks nothing')
+    const before = app.shown()
+    assert.deepEqual(before, { selection: '1 of A', files: { 'a.ts': false }, staging: 0, error: null })
+    await app.again('panel')
+    await app.settled()
+    assert.deepEqual(app.shown(), before, 'a panel that starts asks its owner')
     app.stage('a.ts')
     await app.settled()
-    assert.deepEqual(among(app.log, 'stage A', 'stage B'), ['stage B'])
+    assert.deepEqual(among(app.log, 'stage A'), ['stage A'], 'and its clicks are taken')
+    await app.restart()
+    await turns()
+    const none = { selection: null, files: {}, staging: 0, error: null }
+    assert.deepEqual(app.shown(), none, 'an owner that starts has none, and says so')
+    await app.again('panel')
+    await turns()
+    assert.deepEqual([app.shown(), app.defects], [none, []])
+  })
+
+  test(`${name}: a click from before the panel started again is of what it was, though the panel counts anew`, async (t) => {
+    const app = await running(t, kernel)
+    await app.again('panel')
+    await turns()
+    const clicked = app.screen()
+    await app.select('B')
+    await app.again('panel')
+    await turns()
+    assert.deepEqual(
+      [clicked, app.screen()],
+      [
+        { shown: 1, selection: '1 of A' },
+        { shown: 1, selection: '2 of B' },
+      ],
+    )
+    app.click(clicked, 'a.ts')
+    assert.equal(app.shown().staging, 0)
+    await app.settled()
+    assert.deepEqual(among(app.log, 'stage A', 'stage B'), [])
+  })
+
+  test(`${name}: changes that come faster than a read ends hide nothing, and are read together once it has`, async (t) => {
+    const reads = []
+    let free = false
+    const reading = () => new Promise((resolve) => (free ? resolve() : reads.push(resolve)))
+    const app = await running(t, kernel, { reading })
+    await turns()
+    for (let i = 0; i < 5; i++) {
+      app.git.changed(['a.ts'])
+      await turns(1)
+    }
+    assert.deepEqual([reads.length, app.shown().files], [1, {}], 'the one under way goes on')
+    reads[0]()
+    await turns()
+    assert.deepEqual([reads.length, app.shown().files], [2, { 'a.ts': false }], 'it is shown, and one is begun for all')
+    reads[1]()
+    await turns()
+    assert.equal(reads.length, 2, 'and none after it, as nothing changed since')
+    app.git.changed(['a.ts'])
+    await turns()
+    assert.equal(reads.length, 3, 'until something does')
+    // What was staged is read after it, and not by a read that began before
+    app.stage('a.ts')
+    await turns()
+    assert.ok(reads.length > 3)
+    free = true
+    for (const read of reads) read()
+    await app.settled()
+    assert.deepEqual([app.failure(), app.shown().files], [null, { 'a.ts': false }])
+  })
+
+  test(`${name}: a read that nobody waits for any longer hides no change, though it has not ended`, async (t) => {
+    const reads = []
+    const files = { 'a.ts': false }
+    const app = await running(t, kernel, { files, reading: () => new Promise((resolve) => reads.push(resolve)) })
+    await turns()
+    app.stage('a.ts')
+    await turns()
+    const last = reads.length
+    assert.ok(last > 1, 'it was read anew after the stage')
+    for (const read of reads.slice(1)) read()
+    await turns()
+    files['b.ts'] = false
+    app.git.changed(['b.ts'])
+    await turns()
+    assert.equal(reads.length, last + 1, 'and the first still reads')
+    for (const read of reads) read()
+    await app.settled()
+    assert.deepEqual(app.shown().files, files)
+  })
+
+  test(`${name}: a read that nobody waits for any longer is not followed by another, whatever changes`, async (t) => {
+    const reads = []
+    const app = await running(t, kernel, { reading: () => new Promise((resolve) => reads.push(resolve)) })
+    await turns()
+    app.git.changed(['a.ts'])
+    app.tell('git', { type: 'CLOSE' })
+    await turns()
+    reads[0]()
+    await app.settled()
+    assert.deepEqual([reads.length, among(app.log, 'close A')], [1, ['close A']])
+  })
+
+  test(`${name}: a read that fails while something changes is followed by another`, async (t) => {
+    const reads = []
+    const app = await running(t, kernel, {
+      reading: () => new Promise((resolve, reject) => reads.push([resolve, reject])),
+    })
+    await turns()
+    app.git.changed(['a.ts'])
+    reads[0][1](new Error('locked'))
+    await turns()
+    assert.equal(reads.length, 2)
+    reads[1][0]()
+    await app.settled()
+    assert.deepEqual([app.failure(), app.shown().files], [null, { 'a.ts': false }])
+  })
+
+  test(`${name}: a check says that nothing watches where a watcher started without the watch it could not have`, async (t) => {
+    let full = true
+    const watching = async (watch) => {
+      if (!full) await watch()
+    }
+    const app = await running(t, kernel, { starting: watching, checking: watching })
+    assert.deepEqual(await app.check(), { ok: true, value: false })
+    full = false
+    assert.deepEqual(await app.check(), { ok: true, value: true }, 'until a check has it watch')
+  })
+
+  test(`${name}: how a watch failed to end is said once, though its watcher says so too`, async (t) => {
+    const unsubscribing = Promise.withResolvers()
+    const app = await running(t, kernel, { unsubscribing: unsubscribing.promise })
+    await app.select('B')
+    unsubscribing.reject(new Error('still open'))
+    await app.settled()
+    assert.equal(app.failure().split('still open').length, 2, app.failure())
   })
 
   test(`${name}: what was asked of a selection before a restart is nothing to the same one after it`, async (t) => {
@@ -416,11 +569,11 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
         app.stage('a.ts')
         await turns()
       }
-      const restarted = app.restart(() => when === 'nobody runs' && app.stage('a.ts'))
+      const before = app.screen()
+      const restarted = app.restart(() => when === 'nobody runs' && app.click(before, 'a.ts'))
       staging.resolve()
       await restarted
-      if (when === 'none is selected') app.stage('a.ts')
-      const before = app.shown()
+      if (when === 'none is selected') app.click(before, 'a.ts')
       await app.select('A')
       await app.settled()
       assert.equal(app.shown().selection, before.selection, 'its owner counts from the beginning')

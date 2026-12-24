@@ -209,8 +209,11 @@ const running = async (t, start, real) => {
     read: (name) => sys.read(at[name]),
     select: (directory) => sys.send(at.git, { type: 'SELECT', directory }),
     close: () => sys.send(at.git, { type: 'CLOSE' }),
-    /** What is clicked is of the selection that was read last, as it is on a screen. */
-    stage: (...paths) => sys.send(at.panel, { type: 'STAGE', selection: sys.read(at.panel).data.selection, paths }),
+    /** What is clicked is of what was read last, as it is on a screen. */
+    stage: (...paths) => {
+      const { shown, selection } = sys.read(at.panel).data
+      return sys.send(at.panel, { type: 'STAGE', shown, selection, paths })
+    },
     shown: () => {
       const { selection, files, staging, error } = sys.read(at.panel).data
       return { selection, files: marked({ files, staging }), staging: staging.length, error }
@@ -269,7 +272,9 @@ for (const [name, start] of [
       const real = platform()
       const store = behind()
       const defects = []
-      const sys = start({ clock, store, onDefect: ({ message }) => defects.push(message) })
+      // Git takes as long as it takes, and the store is flushed only as it is looked at
+      const sync = { softMs: 60_000, hardMs: 120_000 }
+      const sys = start({ clock, store, sync, onDefect: ({ message }) => defects.push(message) })
       const shows = (what, met) => until(what, () => (store.flush(), met()))
       last(t, async () => {
         sys.close()
@@ -281,7 +286,10 @@ for (const [name, start] of [
         Object.entries({ panel, git: owner(real.git), commit, code }).map(([ref, one]) => [ref, sys.start(ref, one)]),
       )
       const screen = () => sys.read(at.panel)?.data
-      const click = () => void sys.send(at.panel, { type: 'STAGE', selection: screen().selection, paths: ['a.ts'] })
+      const click = () => {
+        const { shown, selection } = screen()
+        void sys.send(at.panel, { type: 'STAGE', shown, selection, paths: ['a.ts'] })
+      }
       const select = (which) => void sys.send(at.git, { type: 'SELECT', directory: repositories[which].directory })
       const staged = async () => [await repositories.a.staged(), await repositories.b.staged()]
       select('a')
