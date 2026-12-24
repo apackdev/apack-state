@@ -2124,8 +2124,8 @@ test('the kernel and the reference agree on sequences written for what a seed ra
   const read = (input) => input
   const nothing = () => {}
 
-  // What one step launched again, and then no longer asks for, is ended in the order it was launched. The state
-  // it starts anew reports as it is set up, which is the one way a handler runs after a step has launched again.
+  // What one step launched again, and then no longer asks for, is taken back, whatever order its keys are in. The
+  // state it starts anew reports as it is set up, which is the one way a handler runs after a step has launched again.
   const reporter = define({
     data: { v: 0 },
     setup: (scope) => {
@@ -2157,21 +2157,21 @@ test('the kernel and the reference agree on sequences written for what a seed ra
         OFF: (_event, scope) => (again(scope), { data: { off: true } }),
       },
     })
-    const [, outputs] = both(`reloads of ${keys}`, [
+    const [started, outputs] = both(`reloads of ${keys}`, [
       { kind: 'start', ref: 'p', state: reader },
       { kind: 'event', to: 'p', event: { type: 'AGAIN' } },
     ])
-    // Each read is dropped, launched again in the order its keys are asked for, and dropped again
-    const launched = kinds(outputs, 'launch')
+    // Each read of the first step is told to end once, in the order the second asks for them again, and none of what
+    // the second launched and took back is begun
+    const launched = kinds(started, 'launch')
     deepStrictEqual(
       launched.map((output) => output.input.key),
       keys,
     )
+    deepStrictEqual(kinds(outputs, 'launch'), [])
     deepStrictEqual(
-      kinds(outputs, 'abort')
-        .slice(keys.length)
-        .map((output) => output.id),
-      launched.map((output) => output.work),
+      kinds(outputs, 'abort').map((output) => output.id),
+      launched.toSorted((a, b) => (a.input.key < b.input.key ? -1 : 1)).map((output) => output.work),
     )
   }
 
@@ -3042,7 +3042,7 @@ test('C-2: loads, follows, and starts do not re-compare args on steps where no f
     step('start', [], 'p')
     const goOut = step('GO', [], 'p')
     const launches = kinds(goOut, 'launch').map((o) => o.input)
-    deepStrictEqual(launches, [{ v: 1 }, { v: 2 }], 'C-2 double-reload evaluate dirty: both kernels launch v:1 and v:2')
+    deepStrictEqual(launches, [{ v: 2 }], 'C-2 double-reload evaluate dirty: both kernels launch v:2, and v:1 never')
   }
 })
 
