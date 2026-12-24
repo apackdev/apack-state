@@ -193,7 +193,7 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
   const close = (): Promise<void> => inTurn(stop, () => repository.close())
 
   try {
-    if (signal.aborted) throw new Error('another was selected')
+    if (signal.aborted) throw new Error('it was let go before it was opened')
     watcher = git.watcher(directory, repository, watches.subscribe)
     watcher.setChangeCallback((changed) => {
       // It may say so still, while it stops and after
