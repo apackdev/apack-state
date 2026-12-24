@@ -51,8 +51,8 @@ export interface Borrower {
   active?: Set<Loan>
   /** Of work that has landed, has what it was handed reach nothing any longer. */
   cut?: () => void
-  /** Of work that was given up on, has how it ends not say again what was said to fail with this. */
-  heard?: (error: unknown) => void
+  /** Of work that was given up on, has nothing more of it say that it failed with this. Says whether something had. */
+  heard?: (error: unknown) => boolean
 }
 
 interface Wait {

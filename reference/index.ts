@@ -3083,8 +3083,6 @@ const queued = ({ left, phase }: HoldEntry): boolean => left && phase.kind === '
 const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'abandoned' }>): void => {
   const work = w.cfg.work.find((work) => work.id === id)
   if (work && endingWork(work)) {
-    // One that nobody has a use for has what it asked until it ends
-    gone(w, (_from, by) => by === id, workEnded)
     w.cfg = { ...w.cfg, work: w.cfg.work.filter((other) => other.id !== id) }
     giveUp(w, work, `${work.where}'s ${workOf(work)}, still running`)
     return holdDefect(w, work.ref, `${work.where}: gave up on its ${workOf(work)}${ofOwner(work.owner)}: ${why}`)
@@ -3830,7 +3828,8 @@ const view = (w: Working, follow: number, rows: unknown): void => {
 /**
  * Whoever made some asks is no longer there for their answers: the work of each is aborted and answers nobody, and
  * each that was kept ends. Where the asker is work that has ended, which may be running yet, each is `told` how it
- * ended; an asker that left is sent nothing.
+ * ended; an asker that left is sent nothing. Work that nobody has a use for from here on has none for what it asked in
+ * turn, so that ends with it.
  */
 const gone = (
   w: Working,
@@ -3861,13 +3860,13 @@ const gone = (
     w.cfg = { ...w.cfg, work: w.cfg.work.map((work) => (asked(work) ? left(work) : work)) }
   }
   const kept = (kept: Kept): boolean => kept.item.kind === 'ask' && theirs(kept.item.from, kept.item.by)
-  if (!w.cfg.kept.some(kept)) return
   for (const one of w.cfg.kept.filter(kept)) {
     const name = one.item.kind === 'ask' ? one.item.name : ''
     w.out.push({ kind: 'trace', about: 'gone', line: `${one.ref}: whoever asked ${name} left while it was kept` })
     if (told !== undefined && one.item.kind === 'ask') answer(w, one.item.from, told(name))
   }
-  w.cfg = { ...w.cfg, kept: w.cfg.kept.filter((one) => !kept(one)) }
+  if (w.cfg.kept.some(kept)) w.cfg = { ...w.cfg, kept: w.cfg.kept.filter((one) => !kept(one)) }
+  for (const id of unwanted) gone(w, (_from, by) => by === id, workEnded)
 }
 
 /** How an ask made by work ends when the work has: given up, since nobody is left to use its answer. */
@@ -3877,7 +3876,7 @@ const workEnded = (name: string): Outcome => failure('abandoned', `the work that
 const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
   let chain: readonly string[] = []
   if (input.by !== undefined) {
-    const by = w.cfg.work.find((work) => work.id === input.by && work.flying && !work.landed)
+    const by = w.cfg.work.find((work) => work.id === input.by && work.flying && !work.landed && !work.unwanted)
     if (by === undefined) {
       return answer(w, input.from, workEnded(input.name))
     }

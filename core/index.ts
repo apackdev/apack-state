@@ -315,7 +315,7 @@ interface HoldEntry {
   readonly where: string
   readonly name: string
   /** `leaving`: its state was left while it was being acquired, so it is released when that ends. */
-  readonly status: 'acquiring' | 'held' | 'leaving' | 'releasing' | 'updating' | 'vacant'
+  readonly status: 'acquiring' | 'held' | 'releasing' | 'updating' | 'vacant'
   /** A generation's listener keeps its acquisition cause until revoked. */
   readonly origin?: readonly number[] | undefined
   /** Fixed when retirement starts, even if a later exit or update delays release. */
@@ -765,15 +765,20 @@ const abort = (w: Working, id: number): void => {
 /**
  * Whoever made some asks is no longer there for their answers: the work of each is aborted and answers nobody, and
  * each that was kept ends. Where the asker is work that has ended, which may be running yet, each is `told` how it
- * ended; an asker that left is sent nothing. It costs by what that asker is owed.
+ * ended; an asker that left is sent nothing. Work that nobody has a use for from here on has none for what it asked in
+ * turn, so that ends with it. It costs by what that asker is owed, and by what is asked for that.
  */
 const gone = (w: Working, asker: Asker | undefined, told?: (name: string) => Outcome): void => {
   if (asker === undefined) return
+  const useless: number[] = []
   for (const id of ascending(asker.work)) {
     const work = must(get(w.s.work, id))
     const from = must(work.from)
     const unwanted = work.answer?.done === undefined
-    if (unwanted) discard(w, id)
+    if (unwanted) {
+      discard(w, id)
+      useless.push(id)
+    }
     abort(w, id)
     if (told !== undefined) answer(w, from, told(work.name))
     askWork(w, from, work.by, id, false)
@@ -801,6 +806,7 @@ const gone = (w: Working, asker: Asker | undefined, told?: (name: string) => Out
         : { ...r, levels: withLevel(r.levels, at.depth, { ...level, kept: less }) },
     )
   }
+  for (const id of useless) gone(w, get(w.s.askedBy, id), workEnded)
 }
 
 /**
@@ -915,7 +921,6 @@ const listOf = ({ gaveUp, listed }: Stopping): readonly string[] => {
   each(listed, (at, what) => {
     if (at >= 0) since.push([at, what as string])
   })
-  if (since.length === 0) return gaveUp
   return [...gaveUp, ...since.sort(([a], [b]) => a - b).map(([, what]) => what)]
 }
 
@@ -3417,7 +3422,7 @@ const acquired = (
   malformed = false,
 ): void => {
   const hold = generation(w, id)
-  if (hold === undefined || (hold.status !== 'acquiring' && hold.status !== 'leaving')) return
+  if (hold?.status !== 'acquiring') return
 
   obtained(w, hold, hold.selection, failed, retire || (malformed && follows(hold.hold)), skipped)
 }
@@ -3508,8 +3513,7 @@ const queued = ({ status, selection: s }: HoldEntry): boolean => status === 'hel
 const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'abandoned' }>): void => {
   const work = get(w.s.work, id)
   if (work && ending(work)) {
-    // One that nobody has a use for has what it asked, and is among the work of its state, until it ends
-    gone(w, get(w.s.askedBy, id), workEnded)
+    // One that nobody has a use for is among the work of its state until it ends
     if (work.flying) {
       const r = current(w, work.ref)
       const level = must(r.levels[work.depth])
@@ -3528,7 +3532,7 @@ const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'a
   if (!h) return
   const { status, selection: s } = h
   const during = { acquiring: 'acquire', updating: 'update', releasing: 'release' } as const
-  if (status === 'vacant' || status === 'leaving' || !ending(h)) return
+  if (status === 'vacant' || !ending(h)) return
   if (operation !== (status === 'updating' ? must(s.flight).id : undefined)) return
   // One that waits for what comes before it on its exit was to be released next
   const doing = status === 'held' ? 'releasing' : status
@@ -4300,7 +4304,7 @@ const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
   if (input.by !== undefined) {
     // Work is named by a number: anything else names none, and the ask ends as one made by work that has ended
     const by = typeof input.by === 'number' ? get(w.s.work, input.by) : undefined
-    if (by === undefined || !by.flying || by.landed) return answer(w, input.from, workEnded(input.name))
+    if (by === undefined || !by.flying || by.landed || by.unwanted) return answer(w, input.from, workEnded(input.name))
     chain = by.chain
     const depth = chain === undefined ? 0 : chain.depth
     if (depth >= w.s.limits.asks) {

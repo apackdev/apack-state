@@ -193,13 +193,17 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `held.teardown-budget` | Give up on what one exit gives back from the last to the first | `what one exit gives back runs out of time in its order…` |
 | `held.teardown-budget` | Give a deadline to an acquire that is wanted still | `an acquire that is wanted still has no deadline…` |
 | `held.teardown-budget` | Report no borrower once one of two has returned | `of two borrowers the one that is there after their grace…` |
+| `answer.ends-once` | Leave what was asked for an answer nobody wants until that is given up on | `what was asked for an answer that nobody wants is told to end with it…` |
+| `answer.ends-once` | Let an answer nobody wants ask more | `an answer nobody has a use for any more ends with all that it asked…` |
+| `held.abandonment-visible` | Take back a borrower's timer before anyone hears how what is given up on ends | `an update that ends as its borrower's timer is taken back…` |
+| `held.abandonment-visible` | Say what a borrow failed with where its work was said to fail with that | `a borrow that fails once it was given up on is said once…` |
 
 Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
 cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one, and
 so do 11 to how a borrow's callback is called and followed. 15 more were made to what a later review had changed, and
 each fails one. So do all 29 to what the review after that had changed. The next review made its own, found 11 that no
-test noticed, and each of those fails one now, as do 12 to what was changed for it. Lines of the host and the kernels
-whose absence no test could tell were removed.
+test noticed, and each of those fails one now, as do 12 to what was changed for it, and 13 to what was changed for the
+one after. Lines of the host and the kernels whose absence no test could tell were removed.
 
 ## Minimal failures
 
@@ -248,14 +252,22 @@ whose absence no test could tell were removed.
   one.
 - Return an outcome that cannot be read, from an update that was given up on. Nobody can say that it has ended, so its
   handle is released by nobody, and one more defect says so.
-- Ask for an answer that has work and no `done`, and leave. The work was told to end, and had no deadline: nothing was
-  reported, and `settled()` waited for it for ever. What it had asked in turn was waited for too.
+- Ask for an answer that has work and no `done`, and leave. The work was told to end, and was reported at its deadline.
+  The kernel did not take that it was given up on, so `settled()` waited for it for ever.
+- Have such an answer forward to another state, and leave. The work it was forwarded to was told to end only once the
+  answer was given up on, 10 s later and 10 s more for each link, and the defect blamed an answer that had nothing in
+  it to end. What was asked for an answer that nobody wants ends in the step that lets the answer go.
 - Stop a state with less time while one before it on the same exit is updated. What waits its turn there had a deadline
   that did nothing as it came, so the stop took as long as the other did.
 - Give up on a hold with a borrower. Its borrowers were reported once more after their grace, and that kept a timer.
 - Have whoever hears that a hold was given up on end what is before it. The hold was released as it was being given up
   on, and once more after.
-- Have a clock that calls in as a superseded update ends ask for a stop. What the update had was given back twice.
+- Have a clock that calls in as a superseded update ends close the system. What the update had was given back twice. A
+  stop asked for there had the system's limit, and not its own.
+- Have a clock whose cancel ends an update, as the timer of its borrower is taken back to give up on it. Nobody heard
+  how the update ended, so its handle was given back by nobody.
+- Give up on work and a borrow of its that wait for one read, and have the read fail. The same error was said of both
+  where the work failed first.
 - Update a hold, stop its state, and have the update fail saying that its cleanup is uncertain. The hold is given back
   then. A second stop asked for before that ends waited for it and listed nothing, where the first listed it.
 - Have a clock's `elapsed()` throw as a state is left. The step stopped half taken: the move was refused though it was

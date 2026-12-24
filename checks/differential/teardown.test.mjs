@@ -653,6 +653,33 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       name === 'core' ? ['one', 'two'] : ['one', 'two', 'three'],
     )
 
+    // Where both wait for one read, either can be the first to fail with it
+    for (const first of ['work', 'borrow']) {
+      const [read, late] = [deferred(), async () => void (await enough())]
+      const { h, clock, defects } = make(kernel, t)
+      const reads = async (waits) => {
+        try {
+          await read.promise
+        } finally {
+          if (waits) await late()
+        }
+      }
+      const work = (_input, { use }) => {
+        use('a', () => reads(first === 'work')).catch(nothing)
+        return reads(first === 'borrow')
+      }
+      h.start('s', define({ holds: { a: { acquire: () => 1, release: nothing } }, run: { work } }))
+      await enough()
+      void h.stop('s')
+      clock.advance(10_000)
+      await enough()
+      defects.length = 0
+      read.reject(new Error('disk full'))
+      for (let i = 0; i < 3; i++) await enough()
+      assert.equal(defects.length, 1, `${first}: ${defects.join('; ')}`)
+      assert.match(defects[0], first === 'work' ? /^s: its run .*, and failed later: disk full$/ : /^s: a borrow of /)
+    }
+
     // Two pieces of work that borrow the same are two reports, each by the number of its work
     const { h, clock, defects } = make(kernel, t)
     const lent = { acquire: () => 1, release: nothing }
@@ -695,6 +722,36 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           else assert.equal(now.filter((line) => left.some((one) => one.test(line))).length, left.length, `${now}`)
         }
         assert.deepEqual([h.idle(), defects.length, clock.pending(), h.faults], [true, done && late ? 0 : 1, 0, []])
+      }
+  })
+
+  // holds: held.teardown-budget
+  // holds: answer.ends-once
+  test(`${name}: what was asked for an answer that nobody wants is told to end with it, however many states on`, async (t) => {
+    const forwards = (to) => ({ answers: { DO: (_args, { forward }) => forward(to) } })
+    const asks = (to) => ({ answers: { DO: { work: (_input, { ask }) => ask(to, 'DO', {}) } } })
+    for (const [way, link] of Object.entries({ forwards, asks }))
+      for (const end of ['the asker leaves', 'its state is stopped']) {
+        const { h, clock, defects } = make(kernel, t)
+        const told = []
+        const listens = (_input, { signal }) =>
+          new Promise((ended) => signal.addEventListener('abort', () => (told.push(clock.now()), ended())))
+        h.start('last', define({ answers: { DO: { work: listens } } }))
+        h.start('second', define(link('last')))
+        h.start('first', define(link('second')))
+        await enough()
+        const ask = h.ask('first', 'DO', {})
+        await enough()
+        const at = clock.now()
+        if (end === 'the asker leaves') ask.gone()
+        else void h.stop('first')
+        await enough()
+        const settled = track(h.settled())
+        await enough()
+        assert.deepEqual([told, settled.now, clock.pending()], [[at], undefined, 0], `${way}, ${end}`)
+        clock.advance(10_000)
+        await enough()
+        assert.deepEqual([defects, h.faults], [[], []], `${way}, ${end}: nothing that listens is given up on`)
       }
   })
 
@@ -799,6 +856,58 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         await h.settled()
         assert.deepEqual([inner.pending(), h.faults], [0, []], at)
       }
+  })
+
+  // holds: held.abandonment-visible
+  test(`${name}: an update that ends as its borrower's timer is taken back is heard of, and has its handle given back`, async (t) => {
+    /* oxlint-disable-next-line unicorn/no-thenable -- what an adapter returns can be a promise of its own */
+    const own = (keep) => ({ then: (_yes, no) => keep(no) })
+    for (const way of ['stop', 'close']) {
+      const [log, borrow] = [[], deferred()]
+      const inner = manualClock()
+      let armed = false
+      let fail
+      const clock = {
+        ...inner,
+        after: (...given) => {
+          const cancel = inner.after(...given)
+          return () => {
+            cancel()
+            if (!armed) return
+            armed = false
+            fail(new Error('disk full'))
+          }
+        },
+      }
+      const { h, defects } = make(kernel, t, { clock })
+      const a = { ...follows, acquire: () => 'a', release: (held) => void log.push(`release ${held}`) }
+      a.update = () => own((no) => (fail = no))
+      const run = { work: (_input, { use }) => use('a', () => borrow.promise) }
+      h.start('s', define({ data: { key: 1 }, on: SET, holds: { a }, run }))
+      await enough()
+      for (const key of [2, 3]) void h.send('s', { type: 'SET', key })
+      await enough()
+      // The update has 100 ms left as its state goes, and its borrower 1,000 before it is reported
+      inner.advance(9_900)
+      if (way === 'stop') void h.stop('s')
+      else h.close('over')
+      await enough()
+      armed = true
+      inner.advance(100)
+      await enough()
+      assert.equal(armed, false, 'the clock called in')
+      borrow.resolve()
+      inner.advance(10_000)
+      await enough()
+      assert.deepEqual(log, ['release a'], `${way}: ${defects.join('; ')}`)
+      assert.equal(
+        defects.filter((line) => line.endsWith('its update failed later: disk full')).length,
+        1,
+        `${defects}`,
+      )
+      await h.settled()
+      assert.deepEqual([inner.pending(), h.faults], [0, []])
+    }
   })
 
   // holds: held.abandonment-visible

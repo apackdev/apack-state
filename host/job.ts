@@ -66,7 +66,7 @@ const calling = (fn: Work, input: unknown, signal: WorkScope['signal'], now: () 
   })
 
 /** Has what reports a cleanup's failure say `heard` of the error it reports, as well as whoever is told of it. */
-const reporting = (reach: Reach, heard: (error: unknown) => void): Reach => {
+const reporting = (reach: Reach, heard: (error: unknown) => unknown): Reach => {
   let reports = false
   return {
     ...reach,
@@ -93,14 +93,16 @@ export const jobOf = (
   reach: Reach,
 ): Job => {
   /**
-   * What a cleanup of its own, or once it was given up on a borrow of its, was reported to fail with. Its outcome can
-   * fail with that too.
+   * What was reported of it already: what a cleanup of its own failed with, and once it was given up on, what it or a
+   * borrow of its did. Each can fail with what another failed with.
    */
   const said = new Set<unknown>()
-  const heard = (error: unknown): void => {
+  const heard = (error: unknown): boolean => {
+    if (said.has(error)) return true
     said.add(error)
     // Work that is still there keeps it
     detachError(error)
+    return false
   }
   let far = reporting(reach, heard)
   let begun = false
@@ -108,10 +110,7 @@ export const jobOf = (
   let call: (() => JobResult) | undefined = calling(fn, input, signal, () => far)
 
   const cut = (what = ''): void => {
-    far = reporting(
-      afterwards(ref, what, far.ended(), far.tell, (error) => said.has(error)),
-      heard,
-    )
+    far = reporting(afterwards(ref, what, far.ended(), far.tell, heard), heard)
   }
   const landed = (how: Landed): void => {
     if (over) return
@@ -156,7 +155,7 @@ const afterwards = (
   what: string,
   ended: Outcome,
   tell: Tell,
-  said: (error: unknown) => boolean,
+  heard: (error: unknown) => boolean,
 ): Reach => ({
   ended: () => ended,
   tell,
@@ -171,7 +170,7 @@ const afterwards = (
     // A scheduler can say anything of it, and nothing is run to hear it
     const how = landingOf({ parent: packet })
     // What a cleanup or a borrow failed with can be its outcome too, and was reported as it was given up on or since
-    if (how.ok || said(how.error)) return
+    if (how.ok || heard(how.error)) return
     tell(`${what} was given up on, and failed later: ${safeReason(how.error)}`, how.error, ref)
   },
 })

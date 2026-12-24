@@ -164,7 +164,8 @@ export const giveUpOnLoan = (loan: Loan, { what, ref }: Named, tell: Tell): bool
     const { cut, heard } = loan.user
     // Work that is waited for still is told of it, and what it makes of that is its outcome
     if (!cut && !heard) return
-    heard?.(error)
+    // Its work can have failed with that first, as where both wait for one read
+    if (heard?.(error)) return
     tell(`${what} was given up on, and failed later: ${safeReason(error)}`, error, ref)
   }
   loan.user.cut?.()

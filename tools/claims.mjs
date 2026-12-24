@@ -545,7 +545,7 @@ export const CLAIMS = [
   // ---- Asks and answers ----
   {
     id: 'answer.ends-once',
-    says: 'Every ask ends exactly once: answered, refused, failed, abandoned because the work that made it ended, given up with nothing sent because its asker left, or unavailable because nothing takes it.',
+    says: 'Every ask ends exactly once: answered, refused, failed, abandoned because the work that made it ended or nobody has a use for that any more, given up with nothing sent because its asker left, or unavailable because nothing takes it.',
     from: `${RFC} §2.7; ${GUARANTEES}, Handle semantics`,
     needs: PROTOCOL,
   },

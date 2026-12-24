@@ -1451,10 +1451,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       borrowed.length > 0 ? `, and still borrows ${borrowed.map(({ name }) => name).join(' and ')}` : ''
     }`
     let waited = 1
-    for (const loan of borrowed) {
-      due.over(loan)
-      if (giveUpOnLoan(loan, borrowOf(loan), tell)) waited++
-    }
+    for (const loan of borrowed) if (giveUpOnLoan(loan, borrowOf(loan), tell)) waited++
     jobs.delete(work)
     due.over(job)
     signals.delete(work)
@@ -1479,15 +1476,15 @@ export const host = outsideHandler((ports: Ports): Host => {
     delete holding.operation
     // What gives it back from here on is made below. Whoever is told meanwhile can have what is before it end
     delete holding.owed
-    // Its borrowers are named as it is given up on, and are not reported again
-    holding.unused?.()
     revokeReports(holding)
     if (call) {
       signals.delete(call.id)
-      // Before anything is aborted, since that can have it settle there and then
+      // Before a timer is taken back or anything is aborted, since each of those can have it settle there and then
       if (kind !== 'release') holding.changing = true
       call.abandon(late(holding, kind, named, tell))
     }
+    // Its borrowers are named as it is given up on, and are not reported again
+    holding.unused?.()
     retireHold(hold, holding, undefined)
     // Told first, so that what they were told with is let go of too
     for (const loan of holding.users ?? []) {

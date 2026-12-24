@@ -286,15 +286,20 @@ export const abandoned: readonly Case[] = [
   },
 
   // holds: held.abandonment-visible
+  // holds: answer.ends-once
   {
-    name: 'an answer nobody has a use for any more is given up on though its state is there, with all that it asked',
+    name: 'an answer nobody has a use for any more ends with all that it asked, and is given up on though its state is there',
     run: (kernel) => {
       const done: unknown[] = []
-      const other = define({ answers: { PING: { work: nothing }, KEPT: () => 'kept' } })
+      const other = define({
+        answers: { PING: { work: nothing }, HEARD: { work: nothing, done: nothing }, KEPT: () => 'kept' },
+        postpones: ['KEPT'],
+      })
       const answers = {
         PLAIN: { work: nothing },
         DONE: { work: nothing, done: () => void done.push('done') },
         FORWARD: (_args: unknown, { forward }: AnswerScope) => forward('other'),
+        THEN: { work: nothing, done: (_outcome: unknown, { forward }: AnswerScope) => forward('other') },
       }
       const begin = () => {
         const b = bench(kernel)
@@ -307,31 +312,48 @@ export const abandoned: readonly Case[] = [
         const input = { kind: 'asker-gone', from, at: 0 } as const
         return [b.step({ kind: 'asker-gone', from }), kernel.step(config, input).discarded] as const
       }
-      for (const name of ['PLAIN', 'FORWARD']) {
+      /** One piece of work asks a state, and that launches work of its own unless the ask is kept. */
+      const asks = (b: Bench, by: number, to: string, name: string, from: string) =>
+        b.step({ kind: 'ask', to, name, args: undefined, by, from })
+      const kinds = (outputs: readonly Output[], from: string) =>
+        answersTo(outputs, from).map((outcome) => !outcome.ok && outcome.failure.kind)
+      for (const name of ['PLAIN', 'FORWARD', 'THEN']) {
         const b = begin()
-        const { work } = only(b.ask('s', name, 'me'), 'launch')
-        const asks = { kind: 'ask', to: 'other', name: 'PING', args: undefined, by: work } as const
-        const nested = only(b.step({ ...asks, from: 'nested' }), 'launch').work
+        const first = only(b.ask('s', name, 'me'), 'launch').work
+        const work = name === 'THEN' ? only(b.settle(first), 'launch').work : first
+        const nested = only(asks(b, work, 'other', 'PING', 'nested'), 'launch').work
+        const beside = only(asks(b, work, 'other', 'HEARD', 'beside'), 'launch').work
+        const under = only(asks(b, nested, 's', 'PLAIN', 'under'), 'launch').work
+        const kept = only(asks(b, beside, 's', 'PLAIN', 'for beside'), 'launch').work
+        equal(of(asks(b, work, 'other', 'KEPT', 'kept'), 'launch'), [], `${name}: one is kept`)
         equal(kernel.owed(b.config, work)?.ending, false, `${name}: it is wanted while whoever asked is there`)
         unmoved(b, () => giveUp(b, work), `${name}: and is not given up on`)
-        const [left, discarded] = leave(b, 'me')
-        equal([of(left, 'abort').map(({ id }) => id), discarded], [[work], [work]], `${name}: then it is told to end`)
-        equal(kernel.owed(b.config, work)?.ending, true, `${name}: and is said to be ending`)
-        equal(kernel.owed(b.config, nested)?.ending, false, `${name}: what it asked is wanted for as long as it runs`)
 
-        const given = giveUp(b, work)
-        const what = `answer ${name} (work ${work})`
-        equal(messages(given), [`s: gave up on its ${what} of owner pack: ${WHY}`], `${name}: it is one defect`)
-        equal(kernel.owed(b.config, work), undefined, `${name}: nothing is owed for it`)
+        const [left, discarded] = leave(b, 'me')
+        const told = of(left, 'abort').map(({ id }) => id)
         equal(
-          [answersTo(given, 'nested').map((outcome) => !outcome.ok && outcome.failure.kind), of(given, 'abort')],
-          [['abandoned'], [{ kind: 'abort', id: nested }]],
-          `${name}: what it asked is given up with it`,
+          told,
+          [work, nested, beside, under],
+          `${name}: then it is told to end, and so is all it asked, link by link`,
         )
-        equal(kernel.owed(b.config, nested)?.ending, true, `${name}: and is told to end too`)
+        equal(discarded, [work, nested, under], `${name}: nobody has a use for any but the one with a done`)
+        for (const from of ['nested', 'beside', 'under', 'kept'])
+          equal(kinds(left, from), ['abandoned'], `${name}: ${from} ends with whoever asked it`)
+        equal(
+          [work, nested, under, beside, kept].map((id) => kernel.owed(b.config, id)?.ending),
+          [true, true, true, false, false],
+          `${name}: what one with a done asked is wanted for as long as that is`,
+        )
+        const more = asks(b, work, 'other', 'PING', 'more')
+        equal([kinds(more, 'more'), of(more, 'launch')], [['abandoned'], []], `${name}: it can ask nothing more`)
+
+        const what = `answer ${name} (work ${work})`
+        equal(messages(giveUp(b, work)), [`s: gave up on its ${what} of owner pack: ${WHY}`], `${name}: one defect`)
+        equal(kernel.owed(b.config, work), undefined, `${name}: nothing is owed for it`)
         unmoved(b, () => giveUp(b, work), `${name}: it is given up on once`)
         unmoved(b, () => b.settle(work), `${name}: and what comes back from it is not taken`)
-        giveUp(b, nested)
+        for (const id of [nested, under]) giveUp(b, id)
+        for (const id of [beside, kept]) b.settle(id)
         ok(kernel.idle(b.config), `${name}: nothing is in flight`)
         equal(
           over(b.step({ kind: 'stop', ref: 's', request: 1 })),

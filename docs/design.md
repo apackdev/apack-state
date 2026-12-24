@@ -508,6 +508,10 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   stop is listed as it leaves each state: what never came to be held, as declared, and then the rest in the order each
   did. A hold whose update could not say that it cleaned up stays in doubt until it is given back, and is listed by
   whatever waits for it then, whenever that was asked for.
+- **What nobody has a use for has none for what it asked.** An answer whose asker has gone, with no `done` to run, ends
+  what its work asked as it is told to end itself: each of those asks is `abandoned`, and the work that answers it is
+  told to end in the same step, link by link. A forward is such an answer. It can ask nothing after that. Work that has
+  a `done` keeps what it asked, which that `done` can need.
 - **What was given up on before a stop or a drain was asked for is owed by nobody**, so that one neither waits for it
   nor lists it, and can give `[]` though it has not ended. The defect of when it was given up on is what says so.
 - **What is in use is never released**, even then. What its exit gives back after it goes on, in order. It is
@@ -518,7 +522,10 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   and failed later: …`. So is that of an acquire which fails because it was told to end: the first report said that it
   had not ended, and this one says that it has, with nothing held. A borrow that fails late is told to its work where
   that is waited for, and what the work makes of it is how the work ends. Where the work has ended or was given up on,
-  the borrow is the defect, and work that then fails with the same error is not one more.
+  the borrow is the defect. An error is said once of one piece of work that was given up on: what it or a borrow of its
+  fails with after that, where that is the same error, is not one more.
+  What ends late and well is not reported: a handle that comes is given back, and a release is over. So a report with no
+  other after it does not say that what it names is still open.
 - **What never settles is handed nothing that keeps the system**: neither the host, a configuration, the clock nor a
   handle is reached from it, from a signal it was given, or from an error the host gave as the reason for one or as an
   answer to `use` or `ask`. An error made while work runs is another matter, whether work made it or misused what it
