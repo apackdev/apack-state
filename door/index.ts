@@ -1232,21 +1232,33 @@ type SettlesWith<W, In, Out, Given> = [W, W] extends [
   ? true
   : Compared<W, In, Out, Given>
 /**
- * Whether nothing it gives slips by. That cannot be told of an `unknown`, or of a promise of one, nor of work with
- * several signatures, of which the last alone is read here: none of these is taken.
+ * Whether nothing it gives slips by. That cannot be told of an `unknown`, or of a promise of one: neither is taken.
+ * What it gives is read without what it is handed, which may be generic in a helper, and then it is asked whether it
+ * gives that of what it is handed: a key in that may say otherwise. It is read of the last of several signatures alone.
  */
-type Compared<W, In, Out, Given> = W extends (input: In, scope: Given) => infer Gives
-  ? true extends Several<W> | (unknown extends Gives ? true : false)
-    ? false
-    : true extends Slips<Gives, Out>
+type Compared<W, In, Out, Given> = W extends (...given: never) => infer Gives
+  ? [W] extends [infer _ extends (input: In, scope: Given) => Gives]
+    ? true extends Another<W, In, Given> | (unknown extends Gives ? true : Slips<Gives, Out>)
       ? false
       : true
+    : false
   : false
-/** Whether it has several signatures, the last two of which do not take the same. */
-type Several<W> = W extends { (...given: infer Before): unknown; (...given: infer Last): unknown }
-  ? [Before, Last] extends [Last, Before]
+/**
+ * Whether it has several signatures, and the last does not take what it is handed. That there are several is told from
+ * the last five, one of which has to take what the last does not: the compiler gives work with one the same five times.
+ */
+type Another<W, In, Given> = W extends {
+  (...given: infer Fifth): unknown
+  (...given: infer Fourth): unknown
+  (...given: infer Third): unknown
+  (...given: infer Second): unknown
+  (...given: infer Last): unknown
+}
+  ? [Fifth | Fourth | Third | Second] extends [Last]
     ? false
-    : true
+    : [(...given: Last) => void] extends [infer _ extends (input: In, scope: Given) => void]
+      ? false
+      : true
   : false
 /** Whether any of what it gives is followed to what is no `Out`, and passes for one or is followed in turn. */
 type Slips<Gives, Out> = Gives extends unknown
@@ -2573,12 +2585,13 @@ type AnyArmOptions = Omit<ArmOptions<never, unknown>, 'expired'> & {
 /**
  * What options say of how long a timer waits: the `after` that they have, or that they have none. It is their own, and
  * is not asked whether it is a number, which cannot be told where a helper is generic in it. `All` is every type that
- * the options may be: beside others, that they may be `undefined` says nothing of the rest.
+ * the options may be. While it is yet to be found it stands for any options, and to say there that they may be
+ * `undefined` would leave the step beside them without its types, so nothing is said.
  */
 type Stated<O, All = O> = O extends undefined
-  ? [All] extends [undefined]
-    ? { readonly after?: undefined } | undefined
-    : unknown
+  ? [AnyArmOptions, keyof AnyArmOptions] extends [Exclude<All, undefined>, keyof Exclude<All, undefined>]
+    ? unknown
+    : undefined
   : 'after' extends keyof O
     ? Pick<O, 'after'>
     : { readonly after?: undefined }

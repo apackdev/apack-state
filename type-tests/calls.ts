@@ -775,6 +775,9 @@ export const timersBuilt = [
       badSaid: 'single'
       badSaidNone: { single: 'at arm' }
       badSaidNothing: { single: 'at arm' }
+      badSaidMaybe: { single: 'at arm' }
+      badSaidOpen: { single: 'at arm' }
+      badSaidMissing: { single: 'at arm' }
     }
   }>()({
     data: { n: 0 },
@@ -801,6 +804,12 @@ export const timersBuilt = [
       badSaidNone: single<{ whenArmed: 'ignore' }>({ after: 100 }),
       // @ts-expect-error nor where it says that there are no options
       badSaidNothing: single<undefined>({ after: 100 }),
+      // @ts-expect-error nor where it says that there may be none
+      badSaidMaybe: single<{ whenArmed: 'ignore' } | undefined>({ after: 100 }),
+      // @ts-expect-error whatever else it says may be missing
+      badSaidOpen: single<{ whenArmed?: 'ignore' | 'restart' | undefined } | undefined>({ after: 100 }),
+      // @ts-expect-error the `after` too
+      badSaidMissing: single<{ after?: undefined; whenArmed?: 'ignore'; expired?(): void } | undefined>({ after: 1 }),
     }),
   }),
   state<{

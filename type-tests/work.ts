@@ -1436,6 +1436,39 @@ export const handedNamed = <Name extends string, Count extends number>(name: Nam
   }),
 ]
 
+// Or say nothing of what it gives, which its `done` alone says
+declare const zerosNamed: <K extends string>(from: { name: string }) => Record<K, number>
+declare const zerosAt: <From, At extends keyof From, K extends string>(from: { of: From; at: At }) => Record<K, number>
+declare const keptNamed: {
+  (from: { other: string }): Promise<null>
+  <K extends keyof Kept>(from: { name: string }): Omit<Kept, K>
+}
+declare const twoCounts: (outcome: Outcome<{ a: number; b: number }>) => void
+declare const twoTexts: (outcome: Outcome<{ a: string; b: string }>) => void
+declare const idAlone: (outcome: Outcome<Omit<Kept, 'secret'>>) => void
+// holds: work.result-is-awaited
+export const handedUnsaid = <Name extends string>(name: Name) => [
+  state<{ data: { n: number }; calls: { one: 'single'; key: 'each' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      it: load({ args: () => ({ name }), work: zerosNamed, done: twoCounts }),
+      at: load({ args: () => ({ of: { name }, at: 'name' as const }), work: zerosAt, done: twoCounts }),
+      kept: load({ args: () => ({ name }), work: keptNamed, done: idAlone }),
+    }),
+    calls: ({ single, each }) => ({
+      one: single({ args: () => ({ name }), work: zerosNamed, done: twoCounts }),
+      key: each({ args: () => ({ name }), work: keptNamed, done: idAlone }),
+    }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    // @ts-expect-error numbers are no texts
+    loads: (load) => ({ it: load({ args: () => ({ name }), work: zerosNamed, done: twoTexts }) }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ args: () => ({ name }), work: zerosNamed, done: twoTexts }) }),
+  }),
+]
+
 // What it is handed says some of what it gives, and its `done` the rest
 declare const saveAll: <Item, Reply>(items: readonly Item[]) => Promise<{ saved: Item[]; reply: Reply }>
 declare const parseBy: <Body, Reply>(from: { parse: (raw: string) => Body }) => Promise<{ body: Body; reply: Reply }>
@@ -1521,13 +1554,27 @@ declare const byNarrower: {
   (key: 'timer' | 'other'): Promise<{ cancel(): void }>
   (key: 'timer'): Promise<{ cancel(): void }>
 }
+declare const byMore: {
+  (key: 'job'): Promise<Cancellable>
+  (key: 'timer', of: { every: number }): Promise<{ cancel(): void }>
+  (key: 'timer', of: { at: number }): Promise<{ cancel(): void }>
+  (key: 'timer', of: { in: number }): Promise<{ cancel(): void }>
+  (key: 'timer', of: any): Promise<{ cancel(): void }>
+}
+declare const byTheSame: {
+  (key: 'job'): Promise<Cancellable>
+  (key: 'timer'): Promise<{ cancel(): void }>
+  (key: 'timer'): Promise<{ cancel(): void }>
+  (key: 'timer'): Promise<{ cancel(): void }>
+  (key: 'timer'): Promise<{ cancel(): void }>
+}
 // holds: work.result-is-awaited
 export const handedOneSignature = [
   state<{ data: { n: number } }>()({
     data: { n: 0 },
     loads: (load) => ({ timer: load({ args: () => 'timer' as const, work: bySignature, done: cancel }) }),
   }),
-  state<{ data: { n: number } }>()({
+  state<{ data: { n: number }; calls: { one: 'single'; key: 'each' } }>()({
     data: { n: 0 },
     loads: (load) => ({
       // @ts-expect-error that one gives a `null`
@@ -1536,6 +1583,14 @@ export const handedOneSignature = [
       job: load({ args: () => 'job' as const, work: bySignature, done: cancel }),
       // @ts-expect-error whichever of the others comes last
       jobToo: load({ args: () => 'job' as const, work: byNarrower, done: cancel }),
+      // @ts-expect-error or takes what the one before it does
+      jobMore: load({ args: () => 'job' as const, work: byMore, done: cancel }),
+    }),
+    calls: ({ single, each }) => ({
+      // @ts-expect-error for a call
+      one: single({ args: () => 'job' as const, work: byMore, done: cancel }),
+      // @ts-expect-error for each key, where all but that one take the same
+      key: each({ args: () => 'job' as const, work: byTheSame, done: cancel }),
     }),
   }),
 ]
