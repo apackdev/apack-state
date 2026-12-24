@@ -26,8 +26,9 @@ export interface StopOptions {
 /** What `name` was given, where that is options at all: a number given for them would mean the default in silence. */
 const optionsOf = <T extends object>(name: string, value: T | undefined): Partial<T> => {
   if (value === undefined) return {}
-  if (typeof value === 'object' && value !== null) return value
-  throw new TypeError(`${name} is ${value === null ? 'null' : typeof value}, and must be an object`)
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) return value
+  const what = value === null ? 'null' : Array.isArray(value) ? 'a list' : typeof value
+  throw new TypeError(`${name} is ${what}, and must be an object`)
 }
 
 const duration = (name: string, value: unknown): number => {

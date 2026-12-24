@@ -768,7 +768,18 @@ const abort = (w: Working, id: number): void => {
  * turn, so that ends with it. It costs by what that asker is owed, and by what is asked for that.
  */
 const gone = (w: Working, asker: Asker | undefined, told?: (name: string) => Outcome): void => {
-  if (asker === undefined) return
+  let useless = endAsked(w, asker, told)
+  // Link by link, as what was asked for an answer may have asked in turn, however long that goes on
+  while (useless.length > 0) useless = useless.flatMap((id) => endAsked(w, get(w.s.askedBy, id), workEnded))
+}
+
+/** Ends what an asker asked, and says which work nobody has a use for since. */
+const endAsked = (
+  w: Working,
+  asker: Asker | undefined,
+  told: ((name: string) => Outcome) | undefined,
+): readonly number[] => {
+  if (asker === undefined) return []
   const useless: number[] = []
   for (const id of ascending(asker.work)) {
     const work = must(get(w.s.work, id))
@@ -805,7 +816,7 @@ const gone = (w: Working, asker: Asker | undefined, told?: (name: string) => Out
         : { ...r, levels: withLevel(r.levels, at.depth, { ...level, kept: less }) },
     )
   }
-  for (const id of useless) gone(w, get(w.s.askedBy, id), workEnded)
+  return useless
 }
 
 /**
@@ -2503,6 +2514,8 @@ const launchAnswer = (
     ...(asked.from === undefined ? {} : { asked: asked.from }),
     ...borrowing(borrows),
   })
+  // The change made before this can have ended the work that asked
+  if (asked.by !== undefined && !askerOf(w, asked.by)) gone(w, get(w.s.askedBy, asked.by), workEnded)
 }
 
 const ownData = (value: Forwarded & Checked, key: string): Checked => {
@@ -2636,6 +2649,8 @@ const takeEvent = (w: Working, queued: Queued, item: Item & { kind: 'event' }): 
 }
 
 const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void => {
+  // The work that asked can have ended since: while this was kept, or by what the step handled before it
+  if (item.by !== undefined && !askerOf(w, item.by)) return answer(w, item.from, workEnded(item.name))
   const r = get(w.s.running, queued.ref)
   if (item.run !== undefined && (r === undefined || r.run !== item.run))
     return answer(
@@ -3499,7 +3514,7 @@ const released = (w: Working, id: number, failed: WorkFailure | undefined, uncon
 const ending = (debt: WorkEntry | HoldEntry): boolean => {
   if (!('hold' in debt)) return !debt.flying || debt.unwanted === true
   const { status, selection: s } = debt
-  return !!(s.left || s.retiring || (status === 'updating' && s.flight?.cancelled))
+  return !!(s.retiring || (status === 'updating' && s.flight?.cancelled))
 }
 
 /** Whether a hold was left and is not given back yet, as what comes before it on its exit is being updated still. */
@@ -3537,15 +3552,13 @@ const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'a
   const doing = status === 'held' ? 'releasing' : status
   giveUp(w, h, unreturned(h))
   holdDefect(w, h.ref, `${h.where}: gave up on ${doing} ${holdOf(h)}${ofOwner(h.owner)}: ${why}`)
-  if (s.left && (status === 'updating' || status === 'held')) {
-    // What follows it waited for it, and now waits for what it waited for, or for nothing
-    const next = h.nextRelease === undefined ? undefined : must(get(w.s.holds, h.nextRelease))
-    if (h.after !== undefined) {
-      const prior = must(generation(w, h.after))
-      w.s.holds = put(w.s.holds, prior.selection.slot, { ...prior, nextRelease: h.nextRelease })
-      if (next) w.s.holds = put(w.s.holds, next.selection.slot, { ...next, after: h.after })
-    } else if (next) releaseFrom(w, next)
-  }
+  // What follows it on its exit waited for it, and now waits for what it waited for, or for nothing
+  const next = h.nextRelease === undefined ? undefined : must(get(w.s.holds, h.nextRelease))
+  if (h.after !== undefined) {
+    const prior = must(generation(w, h.after))
+    w.s.holds = put(w.s.holds, prior.selection.slot, { ...prior, nextRelease: h.nextRelease })
+    if (next) w.s.holds = put(w.s.holds, next.selection.slot, { ...next, after: h.after })
+  } else if (next) releaseFrom(w, next)
   const waiting = !s.left && !s.failure && !s.blocked && s.target !== undefined
   const cause = givenUp(why)
   const failure = { phase: during[doing], cause }
@@ -4297,13 +4310,19 @@ const view = (w: Working, follow: number, rows: unknown): void => {
   deliver(w, place, follow, 'updated', undefined, (scope) => forStep(updated)(rows, scope))
 }
 
+/** The work that made an ask, for as long as somebody has a use for it and it runs still. */
+const askerOf = (w: Working, by: number): WorkEntry | undefined => {
+  const work = get(w.s.work, by)
+  return work?.flying && !work.landed && !work.unwanted ? work : undefined
+}
+
 /** An ask arrives. One made by work nests under the asks that work answers, and is refused past the limit on depth. */
 const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
   let chain: Chain | undefined
   if (input.by !== undefined) {
     // Work is named by a number: anything else names none, and the ask ends as one made by work that has ended
-    const by = typeof input.by === 'number' ? get(w.s.work, input.by) : undefined
-    if (by === undefined || !by.flying || by.landed || by.unwanted) return answer(w, input.from, workEnded(input.name))
+    const by = typeof input.by === 'number' ? askerOf(w, input.by) : undefined
+    if (by === undefined) return answer(w, input.from, workEnded(input.name))
     chain = by.chain
     const depth = chain === undefined ? 0 : chain.depth
     if (depth >= w.s.limits.asks) {

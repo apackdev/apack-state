@@ -165,7 +165,7 @@ const borrower = (name) => {
 for (const [name, kernel] of Object.entries({ core, reference })) {
   // holds: held.teardown-budget
   test(`${name}: a limit is a finite number of ms from 0, and one that is none is refused before anything stops`, async (t) => {
-    for (const none of [null, 500, '500', true]) {
+    for (const none of [null, 500, '500', true, []]) {
       assert.throws(() => make(kernel, t, { teardown: none }), /^TypeError: teardown is .*, and must be an object$/)
       const { h } = make(kernel, t)
       h.start('s', define({}), undefined, 'me')

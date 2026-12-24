@@ -1656,7 +1656,6 @@ for (const [name, kernel] of kernels) {
               await new Promise((resolve) => (dropped = () => signal.aborted && resolve()))
               ends.push(await ask({ peer: 'far' }, 'LATE', undefined))
             },
-            done: () => 'never',
           },
           CLOSED: {
             work: async (_input, { ask }) => {
@@ -1706,7 +1705,6 @@ for (const [name, kernel] of kernels) {
               )
               return new Promise(() => {})
             },
-            done: () => 'never',
           },
           QUICK: {
             work: (n, { signal }) => (signal.addEventListener('abort', () => fired.push(n)), n),
@@ -1752,6 +1750,92 @@ for (const [name, kernel] of kernels) {
     )
     said.push(await alone.ask('s', 'FAR').outcome)
     equal(said[0].value?.failure?.kind, 'unavailable', 'has no peer that answers: one that is asked is unavailable')
+  })
+
+  // holds: work.asks-a-peer
+  // holds: answer.done-while-active
+  test(`${name}: work told to end as its asker left keeps what it asked of a peer for as long as a done waits for it`, async (t) => {
+    const tick = () => new Promise((resolve) => setImmediate(resolve))
+    /** Asks a peer first, and once that has ended asks it more. */
+    const work = async (_input, { ask, signal }) => {
+      signal.addEventListener('abort', () => heard.push('told to end'))
+      const first = await ask({ peer: 'far' }, 'FIRST', undefined)
+      heard.push(first.ok ? first.value : first.failure.kind)
+      const more = await ask({ peer: 'far' }, 'MORE', undefined)
+      heard.push(more.ok ? more.value : more.failure.kind)
+      return 'worked'
+    }
+    let heard
+    const begin = async () => {
+      heard = []
+      const asked = new Map()
+      let commit = 0
+      const h = host({
+        kernel,
+        store: {
+          watermark: false,
+          step: (run) => (run((u) => u()), { kind: 'committed', commit: ++commit }),
+          committed: () => commit,
+          durable: () => commit,
+          watch: () => () => {},
+        },
+        clock: { now: () => 0, after: () => () => {} },
+        outside: {
+          ask: (_peer, name, _args, done) => {
+            asked.set(name, done)
+            return () => void heard.push(`${name} given up`)
+          },
+        },
+      })
+      t.after(() => h.close('test ended'))
+      h.start(
+        's',
+        define({
+          initial: 'on',
+          states: {
+            on: {
+              answers: {
+                KEPT: { work, done: (outcome) => void heard.push(`done: ${outcome.ok && outcome.value}`) },
+                PLAIN: { work },
+              },
+              on: { LEAVE: () => ({ at: 'off' }) },
+            },
+            off: {},
+          },
+        }),
+      )
+      const ask = async (what) => {
+        const asking = h.ask('s', what)
+        await tick()
+        equal([...asked.keys()], ['FIRST'])
+        asking.gone()
+        await tick()
+      }
+      return { h, asked, ask }
+    }
+
+    const kept = await begin()
+    await kept.ask('KEPT')
+    equal(heard, ['told to end'], 'its done waits for it still, so what it asked goes on')
+    kept.asked.get('FIRST')({ ok: true, value: 'one' })
+    await tick()
+    kept.asked.get('MORE')({ ok: true, value: 'two' })
+    await tick()
+    equal(heard, ['told to end', 'one', 'two', 'done: worked'], 'it hears the answer, can ask more, and its done runs')
+
+    const left = await begin()
+    await left.ask('KEPT')
+    left.h.send('s', { type: 'LEAVE' })
+    await tick()
+    equal(heard, ['told to end', 'FIRST given up', 'abandoned', 'abandoned'], 'until the state its done is in is left')
+
+    const plain = await begin()
+    await plain.ask('PLAIN')
+    equal(
+      heard,
+      ['FIRST given up', 'told to end', 'abandoned', 'abandoned'],
+      'with no done nobody waits for it, so what it asked is given up at once, and it asks nothing more',
+    )
   })
 
   // holds: work.asks-a-peer

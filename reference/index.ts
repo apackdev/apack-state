@@ -2274,6 +2274,8 @@ const launchAnswer = (
     ...(asked.from === undefined ? {} : { asked: asked.from }),
     ...borrowing(borrows),
   })
+  // The change made before this can have ended the work that asked
+  if (asked.by !== undefined && !askerOf(w, asked.by)) gone(w, (_from, by) => by === asked.by, workEnded)
 }
 
 const ownData = (value: Forwarded & Checked, key: string): Checked => {
@@ -2397,6 +2399,8 @@ const takeEvent = (w: Working, queued: Queued, item: Item & { kind: 'event' }): 
 }
 
 const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void => {
+  // The work that asked can have ended since: while this was kept, or by what the step handled before it
+  if (item.by !== undefined && !askerOf(w, item.by)) return answer(w, item.from, workEnded(item.name))
   const r = w.cfg.running[queued.ref]
   if (item.run !== undefined && (r === undefined || r.run !== item.run))
     return answer(
@@ -3836,19 +3840,28 @@ const gone = (
   theirs: (from: string, by: number | undefined) => boolean,
   told?: (name: string) => Outcome,
 ): void => {
+  let unwanted = endAsked(w, theirs, told)
+  // Link by link, as what was asked for an answer may have asked in turn, however long that goes on
+  while (unwanted.length > 0) unwanted = unwanted.flatMap((id) => endAsked(w, (_from, by) => by === id, workEnded))
+}
+
+/** Ends what some asker asked, and says which work nobody has a use for since. */
+const endAsked = (
+  w: Working,
+  theirs: (from: string, by: number | undefined) => boolean,
+  told: ((name: string) => Outcome) | undefined,
+): number[] => {
   const asked = (work: WorkEntry): boolean => work.from !== undefined && theirs(work.from, work.by)
   const unwanted: number[] = []
   for (const work of w.cfg.work) {
     if (!asked(work)) continue
-    if (work.flying) {
-      const r = current(w, work.ref)
-      const def = must(defsOn(r.def, r.path)[r.entered.indexOf(work.entry)])
-      if (work.forward !== undefined || (must(own(decl(def, 'answers'), work.name)) as TwoPhase).done === undefined) {
-        discard(w, work.id)
-        unwanted.push(work.id)
-      }
-      abort(w, work.id)
+    const r = current(w, work.ref)
+    const def = must(defsOn(r.def, r.path)[r.entered.indexOf(work.entry)])
+    if (work.forward !== undefined || (must(own(decl(def, 'answers'), work.name)) as TwoPhase).done === undefined) {
+      discard(w, work.id)
+      unwanted.push(work.id)
     }
+    abort(w, work.id)
     if (told !== undefined) answer(w, must(work.from), told(work.name))
   }
   if (w.cfg.work.some(asked)) {
@@ -3866,20 +3879,22 @@ const gone = (
     if (told !== undefined && one.item.kind === 'ask') answer(w, one.item.from, told(name))
   }
   if (w.cfg.kept.some(kept)) w.cfg = { ...w.cfg, kept: w.cfg.kept.filter((one) => !kept(one)) }
-  for (const id of unwanted) gone(w, (_from, by) => by === id, workEnded)
+  return unwanted
 }
 
 /** How an ask made by work ends when the work has: given up, since nobody is left to use its answer. */
 const workEnded = (name: string): Outcome => failure('abandoned', `the work that asked ${name} has ended`)
 
+/** The work that made an ask, for as long as somebody has a use for it and it runs still. */
+const askerOf = (w: Working, by: number): WorkEntry | undefined =>
+  w.cfg.work.find((work) => work.id === by && work.flying && !work.landed && !work.unwanted)
+
 /** An ask arrives. One made by work nests under the asks that work answers, and is refused past the limit on depth. */
 const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
   let chain: readonly string[] = []
   if (input.by !== undefined) {
-    const by = w.cfg.work.find((work) => work.id === input.by && work.flying && !work.landed && !work.unwanted)
-    if (by === undefined) {
-      return answer(w, input.from, workEnded(input.name))
-    }
+    const by = askerOf(w, input.by)
+    if (by === undefined) return answer(w, input.from, workEnded(input.name))
     chain = by.chain
     if (chain.length >= w.cfg.limits.asks) {
       const target = `${input.to} ${input.name}`

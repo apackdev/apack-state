@@ -16,6 +16,10 @@ to end a time to end by. [The design](../held-finished.md#bounding-teardown) say
 The kernel is told of no time. `abandoned` is an input as `settled` is, and a kernel ignores one for what was not told
 to end.
 
+What is given for either set of limits is refused where it is no object, or is a list. A key that names no limit is
+ignored, as it is in every other option of a system. The compiler refuses a misspelt one written in place, and a stop
+is not to fail for an object that has more in it.
+
 ## A change to what was merged
 
 A second `stop` of an address used to be over at once while the first still waited for its cleanup. It now waits for
@@ -200,14 +204,19 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `held.abandonment-visible` | Take two failures that are one text for one | The same |
 | `held.abandonment-visible` | Say only the first half of why a late acquire may have left something held | `what ends late settles nothing again…` |
 | `held.teardown-budget` | Keep the deadline of what no timer could be set for | `a deadline that no timer could be set for bounds nothing…` |
+| `step.function` | End what was asked for an answer by a call for each link | `a step that ends a very long chain of asks does not throw` |
+| `work.ask-ends-with-it` | Take an ask from the queue though the work that asked has ended | `an ask in the queue of a step as the work that asked ends…` |
+| `work.ask-ends-with-it` | Leave what an answer launched whose own change ended the work that asked | The same |
+| `work.asks-a-peer` | Give up what work asked of a peer as it is told to end, though a `done` waits for it | `work told to end as its asker left keeps what it asked of a peer…` |
+| `work.asks-a-peer` | Give it up only as the work is told to end, and not as it is dropped after that | The same |
 
 Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
 cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one, and
 so do 11 to how a borrow's callback is called and followed. 15 more were made to what a later review had changed, and
 each fails one. So do all 29 to what the review after that had changed. The next review made its own, found 11 that no
 test noticed, and each of those fails one now, as do 12 to what was changed for it, and 13 to what was changed for the
-one after. So do 18 to what was changed in the host for the last. Lines of the host and the kernels whose absence no
-test could tell were removed.
+one after. So do 18 to what was changed in the host for the last, and 16 to what was changed in the kernels and the host
+after it. Lines of the host and the kernels whose absence no test could tell were removed.
 
 ## Minimal failures
 
@@ -286,6 +295,14 @@ test could tell were removed.
 - Have a borrow and then a cleanup of such work fail with one error. It was said twice, and in the other order once.
 - Give up on an acquire that then fails unable to say whether it left something held. Its report left out why.
 - Fail 20,000 releases of one stop. Each more that it listed copied the list, so the stop took 3.6 s, and takes 1.3 s.
+- Have each of 3,000 asks be made by the work of the one before, and have the first asker leave. Core threw a
+  `RangeError` out of `step`, and the reference did at 6,000, as each link was ended by a call inside the last.
+- Keep an ask behind an event that leaves the state whose work asked, and let both be handled in one step. The ask was
+  taken after its asker had ended: its work was launched for nobody, and nothing told it to end.
+- Have the `prepare` of an answer, or a change beside its forward, leave the state whose work asked. The same followed.
+- Have work with a `done` ask another system, and have its asker leave. What it asked was given up, so its `done` heard
+  a failure. Asked of its own system it went on, as the design says that it does.
+- Give a system `teardown: []`, or a stop `[]`. Each meant the default, and nothing said so.
 
 ## What is not known
 

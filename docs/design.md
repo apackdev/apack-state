@@ -510,8 +510,12 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   whatever waits for it then, whenever that was asked for.
 - **What nobody has a use for has none for what it asked.** An answer whose asker has gone, with no `done` to run, ends
   what its work asked as it is told to end itself: each of those asks is `abandoned`, and the work that answers it is
-  told to end in the same step, link by link. A forward is such an answer. It can ask nothing after that. Work that has
-  a `done` keeps what it asked, which that `done` can need.
+  told to end in the same step, link by link, however many there are. A forward is such an answer. It can ask nothing
+  after that. Work that has a `done` keeps what it asked, which that `done` can need, and can ask more until its state
+  is left. The host does the same with what was asked of another system.
+- **An ask is looked at again as it is taken**, and once more after its `prepare` or its forward has made its change.
+  The work that asked can have ended while the ask was kept, by what the step handled before it, or by that very change.
+  Then nobody has a use for the answer: nothing is launched for it, or what was launched is told to end at once.
 - **What was given up on before a stop or a drain was asked for is owed by nobody**, so that one does not wait for it.
   A hold of a state that is there still is in doubt, and is listed by what leaves that state. Work, and a hold whose
   state was left before, are not, so a stop can give `[]` though one of those has not ended. The defect of when it was
@@ -2275,7 +2279,8 @@ Each was the owner's to decide, was needed to go on, and can be reversed:
 - **Work asks a peer as it tells one, `ask({ peer }, name, args)`**, and the first system joined is asked. It is
   what a window state asking a backend system needs, which is most of what apack's windows do. The kernel has no
   part in it: work is outside a step, so the host hands the ask to what is outside with the step that launched the
-  work, and gives it up when the work ends, is dropped or the system closes. A peer that is told never answers,
+  work, and gives it up when the work ends, is dropped or the system closes. Work whose asker has left is told to end
+  but not dropped while a `done` waits for it, so what it asked goes on. A peer that is told never answers,
   and with no system joined a peer is `unavailable`, as a name nothing runs under is.
 - **Work asks a state its own started by the `Started` it was handed**, as a handler tells one.
 - **Work and an acquire are given a real `AbortSignal`**, typed as one where the program is compiled against one.

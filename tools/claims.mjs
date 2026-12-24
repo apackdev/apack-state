@@ -487,7 +487,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.ask-ends-with-it',
-    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress.',
+    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started, and so does one whose own answer ends the work that made it. What was asked for an answer that nobody has a use for since ends with it, however long that goes on. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress.',
     from: `${RFC} §2.4`,
     needs: BEHAVIOUR,
   },
@@ -499,7 +499,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.asks-a-peer',
-    says: 'What work asks of a peer is asked of what is outside, with the step that launched the work, and of the first system this one is joined to. It ends once: with the first answer it is told, or, where none came, given up once when the work ends, is dropped or its system closes. A peer nothing asks is unavailable.',
+    says: 'What work asks of a peer is asked of what is outside, with the step that launched the work, and of the first system this one is joined to. It ends once: with the first answer it is told, or, where none came, given up once when the work ends, is dropped or its system closes. Work that is told to end while a `done` waits for it is not dropped. A peer nothing asks is unavailable.',
     from: 'apack: a window state asks a backend system',
     needs: HOSTED,
   },
@@ -563,7 +563,7 @@ export const CLAIMS = [
   },
   {
     id: 'answer.done-while-active',
-    says: 'Once `prepare` has committed, `done` runs exactly once for as long as the answering state is active, whether or not the asker is still there. An asker that leaves aborts the work’s signal and loses only the answer.',
+    says: 'Once `prepare` has committed, `done` runs exactly once for as long as the answering state is active, whether or not the asker is still there. An asker that leaves aborts the work’s signal and loses the answer. With a `done` to run, the work keeps what it asked, of a state or a peer, and may ask more; with none it is dropped, and what it asked ends with it.',
     from: `${RFC} §2.1`,
     needs: PROTOCOL,
   },

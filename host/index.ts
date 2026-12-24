@@ -2173,19 +2173,15 @@ export const host = outsideHandler((ports: Ports): Host => {
       case 'abort': {
         const retiring = holdings.get(output.id)
         if (retiring) retireHold(output.id, retiring, output.causes)
-        const borrower = live.get(output.id)
         const signal = signals.get(output.id) ?? landedWork.get(output.id)
         landedWork.delete(output.id)
         pendingAborts.delete(output.id)
-        // What was dropped is no longer live as its listeners run, so one that asks a peer asks nothing
-        live.delete(output.id)
         batches.delete(output.id)
         if (signal !== undefined) {
           if (retiring) retireSignal(output.id, signal, output.causes)
           else abort(signal)
         }
-        for (const loan of borrower?.active ?? []) loan.abort()
-        abandon(output.id, ended('the work that asked was dropped'))
+        for (const loan of jobs.get(output.id)?.borrower.active ?? []) loan.abort()
         if (progress.get(output.id)?.remaining === 0) waiting.push(() => resumeSettlement(output.id, 'abort'))
         break
       }
@@ -2410,6 +2406,12 @@ export const host = outsideHandler((ports: Ports): Host => {
           }
           const pending = leftStep?.unhandled
           const fallback = pending === undefined ? undefined : cleanups.get(pending)
+          // Work told to end as its asker left keeps what it asked while a `done` waits for it, and is told no second
+          // time once nobody does. What was dropped is not live as its listeners run, so one that asks a peer asks nothing
+          for (const id of leftStep?.discarded ?? []) {
+            live.delete(id)
+            abandon(id, ended('the work that asked was dropped'))
+          }
           for (const one of output.outputs) {
             watch.leaves?.(one, output.commit)
             if (fallback && one.kind === 'answer' && one.to === fallback.asker) {

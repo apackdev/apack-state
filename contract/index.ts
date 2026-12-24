@@ -1131,7 +1131,10 @@ export type Input = {
         readonly name: string
         readonly args: unknown
         readonly from: string
-        /** The work that asks, where work does. When that work ends or is dropped, the ask ends as `abandoned`. */
+        /**
+         * The work that asks, where work does. When that work ends or is dropped, as that of an answer with no `done` is
+         * once its asker has gone, the ask ends as `abandoned`.
+         */
         readonly by?: number
         /** As an event's. */
         readonly origin?: unknown
