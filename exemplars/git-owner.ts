@@ -3,17 +3,16 @@
 // the repository by the handle its feature has now, whichever repository the panel showed when a file was clicked.
 //
 // Here one state owns both as one session, held for the repository that is selected. Work that stages, checks or reads
-// borrows that session, and has the one selected as its input was or none. A selection is told from every other by its
-// number and its directory: the same directory selected again is another, and an owner that is started again, which
-// counts from the beginning, never takes a click on what it does not have open. The panel outlives its owner, and so
-// counts what it was shown itself: two selections can both be the first of their owner and of one directory. A click
-// says the selection its files were shown with and which showing that was. The panel holds both to its own, and sends
-// the selection with what it asks, through both states that pass its ask on.
+// borrows that session, and has the one selected as its input was or none. A selection is told from every other by the
+// run of its owner, its number and its directory: the same directory selected again is another, and so is what an owner
+// started again selects first. Whoever starts an owner says which run it is, as no other may, since two that count from
+// the beginning cannot tell. A click says the selection its files were shown with. The panel holds it to its own, and
+// sends it with what it asks, through both states that pass its ask on.
 //
 // Each of the two says or asks what is selected as it starts, so neither is left with what the other had before. An
 // owner is started again only once its stop has ended, and where nothing was reported that it could not close: another
 // run of a state waits for nothing that the one before it held.
-import type { Kernel } from '../contract/index.ts'
+import { given, type Kernel } from '../contract/index.ts'
 import { answered, defineNet, type Read } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
 import { host } from './host.ts'
@@ -21,11 +20,15 @@ import { host } from './host.ts'
 type Selection = { id: string; directory: string }
 /** Each changed file by its path, and whether it is staged. */
 type Files = Record<string, boolean>
+/** What a watcher saw change: these paths, git's index, or `null` where it may be anything. */
+type Changed = readonly string[] | 'index' | null
 
 /** What `@apackdev/git` gives, as far as this uses it. */
 export interface Repository {
-  /** Forgets what it read of these paths. */
-  noteChanged(paths: readonly string[]): void
+  /** Whether a watch of it that there should be could not be had, or has failed. */
+  readonly hasWatchFailed: boolean
+  /** Forgets what it read of this. */
+  noteChanged(changed: Changed): void
   /** It takes nothing to stop it with. */
   stageFiles(paths: readonly string[]): Promise<void>
   readStatus(): Promise<Files>
@@ -39,7 +42,7 @@ export interface Subscription {
 /** A watcher gives it more than this, which is handed on. */
 export type Subscribe = (directory: string, changed: (error: Error | null) => void) => Promise<Subscription>
 export interface GitWatcher {
-  setChangeCallback(callback: (paths: readonly string[]) => void): void
+  setChangeCallback(callback: (changed: Changed) => void): void
   startWatching(signal: { readonly aborted: boolean }): Promise<void>
   check(): Promise<void>
   /** It joins what it still has open. One an error had it close before is not among those, nor is how that ended. */
@@ -150,9 +153,8 @@ const accounted = (subscribe: Subscribe) => {
   }
 }
 
-type Gone = { readonly aborted: boolean }
 type Opening = {
-  readonly signal: Gone
+  readonly signal: { readonly aborted: boolean }
   readonly retiring: { addEventListener(type: 'abort', listener: () => void): void }
   readonly report: (event: { type: 'CHANGED'; selection: string }) => void
 }
@@ -162,9 +164,6 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
   const watches = accounted(git.subscribe)
   let watcher: GitWatcher | undefined
   let watching = true
-  let changes = 0
-  /** Each read under way, by what says whether anybody waits for it still. */
-  const reading = new Set<Gone>()
   let stopped: Promise<void> | undefined
 
   /** Begins and notes nothing more. Work may still borrow it, and what was begun is joined as it is closed. */
@@ -177,7 +176,7 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
     try {
       await watcher?.stopWatching()
     } catch (error) {
-      // How a watch ended is said as it is joined, and once
+      // What a watch ended with is said as it is joined, and once. What its watcher makes of that is said beside it
       if (!watches.failures.includes(error)) throw error
     }
   }
@@ -196,14 +195,12 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
   try {
     if (signal.aborted) throw new Error('another was selected')
     watcher = git.watcher(directory, repository, watches.subscribe)
-    watcher.setChangeCallback((paths) => {
+    watcher.setChangeCallback((changed) => {
       // It may say so still, while it stops and after
       if (!watching) return
       // Noted before anyone is told, so whoever reads next reads what changed
-      repository.noteChanged(paths)
-      changes++
-      // A read that somebody waits for reads again for it, once it has ended
-      if (![...reading].some((gone) => !gone.aborted)) report({ type: 'CHANGED', selection: id })
+      repository.noteChanged(changed)
+      report({ type: 'CHANGED', selection: id })
     })
     try {
       await watcher.startWatching(signal)
@@ -224,36 +221,14 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
 
   return {
     stage: (paths: readonly string[]): Promise<void> => repository.stageFiles(paths),
+    readStatus: (): Promise<Files> => repository.readStatus(),
     /**
-     * Reads until nothing has changed since it began, and shows what it read each time, as changes can come faster than
-     * a read ends. It is over with the read it is at once nobody waits for it.
-     */
-    readStatus: async (gone: Gone, shown: (files: Files) => void): Promise<Files> => {
-      reading.add(gone)
-      try {
-        for (;;) {
-          const before = changes
-          const last = () => before === changes || gone.aborted
-          try {
-            const files = await repository.readStatus()
-            if (last()) return files
-            shown(files)
-          } catch (error) {
-            if (last()) throw error
-          }
-        }
-      } finally {
-        reading.delete(gone)
-      }
-    },
-    /**
-     * Looks for what no event told of, and says whether anything watches once that is done: a watcher may start without
-     * a watch it could not have, and say so to nobody.
+     * Looks for what no event told of, and says whether all of it is watched once that is done: a watcher may start
+     * without a watch it could not have, and say so to nobody.
      */
     check: async (): Promise<boolean> => {
-      if (!watching) return false
-      await watcher?.check()
-      return watches.any()
+      if (watching) await watcher?.check()
+      return watching && watches.any() && !repository.hasWatchFailed
     },
     close,
   }
@@ -270,8 +245,8 @@ type GitEvents =
 type PanelEvents =
   | { type: 'SELECTED'; selection: string | null }
   | { type: 'STATUS'; selection: string; files: Files }
-  /** With what its files were shown as, `shown` and `selection`, which may not be the last by when it is handled. */
-  | { type: 'STAGE'; shown: number; selection: string; paths: string[] }
+  /** With the selection its files were shown with, which may not be the last by when it is handled. */
+  | { type: 'STAGE'; selection: string; paths: string[] }
 type Net = {
   here: {
     git: { events: GitEvents; asks: { STAGE: Stage; CHECK: { answer: boolean } } }
@@ -286,18 +261,23 @@ const net = defineNet<Net>()
 
 type OwnerShape = {
   /** The last selection and how many there were, with its directory until it is closed. */
-  data: { count: number; selection: string; directory: string | null; failure: string | null }
+  data: { run: string; count: number; selection: string; directory: string | null; failure: string | null }
+  /** Which run of its owner this is, as no other is. */
+  given: { run: string }
   holds: { session: RepositorySession | null }
   initial: 'closed'
   states: {
     closed: {}
-    open: { data: { read: number } }
+    open: { data: Reading; loads: { status: 'single' } }
   }
 }
+/** Whether it is being read, and once more after that, with what was staged since that read began. */
+type Reading = { reading: 'no' | 'once' | 'again'; staged: string[] }
+const begun: Reading = { reading: 'once', staged: [] }
 
-const selecting = (directory: string, { count }: { readonly count: number }) => ({
+const selecting = (directory: string, { run, count }: { readonly run: string; readonly count: number }) => ({
   count: count + 1,
-  selection: `${count + 1} of ${directory}`,
+  selection: `${run}.${count + 1} of ${directory}`,
   directory,
   failure: null,
 })
@@ -310,7 +290,7 @@ const opened = (session: RepositorySession | null): RepositorySession => {
 /** Owns the repository that is selected: the one place that opens, uses and closes it. */
 export const owner = (git: Git) =>
   net.define('git')<OwnerShape, { type: 'CHANGED'; selection: string }>()({
-    data: { count: 0, selection: '', directory: null, failure: null },
+    data: { run: given, count: 0, selection: '', directory: null, failure: null },
     initial: 'closed',
     // A panel may show what an owner before this one had open
     entered: ({ tell }) => void tell('panel', { type: 'SELECTED', selection: null }),
@@ -335,21 +315,26 @@ export const owner = (git: Git) =>
     states: {
       closed: {},
       open: {
-        data: { read: 0 },
+        data: begun,
         on: {
           // The state is kept, so what was asked of the last selection still ends as it would have
           SELECT: ({ directory }, { data, tell }) => {
             const selected = selecting(directory, data)
             tell('panel', { type: 'SELECTED', selection: selected.selection })
-            return { data: selected }
+            return { data: { ...selected, ...begun } }
           },
           SHOW: (_event, { data, tell, raise }) => {
             tell('panel', { type: 'SELECTED', selection: data.selection })
             raise({ type: 'READ', selection: data.selection })
           },
-          // Whatever is being read is read anew, since it may have been read before what this follows
-          READ: ({ selection }, { data }) =>
-            selection === data.selection ? { data: { read: data.read + 1 } } : undefined,
+          // One that is under way may have begun before what this follows. It is shown all the same, as this may come
+          // more often than a read ends, and is followed by another
+          READ: ({ selection }, { data, reload }) => {
+            if (selection !== data.selection) return undefined
+            if (data.reading !== 'no') return { data: { reading: 'again' } }
+            reload('status')
+            return { data: begun }
+          },
           CLOSE: (_event, { tell }) => {
             tell('panel', { type: 'SELECTED', selection: null })
             return { at: 'closed', data: { directory: null } }
@@ -359,20 +344,18 @@ export const owner = (git: Git) =>
           CHANGED: ({ selection }, { raise }) => raise({ type: 'READ', selection }),
         },
         loads: (load) => ({
-          // The number is part of what is asked for, so another selection is read anew and by its own session
-          status: load<{ selection: string; read: number }, Files, Files, 'selection' | 'read'>({
-            from: ['selection', 'read'],
-            args: ({ selection, read }) => ({ selection, read }),
-            work: (_input, { use, signal, progress }) =>
-              use('session', (session) => opened(session).readStatus(signal, progress)),
-            progress: (files, { data, tell }) => {
+          // Another selection is read anew, and by its own session
+          status: load({
+            from: ['selection'],
+            args: ({ selection }) => selection,
+            work: (_selection, { use }) => use('session', (session) => opened(session).readStatus()),
+            done: (outcome, { data, tell, reload }) => {
+              const next: Reading = data.reading === 'again' ? begun : { reading: 'no', staged: [] }
+              if (data.reading === 'again') reload('status')
+              if (!outcome.ok) return { data: { ...next, failure: outcome.failure.message } }
+              const files = { ...outcome.value, ...staged(data.staged) }
               tell('panel', { type: 'STATUS', selection: data.selection, files })
-              return { data: { failure: null } }
-            },
-            done: (outcome, { data, tell }) => {
-              if (!outcome.ok) return { data: { failure: outcome.failure.message } }
-              tell('panel', { type: 'STATUS', selection: data.selection, files: outcome.value })
-              return { data: { failure: null } }
+              return { data: { ...next, failure: null } }
             },
           }),
         }),
@@ -386,8 +369,13 @@ export const owner = (git: Git) =>
             done: (outcome, { input, data, refuse, raise }) => {
               // Read again however it went: a stage that failed may have staged some
               raise({ type: 'READ', selection: input.selection })
-              if (outcome.ok) return [...input.paths]
-              if (input.selection !== data.selection) return refuse('superseded', outcome.failure.message)
+              const last = input.selection === data.selection
+              if (outcome.ok)
+                return answered(
+                  [...input.paths],
+                  last ? { data: { staged: [...data.staged, ...input.paths] } } : undefined,
+                )
+              if (!last) return refuse('superseded', outcome.failure.message)
               // Kept, since a refusal that is thrown takes the read back with it
               return answered(refuse('failed', outcome.failure.message))
             },
@@ -417,8 +405,6 @@ export const code = net.define('code')()({
 
 type PanelShape = {
   data: {
-    /** How many selections it was told of. */
-    shown: number
     selection: string | null
     /** What was last read, and what was staged since. */
     files: Files
@@ -430,30 +416,29 @@ type PanelShape = {
      */
     error: string | null
   }
-  calls: { stage: { many: { shown: number; selection: string; paths: string[] } } }
+  calls: { stage: { many: { selection: string; paths: string[] } } }
 }
 
 export const panel = net.define('panel')<PanelShape>()({
-  data: { shown: 0, selection: null, files: {}, staging: [], error: null },
+  data: { selection: null, files: {}, staging: [], error: null },
   entered: ({ tell }) => void tell('git', { type: 'SHOW' }),
   on: {
-    SELECTED: ({ selection }, { data }) => ({
-      data: { shown: data.shown + 1, selection, files: {}, staging: [], error: null },
-    }),
+    // It may be told of one more than once: as that is selected, and because it asked as it started
+    SELECTED: ({ selection }, { data }) =>
+      selection === data.selection ? undefined : { data: { selection, files: {}, staging: [], error: null } },
     STATUS: ({ selection, files }, { data }) => (selection === data.selection ? { data: { files } } : undefined),
     // What was clicked is of what was on the screen: it is not of another selection, whose files may have the same
     // names, nor of the same directory selected again, by this owner or by one started since
-    STAGE: ({ shown, selection, paths }, { data, call }) => {
-      if (shown !== data.shown || selection !== data.selection) return undefined
-      call('stage', { shown, selection, paths })
+    STAGE: ({ selection, paths }, { data, call }) => {
+      if (selection !== data.selection) return undefined
+      call('stage', { selection, paths })
       return { data: { staging: [...data.staging, ...paths] } }
     },
   },
   calls: ({ many }) => ({
     stage: many('code', 'STAGE', {
-      args: ({ selection, paths }) => ({ selection, paths }),
       done: (outcome, { input, data, tell }) => {
-        if (input.shown !== data.shown) return undefined
+        if (input.selection !== data.selection) return undefined
         const staging = [...data.staging]
         for (const path of input.paths) staging.splice(staging.indexOf(path), 1)
         // One that failed may have staged some, and says nothing of any until they are read, which may fail too
@@ -466,7 +451,7 @@ export const panel = net.define('panel')<PanelShape>()({
   }),
 })
 const staged = (paths: readonly string[]): Files => Object.fromEntries(paths.map((path) => [path, true]))
-/** Each file as the panel shows it: what is being staged is marked before it is, and stays so until the last click ends. */
+/** Each file as the panel shows it: what is being staged is marked before it is, until the last click on it ends. */
 export const marked = ({ files, staging }: Read<Pick<PanelShape['data'], 'files' | 'staging'>>): Files => ({
   ...files,
   ...staged(staging),
@@ -476,7 +461,7 @@ export const marked = ({ files, staging }: Read<Pick<PanelShape['data'], 'files'
 const scripted = () => {
   const log: string[] = []
   const stages: (() => void)[] = []
-  let changed: ((paths: readonly string[]) => void) | undefined
+  let changed: ((of: Changed) => void) | undefined
   let opening: (() => void) | undefined
   let unwatching: Promise<void> | undefined
   const git: Git = {
@@ -496,7 +481,8 @@ const scripted = () => {
       then?.()
       const files: Files = { 'a.ts': false, 'b.ts': false }
       return {
-        noteChanged: (paths) => void log.push(`note ${paths.join()}`),
+        hasWatchFailed: false,
+        noteChanged: (changed) => void log.push(`note ${String(changed)}`),
         stageFiles: (paths) =>
           new Promise((resolve) => {
             log.push(`stage ${paths.join()} in ${directory}`)
@@ -522,7 +508,7 @@ const scripted = () => {
   return {
     git,
     log,
-    change: (paths: readonly string[]) => changed?.(paths),
+    change: (of: Changed) => changed?.(of),
     stages,
     /** Does this as the next repository is being opened. */
     asOpening: (then: () => void) => void (opening = then),
@@ -539,7 +525,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
   const { git, log, change, stages, asOpening, slowly } = scripted()
   const h = host(kernel)
   h.start('panel', panel)
-  h.start('git', owner(git))
+  h.start('git', owner(git), { run: '1' })
   h.start('commit', commit)
   h.start('code', code)
   const shown = () => {
@@ -547,10 +533,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
     return { selection, files: marked({ files, staging }), staging: staging.length, error }
   }
   /** What a click says of the screen it is made on. */
-  const screen = () => {
-    const { shown, selection } = h.read('panel')!.data as PanelShape['data']
-    return { shown, selection }
-  }
+  const screen = () => ({ selection: (h.read('panel')!.data as PanelShape['data']).selection })
   const taken = () => log.splice(0)
   /** Ends the write that git is at, once it is at one. */
   const staged = async () => {
@@ -563,7 +546,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
   equal(taken(), ['open /a', 'watch /a', 'read /a'], 'one session opens a repository and watches it')
   equal(
     shown(),
-    { selection: '1 of /a', files: { 'a.ts': false, 'b.ts': false }, staging: 0, error: null },
+    { selection: '1.1 of /a', files: { 'a.ts': false, 'b.ts': false }, staging: 0, error: null },
     'and the panel shows it',
   )
 
@@ -594,13 +577,13 @@ export const run = async (kernel: Kernel): Promise<void> => {
   await h.settled()
   equal(
     shown(),
-    { selection: '3 of /a', files: { 'a.ts': false, 'b.ts': true }, staging: 0, error: null },
+    { selection: '1.3 of /a', files: { 'a.ts': false, 'b.ts': true }, staging: 0, error: null },
     'which has only its own',
   )
   const handed = ['unwatch /a', 'close /a', 'open /a', 'watch /a']
   equal(taken().slice(0, 4), handed, 'opened once the one before was closed, with none opened between them')
 
-  const old = await h.ask('code', 'STAGE', { selection: '1 of /a', paths: ['a.ts'] })
+  const old = await h.ask('code', 'STAGE', { selection: '1.1 of /a', paths: ['a.ts'] })
   equal([old.ok, taken()], [false, []], 'an ask for a selection before is refused, though it was of this directory')
 
   h.send('git', { type: 'CLOSE' })
@@ -613,7 +596,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
   const end = slowly()
   h.send('git', { type: 'CLOSE' })
   equal(shown(), { selection: null, files: {}, staging: 0, error: null }, 'the panel is told that none is selected')
-  const none = [await h.ask('git', 'STAGE', { selection: '4 of /a', paths: ['b.ts'] }), await h.ask('git', 'CHECK')]
+  const none = [await h.ask('git', 'STAGE', { selection: '1.4 of /a', paths: ['b.ts'] }), await h.ask('git', 'CHECK')]
   equal(
     none.map((outcome) => outcome.ok || outcome.failure.kind),
     ['unavailable', 'unavailable'],

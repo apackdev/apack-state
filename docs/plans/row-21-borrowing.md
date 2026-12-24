@@ -177,13 +177,18 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   work may settle with is such a promise. A helper that is generic in what it gives is taken beside a `done` that says
   it.
 - Select a directory, start the Git owner again and select it again, then click what was on the screen from before. The
-  owner counts from the beginning, so both were its first selection, and the file was staged. A click says which showing
-  it was made on too.
+  owner counts from the beginning, so both were its first selection, and the file was staged. The panel then counted
+  what it had shown, which said nothing to the owner of a click already on its way, nor once both were started again.
+  Whoever starts an owner says which run it is now, and a selection says that too.
 - Start the panel again. It showed nothing until another repository was selected, and an owner that was started again
   left what the last one had on the screen. The panel asks as it starts, and the owner says that it has none.
-- Change files faster than a status is read. Each change began the read anew, so nothing was shown until they stopped.
-  What is read is shown, and read again for all that changed meanwhile.
-- Give `@apackdev/git` no watch. Its watcher starts all the same and logs that, so `CHECK` said that it was watched.
+- Change files, click or check faster than a status is read. Each began the read anew, so nothing was shown until they
+  stopped. The session then read in a loop of its own, which clicks and checks still began anew, and which said nothing
+  of a read that failed while files changed. The owner has one read under way now. What asks meanwhile is remembered,
+  and one more read follows it for all of that.
+- Give `@apackdev/git` no watch. Its watcher starts all the same and logs that, so `CHECK` said that it was watched. It
+  said so too where Git's own files were watched and the tree was not. What the repository says of its watches counts
+  now, beside whether any is open.
 - Ask for one hold 2,000 times at once. Every grant looked at all that still waited, which was 2,001,000 looks.
 - Select again while a hold's acquire fails, then leave. The host recorded the failure under the generation's number,
   though the kernel says it under the slot's, and kept that record for good. The same was left behind by a `failed`
