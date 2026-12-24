@@ -193,7 +193,7 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
   const close = (): Promise<void> => inTurn(stop, () => repository.close())
 
   try {
-    if (signal.aborted) throw new Error('it was let go before it was opened')
+    if (signal.aborted) throw new Error('it was let go before it was watched')
     watcher = git.watcher(directory, repository, watches.subscribe)
     watcher.setChangeCallback((changed) => {
       // It may say so still, while it stops and after
@@ -213,8 +213,9 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
     try {
       await close()
     } catch (error) {
-      const message = `${messageOf(cause)}, and it was not closed: ${messageOf(error)}`
-      throw Object.assign(new Error(message, { cause }), { code: 'HOLD_RELEASE_UNCONFIRMED' })
+      // What a hold failed with is said with its cause after it, so that is why this was not closed
+      const unclosed = new Error(`${messageOf(cause)}, and it was not closed`, { cause: error })
+      throw Object.assign(unclosed, { code: 'HOLD_RELEASE_UNCONFIRMED' })
     }
     throw cause
   }
@@ -224,7 +225,7 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
     readStatus: (): Promise<Files> => repository.readStatus(),
     /**
      * Looks for what no event told of, and says whether all of it is watched once that is done: a watcher may start
-     * without a watch it could not have, and say so to nobody.
+     * without a watch it could not have, and says so to its repository alone.
      */
     check: async (): Promise<boolean> => {
       if (watching) await watcher?.check()
@@ -271,13 +272,17 @@ type OwnerShape = {
     open: { data: Reading; loads: { status: 'single' } }
   }
 }
-/** Whether it is being read, and once more after that, with what was staged since that read began. */
+/**
+ * Whether it is being read, and once more after that, with what was staged since that read began. That is shown as
+ * staged as the read ends, and until another ends well.
+ */
 type Reading = { reading: 'no' | 'once' | 'again'; staged: string[] }
 const begun: Reading = { reading: 'once', staged: [] }
 
 const selecting = (directory: string, { run, count }: { readonly run: string; readonly count: number }) => ({
   count: count + 1,
-  selection: `${run}.${count + 1} of ${directory}`,
+  // Told apart whatever a run and a directory are called, as no text put between the three would do
+  selection: JSON.stringify([run, count + 1, directory]),
   directory,
   failure: null,
 })
@@ -328,7 +333,8 @@ export const owner = (git: Git) =>
             raise({ type: 'READ', selection: data.selection })
           },
           // One that is under way may have begun before what this follows. It is shown all the same, as this may come
-          // more often than a read ends, and is followed by another
+          // more often than a read ends, and is followed by another. So a read has to end: what reads a repository
+          // does one thing after another, and one that never does would hold up the next in there too
           READ: ({ selection }, { data, reload }) => {
             if (selection !== data.selection) return undefined
             if (data.reading !== 'no') return { data: { reading: 'again' } }
@@ -546,7 +552,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
   equal(taken(), ['open /a', 'watch /a', 'read /a'], 'one session opens a repository and watches it')
   equal(
     shown(),
-    { selection: '1.1 of /a', files: { 'a.ts': false, 'b.ts': false }, staging: 0, error: null },
+    { selection: '["1",1,"/a"]', files: { 'a.ts': false, 'b.ts': false }, staging: 0, error: null },
     'and the panel shows it',
   )
 
@@ -577,13 +583,13 @@ export const run = async (kernel: Kernel): Promise<void> => {
   await h.settled()
   equal(
     shown(),
-    { selection: '1.3 of /a', files: { 'a.ts': false, 'b.ts': true }, staging: 0, error: null },
+    { selection: '["1",3,"/a"]', files: { 'a.ts': false, 'b.ts': true }, staging: 0, error: null },
     'which has only its own',
   )
   const handed = ['unwatch /a', 'close /a', 'open /a', 'watch /a']
   equal(taken().slice(0, 4), handed, 'opened once the one before was closed, with none opened between them')
 
-  const old = await h.ask('code', 'STAGE', { selection: '1.1 of /a', paths: ['a.ts'] })
+  const old = await h.ask('code', 'STAGE', { selection: '["1",1,"/a"]', paths: ['a.ts'] })
   equal([old.ok, taken()], [false, []], 'an ask for a selection before is refused, though it was of this directory')
 
   h.send('git', { type: 'CLOSE' })
@@ -596,7 +602,10 @@ export const run = async (kernel: Kernel): Promise<void> => {
   const end = slowly()
   h.send('git', { type: 'CLOSE' })
   equal(shown(), { selection: null, files: {}, staging: 0, error: null }, 'the panel is told that none is selected')
-  const none = [await h.ask('git', 'STAGE', { selection: '1.4 of /a', paths: ['b.ts'] }), await h.ask('git', 'CHECK')]
+  const none = [
+    await h.ask('git', 'STAGE', { selection: '["1",4,"/a"]', paths: ['b.ts'] }),
+    await h.ask('git', 'CHECK'),
+  ]
   equal(
     none.map((outcome) => outcome.ok || outcome.failure.kind),
     ['unavailable', 'unavailable'],
