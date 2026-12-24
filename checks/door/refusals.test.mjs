@@ -17,6 +17,8 @@ declare const user: (id: string) => Promise<User>
 declare const userNow: () => Promise<User>
 declare const get: <T>(path: string) => Promise<T>
 declare const copyOf: <T extends object>(input: T) => Promise<Readonly<T>>
+declare const download: () => Promise<number> & { cancel(): void }
+declare const mayDownload: () => { cancel(): void } | (Promise<number> & { cancel(): void })
 declare const job: () => Promise<Promise<number> & { cancel(): void }>
 declare const users: (outcome: Outcome<User>) => void
 declare const count: (outcome: Outcome<number>) => void
@@ -43,6 +45,8 @@ const ANSWER = (options) => `asked({ data, answers: (answer) => ({ GET: answer($
 
 const USER_NO_NUMBER = `Type 'User' is not assignable to type 'number'.`
 const NUMBER_NO_TEXT = `Type 'number' is not assignable to type 'string'.`
+const HANDED = 'a done is handed what a promise settles with, and never a promise'
+const NO_PROMISE = (work) => `Type '${work}' is not assignable to type 'Refused<"${HANDED}">'.`
 
 /** Each mistake as somebody would write it, and what the last line of what is said of it has to be. */
 const mistakes = [
@@ -73,9 +77,19 @@ const mistakes = [
     NUMBER_NO_TEXT,
   ],
   [
+    'a load of a promise that can be cancelled, of a number that cannot',
+    LOAD('{ work: download, done: cancel }'),
+    `Type 'number' is not assignable to type '{ cancel(): void; }'.`,
+  ],
+  [
+    'a load of either what can be cancelled or such a promise',
+    LOAD('{ work: mayDownload, done: cancel }'),
+    NO_PROMISE('() => { cancel(): void; } | (Promise<number> & { cancel(): void; })'),
+  ],
+  [
     'a load that settles with a promise',
     LOAD('{ work: job, done: cancel }'),
-    `Type '() => Promise<Promise<number> & { cancel(): void; }>' is not assignable to type 'Refused<"a done is handed what a promise settles with, and never a promise">'.`,
+    NO_PROMISE('() => Promise<Promise<number> & { cancel(): void; }>'),
   ],
   ['a call whose done takes something else', CALL('{ work: userNow, done: count }'), USER_NO_NUMBER],
   [
