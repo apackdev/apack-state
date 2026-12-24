@@ -1243,6 +1243,7 @@ declare const stopped: <S extends { signal: { aborted: boolean } }>(
   input: unknown,
   scope: S,
 ) => Promise<S['signal']['aborted']>
+declare const makeOne: <T extends object>() => Promise<T>
 // holds: work.result-is-awaited
 export const saidInFull = reading({
   data: { n: 0, ids: [] },
@@ -1259,12 +1260,14 @@ export const saidInFull = reading({
     count: load({ work: async () => 1, done: toldObject }),
     // @ts-expect-error nor is what its scope says it gives
     stoppedObject: load({ work: stopped, done: something }),
-    // @ts-expect-error nor a copy with a number for a name, of which neither says anything where both are generic
+    // @ts-expect-error nor what is generic, by a `done` that is too: nothing says what a copy is of, here a number
     unnamed: load({ args: () => ({ name: 1 }), work: copyOf, done: nameOf }),
+    // @ts-expect-error nor what is made of nothing
+    unmade: load({ work: makeOne, done: nameOf }),
   }),
   calls: ({ single, each, many }) => ({
     one: single({ work: stopped, done: (outcome: Outcome<boolean>) => void outcome }),
-    // @ts-expect-error with `args` too
+    // @ts-expect-error nor what is generic, by a `done` that is too, in a call
     keyed: each({ args: () => ({ name: 1 }), work: copyOf, done: nameOf }),
     // @ts-expect-error nor what its scope says it gives
     many: many({ work: stopped, done: something }),
@@ -1289,7 +1292,13 @@ declare const mayMake: { args?: () => { name: string }; work: typeof nameIn; don
 declare const makes: { args: () => { name: string }; work: typeof nameIn; done: typeof idOf }
 type Counted = {
   data: { n: number }
-  calls: { text: { single: { name: string } }; count: { each: { name: number } }; none: 'single'; many: 'many' }
+  calls: {
+    text: { single: { name: string } }
+    count: { each: { name: number } }
+    counted: { many: { name: number } }
+    none: 'single'
+    many: 'many'
+  }
 }
 const handing = state<Counted>()
 // holds: work.result-is-awaited
@@ -1305,6 +1314,8 @@ export const handed = handing({
     text: single({ work: copyOf, done: named }),
     // @ts-expect-error a copy of what it is called with has a number for a name
     count: each({ work: copyOf, done: named }),
+    // @ts-expect-error and nothing says what it is of, where the `done` is generic too
+    counted: many({ work: copyOf, done: nameOf }),
     // @ts-expect-error what may have no `args` may hand it nothing here too
     none: single(mayMake),
     many: many(makes),
@@ -1336,6 +1347,38 @@ export const handedNothingWrong = state<{
     key: each(orNoArgs),
   }),
 })
+
+// A call that is called with nothing takes work that may be handed something, and is not read as called with that
+declare const getMaybe: <T>(path?: string) => Promise<T>
+// holds: work.result-is-awaited
+export const handedMaybe = state<{ data: { n: number }; calls: { none: 'single'; every: 'many' } }>()({
+  data: { n: 0 },
+  loads: (load) => ({ it: load({ work: getMaybe, done: idOf }) }),
+  calls: ({ single, many }) => ({
+    none: single({ work: getMaybe, done: idOf }),
+    every: many({ args: undefined, work: getMaybe, done: idOf }),
+  }),
+})
+
+// A helper may be generic in what makes what its work is handed
+// holds: work.result-is-awaited
+export const handedBy = <Path extends () => string, Count extends () => number>(path: Path, count: Count) => [
+  state<{ data: { n: number }; calls: { one: 'single'; key: 'each' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({ it: load({ args: path, work: getFrom, done: idOf }) }),
+    calls: ({ single, each }) => ({
+      one: single({ args: path, work: getFrom, done: idOf }),
+      key: each({ args: path, work: getFrom, done: idOf }),
+    }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a number is no path
+    loads: (load) => ({ it: load({ args: count, work: getFrom, done: idOf }) }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ args: count, work: getFrom, done: idOf }) }),
+  }),
+]
 
 // What work gives may be by which of two it is handed, and is what it gives for each where it may be handed either
 type Ask = { kind: 'one'; id: string } | { kind: 'none' }

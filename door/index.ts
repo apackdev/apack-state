@@ -607,16 +607,22 @@ export type Draft<T> = T extends Plain | ((...given: never[]) => unknown)
 export type Edit<R, H extends string> = (this: void, draft: Draft<DataAt<R, H>>) => undefined
 
 /**
+ * Some of the fields of a state. A state with none has none to name: where any may be left out, a change that names
+ * another would pass for one that names nothing.
+ */
+type Changes<Data> = [keyof Data] extends [never] ? { readonly [Field in string]: never } : Partial<Givable<Data>>
+
+/**
  * The change a handler of the state at `H` may return: the fields to set, or an edit of them. A field may be given
  * what was read from data as it is, since a change is a new value and not a write into the old one. A move into a
  * state whose fields must be given gives them as fields; one into a state that needs none may edit the fields the
  * handler reads before it moves, and what it edits of a state the move leaves is gone with that state.
  */
 export type Next<R, H extends string> =
-  | { readonly at?: undefined; readonly data: Partial<Givable<DataAt<R, H>>> | Edit<R, H> }
+  | { readonly at?: undefined; readonly data: Changes<DataAt<R, H>> | Edit<R, H> }
   | {
       [P in Paths<R>]: keyof Needed<R, P, H> extends never
-        ? { readonly at: P; readonly data?: Partial<Givable<DataAt<R, P>>> | Edit<R, H> }
+        ? { readonly at: P; readonly data?: Changes<DataAt<R, P>> | Edit<R, H> }
         : { readonly at: P; readonly data: Givable<Needed<R, P, H>> & Partial<Givable<DataAt<R, P>>> }
     }[Paths<R>]
 
@@ -1064,14 +1070,15 @@ type Giving<In, Gives, P = never, N extends Net = never, B = None> = (
 /**
  * How work that gives this ended. A promise is followed, so what a `done` is handed is never one. The work may be
  * either of two functions, as `cached ? () => cached : user` is, of which the compiler finds what one gives, so what
- * each gives is read out of the work. Where one of the two passes for the other and both are written in place, the
- * compiler has made them that other before it asks anything, and what the one gives is not there to read.
+ * each gives is read out of the work. That is as far as the compiler knows it as either. Of two that it sees chosen
+ * between, as in `cached ? job : timer`, where one passes for the other it keeps that other alone, in place or as a
+ * `const` holds it. It does the same with what one function returns, and what the one gives is then not there to read.
  *
  * It is never `Outcome<Says>`, since everything is an `unknown`. That is there for the compiler to find what a `done`
  * says that it takes, which it does before it looks at work written in place with a parameter, and it holds the `done`
  * to nothing.
  */
-type Ended<Gives, W, Says> = [Says] extends [unknown] ? Outcome<NoInfer<Awaited<Gives | GivenBy<W>>>> : Outcome<Says>
+type Ended<Gives, W, Says> = [Says] extends [unknown] ? Outcome<Awaited<Gives | GivenBy<W>>> : Outcome<Says>
 type GivenBy<W> = W extends (...given: never) => infer Gives ? Gives : never
 /**
  * What a form lets work give: all that it does, whichever of two it is, and what its `done` says. What the `done` says
@@ -1095,23 +1102,27 @@ type AsWritten<W> = {
 }
 
 /**
- * Work generic in its result says nothing of what it gives, and `Ended` keeps the compiler from reading that out of a
- * `done` that does. So a form that takes the `done` at its word is tried after the one that takes both as they are:
- * `HeldTo` holds the work to it. Nor may a `done` say that it is handed what can be followed, which is `Said`.
+ * Work generic in its result says nothing of what it gives, and what a `done` says that it takes is not read as that.
+ * So a form that takes the `done` at its word is tried after the ones that take both as they are: `HeldTo` holds the
+ * work to it. Nor may a `done` say that it is handed what can be followed, which is `Said`.
  *
  * Only a load and a call have such a form. A run, a write and an answer take that work where it says what it gives, as
- * `work: get<User>`, or is called in work written in place with a parameter, as `work: (path) => get(path)`. The `done`
- * then says it, unless it has another parameter with no type of its own, as `(outcome: Outcome<User>, { data }) => …`,
- * or is a method on TypeScript 5.7, where the `T` also has to be able to be all that the `done` takes. For work written
- * in place with no parameter the `done` says it only where it is written in place before the work, or where the work is
- * `async`, and in an answer not at all. Otherwise the work says it itself, as `work: () => get<User>(path)`.
+ * `work: get<User>`. In every form it is also taken where it is called in work written in place, `(path) => get(path)`,
+ * beside `(outcome: Outcome<User>) => …` or a `done` declared elsewhere: the compiler reads those before it reads work
+ * that has a parameter with no type of its own, and they say what the call is of. On TypeScript 5.7 its `T` has to be
+ * able to be all that the `done` takes.
  *
- * Nor does a `done` that is generic say it to work that is. One of the two has to, as `work: copyOf<Named>` does. And
- * neither is known of a `T`. A helper generic in what its own `done` says has to say what its work gives, as
- * `work: get<T>`, or call it in place with a parameter. One generic in what its work gives,
- * `(work: () => T, done: (outcome: Outcome<T>) => void)`, is taken, since the compiler lets what a `T` settles with
- * pass for a `T` and for what that is limited to, and is wrong for work that gives a promise. It has to take an
- * `Outcome<Awaited<T>>`, and to hand on an `Awaited<T>`.
+ * What the compiler reads first is by how both are written, and is not the same in each version of it. A `done` that
+ * comes after `() => get(path)` is read after it, and so is one with another parameter that has no type of its own,
+ * `(outcome: Outcome<User>, { data }) => …`, beside `(path) => get(path)`. Work that is read first has to say what it
+ * gives: `() => get<User>(path)`.
+ *
+ * Two that are generic say nothing to each other. Of `work: copyOf` and a `done` that takes any `Outcome<T>` with a
+ * name, one has to say what it is of, as `work: copyOf<Named>` does. A helper generic in what its own `done` says has
+ * to say what its work gives, as `work: get<T>`, or call it, as `work: (path) => get(path)`. One generic in what its
+ * work gives, `(work: () => T, done: (outcome: Outcome<T>) => void)`, is taken, since the compiler lets what a `T`
+ * settles with pass for a `T` and for what that is limited to, and is wrong for work that gives a promise. It has to
+ * take an `Outcome<Awaited<T>>`, and to hand on an `Awaited<T>`.
  *
  * Nor does the compiler find every `T` there is. Work has to say its own where it promises a promise, as
  * `work: queued<User>`, or where what limits it leaves out what its `done` says, as JSON that may be text does an
@@ -1165,21 +1176,17 @@ type HeldTo<W, D, In, Out, Given> = {
 /**
  * Finds which fields a load or a call is written with, `args` among them or not, and has an `args` be there where it is
  * named. One that may be missing hands the work nothing, which is not what the rest of its type says it is handed. One
- * that is `undefined` and nothing else is no `args`, as where none is named.
+ * that is `undefined` and nothing else is taken by the form before, which has no `args`.
  */
-type Naming<Fields extends PropertyKey, A> = ([Fields] extends [PropertyKey]
+type Naming<Fields extends PropertyKey> = ([Fields] extends [PropertyKey]
   ? unknown
   : { readonly [K in Fields]: unknown }) &
-  ('args' extends Fields ? ([A] extends [undefined] ? unknown : { readonly args: {} }) : unknown)
+  ('args' extends Fields ? { readonly args: {} } : unknown)
 /**
  * What work is handed: what its `args` makes, or what it is without one. An `args` with a parameter is not looked at
  * until the rest has been, and until then what the work takes says it, where what it would be without one is wrong.
  */
-type Fed<Fields, A, In, Without = undefined> = 'args' extends Fields
-  ? [A] extends [undefined]
-    ? Unread<Without>
-    : In
-  : Unread<Without>
+type Fed<Fields, In, Without = undefined> = 'args' extends Fields ? In : Unread<Without>
 /**
  * What a `done` is written to take, or `Out` where it does not say, as one that takes no outcome does not. One that is
  * either of two is asked whole, since what it is handed has to be what both of them take.
@@ -2067,26 +2074,19 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
       } & Pace<Many> &
       AsWritten<W>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
-  // Work generic in what it gives, with `args` or without: what it is handed is read from them alone, and is nothing
-  // where there are none. Its `T` is left open until the work is asked, as a promise of any `T` has to be where a
-  // `done` takes `{}`. That is the last form, and the one a compiler explains, for work that is not generic too, so
-  // there what the work is handed is read from the work as well while its `args` says nothing yet. The one before it
-  // settles the `T` first. It takes nothing that the last does not, and is there for TypeScript 5.7 and 6, which with
-  // three forms or fewer explain every one, and say of a mistake in the work or the `done` that the `args` has no type
+  // Work generic in what it gives, with no `args`, or one that is `undefined`: it is handed nothing. Its `T` is left
+  // open until the work is asked, as a promise of any `T` has to be where a `done` takes `{}`
   <
-    In = undefined,
     Out = unknown,
     P = never,
     K extends keyof DataAt<R, H> & string = never,
     Many extends KeysField<DataAt<R, H>> | undefined = undefined,
     const From extends Nameable<DataAt<R, H>, K, Many> | undefined = Unwritten<K, Many>,
     Name extends string = string,
-    A = unknown,
     Done extends Next<R, H> | void = Next<R, H> | void,
     Reported extends Next<R, H> | void = Next<R, H> | void,
     W = unknown,
     D = unknown,
-    Fields extends PropertyKey = never,
   >(
     load: Asking<From, Many> &
       Load<
@@ -2096,19 +2096,20 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         I,
         From,
         Many,
-        In,
+        undefined,
         P,
         Name,
-        A,
+        undefined,
         Done,
         Reported,
-        Work<Unread<In>, Unread<Out>, P, NetOf<R>, Lent<R, H>>,
+        Unsettled | Work<undefined, Unread<Out>, P, NetOf<R>, Lent<R, H>>,
         Outcome<Out>
       > &
-      Pace<Many> &
-      Naming<Fields, A> &
-      HeldTo<W, D, In, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
+      Pace<Many> & { readonly args?: undefined } & HeldTo<W, D, undefined, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
+  // And with `args` or without. What it is handed is read from them alone, and is nothing where there are none. This is
+  // the last form and so the one a compiler explains, for work that is not generic too, so what the work is handed is
+  // read from the work as well while its `args` says nothing yet
   <
     In = undefined,
     Out = unknown,
@@ -2138,12 +2139,12 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         A,
         Done,
         Reported,
-        Unsettled | Work<Fed<Fields, A, In>, Unread<Out>, P, NetOf<R>, Lent<R, H>>,
+        Unsettled | Work<Fed<Fields, In>, Unread<Out>, P, NetOf<R>, Lent<R, H>>,
         Outcome<Out>
       > &
       Pace<Many> &
-      Naming<Fields, A> &
-      HeldTo<W, D, Fed<Fields, A, In>, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
+      Naming<Fields> &
+      HeldTo<W, D, Fed<Fields, In>, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
 }
 
@@ -2392,27 +2393,27 @@ type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Ki
       readonly args?: undefined
     } & AsWritten<W>,
   ): Called<Kind, In>
-  // Work generic in what it gives, with `args` or without, as a load's is
-  <
-    In = Nothing,
-    Args = CallHanded<In>,
-    A = unknown,
-    Out = unknown,
-    P = never,
-    W = unknown,
-    D = unknown,
-    Fields extends PropertyKey = never,
-  >(
-    call: OwnCall<R, H, E, I, Kind, In, P, Work<Unread<Args>, Unread<Out>, P, NetOf<R>, Lent<R, H>>, Outcome<Out>> & {
-      readonly args?: (A & CallArgs<R, H, Kind, In, Args>) | undefined
-    } & Naming<Fields, A> &
-      HeldTo<W, D, Args, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
+  // Work generic in what it gives, with no `args`, or one that is `undefined`: it is handed what the call is called
+  // with, which is hidden here, or it would be read from the work
+  <In = Nothing, Out = unknown, P = never, W = unknown, D = unknown>(
+    call: OwnCall<
+      R,
+      H,
+      E,
+      I,
+      Kind,
+      In,
+      P,
+      Unsettled | Work<Unread<CallHanded<In>>, Unread<Out>, P, NetOf<R>, Lent<R, H>>,
+      Outcome<Out>
+    > & {
+      readonly args?: undefined
+    } & HeldTo<W, D, CallHanded<In>, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
   ): Called<Kind, In>
-  // And with its `T` left open until it is asked. Of these the last is the one a compiler explains
+  // And with `args` or without, as a load's is. Of these the last is the one a compiler explains
   <
     In = Nothing,
     Args = CallHanded<In>,
-    A = unknown,
     Out = unknown,
     P = never,
     W = unknown,
@@ -2427,12 +2428,12 @@ type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Ki
       Kind,
       In,
       P,
-      Unsettled | Work<Fed<Fields, A, Args, CallHanded<In>>, Unread<Out>, P, NetOf<R>, Lent<R, H>>,
+      Unsettled | Work<Fed<Fields, Args, CallHanded<In>>, Unread<Out>, P, NetOf<R>, Lent<R, H>>,
       Outcome<Out>
     > & {
-      readonly args?: (A & CallArgs<R, H, Kind, In, Args>) | undefined
-    } & Naming<Fields, A> &
-      HeldTo<W, D, Fed<Fields, A, Args, CallHanded<In>>, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
+      readonly args?: CallArgs<R, H, Kind, In, Args>
+    } & Naming<Fields> &
+      HeldTo<W, D, Fed<Fields, Args, CallHanded<In>>, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
   ): Called<Kind, In>
   // An ask of whom a function of what the call is made from gives, held to every target it may give
   <T, Q extends AskedOfAll<NetOf<R>, Targets<T>>, In = Nothing>(
@@ -2555,9 +2556,16 @@ type AnyArmOptions = Omit<ArmOptions<never, unknown>, 'expired'> & {
   readonly expired?: ((...given: never[]) => unknown) | undefined
 }
 
+/**
+ * The compiler finds `O` in what it is given and then holds that only to a timer's options, which is what the condition
+ * is for: everything is an `unknown`. Held to `O` as well, a step would have two types, and beside another type the
+ * compiler takes a change that names nothing its state has.
+ */
 interface ArmBuilder<Kind extends string, Sc, Nx> {
   (): ArmBuilt<Kind, 'at arm'>
-  <O extends AnyArmOptions | undefined>(options: O & Options<O, Sc, Nx> & Extra<O>): ArmBuilt<Kind, Waits<O>>
+  <O extends AnyArmOptions | undefined>(
+    options: Options<O, Sc, Nx> & ([O] extends [unknown] ? Extra<O> : O),
+  ): ArmBuilt<Kind, Waits<O>>
 }
 
 interface ArmBuilders<R, H extends string, E extends AnyEvent, I extends AnyEvent> {

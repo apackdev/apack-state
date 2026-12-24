@@ -108,9 +108,9 @@ the type tests of that commit and then with [those it adds](../../type-tests/wor
 
 | TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
 |---|---:|---:|---:|
-| 5.7.3 | 3,286,673 | 3,813,557 | 4,699,692 |
-| 6.0.3 | 2,238,100 | 2,464,154 | 2,952,803 |
-| 7.0.2 | 2,467,194 | 2,709,580 | 3,202,294 |
+| 5.7.3 | 3,286,673 | 3,729,166 | 4,601,239 |
+| 6.0.3 | 2,238,100 | 2,427,442 | 2,911,115 |
+| 7.0.2 | 2,467,194 | 2,672,126 | 3,162,884 |
 
 ## What would break these guarantees
 
@@ -182,12 +182,16 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   `null`. It is asked with what it will be handed now, so a copy of `{ name: 1 }` is no `{ name?: string }` either.
 - Give a load work that may be either of two functions, one that gives something to `cancel` and one that gives a
   promise that can be cancelled. The compiler takes what one of the two gives for both, so `cancel` was called on a
-  number. What each gives is read out of the work now, where the work is declared as either. Two that are chosen between
-  in place, as `work: flag ? job : timer`, are still taken: one passes for the other, so the compiler has made them that
-  one before it asks the door anything.
+  number. What each gives is read out of the work now, as far as the compiler knows it as either. Where it sees the two
+  chosen between, as `flag ? job : timer`, it keeps only the one that the other passes for, in place or in a `const`,
+  and so it does with a function that returns either, as `() => (flag ? job() : timer())`. Those are still taken.
 - Say that a `done` may be handed no outcome, `(outcome?: Outcome<Profile>)`, beside work that gives a part of a profile
   or a promise of a number. What it takes was read only of one that is an `Outcome` as it stands, so the work was held
   to nothing and the `done` was handed `1`.
+- Misspell the field that a timer's `expired` changes, or change any in a state that has none. A `done` that did so did
+  not compile. These two did, and the kernel refused the step as it ran. Neither compiles now. A step that gives a
+  right change or a misspelt one, `() => (late ? { data: { n: 1 } } : { data: { m: 1 } })`, still does, wherever it
+  stands, since the compiler makes the two one type.
 - Select a directory, start the Git owner again and select it again, then click what was on the screen from before. The
   owner counts from the beginning, so both were its first selection, and the file was staged. The panel then counted
   what it had shown, which said nothing to the owner of a click already on its way, nor once both were started again.

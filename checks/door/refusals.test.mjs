@@ -1,6 +1,9 @@
 // What a compiler says of a mistake in the work of a state ends with what does not fit: that a user is no number, and
 // not that a form nobody wrote was not met. Whether each is refused is what `type-tests/work.ts` holds.
 //
+// It is compiled as everything here is, and what may be missing is then not what may be `undefined`. A program may be
+// compiled without that, and what it may write then is held here as well.
+//
 //   node --test 'checks/**/*.test.mjs'
 import { deepStrictEqual as equal } from 'node:assert'
 import { execFile } from 'node:child_process'
@@ -170,7 +173,10 @@ const saidBy = async (compiler, config) => {
     ),
   )
   const said = {}
-  for (const each of out.trim().split(/\n(?=\S)/)) {
+  for (const each of out
+    .trim()
+    .split(/\n(?=\S)/)
+    .filter(Boolean)) {
     const lines = each.split('\n')
     const [, at] = /mistakes\.ts\((\d+),/.exec(lines[0]) ?? []
     const of = mistakes[at - FIRST]?.[0] ?? lines[0]
@@ -178,6 +184,19 @@ const saidBy = async (compiler, config) => {
   }
   return said
 }
+
+/** What a program compiled with `exactOptionalPropertyTypes` off may write, and with it on may not. */
+const LOOSE = `import { state, type Outcome } from '../../door/index.ts'
+type User = { id: string }
+declare const getNone: <T>() => Promise<T>
+declare const users: (outcome: Outcome<User>) => void
+const of = state<{ data: { at: string } }>()
+export const loaded = of({
+  data: { at: '' },
+  loads: (load) => ({ it: load({ args: undefined, work: getNone, done: users }) }),
+  run: (run) => run({ args: undefined, work: getNone<User>, done: users }),
+})
+`
 
 /** What one compiler has to say of each mistake, and of no other. */
 const lastOf = (compiler) =>
@@ -188,24 +207,48 @@ const lastOf = (compiler) =>
     }),
   )
 
-test('what a compiler says of a mistake ends with what does not fit', async (t) => {
-  mkdirSync(path.join(ROOT, 'dist'), { recursive: true })
-  using scratch = mkdtempDisposableSync(path.join(ROOT, 'dist', 'refusals-'))
+const COMPILERS = ['typescript-5.7', 'typescript-6', 'typescript']
+
+/** Writes a program and how it is compiled, which is as everything here is but for what is given. */
+const written = (folder, program, given = {}) => {
   const base = JSON.parse(readFileSync(path.join(ROOT, 'tsconfig.base.json'), 'utf8')).compilerOptions
   const { erasableSyntaxOnly: _unknownTo57, ...options } = base
-  const config = path.join(scratch.path, 'tsconfig.json')
+  const config = path.join(folder, 'tsconfig.json')
   writeFileSync(
     config,
     JSON.stringify({
-      compilerOptions: { ...options, composite: false, declaration: false, noEmit: true, rootDir: ROOT },
+      compilerOptions: { ...options, composite: false, declaration: false, noEmit: true, rootDir: ROOT, ...given },
       files: ['mistakes.ts'],
     }),
   )
-  writeFileSync(path.join(scratch.path, 'mistakes.ts'), DECLARED + mistakes.map(([, code]) => `${code}\n`).join(''))
+  writeFileSync(path.join(folder, 'mistakes.ts'), program)
+  return config
+}
+
+const scratchFor = (name) => {
+  mkdirSync(path.join(ROOT, 'dist'), { recursive: true })
+  return mkdtempDisposableSync(path.join(ROOT, 'dist', name))
+}
+
+test('what a compiler says of a mistake ends with what does not fit', async (t) => {
+  using scratch = scratchFor('refusals-')
+  const config = written(scratch.path, DECLARED + mistakes.map(([, code]) => `${code}\n`).join(''))
   await Promise.all(
-    ['typescript-5.7', 'typescript-6', 'typescript'].map((compiler) =>
+    COMPILERS.map((compiler) =>
       t.test(compiler, async () => {
         equal(await saidBy(compiler, config), lastOf(compiler))
+      }),
+    ),
+  )
+})
+
+test('args that are undefined are none, where what may be missing may be undefined', async (t) => {
+  using scratch = scratchFor('loose-')
+  const config = written(scratch.path, LOOSE, { exactOptionalPropertyTypes: false })
+  await Promise.all(
+    COMPILERS.map((compiler) =>
+      t.test(compiler, async () => {
+        equal(await saidBy(compiler, config), {})
       }),
     ),
   )
