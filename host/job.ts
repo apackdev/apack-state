@@ -92,10 +92,13 @@ export const jobOf = (
   signal: WorkScope['signal'],
   reach: Reach,
 ): Job => {
-  /** What a cleanup of its own failed with, once that was reported. Its outcome fails with it too, unless it did itself. */
-  let said: { readonly error: unknown } | undefined
+  /**
+   * What a cleanup of its own, or once it was given up on a borrow of its, was reported to fail with. Its outcome can
+   * fail with that too.
+   */
+  const said = new Set<unknown>()
   const heard = (error: unknown): void => {
-    said = { error }
+    said.add(error)
     // Work that is still there keeps it
     detachError(error)
   }
@@ -106,7 +109,7 @@ export const jobOf = (
 
   const cut = (what = ''): void => {
     far = reporting(
-      afterwards(ref, what, far.ended(), far.tell, (error) => said !== undefined && Object.is(said.error, error)),
+      afterwards(ref, what, far.ended(), far.tell, (error) => said.has(error)),
       heard,
     )
   }
@@ -140,7 +143,10 @@ export const jobOf = (
     landed,
     begun: () => begun,
     skip,
-    abandon: cut,
+    abandon: (what) => {
+      borrower.heard = heard
+      cut(what)
+    },
   }
 }
 
@@ -164,7 +170,7 @@ const afterwards = (
   landed: (packet) => {
     // A scheduler can say anything of it, and nothing is run to hear it
     const how = landingOf({ parent: packet })
-    // A cleanup's failure is its outcome too, and was reported as it was given up on or since
+    // What a cleanup or a borrow failed with can be its outcome too, and was reported as it was given up on or since
     if (how.ok || said(how.error)) return
     tell(`${what} was given up on, and failed later: ${safeReason(how.error)}`, how.error, ref)
   },

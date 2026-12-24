@@ -1179,11 +1179,11 @@ export type Input = {
     /** A release has ended. A host-diagnosed acknowledgement failure leaves handoff unconfirmed. */
     | { readonly kind: 'released'; readonly hold: number; readonly outcome: Settled; readonly unconfirmed?: true }
     /**
-     * The host no longer waits for something that was told to end and has not: work that was dropped, or the call under
-     * way for a hold that is being given back, or the update named that was superseded. It may be running still, so
-     * this is no evidence that it ended. Nothing more is owed for it, every stop and drain it was owed to lists it
-     * in what was given up, a defect says `why`, and nothing is acquired in place of the hold. What was not told to
-     * end is not given up on, and what comes back from it later is not taken.
+     * The host no longer waits for something that was told to end and has not: work that was dropped or that nobody has
+     * a use for, a hold that is being given back, whether or not a call is under way for it, or the update named that
+     * was superseded. It may be running still, so this is no evidence that it ended. Nothing more is owed for it, every
+     * stop and drain it was owed to lists it in what was given up, a defect says `why`, and nothing is acquired in
+     * place of the hold. What was not told to end is not given up on, and what comes back from it later is not taken.
      */
     | { readonly kind: 'abandoned'; readonly id: number; readonly operation?: number; readonly why: string }
   )
@@ -1532,10 +1532,15 @@ export interface Owed {
   readonly owner: string | undefined
   readonly what: string
   /**
-   * Whether it was told to end: work was dropped, or a hold or the update under way for it withdrawn. What was not
-   * cannot be `abandoned`. Nor can a hold that waits for another on its exit, until something is under way for it.
+   * Whether it was told to end: work was dropped, or nobody has a use for what it gives, or a hold or the update under
+   * way for it was withdrawn. What was not cannot be `abandoned`.
    */
   readonly ending: boolean
+  /**
+   * Whether it is a hold whose state was left, and for which no `release` has been given out yet: one before it on its
+   * exit is being updated still.
+   */
+  readonly queued: boolean
 }
 
 /** What a stop, of an address or of everything, or a drain is of. */

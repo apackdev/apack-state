@@ -478,8 +478,9 @@ A loop, and the only code that awaits:
 ### Teardown
 
 What a system told to end has a deadline to end by (`held.teardown-budget`, `held.abandonment-visible`). That is
-work that was dropped, an acquire that was aborted, an update that was superseded, a borrow that outlived its work,
-and a release with whatever it waits for. What a state wants still has none, however long it takes.
+work that was dropped, the work of an answer with no `done` once whoever asked has gone, an acquire that was aborted, an
+update that was superseded, a borrow that outlived its work, and a release with whatever it waits for. What a state
+wants still has none, however long it takes, and an answer that has a `done` is wanted for that.
 
 | Limit | Where | Counted from | Default |
 |---|---|---|---|
@@ -507,9 +508,13 @@ and a release with whatever it waits for. What a state wants still has none, how
   did.
 - **What is in use is never released**, even then. What its exit gives back after it goes on, in order. It is
   released once, when the last borrow or update that has it returns, and nothing waits for that.
+- **One that waits its turn on an exit is given up on by its own limit**, though its release was not asked for yet. The
+  kernel says which those are, as `queued`. Those before and after it go on in order without it.
 - **What comes late settles nothing.** A handle is given back once. A failure is one more defect, `… was given up on,
-  and failed later: …`. A borrow that fails late is told to its work where that has not ended, and what the work makes
-  of it is how the work ends. Where it has, the borrow is the defect.
+  and failed later: …`. So is that of an acquire which fails because it was told to end: the first report said that it
+  had not ended, and this one says that it has, with nothing held. A borrow that fails late is told to its work where
+  that is waited for, and what the work makes of it is how the work ends. Where the work has ended or was given up on,
+  the borrow is the defect, and work that then fails with the same error is not one more.
 - **What never settles is handed nothing that keeps the system**: neither the host, a configuration, the clock nor a
   handle is reached from it, from a signal it was given, or from an error the host gave as the reason for one or as an
   answer to `use` or `ask`. An error made while work runs is another matter, whether work made it or misused what it

@@ -147,6 +147,8 @@ interface WorkEntry {
   readonly aborted: boolean
   /** An answer's asker, until it leaves. */
   readonly from: string | undefined
+  /** Its asker has left and it has no `done`, so nobody has a use for what it gives and it was told to end. */
+  readonly unwanted?: true
   /** An answer's args, or what a call was called with. */
   readonly args: unknown
   /** What this piece of work was launched with. */
@@ -3064,9 +3066,15 @@ const releaseAfter = (w: Working, id: number): void => {
   }
 }
 
+/** Whether work was told to end: it was dropped, or nobody has a use for it. */
+const endingWork = ({ flying, unwanted }: WorkEntry): boolean => !flying || unwanted === true
+
 /** Whether a hold is being given back, or the update under way for it was superseded. */
 const ending = ({ left, retiring, phase }: HoldEntry): boolean =>
   left || retiring || (phase.kind === 'updating' && phase.superseded)
+
+/** Whether a hold was left and is not given back yet, as what comes before it on its exit is being updated still. */
+const queued = ({ left, phase }: HoldEntry): boolean => left && phase.kind === 'held'
 
 /**
  * The host gave up on what it was told to end. The debt goes, and with a hold every right to acquire another in its
@@ -3074,18 +3082,22 @@ const ending = ({ left, retiring, phase }: HoldEntry): boolean =>
  */
 const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'abandoned' }>): void => {
   const work = w.cfg.work.find((work) => work.id === id)
-  if (work && !work.flying) {
-    w.cfg = { ...w.cfg, work: w.cfg.work.filter((other) => other !== work) }
+  if (work && endingWork(work)) {
+    // One that nobody has a use for has what it asked until it ends
+    gone(w, (_from, by) => by === id, workEnded)
+    w.cfg = { ...w.cfg, work: w.cfg.work.filter((other) => other.id !== id) }
     giveUp(w, work, `${work.where}'s ${workOf(work)}, still running`)
     return holdDefect(w, work.ref, `${work.where}: gave up on its ${workOf(work)}${ofOwner(work.owner)}: ${why}`)
   }
   const hold = w.cfg.holds.find((item) => item.id === id)
   if (!hold) return
   const { phase, left, target, declared } = hold
-  if (phase.kind === 'empty' || phase.kind === 'held' || !ending(hold)) return
+  if (phase.kind === 'empty' || !ending(hold)) return
   if (operation !== (phase.kind === 'updating' ? phase.operation : undefined)) return
+  // One that waits for what comes before it on its exit was to be released next
+  const doing = phase.kind === 'held' ? 'releasing' : phase.kind
   giveUp(w, hold, unreturned(hold))
-  holdDefect(w, hold.ref, `${hold.where}: gave up on ${phase.kind} ${holdOf(hold)}${ofOwner(hold.owner)}: ${why}`)
+  holdDefect(w, hold.ref, `${hold.where}: gave up on ${doing} ${holdOf(hold)}${ofOwner(hold.owner)}: ${why}`)
   if (left) {
     removeHold(w, hold)
     // What follows it now waits for what it waited for, or for nothing
@@ -3095,7 +3107,7 @@ const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'a
     return
   }
   const cause = givenUp(why)
-  const during = ({ acquiring: 'acquire', updating: 'update', releasing: 'release' } as const)[phase.kind]
+  const during = ({ acquiring: 'acquire', updating: 'update', releasing: 'release' } as const)[doing]
   saveHold(w, {
     ...hold,
     phase: { kind: 'empty' },
@@ -3105,7 +3117,7 @@ const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'a
   })
   if (target && !hold.failure && declared.failed) {
     w.because = hold.retirement ?? (phase.kind === 'updating' ? phase.requested.because : [])
-    tellHold(w, hold, phase.kind, cause)
+    tellHold(w, hold, doing, cause)
   }
 }
 
@@ -3825,19 +3837,27 @@ const gone = (
   told?: (name: string) => Outcome,
 ): void => {
   const asked = (work: WorkEntry): boolean => work.from !== undefined && theirs(work.from, work.by)
+  const unwanted: number[] = []
   for (const work of w.cfg.work) {
     if (!asked(work)) continue
     if (work.flying) {
       const r = current(w, work.ref)
       const def = must(defsOn(r.def, r.path)[r.entered.indexOf(work.entry)])
-      if (work.forward !== undefined || (must(own(decl(def, 'answers'), work.name)) as TwoPhase).done === undefined)
+      if (work.forward !== undefined || (must(own(decl(def, 'answers'), work.name)) as TwoPhase).done === undefined) {
         discard(w, work.id)
+        unwanted.push(work.id)
+      }
       abort(w, work.id)
     }
     if (told !== undefined) answer(w, must(work.from), told(work.name))
   }
   if (w.cfg.work.some(asked)) {
-    w.cfg = { ...w.cfg, work: w.cfg.work.map((work) => (asked(work) ? { ...work, from: undefined } : work)) }
+    const left = (work: WorkEntry): WorkEntry => ({
+      ...work,
+      from: undefined,
+      ...(unwanted.includes(work.id) && { unwanted: true }),
+    })
+    w.cfg = { ...w.cfg, work: w.cfg.work.map((work) => (asked(work) ? left(work) : work)) }
   }
   const kept = (kept: Kept): boolean => kept.item.kind === 'ask' && theirs(kept.item.from, kept.item.by)
   if (!w.cfg.kept.some(kept)) return
@@ -4387,12 +4407,20 @@ const owed: Kernel['owed'] = (config, id) => {
       where: piece.where,
       owner: piece.owner,
       what: workOf(piece),
-      ending: !piece.flying,
+      ending: endingWork(piece),
+      queued: false,
     })
   const hold = holds.find((one) => one.id === id && one.phase.kind !== 'empty')
   return (
     hold &&
-    Object.freeze({ ref: hold.ref, where: hold.where, owner: hold.owner, what: holdOf(hold), ending: ending(hold) })
+    Object.freeze({
+      ref: hold.ref,
+      where: hold.where,
+      owner: hold.owner,
+      what: holdOf(hold),
+      ending: ending(hold),
+      queued: queued(hold),
+    })
   )
 }
 

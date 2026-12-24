@@ -215,3 +215,54 @@ test('work of a state deep under others is not counted anew under each of them, 
   const each = (costs[2] - costs[0]) / 39
   ok(each < 40, `each state on the way costs ${each} blocks`)
 })
+
+/** How many fields and entries a step made: all that the configuration after it reaches and the one before does not. */
+const madeBy = (before, after) => {
+  const known = new Set()
+  const reach = (from) => {
+    let made = 0
+    const todo = [from]
+    while (todo.length > 0) {
+      const value = todo.pop()
+      if (value === null || typeof value !== 'object' || known.has(value)) continue
+      known.add(value)
+      const inside = Reflect.ownKeys(value).map((key) => value[key])
+      made += inside.length
+      for (const one of inside) todo.push(one)
+    }
+    return made
+  }
+  reach(before)
+  return reach(after)
+}
+
+// The blocks above do not see how long a list is that one of them copies
+test('one more release that fails makes a stop keep as much anew however many failed before it, and each is listed', (t) => {
+  const costOf = (many) => {
+    let config = core.create()
+    const step = (input) => {
+      const stepped = core.step(config, { ...input, at: 0 })
+      const made = madeBy(config, stepped.config)
+      ;({ config } = stepped)
+      return { made, outputs: stepped.outputs }
+    }
+    const ids = step({ kind: 'start', ref: 's', state: holds(many + 2, quick) }).outputs.flatMap((output) =>
+      output.kind === 'acquire' ? [output.hold] : [],
+    )
+    for (const hold of ids) step({ kind: 'acquired', hold, outcome: { ok: true } })
+    step({ kind: 'stop', ref: 's', request: 1 })
+    const outcome = { ok: false, failure: { kind: 'failed', message: 'no' } }
+    const last = ids.pop()
+    let made
+    for (const hold of ids) ({ made } = step({ kind: 'released', hold, outcome }))
+    const { gaveUp } = step({ kind: 'released', hold: last, outcome }).outputs.find(({ kind }) => kind === 'stopped')
+    equal(
+      gaveUp,
+      [...ids, last].map((hold, at) => `s's hold h${at} (generation ${hold}), not confirmed given back`),
+    )
+    return made
+  }
+  const costs = [1, 100, 2000].map(costOf)
+  t.diagnostic(`1, 100 and 2000: ${costs.join(', ')} fields`)
+  ok(costs[2] - costs[0] < 1000, `after two thousand it makes ${costs[2] - costs[0]} more than after one`)
+})

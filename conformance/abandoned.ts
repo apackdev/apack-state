@@ -1,7 +1,15 @@
 // What a host gives up on. A kernel is told only that nobody waits any longer for something that was told to end. It
 // takes nothing back that ended, and says to whoever waited that this may not have.
-import { type Covers, define, type AnyEvent, type Hold, type Output } from '../contract/index.ts'
-import { bench, logOf, of, only, type Bench, type Case } from './bench.ts'
+import {
+  type AnswerScope,
+  type Covers,
+  define,
+  type AnyEvent,
+  type Hold,
+  type Input,
+  type Output,
+} from '../contract/index.ts'
+import { answersTo, bench, logOf, of, only, type Bench, type Case } from './bench.ts'
 import { equal, ok } from './expect.ts'
 
 const OK = { ok: true } as const
@@ -78,7 +86,7 @@ export const abandoned: readonly Case[] = [
       const save = works.get('answer SAVE') as number
       equal(
         kernel.owed(b.config, save),
-        { ref: 's', where: 's', owner: 'pack', what: `answer SAVE (work ${save})`, ending: true },
+        { ref: 's', where: 's', owner: 'pack', what: `answer SAVE (work ${save})`, ending: true, queued: false },
         'it is owed',
       )
       const first = giveUp(b, save)
@@ -130,7 +138,8 @@ export const abandoned: readonly Case[] = [
         unmoved(b, () => giveUp(b, hold, 99), `${phase}: nor is an update that is not the one under way`)
         if (phase === 'updating') unmoved(b, () => giveUp(b, hold), 'an update is given up on by its own number')
         const what = `hold a (generation ${hold})`
-        equal(kernel.owed(b.config, hold), { ref: 's', where: 's', owner: 'pack', what, ending: true }, 'it is owed')
+        const owed = { ref: 's', where: 's', owner: 'pack', what, ending: true, queued: false }
+        equal(kernel.owed(b.config, hold), owed, 'it is owed')
         const given = giveUp(b, hold, operation)
         equal(messages(given), [`s: gave up on ${phase} ${what} of owner pack: ${WHY}`], `${phase}: it is a defect`)
         equal(releases(given), [], `${phase}: nothing is asked to give it back`)
@@ -188,7 +197,6 @@ export const abandoned: readonly Case[] = [
       const [one, three] = [update('a'), update('c')]
       equal(releases(b.step({ kind: 'stop', request: 1 })), [], 'all wait for the first')
       equal(kernel.owed(b.config, at('b'))?.ending, true, 'the next was told to end as well')
-      unmoved(b, () => giveUp(b, at('b')), 'and has nothing under way to give up on until it is released')
       equal(releases(giveUp(b, at('a'), one)), [at('b')], 'the next goes, and what follows it waits for the third')
       equal(releases(giveUp(b, at('c'), three)), [at('d'), at('e')], 'which lets go of the rest')
       const [left, ...others] = [at('e'), at('d'), at('b')]
@@ -226,6 +234,33 @@ export const abandoned: readonly Case[] = [
       equal(releases(giveUp(four, w2, o3)), [], 'nor does the one behind it, which waits for the one ahead of it now')
       equal(releases(giveUp(four, w0, o1)), [w3], 'and the first lets go what was behind them all')
 
+      // One that waits its turn has no call under way, and can be given up on all the same
+      for (const gone of [['b'], ['d'], ['b', 'd', 'e'], ['e']] as const) {
+        const { b, at, update } = enter()
+        const [one, three] = [update('a'), update('c')]
+        const queued = () => names.filter((name) => kernel.owed(b.config, at(name))?.queued)
+        equal(queued(), [], 'none waits while its state is there')
+        b.step({ kind: 'stop', request: 1 })
+        equal(queued(), ['b', 'd', 'e'], 'those that are not being changed wait for what is before them')
+        for (const name of gone) {
+          unmoved(b, () => giveUp(b, at(name), 99), 'it has no update to give up on')
+          const given = giveUp(b, at(name))
+          const what = `hold ${name} (generation ${at(name)})`
+          equal([messages(given), releases(given)], [[`s: gave up on releasing ${what}: ${WHY}`], []], 'one defect')
+          equal(kernel.owed(b.config, at(name)), undefined, 'nothing is owed for it')
+        }
+        const rest = (some: readonly (typeof names)[number][]) =>
+          some.filter((name) => !(gone as readonly string[]).includes(name)).map(at)
+        const landed = (name: 'a' | 'c', operation: number) =>
+          releases(b.step({ kind: 'updated', hold: at(name), operation, outcome: OK }))
+        equal(landed('a', one), rest(['a', 'b']), 'the others go in order, without it')
+        equal(landed('c', three), rest(['c', 'd', 'e']), 'up to the last')
+        const given = rest(names).map((hold) => over(b.step({ kind: 'released', hold, outcome: OK })))
+        const list = gone.map((name) => `s's hold ${name} (generation ${at(name)}), not confirmed given back`)
+        equal(given.flat(), [[1, list]], 'and the stop ends with the last of them')
+        ok(kernel.idle(b.config), 'nothing is in flight')
+      }
+
       // The last of an exit has nothing behind it, whichever is given up on first
       for (const reversed of [false, true]) {
         const last = bench(kernel)
@@ -240,6 +275,97 @@ export const abandoned: readonly Case[] = [
         if (!reversed) equal(releases(giveUp(last, z, final)), [], 'it has nothing to let go')
         equal(over(last.step({ kind: 'released', hold: y, outcome: OK })).length, 1, 'and that is all of it')
       }
+    },
+  },
+
+  // holds: held.abandonment-visible
+  {
+    name: 'an answer nobody has a use for any more is given up on though its state is there, with all that it asked',
+    run: (kernel) => {
+      const done: unknown[] = []
+      const other = define({ answers: { PING: { work: nothing }, KEPT: () => 'kept' } })
+      const answers = {
+        PLAIN: { work: nothing },
+        DONE: { work: nothing, done: () => void done.push('done') },
+        FORWARD: (_args: unknown, { forward }: AnswerScope) => forward('other'),
+      }
+      const begin = () => {
+        const b = bench(kernel)
+        b.start('other', other)
+        b.step({ kind: 'start', ref: 's', state: define({ answers }), owner: 'pack' })
+        return b
+      }
+      const leave = (b: Bench, from: string) => {
+        const { config } = b
+        const input = { kind: 'asker-gone', from, at: 0 } as const
+        return [b.step({ kind: 'asker-gone', from }), kernel.step(config, input).discarded] as const
+      }
+      for (const name of ['PLAIN', 'FORWARD']) {
+        const b = begin()
+        const { work } = only(b.ask('s', name, 'me'), 'launch')
+        const asks = { kind: 'ask', to: 'other', name: 'PING', args: undefined, by: work } as const
+        const nested = only(b.step({ ...asks, from: 'nested' }), 'launch').work
+        equal(kernel.owed(b.config, work)?.ending, false, `${name}: it is wanted while whoever asked is there`)
+        unmoved(b, () => giveUp(b, work), `${name}: and is not given up on`)
+        const [left, discarded] = leave(b, 'me')
+        equal([of(left, 'abort').map(({ id }) => id), discarded], [[work], [work]], `${name}: then it is told to end`)
+        equal(kernel.owed(b.config, work)?.ending, true, `${name}: and is said to be ending`)
+        equal(kernel.owed(b.config, nested)?.ending, false, `${name}: what it asked is wanted for as long as it runs`)
+
+        const given = giveUp(b, work)
+        const what = `answer ${name} (work ${work})`
+        equal(messages(given), [`s: gave up on its ${what} of owner pack: ${WHY}`], `${name}: it is one defect`)
+        equal(kernel.owed(b.config, work), undefined, `${name}: nothing is owed for it`)
+        equal(
+          [answersTo(given, 'nested').map((outcome) => !outcome.ok && outcome.failure.kind), of(given, 'abort')],
+          [['abandoned'], [{ kind: 'abort', id: nested }]],
+          `${name}: what it asked is given up with it`,
+        )
+        equal(kernel.owed(b.config, nested)?.ending, true, `${name}: and is told to end too`)
+        unmoved(b, () => giveUp(b, work), `${name}: it is given up on once`)
+        unmoved(b, () => b.settle(work), `${name}: and what comes back from it is not taken`)
+        giveUp(b, nested)
+        ok(kernel.idle(b.config), `${name}: nothing is in flight`)
+        equal(
+          over(b.step({ kind: 'stop', ref: 's', request: 1 })),
+          [[1, []]],
+          `${name}: a later stop has nothing to say`,
+        )
+        equal(over(b.step({ kind: 'drain', owner: 'pack', request: 2 })), [[2, []]], `${name}: nor has a drain`)
+      }
+
+      // Asked by work that has ended, it is no more wanted than where whoever asked has left
+      const a = begin()
+      const asker = only(a.ask('s', 'DONE', 'me'), 'launch').work
+      const under = only(
+        a.step({ kind: 'ask', to: 's', name: 'PLAIN', from: 'work', args: undefined, by: asker }),
+        'launch',
+      ).work
+      a.settle(asker)
+      equal([kernel.owed(a.config, under)?.ending, done.splice(0)], [true, ['done']], 'it is told to end')
+      equal(messages(giveUp(a, under)).length, 1, 'and is given up on')
+
+      // One with a `done` has that to run, whoever is there to hear the answer
+      const b = begin()
+      const { work } = only(b.ask('s', 'DONE', 'me'), 'launch')
+      const [left, discarded] = leave(b, 'me')
+      equal([of(left, 'abort').length, discarded], [1, undefined], 'its signal is aborted, and its outcome is wanted')
+      equal(kernel.owed(b.config, work)?.ending, false, 'so it is not said to be ending')
+      unmoved(b, () => giveUp(b, work), 'nor given up on')
+      b.settle(work)
+      equal(done, ['done'], 'and its done runs')
+
+      // Dropped as its state is left, it is waited for as any other is
+      const c = begin()
+      const last = only(c.ask('s', 'PLAIN', 'me'), 'launch').work
+      leave(c, 'me')
+      equal(over(c.step({ kind: 'stop', ref: 's', request: 1 })), [], 'a stop waits for it')
+      equal(
+        over(giveUp(c, last)),
+        [[1, ["s's answer PLAIN", `s's answer PLAIN (work ${last}), still running`]]],
+        'until it is given up on',
+      )
+      ok(kernel.idle(c.config), 'and that is all of it')
     },
   },
 
@@ -427,17 +553,35 @@ export const abandoned: readonly Case[] = [
       equal(over(b.step({ kind: 'released', hold, outcome: { ok: false, failure } })), [[1, line(hold)]], 'it is one')
 
       // Before the stop, and still being given back as it is taken
-      const c = bench(kernel)
-      const early = only(c.start('s', state), 'acquire').hold
-      acquired(c, early)
-      const change = only(c.event('s', set('a', 2)), 'update').operation
+      for (const outcome of [OK, { ok: false, failure }] as const) {
+        const c = bench(kernel)
+        const early = only(c.start('s', state), 'acquire').hold
+        acquired(c, early)
+        const change = only(c.event('s', set('a', 2)), 'update').operation
+        const uncertain = { kind: 'updated', hold: early, operation: change, outcome: { ok: false, failure: unsure } }
+        equal(releases(c.step(uncertain as Input)), [early], 'it is given back')
+        c.step({ kind: 'stop', request: 1 })
+        equal(
+          over(c.step({ kind: 'released', hold: early, outcome })),
+          [[1, line(early)]],
+          'the doubt stays, and is one',
+        )
+      }
+
+      // What is listed keeps its place, though it is in doubt again once more was given up on
+      const e = bench(kernel)
+      const started = e.start('s', define({ ...state, run: { work: nothing } }))
+      const [kept, ran] = [only(started, 'acquire').hold, only(started, 'launch').work]
+      acquired(e, kept)
+      const changing = only(e.event('s', set('a', 2)), 'update').operation
+      e.step({ kind: 'stop', request: 1 })
+      e.step({ kind: 'updated', hold: kept, operation: changing, outcome: { ok: false, failure: unsure } })
+      equal(over(giveUp(e, ran)), [], 'the hold is waited for still')
       equal(
-        releases(c.step({ kind: 'updated', hold: early, operation: change, outcome: { ok: false, failure: unsure } })),
-        [early],
-        'it is given back',
+        over(e.step({ kind: 'released', hold: kept, outcome: { ok: false, failure } })),
+        [[1, [...line(kept), `s's run (work ${ran}), still running`]]],
+        'in the order each was first in doubt',
       )
-      c.step({ kind: 'stop', request: 1 })
-      equal(over(c.step({ kind: 'released', hold: early, outcome: OK })), [[1, line(early)]], 'the doubt stays')
 
       // One whose acquire nobody confirmed was given back, and that is all a later stop needs to know
       const d = bench(kernel)

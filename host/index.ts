@@ -1469,8 +1469,14 @@ export const host = outsideHandler((ports: Ports): Host => {
     const why = `it did not end within ${until!.ms} ms${
       count > 0 ? `, and has ${count} still borrowing it` : call ? '' : ', and waits for what is given back before it'
     }`
+    // One that waits for an update before it on its exit was not asked for, and nothing at rest waits for it
+    let waited = call || holding.owed ? 1 : 0
     forget(holding)
     delete holding.operation
+    // What gives it back from here on is made below. Whoever is told meanwhile can have what is before it end
+    delete holding.owed
+    // Its borrowers are named as it is given up on, and are not reported again
+    holding.unused?.()
     revokeReports(holding)
     if (call) {
       signals.delete(call.id)
@@ -1479,7 +1485,6 @@ export const host = outsideHandler((ports: Ports): Host => {
       call.abandon(late(holding, kind, named, tell))
     }
     retireHold(hold, holding, undefined)
-    let waited = 1
     // Told first, so that what they were told with is let go of too
     for (const loan of holding.users ?? []) {
       due.over(loan)
@@ -1515,8 +1520,8 @@ export const host = outsideHandler((ports: Ports): Host => {
         if (one.operation === call) due.again(one)
         if (!one.until || one.due) continue
       }
-      // With neither, a step still held by the gate is what gives it back
-      if (one.operation || one.owed) giveUpOnHold(one, one.operation)
+      // With none of these, a step still held by the gate is what gives it back
+      if (one.operation || one.owed || kernel.owed(config, one.hold)?.queued) giveUpOnHold(one, one.operation)
     }
     for (const one of now) {
       if (one.kind !== 'loan' || !one.until) continue
@@ -2111,12 +2116,13 @@ export const host = outsideHandler((ports: Ports): Host => {
           },
           (actual, confirmed, skipped) =>
             land(() => {
+              // While its call is there still. Taking a timer back can call in, and a close gives back what has none
+              if (!holding.leaving) due.over(holding)
               delete holding.operation
               signals.delete(id)
               if (kind === 'update') delete holding.update
               else if (actual.ok) holding.handle = { value: actual.value }
               else forget(holding)
-              if (!holding.leaving) due.over(holding)
               if (!actual.ok && uncertain(actual.failure))
                 rememberFailure(
                   id,

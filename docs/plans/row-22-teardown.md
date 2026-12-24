@@ -104,6 +104,8 @@ waits for and at nothing else:
 What growth there is comes from the depth of the kernel's maps. Giving back each of 100 holds takes 304 blocks, and each
 of 1,000 takes 343. A stop of everything with less time takes 25 for each hold of one state that is ending already, and
 122 to 133 for each of as many states. What one exit gives back has one timer, and what gives nothing back sets none.
+What a stop lists is kept by its name, so one more release that fails makes it keep as much anew after 2,000 of them
+as after one.
 
 Microseconds, as the median and the 10th and 90th percentiles of 30 batches. Each number is the median of five runs,
 each head in a process of its own and the heads in turn. Other programs kept the machine busy, so these are weaker than
@@ -175,11 +177,17 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `held.abandonment-visible` | Listen for a late end only once what waits for it was told to go | `an update that ends as it is told that its instance goes…` |
 | `held.abandonment-visible` | Say nothing of a borrow that failed once its work had landed | `a borrow that fails once it was given up on is said once…` |
 | `held.abandonment-visible` | Leave the state out of a report made after a close | `each report of what was given up on is of the state it was in…` |
+| `held.teardown-budget` | Give an answer nobody has a use for no deadline | `an answer whose asker has gone has a deadline where nothing is done with it…` |
+| `held.teardown-budget` | Wait for what is before a hold on its exit past its own limit | `what waits behind an update on its exit is given up on by its own limit…` |
+| `held.abandonment-visible` | Say a late failure also where its work is told of it | `a borrow that fails once it was given up on is said once…` |
+| `held.abandonment-visible` | Move what a stop lists as it is in doubt again | `a release that failed or could not be confirmed is listed once…` |
+| `held.abandonment-visible` | Copy what a stop lists for each more it lists | `one more release that fails makes a stop keep as much anew…` |
 
 Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
 cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one, and
 so do 11 to how a borrow's callback is called and followed. 15 more were made to what a later review had changed, and
-each fails one. Changes that no test could tell from what was there were removed from the host and the kernels.
+each fails one. So do all 29 to what the review after that had changed. Changes that no test could tell from what was
+there were removed from the host and the kernels.
 
 ## Minimal failures
 
@@ -228,6 +236,15 @@ each fails one. Changes that no test could tell from what was there were removed
   one.
 - Return an outcome that cannot be read, from an update that was given up on. Nobody can say that it has ended, so its
   handle is released by nobody, and one more defect says so.
+- Ask for an answer that has work and no `done`, and leave. The work was told to end, and had no deadline: nothing was
+  reported, and `settled()` waited for it for ever. What it had asked in turn was waited for too.
+- Stop a state with less time while one before it on the same exit is updated. What waits its turn there had a deadline
+  that did nothing as it came, so the stop took as long as the other did.
+- Give up on a hold with a borrower. Its borrowers were reported once more after their grace, and that kept a timer.
+- Have whoever hears that a hold was given up on end what is before it. The hold was released as it was being given up
+  on, and once more after.
+- Have a clock that calls in as a superseded update ends ask for a stop. What the update had was given back twice.
+- Fail 20,000 releases of one stop. Each more that it listed copied the list, so the stop took 3.6 s, and takes 1.3 s.
 
 ## What is not known
 

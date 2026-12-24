@@ -257,6 +257,8 @@ interface WorkEntry {
   readonly aborted: boolean
   /** An answer's asker, until it leaves. */
   readonly from: string | undefined
+  /** Its asker has left and it has no `done`, so nobody has a use for what it gives and it was told to end. */
+  readonly unwanted?: true
   /** An answer's args, or what a call was called with. */
   readonly args: unknown
   /** What this piece of work was launched with. */
@@ -360,7 +362,10 @@ interface Asker {
 interface Stopping {
   readonly ref: string | undefined
   readonly owner: string | undefined
+  /** What it dropped, and what was in doubt already. */
   readonly gaveUp: readonly string[]
+  /** All that it lists, each under its text: what was given up on since by its place, and -1 for the rest. */
+  readonly listed: PMap<number>
   /** The token the input that asked for it gave. */
   readonly request: number | undefined
   /** Those of the runs it stopped that are still owed something. A drain waits by its owner instead. */
@@ -765,11 +770,16 @@ const gone = (w: Working, asker: Asker | undefined, told?: (name: string) => Out
   for (const id of ascending(asker.work)) {
     const work = must(get(w.s.work, id))
     const from = must(work.from)
-    if (work.answer?.done === undefined) discard(w, id)
+    const unwanted = work.answer?.done === undefined
+    if (unwanted) discard(w, id)
     abort(w, id)
     if (told !== undefined) answer(w, from, told(work.name))
     askWork(w, from, work.by, id, false)
-    w.s.work = put(w.s.work, id, { ...must(get(w.s.work, id)), from: undefined })
+    w.s.work = put(w.s.work, id, {
+      ...must(get(w.s.work, id)),
+      from: undefined,
+      ...(unwanted && { unwanted: true as const }),
+    })
   }
   for (const place of ascending(asker.kept)) {
     const at = must(get(asker.kept, place))
@@ -860,16 +870,16 @@ type Debt = Pick<WorkEntry | HoldEntry, 'line' | 'owner'>
 
 /**
  * Every stop and every drain that waits for something is told once that it was given up, or may not have ended. It
- * comes before `crossOff`, which ends their wait. It costs by the depth of the line and by who waits, and for each of
- * those by how much it lists already.
+ * comes before `crossOff`, which ends their wait. It costs by the depth of the line and by who waits.
  */
 const giveUp = (w: Working, { line, owner }: Debt, what: string): void => {
   const tell = (waiting: PMap<true> | undefined): void => {
     if (waiting === undefined) return
     each(waiting, (_true, id) => {
       const stopping = must(get(w.s.stopping, id))
-      if (stopping.gaveUp.includes(what)) return
-      w.s.stopping = put(w.s.stopping, id, { ...stopping, gaveUp: [...stopping.gaveUp, what] })
+      const { listed } = stopping
+      if (get(listed, what) !== undefined) return
+      w.s.stopping = put(w.s.stopping, id, { ...stopping, listed: put(listed, what, listed.size) })
     })
   }
   for (const run of line) tell(get(w.s.waits, run))
@@ -897,6 +907,16 @@ const stoppedOf = (ref: string | undefined, gaveUp: readonly string[], request: 
   ...tokenOf(request),
 })
 
+/** All that a stop or a drain lists: what it dropped, and then what was given up on since, as that was. */
+const listOf = ({ gaveUp, listed }: Stopping): readonly string[] => {
+  const since: (readonly [at: number, what: string])[] = []
+  each(listed, (at, what) => {
+    if (at >= 0) since.push([at, what as string])
+  })
+  if (since.length === 0) return gaveUp
+  return [...gaveUp, ...since.sort(([a], [b]) => a - b).map(([, what]) => what)]
+}
+
 /**
  * Says each stop and each drain that has finished, in the order they were begun. They are not crossed off in it: a
  * stop can join what an earlier drain waits for.
@@ -904,7 +924,9 @@ const stoppedOf = (ref: string | undefined, gaveUp: readonly string[], request: 
 const join = (w: Working): void => {
   if (w.finished.length > 1) w.finished.sort((a, b) => a - b)
   for (const id of w.finished) {
-    const { ref, owner, gaveUp, child, request } = must(get(w.s.stopping, id))
+    const stopping = must(get(w.s.stopping, id))
+    const { ref, owner, child, request } = stopping
+    const gaveUp = listOf(stopping)
     w.s.stopping = drop(w.s.stopping, id)
     if (request !== undefined) {
       const others = drop(must(get(w.s.tokens, request)), id)
@@ -918,10 +940,12 @@ const join = (w: Working): void => {
 }
 
 /** A stop or a drain has begun, and is kept until `join` says it has finished. Gives its place. */
-const beginStop = (w: Working, stopping: Stopping): number => {
+const beginStop = (w: Working, stopping: Omit<Stopping, 'listed'>): number => {
   const id = ++w.s.order
-  const { request } = stopping
-  w.s.stopping = put(w.s.stopping, id, stopping)
+  const { request, gaveUp } = stopping
+  let listed = empty<number>()
+  for (const what of gaveUp) listed = put(listed, what, -1)
+  w.s.stopping = put(w.s.stopping, id, { ...stopping, listed })
   if (request !== undefined)
     w.s.tokens = put(w.s.tokens, request, put(get(w.s.tokens, request) ?? empty<true>(), id, true))
   return id
@@ -3461,9 +3485,18 @@ const released = (w: Working, id: number, failed: WorkFailure | undefined, uncon
   returned(w, hold, hold.selection, failed, unconfirmed)
 }
 
-/** Whether a hold is being given back, or the update under way for it was superseded. */
-const ending = ({ status, selection: s }: HoldEntry): boolean =>
-  !!(s.left || s.retiring || (status === 'updating' && s.flight?.cancelled))
+/**
+ * Whether something was told to end: work that was dropped or that nobody has a use for, a hold that is being given
+ * back, or an update that was superseded.
+ */
+const ending = (debt: WorkEntry | HoldEntry): boolean => {
+  if (!('hold' in debt)) return !debt.flying || debt.unwanted === true
+  const { status, selection: s } = debt
+  return !!(s.left || s.retiring || (status === 'updating' && s.flight?.cancelled))
+}
+
+/** Whether a hold was left and is not given back yet, as what comes before it on its exit is being updated still. */
+const queued = ({ status, selection: s }: HoldEntry): boolean => status === 'held' && s.left === true
 
 /**
  * The host gave up on what it was told to end. The debt goes, and with a hold every right to acquire another in its
@@ -3471,7 +3504,17 @@ const ending = ({ status, selection: s }: HoldEntry): boolean =>
  */
 const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'abandoned' }>): void => {
   const work = get(w.s.work, id)
-  if (work && !work.flying) {
+  if (work && ending(work)) {
+    // One that nobody has a use for has what it asked, and is among the work of its state, until it ends
+    gone(w, get(w.s.askedBy, id), workEnded)
+    if (work.flying) {
+      const r = current(w, work.ref)
+      const level = must(r.levels[work.depth])
+      setRunning(w, {
+        ...r,
+        levels: withLevel(r.levels, work.depth, { ...level, work: drop(level.work, id) }),
+      })
+    }
     giveUp(w, work, `${work.where}'s ${workOf(work)}, still running`)
     w.s.work = drop(w.s.work, id)
     w.s.busy--
@@ -3482,12 +3525,14 @@ const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'a
   if (!h) return
   const { status, selection: s } = h
   const during = { acquiring: 'acquire', updating: 'update', releasing: 'release' } as const
-  if ((status !== 'acquiring' && status !== 'updating' && status !== 'releasing') || !ending(h)) return
+  if (status === 'vacant' || status === 'leaving' || !ending(h)) return
   if (operation !== (status === 'updating' ? must(s.flight).id : undefined)) return
+  // One that waits for what comes before it on its exit was to be released next
+  const doing = status === 'held' ? 'releasing' : status
   giveUp(w, h, unreturned(h))
-  holdDefect(w, h.ref, `${h.where}: gave up on ${status} ${holdOf(h)}${ofOwner(h.owner)}: ${why}`)
-  if (s.left && status === 'updating') {
-    // What follows it waited for its update, and now waits for what it waited for, or for nothing
+  holdDefect(w, h.ref, `${h.where}: gave up on ${doing} ${holdOf(h)}${ofOwner(h.owner)}: ${why}`)
+  if (s.left && (status === 'updating' || status === 'held')) {
+    // What follows it waited for it, and now waits for what it waited for, or for nothing
     const next = h.nextRelease === undefined ? undefined : must(get(w.s.holds, h.nextRelease))
     if (h.after !== undefined) {
       const prior = must(generation(w, h.after))
@@ -3497,7 +3542,7 @@ const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'a
   }
   const waiting = !s.left && !s.failure && !s.blocked && s.target !== undefined
   const cause = givenUp(why)
-  const failure = { phase: during[status], cause }
+  const failure = { phase: during[doing], cause }
   landed(w, h, { ...s, retiring: false, blocked: true, failure }, 'vacant')
   if (waiting && h.hold.failed) {
     w.tracing = h.retirement ?? s.flight?.target.because
@@ -5088,8 +5133,8 @@ export const core: Kernel = {
     const { ref, where, owner } = debt
     return Object.freeze(
       'hold' in debt
-        ? { ref, where, owner, what: holdOf(debt), ending: ending(debt) }
-        : { ref, where, owner, what: workOf(debt), ending: !debt.flying },
+        ? { ref, where, owner, what: holdOf(debt), ending: ending(debt), queued: queued(debt) }
+        : { ref, where, owner, what: workOf(debt), ending: ending(debt), queued: false },
     )
   },
   awaited,

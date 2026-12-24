@@ -155,9 +155,10 @@ export const deadlines = <T extends Timed>(
       begin(looks, 0)
     },
     over: (one) => {
-      leave(one)
       delete one.until
       delete one.past
+      // Last, since taking a timer back can call in, and what that has it end by from then on holds
+      leave(one)
     },
     passed: (one) => {
       const { until } = one

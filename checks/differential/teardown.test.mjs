@@ -559,14 +559,17 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     })
 
   // holds: held.abandonment-visible
-  test(`${name}: a borrow that fails once it was given up on is said once, by whoever hears of it last`, async (t) => {
-    for (const way of ['landed', 'landed later', 'waits']) {
+  test(`${name}: a borrow that fails once it was given up on is said once, whatever its work makes of that`, async (t) => {
+    // Work that has landed hears nothing. Work that has not can fail with it, end well for all that, or not listen
+    for (const way of ['landed', 'landed later', 'fails with it', 'takes it', 'does not listen']) {
       const [call, ends] = [deferred(), deferred()]
       const { h, clock, defects } = make(kernel, t)
       const work = async (_input, { use }) => {
-        const used = new Promise(
-          (begun) => void use('a', () => (begun(), call.promise)).catch(way === 'waits' ? ends.reject : nothing),
-        )
+        const used = new Promise((begun) => {
+          const gave = use('a', () => (begun(), call.promise))
+          if (way !== 'does not listen')
+            void gave.catch(way === 'fails with it' ? ends.reject : way === 'takes it' ? ends.resolve : nothing)
+        })
         await used
         if (way !== 'landed') await ends.promise
       }
@@ -584,11 +587,61 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       assert.equal(said.length, 1, `${way}: ${defects.join('; ')}`)
       assert.match(
         said[0],
-        way === 'waits'
-          ? /^s: its run \(work \d+\) was given up on, and failed later: late$/
-          : /^s: a borrow of hold a \(generation \d+\) by work \d+ of s was given up on, and failed later: late$/,
+        /^s: a borrow of hold a \(generation \d+\) by work \d+ of s was given up on, and failed later: late$/,
       )
     }
+
+    // Work that is wanted still is told itself, and what it makes of that is its outcome
+    for (const takes of [true, false]) {
+      const call = deferred()
+      const { h, clock, defects } = make(kernel, t)
+      const work = (_input, { use }) =>
+        use('a', () => call.promise).catch((error) => (takes ? 'taken' : Promise.reject(error)))
+      const done = (outcome) => ({ data: { heard: outcome.ok ? outcome.value : outcome.failure.message } })
+      h.start(
+        's',
+        define({
+          data: { key: 1, heard: null },
+          on: { ...SET, GO: (_event, scope) => scope.call('c') },
+          holds: { a: { ...follows, acquire: () => 1, release: nothing } },
+          calls: { c: { kind: 'single', work, done } },
+        }),
+      )
+      await turn()
+      void h.send('s', { type: 'GO' })
+      await turn()
+      void h.send('s', { type: 'SET', key: 2 })
+      await turn()
+      clock.advance(10_000)
+      await turn()
+      assert.match(defects.splice(0).join('; '), /; s: gave up on releasing hold a [^;]*$/, 'what it borrows is')
+      call.reject(new Error('late'))
+      await turn()
+      assert.deepEqual([h.read('s').data.heard, defects], [takes ? 'taken' : 'late', []])
+    }
+
+    // What the work fails with besides is its own, however many of its borrows failed before
+    const many = make(kernel, t)
+    const [first, second, end] = [deferred(), deferred(), deferred()]
+    const both = (_input, { use }) => {
+      for (const call of [first, second]) use('a', () => call.promise).catch(nothing)
+      return end.promise
+    }
+    many.h.start('s', define({ holds: { a: { acquire: () => 1, release: nothing } }, run: { work: both } }))
+    await turn()
+    void many.h.stop('s')
+    many.clock.advance(10_000)
+    await turn()
+    many.defects.length = 0
+    const errors = [new Error('one'), new Error('two')]
+    for (const [at, call] of [first, second].entries()) call.reject(errors[at])
+    await turn()
+    end.reject(name === 'core' ? errors[0] : new Error('three'))
+    await turn()
+    assert.deepEqual(
+      many.defects.map((message) => message.replace(/^.* failed later: /, '')),
+      name === 'core' ? ['one', 'two'] : ['one', 'two', 'three'],
+    )
 
     // Two pieces of work that borrow the same are two reports, each by the number of its work
     const { h, clock, defects } = make(kernel, t)
@@ -601,6 +654,222 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     clock.advance(10_000)
     await turn()
     assert.equal(new Set(defects).size, 2, defects.join('; '))
+  })
+
+  // holds: held.teardown-budget
+  // holds: held.abandonment-visible
+  test(`${name}: an answer whose asker has gone has a deadline where nothing is done with it, and all can end after`, async (t) => {
+    for (const done of [undefined, () => 'done'])
+      for (const late of [false, true]) {
+        const ends = deferred()
+        const { h, clock, defects } = make(kernel, t)
+        const answers = { DO: { work: () => ends.promise, ...(done && { done }) } }
+        h.start('s', define({ answers }), undefined, 'me')
+        await turn()
+        h.ask('s', 'DO', {}).gone()
+        await turn()
+        clock.advance(10_000)
+        await turn()
+        const gaveUp = /^s: gave up on its answer DO \(work \d+\) of owner me: it did not end within 10000 ms$/
+        if (done) assert.deepEqual([defects, clock.pending()], [[], 0], 'its done is to run, so it is waited for')
+        else assert.match(defects.join('; '), gaveUp)
+        if (late) ends.resolve(1)
+        await turn()
+        const waits = [h.stop('s'), h.stop(), h.drain('me'), h.settled()].map(track)
+        await turn()
+        clock.advance(10_000)
+        await turn()
+        const left = done && !late ? [/still running/] : []
+        for (const [at, { now }] of waits.entries()) {
+          if (at === 3) assert.equal(now, undefined, 'it is at rest')
+          else assert.equal(now.filter((line) => left.some((one) => one.test(line))).length, left.length, `${now}`)
+        }
+        assert.deepEqual([h.idle(), defects.length, clock.pending(), h.faults], [true, done && late ? 0 : 1, 0, []])
+      }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: what waits behind an update on its exit is given up on by its own limit, and is given back in order`, async (t) => {
+    for (const updateEnds of ['in time', 'late']) {
+      const [log, update] = [[], deferred()]
+      const { h, clock, defects } = make(kernel, t)
+      const held = (what, more) => ({ acquire: () => what, release: (one) => void log.push(`release ${one}`), ...more })
+      const kid = define({ holds: { k: held('k'), l: held('l') } })
+      h.start(
+        's',
+        define({
+          data: { key: 1 },
+          on: SET,
+          holds: { z: held('z') },
+          initial: 'in',
+          states: { in: { holds: { a: held('a', { ...follows, update: () => update.promise }) } } },
+          starts: { kid: { state: kid } },
+        }),
+      )
+      await turn()
+      void h.send('s', { type: 'SET', key: 2 })
+      await turn()
+      const all = track(h.stop())
+      await turn()
+      const one = track(h.stop('s/kid', { withinMs: 100 }))
+      await turn()
+      clock.advance(99)
+      await turn()
+      assert.deepEqual([one.now, defects, log], ['waits', [], []])
+      clock.advance(1)
+      await turn()
+      const lines = ['l', 'k'].map((hold) => new RegExp(`^s/kid's hold ${hold} \\(generation \\d+\\), not confirmed`))
+      const listed = (gave) => lines.map((line) => gave.filter((one) => line.test(one)).length)
+      assert.deepEqual([one.now.length, listed(one.now)], [2, [1, 1]], `${one.now}`)
+      for (const hold of ['k', 'l'])
+        assert.match(
+          defects.join('\n'),
+          new RegExp(`s/kid: gave up on releasing hold ${hold} .* 100 ms, and waits for what is given back before it`),
+        )
+      assert.deepEqual([defects.length, log, all.now], [2, [], 'waits'], 'nothing is given back ahead of its turn')
+      if (updateEnds === 'late') {
+        clock.advance(9_900)
+        await turn()
+        assert.equal(listed(all.now).join(), '1,1', `${all.now}`)
+      }
+      update.resolve()
+      await turn()
+      assert.deepEqual([...log].sort(), ['release a', 'release k', 'release l', 'release z'], 'each once')
+      if (updateEnds === 'in time') assert.equal(log[0], 'release a', 'after what they waited for')
+      assert.equal(listed(all.now).join(), '1,1', `${all.now}`)
+      await h.settled()
+      assert.deepEqual([clock.pending(), h.idle(), h.faults], [0, true, []])
+    }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a clock that calls in as a superseded update ends has what it asks for hold, and nothing is given back twice`, async (t) => {
+    for (const ask of ['close', 'stop'])
+      for (const release of ['ends', 'ends later', 'never ends']) {
+        const [log, update] = [[], deferred()]
+        const inner = manualClock()
+        let onCancel
+        const clock = {
+          ...inner,
+          after: (...given) => {
+            const cancel = inner.after(...given)
+            return () => {
+              cancel()
+              const run = onCancel
+              onCancel = undefined
+              run?.()
+            }
+          },
+        }
+        const { h, defects } = make(kernel, t, { clock })
+        const gives = { ends: nothing, 'ends later': async () => {}, 'never ends': () => new Promise(nothing) }[release]
+        const a = { ...follows, acquire: () => 'a', update: () => update.promise }
+        a.release = (held) => (log.push(`release ${held}`), gives())
+        h.start('s', define({ data: { key: 1 }, on: SET, holds: { a } }))
+        await turn()
+        for (const key of [2, 3]) void h.send('s', { type: 'SET', key })
+        await turn()
+        let stopped = { now: [] }
+        onCancel = () => {
+          if (ask === 'close') h.close('over')
+          else stopped = track(h.stop('s', { withinMs: 100 }))
+        }
+        update.resolve()
+        await turn()
+        assert.equal(onCancel, undefined, 'the clock called in')
+        inner.advance(ask === 'close' ? 10_000 : 100)
+        await turn()
+        const at = `${ask}, release ${release}`
+        assert.deepEqual(log, ['release a'], at)
+        assert.deepEqual(
+          [stopped.now.length, defects.length],
+          release === 'never ends' ? [ask === 'stop' ? 1 : 0, 1] : [0, 0],
+          at,
+        )
+        await h.settled()
+        assert.deepEqual([inner.pending(), h.faults], [0, []], at)
+      }
+  })
+
+  // holds: held.abandonment-visible
+  test(`${name}: whoever hears that a hold was given up on can end what it waited for, and it is given back once`, async (t) => {
+    const [log, ends, defects] = [[], {}, []]
+    const clock = manualClock()
+    const h = host({
+      kernel,
+      clock,
+      store: atOnce(),
+      outside: {
+        defect: ({ message }) => (defects.push(message), /gave up on releasing hold b/.test(message) && ends.a()),
+      },
+    })
+    t.after(() => h.close('test ended'))
+    /* oxlint-disable-next-line unicorn/no-thenable -- it ends there and then */
+    const update = (what) => () => ({ then: (end) => (ends[what] = end) })
+    const hold = (what) => ({
+      from: [what],
+      args: (data) => data[what],
+      acquire: () => what,
+      update: update(what),
+      release: async (held) => void log.push(`release ${held}`),
+    })
+    const on = { SET: ({ what, value }) => ({ data: { [what]: value } }) }
+    h.start('s', define({ data: { a: 1, b: 1 }, on, holds: { a: hold('a'), b: hold('b') } }))
+    await turn()
+    const set = (what, value) => void h.send('s', { type: 'SET', what, value })
+    // `b` has until 10000, as it was superseded at 0, and `a` until 15000
+    set('b', 2)
+    set('b', 3)
+    await turn()
+    clock.advance(4_000)
+    set('a', 2)
+    await turn()
+    clock.advance(1_000)
+    void h.stop('s')
+    await turn()
+    ends.b()
+    await turn()
+    clock.advance(1_000)
+    h.close('over')
+    await turn()
+    clock.advance(4_000)
+    await turn()
+    assert.match(defects.join('; '), /^s: gave up on releasing hold b [^;]*$/)
+    assert.deepEqual(log, ['release a', 'release b'])
+    // One thing too many counted off would have it never be at rest
+    await h.settled()
+    assert.deepEqual([clock.pending(), h.faults], [0, []])
+  })
+
+  // holds: held.teardown-budget
+  // holds: held.abandonment-visible
+  test(`${name}: a hold that was given up on is not reported again for its borrowers, and leaves no timer`, async (t) => {
+    for (const way of ['stop', 'close']) {
+      const { h, clock, defects } = make(kernel, t)
+      const never = () => new Promise(nothing)
+      const work = (_input, { use, signal }) => {
+        void use('a', never).catch(nothing)
+        return new Promise((end) => signal.addEventListener('abort', () => end()))
+      }
+      const a = { ...follows, acquire: () => 'a', update: never, release: nothing }
+      h.start('s', define({ data: { key: 1 }, on: SET, holds: { a }, run: { work } }))
+      await turn()
+      for (const key of [2, 3]) void h.send('s', { type: 'SET', key })
+      await turn()
+      // Its borrower has 1000 ms from here, and the update that was superseded at 0 has 100
+      clock.advance(9_900)
+      if (way === 'stop') void h.stop('s')
+      else h.close('over')
+      await turn()
+      clock.advance(100)
+      await turn()
+      await h.settled()
+      assert.match(defects.join('; '), /^s: gave up on updating hold a [^;]* and has 1 still borrowing it$/)
+      assert.equal(clock.pending(), 0, 'nothing is timed')
+      clock.advance(20_000)
+      await turn()
+      assert.equal(defects.length, 1, defects.join('; '))
+    }
   })
 
   // holds: held.abandonment-visible

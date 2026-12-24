@@ -162,8 +162,11 @@ export const giveUpOnLoan = (loan: Loan, { what, ref }: Named, tell: Tell): bool
   loan.overdue = true
   loan.over = () => returned(loan)
   loan.late = (error) => {
-    // Work that has not landed is told of it, and what it makes of that is its outcome
-    if (loan.user.cut) tell(`${what} was given up on, and failed later: ${safeReason(error)}`, error, ref)
+    const { cut, heard } = loan.user
+    // Work that is waited for still is told of it, and what it makes of that is its outcome
+    if (!cut && !heard) return
+    heard?.(error)
+    tell(`${what} was given up on, and failed later: ${safeReason(error)}`, error, ref)
   }
   loan.user.cut?.()
   return true
