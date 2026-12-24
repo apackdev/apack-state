@@ -139,7 +139,6 @@ export const late =
     later(() => {
       if (!result.ok)
         tell(`${what} was given up on, and its ${kind} failed later: ${safeReason(result.error)}`, result.error, ref)
-      if (kind === 'release') return
       delete holding.changing
       if (kind === 'acquire' && result.ok) holding.handle = { value: result.value }
       if (unreadable) delete holding.handle

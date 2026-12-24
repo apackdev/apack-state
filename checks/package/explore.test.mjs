@@ -1491,6 +1491,12 @@ test('time runs out for what was told to end only where a scenario says so, and 
     ],
   )
   ok((await explore(scenario, { teardown: {} })).failure, 'and one that is given up on fails what does not expect it')
+  const none = await explore(scenario, { teardown: null })
+  strictEqual(
+    none.failure?.error.message,
+    'teardown is null, and must be an object',
+    'nor is one that is no limit taken',
+  )
 })
 
 // holds: package.explore-one-system

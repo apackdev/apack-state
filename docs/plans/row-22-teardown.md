@@ -23,12 +23,14 @@ that cleanup too, as [the design](../held-finished.md#bounding-teardown) has it,
 The answers and writes the first one dropped stay in the first one's list.
 
 This was made in a commit of its own, `61e9a24f`, but `git revert` does not take it out: what came after it conflicts in
-`core/index.ts`, `reference/index.ts` and `host/index.ts`. The behaviour is one line in the `stop` of each kernel, the
-one that adds what is `departing` to what the stop waits for. With `covered` empty there in core, and `departing` empty
-in the reference, a second stop settles alone again. This was tried in a copy. Then what `61e9a24f` changed in the
-claims, in `conformance/drain.ts` and in `checks/differential/host.test.mjs` goes back by hand, and so do the later
-cases that fail without it, in which one stop joins or shortens another: in `conformance/abandoned.ts`,
-`models/teardown.ts`, `checks/package/teardown.test.mjs` and `checks/differential/teardown.test.mjs`.
+both kernels, `host/index.ts`, `contract/index.ts` and `conformance/drain.ts`. In the reference the behaviour is one
+line of `stopOf`, the one that adds what is `departing` to what a stop waits for. Core has it in two places: `covered`
+in its `stop`, and the two lines of its `awaited` that read `departing` and `departed`, for a stop that no step took.
+With `departing` empty in the one, and `covered` empty and those two lines gone in the other, a second stop settles
+alone again and the kernels agree. This was tried in a copy. Then what `61e9a24f` changed in the claims, in
+`conformance/drain.ts` and in `checks/differential/host.test.mjs` goes back by hand, and so do the later cases that fail
+without it, in which one stop joins or shortens another: in `conformance/abandoned.ts`, `models/teardown.ts`,
+`checks/package/teardown.test.mjs` and `checks/differential/teardown.test.mjs`.
 
 ## Reproduce
 
@@ -182,12 +184,22 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `held.abandonment-visible` | Say a late failure also where its work is told of it | `a borrow that fails once it was given up on is said once…` |
 | `held.abandonment-visible` | Move what a stop lists as it is in doubt again | `a release that failed or could not be confirmed is listed once…` |
 | `held.abandonment-visible` | Copy what a stop lists for each more it lists | `one more release that fails makes a stop keep as much anew…` |
+| `held.abandonment-visible` | Forget that an update could not say that it cleaned up, once its hold is being given back | `a release that failed or could not be confirmed is listed once…` |
+| `held.abandonment-visible` | Give back a handle whose update could not be read | `a handle whose update could not be read is given back by nobody…` |
+| `held.abandonment-visible` | Report what was given up on once more though it ended well | `what was given up on and ends well after all is not said again` |
+| `held.teardown-budget` | Read a clock for a deadline without catching what it throws | `a clock that cannot say the time costs a deadline…` |
+| `held.teardown-budget` | Take a clock that cannot say the time to say that there is none left | `a clock that fails some of the times it is read never…` |
+| `held.teardown-budget` | Go by the clock alone and not by a timer that has fired | `a timer that fires before the clock has come that far…` |
+| `held.teardown-budget` | Give up on what one exit gives back from the last to the first | `what one exit gives back runs out of time in its order…` |
+| `held.teardown-budget` | Give a deadline to an acquire that is wanted still | `an acquire that is wanted still has no deadline…` |
+| `held.teardown-budget` | Report no borrower once one of two has returned | `of two borrowers the one that is there after their grace…` |
 
 Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
 cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one, and
 so do 11 to how a borrow's callback is called and followed. 15 more were made to what a later review had changed, and
-each fails one. So do all 29 to what the review after that had changed. Changes that no test could tell from what was
-there were removed from the host and the kernels.
+each fails one. So do all 29 to what the review after that had changed. The next review made its own, found 11 that no
+test noticed, and each of those fails one now, as do 12 to what was changed for it. Lines of the host and the kernels
+whose absence no test could tell were removed.
 
 ## Minimal failures
 
@@ -244,6 +256,12 @@ there were removed from the host and the kernels.
 - Have whoever hears that a hold was given up on end what is before it. The hold was released as it was being given up
   on, and once more after.
 - Have a clock that calls in as a superseded update ends ask for a stop. What the update had was given back twice.
+- Update a hold, stop its state, and have the update fail saying that its cleanup is uncertain. The hold is given back
+  then. A second stop asked for before that ends waited for it and listed nothing, where the first listed it.
+- Have a clock's `elapsed()` throw as a state is left. The step stopped half taken: the move was refused though it was
+  committed, and what the state held was never given back. From a `stop` or a `drain` it was thrown to the caller.
+- Give a system `teardown: 500`, or a stop `5`. Each meant the default, and nothing said so. Both are refused now, as
+  `withinMs: null` was.
 - Fail 20,000 releases of one stop. Each more that it listed copied the list, so the stop took 3.6 s, and takes 1.3 s.
 
 ## What is not known

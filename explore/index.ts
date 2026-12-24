@@ -419,7 +419,7 @@ const buildScenario =
         calls: s.calls,
         ...(options.limits === undefined ? {} : { limits: options.limits }),
         // A deadline nothing here fires is none: one that passed unheard would have what is owed done outside the schedule
-        teardown: options.teardown ?? { timeoutMs: NEVER, borrowGraceMs: NEVER },
+        teardown: options.teardown === undefined ? { timeoutMs: NEVER, borrowGraceMs: NEVER } : options.teardown,
         ...(deliver === undefined ? {} : { deliver: (delivery, run) => deliver(delivery, run) }),
         ...(frame === undefined ? {} : { frame: (run) => frame(run) }),
         ...(options.views === undefined ? {} : { views: options.views }),

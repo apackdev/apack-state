@@ -634,6 +634,23 @@ export const drain: readonly Case[] = [
 
   // holds: drain.waits-for-everything
   {
+    name: 'a drain of an owner stops a state of it that runs still, though all that was owed under that has ended',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const held = { holds: { h: { acquire: work, release: work } }, on: { OUT: () => ({ at: 'out' }) } }
+      const state = define({ initial: 'in', states: { in: held, out: {} } })
+      const hold = only(startFor(b, 'pack', 's', state), 'acquire').hold
+      b.step({ kind: 'acquired', hold, outcome: OK })
+      equal(of(b.event('s', 'OUT'), 'release').length, 1, 'it gives back what it held, and runs on')
+      b.step({ kind: 'released', hold, outcome: OK })
+      const drained = b.step({ kind: 'drain', owner: 'pack', request: 1 })
+      equal(of(drained, 'drained').length, 1, 'nothing is owed, so the drain is over at once')
+      equal(b.read('s'), undefined, 'and has stopped it')
+    },
+  },
+
+  // holds: drain.waits-for-everything
+  {
     name: 'a drain of an owner whose state has stopped waits for what that state held to be released',
     run: (kernel) => {
       const holder = define({ holds: { g: { acquire: work, release: work } } })

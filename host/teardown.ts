@@ -23,6 +23,13 @@ export interface StopOptions {
   readonly withinMs?: number
 }
 
+/** What `name` was given, where that is options at all: a number given for them would mean the default in silence. */
+const optionsOf = <T extends object>(name: string, value: T | undefined): Partial<T> => {
+  if (value === undefined) return {}
+  if (typeof value === 'object' && value !== null) return value
+  throw new TypeError(`${name} is ${value === null ? 'null' : typeof value}, and must be an object`)
+}
+
 const duration = (name: string, value: unknown): number => {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
   throw new TypeError(
@@ -30,18 +37,21 @@ const duration = (name: string, value: unknown): number => {
   )
 }
 
-export const teardownOf = (given: TeardownOptions | undefined): Required<TeardownOptions> => ({
-  timeoutMs: duration('teardown.timeoutMs', given?.timeoutMs ?? 10_000),
-  borrowGraceMs: duration('teardown.borrowGraceMs', given?.borrowGraceMs ?? 1_000),
-})
+export const teardownOf = (given: TeardownOptions | undefined): Required<TeardownOptions> => {
+  const { timeoutMs = 10_000, borrowGraceMs = 1_000 } = optionsOf('teardown', given)
+  return {
+    timeoutMs: duration('teardown.timeoutMs', timeoutMs),
+    borrowGraceMs: duration('teardown.borrowGraceMs', borrowGraceMs),
+  }
+}
 
 /** The limit one stop or one drain has, or a throw for one that is none. */
 export const limitOf = (options: StopOptions | undefined, timeoutMs: number): number => {
-  const within = options?.withinMs
-  return within === undefined ? timeoutMs : Math.min(duration('withinMs', within), timeoutMs)
+  const { withinMs } = optionsOf('the limit of a stop or a drain', options)
+  return withinMs === undefined ? timeoutMs : Math.min(duration('withinMs', withinMs), timeoutMs)
 }
 
-/** When something has to have ended, and the limit that gave it that. */
+/** When something has to have ended, and the limit that gave it that. At `Infinity` where no clock could say when. */
 export interface Deadline {
   readonly at: number
   readonly ms: number
@@ -78,7 +88,8 @@ export interface Deadlines<T extends Timed> {
 }
 
 export const deadlines = <T extends Timed>(
-  elapsed: () => number,
+  /** What the clock says, or nothing where it could not. */
+  elapsed: () => number | undefined,
   /** Runs something once in so many ms, and gives a way to take that back. */
   timer: (ms: number, run: () => void) => (() => void) | undefined,
   /** The time of all of these has come, in the order each was told. */
@@ -111,9 +122,7 @@ export const deadlines = <T extends Timed>(
   }
 
   const begin = (due: Due<T>, ms: number): void => {
-    let fired = false
     const cancel = timer(ms, () => {
-      fired = true
       const those = [...due.on]
       forget(due)
       due.on.clear()
@@ -123,16 +132,15 @@ export const deadlines = <T extends Timed>(
       }
       come(those)
     })
-    // It can fire before it has given a way to take it back
-    if (fired) return
-    // And a clock can call in, so all that waited on it can have ended by now
+    // It can have fired before it gave a way to take it back, or a clock called in and all that waited on it has ended
     if (due.on.size > 0) due.cancel = cancel
     else cancel?.()
   }
 
   return {
     give: (one, deadline) => {
-      if (one.until && one.until.at <= deadline.at) return
+      if (deadline.at === Infinity) latest = Infinity
+      if ((one.until?.at ?? Infinity) <= deadline.at) return
       one.until = deadline
       leave(one)
       // Taking a timer back can call in too, so it can have ended by now, or have less time still
@@ -144,7 +152,8 @@ export const deadlines = <T extends Timed>(
       wait(one, due)
       dues.set(at, due)
       latest = Math.max(latest, at)
-      const left = at - elapsed()
+      const now = elapsed()
+      const left = now === undefined ? ms : at - now
       // A clock that ran backwards gives no more than the limit was
       begin(due, left > 0 ? Math.min(left, ms) : 0)
     },
@@ -162,7 +171,7 @@ export const deadlines = <T extends Timed>(
     },
     passed: (one) => {
       const { until } = one
-      return one.past === true || (until !== undefined && elapsed() >= until.at)
+      return one.past === true || (until !== undefined && (elapsed() ?? -Infinity) >= until.at)
     },
     longer: (at) => latest > at,
   }

@@ -3133,7 +3133,8 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
     if (phase.kind !== 'releasing') return
     const unknown = input.unconfirmed || malformed
     if (failed && !unknown) holdDefect(w, ref, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`)
-    if (failed || unknown) giveUp(w, hold, unreturned(hold))
+    // Also what an update of it left in doubt, for whoever has come to wait for it since
+    if (failed || unknown || uncertain(hold.failure?.cause)) giveUp(w, hold, unreturned(hold))
     const cause =
       failed ?? (unknown ? { kind: 'failed' as const, message: 'release acknowledgement unconfirmed' } : undefined)
     if (left || (!cause && !announced(hold.declared))) return removeHold(w, hold)

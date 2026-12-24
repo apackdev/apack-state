@@ -327,6 +327,8 @@ interface HoldEntry {
   readonly hold: Hold
   /** When it came to be held, among everything kept in order; 0 until then. */
   readonly since: number
+  /** An update of it said that it could not clean up. Whatever waits for its release is told, however that ends. */
+  readonly doubted?: true
   readonly line: readonly number[]
   readonly owner: string | undefined
 }
@@ -3362,13 +3364,14 @@ const updated = (
   const current = failed && !cancelled && !skipped && !retire && !s.left
   const success = !cancelled && !failed && !retire && !skipped
   const blocked = (retire && !skipped) || uncertain(failed)
-  if (uncertain(failed)) giveUp(w, h, unreturned(h))
-  if ((cancelled || s.left) && uncertain(failed) && !retire)
+  const doubted = uncertain(failed)
+  if (doubted) giveUp(w, h, unreturned(h))
+  if ((cancelled || s.left) && doubted && !retire)
     holdDefect(w, h.ref, `${h.where}: updating ${h.name} failed: ${must(failed).message}`)
   const cause = failed ?? { kind: 'failed' as const, message: 'unconfirmed lifecycle call' }
   landed(
     w,
-    h,
+    doubted ? { ...h, doubted } : h,
     {
       ...s,
       blocked,
@@ -3395,7 +3398,7 @@ const returned = (
 ): void => {
   const waiting = !s.left && !s.failure && !s.blocked && s.target !== undefined
   const blocked = !!(s.blocked || unconfirmed || failed)
-  if (unconfirmed || failed) giveUp(w, h, unreturned(h))
+  if (unconfirmed || failed || h.doubted) giveUp(w, h, unreturned(h))
   const cause =
     failed ?? (unconfirmed ? { kind: 'failed' as const, message: 'release acknowledgement unconfirmed' } : undefined)
   landed(w, h, { ...s, retiring: false, blocked, failure: cause ? { phase: 'release', cause } : s.failure }, 'vacant')

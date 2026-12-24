@@ -1351,8 +1351,11 @@ export const host = outsideHandler((ports: Ports): Host => {
 
   // ---- What was told to end, and what it has to end by ----
 
+  /** What the clock says for a deadline. One that throws as it is read is a fault, and costs what it was read for. */
+  const reading = (): number | undefined => safe('timer', elapsed)
+
   const due = deadlines<Debt>(
-    elapsed,
+    reading,
     (ms, run) => {
       const cancel = safe('timer', () => clock.after(ms, outsideHandler(run), 'teardown'))
       return cancel && (() => safe('timer', cancel))
@@ -1361,7 +1364,7 @@ export const host = outsideHandler((ports: Ports): Host => {
   )
 
   /** Until when what is told to end now is waited for, where nothing gives it less. */
-  const fromNow = (now = elapsed()): Deadline => ({ at: now + teardown.timeoutMs, ms: teardown.timeoutMs })
+  const fromNow = (ms = teardown.timeoutMs): Deadline => ({ at: (reading() ?? Infinity) + ms, ms })
 
   /**
    * It is to be given back by then. Its borrowers have a while of their own before they are reported. A clock can call
@@ -1370,8 +1373,8 @@ export const host = outsideHandler((ports: Ports): Host => {
   const endHold = (holding: Holding, deadline: Deadline): void => {
     if (!holding.leaving) {
       holding.leaving = true
-      const now = holding.users?.size ? elapsed() : 0
-      if (holding.users?.size) {
+      const now = holding.users?.size ? reading() : undefined
+      if (now !== undefined && holding.users?.size) {
         const grace: Grace = { kind: 'grace', holding, since: now }
         holding.grace = grace
         holding.unused = () => {
@@ -1416,7 +1419,8 @@ export const host = outsideHandler((ports: Ports): Host => {
     const count = holding.users?.size
     if (!grace || !count) return
     const { ref, of } = nameOf(hold, `hold ${hold}`)
-    const ms = Math.round(elapsed() - grace.since)
+    const now = reading()
+    const ms = now === undefined ? teardown.borrowGraceMs : Math.round(now - grace.since)
     holding.unused?.()
     tell(`${of('')} has ${count} still borrowing it, ${ms} ms after it was to be given back`, undefined, ref)
   }
@@ -2885,10 +2889,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     })
 
   /** By when what a stop or a drain asked for now waits for has to end. A limit that is none throws before it stops any. */
-  const asked = (options: StopOptions | undefined): Deadline => {
-    const ms = limitOf(options, teardown.timeoutMs)
-    return { at: elapsed() + ms, ms }
-  }
+  const asked = (options: StopOptions | undefined): Deadline => fromNow(limitOf(options, teardown.timeoutMs))
 
   return entryPoints<Host>({
     start: (ref, state, given, owner, taken) => {

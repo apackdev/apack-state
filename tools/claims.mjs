@@ -1016,7 +1016,7 @@ export const CLAIMS = [
   // ---- Drain and stop ----
   {
     id: 'drain.waits-for-everything',
-    says: 'A drain of an owner ends only when every piece of work and every release under that owner has settled or was given up on, and it lists what was given up on.',
+    says: 'A drain of an owner ends only when every piece of work and every release under that owner has settled or was given up on, or the system has closed. It lists what was given up on while it waited. What was given up on before it was asked for is owed by nobody any longer: it was a defect then, and this drain neither waits for it nor lists it.',
     from: `${RFC} §5.1, §11.1`,
     needs: PROTOCOL,
   },
@@ -1211,7 +1211,7 @@ export const CLAIMS = [
   },
   {
     id: 'door.cleanup-waited',
-    says: 'When a drain resolves and lists nothing as still running or not confirmed given back, every cleanup registered while work was running or draining has settled: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending and has not been given up on at its deadline, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work. If delivery loses its consumer, the host reports the cleanup failure once.',
+    says: 'When a drain resolves with the system still open, and lists nothing as still running or not confirmed given back, every cleanup registered while work was running or draining has settled, but for what was given up on before that drain was asked for, which was a defect then: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending and has not been given up on at its deadline, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work. If delivery loses its consumer, the host reports the cleanup failure once.',
     from: 'held-at-the-edge execution plan, row 7',
     needs: { real: 5 },
   },

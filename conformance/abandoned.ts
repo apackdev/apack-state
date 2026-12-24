@@ -137,6 +137,13 @@ export const abandoned: readonly Case[] = [
         b.step({ kind: 'drain', owner: 'pack', request: 2 })
         unmoved(b, () => giveUp(b, hold, 99), `${phase}: nor is an update that is not the one under way`)
         if (phase === 'updating') unmoved(b, () => giveUp(b, hold), 'an update is given up on by its own number')
+        const garbled = b.step({ kind: 'abandoned', id: hold, operation: 'x', why: WHY } as unknown as Input)
+        equal(
+          [garbled.length, messages(garbled).length],
+          [1, 1],
+          `${phase}: one whose operation is no number is no input`,
+        )
+        ok(kernel.owed(b.config, hold), 'and gives up on nothing')
         const what = `hold a (generation ${hold})`
         const owed = { ref: 's', where: 's', owner: 'pack', what, ending: true, queued: false }
         equal(kernel.owed(b.config, hold), owed, 'it is owed')
@@ -567,6 +574,37 @@ export const abandoned: readonly Case[] = [
           'the doubt stays, and is one',
         )
       }
+
+      // Nor does it matter when each came to wait for it, or whether any did as it was left
+      const inner = { holds: { a: follows('a', { update: nothing }) } }
+      const nested = define({
+        data: { a: 1 },
+        on: { ...SET, GO: () => ({ at: 'out' }) },
+        initial: 'in',
+        states: { in: inner, out: {} },
+      })
+      const waits = [{ kind: 'stop' }, { kind: 'stop', ref: 's' }, { kind: 'drain', owner: 'pack' }] as const
+      for (const left of ['by a stop', 'by a move'])
+        for (const wait of waits) {
+          if (left === 'by a move' && 'ref' in wait) continue
+          const f = bench(kernel)
+          const held = only(f.step({ kind: 'start', ref: 's', state: nested, owner: 'pack' }), 'acquire').hold
+          acquired(f, held)
+          const late = only(f.event('s', set('a', 2)), 'update').operation
+          if (left === 'by a stop') f.step({ kind: 'stop', request: 1 })
+          else f.event('s', { type: 'GO' })
+          const uncertain = { kind: 'updated', hold: held, operation: late, outcome: { ok: false, failure: unsure } }
+          equal(releases(f.step(uncertain as Input)), [held], 'it is given back')
+          f.step({ ...wait, request: 2 })
+          ok(kernel.awaited(f.config, 2).includes(held), 'it is waited for')
+          const what = [`s:in's hold a (generation ${held}), not confirmed given back`]
+          const all = left === 'by a stop' ? [1, 2] : [2]
+          equal(
+            over(f.step({ kind: 'released', hold: held, outcome: OK })),
+            all.map((request) => [request, what]),
+            `left ${left}, whoever waits for it is told`,
+          )
+        }
 
       // What is listed keeps its place, though it is in doubt again once more was given up on
       const e = bench(kernel)

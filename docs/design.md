@@ -495,7 +495,8 @@ wants still has none, however long it takes, and an answer that has a `done` is 
 - **A clock can call in as it is read, and as a timer is taken back.** What ends then has no deadline and leaves no
   timer.
 - **A deadline is measured on the clock's `elapsed()`**, and on its `now()` only where it has none. A clock that throws
-  as a timer is set costs that deadline: a fault says so, and what it was for is waited for as long as it takes.
+  as it is read for one, or as its timer is set, costs that deadline: a fault says so, and what it was for is waited for
+  as long as it takes, or until something with a deadline waits for it too.
 - **At the deadline each thing is looked at again.** What never began never will, and is not reported. What has ended
   and was not acknowledged is taken as it ended. A release that is called with no time left, as one that was queued or
   that waited behind a hold given up on just now, is called without its scheduler and has the turn it is called in to
@@ -505,7 +506,10 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   why. Each stop and drain that waited for it lists it once in what it gives, beside the answers and writes it dropped.
   The kernel is told by the input `abandoned`, and acquires nothing in place of that hold. What was in doubt before a
   stop is listed as it leaves each state: what never came to be held, as declared, and then the rest in the order each
-  did.
+  did. A hold whose update could not say that it cleaned up stays in doubt until it is given back, and is listed by
+  whatever waits for it then, whenever that was asked for.
+- **What was given up on before a stop or a drain was asked for is owed by nobody**, so that one neither waits for it
+  nor lists it, and can give `[]` though it has not ended. The defect of when it was given up on is what says so.
 - **What is in use is never released**, even then. What its exit gives back after it goes on, in order. It is
   released once, when the last borrow or update that has it returns, and nothing waits for that.
 - **One that waits its turn on an exit is given up on by its own limit**, though its release was not asked for yet. The
@@ -2154,9 +2158,9 @@ about one of these.
 - **What waits behind a hold that is in use.** On one exit it waits up to the whole deadline, and goes on as the hold in
   use is given up on. It could go on once the grace for borrowers is over, which gives it time of its own to end in
   and gives up the order sooner.
-- **An entry for what one stop gave up, in a later one.** A stop lists what it waited for itself. One that is asked for
-  after another gave up on something does not mention it, and finds only that its slot is blocked where that state was
-  still there.
+- **An entry for what one stop gave up, in a later one.** A stop lists what it waited for itself, and what was in doubt
+  in a state that it stops. So one that is asked for after another gave up on something mentions it where the state
+  that held it is there still, and does not where that has been left or stopped.
 - **A borrow that outlives its work.** It is reported as a defect of its own when its time is over, and its instance
   stays as it was for whoever else borrows it. A stop of the state that did the work waits for the instance and not
   for that borrow by itself.

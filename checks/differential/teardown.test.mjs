@@ -29,6 +29,10 @@ const deferred = () => {
   const promise = new Promise((yes, no) => ([resolve, reject] = [yes, no]))
   return { promise, resolve, reject }
 }
+/** Long enough for all that can go on without the clock to have done so. */
+const enough = async () => {
+  for (let i = 0; i < 6; i++) await turn()
+}
 /** What a promise gave, or that it waits still. */
 const track = (promise) => {
   const seen = { now: 'waits' }
@@ -161,11 +165,17 @@ const borrower = (name) => {
 for (const [name, kernel] of Object.entries({ core, reference })) {
   // holds: held.teardown-budget
   test(`${name}: a limit is a finite number of ms from 0, and one that is none is refused before anything stops`, async (t) => {
+    for (const none of [null, 500, '500', true]) {
+      assert.throws(() => make(kernel, t, { teardown: none }), /^TypeError: teardown is .*, and must be an object$/)
+      const { h } = make(kernel, t)
+      h.start('s', define({}), undefined, 'me')
+      for (const ask of [() => h.stop('s', none), () => h.stop(undefined, none), () => h.drain('me', none)])
+        assert.throws(ask, /^TypeError: the limit of a stop or a drain is .*, and must be an object$/)
+      assert.notEqual(h.read('s'), undefined, 'it runs still')
+    }
     for (const bad of [-1, NaN, Infinity, '5', null, {}]) {
-      if (bad !== null) {
-        assert.throws(() => make(kernel, t, { teardown: { timeoutMs: bad } }), /teardown\.timeoutMs is .* finite/)
-        assert.throws(() => make(kernel, t, { teardown: { borrowGraceMs: bad } }), /teardown\.borrowGraceMs is/)
-      }
+      assert.throws(() => make(kernel, t, { teardown: { timeoutMs: bad } }), /teardown\.timeoutMs is .* finite/)
+      assert.throws(() => make(kernel, t, { teardown: { borrowGraceMs: bad } }), /teardown\.borrowGraceMs is/)
       const { h } = make(kernel, t)
       h.start('s', define({}), undefined, 'me')
       assert.throws(() => h.stop('s', { withinMs: bad }), { name: 'TypeError', message: /^withinMs is/ })
@@ -2299,6 +2309,287 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     assert.equal(o.log.includes('release a'), true)
     clock.advance(600)
     assert.deepEqual(defects, [])
+  })
+
+  // holds: held.abandonment-visible
+  test(`${name}: a handle whose update could not be read is given back by nobody, though its borrower returns past the limit`, async (t) => {
+    for (const borrowed of [false, true]) {
+      const { h, clock, defects } = make(kernel, t)
+      const log = []
+      const b = borrower('a')
+      h.start(
+        's',
+        define({
+          data: { key: 1 },
+          holds: {
+            a: {
+              ...follows,
+              acquire: () => 'a',
+              release: (held) => void log.push(held),
+              update: () =>
+                // oxlint-disable-next-line unicorn/no-thenable -- one whose end nobody can read
+                Object.defineProperty({}, 'then', {
+                  get: () => {
+                    throw new Error('unreadable')
+                  },
+                }),
+            },
+          },
+          ...(borrowed && { run: b }),
+          on: SET,
+        }),
+      )
+      await enough()
+      void h.send('s', { type: 'SET', key: 2 }).catch(nothing)
+      await enough()
+      const stopped = track(h.stop('s'))
+      await enough()
+      if (borrowed) {
+        assert.equal(stopped.now, 'waits', 'its borrower may use it still')
+        clock.advance(10_000)
+        await enough()
+        assert.equal(defects.length, 4, defects.join('; '))
+        b.uses[0].ended.resolve()
+        await enough()
+      }
+      assert.match(stopped.now[0], /^s's hold a \(generation \d+\), not confirmed given back$/)
+      assert.deepEqual([log, defects.length], [[], borrowed ? 4 : 1], 'and nothing more is said of it')
+      assert.deepEqual([clock.pending(), h.idle(), h.faults], [0, true, []], 'nothing is timed')
+    }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: an acquire that is wanted still has no deadline, though what it is to be acquired with has changed`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    const o = outside()
+    const update = (_held, key) => void o.log.push(`update to ${key}`)
+    h.start('s', define({ data: { key: 1 }, holds: { a: { ...o.hold('a'), ...follows, update } }, on: SET }))
+    await enough()
+    void h.send('s', { type: 'SET', key: 2 })
+    await enough()
+    assert.equal(clock.pending(), 0, 'nothing was told to end')
+    clock.advance(20_000)
+    await o.end('acquire a')
+    await enough()
+    assert.deepEqual([o.log, defects], [['acquire a', 'update to 2'], []])
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a timer that fires before the clock has come that far has its time come all the same`, async (t) => {
+    const clock = withTurns()
+    let behind = 0
+    const { h } = make(kernel, t, { clock: { ...clock, elapsed: () => clock.now() - behind } })
+    const release = async () => {}
+    const b = borrower('a')
+    h.start('s', define({ holds: { a: { acquire: nothing, release }, b: { acquire: nothing, release } }, run: b }))
+    await enough()
+    const stopped = track(h.stop('s'))
+    await enough()
+    behind = 0.4
+    clock.advance(10_000)
+    await enough()
+    // What waited behind the one in use was never called by then, so it has the turn it is called in and no more
+    assert.notEqual(stopped.now, 'waits')
+    assert.match(stopped.now.join('; '), /^s's run \(work \d+\), still running; s's hold a [^;]*$/)
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: what one exit gives back runs out of time in its order, whatever order it was given that in`, async (t) => {
+    const clock = withTurns()
+    const { h, defects } = make(kernel, t, { clock })
+    const o = outside()
+    const b = borrower('b')
+    // The second comes to be held before the first, so the exit gives it back first and the other waits for it
+    const a = o.hold('a', { release: async () => void o.log.push('release a') })
+    h.start(
+      's',
+      define({ holds: { a, b: { acquire: () => 'b', release: () => void o.log.push('release b') } }, run: b }),
+    )
+    await enough()
+    await o.end('acquire a')
+    await enough()
+    const stops = [track(h.stop('s')), track(h.stop(undefined, { withinMs: 100 }))]
+    await enough()
+    clock.advance(100)
+    await enough()
+    for (const { now } of stops) assert.match(now.join('; '), /^s's run [^;]*, still running; s's hold b [^;]*$/)
+    assert.deepEqual(o.log, ['acquire a', 'release a'], 'what waited behind it was called, and had its turn')
+    assert.equal(defects.filter((one) => one.includes('hold a')).length, 0, defects.join('; '))
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: of two borrowers the one that is there after their grace is reported, though the other returned`, async (t) => {
+    const { h, clock, defects } = make(kernel, t)
+    const b = borrower('a')
+    h.start('s', define({ holds: { a: { acquire: nothing, release: nothing } }, answers: { USE: b } }))
+    for (let i = 0; i < 2; i++) void h.ask('s', 'USE').outcome
+    await enough()
+    void h.stop()
+    await enough()
+    b.uses[0].ended.resolve()
+    await enough()
+    clock.advance(999)
+    assert.deepEqual(defects, [])
+    clock.advance(1)
+    assert.match(
+      defects.join('; '),
+      /^s: hold a [^;]* has 1 still borrowing it, 1000 ms after it was to be given back$/,
+    )
+  })
+
+  // holds: held.abandonment-visible
+  test(`${name}: what was given up on and ends well after all is not said again`, async (t) => {
+    const given = make(kernel, t)
+    const end = deferred()
+    given.h.start('s', define({ run: { work: () => end.promise } }))
+    await enough()
+    const stopped = track(given.h.stop('s'))
+    given.clock.advance(10_000)
+    await enough()
+    assert.match(stopped.now.join('; '), /^s's run [^;]*, still running$/)
+    assert.equal(given.defects.length, 1)
+    end.resolve('fine')
+    await enough()
+    assert.equal(given.defects.length, 1, given.defects.join('; '))
+
+    // Nor a borrow that outlived its work, once what it borrows has been given back for it
+    const { h, clock, defects } = make(kernel, t)
+    const log = []
+    const back = deferred()
+    const work = async (_input, { use }) => {
+      void use('a', () => back.promise).catch(nothing)
+      await turn()
+    }
+    h.start('s', define({ holds: { a: { acquire: nothing, release: () => void log.push('release') } }, run: { work } }))
+    await enough()
+    void h.stop('s')
+    clock.advance(10_000)
+    await enough()
+    const before = defects.length
+    assert.deepEqual([log, before > 0], [[], true])
+    back.resolve('fine')
+    await enough()
+    assert.deepEqual([log, defects.length], [['release'], before], defects.join('; '))
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a borrow that goes with its hold leaves no timer of its own, where that had longer`, async (t) => {
+    const { h, clock } = make(kernel, t)
+    const work = async (_input, { use }) => {
+      void use('a', () => new Promise(nothing)).catch(nothing)
+      await turn()
+    }
+    h.start('s', define({ holds: { a: { acquire: nothing, release: nothing } }, run: { work } }))
+    await enough()
+    const stops = [track(h.stop('s'))]
+    await enough()
+    stops.push(track(h.stop(undefined, { withinMs: 100 })))
+    await enough()
+    clock.advance(100)
+    await enough()
+    for (const { now } of stops) assert.match(now.join('; '), /^s's hold a [^;]*, not confirmed given back$/)
+    assert.deepEqual([clock.pending(), h.idle()], [0, true])
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a clock that cannot say the time costs a deadline, and nothing that was to be given back`, async (t) => {
+    for (const way of ['stop', 'drain', 'move'])
+      for (const releases of [true, false]) {
+        const at = `${way}, a release that ${releases ? 'ends' : 'hangs'}`
+        const clock = manualClock()
+        let broken = false
+        const elapsed = () => {
+          if (broken) throw new Error('no time')
+          return clock.now()
+        }
+        const { h, defects } = make(kernel, t, { clock: { ...clock, elapsed } })
+        const log = []
+        const release = () => (log.push('release'), releases ? undefined : new Promise(nothing))
+        const inner = { holds: { a: { acquire: nothing, release } }, run: { work: () => new Promise(nothing) } }
+        const states = { in: { ...inner, on: { GO: () => ({ at: 'out' }) } }, out: {} }
+        h.start('s', define({ initial: 'in', states }), undefined, 'pack')
+        await enough()
+        broken = true
+        const done = track(
+          way === 'stop' ? h.stop('s') : way === 'drain' ? h.drain('pack') : h.send('s', { type: 'GO' }),
+        )
+        await enough()
+        assert.deepEqual(log, ['release'], `${at}: it is called`)
+        assert.ok(h.faults.length > 0 && h.faults.every(({ message }) => message === 'no time'), at)
+        broken = false
+        clock.advance(20_000)
+        await enough()
+        assert.deepEqual([defects, clock.pending()], [[], 0], `${at}: it has no deadline`)
+        if (way === 'move') assert.equal(done.now, undefined, `${at}: and the move was taken`)
+        else assert.equal(done.now, 'waits', `${at}: and what asked for it waits`)
+        // One that has a limit once the clock can say the time again gives it to what had none
+        const stopped = track(h.stop(undefined, { withinMs: 50 }))
+        await enough()
+        clock.advance(50)
+        await enough()
+        const kept = releases ? '' : "; s:in's hold a [^;]*, not confirmed given back"
+        assert.match(stopped.now.join('; '), new RegExp(`^s:in's run [^;]*, still running${kept}$`), at)
+      }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a clock that fails some of the times it is read never has a deadline come sooner`, async (t) => {
+    // Each of these is read as the stop is asked for, as its timer is set and as the release is called
+    for (let good = 0; good < 8; good++) {
+      const clock = withTurns()
+      let reads = Infinity
+      const elapsed = () => {
+        if (reads === 0) throw new Error('no time')
+        reads--
+        return clock.now()
+      }
+      const { h, defects } = make(kernel, t, { clock: { ...clock, elapsed } })
+      const o = outside()
+      const b = borrower('b')
+      const holds = { b: { acquire: nothing, release: nothing }, a: o.hold('a', { quick: ['acquire'] }) }
+      h.start('s', define({ holds, run: b }))
+      await enough()
+      reads = good
+      const stopped = track(h.stop('s'))
+      await enough()
+      const at = `after ${good} reads: ${defects.join('; ')}`
+      assert.deepEqual([stopped.now, defects, o.log], ['waits', [], ['acquire a']], at)
+      // It is called once what is before it on its exit has gone, which is past the grace where there is one
+      clock.advance(9_000)
+      b.uses[0].ended.resolve()
+      await enough()
+      assert.equal(o.log.at(-1), 'release a', at)
+      assert.equal(stopped.now, 'waits', at)
+      // The third is of when its instance retires, and without that nobody can say how long a borrower has had
+      const reported = /^s: hold b [^;]* has 1 still borrowing it, 1000 ms after it was to be given back$/
+      assert.match(defects.join('; '), good < 3 ? /^$/ : reported, at)
+      reads = Infinity
+      await o.end('release a')
+      await enough()
+      h.close('over')
+    }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a borrower has its grace said in whole by a clock that can no longer say how long it was`, async (t) => {
+    const clock = manualClock()
+    let broken = false
+    const elapsed = () => {
+      if (broken) throw new Error('no time')
+      return clock.now()
+    }
+    const { h, defects } = make(kernel, t, { clock: { ...clock, elapsed } })
+    h.start('s', define({ holds: { a: { acquire: nothing, release: nothing } }, run: borrower('a') }))
+    await enough()
+    void h.stop('s')
+    await enough()
+    broken = true
+    clock.advance(1_000)
+    await enough()
+    assert.match(
+      defects.join('; '),
+      /^s: hold a [^;]* has 1 still borrowing it, 1000 ms after it was to be given back$/,
+    )
   })
 
   // holds: held.teardown-budget
