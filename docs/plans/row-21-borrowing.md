@@ -187,8 +187,12 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 - Change files, click or check faster than a status is read. Each began the read anew, so nothing was shown until they
   stopped. The session then read in a loop of its own, which clicks and checks still began anew, and which said nothing
   of a read that failed while files changed. The owner has one read under way now. What asks meanwhile is remembered,
-  and one more read follows it for all of that. So one that never ended would hide every change of that selection after
-  it, and nothing would say so.
+  and one more read follows it for all of that. So one that never ends hides every change of that selection after it.
+  It holds up the next repository that is selected too, which is opened once nobody borrows the last. Nothing here says
+  so.
+- Have a repository fail to close as it is opened, then select another and close that in one turn. What said that the
+  first was open still was cleared as the second was selected, and nothing said it again, so the owner looked as if it
+  could be started again. The owner keeps that for as long as it runs, apart from what went wrong last.
 - Give `@apackdev/git` no watch. Its watcher starts all the same and logs that, so `CHECK` said that it was watched. It
   said so too where Git's own files were watched and the tree was not. What the repository says of its watches counts
   now, beside whether any is open.

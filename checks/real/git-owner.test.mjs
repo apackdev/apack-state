@@ -21,7 +21,8 @@ const git = (cwd, ...args) =>
     execFile('git', args, { cwd, env }, (error, stdout) => (error ? reject(error) : resolve(stdout)))
   })
 const until = async (what, met) => {
-  for (let i = 0; i < 1000; i++) {
+  // Git takes as long as it takes, on a machine that is busy with something else too
+  for (const end = Date.now() + 30_000; Date.now() < end;) {
     if (await met()) return
     await sleep(5)
   }

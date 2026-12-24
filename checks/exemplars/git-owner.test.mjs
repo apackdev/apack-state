@@ -162,6 +162,7 @@ const running = async (t, kernel, a = {}) => {
     stop: (ref) => sys.stop(at[ref]),
     tell: (ref, event) => void sys.send(at[ref], event),
     failure: () => sys.read(at.git).data.failure,
+    unclosed: () => sys.read(at.git).data.unclosed,
     check: () => sys.ask(at.git, 'CHECK').outcome,
     ask: (ref, what, args) => sys.ask(at[ref], what, args).outcome,
   }
@@ -286,6 +287,7 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
       await closed.select('B')
       await closed.settled()
       assert.ok(closed.log.includes('open B'), 'one that was closed is no reason to open no other')
+      assert.equal(closed.unclosed(), null, 'nor to start no other owner')
       for (const which of ['making', 'closing', 'both']) {
         const app = await running(t, kernel, {
           making: which === 'closing' ? fails('no watcher') : wrong('no watcher'),
@@ -328,6 +330,16 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
     app.tell('git', { type: 'CLOSE' })
     await app.settled()
     assert.deepEqual([app.failure(), app.shown().selection], ['still locked', null])
+    // And for as long as this owner runs, since whoever starts another has to know
+    app.tell('git', { type: 'SELECT', directory: 'B' })
+    app.tell('git', { type: 'CLOSE' })
+    await app.settled()
+    assert.equal(app.unclosed(), 'still locked')
+    const unmade = await running(t, kernel, { making: fails('no watcher'), closing: fails('still locked') })
+    unmade.tell('git', { type: 'SELECT', directory: 'B' })
+    unmade.tell('git', { type: 'CLOSE' })
+    await unmade.settled()
+    assert.equal(unmade.unclosed(), 'no watcher, and it was not closed: still locked')
     await app.select('B')
     await app.settled()
     assert.deepEqual(among(app.log, 'close A', 'open B'), ['close A'])
@@ -354,12 +366,14 @@ for (const [name, kernel] of Object.entries({ reference, core })) {
       ['1', '"],1,"y'],
       ['1"],1,"', 'y'],
       ['', '1.1 of y'],
+      ['1', 'x",1,"y'],
+      ['1",1,"x', 'y'],
     ]) {
       await app.restart(undefined, run)
       await app.select(directory)
       seen.add(app.screen().selection)
     }
-    assert.equal(seen.size, 5, [...seen].join('; '))
+    assert.equal(seen.size, 7, [...seen].join('; '))
   })
 
   test(`${name}: a check that watches anew is accounted for as the first watch is`, async (t) => {

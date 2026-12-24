@@ -10,8 +10,8 @@
 // sends it with what it asks, through both states that pass its ask on.
 //
 // Each of the two says or asks what is selected as it starts, so neither is left with what the other had before. An
-// owner is started again only once its stop has ended, and where nothing was reported that it could not close: another
-// run of a state waits for nothing that the one before it held.
+// owner is started again only once its stop has ended, and where neither its `unclosed` nor what was reported as it
+// stopped says that a repository is open still: another run of a state waits for nothing that the one before it held.
 import { given, type Kernel } from '../contract/index.ts'
 import { answered, defineNet, type Read } from '../door/index.ts'
 import { equal, ok } from '../conformance/expect.ts'
@@ -62,6 +62,11 @@ const messageOf = (error: unknown): string => {
     return 'an unreadable error'
   }
 }
+
+/** The code by which a hold is told that what it held is open still, so that nothing is opened after it. */
+const UNCLOSED = 'HOLD_RELEASE_UNCONFIRMED'
+const saysUnclosed = ({ error }: { readonly error?: unknown }): boolean =>
+  typeof error === 'object' && error !== null && 'code' in error && error.code === UNCLOSED
 
 /** Does each in turn, whatever became of those before, and throws what went wrong with any. */
 const inTurn = async (...steps: (() => unknown)[]): Promise<void> => {
@@ -189,8 +194,17 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
     stopped.catch(() => {})
     return stopped
   }
-  /** Joins what the watcher began before the repository is closed, and closes that whatever became of the watcher. */
-  const close = (): Promise<void> => inTurn(stop, () => repository.close())
+  /**
+   * Joins what the watcher began before the repository is closed, and closes that whatever became of the watcher. Where
+   * it cannot be, it says so after what it was closed for.
+   */
+  const close = async (why = ''): Promise<void> => {
+    try {
+      await inTurn(stop, () => repository.close())
+    } catch (error) {
+      throw Object.assign(new Error(why + messageOf(error)), { code: UNCLOSED })
+    }
+  }
 
   try {
     if (signal.aborted) throw new Error('it was let go before it was watched')
@@ -210,13 +224,7 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
       void stop()
     }
   } catch (cause) {
-    try {
-      await close()
-    } catch (error) {
-      // What a hold failed with is said with its cause after it, so that is why this was not closed
-      const unclosed = new Error(`${messageOf(cause)}, and it was not closed`, { cause: error })
-      throw Object.assign(unclosed, { code: 'HOLD_RELEASE_UNCONFIRMED' })
-    }
+    await close(`${messageOf(cause)}, and it was not closed: `)
     throw cause
   }
 
@@ -225,7 +233,7 @@ const openSession = async (git: Git, { id, directory }: Read<Selection>, { signa
     readStatus: (): Promise<Files> => repository.readStatus(),
     /**
      * Looks for what no event told of, and says whether all of it is watched once that is done: a watcher may start
-     * without a watch it could not have, and says so to its repository alone.
+     * without a watch it could not have, and whoever started it is not told. Its repository is.
      */
     check: async (): Promise<boolean> => {
       if (watching) await watcher?.check()
@@ -262,7 +270,16 @@ const net = defineNet<Net>()
 
 type OwnerShape = {
   /** The last selection and how many there were, with its directory until it is closed. */
-  data: { run: string; count: number; selection: string; directory: string | null; failure: string | null }
+  data: {
+    run: string
+    count: number
+    selection: string
+    directory: string | null
+    /** What went wrong with the last selection, until something of it goes well. */
+    failure: string | null
+    /** Why a repository could not be closed. It stays, whatever is selected since: that one is open still. */
+    unclosed: string | null
+  }
   /** Which run of its owner this is, as no other is. */
   given: { run: string }
   holds: { session: RepositorySession | null }
@@ -273,8 +290,9 @@ type OwnerShape = {
   }
 }
 /**
- * Whether it is being read, and once more after that, with what was staged since that read began. That is shown as
- * staged as the read ends, and until another ends well.
+ * Whether it is being read, and once more after that, with what was staged since that read began. Where the read ends
+ * well, that is shown as staged beside what it read, until another ends well. Where it fails, neither is shown, and it
+ * is the next that says what was staged.
  */
 type Reading = { reading: 'no' | 'once' | 'again'; staged: string[] }
 const begun: Reading = { reading: 'once', staged: [] }
@@ -295,7 +313,7 @@ const opened = (session: RepositorySession | null): RepositorySession => {
 /** Owns the repository that is selected: the one place that opens, uses and closes it. */
 export const owner = (git: Git) =>
   net.define('git')<OwnerShape, { type: 'CHANGED'; selection: string }>()({
-    data: { run: given, count: 0, selection: '', directory: null, failure: null },
+    data: { run: given, count: 0, selection: '', directory: null, failure: null, unclosed: null },
     initial: 'closed',
     // A panel may show what an owner before this one had open
     entered: ({ tell }) => void tell('panel', { type: 'SELECTED', selection: null }),
@@ -307,7 +325,10 @@ export const owner = (git: Git) =>
         args: ({ selection, directory }) => (directory === null ? null : { id: selection, directory }),
         acquire: async (selection: Selection | null, scope) => selection && (await openSession(git, selection, scope)),
         release: (session) => session?.close(),
-        failed: (failure) => ({ data: { failure: failure.message } }),
+        failed: (failure) => {
+          const { message } = failure
+          return { data: saysUnclosed(failure) ? { failure: message, unclosed: message } : { failure: message } }
+        },
       }),
     }),
     on: {
