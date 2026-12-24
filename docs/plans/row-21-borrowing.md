@@ -108,9 +108,9 @@ the type tests of that commit and then with [those it adds](../../type-tests/wor
 
 | TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
 |---|---:|---:|---:|
-| 5.7.3 | 3,286,673 | 3,606,929 | 3,986,322 |
-| 6.0.3 | 2,238,100 | 2,424,943 | 2,670,417 |
-| 7.0.2 | 2,467,194 | 2,672,169 | 2,919,719 |
+| 5.7.3 | 3,286,673 | 3,464,133 | 3,849,961 |
+| 6.0.3 | 2,238,100 | 2,339,169 | 2,589,387 |
+| 7.0.2 | 2,467,194 | 2,577,045 | 2,830,054 |
 
 ## What would break these guarantees
 
@@ -177,6 +177,12 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   work may settle with is such a promise, and where only one of two promises the work may give settles with one. An
   answer that has no `done` is not held to that last, and nor is what a hold acquires. A helper that is generic in what
   it gives is taken beside a `done` that says it.
+- Give a `done` that takes `{}` to work that finds what it gives by the key its `args` hand it, where that key's is
+  `null`. The work was read with nothing put for the key, a promise passes for `{}`, and `toString` was called on
+  `null`. It is asked with what it will be handed now, so a copy of `{ name: 1 }` is no `{ name?: string }` either.
+- Say that a `done` may be handed no outcome, `(outcome?: Outcome<Profile>)`, beside work that gives a part of a profile
+  or a promise of a number. What it takes was read only of one that is an `Outcome` as it stands, so the work was held
+  to nothing and the `done` was handed `1`.
 - Select a directory, start the Git owner again and select it again, then click what was on the screen from before. The
   owner counts from the beginning, so both were its first selection, and the file was staged. The panel then counted
   what it had shown, which said nothing to the owner of a click already on its way, nor once both were started again.

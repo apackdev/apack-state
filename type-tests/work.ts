@@ -269,6 +269,22 @@ export const unargued = [
       bad: load({ work: async (wrong: number) => wrong + 1, done: () => {} }),
     }),
   }),
+  state<{ data: { n: number }; calls: { go: 'single' } }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      // @ts-expect-error nor does the work of a call that is called with nothing
+      go: single({ work: async (wrong: number) => wrong + 1, done: () => {} }),
+    }),
+  }),
+  state<{ data: { n: number }; calls: { go: 'single' } }>()({
+    data: { n: 0 },
+    // @ts-expect-error whether it says what it gives or its done does
+    loads: (load) => ({ bad: load({ work: fetchedBy, done: users }) }),
+    calls: ({ single }) => ({
+      // @ts-expect-error of a call too
+      go: single({ work: fetchedBy, done: users }),
+    }),
+  }),
   state<{ data: { n: number } }>()({
     data: { n: 0 },
     holds: (hold) => ({
@@ -388,6 +404,7 @@ declare const fetched: <T>() => Promise<T>
 declare const kept: <T>() => T
 declare const keptFor: <T>(input: unknown) => T
 declare const fetchedFor: <T>(input: unknown) => Promise<T>
+declare const fetchedBy: <T>(input: number) => Promise<T>
 type User = { id: string }
 const users = (outcome: Outcome<User>) => (outcome.ok ? { data: { n: outcome.value.id.length } } : undefined)
 export const said = reading({
@@ -457,6 +474,11 @@ declare const wrapped: <T>(input: T) => Promise<{ it: T }>
 declare const copied: <T>() => { [K in keyof T]: T[K] } | Promise<{ [K in keyof T]: T[K] }>
 declare const someOrCount: <T>() => Partial<T> | Promise<number>
 declare const someOrCountFor: <T>(input: unknown) => Partial<T> | Promise<number>
+declare const copyOf: <T extends object>(input: T) => Promise<Readonly<T>>
+declare const partOf: <T extends object>(input: T) => Promise<Partial<T>>
+declare const answered: <K extends keyof Answers>(name: K) => Promise<Answers[K]>
+type Answers = { user: User; none: null; job: Cancellable }
+declare const fieldOf: <T extends { at: unknown }>(input: T) => Promise<T['at']>
 declare const copiedOrCount: <T>() => { [K in keyof T]: T[K] } | Promise<number>
 declare const firstOf: <T>(input: readonly T[]) => Promise<T>
 /** What only may have a name or an address. */
@@ -540,6 +562,19 @@ export const wider = reading({
     sameSoon: load({ args: () => ({ id: 'a' }), work: sameSoon, done: users }),
     wrapped: load({ args: () => 1, work: wrapped, done: (outcome: Outcome<{ it: number }>) => void outcome }),
     firstOf: load({ from: ['ids'], args: ({ ids }) => ids, work: firstOf, done: text }),
+    // As is a copy or a part of it, and what is found by it
+    copyOf: load({ args: () => ({ name: 'a' }), work: copyOf, done: named }),
+    partOf: load({ args: () => ({ name: 'a' }), work: partOf, done: named }),
+    answered: load({ args: () => 'user' as const, work: answered, done: users }),
+    // However its `done` says the outcome
+    maybeTold: load({ work: fetched, done: (outcome?: Outcome<User>) => void outcome }),
+    fieldsTold: load({ work: fetched, done: (outcome: { ok: boolean; value?: User }) => void outcome }),
+    fieldsSame: load({
+      args: () => ({ id: 'a' }),
+      work: sameLater,
+      done: (outcome: { ok: boolean; value?: User }) => void outcome,
+    }),
+    failedTold: load({ work: fetched, done: (outcome: { ok: boolean }) => void outcome }),
     parsedText: load({ work: parsedText, done: (outcome: Outcome<{ id: string }>) => void outcome }),
     // One generic in all it gives is of whatever is said, though a promise of anything would pass for these
     whatever: load({ work: fetched, done: anything }),
@@ -563,7 +598,6 @@ declare const thenabled: (outcome: Outcome<{ then(done: (value: number) => void)
 declare const cancel: (outcome: Outcome<{ cancel(): void }>) => void
 declare const found: (input: number) => Promise<string | undefined>
 declare const maybeJob: () => Cancellable | { cancel(): void }
-declare const maybeThenable: () => { then?: (done: (value: number) => void) => void; cancel(): void }
 declare const profiles: (outcome: Outcome<Profile[]>) => void
 declare const cachedOrNone: () => User | Promise<User | null>
 declare const cachedOther: () => User | Promise<{ name: number }>
@@ -608,6 +642,8 @@ export const saidWrong = reading({
     only: load({ work: cancellable, done: cancel }),
     // @ts-expect-error with `args` too
     onlyGiven: load({ from: ['ids'], args: ({ ids }) => ids.length, work: cancellable, done: cancel }),
+    // @ts-expect-error or may have, though what is handed is told apart from that by nothing
+    onlyMaybe: load({ work: cancellable, done: (outcome: Outcome<{ cancel?(): void }>) => void outcome }),
     // @ts-expect-error nor may what it says have nothing in common with what the work gives
     unlike: load({ work: async () => ({ data: 1 }), done: named }),
     // @ts-expect-error whether that is an object or not
@@ -658,8 +694,6 @@ export const saidWrong = reading({
     besides: load({ work: maybeJob, done: cancel }),
     // @ts-expect-error nor what a promise settles with that may be one
     besidesLater: load({ work: lazily(maybeJob), done: cancel }),
-    // @ts-expect-error nor what may be followed, though it need not be
-    maybeFollowed: load({ work: maybeThenable, done: cancel }),
     unlikeNone: load({
       // @ts-expect-error nor what it has nothing in common with, though it may be handed nothing too
       work: async () => ({ data: 1 }),
@@ -715,6 +749,34 @@ export const saidWrong = reading({
     same: load({ args: () => ({ id: 1 }), work: same, done: users }),
     // @ts-expect-error or than a promise of that settles with
     sameLater: load({ args: () => ({ id: 1 }), work: sameLater, done: users }),
+    // @ts-expect-error whatever a promise of it passes for
+    sameObject: load({ args: () => 1, work: sameLater, done: something }),
+    // @ts-expect-error nor may a copy of that, though all its `done` says may be missing
+    copyOf: load({ args: () => ({ name: 1 }), work: copyOf, done: named }),
+    // @ts-expect-error or part of one
+    partOf: load({ from: ['n'], args: ({ n }) => ({ name: n }), work: partOf, done: named }),
+    // @ts-expect-error nor what is found by what it is handed, where that is nothing
+    answered: load({ args: () => 'none' as const, work: answered, done: anything }),
+    // @ts-expect-error or is a promise with more to it
+    answeredJob: load({ args: () => 'job' as const, work: answered, done: cancel }),
+    // @ts-expect-error nor a field of what it is handed
+    fieldOf: load({ args: () => ({ at: null }), work: fieldOf, done: anything }),
+    // @ts-expect-error nor is a `done` told less where it says its outcome in another way: as one there may not be
+    maybeTold: load({ work: someOrCount, done: (outcome?: Outcome<{ name?: string }>) => void outcome }),
+    // @ts-expect-error as one beside another thing
+    orTold: load({ work: someOrCount, done: (outcome: Outcome<{ name?: string }> | null) => void outcome }),
+    // @ts-expect-error or as what an outcome has
+    fieldsTold: load({ work: someOrCount, done: (outcome: { ok: boolean; value?: Profile }) => void outcome }),
+    // @ts-expect-error in each of its two
+    bothTold: load({ work: someOrCount, done: (told: { ok: true; value: Profile } | { ok: false }) => void told }),
+    copyTold: load({
+      args: () => ({ name: 1 }),
+      // @ts-expect-error where what it is handed is a copy too
+      work: copyOf,
+      done: (told: { ok: true; value: Profile } | { ok: false }) => void told,
+    }),
+    // @ts-expect-error nor is one of a promise that says it so
+    promiseTold: load({ work: kept, done: (outcome?: Outcome<Promise<number>>) => void outcome }),
     // @ts-expect-error nor may one work speak for another that is given in its place
     oneOrOther: load({ work: oneOrOther, done: anything }),
     // @ts-expect-error nor what cancels speak for what it is followed to
@@ -753,6 +815,10 @@ export const saidWrong = reading({
     same: single({ args: () => ({ id: 1 }), work: same, done: users }),
     // @ts-expect-error or than it was called with
     called: many({ work: sameLater, done: users }),
+    // @ts-expect-error nor may a copy of what its `args` hand it, though all its `done` says may be missing
+    copyOf: single({ args: () => ({ name: 1 }), work: copyOf, done: named }),
+    // @ts-expect-error nor what is found by that, where it is nothing
+    answered: many({ args: () => 'none' as const, work: answered, done: anything }),
     // @ts-expect-error nor may work that gives nothing be said to give something
     nothing: single({ work: async () => {}, done: (outcome: Outcome<{}>) => void (outcome.ok && outcome.value) }),
     nothingGiven: single({
@@ -876,3 +942,82 @@ export const eitherRun = state<{ data: { n: number } }>()({
   // @ts-expect-error and for a run, with `args` too
   run: (run) => run({ args: ({ n }) => n, work: jobOrSoon, done: cancel }),
 })
+
+// Work gives a promise only where there is something to wait for, and what its `done` is handed may be either
+declare const socket: { close(): Promise<number> } | undefined
+declare const flag: boolean
+declare const save: () => Promise<number>
+declare const cache: ReadonlyMap<string, User>
+declare const absent: () => Promise<null>
+declare const refused: () => true | Promise<false>
+const sometimes = state<Either, never, { GET: { answer: number }; PUT: { answer: number } }>()
+// holds: work.result-is-awaited
+export const givenSometimes = sometimes({
+  data: { n: 0 },
+  run: (run) => run({ work: () => socket?.close() }),
+  write: (write) =>
+    write({
+      work: () => (flag ? save() : undefined),
+      done: (outcome) => (outcome.ok ? { data: { n: outcome.value ?? 0 } } : undefined),
+    }),
+  loads: (load) => ({
+    closed: load({
+      work: () => socket?.close(),
+      done: (outcome) => (outcome.ok ? { data: { n: outcome.value ?? 0 } } : undefined),
+    }),
+    given: load({
+      args: () => 1,
+      work: (n) => (n ? save() : undefined),
+      done: (outcome) => (outcome.ok ? { data: { n: outcome.value ?? 0 } } : undefined),
+    }),
+    // One promise that is another's beside a number settles with a number, whatever is said
+    late: load({ work: (): number | Promise<Cancellable> => 1, done: anything }),
+    query: load({ work: (): Query<never> => queried() as Query<never>, done: anything }),
+  }),
+  calls: ({ single, each }) => ({
+    go: single({ work: () => socket?.close(), done: (outcome: Outcome<number | undefined>) => void outcome }),
+    each: each({ args: () => 1, work: () => refused(), done: (outcome: Outcome<boolean>) => void outcome }),
+  }),
+  answers: (answer) => ({
+    GET: answer({ work: () => socket?.close(), done: (outcome) => (outcome.ok ? (outcome.value ?? 0) : 0) }),
+    PUT: answer({
+      prepare: () => 1,
+      work: (n) => (n ? save() : undefined),
+      done: (outcome) => (outcome.ok ? (outcome.value ?? 0) : 0),
+    }),
+  }),
+})
+// holds: work.result-is-awaited
+export const runSometimes = [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    run: (run) =>
+      run({
+        work: () => {
+          if (flag) return save()
+        },
+      }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    run: (run) =>
+      run({
+        work: () => cache.get('a') ?? absent(),
+        done: (outcome) => {
+          if (!outcome.ok) return
+          const value: User | null = outcome.value
+          // @ts-expect-error it may be `null`, which the promise settles with
+          void value.id
+        },
+      }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    run: (run) => run({ work: refused, done: (outcome: Outcome<boolean>) => void outcome }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error nor may its `done` say that it is always handed what there is to wait for
+    run: (run) => run({ work: () => socket?.close(), done: (outcome: Outcome<number>) => void outcome }),
+  }),
+]
