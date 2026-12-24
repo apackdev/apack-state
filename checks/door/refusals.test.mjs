@@ -47,6 +47,23 @@ const ANSWER = (options) => `asked({ data, answers: (answer) => ({ GET: answer($
 
 const USER_NO_NUMBER = `Type 'User' is not assignable to type 'number'.`
 const NUMBER_NO_TEXT = `Type 'number' is not assignable to type 'string'.`
+/** By each compiler, which write the two an `Edit` may be, and look at the two of an outcome, in an order of their own. */
+const eachSays = (latest, others) => ({ typescript: latest, 'typescript-6': others, 'typescript-5.7': others })
+const EDIT = (shape) => `Edit<${shape}, "">`
+const PART = (shape) => `Partial<Givable<DataAt<${shape}, "">>>`
+const NO_FIELD = eachSays(
+  `Object literal may only specify known properties, and 'nn' does not exist in type '${EDIT('Shape')} | ${PART('Shape')}'.`,
+  `Object literal may only specify known properties, and 'nn' does not exist in type '${PART('Shape')} | ${EDIT('Shape')}'.`,
+)
+const CALLED = 'Shape & { calls: { go: "single"; }; }'
+const NO_CHANGE = eachSays(
+  `Type '{ nn: number; }' is not assignable to type '${EDIT(CALLED)} | ${PART(CALLED)}'.`,
+  `Type '{ nn: number; }' is not assignable to type '${PART(CALLED)} | ${EDIT(CALLED)}'.`,
+)
+const NO_OUTCOME = eachSays(
+  `Property 'id' is missing in type '{ readonly ok: true; readonly value: unknown; }' but required in type 'User'.`,
+  `Property 'id' is missing in type '{ readonly ok: false; readonly failure: WorkFailure; }' but required in type 'User'.`,
+)
 const HANDED = 'a done is handed what a promise settles with, and never a promise'
 const NO_PROMISE = (work) => `Type '${work}' is not assignable to type 'Refused<"${HANDED}">'.`
 
@@ -60,6 +77,22 @@ const mistakes = [
     'a load with args, whose done takes something else',
     LOAD(`{ from: ['at'], args: ({ at }) => at, work: user, done: count }`),
     USER_NO_NUMBER,
+  ],
+  [
+    'a load whose done sets a field its state has not',
+    LOAD('{ work: userNow, done: () => ({ data: { nn: 1 } }) }'),
+    NO_FIELD,
+  ],
+  [
+    'a call whose done does, beside work with args',
+    CALL('{ args: () => "a", work: user, done: () => ({ data: { nn: 1 } }) }'),
+    NO_CHANGE,
+  ],
+  ['a load whose done takes no outcome', LOAD('{ work: userNow, done: (user: User) => void user }'), NO_OUTCOME],
+  [
+    'a call whose done takes none, beside work with args',
+    CALL('{ args: () => "a", work: user, done: (user: User) => void user }'),
+    NO_OUTCOME,
   ],
   [
     'a load whose work takes something else',

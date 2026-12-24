@@ -1250,7 +1250,7 @@ export const saidInFull = reading({
     any: load({ work: async () => 1, done: toldAny }),
     object: load({ work: fetchUser, done: toldObject }),
     stopped: load({ work: stopped, done: (outcome: Outcome<boolean>) => void outcome }),
-    named: load({ args: () => ({ name: 'a' }), work: copyOf, done: nameOf }),
+    named: load({ args: () => ({ name: 'a' }), work: copyOf<{ name: string }>, done: nameOf }),
     // @ts-expect-error work that gives nothing gives no value of a success
     none: load({ work: async () => undefined, done: toldAny }),
     // @ts-expect-error nor does one that gives `null`
@@ -1259,7 +1259,7 @@ export const saidInFull = reading({
     count: load({ work: async () => 1, done: toldObject }),
     // @ts-expect-error nor is what its scope says it gives
     stoppedObject: load({ work: stopped, done: something }),
-    // @ts-expect-error nor a copy with a number for a name, though what takes it is generic
+    // @ts-expect-error nor a copy with a number for a name, of which neither says anything where both are generic
     unnamed: load({ args: () => ({ name: 1 }), work: copyOf, done: nameOf }),
   }),
   calls: ({ single, each, many }) => ({
@@ -1278,7 +1278,7 @@ export const saidInFullCalled = reading({
     one: single({ work: async () => 1, done: toldAny }),
     // @ts-expect-error for a call that gives nothing
     keyed: each({ work: async () => undefined, done: toldAny }),
-    many: many({ args: () => ({ name: 'a' }), work: copyOf, done: nameOf }),
+    many: many({ args: () => ({ name: 'a' }), work: copyOf<{ name: string }>, done: nameOf }),
   }),
 })
 
@@ -1308,6 +1308,101 @@ export const handed = handing({
     // @ts-expect-error what may have no `args` may hand it nothing here too
     none: single(mayMake),
     many: many(makes),
+  }),
+})
+declare const getNone: <T>() => Promise<T>
+declare const noArgs: { args: undefined; work: typeof getNone; done: typeof idOf }
+declare const orNoArgs: { args: (() => string) | undefined; work: typeof getFrom; done: typeof idOf }
+// holds: work.result-is-awaited
+export const handedNothing = state<{ data: { n: number }; calls: { none: 'single'; text: { single: string } } }>()({
+  data: { n: 0 },
+  calls: ({ single }) => ({
+    none: single({ args: undefined, work: getNone, done: idOf }),
+    // with no `args` it is what the call is called with, as where none is named
+    text: single({ args: undefined, work: getFrom, done: idOf }),
+  }),
+})
+// holds: work.result-is-awaited
+export const handedNothingWrong = state<{
+  data: { n: number }
+  calls: { none: 'single'; every: 'many'; key: 'each' }
+}>()({
+  data: { n: 0 },
+  calls: ({ single, each, many }) => ({
+    none: single(noArgs),
+    // @ts-expect-error which is nothing, for a call that is called with none
+    every: many({ args: undefined, work: getFrom, done: idOf }),
+    // @ts-expect-error and may be nothing, where there may be no `args`
+    key: each(orNoArgs),
+  }),
+})
+
+// What work gives may be by which of two it is handed, and is what it gives for each where it may be handed either
+type Ask = { kind: 'one'; id: string } | { kind: 'none' }
+declare const find: <Q extends Ask>(ask: Q) => Promise<Q extends { kind: 'none' } ? null : User>
+declare const askAny: Ask
+declare const idOrNone: (outcome: Outcome<User | null>) => void
+type Finds = { data: { n: number }; calls: { one: { single: Ask }; key: { each: Ask }; every: 'many' } }
+// holds: work.result-is-awaited
+export const handedEither = [
+  state<Finds>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      asked: load({ args: () => ({ kind: 'one', id: 'a' }) as const, work: find, done: idOf }),
+      // @ts-expect-error a load that asks for none is given none
+      wrong: load({ args: () => ({ kind: 'none' }) as const, work: find, done: idOf }),
+    }),
+    calls: ({ single, each, many }) => ({
+      one: single({ work: find, done: idOrNone }),
+      key: each({ work: find, done: idOrNone }),
+      every: many({ args: () => askAny, work: find, done: idOrNone }),
+    }),
+  }),
+  state<Finds>()({
+    data: { n: 0 },
+    calls: ({ single, each, many }) => ({
+      // @ts-expect-error and so may a call that is called with either
+      one: single({ work: find, done: idOf }),
+      // @ts-expect-error nor is a `null` of any type a `{}` is
+      key: each({ work: find, done: anything }),
+      // @ts-expect-error or whose `args` makes either
+      every: many({ args: () => askAny, work: find, done: idOf }),
+    }),
+  }),
+]
+
+// A `done` that says what it takes tells work written in place after it, which has no parameter, what to be of
+// holds: work.result-is-awaited
+export const doneFirst = state<{ data: { n: number }; calls: { none: 'single'; made: 'each' } }>()({
+  data: { n: 0 },
+  loads: (load) => ({
+    it: load({ done: (outcome: Outcome<User>) => idOf(outcome), work: () => getFrom('/me') }),
+    // @ts-expect-error and holds what it gives to that
+    wrong: load({ done: (outcome: Outcome<User>) => idOf(outcome), work: () => listFrom('/me') }),
+  }),
+  calls: ({ single, each }) => ({
+    none: single({ done: (outcome: Outcome<User>) => idOf(outcome), work: () => getFrom('/me') }),
+    made: each({ args: () => 1, done: (outcome: Outcome<User>) => idOf(outcome), work: () => getFrom('/me') }),
+  }),
+  run: (run) => run({ done: (outcome: Outcome<User>) => idOf(outcome), work: () => getFrom('/me') }),
+  write: (write) => write({ done: (outcome: Outcome<User>) => idOf(outcome), work: () => getFrom('/me') }),
+})
+
+// What is done may be either of two as well, and is handed what both take
+declare const anyOrObject: ((outcome: Outcome<{}>) => void) | ((outcome: Outcome<object>) => void)
+// holds: work.result-is-awaited
+export const doneEither = state<{ data: { n: number }; calls: { one: 'single'; made: 'many' } }>()({
+  data: { n: 0 },
+  loads: (load) => ({
+    it: load({ work: fetchUser, done: anyOrObject }),
+    // @ts-expect-error a number is no object, though one of the two takes any `{}`
+    wrong: load({ work: async () => 1, done: anyOrObject }),
+  }),
+  calls: ({ single, many }) => ({
+    // @ts-expect-error for a call
+    one: single({ work: async () => 1, done: anyOrObject }),
+    // @ts-expect-error with `args` too
+    made: many({ args: () => 1, work: async (n) => n, done: anyOrObject }),
   }),
 })
 

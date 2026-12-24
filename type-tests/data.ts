@@ -1,7 +1,7 @@
 // What a handler is given and what is read from a state: what cannot be assigned, what is handed on as it is, and what
 // a change and a definition hold each field to. Each refusal is under the `@ts-expect-error` that fails the build if
 // it compiles. Nothing here runs.
-import { state, defineNet } from '../door/index.ts'
+import { state, defineNet, type Outcome } from '../door/index.ts'
 import type { System } from '../runtime/index.ts'
 
 declare const sys: System
@@ -192,5 +192,60 @@ export const expired = [
     data: { n: 0 },
     // @ts-expect-error its change is checked against the state's data
     arms: ({ single }) => ({ t: single({ after: 1, expired: () => ({ data: { n: 'wrong' } }) }) }),
+  }),
+]
+
+// So does what is done with what came of work, which gives nothing back where it names only what the state does not
+// have: every field of a change may be left out, so nothing else would say that it changes nothing
+const fails = (): never => {
+  throw new Error('it always does')
+}
+type Counts = { data: { count: number }; calls: { go: 'single'; keyed: 'each' } }
+// holds: data.change-typed
+export const finished = [
+  state<Counts>()({
+    data: { count: 0 },
+    loads: (load) => ({
+      it: load({ work: async () => 1, done: () => ({ data: { count: 1 } }) }),
+      fails: load({ work: fails, done: () => ({ data: { count: 1 } }) }),
+      // @ts-expect-error a field the state has not
+      wrong: load({ work: async () => 1, done: () => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error where the `done` says what it takes
+      wrongSaid: load({ work: async () => 1, done: (_one: Outcome<number>) => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error with `args`
+      wrongArgs: load({ args: () => 1, work: async (n) => n, done: () => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error and of work that never gives anything
+      wrongFails: load({ work: fails, done: () => ({ data: { cuont: 1 } }) }),
+    }),
+    calls: ({ single, each }) => ({
+      // @ts-expect-error a call
+      go: single({ work: async () => 1, done: () => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error a call with `args`
+      keyed: each({ args: () => 1, work: async (n) => n, done: () => ({ data: { cuont: 1 } }) }),
+    }),
+  }),
+  state<Counts>()({
+    data: { count: 0 },
+    run: (run) => run({ work: fails, done: () => ({ data: { count: 1 } }) }),
+    write: (write) => write({ work: async () => 1, done: () => ({ data: { count: 1 } }) }),
+    calls: ({ single, each }) => ({
+      go: single({ work: async () => 1, done: () => ({ data: { count: 1 } }) }),
+      // @ts-expect-error a call of work that never gives anything
+      keyed: each({ work: fails, done: () => ({ data: { cuont: 1 } }) }),
+    }),
+  }),
+  state<{ data: { count: number } }>()({
+    data: { count: 0 },
+    // @ts-expect-error a run
+    run: (run) => run({ work: async () => 1, done: () => ({ data: { cuont: 1 } }) }),
+    // @ts-expect-error a write
+    write: (write) => write({ work: async () => 1, done: () => ({ data: { cuont: 1 } }) }),
+  }),
+  state<{ data: { count: number } }>()({
+    data: { count: 0 },
+    // @ts-expect-error a run of work that never gives anything
+    run: (run) => run({ work: fails, done: () => ({ data: { cuont: 1 } }) }),
+    // @ts-expect-error a write of it
+    write: (write) => write({ args: () => 1, work: fails, done: () => ({ data: { cuont: 1 } }) }),
   }),
 ]
