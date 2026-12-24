@@ -1016,7 +1016,7 @@ export const CLAIMS = [
   // ---- Drain and stop ----
   {
     id: 'drain.waits-for-everything',
-    says: 'A drain of an owner ends only when every piece of work and every release under that owner has settled or was given up on, or the system has closed. It lists what was given up on while it waited. What was given up on before it was asked for is owed by nobody any longer: it was a defect then, and this drain neither waits for it nor lists it.',
+    says: 'A drain of an owner ends only when every piece of work and every release under that owner has settled or was given up on, or the system has closed. It lists what was given up on while it waited. What was given up on before it was asked for is owed by nobody any longer: it was a defect then, and this drain does not wait for it. It lists it only where that is a hold of a state that this drain leaves, since such a hold is in doubt for as long as its state is there.',
     from: `${RFC} §5.1, §11.1`,
     needs: PROTOCOL,
   },

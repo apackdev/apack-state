@@ -57,7 +57,7 @@ export interface Holding extends Instance, Timed {
   given?: true
   /** It was given up on. What still uses it is waited for by nobody but its own release. */
   overdue?: true
-  /** An acquire or an update that was given up on has not settled, and may be at it still. */
+  /** What was called of it last was given up on, has not settled and may be at it still. */
   changing?: true
   /** What its borrowers have, while there are any, and what takes that back once there are none. */
   grace?: Grace

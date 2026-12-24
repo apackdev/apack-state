@@ -512,8 +512,10 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   what its work asked as it is told to end itself: each of those asks is `abandoned`, and the work that answers it is
   told to end in the same step, link by link. A forward is such an answer. It can ask nothing after that. Work that has
   a `done` keeps what it asked, which that `done` can need.
-- **What was given up on before a stop or a drain was asked for is owed by nobody**, so that one neither waits for it
-  nor lists it, and can give `[]` though it has not ended. The defect of when it was given up on is what says so.
+- **What was given up on before a stop or a drain was asked for is owed by nobody**, so that one does not wait for it.
+  A hold of a state that is there still is in doubt, and is listed by what leaves that state. Work, and a hold whose
+  state was left before, are not, so a stop can give `[]` though one of those has not ended. The defect of when it was
+  given up on is what says so.
 - **What is in use is never released**, even then. What its exit gives back after it goes on, in order. It is
   released once, when the last borrow or update that has it returns, and nothing waits for that.
 - **One that waits its turn on an exit is given up on by its own limit**, though its release was not asked for yet. The
@@ -522,8 +524,9 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   and failed later: …`. So is that of an acquire which fails because it was told to end: the first report said that it
   had not ended, and this one says that it has, with nothing held. A borrow that fails late is told to its work where
   that is waited for, and what the work makes of it is how the work ends. Where the work has ended or was given up on,
-  the borrow is the defect. An error is said once of one piece of work that was given up on: what it or a borrow of its
-  fails with after that, where that is the same error, is not one more.
+  the borrow is the defect. An error is said once of one piece of work that was given up on: what it, a cleanup or a
+  borrow of its fails with after that, where that is the same error, is not one more. A text or a number that is thrown
+  is told each time, since nothing says whether it is the same failure.
   What ends late and well is not reported: a handle that comes is given back, and a release is over. So a report with no
   other after it does not say that what it names is still open.
 - **What never settles is handed nothing that keeps the system**: neither the host, a configuration, the clock nor a

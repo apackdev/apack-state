@@ -314,7 +314,6 @@ interface HoldEntry {
   readonly depth: number
   readonly where: string
   readonly name: string
-  /** `leaving`: its state was left while it was being acquired, so it is released when that ends. */
   readonly status: 'acquiring' | 'held' | 'releasing' | 'updating' | 'vacant'
   /** A generation's listener keeps its acquisition cause until revoked. */
   readonly origin?: readonly number[] | undefined

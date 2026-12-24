@@ -90,7 +90,7 @@ export interface Deadlines<T extends Timed> {
 export const deadlines = <T extends Timed>(
   /** What the clock says, or nothing where it could not. */
   elapsed: () => number | undefined,
-  /** Runs something once in so many ms, and gives a way to take that back. */
+  /** Runs something once in so many ms, and gives a way to take that back, or nothing where it could not. */
   timer: (ms: number, run: () => void) => (() => void) | undefined,
   /** The time of all of these has come, in the order each was told. */
   come: (those: readonly T[]) => void,
@@ -133,8 +133,15 @@ export const deadlines = <T extends Timed>(
       come(those)
     })
     // It can have fired before it gave a way to take it back, or a clock called in and all that waited on it has ended
-    if (due.on.size > 0) due.cancel = cancel
-    else cancel?.()
+    if (due.on.size === 0) return cancel?.()
+    due.cancel = cancel
+    if (cancel) return
+    // Nothing will say when their time has come, so they have as long as they take until something gives them less
+    latest = Infinity
+    for (const one of due.on) {
+      delete one.until
+      leave(one)
+    }
   }
 
   return {

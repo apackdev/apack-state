@@ -702,6 +702,73 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       assert.match(defects[0], first === 'work' ? /^s: its run .*, and failed later: disk full$/ : /^s: a borrow of /)
     }
 
+    // A cleanup waits for it too, and is told of after the borrow or before it
+    for (const first of ['cleanup', 'borrow']) {
+      const read = deferred()
+      const { h, clock, defects } = make(kernel, t)
+      const waits = async (who) => {
+        try {
+          await read.promise
+        } finally {
+          if (who !== first) await enough()
+        }
+      }
+      const work = (_input, { use, defer }) => {
+        defer(() => waits('cleanup'))
+        use('a', () => waits('borrow')).catch(nothing)
+        return new Promise(nothing)
+      }
+      h.start('s', state()({ holds: { a: { acquire: () => 1, release: nothing } }, run: { work } }))
+      await enough()
+      void h.stop('s')
+      clock.advance(10_000)
+      await enough()
+      defects.length = 0
+      read.reject(new Error('disk full'))
+      for (let i = 0; i < 3; i++) await enough()
+      assert.equal(defects.length, 1, `${first}: ${defects.join('; ')}`)
+    }
+
+    // What the work says of its own accord is told whatever it says
+    const says = make(kernel, t)
+    const broken = deferred()
+    const telling = (_input, { use, defect }) => {
+      use('a', () => broken.promise).catch(defect)
+      return new Promise(nothing)
+    }
+    says.h.start('s', define({ holds: { a: { acquire: () => 1, release: nothing } }, run: { work: telling } }))
+    await turn()
+    void says.h.stop('s')
+    says.clock.advance(10_000)
+    await turn()
+    broken.reject(new Error('disk full'))
+    await turn()
+    assert.match(says.defects.at(-2), /^s: a borrow of hold a .*, and failed later: disk full$/)
+    assert.equal(says.defects.at(-1), 'the work of s failed outside its outcome: disk full')
+
+    // What is no object says nothing of which failure it is, so two that are equal are both told
+    for (const error of ['timeout', 408, undefined, null]) {
+      const calls = { a: deferred(), b: deferred() }
+      const { h, clock, defects } = make(kernel, t)
+      const work = (_input, { use }) => {
+        for (const [key, call] of Object.entries(calls)) use(key, () => call.promise).catch(nothing)
+        return new Promise(nothing)
+      }
+      const hold = { acquire: () => 1, release: nothing }
+      h.start('s', define({ holds: { a: hold, b: hold }, run: { work } }))
+      await turn()
+      void h.stop('s')
+      clock.advance(10_000)
+      await turn()
+      defects.length = 0
+      for (const call of Object.values(calls)) {
+        call.reject(error)
+        await turn()
+      }
+      const said = ['a', 'b'].map((key) => defects.filter((line) => line.includes(`a borrow of hold ${key} `)).length)
+      assert.deepEqual(said, [1, 1], defects.join('; '))
+    }
+
     // Two pieces of work that borrow the same are two reports, each by the number of its work
     const { h, clock, defects } = make(kernel, t)
     const lent = { acquire: () => 1, release: nothing }
@@ -3469,9 +3536,56 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         [
           how,
           how === 'calls back at once' ? 1 : 0,
-          how === 'throws' ? ['no timers'] : how.startsWith('cannot') ? ['no taking back'] : [],
+          // Asked again for each deadline there is, as a clock that failed once can work by then
+          how === 'throws' ? ['no timers', 'no timers'] : how.startsWith('cannot') ? ['no taking back'] : [],
         ],
       )
     }
+  })
+
+  // holds: held.teardown-budget
+  test(`${name}: a deadline that no timer could be set for bounds nothing, and whatever has one after it does`, async (t) => {
+    for (const calls of [false, true])
+      for (const [then, withinMs] of [
+        ['nothing', Infinity],
+        ['stop', 10_000],
+        ['stop', 100],
+        ['drain', 10_000],
+        // It keeps the limit of every stop that still waits, too
+        ['close', 5_000],
+      ]) {
+        const manual = manualClock()
+        let broken = true
+        const after = (ms, run, purpose) => {
+          // One that throws may call back all the same
+          if (!broken || calls) manual.after(ms, run)
+          if (broken && purpose === 'teardown') throw new Error('no timers')
+          return nothing
+        }
+        const { h, defects } = make(kernel, t, { clock: { ...manual, elapsed: () => manual.now(), after } })
+        const work = () => new Promise(nothing)
+        for (const ref of ['s', 't']) h.start(ref, define({ run: { work } }), undefined, 'me')
+        await turn()
+        const first = track(h.stop('s'))
+        await turn()
+        broken = false
+        // Another that is stopped as soon has all of its time
+        const second = track(h.stop('t'))
+        manual.advance(5_000)
+        await turn()
+        if (then === 'close') h.close('over')
+        else if (then !== 'nothing') void h[then](then === 'drain' ? 'me' : undefined, { withinMs })
+        await turn()
+        const at = []
+        for (let waited = 0; waited < 20_000; waited += 100) {
+          manual.advance(100)
+          await turn()
+          while (at.length < defects.length) at.push(waited + 100)
+        }
+        const how = `${then} ${withinMs}: ${defects.join('; ')}`
+        assert.deepEqual(at, then === 'nothing' ? [5_000] : [Math.min(withinMs, 5_000), withinMs], how)
+        assert.deepEqual([first.now === 'waits', second.now === 'waits'], [then === 'nothing', false], how)
+        assert.deepEqual([...new Set(h.faults.map(({ message }) => message))], ['no timers'])
+      }
   })
 }

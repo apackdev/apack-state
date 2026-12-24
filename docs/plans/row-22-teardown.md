@@ -197,13 +197,17 @@ Each was changed in a copy of the tree, and failed the check beside it.
 | `answer.ends-once` | Let an answer nobody wants ask more | `an answer nobody has a use for any more ends with all that it asked…` |
 | `held.abandonment-visible` | Take back a borrower's timer before anyone hears how what is given up on ends | `an update that ends as its borrower's timer is taken back…` |
 | `held.abandonment-visible` | Say what a borrow failed with where its work was said to fail with that | `a borrow that fails once it was given up on is said once…` |
+| `held.abandonment-visible` | Take two failures that are one text for one | The same |
+| `held.abandonment-visible` | Say only the first half of why a late acquire may have left something held | `what ends late settles nothing again…` |
+| `held.teardown-budget` | Keep the deadline of what no timer could be set for | `a deadline that no timer could be set for bounds nothing…` |
 
 Of 103 such changes to the host, 102 fail a test. The other takes away a guard older than this row, by which a release
 cannot be skipped, and nothing asks for one to be. All 18 to how the kernels find what a stop waits for fail one, and
 so do 11 to how a borrow's callback is called and followed. 15 more were made to what a later review had changed, and
 each fails one. So do all 29 to what the review after that had changed. The next review made its own, found 11 that no
 test noticed, and each of those fails one now, as do 12 to what was changed for it, and 13 to what was changed for the
-one after. Lines of the host and the kernels whose absence no test could tell were removed.
+one after. So do 18 to what was changed in the host for the last. Lines of the host and the kernels whose absence no
+test could tell were removed.
 
 ## Minimal failures
 
@@ -274,6 +278,13 @@ one after. Lines of the host and the kernels whose absence no test could tell we
   committed, and what the state held was never given back. From a `stop` or a `drain` it was thrown to the caller.
 - Give a system `teardown: 500`, or a stop `5`. Each meant the default, and nothing said so. Both are refused now, as
   `withinMs: null` was.
+- Have a clock's `after` throw once, as a stop sets its deadline, and stop again. What was to end by the first deadline
+  had none, and was taken to have one: every later stop, drain and close waited for it without end. It is let go of
+  now, so whatever gives it a deadline next does.
+- Have two borrows of work that was given up on fail with the text `timeout`. The second was taken for the first and
+  said by nobody. Only an object is the same failure now.
+- Have a borrow and then a cleanup of such work fail with one error. It was said twice, and in the other order once.
+- Give up on an acquire that then fails unable to say whether it left something held. Its report left out why.
 - Fail 20,000 releases of one stop. Each more that it listed copied the list, so the stop took 3.6 s, and takes 1.3 s.
 
 ## What is not known

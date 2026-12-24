@@ -65,8 +65,8 @@ const calling = (fn: Work, input: unknown, signal: WorkScope['signal'], now: () 
       : { kind: 'unchecked', value: fn(input, scope) }
   })
 
-/** Has what reports a cleanup's failure say `heard` of the error it reports, as well as whoever is told of it. */
-const reporting = (reach: Reach, heard: (error: unknown) => unknown): Reach => {
+/** Has what reports a cleanup's failure say `heard` of the error it reports, and whoever is told of it if nothing had. */
+const reporting = (reach: Reach, heard: (error: unknown) => boolean): Reach => {
   let reports = false
   return {
     ...reach,
@@ -74,7 +74,7 @@ const reporting = (reach: Reach, heard: (error: unknown) => unknown): Reach => {
       const reported = reports
       // Before anything that can call in again: reading the stack of what it is, or whoever is told
       reports = false
-      if (reported) heard(error)
+      if (reported && heard(error)) return
       reach.defect(error)
     },
     holdFailure: (report) =>
@@ -94,10 +94,12 @@ export const jobOf = (
 ): Job => {
   /**
    * What was reported of it already: what a cleanup of its own failed with, and once it was given up on, what it or a
-   * borrow of its did. Each can fail with what another failed with.
+   * borrow of its did. Each can fail with what another failed with. Of a text or a number nothing says whether it is
+   * the same failure or another that is called the same, so each of those is told.
    */
   const said = new Set<unknown>()
   const heard = (error: unknown): boolean => {
+    if (Object(error) !== error) return false
     if (said.has(error)) return true
     said.add(error)
     // Work that is still there keeps it

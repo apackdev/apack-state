@@ -1357,8 +1357,8 @@ export const host = outsideHandler((ports: Ports): Host => {
   const due = deadlines<Debt>(
     reading,
     (ms, run) => {
-      const cancel = safe('timer', () => clock.after(ms, outsideHandler(run), 'teardown'))
-      return cancel && (() => safe('timer', cancel))
+      const set = safe('timer', () => ({ cancel: clock.after(ms, outsideHandler(run), 'teardown') }))
+      return set && (() => safe('timer', set.cancel))
     },
     (those) => turn(() => expire(those)),
   )
@@ -1374,7 +1374,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (!holding.leaving) {
       holding.leaving = true
       const now = holding.users?.size ? reading() : undefined
-      if (now !== undefined && holding.users?.size) {
+      if (now !== undefined) {
         const grace: Grace = { kind: 'grace', holding, since: now }
         holding.grace = grace
         holding.unused = () => {
@@ -1480,7 +1480,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (call) {
       signals.delete(call.id)
       // Before a timer is taken back or anything is aborted, since each of those can have it settle there and then
-      if (kind !== 'release') holding.changing = true
+      holding.changing = true
       call.abandon(late(holding, kind, named, tell))
     }
     // Its borrowers are named as it is given up on, and are not reported again
