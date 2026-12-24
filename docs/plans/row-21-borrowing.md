@@ -108,9 +108,9 @@ the type tests of that commit and then with [those it adds](../../type-tests/wor
 
 | TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
 |---|---:|---:|---:|
-| 5.7.3 | 3,286,673 | 3,741,994 | 4,716,729 |
-| 6.0.3 | 2,238,100 | 2,432,684 | 2,975,145 |
-| 7.0.2 | 2,467,194 | 2,677,448 | 3,227,259 |
+| 5.7.3 | 3,286,673 | 3,754,860 | 4,853,649 |
+| 6.0.3 | 2,238,100 | 2,438,530 | 3,050,052 |
+| 7.0.2 | 2,467,194 | 2,683,021 | 3,301,738 |
 
 ## What would break these guarantees
 
@@ -189,10 +189,12 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 - Say that a `done` may be handed no outcome, `(outcome?: Outcome<Profile>)`, beside work that gives a part of a profile
   or a promise of a number. What it takes was read only of one that is an `Outcome` as it stands, so the work was held
   to nothing and the `done` was handed `1`.
-- Misspell the field that a timer's `expired` changes. In any other step that did not compile. This one did, and the
-  kernel refused it as it ran. It does not compile now either. One still may where the state has no field, where its
-  shape is generic in a helper, and beside a right one that is written in the same place, as
-  `() => (late ? { data: { n: 1 } } : { data: { m: 1 } })`: the compiler makes the two one type.
+- Misspell the field that a timer's `expired` changes. That compiled, where in a `done` it did not, and the kernel
+  refused it as it ran. It does not compile now. One still may where the state has no field, where the change does not
+  say which it names, as `{ [key]: 1 }`, and beside a right one that is written in the same place, as
+  `() => (late ? { data: { n: 1 } } : { data: { m: 1 } })`: the compiler makes the two one type. In a helper that is
+  generic in the shape, the events or the asks of its state, so may one from a handler, from an `entered` or beside an
+  answer, as before.
 - Select a directory, start the Git owner again and select it again, then click what was on the screen from before. The
   owner counts from the beginning, so both were its first selection, and the file was staged. The panel then counted
   what it had shown, which said nothing to the owner of a click already on its way, nor once both were started again.

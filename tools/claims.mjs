@@ -387,7 +387,7 @@ export const CLAIMS = [
   },
   {
     id: 'data.change-typed',
-    says: 'A change a step gives, from a handler, a `done`, a timer’s `expired` or beside an answer, is held to the types of the fields it names. One of another type does not compile, nor does one that names nothing but fields its state does not have, unless the state has none, its shape is generic, or the step may give another that names one it has. States beside each other may each have a field of one name and a type of its own.',
+    says: 'A change a step gives, from a handler, a `done`, a timer’s `expired` or beside an answer, is held to the types of the fields it names. One of another type does not compile. Nor does one that the compiler can see names nothing but fields its state does not have, unless the state has none or the step may give another that names one it has. In a helper that is generic in the shape, the events or the asks of a state, its handlers, its `entered` and a change beside an answer are not held to that last. States beside each other may each have a field of one name and a type of its own.',
     from: `${LEGACY_TYPES}/starts.ts; ${LEGACY_TYPES}/arms.ts; ${LEGACY_TYPES}/answers.ts`,
     needs: TYPES,
   },

@@ -774,6 +774,7 @@ export const timersBuilt = [
       badPositionalExpired: { single: 'at arm' }
       badSaid: 'single'
       badSaidNone: { single: 'at arm' }
+      badSaidNothing: { single: 'at arm' }
     }
   }>()({
     data: { n: 0 },
@@ -798,6 +799,8 @@ export const timersBuilt = [
       badSaid: single<{ after: number }>({ whenArmed: 'ignore' }),
       // @ts-expect-error and none where a program says that it has none
       badSaidNone: single<{ whenArmed: 'ignore' }>({ after: 100 }),
+      // @ts-expect-error nor where it says that there are no options
+      badSaidNothing: single<undefined>({ after: 100 }),
     }),
   }),
   state<{

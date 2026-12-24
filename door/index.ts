@@ -1107,10 +1107,10 @@ type AsWritten<W> = {
  * able to be all that the `done` takes.
  *
  * What the compiler reads first is by how both are written, and is not the same in each version of it. It reads
- * `() => get(path)` before a `done` that comes after it, and before one declared elsewhere, or that of an answer,
- * wherever that stands. It reads `(path) => get(path)` before a `done` with another parameter that has no type of its
- * own, `(outcome: Outcome<User>, { data }) => …`. Work that is read first has to say what it gives, as
- * `() => get<User>(path)` does.
+ * `() => get(path)` before a `done` that comes after it and, wherever they stand, before one declared elsewhere, that
+ * of an answer, and one with another parameter that has no type of its own, `(outcome: Outcome<User>, { data }) => …`.
+ * It reads `(path) => get(path)` before such a one that comes after it. Work that is read first has to say what it
+ * gives, as `() => get<User>(path)` does.
  *
  * Two that are generic say nothing to each other. Of `work: copyOf` and a `done` that takes any `Outcome<T>` with a
  * name, one has to say what it is of, as `work: copyOf<Named>` does. A helper generic in what its own `done` says has
@@ -1143,15 +1143,11 @@ type Followed<Out> = Out extends unknown
         : false
     : false
   : never
-/** What work says that it is handed. */
-type InputOf<W> = W extends (input: infer Input, ...given: never) => unknown ? Input : unknown
 /**
  * What work that fits a `done` taken at its word is held to besides. A promise passes for an `Out` of `{}` itself, or
  * for one of something to `cancel`, whatever it settles with. So work is asked again, by the promises it gives alone:
  * each has to settle with what the `done` takes, and with nothing that is followed in turn. It is asked with what it
- * will be handed, its input and its scope, since those say what it gives where it is generic in them. Its input is
- * also what the work says that it takes, which the form has held it to. Of `{ name }` in a helper that is generic in
- * what the name is, the compiler could not say here that it fits.
+ * will be handed, its input and its scope, since those say what it gives where it is generic in them.
  *
  * It is asked apart from the form, which lets more through. The compiler may read the form's `Out` out of the work and
  * not the `done`, and does not say of a type held to two things at once that what it is given has nothing in common
@@ -1169,7 +1165,7 @@ type HeldTo<W, D, In, Out, Given> = {
     ? W
     : unknown extends W
       ? unknown
-      : Holding<W, Unread<In> & InputOf<W>, Takes<D, Unread<Out>>, Given>
+      : Holding<W, Unread<In>, Takes<D, Unread<Out>>, Given>
   readonly done?: [D] extends [never] ? D : Said<Takes<D, Out>>
 }
 /**
@@ -1208,8 +1204,12 @@ type ValueOf<Taken> = Taken extends { readonly ok: false }
  * that may be either of two is refused whole: told that the one that fits is taken, the compiler would let the other
  * pass for it, as work that gives a number passes for work that gives any `{}`. And work that gives a promise is told
  * of a promise alone, since one passes for an `Out` with no field that has to be there, whatever it settles with.
+ *
+ * What is asked of the work, here and in `SettlesWith`, is the limit of an `infer`, which the compiler holds what it
+ * finds to as it holds an argument to a parameter. So the `{ name }` of a helper that is generic in the name passes for
+ * a `{ name: string }`. Asked outright whether that extends the other, the compiler does not say.
  */
-type Holding<W, In, Out, Given> = [W] extends [Settling<In, Out, Out, Given>]
+type Holding<W, In, Out, Given> = [W] extends [infer _ extends Settling<In, Out, Out, Given>]
   ? SettlesWith<W, In, Out, Given> extends true
     ? unknown
     : Settling<In, Extract<GivenBy<W>, Unfollowed>, Out, Given> & Refused<SettledSays>
@@ -1221,20 +1221,32 @@ type SettledUnlike = 'a done takes what its work settles with'
  * has to be an `Out` and no promise. That it settles with no promise is asked apart, since the compiler lets a number
  * pass for something that only may have a `cancel` where it asks for two things at once. Where that finds nothing, as
  * with a table of what its `T` says, what it gives with nothing put for its `T` is looked at instead.
+ *
+ * Of work with several signatures the compiler takes any one that fits, though a call would pick another before it, and
+ * reads an `any` for a `T` of theirs.
  */
 type SettlesWith<W, In, Out, Given> = [W, W] extends [
-  Settling<In, Unfollowed, Unfollowed, Given>,
-  Settling<In, Out & Unfollowed, Out, Given>,
+  infer _Now extends Settling<In, Unfollowed, Unfollowed, Given>,
+  infer _Later extends Settling<In, Out & Unfollowed, Out, Given>,
 ]
   ? true
   : Compared<W, In, Out, Given>
-/** Whether nothing it gives slips by. That cannot be told of an `unknown`, or of a promise of one: neither is taken. */
+/**
+ * Whether nothing it gives slips by. That cannot be told of an `unknown`, or of a promise of one, nor of work with
+ * several signatures, of which the last alone is read here: none of these is taken.
+ */
 type Compared<W, In, Out, Given> = W extends (input: In, scope: Given) => infer Gives
-  ? unknown extends Gives
+  ? true extends Several<W> | (unknown extends Gives ? true : false)
     ? false
     : true extends Slips<Gives, Out>
       ? false
       : true
+  : false
+/** Whether it has several signatures, the last two of which do not take the same. */
+type Several<W> = W extends { (...given: infer Before): unknown; (...given: infer Last): unknown }
+  ? [Before, Last] extends [Last, Before]
+    ? false
+    : true
   : false
 /** Whether any of what it gives is followed to what is no `Out`, and passes for one or is followed in turn. */
 type Slips<Gives, Out> = Gives extends unknown
@@ -2560,10 +2572,13 @@ type AnyArmOptions = Omit<ArmOptions<never, unknown>, 'expired'> & {
 
 /**
  * What options say of how long a timer waits: the `after` that they have, or that they have none. It is their own, and
- * is not asked whether it is a number, which cannot be told where a helper is generic in it.
+ * is not asked whether it is a number, which cannot be told where a helper is generic in it. `All` is every type that
+ * the options may be: beside others, that they may be `undefined` says nothing of the rest.
  */
-type Stated<O> = O extends undefined
-  ? unknown
+type Stated<O, All = O> = O extends undefined
+  ? [All] extends [undefined]
+    ? { readonly after?: undefined } | undefined
+    : unknown
   : 'after' extends keyof O
     ? Pick<O, 'after'>
     : { readonly after?: undefined }
