@@ -607,22 +607,16 @@ export type Draft<T> = T extends Plain | ((...given: never[]) => unknown)
 export type Edit<R, H extends string> = (this: void, draft: Draft<DataAt<R, H>>) => undefined
 
 /**
- * Some of the fields of a state. A state with none has none to name: where any may be left out, a change that names
- * another would pass for one that names nothing.
- */
-type Changes<Data> = [keyof Data] extends [never] ? { readonly [Field in string]: never } : Partial<Givable<Data>>
-
-/**
  * The change a handler of the state at `H` may return: the fields to set, or an edit of them. A field may be given
  * what was read from data as it is, since a change is a new value and not a write into the old one. A move into a
  * state whose fields must be given gives them as fields; one into a state that needs none may edit the fields the
  * handler reads before it moves, and what it edits of a state the move leaves is gone with that state.
  */
 export type Next<R, H extends string> =
-  | { readonly at?: undefined; readonly data: Changes<DataAt<R, H>> | Edit<R, H> }
+  | { readonly at?: undefined; readonly data: Partial<Givable<DataAt<R, H>>> | Edit<R, H> }
   | {
       [P in Paths<R>]: keyof Needed<R, P, H> extends never
-        ? { readonly at: P; readonly data?: Changes<DataAt<R, P>> | Edit<R, H> }
+        ? { readonly at: P; readonly data?: Partial<Givable<DataAt<R, P>>> | Edit<R, H> }
         : { readonly at: P; readonly data: Givable<Needed<R, P, H>> & Partial<Givable<DataAt<R, P>>> }
     }[Paths<R>]
 
@@ -1112,10 +1106,11 @@ type AsWritten<W> = {
  * that has a parameter with no type of its own, and they say what the call is of. On TypeScript 5.7 its `T` has to be
  * able to be all that the `done` takes.
  *
- * What the compiler reads first is by how both are written, and is not the same in each version of it. A `done` that
- * comes after `() => get(path)` is read after it, and so is one with another parameter that has no type of its own,
- * `(outcome: Outcome<User>, { data }) => …`, beside `(path) => get(path)`. Work that is read first has to say what it
- * gives: `() => get<User>(path)`.
+ * What the compiler reads first is by how both are written, and is not the same in each version of it. It reads
+ * `() => get(path)` before a `done` that comes after it, and before one declared elsewhere, or that of an answer,
+ * wherever that stands. It reads `(path) => get(path)` before a `done` with another parameter that has no type of its
+ * own, `(outcome: Outcome<User>, { data }) => …`. Work that is read first has to say what it gives, as
+ * `() => get<User>(path)` does.
  *
  * Two that are generic say nothing to each other. Of `work: copyOf` and a `done` that takes any `Outcome<T>` with a
  * name, one has to say what it is of, as `work: copyOf<Named>` does. A helper generic in what its own `done` says has
@@ -1148,11 +1143,15 @@ type Followed<Out> = Out extends unknown
         : false
     : false
   : never
+/** What work says that it is handed. */
+type InputOf<W> = W extends (input: infer Input, ...given: never) => unknown ? Input : unknown
 /**
  * What work that fits a `done` taken at its word is held to besides. A promise passes for an `Out` of `{}` itself, or
  * for one of something to `cancel`, whatever it settles with. So work is asked again, by the promises it gives alone:
  * each has to settle with what the `done` takes, and with nothing that is followed in turn. It is asked with what it
- * will be handed, its input and its scope, since those say what it gives where it is generic in them.
+ * will be handed, its input and its scope, since those say what it gives where it is generic in them. Its input is
+ * also what the work says that it takes, which the form has held it to. Of `{ name }` in a helper that is generic in
+ * what the name is, the compiler could not say here that it fits.
  *
  * It is asked apart from the form, which lets more through. The compiler may read the form's `Out` out of the work and
  * not the `done`, and does not say of a type held to two things at once that what it is given has nothing in common
@@ -1170,7 +1169,7 @@ type HeldTo<W, D, In, Out, Given> = {
     ? W
     : unknown extends W
       ? unknown
-      : Holding<W, Unread<In>, Takes<D, Unread<Out>>, Given>
+      : Holding<W, Unread<In> & InputOf<W>, Takes<D, Unread<Out>>, Given>
   readonly done?: [D] extends [never] ? D : Said<Takes<D, Out>>
 }
 /**
@@ -1229,7 +1228,7 @@ type SettlesWith<W, In, Out, Given> = [W, W] extends [
 ]
   ? true
   : Compared<W, In, Out, Given>
-/** Whether nothing it gives slips by. That cannot be told of an `unknown`, which is not taken. */
+/** Whether nothing it gives slips by. That cannot be told of an `unknown`, or of a promise of one: neither is taken. */
 type Compared<W, In, Out, Given> = W extends (input: In, scope: Given) => infer Gives
   ? unknown extends Gives
     ? false
@@ -1242,7 +1241,9 @@ type Slips<Gives, Out> = Gives extends unknown
   ? [Followed<Gives>] extends [false]
     ? false
     : Gives extends PromiseLike<infer Settled>
-      ? Followed<Settled> | ([Gives] extends [Out] ? true : false)
+      ? unknown extends Settled
+        ? true
+        : Followed<Settled> | ([Gives] extends [Out] ? true : false)
       : true
   : never
 type Settling<In, Now, Out, Given> = (input: In, scope: Given) => Now | PromiseLike<Out>
@@ -2105,7 +2106,8 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         Unsettled | Work<undefined, Unread<Out>, P, NetOf<R>, Lent<R, H>>,
         Outcome<Out>
       > &
-      Pace<Many> & { readonly args?: undefined } & HeldTo<W, D, undefined, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
+      Pace<Many> &
+      HeldTo<W, D, undefined, Out, WorkGiven<P, NetOf<R>, Lent<R, H>>>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
   // And with `args` or without. What it is handed is read from them alone, and is nothing where there are none. This is
   // the last form and so the one a compiler explains, for work that is not generic too, so what the work is handed is
@@ -2557,14 +2559,25 @@ type AnyArmOptions = Omit<ArmOptions<never, unknown>, 'expired'> & {
 }
 
 /**
+ * What options say of how long a timer waits: the `after` that they have, or that they have none. It is their own, and
+ * is not asked whether it is a number, which cannot be told where a helper is generic in it.
+ */
+type Stated<O> = O extends undefined
+  ? unknown
+  : 'after' extends keyof O
+    ? Pick<O, 'after'>
+    : { readonly after?: undefined }
+
+/**
  * The compiler finds `O` in what it is given and then holds that only to a timer's options, which is what the condition
  * is for: everything is an `unknown`. Held to `O` as well, a step would have two types, and beside another type the
- * compiler takes a change that names nothing its state has.
+ * compiler takes a change that names nothing its state has. A program may write what `O` is itself, so what it is given
+ * is held to how long `O` says that it waits.
  */
 interface ArmBuilder<Kind extends string, Sc, Nx> {
   (): ArmBuilt<Kind, 'at arm'>
   <O extends AnyArmOptions | undefined>(
-    options: Options<O, Sc, Nx> & ([O] extends [unknown] ? Extra<O> : O),
+    options: Options<O, Sc, Nx> & ([O] extends [unknown] ? Extra<O> & Stated<O> : O),
   ): ArmBuilt<Kind, Waits<O>>
 }
 

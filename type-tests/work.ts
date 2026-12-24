@@ -1348,7 +1348,8 @@ export const handedNothingWrong = state<{
   }),
 })
 
-// A call that is called with nothing takes work that may be handed something, and is not read as called with that
+// A call that is called with nothing takes work that is generic in what it gives and may be handed something, and is
+// not read as called with that
 declare const getMaybe: <T>(path?: string) => Promise<T>
 // holds: work.result-is-awaited
 export const handedMaybe = state<{ data: { n: number }; calls: { none: 'single'; every: 'many' } }>()({
@@ -1357,6 +1358,40 @@ export const handedMaybe = state<{ data: { n: number }; calls: { none: 'single';
   calls: ({ single, many }) => ({
     none: single({ work: getMaybe, done: idOf }),
     every: many({ args: undefined, work: getMaybe, done: idOf }),
+  }),
+})
+
+// An `args` that makes what the work does not take is no `undefined`, though the work may be handed nothing
+declare const makesCount: { args: () => number; work: typeof getMaybe; done: typeof idOf }
+// holds: work.result-is-awaited
+export const handedCount = state<{ data: { n: number }; calls: { one: 'single' } }>()({
+  data: { n: 0 },
+  // @ts-expect-error a number is no path
+  loads: (load) => ({ it: load(makesCount) }),
+  // @ts-expect-error for a call
+  calls: ({ single }) => ({ one: single(makesCount) }),
+})
+
+// What work gives may be by what it is handed, though its `done` says a type of its own
+interface ByKey {
+  user: User
+  gone: null
+}
+declare const pickMaybe: <K extends keyof ByKey = 'gone'>(key?: K) => Promise<ByKey[K]>
+declare const makesUser: { args: () => 'user'; work: typeof pickMaybe; done: typeof idOf }
+declare const makesGone: { args: () => 'gone'; work: typeof pickMaybe; done: typeof idOf }
+// holds: work.result-is-awaited
+export const handedKey = state<{ data: { n: number }; calls: { one: 'single'; none: 'single' } }>()({
+  data: { n: 0 },
+  loads: (load) => ({
+    it: load(makesUser),
+    // @ts-expect-error what that key has is nothing
+    gone: load(makesGone),
+  }),
+  calls: ({ single }) => ({
+    one: single(makesUser),
+    // @ts-expect-error for a call
+    none: single(makesGone),
   }),
 })
 
@@ -1377,6 +1412,49 @@ export const handedBy = <Path extends () => string, Count extends () => number>(
     loads: (load) => ({ it: load({ args: count, work: getFrom, done: idOf }) }),
     // @ts-expect-error for a call
     calls: ({ single }) => ({ one: single({ args: count, work: getFrom, done: idOf }) }),
+  }),
+]
+
+// Or in what is in that
+declare const getNamed: <T>(from: { name: string }) => Promise<T>
+// holds: work.result-is-awaited
+export const handedNamed = <Name extends string, Count extends number>(name: Name, count: Count) => [
+  state<{ data: { n: number }; calls: { one: 'single'; key: 'each' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({ it: load({ args: () => ({ name }), work: getNamed, done: idOf }) }),
+    calls: ({ single, each }) => ({
+      one: single({ args: () => ({ name }), work: getNamed, done: idOf }),
+      key: each({ args: () => ({ name }), work: getNamed, done: idOf }),
+    }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a number is no name
+    loads: (load) => ({ it: load({ args: () => ({ name: count }), work: getNamed, done: idOf }) }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ args: () => ({ name: count }), work: getNamed, done: idOf }) }),
+  }),
+]
+
+// What it is handed may hold something that is followed, and a promise of that is followed to what it settles with
+declare const unwrap: <T>(from: { it: T }) => Promise<T>
+declare const countOf: (outcome: Outcome<number>) => void
+// holds: work.result-is-awaited
+export const handedJob = [
+  state<{ data: { n: number }; calls: { one: 'single'; key: 'each' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({ it: load({ args: () => ({ it: cancellable() }), work: unwrap, done: countOf }) }),
+    calls: ({ single, each }) => ({
+      one: single({ args: () => ({ it: cancellable() }), work: unwrap, done: countOf }),
+      key: each({ args: () => ({ it: cancellable() }), work: unwrap, done: countOf }),
+    }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a number has no `cancel`
+    loads: (load) => ({ it: load({ args: () => ({ it: cancellable() }), work: unwrap, done: cancel }) }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ args: () => ({ it: cancellable() }), work: unwrap, done: cancel }) }),
   }),
 ]
 
@@ -1410,6 +1488,31 @@ export const handedEither = [
       key: each({ work: find, done: anything }),
       // @ts-expect-error or whose `args` makes either
       every: many({ args: () => askAny, work: find, done: idOf }),
+    }),
+  }),
+]
+
+// So is what work gives that says nothing of what it may be handed
+declare const findBy: <Q>(ask: Q) => Promise<Q extends { kind: 'none' } ? null : User>
+// holds: work.result-is-awaited
+export const handedFreely = [
+  state<Finds>()({
+    data: { n: 0 },
+    calls: ({ single, each, many }) => ({
+      one: single({ work: findBy, done: idOrNone }),
+      key: each({ work: findBy, done: idOrNone }),
+      every: many({ args: () => askAny, work: findBy, done: idOrNone }),
+    }),
+  }),
+  state<Finds>()({
+    data: { n: 0 },
+    calls: ({ single, each, many }) => ({
+      // @ts-expect-error it may be handed what it gives a `null` for
+      one: single({ work: findBy, done: idOf }),
+      // @ts-expect-error and a `null` is no `{}`
+      key: each({ work: findBy, done: anything }),
+      // @ts-expect-error nor is one from what `args` makes
+      every: many({ args: () => askAny, work: findBy, done: anything }),
     }),
   }),
 ]

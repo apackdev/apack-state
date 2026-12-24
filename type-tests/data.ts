@@ -1,7 +1,7 @@
 // What a handler is given and what is read from a state: what cannot be assigned, what is handed on as it is, and what
 // a change and a definition hold each field to. Each refusal is under the `@ts-expect-error` that fails the build if
 // it compiles. Nothing here runs.
-import { state, answered, defineNet, type Outcome } from '../door/index.ts'
+import { state, defineNet, type Next, type Outcome } from '../door/index.ts'
 import type { System } from '../runtime/index.ts'
 
 declare const sys: System
@@ -236,30 +236,20 @@ export const expiring = <Gives extends { data: { n: number } }, Text extends str
   }),
 ]
 
-// A state with no fields has none to change, wherever the change is given
-type Bare = { states: { idle: {}; open: { data: { deep: number } } }; arms: { t: 'single' } }
+// A helper that gives a change may be generic in what its state holds, or be written for any state. So the compiler
+// takes any change where it knows of no field, and the kernel refuses it as it runs
 // holds: data.change-typed
-export const bare = [
-  state<Bare, Note, { GET: { args: {}; answer: number } }>()({
-    initial: 'idle',
-    states: { idle: {}, open: { data: { deep: 0 } } },
-    on: { NOTE: () => ({ at: 'open', data: { deep: 1 } }) },
-    arms: ({ single }) => ({ t: single({ after: 1, expired: () => ({ at: 'idle' }) }) }),
-    answers: { GET: () => answered(1, { at: 'idle', data: {} }) },
-  }),
-  state<Bare, Note, { GET: { args: {}; answer: number } }>()({
-    initial: 'idle',
-    states: { idle: {}, open: { data: { deep: 0 } } },
-    // @ts-expect-error a handler
-    on: { NOTE: () => ({ data: { deep: 1 } }) },
-    // @ts-expect-error a timer
-    arms: ({ single }) => ({ t: single({ after: 1, expired: () => ({ data: { deep: 1 } }) }) }),
-    // @ts-expect-error beside an answer
-    answers: { GET: () => answered(1, { data: { deep: 1 } }) },
-    // @ts-expect-error a move to a state with none either
-    entered: () => ({ at: 'idle', data: { deep: 1 } }),
-  }),
+export const changing = <T extends object>(some: Partial<T>, whole: T): Next<{ data: T }, ''>[] => [
+  { data: some },
+  { data: whole },
 ]
+// holds: data.change-typed
+export const opening = <T extends object>(some: Partial<T>): Next<{ states: { open: { data: T } } }, ''> => ({
+  at: 'open',
+  data: some,
+})
+// holds: data.change-typed
+export const changingAny = (): Next<any, ''> => ({ data: { n: 1 } })
 
 // So does what is done with what came of work, which gives nothing back where it names only what the state does not
 // have: every field of a change may be left out, so nothing else would say that it changes nothing

@@ -772,6 +772,8 @@ export const timersBuilt = [
       badWhenArmedValue: { single: 'at arm' }
       badPositional: { single: 'at arm' }
       badPositionalExpired: { single: 'at arm' }
+      badSaid: 'single'
+      badSaidNone: { single: 'at arm' }
     }
   }>()({
     data: { n: 0 },
@@ -792,6 +794,10 @@ export const timersBuilt = [
       badPositional: single(100),
       // @ts-expect-error and what expiring does as `expired`
       badPositionalExpired: single(() => {}),
+      // @ts-expect-error it has the `after` that a program says it has
+      badSaid: single<{ after: number }>({ whenArmed: 'ignore' }),
+      // @ts-expect-error and none where a program says that it has none
+      badSaidNone: single<{ whenArmed: 'ignore' }>({ after: 100 }),
     }),
   }),
   state<{
@@ -902,6 +908,31 @@ export const timersBuilt = [
       // @ts-expect-error and a number on its own is no options for it either
       badPositionalFixed: single(100),
     }),
+  }),
+]
+
+// A helper may build a timer that is generic in how long it waits, or hand on the options it is given
+declare const handOn: <T>(given: T) => T
+// holds: timer.built-by-kind
+export const timersHelped = [
+  state<{ data: { n: number }; arms: { fixed: 'single'; handed: 'single'; keyed: 'each' } }>()({
+    data: { n: 0 },
+    arms: ({ single, each }) => {
+      const waiting = <Wait extends number>(wait: Wait) => single({ after: wait, expired: () => ({ data: { n: 1 } }) })
+      return {
+        fixed: waiting(100),
+        handed: single(handOn({ after: 100, expired: ({ data }) => ({ data: { n: data.n + 1 } }) })),
+        keyed: each(handOn({ after: 100, expired: ({ data }) => ({ data: { n: data.n + 1 } }) })),
+      }
+    },
+  }),
+  state<{ data: { n: number }; arms: { fixed: { single: 'at arm' } } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a timer each setting of which says how long takes no `after` from one either
+    arms: ({ single }) => {
+      const waiting = <Wait extends number>(wait: Wait) => single({ after: wait })
+      return { fixed: waiting(100) }
+    },
   }),
 ]
 
