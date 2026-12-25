@@ -1097,7 +1097,35 @@ type Unread<T> = [T][T extends unknown ? 0 : never]
  * Finds the work, and the `done` where that is asked for, as each is written, and asks nothing of them. As in `HeldTo`,
  * that what is not found yet gives itself is how the compiler finds it.
  */
-type AsWritten<W, D = unknown> = { readonly work: AsFound<W>; readonly done?: AsFound<D> }
+type AsWritten<W, D = unknown, In = unknown> = {
+  readonly work: AsFound<W> & Handing<In>
+  readonly done?: AsFound<D>
+}
+/**
+ * Has the compiler look for an `In` in what each of sixteen signatures of the work takes, and take what the `args`
+ * makes where that fits any of them. By itself it looks at the last alone, and would hold the `args` to that one. It
+ * is only to find it, as `Selecting` is.
+ */
+type Handing<In> = [In] extends [unknown]
+  ? unknown
+  : {
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+      (input: In): unknown
+    }
 /**
  * Has the compiler find a type as it is written, beside the one that says what it has to be. A `T & …` would do that
  * too, and then the compiler says no longer that what is written has nothing in common with what it has to be: a
@@ -1196,7 +1224,7 @@ type Within<Call, A> =
     : Fitting<Filled<Call>, Filled<A>> extends true
       ? 'may be'
       : 'no'
-type Joining<X, Y> = Same<Joined<X, Y>, Joined<never, Y>>
+type Joining<X, Y> = Same<Joined<X, Y>, Y>
 type Joined<X, Y> = [X, Y] extends [(infer Both) | Anything, (infer Both) | Anything] ? Both : never
 type Anything = {} | null | undefined
 type Unknowing<Call> = { [K in keyof Call]: 0 extends 1 & Call[K] ? unknown : Call[K] }
@@ -1208,17 +1236,15 @@ type Locked<T, Deep extends unknown[] = []> = T extends (...given: never) => unk
       ? Deep['length'] extends 4
         ? T
         : { readonly [K in keyof T]: Locked<T[K], [...Deep, 1]> }
-      : { readonly [K in keyof T]: Locked<T[K], Deep> }
-type Filled<Call> = {
-  [K in keyof Call]: unknown extends Call[K] ? unknown : Call[K] extends number ? `${Call[K]}` : Full<Call[K]>
-}
+      : { readonly [K in keyof T]: Locked<T[K]> }
+type Filled<Call> = { [K in keyof Call]: Call[K] extends number ? `${Call[K]}` : Full<Call[K]> }
 type Full<T, Deep extends unknown[] = []> = unknown extends T
   ? unknown
   : T extends readonly unknown[]
     ? Deep['length'] extends 4
       ? T
-      : { [K in keyof T]-?: Full<T[K], [...Deep, 1]> }
-    : { [K in keyof T]-?: Full<T[K], Deep> }
+      : { [K in keyof T]: Full<T[K], [...Deep, 1]> }
+    : { [K in keyof T]-?: Full<T[K]> }
 /** Whether one of what a signature takes is a literal that is written out. */
 type Literally<A extends unknown[]> = true extends { [K in keyof A]: Literal<Exclude<A[K], undefined>> }[number]
   ? true
@@ -1254,8 +1280,7 @@ type Ahead = [ahead: 'ahead']
  *
  * One with a `T` of its own is read with what limits the `T` in its place, and `Known` says whether that is so. It is
  * not the same one then and stays in its place, so what is before those sixteen is not read, nor whether there is any.
- * One is put there that takes anything and gives what cannot be told. The work passes for what is read however it may
- * fit that, as `Known` asks for each by itself.
+ * What is not read may be the one that a call picks, so nothing is told of any of them then.
  */
 type Signatures<W, Found extends unknown[] = [], All = ((...given: Ahead) => Ahead) & W> = All extends
   | Anything
@@ -1299,7 +1324,7 @@ type Signatures<W, Found extends unknown[] = [], All = ((...given: Ahead) => Ahe
     > extends infer Read extends unknown[]
     ? Read['length'] extends 16
       ? Same<[A1, G1], Found[0]> extends true
-        ? [[any[], unknown], ...Read, ...(Found extends [unknown, ...infer After] ? After : [])]
+        ? Untellable
         : Signatures<W, [[A1, G1], ...Found], ((...given: A1) => G1) & All>
       : [...Read, ...Found]
     : never
@@ -1308,46 +1333,58 @@ type Signatures<W, Found extends unknown[] = [], All = ((...given: Ahead) => Ahe
  * These signatures of work, with what each gives where that can be told, and those with a `T` of their own marked. One
  * with none is the same as what was read of it, so put before the work that makes it no more signatures, for the
  * compiler keeps one of two that are the same.
- *
- * One with a `T` was read with what limits it in place of the `T`, and may give what that does not say: a
- * `Pick<User, K>` is then a whole `User`. To the compiler work of several signatures passes for what one of them does
- * with an `any` for its `T`, so the work has to pass for what was read of this one, field by field. It does so too
- * where another signature takes as much and gives just that. Then a call that picks this one is not told what it gives.
- * A `never` may be what is left once the limit is taken from itself, as in an `Exclude<keyof User, K>`, and passes for
- * anything, so what has one is not told either.
  */
 type Known<W, All extends unknown[]> = {
-  [K in keyof All]: Signatures<AsWork<All[K]> & W>['length'] extends All['length']
-    ? All[K]
-    : [Fitting<W, AsWork<InFields<All[K]>>>, Fitting<InFields<All[K], unknown>, InFields<All[K]>>] extends [true, true]
-      ? Generic<All[K]>
-      : Generic<Unknowable<All[K]>>
+  [K in keyof All]: Signatures<AsWork<All[K]> & W>['length'] extends All['length'] ? All[K] : Generic<Proven<W, All[K]>>
 }
 type AsWork<One> = One extends [infer A extends unknown[], infer G] ? (...given: A) => G : never
-type InFields<One, Never = never> = One extends [infer A, infer G] ? [A, Unfolded<G, Never>] : never
-type Unknowable<One> = One extends [infer A, unknown] ? [A, unknown] : never
 type Generic<One> = One extends [infer A, infer G] ? [A, G, 'generic'] : never
 /**
- * This type field by field, with a promise as one and nothing else that can be followed. A function is read by what it
- * takes and what it gives. `Never` is what stands for a `never` in it.
+ * A signature with a `T` of its own was read with what limits the `T` in its place, and may give what that does not
+ * say: a `Pick<User, K>` is then a whole `User`. To the compiler work of several signatures passes for what one of them
+ * does with an `any` for its `T`, so the work has to pass for what was read of this one, field by field. It does so too
+ * where another signature takes as much and gives just that. Where it does not, what this one gives is not told.
+ *
+ * What does not pass for itself so says nothing of the `T`, as a method that takes a type guard does not. Then the
+ * functions in it are left as they are.
+ *
+ * A `never` may be what is left once the limit is taken from itself, as in an `Exclude<keyof User, K>`, and passes for
+ * anything, so what has one is not told, but for a function that never returns.
  */
-type Unfolded<T, Never = never, Deep extends unknown[] = []> = [T] extends [never]
+type Proven<W, One, Whole = Fitting<One, InFields<One, true>>> =
+  Fitting<InFields<One, Whole, unknown>, InFields<One, Whole>> extends true
+    ? Fitting<W, AsWork<InFields<One, Whole>>> extends true
+      ? One
+      : Unknowable<One>
+    : Unknowable<One>
+type InFields<One, Whole, Never = never> = One extends [infer A, infer G] ? [A, Unfolded<G, Whole, Never>] : never
+type Unknowable<One> = One extends [infer A, unknown] ? [A, unknown] : never
+/**
+ * This type field by field, with a promise as one and nothing else that can be followed. A function is read by what it
+ * takes and what it gives where it is read `Whole`, or left as it is. `Never` is what stands for a `never` in it.
+ *
+ * It ends where the compiler would not, at the fourth list in a list. What a `T` names below that is not looked for,
+ * nor what it names in a constructor, in the fields of a function, or in any but the last signature of several.
+ */
+type Unfolded<T, Whole, Never, Deep extends unknown[] = []> = [T] extends [never]
   ? Never
-  : unknown extends T
-    ? T
-    : T extends (...given: infer A) => infer G
-      ? (...given: Extract<Unfolded<A, Never, Deep>, unknown[]>) => Unfolded<G, Never, Deep>
-      : T extends PromiseLike<infer Settled>
-        ? PromiseLike<Unfolded<Settled, Never, Deep>>
-        : T extends readonly unknown[]
-          ? Deep['length'] extends 4
-            ? T
-            : { [K in keyof T]: Unfolded<T[K], Never, [...Deep, 1]> }
-          : T extends object
-            ? { [K in keyof T]: Unfolded<T[K], Never, Deep> } & (string extends keyof T
-                ? unknown
-                : { readonly then?: undefined })
-            : T
+  : T extends (...given: infer A) => infer G
+    ? Whole extends false
+      ? T
+      : (
+          ...given: Extract<Unfolded<A, Whole, Never, Deep>, unknown[]>
+        ) => [G] extends [never] ? never : Unfolded<G, Whole, Never, Deep>
+    : T extends PromiseLike<infer Settled>
+      ? PromiseLike<Unfolded<Settled, Whole, Never, Deep>>
+      : T extends readonly unknown[]
+        ? Deep['length'] extends 4
+          ? T
+          : { [K in keyof T]: Unfolded<T[K], Whole, Never, [...Deep, 1]> }
+        : T extends object
+          ? { [K in keyof T]: Unfolded<T[K], Whole, Never> }
+          : T
+/** What stands for signatures that cannot be read: what takes anything, and gives what cannot be told. */
+type Untellable = [[any[], unknown], [any[], unknown]]
 /** What was read, from where the signatures of the work begin. */
 type Listed<Read extends unknown[]> = Read extends [[Ahead, Ahead], ...infer Rest] ? Listed<Rest> : Read
 /** Whether two types are one and the same, and do not only pass for each other. */
@@ -1882,7 +1919,7 @@ type HoldInput<T> = Settled<T> | (void extends T ? undefined : never)
 // compiler does not say so.
 type HoldSelector<Data, In> = 0 extends 1 & In
   ? ((this: void, data: Data) => In) & ((this: void, data: Data) => NoInfer<HoldInput<In>>)
-  : (this: void, data: Data) => In & NoInfer<HoldInput<In>>
+  : (this: void, data: Data) => HoldInput<In>
 
 type HoldFields<R, H extends string> = readonly (keyof DataAt<R, H> & string)[] | undefined
 
@@ -1977,7 +2014,7 @@ type OwnBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kin
   ): Built<Kind>
   <In = undefined, Out = unknown, Says = Out, Gives = NowOrLater<Says>, W = unknown, A = unknown, D = unknown>(
     own: OwnOptions<R, H, E, I, Kind, In, Gives, W, Says, MadeBy<A>, D> &
-      AsWritten<W, D> & {
+      AsWritten<W, D, In> & {
         /** A part of a step: what it makes of the data is what the work is given. */
         readonly args: AsFound<A> & ((this: void, data: Read<DataAt<R, H>>) => Settled<In>)
       },
@@ -1995,7 +2032,7 @@ type Asked<T> = Settled<T> | null | undefined | false
  */
 type Selecting<A, In, Given extends unknown[]> = AsFound<A> &
   ([In] extends [unknown] ? unknown : (this: void, ...given: Given) => In | null | undefined | false) &
-  ((this: void, ...given: Given) => NoInfer<Asked<In>>)
+  ((this: void, ...given: Given) => Asked<In>)
 
 /** What must be given to start a state of the shape `S`: its own given fields, and those of the states it enters. */
 type Entering<S> = Given<S> & GivenBelow<S>
@@ -2400,7 +2437,7 @@ interface OwnLoads<R, H extends string, E extends AnyEvent, I extends AnyEvent> 
         // It has to be there. Said in full here it would be a second function, as `Selecting` says
         readonly args: {}
       } & Pace<Many> &
-      AsWritten<W, D>,
+      AsWritten<W, D, In>,
   ): Built<[Many] extends [string] ? 'load each' : 'load single'> & WrittenAs<Name>
   // Work generic in what it gives, with no `args`, or one that is `undefined`: it is handed nothing. Its `T` is left
   // open until the work is asked, as a promise of any `T` has to be where a `done` takes `{}`
@@ -2713,7 +2750,7 @@ type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Ki
       Ended<Gives, W, Says, MadeBy<A>, WorkGiven<P, NetOf<R>, Lent<R, H>>, D>
     > & {
       readonly args: AsFound<A> & CallArgs<R, H, Kind, In, Args>
-    } & AsWritten<W, D>,
+    } & AsWritten<W, D, Args>,
   ): Called<Kind, In>
   // Or without one what it was called with
   <In = Nothing, Out = unknown, P = never, Says = Out, Gives = NowOrLater<Says>, W = unknown>(

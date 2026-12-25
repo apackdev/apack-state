@@ -33,6 +33,7 @@ type Svc = {
   BARE: { answer: string }
   PING: { args: {}; answer: string }
   PAGE: { args: { page?: number }; answer: string }
+  PAGE_OF: { args: { of: { page?: number } }; answer: string }
   NONE: { args: Record<string, never>; answer: string }
   BATCH: { args: { ids: string[] }; answer: number }
   FIND: { args: { id: string } | undefined; answer: number }
@@ -48,6 +49,7 @@ type Nothing = {
       bare: { rows: number }
       all: { args: {}; rows: number }
       paged: { args: { page?: number }; rows: number }
+      pagedOf: { args: { of: { page?: number } }; rows: number }
       list: { args: { ids: string[] }; rows: number }
       found: { args: { id: string } | undefined; rows: number }
       marked: { args?: { id: string }; rows: number }
@@ -137,6 +139,9 @@ export const nothingInCommon = [
       paged: follow({ feature: 'items', view: 'paged', args: () => ({ page: 1 }), updated: () => {} }),
       // @ts-expect-error a view takes no `pgae`
       wrong: follow({ feature: 'items', view: 'paged', args: () => ({ pgae: 1 }), updated: () => {} }),
+      within: follow({ feature: 'items', view: 'pagedOf', args: () => ({ of: { page: 1 } }), updated: () => {} }),
+      // @ts-expect-error nor one further in
+      wrongIn: follow({ feature: 'items', view: 'pagedOf', args: () => ({ of: { pgae: 1 } }), updated: () => {} }),
       // @ts-expect-error nor a text
       text: follow({ feature: 'items', view: 'paged', args: () => 'one', updated: () => {} }),
     }),
@@ -144,6 +149,9 @@ export const nothingInCommon = [
       page: load('svc', 'PAGE', { from: ['rev'], args: ({ rev }) => ({ page: rev }), done: () => {} }),
       // @ts-expect-error nor does an ask
       wrong: load('svc', 'PAGE', { from: ['rev'], args: ({ rev }) => ({ pgae: rev }), done: () => {} }),
+      within: load('svc', 'PAGE_OF', { args: () => ({ of: { page: 1 } }), done: () => {} }),
+      // @ts-expect-error further in
+      wrongIn: load('svc', 'PAGE_OF', { args: () => ({ of: { pgae: 1 } }), done: () => {} }),
       // @ts-expect-error of a peer too
       peer: load({ peer: 'remote' }, 'PAGE', { args: () => ({ pgae: 1 }), done: () => {} }),
       // @ts-expect-error or a text

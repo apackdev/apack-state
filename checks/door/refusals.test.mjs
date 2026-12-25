@@ -242,12 +242,18 @@ const saidBy = async (compiler, config) => {
 const LOOSE = `import { state, type Outcome } from '../../door/index.ts'
 type User = { id: string }
 declare const getNone: <T>() => Promise<T>
+declare const user: (id: string) => Promise<User>
 declare const users: (outcome: Outcome<User>) => void
 const of = state<{ data: { at: string } }>()
 export const loaded = of({
   data: { at: '' },
   loads: (load) => ({ it: load({ args: undefined, work: getNone, done: users }) }),
   run: (run) => run({ args: undefined, work: getNone<User>, done: users }),
+})
+export const handedNone = of({
+  data: { at: '' },
+  // @ts-expect-error and hand the work nothing, which is no text
+  loads: (load) => ({ it: load({ args: undefined, work: user, done: users }) }),
 })
 `
 
