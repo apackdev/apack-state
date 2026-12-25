@@ -160,6 +160,28 @@ export const nothingInCommon = [
   }),
 ]
 
+// A handler that goes through what gives it back is handed the key where the ask is one for each
+declare const traced: <Then extends (...of: any[]) => unknown>(then: Then) => Then
+// holds: door.load-asks
+export const givenBack = [
+  nothing({
+    data,
+    loads: (load) => ({
+      find: load('svc', 'FIND', {
+        each: 'ids',
+        args: (id) => ({ id }),
+        done: traced((_ended, { key }) => void key.length),
+      }),
+      ping: load('svc', 'PING', { each: 'ids', done: traced((_ended, { key }) => void key.length) }),
+      wrong: load('svc', 'PING', {
+        each: 'ids',
+        // @ts-expect-error a key is a text
+        done: traced((_ended, { key }) => key.toFixed()),
+      }),
+    }),
+  }),
+]
+
 // An answer to an ask that declares no arguments is handed `{}`, typed `{}`, the value every asker hands it, so it
 // reads no field of it: as a step, and in each phase of a two-phase answer
 type Bare = { BARE: { answer: string }; PAGE: { args: { page?: number }; answer: string } }

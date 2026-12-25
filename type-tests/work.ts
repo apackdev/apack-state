@@ -2643,12 +2643,6 @@ export const handedByMaker = [
     loads: (load) => ({
       one: load({ from: ['path'], args: memo((data) => data.path), work: byPath, done: idOf }),
       ended: load({ from: ['path'], args: ({ path }) => path, work: byPath, done: memo((ended) => void ended.ok) }),
-      endedFirst: load({
-        done: memo((ended, { data }) => void (ended.ok && data.n)),
-        work: byPath,
-        from: ['path'],
-        args: ({ path }) => path,
-      }),
       last: load({ from: ['path'], done: idOf, work: byPath, args: memoOne(({ path }) => path) }),
       each: load({
         each: 'paths',

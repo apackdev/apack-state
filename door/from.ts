@@ -25,7 +25,7 @@ type Named<D, K extends string> = Read<Pick<D, K & keyof D>>
 
 /**
  * Whether it is declared for each key of a field, where `Many` names that field. The compiler puts a `never` in for a
- * `Many` that it has not found yet, and that passes for a text. An `args` or a `done` that a generic function makes, as
+ * `Many` that it has not found yet, and that passes for a text. An `args` that a generic function makes, as
  * `memo((data) => data.path)`, was told then that it is given a key.
  */
 type IsEach<Many> = [Many] extends [never] ? false : [Many] extends [string] ? true : false
@@ -36,23 +36,30 @@ type IsEach<Many> = [Many] extends [never] ? false : [Many] extends [string] ? t
  * given the fields `from` names, an empty table where it names none. A `from` of `undefined` is no `from`, a `from`
  * that may be `undefined` may give none, and one typed `any` says nothing of there being fields, so it gives none.
  */
-export type ArgsGiven<D, From, Many> = 0 extends 1 & From
-  ? IsEach<Many> extends true
-    ? [key: string]
-    : [from: Named<D, never>]
-  : IsEach<Many> extends true
+export type ArgsGiven<D, From, Many> =
+  IsEach<Many> extends true
     ? [From] extends [undefined]
       ? [key: string]
       : undefined extends From
         ? [key: string, from: Named<D, FieldsOf<From>> | undefined]
         : [key: string, from: Named<D, FieldsOf<From>>]
-    : [from: undefined extends From ? Partial<Named<D, FieldsOf<From>>> : Named<D, FieldsOf<From>>]
+    : [
+        from: 0 extends 1 & From
+          ? Named<D, never>
+          : undefined extends From
+            ? Partial<Named<D, FieldsOf<From>>>
+            : Named<D, FieldsOf<From>>,
+      ]
 
 /** What a start's `args` is given: its key first where it is one of many, and its starter's data, read once. */
 export type StartGiven<D, Many> = IsEach<Many> extends true ? [key: string, data: Read<D>] : [data: Read<D>]
 
-/** The key a handler of what was declared is given: text for one of many, and `undefined` for one alone. */
-export type KeyOf<Many> = IsEach<Many> extends true ? string : undefined
+/**
+ * The key a handler of what was declared is given: text for one of many, and `undefined` for one alone. It does not ask
+ * by `IsEach`: a `done` that goes through what gives it back, as `traced(done)`, is typed while the compiler has not
+ * found the `Many` yet, and keeps that type. It would have no key where it is given one.
+ */
+export type KeyOf<Many> = [Many] extends [string] ? string : undefined
 
 /**
  * `from` and `each`. `from` may be left out, or `undefined`, only where its type says it may be: a `from` whose type
