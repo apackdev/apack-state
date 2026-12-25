@@ -1168,8 +1168,12 @@ type Handing<In> = [In] extends [unknown]
  * Has the compiler find a type as it is written, beside the one that says what it has to be. A `T & …` would do that
  * too, and then the compiler says no longer that what is written has nothing in common with what it has to be: a
  * `{ limti: 1 }` would pass for a `{ limit?: number }`.
+ *
+ * The condition is met by no type, and by no `never` either. The compiler puts that in for a `T` that it has not found
+ * yet, to say what a function that is generic itself has to give. An `args` made by one, as by a `memo((data) =>
+ * data.path)`, would then have to be a `never`, and its `data` would have no type.
  */
-type AsFound<T> = [T] extends [never] ? T : unknown
+type AsFound<T> = [T, 1] extends [T, 0] ? T : unknown
 /**
  * What an `args` makes for work: an `In`, or nothing where it makes only that and each work that it may be has a
  * signature that takes none. That one names no `In`, and the `args` would be held to what the others take.
@@ -2007,17 +2011,17 @@ type HoldInput<T> = Settled<T> | (void extends T ? undefined : never)
 
 // Infer the whole return type, including unions, before checking that the selector is synchronous. An `any` is not told
 // apart from the rest first.
-type HoldSelector<Data, In> = Selected<In, [data: Data], HoldInput<In>>
+type HoldSelector<Data, In> = Selected<In, Data, HoldInput<In>>
 // While the compiler looks for the `In`, the second of the two hangs on it. So it sees two functions, and looks at a
 // selector that is generic itself, and declared elsewhere, before it settles the `In`. Once that is found both are one
 // function. Held to two, what the selector gives could have nothing in common with what `acquire` takes, and the
 // compiler would not say so. So what they are made of is handed in: written here it would be made twice, and they would
 // be two. The first hangs on nothing, or the compiler would make any text of an `'a'` that the selector gives, and it
 // is first since the compiler explains the first that does not fit.
-type Selected<In, Given extends unknown[], Gives> = Selects<Given, Gives> &
-  ([In] extends [unknown] ? Selects<Given, Gives> : Selects<Given, In>)
-interface Selects<Given extends unknown[], Gives> {
-  (this: void, ...given: Given): Gives
+type Selected<In, Data, Gives> = Selects<Data, Gives> &
+  ([In] extends [unknown] ? Selects<Data, Gives> : Selects<Data, In>)
+interface Selects<Data, Gives> {
+  (this: void, data: Data): Gives
 }
 
 type HoldFields<R, H extends string> = readonly (keyof DataAt<R, H> & string)[] | undefined

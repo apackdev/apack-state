@@ -89,6 +89,9 @@ export const watching = state<S, never, {}, Report>()({
     inTable: hold({ from: ['note'], args: (_d) => ({ kind: 'all' }), acquire: byTable, release() {} }),
     // @ts-expect-error a kind that there is not
     notInTable: hold({ from: ['note'], args: (_d) => ({ kind: 'gone' }), acquire: byTable, release() {} }),
+    asRest: hold({ from: ['revision'], args: (...all) => all[0].revision, acquire: byCount, release() {} }),
+    // @ts-expect-error it is given the data and nothing else
+    pastRest: hold({ from: ['revision'], args: (...all) => all[1].revision, acquire: byCount, release() {} }),
     generic: hold({ from: ['note'], args: noteOf, acquire: byAnything, release() {} }),
     // @ts-expect-error what it selects is no number
     genericWrong: hold({ from: ['note'], args: noteOf, acquire: byCount, release() {} }),

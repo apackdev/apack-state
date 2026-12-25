@@ -2605,6 +2605,28 @@ export const handedBesideOwn = <Own, Key extends string>(
   }),
 ]
 
+// An `args` that a function makes, which is generic itself, is given the data as one written in place is
+declare const memo: <Of, Made>(select: (of: Of) => Made) => (of: Of) => Made
+declare const byPath: (path: string) => Promise<User>
+// holds: work.result-is-awaited
+export const handedByMaker = [
+  state<{ data: { n: number; path: string }; calls: { open: 'single' } }>()({
+    data: { n: 0, path: '' },
+    calls: ({ single }) => ({ open: single({ args: memo((data) => data.path), work: byPath, done: idOf }) }),
+    write: (write) => write({ done: idOf, work: byPath, args: memo(({ path }) => path) }),
+    run: (run) => run({ args: memo((data) => data.path), work: byPath, done: idOf }),
+  }),
+  state<{ data: { n: number; path: string }; calls: { open: 'single' } }>()({
+    data: { n: 0, path: '' },
+    // @ts-expect-error a number is no path
+    calls: ({ single }) => ({ open: single({ args: memo((data) => data.n), work: byPath, done: idOf }) }),
+    // @ts-expect-error nor has the data a field of that name
+    write: (write) => write({ args: memo((data) => data.pth), work: byPath, done: idOf }),
+    // @ts-expect-error a number is none in a run either
+    run: (run) => run({ args: memo((data) => data.n), work: byPath, done: idOf }),
+  }),
+]
+
 // What an `args` makes is held to the type of the helper that the work takes, and to no wider one
 declare const quietly: (outcome: Outcome<User>) => void
 // holds: work.result-is-awaited
