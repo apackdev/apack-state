@@ -1133,10 +1133,13 @@ type Handing<In> = [In] extends [unknown]
  */
 type AsFound<T> = [T] extends [never] ? T : unknown
 /**
- * The nothing that an `args` may make where work has a signature that takes none. That one names no `In`, and the
- * `args` would be held to what the others take. One that makes nothing or something is held to them, as a call is.
+ * The nothing that an `args` may make where work has a signature that takes none, each work that it may be. That one
+ * names no `In`, and the `args` would be held to what the others take. One that makes nothing or something is held to
+ * them, as a call is.
  */
-type OrNothing<W, A> = [[], MadeBy<A>] extends [Signatures<W>[number][0], [undefined | void]] ? undefined | void : never
+type OrNothing<W, A> = [MadeBy<A>, Wanting<W>] extends [[undefined | void], never] ? undefined | void : never
+/** Of this work each that has to be handed something. */
+type Wanting<W> = W extends unknown ? ([] extends Signatures<W>[number][0] ? never : W) : never
 /**
  * What a `done` is told its work gives. Of work with several signatures that is what comes of a call with what its
  * `args` makes. That is not known yet to a `done` that is read before the `args`. One with a type of its own is let
@@ -1380,7 +1383,7 @@ type Unknowable<One> = One extends [infer A, unknown] ? [A, unknown] : never
 type Unfolded<T, Whole, Never, Deep extends unknown[] = []> = [T] extends [never]
   ? Never
   : T extends string
-    ? T
+    ? T & { [K in Exclude<keyof T, keyof string>]: Unfolded<T[K], Whole, Never> }
     : T extends (...given: infer A) => infer G
       ? Whole extends false
         ? T

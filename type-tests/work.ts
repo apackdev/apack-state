@@ -1933,6 +1933,16 @@ declare const byRows: {
   (of: { rows: { name: string }[][] }): Promise<User>
   (of: { rows: unknown }): Promise<null>
 }
+declare const byLockedDeep: {
+  (of: { any: { all: { name: string }[][][] }[][] }): Promise<User>
+  (of: { any: unknown }): Promise<null>
+}
+declare const byMoreDeep: {
+  (of: { any: { all: { name: string; times?: number }[][][] }[][] }): Promise<null>
+  (of: { any: { all: { name: string }[][][] }[][] }): Promise<User>
+}
+declare const readDeep: { any: { all: { readonly name: string }[][][] }[][] }
+declare const plainDeep: { any: { all: { name: string }[][][] }[][] }
 declare const byRowsOrMore: {
   (of: { rows: { name: string; times?: number }[][] }): Promise<null>
   (of: { rows: { name: string }[][] }): Promise<User>
@@ -1963,6 +1973,8 @@ export const handedOnePassedOver = [
       word: load({ args: () => Word.low as const, work: byWord, done: idOf }),
       all: load({ args: () => ({ name }), work: byMissing, done: idOf }),
       rows: load({ args: () => readRows, work: byRows, done: idOf }),
+      lockedDeep: load({ args: () => readDeep, work: byLockedDeep, done: idOf }),
+      moreDeep: load({ args: () => plainDeep, work: byMoreDeep, done: idOf }),
       rowsOrMore: load({ args: () => ({ rows: [[{ name }]] }), work: byRowsOrMore, done: idOf }),
       made: load({ args: () => () => ({ name }), work: byMade, done: idOrNone }),
     }),
@@ -2100,6 +2112,8 @@ declare const byNone: {
   (key: 'gone'): Promise<null>
 }
 declare const byKeyAlone: (key: string) => Promise<User>
+declare const byKeyOrNothing: typeof byKeyAlone | (() => Promise<User>)
+declare const byNothingEither: typeof byNoneLast | (() => Promise<User>)
 declare const byNoneLast: {
   (key: 'gone'): Promise<null>
   (): Promise<User>
@@ -2140,6 +2154,11 @@ export const handedAsItIsCalled = [
     write: (write) => write({ args: () => {}, work: byNone, done: idOf }),
     run: (run) => run({ args: () => undefined, work: byNoneLast, done: idOf }),
   }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // Where the work may be either of two that take nothing too
+    run: (run) => run({ args: () => undefined, work: byNothingEither, done: idOf }),
+  }),
   state<{ data: { n: number }; calls: { one: 'single' } }>()({
     data: { n: 0 },
     loads: (load) => ({
@@ -2166,7 +2185,9 @@ export const handedAsItIsCalled = [
     // @ts-expect-error for a call the one that takes nothing is not for a wrong key either
     calls: ({ single }) => ({ one: single({ args: () => 'user' as const, work: byNone, done: idOf }) }),
     // @ts-expect-error and nothing is not a key
-    run: (run) => run({ args: () => undefined, work: byKeyAlone, done: idOf }),
+    write: (write) => write({ args: () => undefined, work: byKeyAlone, done: idOf }),
+    // @ts-expect-error for work that may be either, one of which needs the key
+    run: (run) => run({ args: () => undefined, work: byKeyOrNothing, done: idOf }),
   }),
   state<{ data: { n: number } }, never, JobOrKey>()({
     data: { n: 0 },
@@ -2377,6 +2398,10 @@ declare const byBrandGiving: {
   (key: 'none'): Promise<null>
   <Key extends keyof Kept>(key: Key): Promise<Brands & { get: () => Pick<Kept, Key> }>
 }
+declare const byMarkGiving: {
+  (key: 'none'): Promise<null>
+  <Key extends keyof Kept>(key: Key): Promise<string & { readonly of: Pick<Kept, Key> }>
+}
 declare const byStarting: {
   (key: 'none'): Promise<null>
   <Key extends string>(key: Key): Promise<Key extends 'job' ? Cancellable : { cancel(): void }>
@@ -2436,6 +2461,7 @@ declare const keptBytesOf: (outcome: Outcome<{ bytes: Bytes; of: Kept }>) => voi
 declare const allCached: (outcome: Outcome<ReadonlyMap<string, Kept>>) => void
 declare const allGiven: (outcome: Outcome<{ get: () => Kept }>) => void
 declare const allBrandGiven: (outcome: Outcome<Brands & { get: () => Kept }>) => void
+declare const allMarkGiven: (outcome: Outcome<string & { readonly of: Kept }>) => void
 declare const stoppedOf: (outcome: Outcome<{ cancel(): void }>) => void
 declare const thenOf: (outcome: Outcome<{ then: number }>) => void
 declare const allHanded: (outcome: Outcome<{ on: (handle: (of: Kept) => void) => void }>) => void
@@ -2506,6 +2532,8 @@ export const handedOneWithItsOwn = [
       gives: load({ args: () => 'secret' as const, work: byGiving, done: allGiven }),
       // @ts-expect-error beside what has a brand too
       brand: load({ args: () => 'secret' as const, work: byBrandGiving, done: allBrandGiven }),
+      // @ts-expect-error or in the brand
+      mark: load({ args: () => 'secret' as const, work: byMarkGiving, done: allMarkGiven }),
       // @ts-expect-error or what is a promise for one key alone, which gives a number and nothing to stop
       starting: load({ args: () => 'job' as const, work: byStarting, done: stoppedOf }),
       // @ts-expect-error by itself too
