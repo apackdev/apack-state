@@ -51,13 +51,16 @@ export type ArgsGiven<D, From, Many> =
             : Named<D, FieldsOf<From>>,
       ]
 
-/** What a start's `args` is given: its key first where it is one of many, and its starter's data, read once. */
-export type StartGiven<D, Many> = IsEach<Many> extends true ? [key: string, data: Read<D>] : [data: Read<D>]
+/**
+ * What a start's `args` is given: its key first where it is one of many, and its starter's data, read once. It does not
+ * ask by `IsEach`: an `args` that goes through what gives it back, as `traced((key) => ({ key }))`, is typed while the
+ * compiler has not found the `Many` yet, and keeps that type. It would be given the data where it is given a key.
+ */
+export type StartGiven<D, Many> = [Many] extends [string] ? [key: string, data: Read<D>] : [data: Read<D>]
 
 /**
- * The key a handler of what was declared is given: text for one of many, and `undefined` for one alone. It does not ask
- * by `IsEach`: a `done` that goes through what gives it back, as `traced(done)`, is typed while the compiler has not
- * found the `Many` yet, and keeps that type. It would have no key where it is given one.
+ * The key a handler of what was declared is given: text for one of many, and `undefined` for one alone. It asks as
+ * `StartGiven` does, and for the same reason.
  */
 export type KeyOf<Many> = [Many] extends [string] ? string : undefined
 
