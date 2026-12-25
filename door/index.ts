@@ -606,19 +606,21 @@ type SettledWhole<T> =
  * That an `args` makes no promise, where what it makes has a `T` of a helper. It is asked of what is made, without the
  * `null` that this may be. Asked for one of several things, as for a `null` or what is no promise, the compiler looks
  * at the limit of a `T` alone, and lets a promise pass that is a `T` as well. A `T` that can only be nothing is asked
- * for that. Where a `done` stands first the `args` is not looked at yet, and it is asked of the `In` that the compiler
- * has by then.
+ * for that. Where the compiler does not know the `args` yet, as after a `done`, or one with a parameter, it is asked of
+ * the `In` that it has by then. That may be a `T` with no limit, beside what the `args` makes. With a `{}` for its
+ * limit it passes.
  */
 type NoPromise<In, A> =
   Unsure<In> extends never
     ? unknown
-    : Unpromising<MadeBy<[A] extends [(...given: never) => unknown] ? A : () => In, null | void>>
+    : Unpromising<MadeBy<[A] extends [(...given: never) => unknown] ? A : () => In & {}, null | void>>
 type Unpromising<Made> = true extends Fitting<Made, [Unpromised]> | Fitting<Made, [null | void]> ? unknown : never
 /**
- * What there is that is no promise. It asks for a `toString`, which any such thing has: of a type that asks for no
- * field the compiler says that a `T` with a limit that asks for none has nothing in common with it.
+ * What there is that is no promise. It asks for a `constructor`, which any such thing has: of a type that asks for no
+ * field the compiler says that a `T` with a limit that asks for none has nothing in common with it. A text has it too
+ * and does not list it, so it is there in a `Partial` of one.
  */
-type Unpromised = { readonly then?: NotCalled; readonly toString: unknown }
+type Unpromised = { readonly then?: NotCalled; readonly constructor: unknown }
 /**
  * `never` for what is known, and `true` for an `any`. For a `T` of a helper it stays open, and where the compiler does
  * not know which of two things to ask for it asks for both. Of two that hang on whether this is a `never` it asks for
@@ -2006,15 +2008,14 @@ type HoldInput<T> = Settled<T> | (void extends T ? undefined : never)
 // Infer the whole return type, including unions, before checking that the selector is synchronous. An `any` is not told
 // apart from the rest first.
 type HoldSelector<Data, In> = Selected<In, [data: Data], HoldInput<In>>
-// While the compiler looks for the `In`, the first of the two hangs on it. So it sees two functions, and looks at a
+// While the compiler looks for the `In`, the second of the two hangs on it. So it sees two functions, and looks at a
 // selector that is generic itself, and declared elsewhere, before it settles the `In`. Once that is found both are one
 // function. Held to two, what the selector gives could have nothing in common with what `acquire` takes, and the
 // compiler would not say so. So what they are made of is handed in: written here it would be made twice, and they would
-// be two. The second hangs on nothing, or the compiler would make any text of an `'a'` that the selector gives.
-type Selected<In, Given extends unknown[], Gives> = ([In] extends [unknown]
-  ? Selects<Given, Gives>
-  : Selects<Given, In>) &
-  Selects<Given, Gives>
+// be two. The first hangs on nothing, or the compiler would make any text of an `'a'` that the selector gives, and it
+// is first since the compiler explains the first that does not fit.
+type Selected<In, Given extends unknown[], Gives> = Selects<Given, Gives> &
+  ([In] extends [unknown] ? Selects<Given, Gives> : Selects<Given, In>)
 interface Selects<Given extends unknown[], Gives> {
   (this: void, ...given: Given): Gives
 }

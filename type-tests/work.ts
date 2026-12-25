@@ -2573,6 +2573,38 @@ export const handedNoPromiseLast = <Key extends string, Later extends PromiseLik
   }),
 ]
 
+// What stands beside a `T` of a helper in what work takes is taken from an `args` that is given the data
+// holds: work.result-is-awaited
+export const handedBesideOwn = <Own, Key extends string>(
+  byOwnOrNull: (of: Own | null) => Promise<User>,
+  byOwnOrCount: (of: Own | number) => Promise<User>,
+  byPartOrNull: (of: Partial<Key> | null) => Promise<User>,
+) => [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      count: load({ from: ['n'], args: ({ n }) => n, work: byOwnOrCount, done: idOf }),
+      countLast: load({ from: ['n'], done: idOf, work: byOwnOrCount, args: ({ n }) => n }),
+    }),
+    write: (write) => write({ args: (_data) => null, work: byPartOrNull, done: idOf }),
+    run: (run) => run({ args: (_data) => null, work: byOwnOrNull, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      count: load({
+        from: ['n'],
+        args: ({ n }) => n.toFixed(),
+        // @ts-expect-error a text is neither
+        work: byOwnOrCount,
+        done: idOf,
+      }),
+    }),
+    // @ts-expect-error nor is a number for one that takes a `null`
+    run: (run) => run({ args: ({ n }) => n, work: byOwnOrNull, done: idOf }),
+  }),
+]
+
 // What an `args` makes is held to the type of the helper that the work takes, and to no wider one
 declare const quietly: (outcome: Outcome<User>) => void
 // holds: work.result-is-awaited

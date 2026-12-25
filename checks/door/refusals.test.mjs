@@ -53,6 +53,7 @@ const CALL = (options) => `called({ data, calls: ({ single }) => ({ go: single($
 const EACH = (options) => `keyed({ data, calls: ({ each }) => ({ go: each(${options}) }) })`
 const RUN = (options) => `of({ data, run: (run) => run(${options}) })`
 const WRITE = (options) => `of({ data, write: (write) => write(${options}) })`
+const HOLD = (options) => `of({ data, holds: (hold) => ({ it: hold(${options}) }) })`
 const ANSWER = (options) => `asked({ data, answers: (answer) => ({ GET: answer(${options}) }) })`
 const TIMER = (options) => `timed({ data, arms: ({ single }) => ({ t: single(${options}) }) })`
 const AT_ARM = (options) => `timedAtArm({ data, arms: ({ single }) => ({ t: single(${options}) }) })`
@@ -218,6 +219,17 @@ const mistakes = [
     'a run in a helper, of what may be a promise',
     HELPER(RUN('{ args: () => own, work: whatever, done: users }')),
     `Type 'T' is not assignable to type 'SettledWhole<T>'.`,
+  ],
+  ['a hold that selects something else', HOLD('{ args: ({ n }) => n, acquire: user, release() {} }'), NUMBER_NO_TEXT],
+  [
+    'a hold that selects what has nothing in common',
+    HOLD('{ args: ({ n }) => ({ limti: n }), acquire: page, release() {} }'),
+    "Type '{ limti: number; }' has no properties in common with type '{ limit?: number; }'.",
+  ],
+  [
+    'a hold in a helper, of what need not be a text',
+    HELPER(HOLD('{ args: ({ n }) => own, acquire: (of: T) => [of], release() {} }')),
+    `Type 'T' is not assignable to type 'HoldInput<T>'.`,
   ],
   ['a run whose done takes something else', RUN('{ work: userNow, done: count }'), USER_NO_NUMBER],
   ['a write whose done takes something else', WRITE('{ work: userNow, done: count }'), USER_NO_NUMBER],
