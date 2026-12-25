@@ -1133,6 +1133,11 @@ type Handing<In> = [In] extends [unknown]
  */
 type AsFound<T> = [T] extends [never] ? T : unknown
 /**
+ * The nothing that an `args` may make where work has a signature that takes none. That one names no `In`, and the
+ * `args` would be held to what the others take. One that makes nothing or something is held to them, as a call is.
+ */
+type OrNothing<W, A> = [[], MadeBy<A>] extends [Signatures<W>[number][0], [undefined | void]] ? undefined | void : never
+/**
  * What a `done` is told its work gives. Of work with several signatures that is what comes of a call with what its
  * `args` makes. That is not known yet to a `done` that is read before the `args`. One with a type of its own is let
  * pass then, for the compiler asks again once it knows. Of one with none it does not, so that is told what any of the
@@ -1155,17 +1160,21 @@ type GivenByAny<All, Given> = All extends [[infer A extends unknown[], infer G, 
  * Work as a call of it is read, which is as it stands where it has one signature. Of several the compiler takes work
  * where any one fits, and finds what the last gives, though a call would pick another. So that work is held to what
  * comes of the call that is made of it, with its input and its scope. Where no signature takes both it is what comes
- * of a call with the input alone, or with nothing, as work may leave out what it does not use.
+ * of a call with the input alone, as work may leave out what it does not use. It is what comes of one with nothing only
+ * where it is handed nothing, or where none of them takes a thing: beside one that takes an input, the one that takes
+ * none was not written for an input that is wrong.
  */
 type AsCalled<W, In, Given> = W extends unknown
   ? Several<W> extends true
-    ? Picked<Known<W, Signatures<W>>, [[In, Given], [In], []], Given> extends infer Found
+    ? Picked<Known<W, Signatures<W>>, [[In, Given], [In], ...Unhanded<W, In>], Given> extends infer Found
       ? [Found] extends [never]
         ? (input: never, scope: never) => unknown
         : (input: In, scope: Given) => Awaited<Found[0 & keyof Found]>
       : never
     : W
   : never
+/** The call with nothing, where it is one that may be made of this work. */
+type Unhanded<W, In> = [In] extends [undefined | void] ? [[]] : [Signatures<W>[number][0]] extends [[]] ? [[]] : []
 /** Whether work has several signatures, for each that it may be. */
 type Several<W> = W extends unknown ? (Signatures<W> extends [unknown, unknown, ...unknown[]] ? true : false) : never
 /** What may come of the first of these calls that a signature takes, each as a list of one, or `never` of none. */
@@ -1345,8 +1354,8 @@ type Generic<One> = One extends [infer A, infer G] ? [A, G, 'generic'] : never
  * does with an `any` for its `T`, so the work has to pass for what was read of this one, field by field. It does so too
  * where another signature takes as much and gives just that. Where it does not, what this one gives is not told.
  *
- * What does not pass for itself so says nothing of the `T`, as a method that takes a type guard does not. Then the
- * functions in it are left as they are.
+ * What has a method that takes a type guard does not pass for itself so, with a `T` or without. Then the functions in
+ * it are left as they are, and what a `T` names in one of them is not looked for.
  *
  * A `never` may be what is left once the limit is taken from itself, as in an `Exclude<keyof User, K>`, and passes for
  * anything, so what has one is not told, but for a function that never returns.
@@ -1357,7 +1366,9 @@ type Proven<W, One, Whole = Fitting<One, InFields<One, true>>> =
       ? One
       : Unknowable<One>
     : Unknowable<One>
-type InFields<One, Whole, Never = never> = One extends [infer A, infer G] ? [A, Unfolded<G, Whole, Never>] : never
+type InFields<One, Whole, Never = never> = One extends [infer A, infer G]
+  ? [A, OneAwaited<Unfolded<G, Whole, Never>>]
+  : never
 type Unknowable<One> = One extends [infer A, unknown] ? [A, unknown] : never
 /**
  * This type field by field, with a promise as one and nothing else that can be followed. A function is read by what it
@@ -1368,21 +1379,28 @@ type Unknowable<One> = One extends [infer A, unknown] ? [A, unknown] : never
  */
 type Unfolded<T, Whole, Never, Deep extends unknown[] = []> = [T] extends [never]
   ? Never
-  : T extends (...given: infer A) => infer G
-    ? Whole extends false
-      ? T
-      : (
-          ...given: Extract<Unfolded<A, Whole, Never, Deep>, unknown[]>
-        ) => [G] extends [never] ? never : Unfolded<G, Whole, Never, Deep>
-    : T extends PromiseLike<infer Settled>
-      ? PromiseLike<Unfolded<Settled, Whole, Never, Deep>>
-      : T extends readonly unknown[]
-        ? Deep['length'] extends 4
-          ? T
-          : { [K in keyof T]: Unfolded<T[K], Whole, Never, [...Deep, 1]> }
-        : T extends object
-          ? { [K in keyof T]: Unfolded<T[K], Whole, Never> }
-          : T
+  : T extends string
+    ? T
+    : T extends (...given: infer A) => infer G
+      ? Whole extends false
+        ? T
+        : (
+            ...given: Extract<Unfolded<A, Whole, Never, Deep>, unknown[]>
+          ) => [G] extends [never] ? never : Unfolded<G, Whole, Never, Deep>
+      : T extends PromiseLike<infer Settled>
+        ? PromiseLike<OneAwaited<Unfolded<Settled, Whole, Never, Deep>>>
+        : T extends readonly unknown[]
+          ? Deep['length'] extends 4
+            ? T
+            : { [K in keyof T]: Unfolded<T[K], Whole, Never, [...Deep, 1]> }
+          : T extends object
+            ? { [K in keyof T]: Unfolded<T[K], Whole, Never> }
+            : T
+/**
+ * What is awaited, said to be no promise where it has no `then`. A `K extends 'job' ? Promise<number> & Stop : Stop` is
+ * read as a `Stop`, which would pass for it, and gives a number for a job.
+ */
+type OneAwaited<T> = T extends object ? ('then' extends keyof T ? T : T & { readonly then?: undefined }) : T
 /** What stands for signatures that cannot be read: what takes anything, and gives what cannot be told. */
 type Untellable = [[any[], unknown], [any[], unknown]]
 /** What was read, from where the signatures of the work begin. */
@@ -2016,7 +2034,7 @@ type OwnBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kin
     own: OwnOptions<R, H, E, I, Kind, In, Gives, W, Says, MadeBy<A>, D> &
       AsWritten<W, D, In> & {
         /** A part of a step: what it makes of the data is what the work is given. */
-        readonly args: AsFound<A> & ((this: void, data: Read<DataAt<R, H>>) => Settled<In>)
+        readonly args: AsFound<A> & ((this: void, data: Read<DataAt<R, H>>) => Settled<In> | OrNothing<W, A>)
       },
   ): Built<Kind>
 }

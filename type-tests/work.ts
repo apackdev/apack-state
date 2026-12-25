@@ -2099,9 +2099,14 @@ declare const byNone: {
   (): Promise<User>
   (key: 'gone'): Promise<null>
 }
-declare const byRest: {
+declare const byKeyAlone: (key: string) => Promise<User>
+declare const byNoneLast: {
+  (key: 'gone'): Promise<null>
+  (): Promise<User>
+}
+declare const byNoInput: {
   (): Promise<Cancellable>
-  (key: 'user'): Promise<User>
+  (): Promise<Stop>
 }
 declare const byAnything: {
   (from: unknown): Promise<User>
@@ -2116,6 +2121,7 @@ declare const byNoText: {
   (key: 'job'): Promise<Cancellable>
   (key: 'timer'): Promise<Stop>
 }
+declare const askedUser: (outcome: Outcome<User>) => string
 type JobOrKey = { GET: { args: 'job'; answer: string }; PUT: { args: string; answer: string; refuses: 'none' } }
 // holds: work.result-is-awaited
 export const handedAsItIsCalled = [
@@ -2124,14 +2130,15 @@ export const handedAsItIsCalled = [
     loads: (load) => ({
       both: load({ args: () => name, work: byBoth, done: idOf }),
       gone: load({ args: () => 'gone' as const, work: byNone, done: idOrNone }),
-      left: load({ args: () => 'user' as const, work: byNone, done: idOf }),
-      rest: load({ args: () => 'job' as const, work: byRest, done: anything }),
       none: load({ work: byNone, done: idOf }),
       nothing: load({ work: byAnything, done: idOf }),
+      unused: load({ args: () => 'user' as const, work: byNoInput, done: countOf }),
       other: load({ args: () => 'other' as const, work: byOption, done: idOf }),
       user: load({ args: () => 'user' as const, work: byNoText, done: idOf }),
     }),
     calls: ({ single }) => ({ one: single({ work: byNone, done: idOf }) }),
+    write: (write) => write({ args: () => {}, work: byNone, done: idOf }),
+    run: (run) => run({ args: () => undefined, work: byNoneLast, done: idOf }),
   }),
   state<{ data: { n: number }; calls: { one: 'single' } }>()({
     data: { n: 0 },
@@ -2140,21 +2147,45 @@ export const handedAsItIsCalled = [
       gone: load({ args: () => 'gone' as const, work: byNone, done: idOf }),
       // @ts-expect-error its scope says nothing of `fresh`
       option: load({ args: () => 'user' as const, work: byOption, done: idOf }),
+      // @ts-expect-error one takes another key, and the one that takes nothing is not for a wrong one
+      left: load({ args: () => 'user' as const, work: byNone, done: idOf }),
+      // @ts-expect-error in either order
+      last: load({ args: () => 'user' as const, work: byNoneLast, done: idOf }),
       // @ts-expect-error neither takes every text
       text: load({ args: () => name, work: byNoText, done: cancel }),
     }),
     // @ts-expect-error for a call
     calls: ({ single }) => ({ one: single({ args: () => 'gone' as const, work: byNone, done: idOf }) }),
+    // @ts-expect-error one takes the key and one takes nothing, and neither what may be either
+    write: (write) => write({ args: () => (flag ? ('gone' as const) : undefined), work: byNoneLast, done: idOrNone }),
+    // @ts-expect-error with a `done` that says nothing too
+    run: (run) => run({ args: () => (flag ? ('gone' as const) : undefined), work: byNoneLast, done: () => {} }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    // @ts-expect-error for a call the one that takes nothing is not for a wrong key either
+    calls: ({ single }) => ({ one: single({ args: () => 'user' as const, work: byNone, done: idOf }) }),
+    // @ts-expect-error and nothing is not a key
+    run: (run) => run({ args: () => undefined, work: byKeyAlone, done: idOf }),
   }),
   state<{ data: { n: number } }, never, JobOrKey>()({
     data: { n: 0 },
     answers: (answer) => ({
-      GET: answer({ prepare: () => 'job' as const, work: byRest, done: askedCount }),
+      GET: answer({ prepare: () => 'job' as const, work: byNoInput, done: askedCount }),
       PUT: answer({
         prepare: (key, { refuse }) => (flag ? key : refuse('none', 'has none')),
         work: bySignature,
         done: askedStop,
       }),
+    }),
+  }),
+  state<{ data: { n: number } }, never, JobOrKey>()({
+    data: { n: 0 },
+    answers: (answer) => ({
+      // @ts-expect-error nor what an answer is asked with
+      GET: answer({ work: byNone, done: askedUser }),
+      // @ts-expect-error or prepares
+      PUT: answer({ prepare: () => 'user' as const, work: byNone, done: askedUser }),
     }),
   }),
 ]
@@ -2276,6 +2307,7 @@ interface Many {
   (key: 'o'): Promise<Stop>
   (key: 'p'): Promise<Stop>
 }
+declare const byManyKeys: Many
 declare const byMany: Many & ((key: string) => Promise<Stop>)
 declare const byManyKinds: Many & { (key: string): Promise<Stop>; <T extends Date>(from: T): Promise<T> }
 // holds: work.result-is-awaited
@@ -2289,6 +2321,8 @@ export const handedOneOfMany = [
       last: load({ args: () => 'p' as const, work: byMany, done: cancel }),
       text: load({ args: () => name, work: byMany, done: cancel }),
     }),
+    // The sixteenth from the last is the first that is looked at for an input
+    run: (run) => run({ args: () => 'a' as const, work: byManyKeys, done: cancel }),
   }),
   state<{ data: { n: number } }>()({
     data: { n: 0 },
@@ -2339,6 +2373,22 @@ declare const byGiving: {
   (key: 'none'): Promise<null>
   <Key extends keyof Kept>(key: Key): Promise<{ get: () => Pick<Kept, Key> }>
 }
+declare const byBrandGiving: {
+  (key: 'none'): Promise<null>
+  <Key extends keyof Kept>(key: Key): Promise<Brands & { get: () => Pick<Kept, Key> }>
+}
+declare const byStarting: {
+  (key: 'none'): Promise<null>
+  <Key extends string>(key: Key): Promise<Key extends 'job' ? Cancellable : { cancel(): void }>
+}
+declare const byStartingNow: {
+  (key: 'none'): Promise<null>
+  <Key extends string>(key: Key): Key extends 'job' ? Cancellable : { cancel(): void }
+}
+declare const byThen: {
+  (key: 'none'): Promise<null>
+  <Key extends string>(key: Key): Promise<{ then: number }>
+}
 declare const byHanding: {
   (key: 'none'): Promise<null>
   <Key extends keyof Kept>(key: Key): Promise<{ on: (handle: (of: Pick<Kept, Key>) => void) => void }>
@@ -2361,6 +2411,13 @@ declare const byKind: {
 }
 // What a `T` has nothing to do with is told, a text with a brand and what takes a type guard too
 type UserId = string & { readonly brand: 'user' }
+type Brands = {
+  id: UserId
+  age: number & { readonly brand: 'age' }
+  size: bigint & { readonly brand: 'size' }
+  seen: boolean & { readonly brand: 'seen' }
+  key: symbol & { readonly brand: 'key' }
+}
 interface Bytes {
   id: UserId
   find<Is extends string>(is: (of: string) => of is Is): Is | undefined
@@ -2378,6 +2435,9 @@ declare const bytesOf: (outcome: Outcome<Bytes>) => void
 declare const keptBytesOf: (outcome: Outcome<{ bytes: Bytes; of: Kept }>) => void
 declare const allCached: (outcome: Outcome<ReadonlyMap<string, Kept>>) => void
 declare const allGiven: (outcome: Outcome<{ get: () => Kept }>) => void
+declare const allBrandGiven: (outcome: Outcome<Brands & { get: () => Kept }>) => void
+declare const stoppedOf: (outcome: Outcome<{ cancel(): void }>) => void
+declare const thenOf: (outcome: Outcome<{ then: number }>) => void
 declare const allHanded: (outcome: Outcome<{ on: (handle: (of: Kept) => void) => void }>) => void
 declare const leavingOf: (outcome: Outcome<{ of: User; exit: (code: number) => never }>) => void
 declare const allListed: (outcome: Outcome<{ of: Kept[][][] }[][][]>) => void
@@ -2411,6 +2471,7 @@ export const handedOneWithItsOwn = [
       kind: load({ args: () => 'a' as const, work: byKind, done: usersCached }),
       bytes: load({ args: () => name, work: byBytes, done: bytesOf }),
       leaving: load({ args: () => name, work: byLeaving, done: leavingOf }),
+      ownThen: load({ args: () => name, work: byThen, done: thenOf }),
       saved: load({ args: () => ({ name }), work: bySaving, done: idOrNone }),
       early: load({
         from: ['n'],
@@ -2443,6 +2504,12 @@ export const handedOneWithItsOwn = [
       cached: load({ args: () => 'secret' as const, work: byCached, done: allCached }),
       // @ts-expect-error or a function
       gives: load({ args: () => 'secret' as const, work: byGiving, done: allGiven }),
+      // @ts-expect-error beside what has a brand too
+      brand: load({ args: () => 'secret' as const, work: byBrandGiving, done: allBrandGiven }),
+      // @ts-expect-error or what is a promise for one key alone, which gives a number and nothing to stop
+      starting: load({ args: () => 'job' as const, work: byStarting, done: stoppedOf }),
+      // @ts-expect-error by itself too
+      startingNow: load({ args: () => 'job' as const, work: byStartingNow, done: stoppedOf }),
       // @ts-expect-error or hands on
       hands: load({ args: () => 'secret' as const, work: byHanding, done: allHanded }),
       // @ts-expect-error or in lists of what has lists
