@@ -1165,7 +1165,7 @@ type GivenByAny<All, Given> = All extends [[infer A extends unknown[], infer G, 
  * comes of the call that is made of it, with its input and its scope. Where no signature takes both it is what comes
  * of a call with the input alone, as work may leave out what it does not use. It is what comes of one with nothing only
  * where it is handed nothing, or where none of them takes a thing: beside one that takes an input, the one that takes
- * none was not written for an input that is wrong.
+ * none was not written for an input that is wrong. The `{}` of an ask that declares no `args` is an input too.
  */
 type AsCalled<W, In, Given> = W extends unknown
   ? Several<W> extends true
@@ -1548,6 +1548,17 @@ type Holding<W, In, Out, Given> = [W] extends [infer _ extends Settling<In, Out,
     : ((input: In, scope: Given) => unknown) & Refused<HandedUnlike>
 /** Why work is refused that does not take what it is handed. The compiler says what of it, where that is of a kind. */
 type HandedUnlike = 'work takes what it is handed'
+/**
+ * What work with several signatures is held to where its `done` is all that is asked of what it gives: that one of them
+ * takes what the work is handed. A `done` that says nothing fits what comes of none, and to the compiler the work fits
+ * by a signature that takes nothing.
+ */
+type Reached<W, In, Given> =
+  true extends Several<W>
+    ? [AsCalled<W, In, Given>] extends [infer _ extends (input: In, scope: Given) => unknown]
+      ? unknown
+      : Refused<HandedUnlike>
+    : unknown
 /** Why work is refused that settles with something else. The compiler says with what, from what is beside this. */
 type SettledUnlike = 'a done takes what its work settles with'
 /**
@@ -1735,7 +1746,8 @@ interface Phases<
     | Forwarding<Q>
     | AnsweredWith<Answer<Q> | Refusal | Forwarding<Q>, Next<R, H> | undefined>
   /** The input is frozen. Work reports progress to whoever asked. */
-  readonly work: Giving<Handed<In>, OrSaid<Gives, W, Says>, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
+  readonly work: Giving<Handed<In>, OrSaid<Gives, W, Says>, ProgressOf<Q>, NetOf<R>, Lent<R, H>> &
+    Reached<W, Handed<In>, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
@@ -1758,7 +1770,8 @@ interface DirectPhases<
 > {
   readonly prepare?: undefined
   /** The input is frozen. Work reports progress to whoever asked. */
-  readonly work: Giving<ArgsOf<Q>, OrSaid<Gives, W, Says>, ProgressOf<Q>, NetOf<R>, Lent<R, H>>
+  readonly work: Giving<ArgsOf<Q>, OrSaid<Gives, W, Says>, ProgressOf<Q>, NetOf<R>, Lent<R, H>> &
+    Reached<W, ArgsOf<Q>, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>>
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
@@ -2787,6 +2800,7 @@ type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Ki
       Ended<Gives, W, Says, [Unread<CallHanded<In>>], WorkGiven<P, NetOf<R>, Lent<R, H>>>
     > & {
       readonly args?: undefined
+      readonly work: Reached<W, Unread<CallHanded<In>>, WorkGiven<P, NetOf<R>, Lent<R, H>>>
     } & AsWritten<W>,
   ): Called<Kind, In>
   // Work generic in what it gives, with no `args`, or one that is `undefined`: it is handed what the call is called

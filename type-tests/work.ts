@@ -2136,6 +2136,8 @@ declare const byNoText: {
   (key: 'timer'): Promise<Stop>
 }
 declare const askedUser: (outcome: Outcome<User>) => string
+declare const askedAny: () => string
+type Keyed = { GET: { args: 'gone'; answer: string }; PUT: { args: 'job'; answer: string }; ALL: { answer: string } }
 type JobOrKey = { GET: { args: 'job'; answer: string }; PUT: { args: string; answer: string; refuses: 'none' } }
 // holds: work.result-is-awaited
 export const handedAsItIsCalled = [
@@ -2208,6 +2210,29 @@ export const handedAsItIsCalled = [
       // @ts-expect-error or prepares
       PUT: answer({ prepare: () => 'user' as const, work: byNone, done: askedUser }),
     }),
+  }),
+  // Where the `done` says nothing of it too
+  state<{ data: { n: number }; calls: { one: { single: 'gone' } } }, never, Keyed>()({
+    data: { n: 0 },
+    answers: (answer) => ({
+      GET: answer({ work: byNoneLast, done: askedAny }),
+      PUT: answer({ prepare: () => 'gone' as const, work: byNoneLast, done: askedAny }),
+      ALL: answer({ work: () => byNoneLast(), done: askedUser }),
+    }),
+    calls: ({ single }) => ({ one: single({ work: byNoneLast, done: () => {} }) }),
+  }),
+  state<{ data: { n: number }; calls: { one: { single: 'job' } } }, never, Keyed>()({
+    data: { n: 0 },
+    answers: (answer) => ({
+      // @ts-expect-error what is prepared is no key
+      GET: answer({ prepare: () => 'job' as const, work: byNoneLast, done: askedAny }),
+      // @ts-expect-error nor what is asked with
+      PUT: answer({ work: byNoneLast, done: askedAny }),
+      // @ts-expect-error an ask that declares no `args` hands on a table with nothing in it, which is no key either
+      ALL: answer({ work: byNoneLast, done: askedUser }),
+    }),
+    // @ts-expect-error nor what a call is called with
+    calls: ({ single }) => ({ one: single({ work: byNoneLast, done: () => {} }) }),
   }),
 ]
 
