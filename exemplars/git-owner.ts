@@ -125,8 +125,8 @@ const accounted = (subscribe: Subscribe) => {
       unsubscribe: () => {
         open.delete(subscription)
         if (ended) return ended
-        // Kept before it is begun, so one that says something as it ends is not ended by that again. And begun at once, so
-        // that one asked for next is asked for after it
+        // Kept before it is begun, so one that says something as it ends is not ended by that again. And begun at once,
+        // so that one asked for next is asked for after it
         let settle!: (how: Promise<void>) => void
         ended = following(new Promise<void>((resolve) => (settle = resolve)))
         settle(end())

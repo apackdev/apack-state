@@ -13,6 +13,7 @@ declare const sync: (current: number, target: number) => void
 declare function syncBoth(current: number, target: number): void
 declare function syncBoth(current: string, target: string): void
 declare const close: (current: number) => void
+declare const byKind: <K extends 'all' | 'some'>(kind: K) => Promise<Watcher>
 declare const badHeld: (current: string, target: number) => void
 declare const badInput: (current: number, target: string) => void
 declare const syncEither: (current: number | string, target: number | string) => void
@@ -79,6 +80,10 @@ export const watching = state<S, never, {}, Report>()({
       release() {},
     }),
     annotatedFirst: hold({ from: ['revision'], acquire: (n: number) => n, args: (d) => d.revision, release() {} }),
+    literal: hold({ from: ['note'], args: (_d) => 'all', acquire: byKind, release() {} }),
+    literalLast: hold({ from: ['note'], acquire: byKind, release() {}, args: (_d) => 'all' }),
+    // @ts-expect-error a kind that there is not
+    noLiteral: hold({ from: ['note'], args: (_d) => 'gone', acquire: byKind, release() {} }),
     overloadedString: hold({ from: ['note'], args: (d) => d.note, acquire: (s) => s, update: syncBoth, release() {} }),
     // @ts-expect-error neither overload updates a numeric handle from a string
     mismatched: hold({ from: ['note'], args: (d) => d.note, acquire: () => 1, update: syncBoth, release() {} }),

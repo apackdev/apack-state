@@ -590,18 +590,34 @@ export type Settled<T> = 0 extends 1 & T
       ? T
       : T & { readonly then?: NotCalled }
 /**
- * The same for what an `args` makes, which may be a `T` of a helper. The compiler does not settle what is asked of a
- * `T`, and holds what is made to every side. So each side takes a `T`, and asks for the whole of it: of a promise that
- * is a `T` as well, the compiler would look at the `T` alone. What has no field that it must have is asked for as it
- * is, or the compiler would not say that what is made has nothing in common with it. An `object` and a `{}` are not,
- * since a promise is one.
+ * The same for what an `args` makes, which may be of a `T` of a helper. That is asked for as it is, since a field of
+ * the data whose `T` may be a text or a `null` passes for itself, and for none of several things. That it is no promise
+ * is asked by `NoPromise`. The rest is so that an `'a'` stays one. The compiler makes it any text, unless what is asked
+ * for may be a text by its limit, and a `T` by itself has no limit.
  */
-type SettledWhole<T> = [{}] extends [T] ? ([Promise<never>] extends [T] ? T & Unawaited : T) : T & Unawaited
+type SettledWhole<T> = Unsure<T> extends never ? Settled<T> : T & (unknown extends T ? NotThenable : Anything)
 /**
- * What is no promise, for what a `T` is limited to. It asks for a `toString`, which any other thing has: of a type that
- * asks for no field the compiler says that such a limit has nothing in common with it.
+ * That an `args` makes no promise, where what it makes has a `T` of a helper. It is asked of what is made, without the
+ * `null` that this may be. Asked for one of several things, as for a `null` or what is no promise, the compiler looks
+ * at the limit of a `T` alone, and lets a promise pass that is a `T` as well.
  */
-type Unawaited = null | void | { readonly then?: NotCalled; readonly toString: unknown }
+type NoPromise<In, A> = Unsure<In> extends never ? unknown : Unpromising<MadeBy<A, null | void>>
+type Unpromising<Made> = Made extends [unknown]
+  ? false extends Fitting<Made, [Unpromised]>
+    ? Refused<'an args makes no promise'>
+    : unknown
+  : unknown
+/**
+ * What there is that is no promise. It asks for a `toString`, which any such thing has: of a type that asks for no
+ * field the compiler says that a `T` with a limit that asks for none has nothing in common with it.
+ */
+type Unpromised = { readonly then?: NotCalled; readonly toString: unknown }
+/**
+ * `never` for what is known, and `true` for an `any`. For a `T` of a helper it stays open, and where the compiler does
+ * not know which of two things to ask for it asks for both. Of two that hang on whether this is a `never` it asks for
+ * the second alone. It is asked of a list, since what the compiler tries for a `T` would by itself pass for a `never`.
+ */
+type Unsure<T> = [0] extends [T & Unsettled] ? true : never
 
 /**
  * A value as a draft holds it: what is plain may be changed in place, at any depth. A map, a set and a date are held
@@ -1574,7 +1590,7 @@ type Holding<W, In, Out, Given> = [W] extends [infer _ extends Settling<In, Out,
   : [W] extends [infer _ extends (input: In, scope: Given) => unknown]
     ? Settling<In, W extends (...given: never) => PromiseLike<unknown> ? never : Out, Out, Given> &
         Refused<SettledUnlike>
-    : ((input: In, scope: Given) => unknown) & Refused<HandedUnlike>
+    : Refused<HandedUnlike>
 /** Why work is refused that does not take what it is handed. The compiler says what of it, where that is of a kind. */
 type HandedUnlike = 'work takes what it is handed'
 /**
@@ -1980,13 +1996,11 @@ type ShortHold<R, H extends string, E extends AnyEvent, I extends AnyEvent> = (
 // for void inputs so a selector returning a promise is checked even when acquire ignores its input.
 type HoldInput<T> = Settled<T> | (void extends T ? undefined : never)
 
-// Infer the whole return type, including unions, before checking that the selector is synchronous.
-// Check the function separately so even an explicit `any` input cannot absorb the check. Any other input is checked in
-// one function. Held to two, what the selector gives may have nothing in common with what `acquire` takes, and the
-// compiler does not say so.
-type HoldSelector<Data, In> = 0 extends 1 & In
-  ? ((this: void, data: Data) => In) & ((this: void, data: Data) => NoInfer<HoldInput<In>>)
-  : (this: void, data: Data) => HoldInput<In>
+// Infer the whole return type, including unions, before checking that the selector is synchronous. What was found is
+// then asked for in one function. Held to two, what the selector gives may have nothing in common with what `acquire`
+// takes, and the compiler does not say so. An `any` is not told apart from the rest first. Where what a selector is
+// hangs on something, the compiler makes any text of an `'a'` that it gives.
+type HoldSelector<Data, In> = Finding<In, [data: Data]> & ((this: void, data: Data) => HoldInput<In>)
 
 type HoldFields<R, H extends string> = readonly (keyof DataAt<R, H> & string)[] | undefined
 
@@ -2083,9 +2097,7 @@ type OwnBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kin
     own: OwnOptions<R, H, E, I, Kind, In, Gives, W, Says, MadeBy<A>, D> &
       AsWritten<W, D, In> & {
         /** A part of a step: what it makes of the data is what the work is given. */
-        readonly args: AsFound<A> &
-          Finding<In, [data: Read<DataAt<R, H>>]> &
-          ((this: void, data: Read<DataAt<R, H>>) => InOrNothing<In, W, A>)
+        readonly args: Making<In, W, A, [data: Read<DataAt<R, H>>]>
       },
   ): Built<Kind>
 }
@@ -2100,11 +2112,17 @@ type Asked<T> = Settled<T> | null | undefined | false
  */
 type Selecting<A, In, Given extends unknown[]> = AsFound<A> &
   Finding<In, Given, null | undefined | false> &
+  NoPromise<In, A> &
   ((this: void, ...given: Given) => SettledWhole<In> | null | undefined | false)
+/** The same for the `args` of a run, a write and a call, which ask for nothing by no `null` or `false`. */
+type Making<In, W, A, Given extends unknown[]> = AsFound<A> &
+  Finding<In, Given> &
+  NoPromise<In, A> &
+  ((this: void, ...given: Given) => InOrNothing<In, W, A>)
 /**
- * An `args` as the compiler finds an `In` by it, in all that it gives but what is `Beside`. That is only to find it, and
- * is not there once it is: of what is held to two functions the compiler says no longer that what it gives has nothing
- * in common with what it has to.
+ * An `args` as the compiler finds an `In` by it, in all that it gives but what is `Beside`. That is only to find it,
+ * and is not there once it is: of what is held to two functions the compiler says no longer that what it gives has
+ * nothing in common with what it has to.
  */
 type Finding<In, Given extends unknown[], Beside = never> = [In] extends [unknown]
   ? unknown
@@ -2657,14 +2675,12 @@ export type CallScope<R, H extends string, E extends AnyEvent, I extends AnyEven
  * A call's `args`, a part of the step that calls it: given its key first for an `each`, then what it was called with
  * where it is called with something, then the data as the step's change left it.
  */
-type CallArgs<R, H extends string, Kind, In, Args> = (
-  this: void,
-  ...given: [
-    ...(Kind extends 'each' ? [key: string] : []),
-    ...([In] extends [Nothing] ? [] : [input: Read<In>]),
-    data: Read<DataAt<R, H>>,
-  ]
-) => Settled<Args>
+type CallArgs<R, H extends string, Kind, In, Args> = (this: void, ...given: CallGiven<R, H, Kind, In>) => Settled<Args>
+type CallGiven<R, H extends string, Kind, In> = [
+  ...(Kind extends 'each' ? [key: string] : []),
+  ...([In] extends [Nothing] ? [] : [input: Read<In>]),
+  data: Read<DataAt<R, H>>,
+]
 
 /** What a call with no `args` hands its work: what it was called with, or nothing. */
 type CallHanded<In> = In extends Nothing ? undefined : Read<In>
@@ -2825,7 +2841,7 @@ type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Ki
       Giving<Args, OrSaid<Gives, W, Says>, P, NetOf<R>, Lent<R, H>>,
       Ended<Gives, W, Says, MadeBy<A>, WorkGiven<P, NetOf<R>, Lent<R, H>>, D>
     > & {
-      readonly args: AsFound<A> & CallArgs<R, H, Kind, In, Args>
+      readonly args: Making<Args, W, A, CallGiven<R, H, Kind, In>>
     } & AsWritten<W, D, Args>,
   ): Called<Kind, In>
   // Or without one what it was called with

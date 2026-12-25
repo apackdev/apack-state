@@ -1713,6 +1713,86 @@ export const handedOneSignature = [
   }),
 ]
 
+// What an `args` with a parameter gives is as narrow as the work asks for: a literal, and a field that is one symbol
+declare const only: unique symbol
+declare const byOnly: (of: typeof only) => Promise<User>
+declare const byUserKey: (key: 'user' | 'other') => Promise<User>
+declare const byLevelOne: (level: 1) => Promise<User>
+type HasOnly = { data: { only: typeof only }; calls: { one: 'single'; key: 'each' } }
+// holds: work.result-is-awaited
+export const handedLiteral = [
+  state<HasOnly>()({
+    data: { only },
+    loads: (load) => ({
+      only: load({ from: ['only'], args: (from) => from.only, work: byOnly, done: idOf }),
+      user: load({ from: ['only'], args: (_from) => 'user', work: byUserKey, done: idOf }),
+      either: load({ from: ['only'], args: (_from) => (atHand ? 'user' : 'other'), work: bySignature, done: idOf }),
+      none: load({ from: ['only'], args: (_from) => (atHand ? 1 : null), work: byLevelOne, done: idOf }),
+    }),
+    calls: ({ single, each }) => ({
+      one: single({ args: (data) => data.only, work: byOnly, done: idOf }),
+      key: each({ args: (_key) => 'user', work: byUserKey, done: idOf }),
+    }),
+    write: (write) => write({ args: (data) => data.only, work: byOnly, done: idOf }),
+    run: (run) => run({ args: (_data) => 'user', work: byUserKey, done: idOf }),
+  }),
+  state<HasOnly>()({
+    data: { only },
+    loads: (load) => ({
+      // @ts-expect-error a key that the work does not take
+      user: load({ from: ['only'], args: (_from) => 'gone', work: byUserKey, done: idOf }),
+    }),
+    calls: ({ single, each }) => ({
+      // @ts-expect-error for a call
+      one: single({ args: (_data) => 'gone', work: byUserKey, done: idOf }),
+      key: each({ args: (_key) => 1, work: byLevelOne, done: idOf }),
+    }),
+    // @ts-expect-error in a write
+    write: (write) => write({ args: (_data) => 2, work: byLevelOne, done: idOf }),
+    // @ts-expect-error in a run
+    run: (run) => run({ args: (_data) => 'gone', work: byUserKey, done: idOf }),
+  }),
+]
+
+// What that one gives may be a promise of a promise, where the last does not take the input
+declare const jobOf: {
+  (key: string): Promise<Cancellable>
+  (count: number): Promise<string>
+}
+// holds: work.result-is-awaited
+export const handedEarlier = [
+  asking({
+    data: { key: '' },
+    loads: (load) => ({ job: load({ from: ['key'], args: ({ key }) => key, work: jobOf, done: countOf }) }),
+    calls: ({ single, each }) => ({
+      one: single({ args: ({ key }) => key, work: jobOf, done: countOf }),
+      key: each({ args: (_key, { key }) => key, work: jobOf, done: countOf }),
+      said: single({ work: () => jobOf('user'), done: countOf }),
+    }),
+    run: (run) => run({ args: ({ key }) => key, work: jobOf, done: countOf }),
+    write: (write) => write({ args: ({ key }) => key, work: jobOf, done: countOf }),
+    answers: (answer) => ({
+      GET: answer({ work: jobOf, done: askedCount }),
+      PUT: answer({ prepare: (key) => key, work: jobOf, done: askedCount }),
+    }),
+  }),
+  asking({
+    data: { key: '' },
+    loads: (load) => ({
+      // @ts-expect-error the job is followed to a number
+      job: load({ from: ['key'], args: ({ key }) => key, work: jobOf, done: cancel }),
+    }),
+    calls: ({ single, each }) => ({
+      // @ts-expect-error for a call
+      one: single({ args: ({ key }) => key, work: jobOf, done: cancel }),
+      key: each({ args: (_key, { key }) => key, work: jobOf, done: countOf }),
+      said: single({ work: () => jobOf('user'), done: countOf }),
+    }),
+    // @ts-expect-error in a run
+    run: (run) => run({ args: ({ key }) => key, work: jobOf, done: cancel }),
+  }),
+]
+
 // A `done` that says nothing of what it takes is told what that one gives, once what its work is handed is known
 const askingOnce = state<
   Omit<Asking, 'calls'> & { calls: { one: 'single' } },
@@ -2330,24 +2410,76 @@ export const handedOwnField = <
   }),
 ]
 
+// A field that may be nothing by what its `T` is limited to, as it is, and one for work whose signatures name a literal
+declare const byAny: (of: any) => Promise<User>
+declare const byKeyIfAny: (key?: string) => Promise<User>
+declare const byAnyKey: {
+  (key: 'gone'): Promise<null>
+  (key: string): Promise<User>
+}
+type HeldAsIs<Key, Perhaps, None> = { data: { key: Key; perhaps: Perhaps; none: None }; calls: { one: 'single' } }
+// holds: work.result-is-awaited
+export const handedFieldAsIs = <
+  Key extends string,
+  Perhaps extends User | null,
+  None extends string | undefined,
+>(data: {
+  key: Key
+  perhaps: Perhaps
+  none: None
+}) => [
+  state<HeldAsIs<Key, Perhaps, None>>()({
+    data,
+    loads: (load) => ({
+      perhaps: load({ from: ['perhaps'], args: ({ perhaps }) => perhaps, work: byOwnerOrNull, done: idOrNone }),
+      any: load({ from: ['perhaps'], args: ({ perhaps }) => perhaps, work: byAny, done: idOf }),
+      key: load({ from: ['key'], args: ({ key }) => key, work: byAnyKey, done: idOf }),
+    }),
+    calls: ({ single }) => ({ one: single({ args: ({ key }) => key, work: byAnyKey, done: idOf }) }),
+    write: (write) => write({ args: ({ perhaps }) => perhaps, work: byOwnerOrNull, done: idOrNone }),
+    run: (run) => run({ args: ({ none }) => none, work: byKeyIfAny, done: idOf }),
+  }),
+  state<HeldAsIs<Key, Perhaps, None>>()({
+    data,
+    calls: ({ single }) => ({ one: single({ args: ({ perhaps }) => perhaps, work: byOwnerOrNull, done: idOrNone }) }),
+    write: (write) => write({ args: ({ perhaps }) => perhaps, work: byAny, done: idOf }),
+    run: (run) => run({ args: ({ key }) => key, work: byAnyKey, done: idOf }),
+  }),
+  state<HeldAsIs<Key, Perhaps, None>>()({
+    data,
+    loads: (load) => ({
+      // @ts-expect-error of any text the work gives a user
+      key: load({ from: ['key'], args: ({ key }) => key, work: byAnyKey, done: noneOf }),
+    }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ args: ({ key }) => key, work: byAnyKey, done: noneOf }) }),
+    // @ts-expect-error the user may be none
+    write: (write) => write({ args: ({ perhaps }) => perhaps, work: byOwner, done: idOrNone }),
+    // @ts-expect-error in a run
+    run: (run) => run({ args: ({ perhaps }) => perhaps, work: byOwner, done: idOrNone }),
+  }),
+]
+
 // What is a promise as well as a `T` is a promise, and so is what a `T` may be by its limit
 declare const byObject: (of: object) => Promise<User>
 // holds: work.result-is-awaited
-export const handedNoPromise = <Owner extends User, Later extends Promise<string> | null>(
+export const handedNoPromise = <Owner extends User, Later extends Promise<string> | null, Key extends string>(
   owner: Owner,
   both: Owner & Promise<string>,
   later: Later,
+  key: Key & Promise<string>,
 ) => [
-  state<{ data: { n: number } }>()({
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
     data: { n: 0 },
     loads: (load) => ({
       owner: load({ args: () => owner, work: byOwner, done: idOrNone }),
       object: load({ args: () => owner, work: byObject, done: idOf }),
     }),
+    calls: ({ single }) => ({ one: single({ args: () => owner, work: byOwner, done: idOrNone }) }),
     write: (write) => write({ args: () => owner, work: byOwner, done: idOrNone }),
     run: (run) => run({ args: () => owner, work: byObject, done: idOf }),
   }),
-  state<{ data: { n: number } }>()({
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
     data: { n: 0 },
     loads: (load) => ({
       // @ts-expect-error a promise that is an owner
@@ -2356,11 +2488,60 @@ export const handedNoPromise = <Owner extends User, Later extends Promise<string
       object: load({ args: () => both, work: byObject, done: idOf }),
       // @ts-expect-error a promise or none
       later: load({ args: () => later, work: byObject, done: idOf }),
+      // @ts-expect-error a promise that is a text
+      key: load({ args: () => key, work: byAny, done: idOf }),
+      // @ts-expect-error or nothing
+      none: load({ args: () => (atHand ? both : null), work: byAny, done: idOf }),
     }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ args: () => both, work: byOwner, done: idOrNone }) }),
     // @ts-expect-error in a write
     write: (write) => write({ args: () => both, work: byOwner, done: idOrNone }),
     // @ts-expect-error in a run
     run: (run) => run({ args: () => both, work: byObject, done: idOf }),
+  }),
+]
+
+// What an `args` makes is held to the type of the helper that the work takes, and to no wider one
+declare const quietly: (outcome: Outcome<User>) => void
+// holds: work.result-is-awaited
+export const handedOwn = <Owner extends User, Other extends User, Key extends string>(
+  owner: Owner,
+  other: Other,
+  key: Key,
+  keyOrNothing: () => Key | void,
+  byOwn: (of: Owner) => Promise<User>,
+  byOwnKey: (of: Key) => Promise<User>,
+  byOwnKeyOrNothing: (of: Key | void) => Promise<User>,
+) => [
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      owner: load({ args: () => owner, work: byOwn, done: quietly }),
+      key: load({ args: () => key, work: byOwnKey, done: quietly }),
+      nothing: load({ args: keyOrNothing, work: byOwnKeyOrNothing, done: quietly }),
+      any: load({ args: keyOrNothing, work: byAny, done: quietly }),
+    }),
+    calls: ({ single }) => ({ one: single({ args: () => key, work: byOwnKey, done: quietly }) }),
+    write: (write) => write({ args: () => owner, work: byOwn, done: quietly }),
+    run: (run) => run({ args: keyOrNothing, work: byOwnKeyOrNothing, done: quietly }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      // @ts-expect-error a user, who need not be that owner
+      user: load({ args: () => ({ id: 'a' }), work: byOwn, done: quietly }),
+      // @ts-expect-error of another type
+      owner: load({ args: () => other, work: byOwn, done: quietly }),
+      // @ts-expect-error any text
+      key: load({ args: () => 'a', work: byOwnKey, done: quietly }),
+    }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ args: () => 'a', work: byOwnKey, done: quietly }) }),
+    // @ts-expect-error in a write
+    write: (write) => write({ args: () => other, work: byOwn, done: quietly }),
+    // @ts-expect-error in a run
+    run: (run) => run({ args: () => other, work: byOwn, done: quietly }),
   }),
 ]
 

@@ -26,6 +26,7 @@ declare const download: () => Promise<number> & { cancel(): void }
 declare const mayDownload: () => { cancel(): void } | (Promise<number> & { cancel(): void })
 declare const job: () => Promise<Promise<number> & { cancel(): void }>
 declare const getOne: <T extends object>(path: string) => Promise<T>
+declare const jobOf: { (key: string): ReturnType<typeof job>; (count: number): Promise<string> }
 declare const users: (outcome: Outcome<User>) => void
 declare const userOrNone: (outcome: Outcome<User | null>) => void
 declare const count: (outcome: Outcome<number>) => void
@@ -56,7 +57,7 @@ const AT_ARM = (options) => `timedAtArm({ data, arms: ({ single }) => ({ t: sing
 
 const USER_NO_NUMBER = `Type 'User' is not assignable to type 'number'.`
 const NUMBER_NO_TEXT = `Type 'number' is not assignable to type 'string'.`
-/** By each compiler, which write the two an `Edit` may be, and look at the two of an outcome, in an order of their own. */
+/** By compiler: each writes the two an `Edit` may be, and looks at the two of an outcome, in an order of its own. */
 const eachSays = (latest, others) => ({ typescript: latest, 'typescript-6': others, 'typescript-5.7': others })
 const EDIT = (shape) => `Edit<${shape}, "">`
 const PART = (shape) => `Partial<Givable<DataAt<${shape}, "">>>`
@@ -74,8 +75,11 @@ const NO_OUTCOME = eachSays(
   `Property 'id' is missing in type '{ readonly ok: false; readonly failure: WorkFailure; }' but required in type 'User'.`,
 )
 const HANDED = 'a done is handed what a promise settles with, and never a promise'
-const NOTHING_IN_COMMON = "Type '{ limti: number; }' has no properties in common with type '{ limit?: number; }'."
+const NOTHING_IN_COMMON =
+  "Type '{ limti: number; }' has no properties in common with type '{ limit?: number; } & { readonly then?: NotCalled; }'."
 const NOT_HANDED = (work) => `Type '${work}' is not assignable to type 'Refused<"work takes what it is handed">'.`
+const SETTLED_UNLIKE = (work) =>
+  `Type '${work}' is not assignable to type 'Refused<"a done takes what its work settles with">'.`
 const NO_PROMISE = (work) => `Type '${work}' is not assignable to type 'Refused<"${HANDED}">'.`
 
 /**
@@ -144,6 +148,13 @@ const mistakes = [
     'a load that settles with a promise',
     LOAD('{ work: job, done: cancel }'),
     NO_PROMISE('() => Promise<Promise<number> & { cancel(): void; }>'),
+  ],
+  [
+    'a load of work with several signatures, the one that takes its input settling with a promise',
+    LOAD(`{ from: ['at'], args: ({ at }) => at, work: jobOf, done: cancel }`),
+    SETTLED_UNLIKE(
+      '{ (key: string): Promise<Promise<number> & { cancel(): void; }>; (count: number): Promise<string>; }',
+    ),
   ],
   [
     'a load that calls something generic in place, where only some of what its done takes can be what that gives',

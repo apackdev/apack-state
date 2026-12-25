@@ -1,6 +1,6 @@
-// The host an exemplar runs on is the one apack runs on, over what a program would give it: a store that keeps nothing, a
-// clock moved by hand, and peers and views that are functions. Nothing of what a host does is done here, so an exemplar
-// that passes does what it would in apack.
+// The host an exemplar runs on is the one apack runs on, over what a program would give it: a store that keeps nothing,
+// a clock moved by hand, and peers and views that are functions. Nothing of what a host does is done here, so an
+// exemplar that passes does what it would in apack.
 import type { AnyEvent, Kernel, Outcome, Output } from '../contract/index.ts'
 import { host as system, type Clock, type Host as System, type Store } from '../host/index.ts'
 
