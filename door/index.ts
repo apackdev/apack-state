@@ -1097,24 +1097,28 @@ type Unread<T> = [T][T extends unknown ? 0 : never]
  * Finds the work, and the `done` where that is asked for, as each is written, and asks nothing of them. As in `HeldTo`,
  * that what is not found yet gives itself is how the compiler finds it.
  */
-type AsWritten<W, D = unknown> = {
-  readonly work: [W] extends [never] ? W : unknown
-  readonly done?: [D] extends [never] ? D : unknown
-}
+type AsWritten<W, D = unknown> = { readonly work: AsFound<W>; readonly done?: AsFound<D> }
+/**
+ * Has the compiler find a type as it is written, beside the one that says what it has to be. A `T & …` would do that
+ * too, and then the compiler says no longer that what is written has nothing in common with what it has to be: a
+ * `{ limti: 1 }` would pass for a `{ limit?: number }`.
+ */
+type AsFound<T> = [T] extends [never] ? T : unknown
 /**
  * What a `done` is told its work gives. Of work with several signatures that is what comes of a call with what its
  * `args` makes. That is not known yet to a `done` that is read before the `args`. One with a type of its own is let
  * pass then, for the compiler asks again once it knows. Of one with none it does not, so that is told what any of the
  * signatures may give.
  */
-type Told<Gives, W, Made, Given, D> =
-  true extends Several<W>
+type Told<Gives, W, Made, Given, D> = W extends unknown
+  ? Several<W> extends true
     ? [Made] extends [[infer In]]
       ? GivenBy<AsCalled<W, In, Given>>
       : unknown extends D
-        ? GivenByAny<Signatures<W>, Given>
+        ? GivenByAny<Known<W, Signatures<W>>, Given>
         : never
     : Gives | GivenBy<W>
+  : never
 /** What any of these signatures may give. */
 type GivenByAny<All, Given> = All extends [[infer A extends unknown[], infer G], ...infer Rest]
   ? Gave<A, G, Given>[0] | GivenByAny<Rest, Given>
@@ -1127,7 +1131,7 @@ type GivenByAny<All, Given> = All extends [[infer A extends unknown[], infer G],
  */
 type AsCalled<W, In, Given> = W extends unknown
   ? Several<W> extends true
-    ? Picked<Signatures<W>, [[In, Given], [In], []], Given> extends infer Found
+    ? Picked<Known<W, Signatures<W>>, [[In, Given], [In], []], Given> extends infer Found
       ? [Found] extends [never]
         ? (input: never, scope: never) => unknown
         : (input: In, scope: Given) => Awaited<Found[0 & keyof Found]>
@@ -1143,77 +1147,179 @@ type Picked<All, Calls, Given> = Calls extends [infer Call, ...infer Rest]
     : Tried<All, Call, Given>
   : never
 /**
- * What may come of a call. It picks the first signature that takes what it is handed, but for two things that a type
- * does not tell, so what comes of each that it may pick is what may come of the call.
+ * What may come of a call. Of several signatures that take what it is handed it picks the first that this is a subtype
+ * of, and the first of all where it is a subtype of none. A `{ name: string }` passes for one with an `age` that may be
+ * missing, and an `any` for a `string`, and neither is a subtype of it. So those are passed over for a later one.
  *
- * It looks at those that name a literal before the others: of `(key: string)` and then `(key: 'a')` it picks the second
- * for an `'a'`. It does not where the literal goes by a name of its own, as after `type Key = 'a'`. And it passes over
- * one with a field that may be missing, and is, for a later one that has no such field. It does not where what it is
- * handed was written out as an object.
+ * Where a type does not tell what the call does, what comes of each signature that it may pick is what may come of it.
+ * The call looks at those that name a literal before the others: of `(key: string)` and then `(key: 'a')` it picks the
+ * second for an `'a'`. It does not where the literal goes by a name of its own, as after `type Key = 'a'`.
  */
-type Tried<All, Call, Given, Found = never, Sure = false> = All extends [
+type Tried<All, Call, Given, First = never, Found = never, Sure = false> = All extends [
   [infer A extends unknown[], infer G],
   ...infer Rest,
 ]
-  ? [Call] extends [infer _ extends A]
-    ? true extends (Sure extends true ? { [K in keyof A]: Literal<Exclude<A[K], undefined>> }[number] : true)
-      ? Tried<Rest, Call, Given, Found | Gave<A, G, Given>, Sure extends true ? true : Whole<Call, A>>
-      : Tried<Rest, Call, Given, Found, Sure>
-    : Tried<Rest, Call, Given, Found, Sure>
-  : Found
-/** Whether a call hands a signature every field that this may take, of its input and of its scope. */
-type Whole<Call, A> = [{ [K in keyof Call]: Full<Call[K]> }] extends [
-  infer _ extends { [K in keyof Call]: K extends keyof A ? Full<A[K]> : unknown },
-]
+  ? true extends Fitting<Call, A>
+    ? true extends (Sure extends true ? Literally<A> : true)
+      ? Within<Call, A> extends infer Is
+        ? Is extends 'no'
+          ? Tried<Rest, Call, Given, Earlier<First, A, Gave<A, G, Given>>, Found, Sure>
+          : Tried<Rest, Call, Given, First, Found | Gave<A, G, Given>, Is extends 'yes' ? true : Sure>
+        : never
+      : Tried<Rest, Call, Given, First, Found, Sure>
+    : Tried<Rest, Call, Given, First, Found, Sure>
+  : Sure extends true
+    ? Found
+    : Found | First
+/** What comes of the first signature that takes a call, and of this one too where the call may look at it before. */
+type Earlier<First, A extends unknown[], Now> = [First] extends [never]
+  ? Now
+  : Literally<A> extends true
+    ? First | Now
+    : First
+/** Whether a signature takes a call, which is told in a helper too, by what its own types are limited to. */
+type Fitting<X, Y> = X extends (infer Found extends Y) | Anything ? Same<Found, X> : never
+/**
+ * Whether all that a call hands is a subtype of what a signature takes. The compiler does not say that of two types.
+ * It does leave out the one that is where it finds one type from both. To it a field that is only read is no subtype
+ * of one that may be set, which a call does not mind. Nor is an `any` there one of an `unknown`, though it is for a
+ * call.
+ *
+ * It is stricter than a call in more, as with a type that has a name for one that may have any fields, or with a
+ * function of fewer parameters. So what it does not take for a subtype may be one, unless it lacks a field that may be
+ * missing, for that is none to a call either.
+ */
+type Within<Call, A> =
+  true extends Joining<Unknowing<Call>, A>
+    ? 'yes'
+    : true extends Joining<Unknowing<Call>, Locked<A>>
+      ? 'yes'
+      : Fitting<Filled<Unknowing<Call>>, Filled<A>> extends true
+        ? 'may be'
+        : 'no'
+type Joining<X, Y> = Same<Joined<X, Y>, Joined<never, Y>>
+type Joined<X, Y> = [X, Y] extends [(infer Both) | Anything, (infer Both) | Anything] ? Both : never
+type Anything = {} | null | undefined
+type Unknowing<Call> = { [K in keyof Call]: 0 extends 1 & Call[K] ? unknown : Call[K] }
+type Locked<T> = T extends (...given: never) => unknown
+  ? T
+  : unknown extends T
+    ? T
+    : { readonly [K in keyof T]: Locked<T[K]> }
+type Filled<Call> = {
+  [K in keyof Call]: unknown extends Call[K] ? unknown : Call[K] extends number ? `${Call[K]}` : Full<Call[K]>
+}
+type Full<T> = { [K in keyof T]-?: unknown extends T[K] ? unknown : Full<T[K]> }
+/** Whether one of what a signature takes is a literal that is written out. */
+type Literally<A extends unknown[]> = true extends { [K in keyof A]: Literal<Exclude<A[K], undefined>> }[number]
   ? true
   : false
-type Full<T> = T extends object ? Required<T> : T
 /** What a signature gives, which cannot be told of one that would take its scope for something else. */
 type Gave<A extends unknown[], G, Given> = [(...given: A) => void] extends [
   infer _ extends (input: never, scope: Given) => void,
 ]
   ? [G]
   : [unknown]
-/** Whether it is one literal: a string, a number, a `true` or a `null` that is written out. */
+/** Whether it is one literal: a string, a number, a `true` or a `null` that is written out. One of an enum never is. */
 type Literal<T> =
   IsUnion<T> extends true
     ? false
     : [T] extends [string | number | bigint | boolean | null]
       ? {} extends { [K in `${T}`]: 1 }
         ? false
-        : true
+        : [T] extends [string]
+          ? Same<T, `${T}`>
+          : [T] extends [number]
+            ? `${T}` extends `${infer Written extends number}`
+              ? Same<T, Written>
+              : false
+            : true
       : false
 /** A signature that is put before those of some work, and tells where they begin. */
 type Ahead = [ahead: 'ahead']
 /**
  * The signatures of work, from the first to the last, each as what it takes and what it gives. They are read from the
- * last, eight at a time, with an `Ahead` before the first. Where that is not among the eight there are more. Then the
+ * last, sixteen at a time, with an `Ahead` before the first. Where that is not among them there are more. Then the
  * last is put before all of them, which takes it from its place, since the compiler keeps one of two that are the same,
- * and the eight before it are read.
+ * and the sixteen before it are read.
  *
- * One with a `T` of its own is read with what limits the `T` in its place, so it gives all that it may give for any.
- * That is not the same one, so it stays in its place. What stands so far before it that it is not read then is taken
- * to be a signature that takes anything, and gives what cannot be told.
+ * One with a `T` of its own is read with what limits the `T` in its place, and `Known` says whether that is so. It is
+ * not the same one then and stays in its place, so none before those sixteen are read. They are taken to be one that
+ * takes anything, and gives what cannot be told. The work passes for what is read however it may fit that, as `Known`
+ * asks for each by itself.
  */
-type Signatures<W, Found extends unknown[] = [], All = ((...given: Ahead) => Ahead) & W> = All extends {
-  (...given: infer A8 extends unknown[]): infer G8
-  (...given: infer A7 extends unknown[]): infer G7
-  (...given: infer A6 extends unknown[]): infer G6
-  (...given: infer A5 extends unknown[]): infer G5
-  (...given: infer A4 extends unknown[]): infer G4
-  (...given: infer A3 extends unknown[]): infer G3
-  (...given: infer A2 extends unknown[]): infer G2
-  (...given: infer A1 extends unknown[]): infer G1
-}
-  ? Listed<[[A8, G8], [A7, G7], [A6, G6], [A5, G5], [A4, G4], [A3, G3], [A2, G2], [A1, G1]]> extends infer Read extends
-      unknown[]
-    ? Read['length'] extends 8
+type Signatures<W, Found extends unknown[] = [], All = ((...given: Ahead) => Ahead) & W> = All extends
+  | Anything
+  | {
+      (...given: infer A16 extends unknown[]): infer G16
+      (...given: infer A15 extends unknown[]): infer G15
+      (...given: infer A14 extends unknown[]): infer G14
+      (...given: infer A13 extends unknown[]): infer G13
+      (...given: infer A12 extends unknown[]): infer G12
+      (...given: infer A11 extends unknown[]): infer G11
+      (...given: infer A10 extends unknown[]): infer G10
+      (...given: infer A9 extends unknown[]): infer G9
+      (...given: infer A8 extends unknown[]): infer G8
+      (...given: infer A7 extends unknown[]): infer G7
+      (...given: infer A6 extends unknown[]): infer G6
+      (...given: infer A5 extends unknown[]): infer G5
+      (...given: infer A4 extends unknown[]): infer G4
+      (...given: infer A3 extends unknown[]): infer G3
+      (...given: infer A2 extends unknown[]): infer G2
+      (...given: infer A1 extends unknown[]): infer G1
+    }
+  ? Listed<
+      [
+        [A16, G16],
+        [A15, G15],
+        [A14, G14],
+        [A13, G13],
+        [A12, G12],
+        [A11, G11],
+        [A10, G10],
+        [A9, G9],
+        [A8, G8],
+        [A7, G7],
+        [A6, G6],
+        [A5, G5],
+        [A4, G4],
+        [A3, G3],
+        [A2, G2],
+        [A1, G1],
+      ]
+    > extends infer Read extends unknown[]
+    ? Read['length'] extends 16
       ? Same<[A1, G1], Found[0]> extends true
-        ? [[any[], unknown], ...Found]
+        ? [[any[], unknown], ...Read, ...(Found extends [unknown, ...infer After] ? After : [])]
         : Signatures<W, [[A1, G1], ...Found], ((...given: A1) => G1) & All>
       : [...Read, ...Found]
     : never
   : []
+/**
+ * These signatures of work, with what each gives where that can be told. One with a `T` of its own was read with what
+ * limits it in place of the `T`, and may give what that does not say: a `Pick<User, K>` is then a whole `User`. To the
+ * compiler work of several signatures passes for what one of them does with an `any` for its `T`, so the work has to
+ * pass for what was read of each, field by field. It does so too where another signature takes as much and gives just
+ * that, and then a call that picks the first is not told what it gives.
+ */
+type Known<W, All> = {
+  [K in keyof All]: Fitting<W, AsWork<All[K]>> extends true
+    ? All[K]
+    : Fitting<All[K], GivenBack<All[K]>> extends true
+      ? Unknowable<All[K]>
+      : All[K]
+}
+type AsWork<One> = One extends [infer A extends unknown[], infer G] ? (...given: A) => Unfolded<G> : never
+type GivenBack<One> = One extends [infer A, infer G] ? [A, Unfolded<G>] : never
+type Unknowable<One> = One extends [infer A, unknown] ? [A, unknown] : never
+/** This type field by field, with a promise as one, and nothing else that can be followed. */
+type Unfolded<T> = T extends object
+  ? T extends PromiseLike<infer Settled>
+    ? PromiseLike<Unfolded<Settled>>
+    : T extends (...given: never) => unknown
+      ? T
+      : { [K in keyof T]: Unfolded<T[K]> } & (string extends keyof T ? unknown : { readonly then?: undefined })
+  : T
 /** What was read, from where the signatures of the work begin. */
 type Listed<Read extends unknown[]> = Read extends [[Ahead, Ahead], ...infer Rest] ? Listed<Rest> : Read
 /** Whether two types are one and the same, and do not only pass for each other. */
@@ -1257,9 +1363,10 @@ type MadeBy<A, But = never> = A extends (...given: never) => infer Made ? [Exclu
  * function's is: `async () => ({ kind: 'a' })` gives a `string`, and `'a' as const` gives an `'a'`.
  *
  * Work of several signatures is held to what a call of it comes to, which is `AsCalled`. Where that picks one with a
- * `T` of its own, all that it may give for any `T` has to fit. Called in work written in place, `(key) => find(key)`,
- * it gives what it does for the one. The signatures of an interface that is written in several places are taken in
- * that order, though a call looks at the last place first, which a type does not tell.
+ * `T` of its own, what this gives has to be told by what limits the `T`, as an item of a table is, and a part of a
+ * `User` that the `T` names is not. Called in work written in place, `(key) => pick(key)`, it gives what it does for
+ * the one. The signatures of what is declared in several places, an interface or a function of a namespace, are taken
+ * in that order, though a call looks at the last place first, which a type does not tell.
  */
 type Said<Out> = [Followed<Out>] extends [false] ? unknown : Refused<SettledSays>
 /** Why a `done` is refused that says it is handed a promise, and work whose promise passes for what it says. */
@@ -1671,7 +1778,7 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
     D = unknown,
   >(
     phases: Phases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, Gives, W, Says, PreparedBy<F>, D, Res> &
-      AsWritten<W, D> & { readonly prepare: [F] extends [never] ? F : unknown },
+      AsWritten<W, D> & { readonly prepare: AsFound<F> },
   ): TwoPhase<R, H, E, A, I, K, IsUnion<K> extends true ? AnswerResult<Res> : Answer<A[K]>>
 }
 
@@ -1828,7 +1935,7 @@ type OwnBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kin
     own: OwnOptions<R, H, E, I, Kind, In, Gives, W, Says, MadeBy<A>, D> &
       AsWritten<W, D> & {
         /** A part of a step: what it makes of the data is what the work is given. */
-        readonly args: A & ((this: void, data: Read<DataAt<R, H>>) => Settled<In>)
+        readonly args: AsFound<A> & ((this: void, data: Read<DataAt<R, H>>) => Settled<In>)
       },
   ): Built<Kind>
 }
@@ -2551,7 +2658,7 @@ type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Ki
       Giving<Args, OrSaid<Gives, W, Says>, P, NetOf<R>, Lent<R, H>>,
       Ended<Gives, W, Says, MadeBy<A>, WorkGiven<P, NetOf<R>, Lent<R, H>>, D>
     > & {
-      readonly args: A & CallArgs<R, H, Kind, In, Args>
+      readonly args: AsFound<A> & CallArgs<R, H, Kind, In, Args>
     } & AsWritten<W, D>,
   ): Called<Kind, In>
   // Or without one what it was called with
@@ -2696,19 +2803,23 @@ type AfterIn<O> = O extends unknown ? ('after' extends keyof O ? O['after' & key
 
 /**
  * Whether options declare how long a timer waits: `declared` where they surely hold an `after`, `at arm` where they
- * surely hold none, and `unsure` where they may or may not, which is neither.
+ * surely hold none, and `unsure` where they may or may not, which is neither. Where a step is wrong the options are not
+ * found, and it is `never`, which passes for each. So the compiler says what is wrong with the step, and nothing of how
+ * long it waits.
  */
 type Waits<O> = 0 extends 1 & O
   ? 'unsure'
-  : [O] extends [undefined]
-    ? 'at arm'
-    : [NonNullable<O>] extends [{ readonly after: number }]
-      ? undefined extends O
-        ? 'unsure'
-        : 'declared'
-      : [AfterIn<NonNullable<O>>] extends [undefined]
-        ? 'at arm'
-        : 'unsure'
+  : Unfound<O> extends true
+    ? never
+    : [O] extends [undefined]
+      ? 'at arm'
+      : [NonNullable<O>] extends [{ readonly after: number }]
+        ? undefined extends O
+          ? 'unsure'
+          : 'declared'
+        : [AfterIn<NonNullable<O>>] extends [undefined]
+          ? 'at arm'
+          : 'unsure'
 
 /** A timer, as the builder of its kind made it, with whether its options declare how long it waits. */
 export interface ArmBuilt<Kind extends string, W extends string> extends Built<`arm ${Kind} ${W}`> {}
@@ -2737,6 +2848,11 @@ type AnyArmOptions = Omit<ArmOptions<never, unknown>, 'expired'> & {
   readonly expired?: ((...given: never[]) => unknown) | undefined
 }
 
+/** Whether a timer's options are yet to be found, or were not, where what they are held to stands for them. */
+type Unfound<O> = [AnyArmOptions, keyof AnyArmOptions] extends [Exclude<O, undefined>, keyof Exclude<O, undefined>]
+  ? true
+  : false
+
 /**
  * What options say of how long a timer waits: the `after` that they have, or that they have none. It is their own, and
  * is not asked whether it is a number, which cannot be told where a helper is generic in it. `All` is every type that
@@ -2745,7 +2861,7 @@ type AnyArmOptions = Omit<ArmOptions<never, unknown>, 'expired'> & {
  * among all the keys: a `Pick` of it the compiler would read as what `O` is, and leave out that there may be none.
  */
 type Stated<O, All = O> = O extends undefined
-  ? [AnyArmOptions, keyof AnyArmOptions] extends [Exclude<All, undefined>, keyof Exclude<All, undefined>]
+  ? Unfound<All> extends true
     ? unknown
     : undefined
   : 'after' extends keyof O

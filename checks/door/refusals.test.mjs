@@ -1,5 +1,6 @@
-// What a compiler says of a mistake in the work of a state ends with what does not fit: that a user is no number, and
-// not that a form nobody wrote was not met. Whether each is refused is what `type-tests/work.ts` holds.
+// What a compiler says of a mistake in the work or a timer of a state ends with what does not fit: that a user is no
+// number, and not that a form nobody wrote was not met. Whether each is refused is what `type-tests/work.ts` and
+// `type-tests/calls.ts` hold.
 //
 // It is compiled as everything here is, and what may be missing is then not what may be `undefined`. A program may be
 // compiled without that, and what it may write then is held here as well.
@@ -35,6 +36,8 @@ const of = state<Shape>()
 const called = state<Shape & { calls: { go: 'single' } }>()
 const keyed = state<Shape & { calls: { go: 'each' } }>()
 const asked = state<Shape, never, { GET: { args: string; answer: number } }>()
+const timed = state<Shape & { arms: { t: 'single' } }>()
+const timedAtArm = state<Shape & { arms: { t: { single: 'at arm' } } }>()
 const data = { n: 0, at: '' }
 `
 
@@ -47,6 +50,8 @@ const EACH = (options) => `keyed({ data, calls: ({ each }) => ({ go: each(${opti
 const RUN = (options) => `of({ data, run: (run) => run(${options}) })`
 const WRITE = (options) => `of({ data, write: (write) => write(${options}) })`
 const ANSWER = (options) => `asked({ data, answers: (answer) => ({ GET: answer(${options}) }) })`
+const TIMER = (options) => `timed({ data, arms: ({ single }) => ({ t: single(${options}) }) })`
+const AT_ARM = (options) => `timedAtArm({ data, arms: ({ single }) => ({ t: single(${options}) }) })`
 
 const USER_NO_NUMBER = `Type 'User' is not assignable to type 'number'.`
 const NUMBER_NO_TEXT = `Type 'number' is not assignable to type 'string'.`
@@ -58,11 +63,11 @@ const NO_FIELD = eachSays(
   `Object literal may only specify known properties, and 'nn' does not exist in type '${EDIT('Shape')} | ${PART('Shape')}'.`,
   `Object literal may only specify known properties, and 'nn' does not exist in type '${PART('Shape')} | ${EDIT('Shape')}'.`,
 )
-const CALLED = 'Shape & { calls: { go: "single"; }; }'
-const NO_CHANGE = eachSays(
-  `Type '{ nn: number; }' is not assignable to type '${EDIT(CALLED)} | ${PART(CALLED)}'.`,
-  `Type '{ nn: number; }' is not assignable to type '${PART(CALLED)} | ${EDIT(CALLED)}'.`,
-)
+const noChange = (shape) =>
+  eachSays(
+    `Type '{ nn: number; }' is not assignable to type '${EDIT(shape)} | ${PART(shape)}'.`,
+    `Type '{ nn: number; }' is not assignable to type '${PART(shape)} | ${EDIT(shape)}'.`,
+  )
 const NO_OUTCOME = eachSays(
   `Property 'id' is missing in type '{ readonly ok: true; readonly value: unknown; }' but required in type 'User'.`,
   `Property 'id' is missing in type '{ readonly ok: false; readonly failure: WorkFailure; }' but required in type 'User'.`,
@@ -89,7 +94,7 @@ const mistakes = [
   [
     'a call whose done does, beside work with args',
     CALL('{ args: () => "a", work: user, done: () => ({ data: { nn: 1 } }) }'),
-    NO_CHANGE,
+    noChange('Shape & { calls: { go: "single"; }; }'),
   ],
   ['a load whose done takes no outcome', LOAD('{ work: userNow, done: (user: User) => void user }'), NO_OUTCOME],
   [
@@ -162,6 +167,26 @@ const mistakes = [
   ['a run whose done takes something else', RUN('{ work: userNow, done: count }'), USER_NO_NUMBER],
   ['a write whose done takes something else', WRITE('{ work: userNow, done: count }'), USER_NO_NUMBER],
   ['an answer whose done takes something else', ANSWER('{ work: user, done: counts }'), USER_NO_NUMBER],
+  [
+    'a timer whose step sets a field its state has not',
+    TIMER('{ after: 100, expired: ({ data }) => ({ data: { nn: data.n } }) }'),
+    noChange('Shape & { arms: { t: "single"; }; }'),
+  ],
+  [
+    'a timer that each setting times, whose step does so',
+    AT_ARM(`{ whenArmed: 'ignore', expired: ({ data }) => ({ data: { nn: data.n } }) }`),
+    noChange('Shape & { arms: { t: { single: "at arm"; }; }; }'),
+  ],
+  [
+    'a timer with a key that is none of its options',
+    TIMER('{ after: 100, whenArmd: 1, expired: () => {} }'),
+    `Type 'number' is not assignable to type 'never'.`,
+  ],
+  [
+    'a timer that waits for a text',
+    TIMER(`{ after: '1', expired: ({ data }) => ({ data }) }`),
+    `Type 'string' is not assignable to type 'number'.`,
+  ],
 ]
 
 /** The last line of each thing that one compiler says of each mistake, and what it says of anything else. */
@@ -180,7 +205,15 @@ const saidBy = async (compiler, config) => {
     const lines = each.split('\n')
     const [, at] = /mistakes\.ts\((\d+),/.exec(lines[0]) ?? []
     const of = mistakes[at - FIRST]?.[0] ?? lines[0]
-    said[of] = [...new Set([...(said[of] ?? []), lines.at(-1).trim()])]
+    said[of] = [
+      ...new Set([
+        ...(said[of] ?? []),
+        lines
+          .at(-1)
+          .replace(/^\S+ error TS\d+: /, '')
+          .trim(),
+      ]),
+    ]
   }
   return said
 }
