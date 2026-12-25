@@ -593,20 +593,27 @@ export type Settled<T> = 0 extends 1 & T
  * The same for what an `args` makes, which may be of a `T` of a helper. That is asked for as it is, since a field of
  * the data whose `T` may be a text or a `null` passes for itself, and for none of several things. That it is no promise
  * is asked by `NoPromise`. The rest is so that an `'a'` stays one. The compiler makes it any text, unless what is asked
- * for may be a text by its limit, and a `T` by itself has no limit.
+ * for may be a text by its limit, and a `T` by itself has no limit. An `any` is not asked for as it is, for any promise
+ * would pass.
  */
-type SettledWhole<T> = Unsure<T> extends never ? Settled<T> : T & (unknown extends T ? NotThenable : Anything)
+type SettledWhole<T> =
+  Unsure<T> extends never
+    ? Settled<T>
+    : 0 extends 1 & T
+      ? NotThenable
+      : T & (unknown extends T ? NotThenable : Anything)
 /**
  * That an `args` makes no promise, where what it makes has a `T` of a helper. It is asked of what is made, without the
  * `null` that this may be. Asked for one of several things, as for a `null` or what is no promise, the compiler looks
- * at the limit of a `T` alone, and lets a promise pass that is a `T` as well.
+ * at the limit of a `T` alone, and lets a promise pass that is a `T` as well. A `T` that can only be nothing is asked
+ * for that. Where a `done` stands first the `args` is not looked at yet, and it is asked of the `In` that the compiler
+ * has by then.
  */
-type NoPromise<In, A> = Unsure<In> extends never ? unknown : Unpromising<MadeBy<A, null | void>>
-type Unpromising<Made> = Made extends [unknown]
-  ? false extends Fitting<Made, [Unpromised]>
-    ? Refused<'an args makes no promise'>
-    : unknown
-  : unknown
+type NoPromise<In, A> =
+  Unsure<In> extends never
+    ? unknown
+    : Unpromising<MadeBy<[A] extends [(...given: never) => unknown] ? A : () => In, null | void>>
+type Unpromising<Made> = true extends Fitting<Made, [Unpromised]> | Fitting<Made, [null | void]> ? unknown : never
 /**
  * What there is that is no promise. It asks for a `toString`, which any such thing has: of a type that asks for no
  * field the compiler says that a `T` with a limit that asks for none has nothing in common with it.
@@ -2112,13 +2119,13 @@ type Asked<T> = Settled<T> | null | undefined | false
  */
 type Selecting<A, In, Given extends unknown[]> = AsFound<A> &
   Finding<In, Given, null | undefined | false> &
-  NoPromise<In, A> &
-  ((this: void, ...given: Given) => SettledWhole<In> | null | undefined | false)
+  ((this: void, ...given: Given) => SettledWhole<In> | null | undefined | false) &
+  NoPromise<In, A>
 /** The same for the `args` of a run, a write and a call, which ask for nothing by no `null` or `false`. */
 type Making<In, W, A, Given extends unknown[]> = AsFound<A> &
   Finding<In, Given> &
-  NoPromise<In, A> &
-  ((this: void, ...given: Given) => InOrNothing<In, W, A>)
+  ((this: void, ...given: Given) => InOrNothing<In, W, A>) &
+  NoPromise<In, A>
 /**
  * An `args` as the compiler finds an `In` by it, in all that it gives but what is `Beside`. That is only to find it,
  * and is not there once it is: of what is held to two functions the compiler says no longer that what it gives has

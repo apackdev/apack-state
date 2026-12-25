@@ -2502,6 +2502,77 @@ export const handedNoPromise = <Owner extends User, Later extends Promise<string
   }),
 ]
 
+// What can only be nothing is no promise either
+// holds: work.result-is-awaited
+export const handedOnlyNothing = <Gone extends null, Missing extends undefined, Perhaps extends User | null>(data: {
+  gone: Gone
+  missing: Missing
+  without: Extract<Perhaps, null>
+}) => [
+  state<{ data: { gone: Gone; missing: Missing; without: Extract<Perhaps, null> }; calls: { one: 'single' } }>()({
+    data,
+    calls: ({ single }) => ({ one: single({ args: ({ gone }) => gone, work: byOwnerOrNull, done: idOrNone }) }),
+    write: (write) => write({ args: ({ missing }) => missing, work: byAny, done: idOf }),
+    run: (run) => run({ args: ({ without }) => without, work: byOwnerOrNull, done: idOrNone }),
+  }),
+]
+
+// The same where the `done` is written first, and is read before an `args` that takes the data
+declare const fetching: () => Promise<string>
+// holds: work.result-is-awaited
+export const handedNoPromiseLast = <Key extends string, Later extends PromiseLike<string>>(
+  key: Key,
+  both: Key & Promise<string>,
+  later: Later,
+) => [
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      key: load({ from: ['n'], done: (outcome) => void outcome.ok, work: byAny, args: (_data) => key }),
+      none: load({
+        from: ['n'],
+        done: (outcome) => void outcome.ok,
+        work: byAny,
+        args: (_data) => (atHand ? key : null),
+      }),
+    }),
+    calls: ({ single }) => ({
+      one: single({ done: (outcome) => void outcome.ok, work: (of: any) => Promise.resolve(of), args: (_data) => key }),
+    }),
+    write: (write) => write({ done: (outcome) => void outcome.ok, work: byAny, args: (_data) => key }),
+    run: (run) => run({ done: (outcome) => void outcome.ok, work: byKeyIfAny, args: (_data) => key }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single'; more: 'each' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      // @ts-expect-error a promise of a text
+      text: load({ done: (outcome) => void outcome.ok, work: byAny, args: () => fetching() }),
+      // @ts-expect-error that a helper is generic in
+      later: load({ from: ['n'], done: (outcome) => void outcome.ok, work: byAny, args: (_data) => later }),
+      // @ts-expect-error that is a text as well
+      both: load({ from: ['n'], done: (outcome) => void outcome.ok, work: byAny, args: (_data) => both }),
+    }),
+    calls: ({ single, each }) => ({
+      one: single({
+        done: (outcome) => void outcome.ok,
+        work: (of: any) => Promise.resolve(of),
+        // @ts-expect-error for a call, of work written in place
+        args: (_data) => fetching(),
+      }),
+      more: each({
+        done: (outcome) => void outcome.ok,
+        work: (of: any) => Promise.resolve(of),
+        // @ts-expect-error of one that a helper is generic in
+        args: (_key, { n }) => (n ? later : null),
+      }),
+    }),
+    // @ts-expect-error in a write
+    write: (write) => write({ done: (outcome) => void outcome.ok, work: byAny, args: (_data) => both }),
+    // @ts-expect-error in a run
+    run: (run) => run({ done: (outcome) => void outcome.ok, work: byKeyIfAny, args: (_data) => both }),
+  }),
+]
+
 // What an `args` makes is held to the type of the helper that the work takes, and to no wider one
 declare const quietly: (outcome: Outcome<User>) => void
 // holds: work.result-is-awaited

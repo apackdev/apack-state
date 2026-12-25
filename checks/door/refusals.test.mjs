@@ -26,6 +26,8 @@ declare const download: () => Promise<number> & { cancel(): void }
 declare const mayDownload: () => { cancel(): void } | (Promise<number> & { cancel(): void })
 declare const job: () => Promise<Promise<number> & { cancel(): void }>
 declare const getOne: <T extends object>(path: string) => Promise<T>
+declare const whatever: (of: any) => Promise<User>
+declare const later: () => { then(done: () => void): void }
 declare const jobOf: { (key: string): ReturnType<typeof job>; (count: number): Promise<string> }
 declare const users: (outcome: Outcome<User>) => void
 declare const userOrNone: (outcome: Outcome<User | null>) => void
@@ -54,6 +56,8 @@ const WRITE = (options) => `of({ data, write: (write) => write(${options}) })`
 const ANSWER = (options) => `asked({ data, answers: (answer) => ({ GET: answer(${options}) }) })`
 const TIMER = (options) => `timed({ data, arms: ({ single }) => ({ t: single(${options}) }) })`
 const AT_ARM = (options) => `timedAtArm({ data, arms: ({ single }) => ({ t: single(${options}) }) })`
+/** Any of these in a helper that is generic in what it has. */
+const HELPER = (program) => `void (<T,>(own: T) => ${program})`
 
 const USER_NO_NUMBER = `Type 'User' is not assignable to type 'number'.`
 const NUMBER_NO_TEXT = `Type 'number' is not assignable to type 'string'.`
@@ -77,6 +81,7 @@ const NO_OUTCOME = eachSays(
 const HANDED = 'a done is handed what a promise settles with, and never a promise'
 const NOTHING_IN_COMMON =
   "Type '{ limti: number; }' has no properties in common with type '{ limit?: number; } & { readonly then?: NotCalled; }'."
+const CALLED = `Type '(done: () => void) => void' is not assignable to type 'NotCalled'.`
 const NOT_HANDED = (work) => `Type '${work}' is not assignable to type 'Refused<"work takes what it is handed">'.`
 const SETTLED_UNLIKE = (work) =>
   `Type '${work}' is not assignable to type 'Refused<"a done takes what its work settles with">'.`
@@ -193,6 +198,26 @@ const mistakes = [
     'a call for each key, whose done takes something else',
     EACH('{ args: (key, { at }) => at + key, work: user, done: count }'),
     USER_NO_NUMBER,
+  ],
+  [
+    'a load of what can be awaited, for work that takes anything',
+    LOAD('{ args: later, work: whatever, done: users }'),
+    CALLED,
+  ],
+  [
+    'a call of what can be awaited, written after its done',
+    CALL('{ done: (outcome) => void outcome.ok, work: (of: any) => user(of), args: () => later() }'),
+    CALLED,
+  ],
+  [
+    'a run in a helper, of what need not be a text',
+    HELPER(RUN('{ args: () => own, work: user, done: users }')),
+    `Type 'T' is not assignable to type 'string'.`,
+  ],
+  [
+    'a run in a helper, of what may be a promise',
+    HELPER(RUN('{ args: () => own, work: whatever, done: users }')),
+    `Type 'T' is not assignable to type 'SettledWhole<T>'.`,
   ],
   ['a run whose done takes something else', RUN('{ work: userNow, done: count }'), USER_NO_NUMBER],
   ['a write whose done takes something else', WRITE('{ work: userNow, done: count }'), USER_NO_NUMBER],
