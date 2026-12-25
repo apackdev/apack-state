@@ -19,6 +19,7 @@ const DECLARED = `import { state, type Outcome } from '../../door/index.ts'
 type User = { id: string }
 declare const user: (id: string) => Promise<User>
 declare const userNow: () => Promise<User>
+declare const page: (of: { limit?: number }) => Promise<number>
 declare const get: <T>(path: string) => Promise<T>
 declare const copyOf: <T extends object>(input: T) => Promise<Readonly<T>>
 declare const download: () => Promise<number> & { cancel(): void }
@@ -73,6 +74,9 @@ const NO_OUTCOME = eachSays(
   `Property 'id' is missing in type '{ readonly ok: false; readonly failure: WorkFailure; }' but required in type 'User'.`,
 )
 const HANDED = 'a done is handed what a promise settles with, and never a promise'
+const ASKED_FOR = '{ limit?: number; } & { readonly then?: NotCalled; }'
+const NOTHING_IN_COMMON = `Type '{ limti: number; }' has no properties in common with type '${ASKED_FOR}'.`
+const NOT_HANDED = (work) => `Type '${work}' is not assignable to type 'Refused<"work takes what it is handed">'.`
 const NO_PROMISE = (work) => `Type '${work}' is not assignable to type 'Refused<"${HANDED}">'.`
 
 /**
@@ -106,6 +110,11 @@ const mistakes = [
     'a load whose work takes something else',
     LOAD(`{ from: ['n'], args: ({ n }) => n, work: user, done: users }`),
     NUMBER_NO_TEXT,
+  ],
+  [
+    'a load that misspells the only field its work asks for',
+    LOAD('{ args: () => ({ limti: 1 }), work: page, done: count }'),
+    NOT_HANDED('(of: { limit?: number; }) => Promise<number>'),
   ],
   [
     'a load whose work is handed nothing',
@@ -154,6 +163,17 @@ const mistakes = [
     USER_NO_NUMBER,
   ],
   ['a call whose work takes something else', CALL('{ args: ({ n }) => n, work: user, done: users }'), NUMBER_NO_TEXT],
+  [
+    'a call that misspells the only field its work asks for',
+    CALL('{ args: ({ n }) => ({ limti: n }), work: page, done: count }'),
+    NOT_HANDED('(of: { limit?: number; }) => Promise<number>'),
+  ],
+  ['a run that misspells it', RUN('{ args: ({ n }) => ({ limti: n }), work: page, done: count }'), NOTHING_IN_COMMON],
+  [
+    'a write that misspells it',
+    WRITE('{ args: ({ n }) => ({ limti: n }), work: page, done: count }'),
+    NOTHING_IN_COMMON,
+  ],
   [
     'a call of a copy with a number for a name',
     CALL('{ args: ({ n }) => ({ name: n }), work: copyOf, done: named }'),

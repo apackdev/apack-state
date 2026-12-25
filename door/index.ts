@@ -1484,7 +1484,12 @@ type Holding<W, In, Out, Given> = [W] extends [infer _ extends Settling<In, Out,
   ? SettlesWith<W, In, Out, Given> extends true
     ? unknown
     : Settling<In, Extract<GivenBy<W>, Unfollowed>, Out, Given> & Refused<SettledSays>
-  : Settling<In, W extends (...given: never) => PromiseLike<unknown> ? never : Out, Out, Given> & Refused<SettledUnlike>
+  : [W] extends [infer _ extends (input: In, scope: Given) => unknown]
+    ? Settling<In, W extends (...given: never) => PromiseLike<unknown> ? never : Out, Out, Given> &
+        Refused<SettledUnlike>
+    : ((input: In, scope: Given) => unknown) & Refused<HandedUnlike>
+/** Why work is refused that does not take what it is handed. The compiler says what of it, where that is of a kind. */
+type HandedUnlike = 'work takes what it is handed'
 /** Why work is refused that settles with something else. The compiler says with what, from what is beside this. */
 type SettledUnlike = 'a done takes what its work settles with'
 /**
