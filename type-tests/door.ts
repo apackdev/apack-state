@@ -609,6 +609,7 @@ const maybe = state<MaybeShape, E>()({
     },
   },
 })
+declare const anyField: any
 /** What makes an `args`, and is generic itself. */
 declare const memo: <Of extends unknown[], Made>(select: (...of: Of) => Made) => (...of: Of) => Made
 type ParentShape = { data: { keys: string[]; page: number; rows: string[] } }
@@ -625,9 +626,12 @@ export const declared = [
       quiet: start({ state: quiet }),
       sometimes: start({ from: ['page'], args: (data) => (data.page > 0 ? { id: 'one' } : false), state: kid }),
       made: start({ from: ['page'], args: memo((data) => ({ id: String(data.page) })), state: kid }),
+      any: start({ each: anyField, args: (key: string) => ({ id: key }), state: kid }),
     }),
     follows: (follow) => ({
       made: follow({ from: ['page'], args: memo((data) => data.page), feature: 'f', view: 'v', updated: () => {} }),
+      // An `each` typed `any` may name a field, and the kernel gives a key wherever it does
+      any: follow({ each: anyField, args: (key: string) => key.length, feature: 'f', view: 'v', updated: () => {} }),
       rows: follow({
         from: ['page'],
         args: (data) => data.page,

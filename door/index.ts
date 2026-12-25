@@ -1176,7 +1176,8 @@ type Handing<In> = [In] extends [unknown]
 type AsFound<T> = [T, 1] extends [T, 0] ? T : unknown
 /**
  * The same for work, whose condition is met by a `never`. Without that, work made by such a function, as by
- * `retry(async (of) => [of])`, is asked to take what a `prepare` is given, and not what it makes.
+ * `retry(async (of) => [of])`, is asked to take what a `prepare` is given, and not what it makes. A call with no `args`
+ * gives its work what it is called with, and finds that work by the other.
  */
 type WorkAsFound<W> = [W] extends [never] ? W : unknown
 /**
@@ -2886,7 +2887,7 @@ type CallBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Ki
     > & {
       readonly args?: undefined
       readonly work: Reached<W, CallHanded<In>, WorkGiven<P, NetOf<R>, Lent<R, H>>>
-    } & AsWritten<W>,
+    } & { readonly work: AsFound<W> },
   ): Called<Kind, In>
   // Work generic in what it gives, with no `args`, or one that is `undefined`: it is handed what the call is called
   // with, which is hidden here, or it would be read from the work

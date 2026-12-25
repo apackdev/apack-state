@@ -2613,6 +2613,14 @@ declare const byPath: (path: string) => Promise<User>
 type Made = { data: { n: number; path: string; paths: string[] }; calls: { open: 'single' } }
 // holds: work.result-is-awaited
 export const handedByMaker = [
+  // Work that is made and stands beside no `args` is given what the call is made with
+  state<{ calls: { open: { single: string } } }>()({
+    calls: ({ single }) => ({ open: single({ work: retried(async (path) => path.length), done: countOf }) }),
+  }),
+  state<{ calls: { open: { single: string } } }>()({
+    // @ts-expect-error which is no number
+    calls: ({ single }) => ({ open: single({ work: retried(async (path) => path.toFixed()), done: () => {} }) }),
+  }),
   state<Made>()({
     data: { n: 0, path: '', paths: [] },
     calls: ({ single }) => ({
@@ -2635,6 +2643,12 @@ export const handedByMaker = [
     loads: (load) => ({
       one: load({ from: ['path'], args: memo((data) => data.path), work: byPath, done: idOf }),
       ended: load({ from: ['path'], args: ({ path }) => path, work: byPath, done: memo((ended) => void ended.ok) }),
+      endedFirst: load({
+        done: memo((ended, { data }) => void (ended.ok && data.n)),
+        work: byPath,
+        from: ['path'],
+        args: ({ path }) => path,
+      }),
       last: load({ from: ['path'], done: idOf, work: byPath, args: memoOne(({ path }) => path) }),
       each: load({
         each: 'paths',
