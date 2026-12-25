@@ -1,7 +1,7 @@
 # What ownership costs
 
 Start with the [decisions and counterexamples](decisions.md). The results immediately below cover
-the two display changes in [PR 291](https://github.com/spankyed/apack-state/pull/291). Later sections
+the two display changes in [PR 291](https://github.com/apackdev/apack-state/pull/291). Later sections
 preserve the earlier implementation trials, including the alternatives to the selected cache.
 
 ## Display costs and remaining tradeoffs
@@ -177,7 +177,7 @@ validate the caller's copy. Compare both paths when evaluating the cost of that 
 
 ## One-field update after review
 
-The [first CI comparison](https://github.com/spankyed/apack-state/actions/runs/50173712632) measured
+The [first CI comparison](https://github.com/apackdev/apack-state/actions/runs/50173712632) measured
 `df0ccd80` against `634de9ed`. The core kernel used 10.8% more CPU to increment one counter beside
 10,000 stored rows. All four paired increases exceeded the 1.4% maximum difference between two
 copies of the baseline. Main-thread CPU stayed roughly level. Background CPU rose from 0.02 to
@@ -193,7 +193,7 @@ The tradeoff is a second lookup on misses and for sources first seen in a graph 
 In two local `steady` runs with opposite starting orders, core kernel CPU fell by 8.6% and 5.1%
 against `634de9ed`. CPU through the host fell by 11.3% and 9.4%. Each run used seven alternating
 pairs of 25,000 updates after 125,000 warmups per build and path. Each figure is the median of
-the seven paired changes. See the [CI repeat](https://github.com/spankyed/apack-state/actions/runs/50177049342)
+the seven paired changes. See the [CI repeat](https://github.com/apackdev/apack-state/actions/runs/50177049342)
 for the same test on a hosted runner, including the previous build and two baseline controls.
 The paired CI result was within baseline variation (−1.6% CPU), but the separate-process
 diagnostic still took 5.73 µs of CPU per step against 5.24 µs on the baseline.
@@ -203,7 +203,7 @@ It still checks every string key for enumerable getters, including keys after th
 Other inputs use a dictionary as well. A step without calls, loads or timers to refresh reuses
 an empty read-only map. The two local paired runs now used 12.9% and 12.0% less core CPU than
 the baseline. Across four fresh processes per build the median fell from 3.79 to 3.29 µs.
-The [combined CI run](https://github.com/spankyed/apack-state/actions/runs/50179977425)
+The [combined CI run](https://github.com/apackdev/apack-state/actions/runs/50179977425)
 also compares two identical baseline copies in separate processes.
 
 Compare each implementation against `634de9ed` in a fresh process. Compatible copies share the
@@ -275,7 +275,7 @@ the end of that turn.
   The baseline cannot do this because it freezes the source. **Owned** resends the stored list.
   **Append** adds one item after spreading the stored list.
 - **Fresh** makes 10,000 rows. **Large** makes 20,000 for
-  [issue 290](https://github.com/spankyed/apack-state/issues/290).
+  [issue 290](https://github.com/apackdev/apack-state/issues/290).
   **Mirror** replaces the first row with a second binding's data container on the bound path, or its stored
   counterpart on the direct path. Fresh inputs include construction in the timed interval.
 - **Load** returns 10,000 rows from work. **Batch** reports 100 objects before work ends in one frame.

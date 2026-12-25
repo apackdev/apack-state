@@ -1,9 +1,9 @@
 # apack-state
 
-The state primitive [apack](https://github.com/spankyed/apack) is built on, as the package `@apackdev/state`.
+The state primitive [apack](https://github.com/apackdev/apack) is built on, as the package `@apackdev/state`.
 
 **`master` runs the redesigned kernel in `core/`.** The independent reference checks its behavior input by input.
-[Legacy](https://github.com/spankyed/apack-state/tree/legacy) maintains the earlier kernel for existing users.
+[Legacy](https://github.com/apackdev/apack-state/tree/legacy) maintains the earlier kernel for existing users.
 Each branch can publish its own tested tarball as a GitHub prerelease named `pkg-<commit>`.
 The pinned commit determines which kernel an application installs.
 
