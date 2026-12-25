@@ -2330,6 +2330,40 @@ export const handedOwnField = <
   }),
 ]
 
+// What is a promise as well as a `T` is a promise, and so is what a `T` may be by its limit
+declare const byObject: (of: object) => Promise<User>
+// holds: work.result-is-awaited
+export const handedNoPromise = <Owner extends User, Later extends Promise<string> | null>(
+  owner: Owner,
+  both: Owner & Promise<string>,
+  later: Later,
+) => [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      owner: load({ args: () => owner, work: byOwner, done: idOrNone }),
+      object: load({ args: () => owner, work: byObject, done: idOf }),
+    }),
+    write: (write) => write({ args: () => owner, work: byOwner, done: idOrNone }),
+    run: (run) => run({ args: () => owner, work: byObject, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      // @ts-expect-error a promise that is an owner
+      owner: load({ args: () => both, work: byOwner, done: idOrNone }),
+      // @ts-expect-error for work that takes any object
+      object: load({ args: () => both, work: byObject, done: idOf }),
+      // @ts-expect-error a promise or none
+      later: load({ args: () => later, work: byObject, done: idOf }),
+    }),
+    // @ts-expect-error in a write
+    write: (write) => write({ args: () => both, work: byOwner, done: idOrNone }),
+    // @ts-expect-error in a run
+    run: (run) => run({ args: () => both, work: byObject, done: idOf }),
+  }),
+]
+
 // An answer hands its work what its `prepare` makes, which need not be what it is asked with
 type ById = { GET: { args: { id: string }; answer: string } }
 // holds: work.result-is-awaited

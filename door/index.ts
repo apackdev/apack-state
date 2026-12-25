@@ -590,15 +590,13 @@ export type Settled<T> = 0 extends 1 & T
       ? T
       : T & { readonly then?: NotCalled }
 /**
- * The same, asked of all of it at once, for what an `args` makes. In a helper it is not decided for a `T`, and the
- * compiler holds what is made to both sides. So each is one that it can tell a `T` to fit: a `T` by another name, since
- * by its own it would be read as one that is `NotThenable` too, and a `T` that is `NotThenable` where that is asked.
+ * The same for what an `args` makes, which may be a `T` of a helper. The compiler does not settle what is asked of a
+ * `T`, and holds what is made to every side. So each side takes a `T`, and asks for the whole of it: of a promise that
+ * is a `T` as well, the compiler would look at the `T` alone. What has no field that it must have is asked for as it
+ * is, or the compiler would not say that what is made has nothing in common with it. An `object` and a `{}` are not,
+ * since a promise is one.
  */
-type SettledWhole<T, Same = T> = 0 extends 1 & T
-  ? NotThenable
-  : [T] extends [NotThenable]
-    ? Same
-    : T & ([T] extends [NotThenable] ? unknown : Unawaited)
+type SettledWhole<T> = [{}] extends [T] ? ([Promise<never>] extends [T] ? T & Unawaited : T) : T & Unawaited
 /**
  * What is no promise, for what a `T` is limited to. It asks for a `toString`, which any other thing has: of a type that
  * asks for no field the compiler says that such a limit has nothing in common with it.
@@ -1784,7 +1782,7 @@ interface Phases<
       ? Reached<W, Input, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>>
       : Same<In, ArgsOf<Q>> extends true
         ? unknown
-        : Reached<W, Handed<In>, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>>)
+        : Reached<W, In, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>>)
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
