@@ -2003,11 +2003,21 @@ type ShortHold<R, H extends string, E extends AnyEvent, I extends AnyEvent> = (
 // for void inputs so a selector returning a promise is checked even when acquire ignores its input.
 type HoldInput<T> = Settled<T> | (void extends T ? undefined : never)
 
-// Infer the whole return type, including unions, before checking that the selector is synchronous. What was found is
-// then asked for in one function. Held to two, what the selector gives may have nothing in common with what `acquire`
-// takes, and the compiler does not say so. An `any` is not told apart from the rest first. Where what a selector is
-// hangs on something, the compiler makes any text of an `'a'` that it gives.
-type HoldSelector<Data, In> = Finding<In, [data: Data], never, {}> & ((this: void, data: Data) => HoldInput<In>)
+// Infer the whole return type, including unions, before checking that the selector is synchronous. An `any` is not told
+// apart from the rest first.
+type HoldSelector<Data, In> = Selected<In, [data: Data], HoldInput<In>>
+// While the compiler looks for the `In`, the first of the two hangs on it. So it sees two functions, and looks at a
+// selector that is generic itself, and declared elsewhere, before it settles the `In`. Once that is found both are one
+// function. Held to two, what the selector gives could have nothing in common with what `acquire` takes, and the
+// compiler would not say so. So what they are made of is handed in: written here it would be made twice, and they would
+// be two. The second hangs on nothing, or the compiler would make any text of an `'a'` that the selector gives.
+type Selected<In, Given extends unknown[], Gives> = ([In] extends [unknown]
+  ? Selects<Given, Gives>
+  : Selects<Given, In>) &
+  Selects<Given, Gives>
+interface Selects<Given extends unknown[], Gives> {
+  (this: void, ...given: Given): Gives
+}
 
 type HoldFields<R, H extends string> = readonly (keyof DataAt<R, H> & string)[] | undefined
 
@@ -2130,14 +2140,9 @@ type Making<In, W, A, Given extends unknown[]> = AsFound<A> &
  * An `args` as the compiler finds an `In` by it, in all that it gives but what is `Beside`. That is only to find it,
  * and is not there once it is: of what is held to two functions the compiler says no longer that what it gives has
  * nothing in common with what it has to.
- *
- * `Found` is what it comes to, and asks for nothing. With an `unknown` the compiler looks at an `args` that is generic
- * itself, and declared elsewhere, only after the work, and has settled the `In` by then where the work names none. With
- * a `{}` it looks at it first, but gives the parameter of one written in place no type where the `In` is a `T` of a
- * helper. A hold has the `{}`, since it takes nothing that a helper is itself handed either way.
  */
-type Finding<In, Given extends unknown[], Beside = never, Found = unknown> = [In] extends [unknown]
-  ? Found
+type Finding<In, Given extends unknown[], Beside = never> = [In] extends [unknown]
+  ? unknown
   : (this: void, ...given: Given) => In | Beside
 
 /** What must be given to start a state of the shape `S`: its own given fields, and those of the states it enters. */
