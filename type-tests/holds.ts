@@ -13,6 +13,9 @@ declare const sync: (current: number, target: number) => void
 declare function syncBoth(current: number, target: number): void
 declare function syncBoth(current: string, target: string): void
 declare const close: (current: number) => void
+declare const byAnything: <T>(of: T) => Promise<Watcher>
+declare const byCount: (count: number) => Promise<Watcher>
+declare const noteOf: <D extends { readonly note: unknown }>(data: D) => D['note']
 declare const byKind: <K extends 'all' | 'some'>(kind: K) => Promise<Watcher>
 declare const badHeld: (current: string, target: number) => void
 declare const badInput: (current: number, target: string) => void
@@ -82,6 +85,9 @@ export const watching = state<S, never, {}, Report>()({
     annotatedFirst: hold({ from: ['revision'], acquire: (n: number) => n, args: (d) => d.revision, release() {} }),
     literal: hold({ from: ['note'], args: (_d) => 'all', acquire: byKind, release() {} }),
     literalLast: hold({ from: ['note'], acquire: byKind, release() {}, args: (_d) => 'all' }),
+    generic: hold({ from: ['note'], args: noteOf, acquire: byAnything, release() {} }),
+    // @ts-expect-error what it selects is no number
+    genericWrong: hold({ from: ['note'], args: noteOf, acquire: byCount, release() {} }),
     // @ts-expect-error a kind that there is not
     noLiteral: hold({ from: ['note'], args: (_d) => 'gone', acquire: byKind, release() {} }),
     overloadedString: hold({ from: ['note'], args: (d) => d.note, acquire: (s) => s, update: syncBoth, release() {} }),
