@@ -601,7 +601,7 @@ type SettledWhole<T> = [{}] extends [T] ? ([Promise<never>] extends [T] ? T & Un
  * What is no promise, for what a `T` is limited to. It asks for a `toString`, which any other thing has: of a type that
  * asks for no field the compiler says that such a limit has nothing in common with it.
  */
-type Unawaited = null | undefined | { readonly then?: NotCalled; readonly toString: unknown }
+type Unawaited = null | void | { readonly then?: NotCalled; readonly toString: unknown }
 
 /**
  * A value as a draft holds it: what is plain may be changed in place, at any depth. A map, a set and a date are held
@@ -1756,6 +1756,7 @@ interface Phases<
   W,
   Says,
   Made,
+  Hands,
   D,
   Res extends Ends<R, H, Q> = Ends<R, H, Q>,
 > {
@@ -1776,13 +1777,9 @@ interface Phases<
   /** The input is frozen. Work reports progress to whoever asked. */
   readonly work: Giving<Handed<In>, OrSaid<Gives, W, Says>, ProgressOf<Q>, NetOf<R>, Lent<R, H>> &
     // Asked of what the `prepare` is written to make, as an `In` is what the ask was asked with where the compiler
-    // finds none. It does not know the one before the `prepare` is read, nor beside a `done` that comes first. Then it
-    // is asked of an `In` that was found
-    (Made extends [infer Input]
-      ? Reached<W, Input, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>>
-      : Same<In, ArgsOf<Q>> extends true
-        ? unknown
-        : Reached<W, In, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>>)
+    // finds none. A `done` that comes first settles what it is told by, `Made`, before the `prepare` is read. So this
+    // has a type of its own, and is not asked until that is found
+    (Hands extends [infer Input] ? Reached<W, Input, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>> : unknown)
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
@@ -1921,10 +1918,11 @@ type AnswerBuilder<R, H extends string, E extends AnyEvent, A extends Asks, I ex
     Gives = NowOrLater<Says>,
     W = unknown,
     F = unknown,
+    P = unknown,
     D = unknown,
   >(
-    phases: Phases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, Gives, W, Says, PreparedBy<F>, D, Res> &
-      AsWritten<W, D> & { readonly prepare: AsFound<F> },
+    phases: Phases<R, H, E, I, A[NoInfer<K>], NoInfer<K>, In, Gives, W, Says, PreparedBy<F>, PreparedBy<P>, D, Res> &
+      AsWritten<W, D> & { readonly prepare: AsFound<F> & AsFound<P> },
   ): TwoPhase<R, H, E, A, I, K, IsUnion<K> extends true ? AnswerResult<Res> : Answer<A[K]>>
 }
 

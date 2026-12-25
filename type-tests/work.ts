@@ -2364,7 +2364,32 @@ export const handedNoPromise = <Owner extends User, Later extends Promise<string
   }),
 ]
 
+// What an `args` makes beside nothing, in each way to say nothing, for work that says so
+declare const byUserIfAny: (of: User | undefined) => Promise<null>
+declare const byCountIfAny: (of: number | void | null) => Promise<User>
+declare const countIfAny: () => number | void | null
+// holds: work.result-is-awaited
+export const handedIfAny = <Maybe extends User | undefined>(maybe: Maybe) => [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({ count: load({ args: countIfAny, work: byCountIfAny, done: idOf }) }),
+    write: (write) => write({ args: () => maybe, work: byUserIfAny, done: idOrNone }),
+    run: (run) => run({ args: countIfAny, work: byCountIfAny, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a text is no object
+    write: (write) => write({ args: () => 'x', work: byObject, done: idOf }),
+    // @ts-expect-error in a run
+    run: (run) => run({ args: () => 'x', work: byObject, done: idOf }),
+  }),
+]
+
 // An answer hands its work what its `prepare` makes, which need not be what it is asked with
+declare const byCountOrNone: {
+  (key: number): Promise<null>
+  (): Promise<User>
+}
 type ById = { GET: { args: { id: string }; answer: string } }
 // holds: work.result-is-awaited
 export const handedByPrepare = <Name extends string, Names extends string[]>(data: { own: Name; all: Names }) => [
@@ -2383,7 +2408,7 @@ export const handedByPrepare = <Name extends string, Names extends string[]>(dat
     // @ts-expect-error a length is no text
     answers: (answer) => ({ GET: answer({ prepare: ({ id }) => id.length, work: byTextOrNone, done: askedAny }) }),
   }),
-  // With the `done` first the compiler does not know what is written in time, and goes by what it finds
+  // With the `done` first the compiler does not know in time what is written, to tell the outcome by
   state<{ data: { own: Name; all: Names } }, never, ById>()({
     data,
     answers: (answer) => ({
@@ -2402,6 +2427,18 @@ export const handedByPrepare = <Name extends string, Names extends string[]>(dat
         },
         // @ts-expect-error a length is no text
         work: byTextOrNone,
+      }),
+    }),
+  }),
+  state<{ data: { n: number } }, never, { GET: { args: string; answer: string } }>()({
+    data: { n: 0 },
+    answers: (answer) => ({
+      GET: answer({
+        // @ts-expect-error a text is no number, though it is what the ask is asked with
+        done: (outcome) => String(outcome.ok),
+        prepare: (text) => text.trim(),
+        // @ts-expect-error a text is no number
+        work: byCountOrNone,
       }),
     }),
   }),
