@@ -2118,6 +2118,10 @@ declare const byTextOrNone: {
   (key: string): Promise<null>
   (): Promise<User>
 }
+declare const byNoneOrText: {
+  (): Promise<User>
+  (key: string): Promise<null>
+}
 declare const byNoneLast: {
   (key: 'gone'): Promise<null>
   (): Promise<User>
@@ -2258,6 +2262,124 @@ export const handedEitherInRun = [
   }),
 ]
 
+// And in a helper that is generic in its data: a field of it, or that or nothing, whatever the field is limited to, for
+// work that has to be handed something and for work that need not
+declare const byOwner: (of: Readonly<User>) => Promise<null>
+declare const byOwnerOrNull: (of: User | null) => Promise<null>
+declare const byOwnerOrName: {
+  (of: User | null): Promise<User>
+  (of: string): Promise<null>
+}
+// holds: work.result-is-awaited
+export const handedOwnField = <
+  Name extends string,
+  Owner extends User,
+  Perhaps extends User | null,
+  Is extends boolean,
+>(data: {
+  own: Name
+  owner: Owner
+  perhaps: Perhaps
+  is: Is
+}) => [
+  state<{ data: { own: Name; owner: Owner; perhaps: Perhaps; is: Is } }>()({
+    data,
+    loads: (load) => ({
+      own: load({ from: ['own'], args: ({ own }) => own, work: byKeyAlone, done: idOf }),
+      owner: load({
+        from: ['is', 'owner'],
+        args: ({ is, owner }) => (is ? owner : null),
+        work: byOwner,
+        done: idOrNone,
+      }),
+      perhaps: load({
+        from: ['is', 'perhaps'],
+        args: ({ is, perhaps }) => (is ? perhaps : null),
+        work: byOwnerOrNull,
+        done: idOrNone,
+      }),
+      typed: load({ from: ['own'], args: ({ own }) => own, work: byTextOrNone, done: idOrNone }),
+    }),
+    write: (write) => write({ args: ({ own }) => own, work: byNoneOrText, done: idOrNone }),
+    run: (run) => run({ args: ({ own }) => own, work: byTextOrNone, done: () => {} }),
+  }),
+  state<{ data: { own: Name; owner: Owner; perhaps: Perhaps; is: Is } }>()({
+    data,
+    write: (write) => write({ args: ({ is, owner }) => (is ? owner : null), work: byOwnerOrNull, done: idOrNone }),
+    run: (run) => run({ args: ({ is, owner }) => (is ? owner : null), work: byOwnerOrName, done: idOf }),
+  }),
+  state<{ data: { own: Name; owner: Owner; perhaps: Perhaps; is: Is } }>()({
+    data,
+    loads: (load) => ({
+      // @ts-expect-error a length is no text
+      own: load({ from: ['own'], args: ({ own }) => own.length, work: byKeyAlone, done: idOf }),
+      owner: load({
+        from: ['is', 'owner'],
+        args: ({ is, owner }) => (is ? owner : null),
+        // @ts-expect-error an owner is none
+        work: byTextOrNone,
+        done: idOrNone,
+      }),
+      // @ts-expect-error what is promised is not there yet
+      later: load({ from: ['own'], args: ({ own }) => Promise.resolve(own), work: byTextOrNone, done: idOrNone }),
+    }),
+    // @ts-expect-error in a write
+    write: (write) => write({ args: ({ own }) => own.length, work: byNoneOrText, done: idOrNone }),
+    // @ts-expect-error in either order
+    run: (run) => run({ args: ({ own }) => own.length, work: byTextOrNone, done: () => {} }),
+  }),
+]
+
+// An answer hands its work what its `prepare` makes, which need not be what it is asked with
+type ById = { GET: { args: { id: string }; answer: string } }
+// holds: work.result-is-awaited
+export const handedByPrepare = <Name extends string, Names extends string[]>(data: { own: Name; all: Names }) => [
+  state<{ data: { own: Name; all: Names } }, never, ById>()({
+    data,
+    answers: (answer) => ({ GET: answer({ prepare: ({ id }) => id, work: byTextOrNone, done: askedAny }) }),
+  }),
+  state<{ data: { own: Name; all: Names } }, never, ById>()({
+    data,
+    answers: (answer) => ({
+      GET: answer({ prepare: (_, { data }) => data.own, work: byTextOrNone, done: askedAny }),
+    }),
+  }),
+  state<{ data: { own: Name; all: Names } }, never, ById>()({
+    data,
+    // @ts-expect-error a length is no text
+    answers: (answer) => ({ GET: answer({ prepare: ({ id }) => id.length, work: byTextOrNone, done: askedAny }) }),
+  }),
+  // With the `done` first the compiler does not know what is written in time, and goes by what it finds
+  state<{ data: { own: Name; all: Names } }, never, ById>()({
+    data,
+    answers: (answer) => ({
+      GET: answer({ done: (outcome) => String(outcome.ok), prepare: ({ id }) => id, work: byTextOrNone }),
+    }),
+  }),
+  state<{ data: { own: Name; all: Names } }, never, ById>()({
+    data,
+    answers: (answer) => ({
+      GET: answer({
+        // @ts-expect-error a length is no text, which is said here too
+        done: (outcome) => String(outcome.ok),
+        prepare: ({ id }) => {
+          const size = id.length
+          return size
+        },
+        // @ts-expect-error a length is no text
+        work: byTextOrNone,
+      }),
+    }),
+  }),
+  state<{ data: { own: Name; all: Names } }, never, ById>()({
+    data,
+    answers: (answer) => ({
+      // @ts-expect-error nor are several
+      GET: answer({ prepare: (_, { data }) => data.all, work: byTextOrNone, done: askedAny }),
+    }),
+  }),
+]
+
 // Right work is taken in a helper that is generic in what is handed, or in the work
 // holds: work.result-is-awaited
 export const handedByHelper = <Name extends string, Work extends typeof byNoneLast>(work: Work) => [
@@ -2274,6 +2396,17 @@ export const handedByHelper = <Name extends string, Work extends typeof byNoneLa
       ALL: answer({ work: () => byNoneLast(), done: askedUser }),
     }),
     calls: ({ single }) => ({ one: single({ work, done: () => {} }) }),
+  }),
+  state<
+    { data: { n: number }; calls: { one: { single: Name[] } } },
+    never,
+    { GET: { args: Name[]; answer: string } }
+  >()({
+    data: { n: 0 },
+    // @ts-expect-error several names are no text
+    answers: (answer) => ({ GET: answer({ work: byTextOrNone, done: askedAny }) }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ work: byTextOrNone, done: () => {} }) }),
   }),
 ]
 

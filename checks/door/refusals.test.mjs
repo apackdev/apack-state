@@ -74,8 +74,7 @@ const NO_OUTCOME = eachSays(
   `Property 'id' is missing in type '{ readonly ok: false; readonly failure: WorkFailure; }' but required in type 'User'.`,
 )
 const HANDED = 'a done is handed what a promise settles with, and never a promise'
-const ASKED_FOR = '{ limit?: number; } & { readonly then?: NotCalled; }'
-const NOTHING_IN_COMMON = `Type '{ limti: number; }' has no properties in common with type '${ASKED_FOR}'.`
+const NOTHING_IN_COMMON = "Type '{ limti: number; }' has no properties in common with type '{ limit?: number; }'."
 const NOT_HANDED = (work) => `Type '${work}' is not assignable to type 'Refused<"work takes what it is handed">'.`
 const NO_PROMISE = (work) => `Type '${work}' is not assignable to type 'Refused<"${HANDED}">'.`
 
