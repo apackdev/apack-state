@@ -1133,11 +1133,15 @@ type Handing<In> = [In] extends [unknown]
  */
 type AsFound<T> = [T] extends [never] ? T : unknown
 /**
- * The nothing that an `args` may make where work has a signature that takes none, each work that it may be. That one
- * names no `In`, and the `args` would be held to what the others take. One that makes nothing or something is held to
- * them, as a call is.
+ * What an `args` makes for work: an `In`, or nothing where it makes only that and each work that it may be has a
+ * signature that takes none. That one names no `In`, and the `args` would be held to what the others take.
+ *
+ * It is one or the other. Of an `In` beside an `undefined` the compiler would look at each of several things that the
+ * `args` may give by itself, and settle on one, as `Selecting` says.
  */
-type OrNothing<W, A> = [MadeBy<A>, Wanting<W>] extends [[undefined | void], never] ? undefined | void : never
+type InOrNothing<In, W, A> = [MadeBy<A>, Wanting<W>] extends [[undefined | void], never]
+  ? undefined | void
+  : Settled<In>
 /** Of this work each that has to be handed something. */
 type Wanting<W> = W extends unknown ? ([] extends Signatures<W>[number][0] ? never : W) : never
 /**
@@ -1552,13 +1556,19 @@ type HandedUnlike = 'work takes what it is handed'
  * What work with several signatures is held to where its `done` is all that is asked of what it gives: that one of them
  * takes what the work is handed. A `done` that says nothing fits what comes of none, and to the compiler the work fits
  * by a signature that takes nothing.
+ *
+ * In a helper that is generic in the work, or in what it is handed, that cannot be told, and nothing is refused. There
+ * the compiler holds the work to what would be asked with an `any` for a `T`, unless it finds an `infer` in the
+ * question or a `W` by itself.
  */
-type Reached<W, In, Given> =
-  true extends Several<W>
-    ? [AsCalled<W, In, Given>] extends [infer _ extends (input: In, scope: Given) => unknown]
-      ? unknown
-      : Refused<HandedUnlike>
-    : unknown
+type Reached<W, In, Given> = true extends Missed<W, In, Given> ? Refused<HandedUnlike> : unknown
+type Missed<W, In, Given> = [0] extends [1 & W]
+  ? false
+  : true extends Several<W>
+    ? [AsCalled<W, In, Given>] extends [(input: In, scope: Given) => unknown]
+      ? false
+      : true
+    : false
 /** Why work is refused that settles with something else. The compiler says with what, from what is beside this. */
 type SettledUnlike = 'a done takes what its work settles with'
 /**
@@ -2050,7 +2060,7 @@ type OwnBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent, Kin
     own: OwnOptions<R, H, E, I, Kind, In, Gives, W, Says, MadeBy<A>, D> &
       AsWritten<W, D, In> & {
         /** A part of a step: what it makes of the data is what the work is given. */
-        readonly args: AsFound<A> & ((this: void, data: Read<DataAt<R, H>>) => Settled<In> | OrNothing<W, A>)
+        readonly args: AsFound<A> & ((this: void, data: Read<DataAt<R, H>>) => InOrNothing<In, W, A>)
       },
   ): Built<Kind>
 }

@@ -2114,6 +2114,10 @@ declare const byNone: {
 declare const byKeyAlone: (key: string) => Promise<User>
 declare const byKeyOrNothing: typeof byKeyAlone | (() => Promise<User>)
 declare const byNothingEither: typeof byNoneLast | (() => Promise<User>)
+declare const byTextOrNone: {
+  (key: string): Promise<null>
+  (): Promise<User>
+}
 declare const byNoneLast: {
   (key: 'gone'): Promise<null>
   (): Promise<User>
@@ -2233,6 +2237,43 @@ export const handedAsItIsCalled = [
     }),
     // @ts-expect-error nor what a call is called with
     calls: ({ single }) => ({ one: single({ work: byNoneLast, done: () => {} }) }),
+  }),
+]
+
+// What an `args` makes is one thing to a run and a write, where it may be either of two as well
+type OneOrNone = { kind: 'one'; id: string } | { kind: 'none' }
+declare const eitherOf: OneOrNone
+declare const findEither: <Of extends OneOrNone>(of: Of) => Promise<Of extends { kind: 'none' } ? null : User>
+// holds: work.result-is-awaited
+export const handedEitherInRun = [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    write: (write) => write({ args: () => eitherOf, work: findEither, done: idOrNone }),
+    run: (run) => run({ args: () => eitherOf, work: findEither, done: (outcome) => void outcome }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error it may give a `null`
+    run: (run) => run({ args: () => eitherOf, work: findEither, done: idOf }),
+  }),
+]
+
+// Right work is taken in a helper that is generic in what is handed, or in the work
+// holds: work.result-is-awaited
+export const handedByHelper = <Name extends string, Work extends typeof byNoneLast>(work: Work) => [
+  state<{ data: { n: number }; calls: { one: { single: Name } } }, never, { GET: { args: Name; answer: string } }>()({
+    data: { n: 0 },
+    answers: (answer) => ({ GET: answer({ work: byTextOrNone, done: askedAny }) }),
+    calls: ({ single }) => ({ one: single({ work: byTextOrNone, done: () => {} }) }),
+  }),
+  state<{ data: { n: number }; calls: { one: { single: 'gone' } } }, never, Keyed>()({
+    data: { n: 0 },
+    answers: (answer) => ({
+      GET: answer({ work, done: askedAny }),
+      PUT: answer({ prepare: () => 'gone' as const, work, done: askedAny }),
+      ALL: answer({ work: () => byNoneLast(), done: askedUser }),
+    }),
+    calls: ({ single }) => ({ one: single({ work, done: () => {} }) }),
   }),
 ]
 
