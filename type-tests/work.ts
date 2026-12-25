@@ -2605,20 +2605,63 @@ export const handedBesideOwn = <Own, Key extends string>(
   }),
 ]
 
-// An `args` that a function makes, which is generic itself, is given the data as one written in place is
-declare const memo: <Of, Made>(select: (of: Of) => Made) => (of: Of) => Made
+// An `args`, a `prepare` or a `done` made by a function that is generic itself is given what one written in place is
+declare const memo: <Of extends unknown[], Made>(select: (...of: Of) => Made) => (...of: Of) => Made
+declare const memoOne: <Of, Made>(select: (of: Of) => Made) => (of: Of) => Made
+declare const retried: <Of, Gives>(work: (of: Of) => Promise<Gives>) => (of: Of) => Promise<Gives>
 declare const byPath: (path: string) => Promise<User>
+type Made = { data: { n: number; path: string; paths: string[] }; calls: { open: 'single' } }
 // holds: work.result-is-awaited
 export const handedByMaker = [
-  state<{ data: { n: number; path: string }; calls: { open: 'single' } }>()({
-    data: { n: 0, path: '' },
+  state<Made>()({
+    data: { n: 0, path: '', paths: [] },
+    calls: ({ single }) => ({
+      open: single({
+        args: ({ path }) => path,
+        work: byPath,
+        done: memo((ended) => void (ended.ok && ended.value.id)),
+      }),
+    }),
+    write: (write) => write({ done: memo((ended) => void ended.ok), work: byPath, args: memo(({ path }) => path) }),
+    run: (run) => run({ args: ({ path }) => path, work: byPath, done: memo((ended) => void ended.ok) }),
+  }),
+  state<{ data: Made['data'] }>()({
+    data: { n: 0, path: '', paths: [] },
+    // @ts-expect-error a user has no such number
+    run: (run) => run({ work: () => byPath(''), done: memo((ended) => void (ended.ok && ended.value.n)) }),
+  }),
+  state<Made, never, { GET: { args: number; answer: boolean }; OPEN: { args: { path: string }; answer: boolean } }>()({
+    data: { n: 0, path: '', paths: [] },
+    loads: (load) => ({
+      one: load({ from: ['path'], args: memo((data) => data.path), work: byPath, done: idOf }),
+      ended: load({ from: ['path'], args: ({ path }) => path, work: byPath, done: memo((ended) => void ended.ok) }),
+      last: load({ from: ['path'], done: idOf, work: byPath, args: memoOne(({ path }) => path) }),
+      each: load({
+        each: 'paths',
+        from: ['path'],
+        args: memo((key, { path }) => path + key),
+        work: byPath,
+        done: idOf,
+      }),
+    }),
     calls: ({ single }) => ({ open: single({ args: memo((data) => data.path), work: byPath, done: idOf }) }),
     write: (write) => write({ done: idOf, work: byPath, args: memo(({ path }) => path) }),
     run: (run) => run({ args: memo((data) => data.path), work: byPath, done: idOf }),
+    // Beside work that is made as well, and is handed what the `prepare` makes and not what this is given
+    answers: (answer) => ({
+      GET: answer({ prepare: memo((n) => `${n}`), work: retried(async (of) => [of]), done: (outcome) => outcome.ok }),
+      OPEN: answer({ prepare: memoOne(({ path }) => path), work: byPath, done: (outcome) => outcome.ok }),
+    }),
   }),
-  state<{ data: { n: number; path: string }; calls: { open: 'single' } }>()({
-    data: { n: 0, path: '' },
-    // @ts-expect-error a number is no path
+  state<Made>()({
+    data: { n: 0, path: '', paths: [] },
+    loads: (load) => ({
+      // @ts-expect-error a number is no path
+      one: load({ from: ['n'], args: memo((data) => data.n), work: byPath, done: idOf }),
+      // @ts-expect-error nor is the path given to one that is not asked from it
+      unnamed: load({ from: ['n'], args: memo((data) => data.path), work: byPath, done: idOf }),
+    }),
+    // @ts-expect-error a number is none in a call
     calls: ({ single }) => ({ open: single({ args: memo((data) => data.n), work: byPath, done: idOf }) }),
     // @ts-expect-error nor has the data a field of that name
     write: (write) => write({ args: memo((data) => data.pth), work: byPath, done: idOf }),

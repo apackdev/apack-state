@@ -609,6 +609,8 @@ const maybe = state<MaybeShape, E>()({
     },
   },
 })
+/** What makes an `args`, and is generic itself. */
+declare const memo: <Of extends unknown[], Made>(select: (...of: Of) => Made) => (...of: Of) => Made
 type ParentShape = { data: { keys: string[]; page: number; rows: string[] } }
 const parent = state<ParentShape, never, {}, Ready>()
 const reading = state<ParentShape & { loads: { read: 'single' } }, never, {}, Ready>()
@@ -622,8 +624,10 @@ export const declared = [
       kid: start({ each: 'keys', args: (key) => ({ id: key }), state: kid }),
       quiet: start({ state: quiet }),
       sometimes: start({ from: ['page'], args: (data) => (data.page > 0 ? { id: 'one' } : false), state: kid }),
+      made: start({ from: ['page'], args: memo((data) => ({ id: String(data.page) })), state: kid }),
     }),
     follows: (follow) => ({
+      made: follow({ from: ['page'], args: memo((data) => data.page), feature: 'f', view: 'v', updated: () => {} }),
       rows: follow({
         from: ['page'],
         args: (data) => data.page,

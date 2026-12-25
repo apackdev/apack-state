@@ -1136,7 +1136,7 @@ type Unread<T> = [T][T extends unknown ? 0 : never]
  * that what is not found yet gives itself is how the compiler finds it.
  */
 type AsWritten<W, D = unknown, In = unknown> = {
-  readonly work: AsFound<W> & Handing<In>
+  readonly work: WorkAsFound<W> & Handing<In>
   readonly done?: AsFound<D>
 }
 /**
@@ -1170,10 +1170,15 @@ type Handing<In> = [In] extends [unknown]
  * `{ limti: 1 }` would pass for a `{ limit?: number }`.
  *
  * The condition is met by no type, and by no `never` either. The compiler puts that in for a `T` that it has not found
- * yet, to say what a function that is generic itself has to give. An `args` made by one, as by a `memo((data) =>
- * data.path)`, would then have to be a `never`, and its `data` would have no type.
+ * yet, to say what a function that is generic itself has to give. An `args`, a `prepare` or a `done` made by one, as by
+ * `memo((data) => data.path)`, would have to be a `never` then, and its `data` would have no type.
  */
 type AsFound<T> = [T, 1] extends [T, 0] ? T : unknown
+/**
+ * The same for work, whose condition is met by a `never`. Without that, work made by such a function, as by
+ * `retry(async (of) => [of])`, is asked to take what a `prepare` is given, and not what it makes.
+ */
+type WorkAsFound<W> = [W] extends [never] ? W : unknown
 /**
  * What an `args` makes for work: an `In`, or nothing where it makes only that and each work that it may be has a
  * signature that takes none. That one names no `In`, and the `args` would be held to what the others take.
