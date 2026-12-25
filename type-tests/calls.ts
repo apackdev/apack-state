@@ -695,6 +695,11 @@ declare const maybeOptions: { readonly after: number } | undefined
 declare const optionalAfter: { readonly after?: number }
 declare const untypedOptions: any
 declare const eitherOptions: { readonly after: number; readonly whenArmd?: 'ignore' } | { readonly after: number }
+declare const heldAny: {
+  after?: number | undefined
+  whenArmed?: 'restart' | 'ignore' | undefined
+  expired?: (() => any) | undefined
+}
 declare const heldOrNone: { whenArmed: 'ignore' } | undefined
 declare const heldAfter: { after: number } | undefined
 declare const eitherOrNone: { readonly whenArmd?: 'ignore' } | undefined
@@ -786,6 +791,8 @@ export const timersBuilt = [
       badSaidMaybe: { single: 'at arm' }
       badSaidOpen: { single: 'at arm' }
       badSaidMissing: { single: 'at arm' }
+      badHeldAny: 'single'
+      badHeldAnyAtArm: { single: 'at arm' }
       badStep: { single: 'at arm' }
       badStepAfter: { single: 'at arm' }
       badHeldAfter: { single: 'at arm' }
@@ -805,6 +812,10 @@ export const timersBuilt = [
       badAfterAlone: single({ afer: 100 }),
       // @ts-expect-error what setting it while it is set does is to restart it or to ignore it
       badWhenArmedValue: single({ whenArmed: 'reset' }),
+      // @ts-expect-error options that may or may not say how long it waits are neither
+      badHeldAny: single(heldAny),
+      // @ts-expect-error for one that each setting times too
+      badHeldAnyAtArm: single(heldAny),
       // @ts-expect-error how long it waits is given as `after`, not on its own
       badPositional: single(100),
       // @ts-expect-error and what expiring does as `expired`

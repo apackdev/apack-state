@@ -127,6 +127,31 @@ export const leftOut = [
   sys.ask(svc, 'PAGE'),
 ]
 
+// What is written has something in common with the arguments that are declared, though each of these may be left out
+// holds: door.load-asks
+// holds: handler.net-checked
+export const nothingInCommon = [
+  nothing({
+    data,
+    follows: (follow) => ({
+      paged: follow({ feature: 'items', view: 'paged', args: () => ({ page: 1 }), updated: () => {} }),
+      // @ts-expect-error a view takes no `pgae`
+      wrong: follow({ feature: 'items', view: 'paged', args: () => ({ pgae: 1 }), updated: () => {} }),
+      // @ts-expect-error nor a text
+      text: follow({ feature: 'items', view: 'paged', args: () => 'one', updated: () => {} }),
+    }),
+    loads: (load) => ({
+      page: load('svc', 'PAGE', { from: ['rev'], args: ({ rev }) => ({ page: rev }), done: () => {} }),
+      // @ts-expect-error nor does an ask
+      wrong: load('svc', 'PAGE', { from: ['rev'], args: ({ rev }) => ({ pgae: rev }), done: () => {} }),
+      // @ts-expect-error of a peer too
+      peer: load({ peer: 'remote' }, 'PAGE', { args: () => ({ pgae: 1 }), done: () => {} }),
+      // @ts-expect-error or a text
+      text: load('svc', 'PAGE', { args: () => 'one', done: () => {} }),
+    }),
+  }),
+]
+
 // An answer to an ask that declares no arguments is handed `{}`, typed `{}`, the value every asker hands it, so it
 // reads no field of it: as a step, and in each phase of a two-phase answer
 type Bare = { BARE: { answer: string }; PAGE: { args: { page?: number }; answer: string } }
