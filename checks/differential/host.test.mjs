@@ -535,13 +535,17 @@ for (const [name, kernel] of kernels) {
       const s = sim(schedule, { watermark: true })
       const did = []
       let out = 0
+      let working = 0
       const h = host({
         kernel,
         store: s.store,
         clock: s.clock,
         // Count the scheduler's callbacks separately. Close can revoke a queued
         // job or take over a release before its acknowledgement is delivered.
-        calls: (what, id, job, landed) => ((out += 1), s.calls(what, id, job, (how) => ((out -= 1), landed(how)))),
+        calls: (what, id, job, landed) => (
+          (out += 1),
+          s.calls(what, id, job, (how) => ((out -= 1), what === 'work' && (working = 0), landed(how)))
+        ),
       })
       h.start(
         's',
@@ -556,7 +560,7 @@ for (const [name, kernel] of kernels) {
               },
             },
           },
-          run: { work: () => 'ran' },
+          run: { work: () => ((working = 1), 'ran') },
         }),
       )
       let stopped
@@ -572,7 +576,8 @@ for (const [name, kernel] of kernels) {
               if (out) late++
               atRest = {
                 calls: [...did],
-                work: [...s.works.values()].filter((w) => !w.ended).length,
+                // Work the close found unbegun never begins, whenever its scheduler gets to it
+                work: working,
                 holds: [...s.holds.values()].filter((h) => h.owed).length,
               }
             }),
@@ -932,10 +937,18 @@ for (const [name, kernel] of kernels) {
       const first = h.stop(ref).then((gaveUp) => void settled.push(['first', gaveUp.length]))
       const second = h.stop(ref).then((gaveUp) => void settled.push(['second', gaveUp.length]))
       await turn()
-      equal(settled, [['second', 0]], 'the second had nothing to stop, and the first still waits for the work')
+      equal(settled, [], 'both wait for the work the first dropped')
       release()
       await Promise.all([first, second])
-      equal(settled[1], ['first', 1], 'and says what it gave up')
+      equal(
+        settled,
+        [
+          ['first', 1],
+          ['second', 0],
+        ],
+        'and only the first says that it gave the answer up',
+      )
+      equal(await h.stop(ref), [], 'one with nothing owed settles at once')
     }
   })
 
@@ -979,14 +992,53 @@ for (const [name, kernel] of kernels) {
     const every = h.stop().then(() => void settled.push('all'))
     const again = h.stop('').then(() => void settled.push('the one'))
     await turn()
-    equal(settled, ['the one'], 'the state was already stopped, so only its own stop has nothing to wait for')
-    for (const release of releases.values()) release()
+    equal(settled, [], 'the state was already stopped, and its own stop waits for what it held all the same')
+    releases.get('')()
+    await turn()
+    equal(settled, ['the one'], 'and for nothing the other state holds')
+    releases.get('slow')()
     await Promise.all([every, again])
     equal(settled, ['the one', 'all'])
   })
 
+  // holds: host.stop-settles-its-own
+  test(`${name}: a stop asked for while an earlier one waits for a release that hangs waits for it too`, async () => {
+    const turn = () => new Promise((resolve) => setImmediate(resolve))
+    for (const [first, second] of [
+      [undefined, undefined],
+      ['s', 's'],
+      ['s', undefined],
+      [undefined, 's'],
+    ]) {
+      const what = `${first ?? 'everything'}, then ${second ?? 'everything'}`
+      const clock = { now: () => 0, after: () => () => {} }
+      const h = host({ kernel, store: sim({ later: () => {}, clock }).store, clock })
+      let release
+      const held = { acquire: () => 'h', release: () => new Promise((resolve) => (release = resolve)) }
+      h.start('s', define({ data: {}, holds: { h: held } }))
+      await turn()
+      const told = []
+      const waits = [h.stop(first), h.stop(second)].map((stop, at) => stop.then((gaveUp) => told.push([at, gaveUp])))
+      await turn()
+      const none = h.stop('nowhere').then((gaveUp) => told.push(['none', gaveUp]))
+      await none
+      equal(told, [['none', []]], `${what}: both wait, and a stop of what never ran does not`)
+      release()
+      await Promise.all(waits)
+      equal(
+        told.slice(1),
+        [
+          [0, []],
+          [1, []],
+        ],
+        `${what}: they settle in the order they were asked for`,
+      )
+      equal(await h.stop(), [], `${what}: and nothing is left to wait for`)
+    }
+  })
+
   // holds: gate.sync-bounds
-  test(`${name}: a stop of everything that has finished ends its own time bound, while a stop of one still waits`, async () => {
+  test(`${name}: a stop that has finished ends its own time bound, while a stop of another still waits`, async () => {
     const turn = () => new Promise((resolve) => setImmediate(resolve))
     const timers = new Set()
     const clock = { now: () => 0, after: (_ms, run) => (timers.add(run), () => timers.delete(run)) }
@@ -1000,14 +1052,15 @@ for (const [name, kernel] of kernels) {
       outside: { defect: ({ message }) => void defects.push(message) },
     })
     h.start('slow', define({ data: {}, run: { work: () => new Promise(() => {}) } }))
+    h.start('quick', define({ data: {} }))
     s.store.sync()
     await turn()
     let one = false
     void h.stop('slow').then(() => (one = true))
-    const all = h.stop()
+    const other = h.stop('quick')
     s.store.sync()
-    await all
-    equal([one, defects], [false, []], 'the stop of everything had nothing left to stop')
+    await other
+    equal([one, defects], [false, []], 'the stop of the other had nothing to wait for')
 
     // An ordinary wait is warned of at the soft bound, where a stop would have closed the system
     h.start('next', define({ data: {} }))
@@ -1603,7 +1656,6 @@ for (const [name, kernel] of kernels) {
               await new Promise((resolve) => (dropped = () => signal.aborted && resolve()))
               ends.push(await ask({ peer: 'far' }, 'LATE', undefined))
             },
-            done: () => 'never',
           },
           CLOSED: {
             work: async (_input, { ask }) => {
@@ -1653,7 +1705,6 @@ for (const [name, kernel] of kernels) {
               )
               return new Promise(() => {})
             },
-            done: () => 'never',
           },
           QUICK: {
             work: (n, { signal }) => (signal.addEventListener('abort', () => fired.push(n)), n),
@@ -1699,6 +1750,92 @@ for (const [name, kernel] of kernels) {
     )
     said.push(await alone.ask('s', 'FAR').outcome)
     equal(said[0].value?.failure?.kind, 'unavailable', 'has no peer that answers: one that is asked is unavailable')
+  })
+
+  // holds: work.asks-a-peer
+  // holds: answer.done-while-active
+  test(`${name}: work told to end as its asker left keeps what it asked of a peer for as long as a done waits for it`, async (t) => {
+    const tick = () => new Promise((resolve) => setImmediate(resolve))
+    /** Asks a peer first, and once that has ended asks it more. */
+    const work = async (_input, { ask, signal }) => {
+      signal.addEventListener('abort', () => heard.push('told to end'))
+      const first = await ask({ peer: 'far' }, 'FIRST', undefined)
+      heard.push(first.ok ? first.value : first.failure.kind)
+      const more = await ask({ peer: 'far' }, 'MORE', undefined)
+      heard.push(more.ok ? more.value : more.failure.kind)
+      return 'worked'
+    }
+    let heard
+    const begin = async () => {
+      heard = []
+      const asked = new Map()
+      let commit = 0
+      const h = host({
+        kernel,
+        store: {
+          watermark: false,
+          step: (run) => (run((u) => u()), { kind: 'committed', commit: ++commit }),
+          committed: () => commit,
+          durable: () => commit,
+          watch: () => () => {},
+        },
+        clock: { now: () => 0, after: () => () => {} },
+        outside: {
+          ask: (_peer, name, _args, done) => {
+            asked.set(name, done)
+            return () => void heard.push(`${name} given up`)
+          },
+        },
+      })
+      t.after(() => h.close('test ended'))
+      h.start(
+        's',
+        define({
+          initial: 'on',
+          states: {
+            on: {
+              answers: {
+                KEPT: { work, done: (outcome) => void heard.push(`done: ${outcome.ok && outcome.value}`) },
+                PLAIN: { work },
+              },
+              on: { LEAVE: () => ({ at: 'off' }) },
+            },
+            off: {},
+          },
+        }),
+      )
+      const ask = async (what) => {
+        const asking = h.ask('s', what)
+        await tick()
+        equal([...asked.keys()], ['FIRST'])
+        asking.gone()
+        await tick()
+      }
+      return { h, asked, ask }
+    }
+
+    const kept = await begin()
+    await kept.ask('KEPT')
+    equal(heard, ['told to end'], 'its done waits for it still, so what it asked goes on')
+    kept.asked.get('FIRST')({ ok: true, value: 'one' })
+    await tick()
+    kept.asked.get('MORE')({ ok: true, value: 'two' })
+    await tick()
+    equal(heard, ['told to end', 'one', 'two', 'done: worked'], 'it hears the answer, can ask more, and its done runs')
+
+    const left = await begin()
+    await left.ask('KEPT')
+    left.h.send('s', { type: 'LEAVE' })
+    await tick()
+    equal(heard, ['told to end', 'FIRST given up', 'abandoned', 'abandoned'], 'until the state its done is in is left')
+
+    const plain = await begin()
+    await plain.ask('PLAIN')
+    equal(
+      heard,
+      ['FIRST given up', 'told to end', 'abandoned', 'abandoned'],
+      'with no done nobody waits for it, so what it asked is given up at once, and it asks nothing more',
+    )
   })
 
   // holds: work.asks-a-peer

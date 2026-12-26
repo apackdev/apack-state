@@ -11,11 +11,22 @@ type ResourceResult = Extract<Landed, { ok: true }> | Extract<Settled, { ok: fal
 
 export type ResourceKind = 'acquire' | 'update' | 'release'
 export interface ResourceCall {
+  readonly kind: ResourceKind
   readonly id: number
   start: () => void
   skip: () => void
   takeOver: () => void
+  /** Whether the adapter was called and has not settled, whatever the scheduler has said of it. */
+  running: () => boolean
+  /** Whether how it settled is being read, which can call out. It ends as that returns, and is not to be given up on. */
+  settling: () => boolean
+  /**
+   * Nobody waits for it any longer: `late` is told how it settles, if it does, and whether that could be read. It
+   * keeps nothing of what waited.
+   */
+  abandon: (late: Late) => void
 }
+export type Late = (result: Landed, unreadable: boolean) => void
 
 // The simulator can inject an adapter throw at entry and observe whether a
 // queued job was skipped. Neither the receipt nor the handle escapes here.
@@ -48,7 +59,9 @@ export function resourceCall(
   adapter: (() => unknown) | undefined,
   closed: () => boolean,
   abort: () => void,
-  capture: (result: Extract<Landed, { ok: false }>, unobserved: boolean) => Extract<Settled, { ok: false }>,
+  capture:
+    | ((result: Extract<Landed, { ok: false }>, unobserved: boolean) => Extract<Settled, { ok: false }>)
+    | undefined,
   finish: ((actual: ResourceResult, confirmed: () => boolean, skipped: boolean) => void) | undefined,
   fault: (error: unknown, threw: boolean) => void,
   endReports?: () => void,
@@ -56,6 +69,7 @@ export function resourceCall(
   const receipt = Symbol()
   const { hold, id } = invocation
   let started = false
+  let settling = false
   let actual: ResourceResult | undefined
   let unobserved = false
   let takeover = false
@@ -63,6 +77,7 @@ export function resourceCall(
   let broken = false
   let direct = false
   let detach: (() => void) | undefined
+  let late: Late | undefined
 
   function complete(confirm?: () => boolean) {
     if (ended || !actual || (!confirm && !takeover)) return
@@ -81,8 +96,17 @@ export function resourceCall(
     // Formatting a failure can reenter through its getters. End reports first
     // and keep the normalized failure private until its receipt is acknowledged.
     invocation.end()
+    if (late) {
+      const tell = late
+      late = undefined
+      simulation.ended?.(kind, result.ok)
+      tell(result, unobserved)
+      return receipt
+    }
+    settling = true
     endReports?.()
-    actual = result.ok ? result : invocation.immediate(() => capture(result, unobserved))
+    actual = result.ok ? result : invocation.immediate(() => capture!(result, unobserved))
+    settling = false
     complete()
     return receipt
   }
@@ -157,6 +181,20 @@ export function resourceCall(
     } else skip()
   }
 
+  const running = () => started && !settling && !actual && !ended
+
+  function abandon(then: Late) {
+    late = then
+    ended = true
+    // A call that never settles keeps this scope. Leave nothing in it that leads back to the host.
+    adapter = undefined
+    finish = undefined
+    capture = undefined
+    endReports = undefined
+    closed = () => true
+    abort = fault = () => {}
+  }
+
   function fail(error: unknown, threw: boolean) {
     if (broken) return
     broken = true
@@ -204,5 +242,5 @@ export function resourceCall(
     }
   })
 
-  return { id, start, skip, takeOver }
+  return { kind, id, start, skip, takeOver, running, settling: () => settling, abandon }
 }

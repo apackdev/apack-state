@@ -13,7 +13,8 @@ import {
 import type { Limits, StepLog, Unit } from '../contract/index.ts'
 import { core } from '../core/index.ts'
 import type { Net } from '../door/index.ts'
-import type { StepEnded, Store, StoreTold } from '../host/index.ts'
+import type { StepEnded, StopOptions, Store, StoreTold, TeardownOptions } from '../host/index.ts'
+import { limitOf } from '../host/teardown.ts'
 import { runtime, type Defect, type System, type Tie, type ViewHost } from '../runtime/index.ts'
 import {
   sim,
@@ -50,11 +51,13 @@ export type {
   SimStore,
   StepEnded,
   StepLog,
+  StopOptions,
   Store,
   StoreMemberFault,
   StoreStepFault,
   StoreTold,
   System,
+  TeardownOptions,
   Tie,
   Unit,
   ViewHost,
@@ -123,6 +126,11 @@ export interface RunOptions {
   readonly loses?: number
   /** Whether a cancelled timer may still fire on its lane. Defaults to `false`. */
   readonly lateTimers?: boolean
+  /**
+   * How long what was told to end is waited for on the schedule's clock, and that this can run out. Without it nothing
+   * is given up on, since every ordering in which a time limit comes first would be one more to run.
+   */
+  readonly teardown?: TeardownOptions
   /** Schedule-driven faults on the simulated store, clock and calls ports (Row 2). */
   readonly faults?: Faults
   /** Kernel step/reconcile limits. */
@@ -232,6 +240,8 @@ export interface Replayed {
 }
 
 const makeSystem = runtime(core)
+/** As long as a limit can be. */
+const NEVER = Number.MAX_SAFE_INTEGER
 
 const errorText = (error: unknown): string => {
   try {
@@ -390,6 +400,7 @@ const buildScenario =
       ...(options.syncsLater === undefined ? {} : { syncsLater: options.syncsLater }),
       ...(options.loses === undefined ? {} : { loses: options.loses }),
       ...(options.lateTimers === undefined ? {} : { lateTimers: options.lateTimers }),
+      ...(options.teardown === undefined ? {} : { teardown: true }),
       ...(options.faults === undefined ? {} : { faults: options.faults }),
     })
 
@@ -407,6 +418,8 @@ const buildScenario =
         clock: s.clock,
         calls: s.calls,
         ...(options.limits === undefined ? {} : { limits: options.limits }),
+        // A deadline nothing here fires is none: one that passed unheard would have what is owed done outside the schedule
+        teardown: options.teardown === undefined ? { timeoutMs: NEVER, borrowGraceMs: NEVER } : options.teardown,
         ...(deliver === undefined ? {} : { deliver: (delivery, run) => deliver(delivery, run) }),
         ...(frame === undefined ? {} : { frame: (run) => frame(run) }),
         ...(options.views === undefined ? {} : { views: options.views }),
@@ -425,6 +438,14 @@ const buildScenario =
       sys.onClose((why) => {
         closeReason = why
       })
+
+      if (options.teardown === undefined) {
+        const { stop, drain } = sys
+        const unlimited = sys as { stop: System<N>['stop']; drain: System<N>['drain'] }
+        // One that is no limit is an error all the same
+        unlimited.stop = (of, limit) => (limitOf(limit, NEVER), stop(of))
+        unlimited.drain = (owner, limit) => (limitOf(limit, NEVER), drain(owner))
+      }
 
       // Record commit rejections on a side branch so unawaited `void system.send(...)` under store faults
       // never triggers an unhandled rejection while awaited `await system.send(...)` still rejects with `CommitFailed`.

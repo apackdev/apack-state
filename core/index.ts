@@ -12,6 +12,7 @@ import {
   type Call,
   type Changed,
   type Config,
+  type Covers,
   type Data,
   type Def,
   defined,
@@ -95,7 +96,7 @@ import {
   unpack,
   type Change as Envelope,
 } from '../contract/change.ts'
-import { causedBy, feedback, select, uncertain, validCauses } from '../contract/selection.ts'
+import { causedBy, feedback, givenUp, select, uncertain, validCauses } from '../contract/selection.ts'
 import { reader } from './capture.ts'
 import { gate } from './gate.ts'
 import { ascending, drop, each, empty, get, isMap, type Key, type PMap, put } from './map.ts'
@@ -256,6 +257,8 @@ interface WorkEntry {
   readonly aborted: boolean
   /** An answer's asker, until it leaves. */
   readonly from: string | undefined
+  /** Its asker has left and it has no `done`, so nobody has a use for what it gives and it was told to end. */
+  readonly unwanted?: true
   /** An answer's args, or what a call was called with. */
   readonly args: unknown
   /** What this piece of work was launched with. */
@@ -311,8 +314,7 @@ interface HoldEntry {
   readonly depth: number
   readonly where: string
   readonly name: string
-  /** `leaving`: its state was left while it was being acquired, so it is released when that ends. */
-  readonly status: 'acquiring' | 'held' | 'leaving' | 'releasing' | 'updating' | 'vacant'
+  readonly status: 'acquiring' | 'held' | 'releasing' | 'updating' | 'vacant'
   /** A generation's listener keeps its acquisition cause until revoked. */
   readonly origin?: readonly number[] | undefined
   /** Fixed when retirement starts, even if a later exit or update delays release. */
@@ -324,6 +326,8 @@ interface HoldEntry {
   readonly hold: Hold
   /** When it came to be held, among everything kept in order; 0 until then. */
   readonly since: number
+  /** An update of it said that it could not clean up. Whatever waits for its release is told, however that ends. */
+  readonly doubted?: true
   readonly line: readonly number[]
   readonly owner: string | undefined
 }
@@ -359,11 +363,14 @@ interface Asker {
 interface Stopping {
   readonly ref: string | undefined
   readonly owner: string | undefined
+  /** What it dropped, and what was in doubt already. */
   readonly gaveUp: readonly string[]
+  /** All that it lists, each under its text: what was given up on since by its place, and -1 for the rest. */
+  readonly listed: PMap<number>
   /** The token the input that asked for it gave. */
   readonly request: number | undefined
-  /** How many of the runs it stopped are still owed something. A drain waits by its owner instead. */
-  readonly runs: number
+  /** Those of the runs it stopped that are still owed something. A drain waits by its owner instead. */
+  readonly runs: PMap<true>
   /** Whether it is a state its starter stopped, which no input asked for. */
   readonly child: boolean
 }
@@ -378,8 +385,8 @@ interface Reload {
 interface Owner {
   /** The states an input started for it that run, by run, each with its address. */
   readonly tops: PMap<string>
-  /** How much work and how many holds of its states have not settled. */
-  readonly owed: number
+  /** Those of its states an input started, by run, under which something is owed. */
+  readonly owed: PMap<true>
   /** The drains that wait for that to reach nothing, by the place each was given in order. */
   readonly drains: PMap<true>
 }
@@ -477,14 +484,20 @@ interface Cfg {
   /** What each piece of work that asked is owed, by its id. An ask made by work is under both. */
   readonly askedBy: PMap<Asker>
   /**
-   * What is owed under each run, where anything is: its own work and holds that have not settled, and one for each
-   * state it started under which something is owed. A run that is owed nothing is not here.
+   * What is owed under each run, where anything is: its own work and holds that have not settled, and the run of each
+   * state it started under which something is owed, all by number. A run that is owed nothing is not here, and one
+   * number is never given twice, so what is found here under a number of its own is a run.
    */
-  readonly under: PMap<number>
-  /** The stop each stopped run is waited for by, while something is owed under it. */
-  readonly waits: PMap<number>
+  readonly under: PMap<PMap<true>>
+  /** The stops that wait for each stopped run, while something is owed under it. */
+  readonly waits: PMap<PMap<true>>
+  /** Where each stopped run ran, while something is owed under it, and those runs by where they ran. */
+  readonly departing: PMap<string>
+  readonly departed: PMap<PMap<true>>
   /** The stops and drains that have not finished, by the place each was given in order. */
   readonly stopping: PMap<Stopping>
+  /** Those by the token each was asked with, where it had one. */
+  readonly tokens: PMap<PMap<true>>
   /** What belongs to each owner, by its name. */
   readonly owners: PMap<Owner>
   /**
@@ -562,7 +575,7 @@ interface Working {
   /** Cached `event.type` for each `send` output pushed in this step, read once when `tell` accepted it. */
   sendNames?: Map<Output, string>
   /**
-   * What the step began and then ended itself, by id: work it launched, timers it set and holds it began to acquire.
+   * What the step began and then ended itself, by id: work, timers, holds and the views it followed.
    * Neither the beginning nor the end of any of it is sent, so nothing runs for it.
    */
   readonly withdrawn: number[]
@@ -751,18 +764,47 @@ const abort = (w: Working, id: number): void => {
 /**
  * Whoever made some asks is no longer there for their answers: the work of each is aborted and answers nobody, and
  * each that was kept ends. Where the asker is work that has ended, which may be running yet, each is `told` how it
- * ended; an asker that left is sent nothing. It costs by what that asker is owed.
+ * ended; an asker that left is sent nothing. Work that nobody has a use for from here on has none for what it asked in
+ * turn, so that ends with it. It costs by what that asker is owed, and by what is asked for that.
  */
 const gone = (w: Working, asker: Asker | undefined, told?: (name: string) => Outcome): void => {
-  if (asker === undefined) return
+  let useless = endAsked(w, asker, told)
+  // Link by link, as what was asked for an answer may have asked in turn, however long that goes on
+  while (useless.length > 0) useless = useless.flatMap((id) => endAsked(w, get(w.s.askedBy, id), workEnded))
+}
+
+/** Ends what an asker asked, and says which work nobody has a use for since. */
+const endAsked = (
+  w: Working,
+  asker: Asker | undefined,
+  told: ((name: string) => Outcome) | undefined,
+): readonly number[] => {
+  if (asker === undefined) return []
+  const useless: number[] = []
   for (const id of ascending(asker.work)) {
     const work = must(get(w.s.work, id))
     const from = must(work.from)
-    if (work.answer?.done === undefined) discard(w, id)
+    const unwanted = work.answer?.done === undefined
+    // One this step launched has not left it, so it is taken back and never runs
+    const launched = unwanted && begunHere(w, id)
+    if (unwanted) {
+      discard(w, id)
+      useless.push(id)
+    }
     abort(w, id)
     if (told !== undefined) answer(w, from, told(work.name))
     askWork(w, from, work.by, id, false)
-    w.s.work = put(w.s.work, id, { ...must(get(w.s.work, id)), from: undefined })
+    w.s.work = put(w.s.work, id, {
+      ...must(get(w.s.work, id)),
+      from: undefined,
+      ...(unwanted && { unwanted: true as const }),
+      ...(launched && { flying: false }),
+    })
+    if (!launched) continue
+    const r = current(w, work.ref)
+    const level = must(r.levels[work.depth])
+    setRunning(w, { ...r, levels: withLevel(r.levels, work.depth, { ...level, work: drop(level.work, id) }) })
+    unlaunch(w, id)
   }
   for (const place of ascending(asker.kept)) {
     const at = must(get(asker.kept, place))
@@ -782,6 +824,7 @@ const gone = (w: Working, asker: Asker | undefined, told?: (name: string) => Out
         : { ...r, levels: withLevel(r.levels, at.depth, { ...level, kept: less }) },
     )
   }
+  return useless
 }
 
 /**
@@ -789,49 +832,95 @@ const gone = (w: Working, asker: Asker | undefined, told?: (name: string) => Out
  * was owed something already is counted above it, so this ends at the first such run: it costs one entry, and the
  * depth of the line only for the first thing owed under it.
  */
-const owe = (w: Working, line: readonly number[], owner: string | undefined): void => {
+const owe = (w: Working, id: number, line: readonly number[], owner: string | undefined): void => {
+  let owed = id
   for (let at = line.length - 1; at >= 0; at--) {
     const run = must(line[at])
-    const count = get(w.s.under, run)
-    w.s.under = put(w.s.under, run, (count ?? 0) + 1)
-    if (count !== undefined) break
+    const others = get(w.s.under, run)
+    w.s.under = put(w.s.under, run, put(others ?? empty<true>(), owed, true))
+    if (others !== undefined) return
+    owed = run
   }
   if (owner === undefined) return
   const theirs = must(get(w.s.owners, owner))
-  w.s.owners = put(w.s.owners, owner, { ...theirs, owed: theirs.owed + 1 })
+  w.s.owners = put(w.s.owners, owner, { ...theirs, owed: put(theirs.owed, owed, true) })
 }
 
 /**
  * Crosses one piece of work or one hold off what is owed. A run owed nothing more is crossed off the run that
- * started it in turn, and where a stop waited for it, and it was the last that stop waited for, the stop has
+ * started it in turn, and each stop that waited for it, and for nothing else that is still owed, has
  * finished. So has every drain of an owner that is owed nothing more. What has finished is said by `join`.
  */
-const crossOff = (w: Working, line: readonly number[], owner: string | undefined): void => {
+const crossOff = (w: Working, id: number, line: readonly number[], owner: string | undefined): void => {
+  let owed = id
   for (let at = line.length - 1; at >= 0; at--) {
     const run = must(line[at])
-    const count = must(get(w.s.under, run))
-    if (count > 1) {
-      w.s.under = put(w.s.under, run, count - 1)
-      break
+    const rest = drop(must(get(w.s.under, run)), owed)
+    if (rest.size > 0) {
+      w.s.under = put(w.s.under, run, rest)
+      return
     }
     w.s.under = drop(w.s.under, run)
-    const stop = get(w.s.waits, run)
-    if (stop === undefined) continue
+    owed = run
+    const ref = get(w.s.departing, run)
+    if (ref === undefined) continue
+    w.s.departing = drop(w.s.departing, run)
+    const others = drop(must(get(w.s.departed, ref)), run)
+    w.s.departed = others.size === 0 ? drop(w.s.departed, ref) : put(w.s.departed, ref, others)
+    const stops = get(w.s.waits, run)
+    if (stops === undefined) continue
     w.s.waits = drop(w.s.waits, run)
-    const stopping = must(get(w.s.stopping, stop))
-    w.s.stopping = put(w.s.stopping, stop, { ...stopping, runs: stopping.runs - 1 })
-    if (stopping.runs === 1) w.finished.push(stop)
+    for (const stop of ascending(stops)) {
+      const stopping = must(get(w.s.stopping, stop))
+      const runs = drop(stopping.runs, run)
+      w.s.stopping = put(w.s.stopping, stop, { ...stopping, runs })
+      if (runs.size === 0) w.finished.push(stop)
+    }
   }
   if (owner === undefined) return
   const theirs = must(get(w.s.owners, owner))
-  if (theirs.owed > 1) {
-    w.s.owners = put(w.s.owners, owner, { ...theirs, owed: theirs.owed - 1 })
+  const rest = drop(theirs.owed, owed)
+  if (rest.size > 0) {
+    w.s.owners = put(w.s.owners, owner, { ...theirs, owed: rest })
     return
   }
   for (const drain of ascending(theirs.drains)) w.finished.push(drain)
   w.s.owners =
-    theirs.tops.size === 0 ? drop(w.s.owners, owner) : put(w.s.owners, owner, { ...theirs, owed: 0, drains: empty() })
+    theirs.tops.size === 0
+      ? drop(w.s.owners, owner)
+      : put(w.s.owners, owner, { ...theirs, owed: rest, drains: empty() })
 }
+
+/** What is owed under the states of a run, by the runs it is owed under and whoever they belong to. */
+type Debt = Pick<WorkEntry | HoldEntry, 'line' | 'owner'>
+
+/**
+ * Every stop and every drain that waits for something is told once that it was given up, or may not have ended. It
+ * comes before `crossOff`, which ends their wait. It costs by the depth of the line and by who waits.
+ */
+const giveUp = (w: Working, { line, owner }: Debt, what: string): void => {
+  const tell = (waiting: PMap<true> | undefined): void => {
+    if (waiting === undefined) return
+    each(waiting, (_true, id) => {
+      const stopping = must(get(w.s.stopping, id))
+      const { listed } = stopping
+      if (get(listed, what) !== undefined) return
+      w.s.stopping = put(w.s.stopping, id, { ...stopping, listed: put(listed, what, listed.size) })
+    })
+  }
+  for (const run of line) tell(get(w.s.waits, run))
+  if (owner !== undefined) tell(get(w.s.owners, owner)?.drains)
+}
+
+/** A piece of work within its state: by what declares it, its key and its number. */
+const workOf = ({ kind, name, key, id }: WorkEntry): string => {
+  const what = kind === 'write' || kind === 'run' ? kind : `${kind} ${name}`
+  return `${what}${key === undefined ? '' : `[${key}]`} (work ${id})`
+}
+/** A hold within its state: by its name and which acquisition of it this is. */
+const holdOf = ({ name, id }: HoldEntry): string => `hold ${name} (generation ${id})`
+const unreturned = (h: HoldEntry): string => `${h.where}'s ${holdOf(h)}, not confirmed given back`
+const ofOwner = (owner: string | undefined): string => (owner === undefined ? '' : ` of owner ${owner}`)
 
 /** The token whoever asked for a stop or a drain gave, as the field that says it again, or no field. */
 const tokenOf = (request: number | undefined): { readonly request?: number } =>
@@ -844,20 +933,47 @@ const stoppedOf = (ref: string | undefined, gaveUp: readonly string[], request: 
   ...tokenOf(request),
 })
 
+/** All that a stop or a drain lists: what it dropped, and then what was given up on since, as that was. */
+const listOf = ({ gaveUp, listed }: Stopping): readonly string[] => {
+  const since: (readonly [at: number, what: string])[] = []
+  each(listed, (at, what) => {
+    if (at >= 0) since.push([at, what as string])
+  })
+  return [...gaveUp, ...since.sort(([a], [b]) => a - b).map(([, what]) => what)]
+}
+
 /**
- * Says each stop and each drain that has finished. They are in the order they were begun, which is the order they
- * are said in: a state's stop began before the stop of the state that started it, a drain began after every stop
- * under its owner, and what a step begins itself comes after what its input crossed off.
+ * Says each stop and each drain that has finished, in the order they were begun. They are not crossed off in it: a
+ * stop can join what an earlier drain waits for.
  */
 const join = (w: Working): void => {
+  if (w.finished.length > 1) w.finished.sort((a, b) => a - b)
   for (const id of w.finished) {
-    const { ref, owner, gaveUp, child, request } = must(get(w.s.stopping, id))
+    const stopping = must(get(w.s.stopping, id))
+    const { ref, owner, child, request } = stopping
+    const gaveUp = listOf(stopping)
     w.s.stopping = drop(w.s.stopping, id)
+    if (request !== undefined) {
+      const others = drop(must(get(w.s.tokens, request)), id)
+      w.s.tokens = others.size === 0 ? drop(w.s.tokens, request) : put(w.s.tokens, request, others)
+    }
     if (child) w.out.push({ kind: 'ended', ref: must(ref), gaveUp })
     else if (owner === undefined) w.out.push(stoppedOf(ref, gaveUp, request))
     else w.out.push({ kind: 'drained', owner, gaveUp, ...tokenOf(request) })
   }
   w.finished.length = 0
+}
+
+/** A stop or a drain has begun, and is kept until `join` says it has finished. Gives its place. */
+const beginStop = (w: Working, stopping: Omit<Stopping, 'listed'>): number => {
+  const id = ++w.s.order
+  const { request, gaveUp } = stopping
+  let listed = empty<number>()
+  for (const what of gaveUp) listed = put(listed, what, -1)
+  w.s.stopping = put(w.s.stopping, id, { ...stopping, listed })
+  if (request !== undefined)
+    w.s.tokens = put(w.s.tokens, request, put(get(w.s.tokens, request) ?? empty<true>(), id, true))
+  return id
 }
 
 // ---- Leaving and entering ----
@@ -911,7 +1027,7 @@ function* leave(w: Working, ref: string, depth: number, stopping: boolean, gaveU
     if (kind !== 'loads') {
       for (const id of ascending(declared.live)) {
         if (kind === 'follows') {
-          w.out.push({ kind: 'unfollow', follow: id })
+          unfollow(w, id)
           w.s.follows = drop(w.s.follows, id)
           continue
         }
@@ -941,7 +1057,9 @@ function* leave(w: Working, ref: string, depth: number, stopping: boolean, gaveU
   each(level.slots, (_slot, name) => touch(w, ref, `p${String(name)}`))
 
   for (const id of ascending(level.work)) {
-    const work = must(get(w.s.work, id))
+    const work = get(w.s.work, id)
+    // Work dropped just now may have been what asked for it
+    if (work === undefined) continue
     discard(w, id)
     abort(w, id)
     // What this work asked is given up with it
@@ -972,6 +1090,10 @@ function* leave(w: Working, ref: string, depth: number, stopping: boolean, gaveU
     const holds = level.holds.filter(Boolean).map((id) => must(get(w.s.holds, id)))
     if (holds.length > 1) holds.sort((a, b) => a.since - b.since || a.selection.slot - b.selection.slot)
     for (let hold of holds) {
+      const { blocked, failure } = hold.selection
+      // Whoever stops it is told what an earlier failure left uncertain, though nothing of it may be owed now
+      if (stopping && blocked && failure && (failure.phase === 'release' || uncertain(failure.cause)))
+        gaveUp.push(unreturned(hold))
       if (!hold.retirement) hold = { ...hold, retirement: w.tracing ?? NO_PLACES }
       // Link just the suffix blocked behind an update. No sibling waits
       // for release completion, and separate exits have separate lists.
@@ -1122,7 +1244,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
     holds.push(id)
     if (!hold.private) bound = put(bound, name, dynamic ? unnumbered(w, id, hold, r.data) : numbered(id, 1))
     if (made.failed) continue
-    owe(w, r.line, r.owner)
+    owe(w, id, r.line, r.owner)
     w.s.busy++
     // For one that follows its fields this only keeps the place, and what it has selected takes it or nothing does
     w.out.push({
@@ -1171,7 +1293,7 @@ const enter = (w: Working, ref: string, depth: number): SetupMove | undefined =>
     })
     work = put(work, id, true)
     if (kind === 'write') write = id
-    owe(w, r.line, r.owner)
+    owe(w, id, r.line, r.owner)
     w.s.busy++
     w.out.push({
       kind: 'launch',
@@ -1631,7 +1753,7 @@ const fill = (w: Working, ref: string, depth: number, entry: number, kind: 'call
     })
     work = put(work, next.id, true)
     w.s.busy++
-    owe(w, r.line, r.owner)
+    owe(w, next.id, r.line, r.owner)
     w.out.push({
       kind: 'launch',
       work: next.id,
@@ -1710,15 +1832,15 @@ const waits = (slot: Slot | undefined, at: string, id: number): InLine | undefin
 }
 
 /**
- * Takes a call back. One this step launched has not left it, so it is not launched at all, and is owed nothing: what
- * a step takes back of its own is never run. One launched before is dropped.
+ * Takes a call or a read back. One this step launched has not left it, so it is not launched at all, and is owed
+ * nothing: what a step takes back of its own is never run. One launched before is dropped.
  */
 const takeBack = (w: Working, id: number): void => {
   dropWork(w, id)
   unlaunch(w, id)
 }
 
-/** Whether this step began what `id` names: launched its work, set its timer or began to acquire its hold. */
+/** Whether this step began what `id` names: its work, its timer, its hold or the view it follows. */
 const begunHere = (w: Working, id: number): boolean => {
   // Each output is read once, however many ids are asked about
   for (; w.seen < w.out.length; w.seen++) {
@@ -1732,6 +1854,7 @@ const begunHere = (w: Working, id: number): boolean => {
 const begins = (output: Output): number | undefined => {
   if (output.kind === 'launch') return output.work
   if (output.kind === 'timer') return output.timer
+  if (output.kind === 'follow') return output.follow
   return output.kind === 'acquire' ? output.hold : undefined
 }
 
@@ -1740,6 +1863,12 @@ const unlaunch = (w: Working, id: number): void => {
   if (!begunHere(w, id)) return
   w.withdrawn.push(id)
   settled(w, id, { ok: true, value: undefined })
+}
+
+/** Stops following a view: one this step began to follow is neither followed nor let go. */
+const unfollow = (w: Working, id: number): void => {
+  w.out.push({ kind: 'unfollow', follow: id })
+  if (begunHere(w, id)) w.withdrawn.push(id)
 }
 
 /** Takes a timer back: one this step set is neither set nor taken back, so it never expires. */
@@ -2359,6 +2488,7 @@ const launchAnswer = (
   forward: ForwardTarget | undefined,
   borrows?: Lent,
 ): void => {
+  const from = must(asked.from)
   const id = nextId(w)
   const now = current(w, ref)
   const level = must(now.levels[asked.depth])
@@ -2377,7 +2507,7 @@ const launchAnswer = (
     decl: 0,
     flying: true,
     aborted: false,
-    from: asked.from,
+    from,
     args: asked.args,
     input,
     by: asked.by,
@@ -2389,9 +2519,9 @@ const launchAnswer = (
     progress: undefined,
   })
   w.s.busy++
-  owe(w, now.line, now.owner)
+  owe(w, id, now.line, now.owner)
   setRunning(w, { ...now, levels: withLevel(now.levels, asked.depth, { ...level, work: put(level.work, id, true) }) })
-  if (asked.from !== undefined) askWork(w, asked.from, asked.by, id, true)
+  askWork(w, from, asked.by, id, true)
   // Its work answers the ask, so the launch names it: the host runs what settles it inside that ask's delivery
   w.out.push({
     kind: 'launch',
@@ -2399,9 +2529,11 @@ const launchAnswer = (
     ref,
     fn,
     input,
-    ...(asked.from === undefined ? {} : { asked: asked.from }),
+    asked: from,
     ...borrowing(borrows),
   })
+  // The change made before this can have ended the work that asked
+  if (asked.by !== undefined && !askerOf(w, asked.by)) gone(w, get(w.s.askedBy, asked.by), workEnded)
 }
 
 const ownData = (value: Forwarded & Checked, key: string): Checked => {
@@ -2445,7 +2577,8 @@ const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcom
   if (target !== undefined) {
     if (current(w, ref).levels[asked.depth]?.entry !== asked.entry)
       throw new Refused(`the change beside the forwarded answer to ${asked.name} left the state that answers it`)
-    return void launchAnswer(w, ref, asked, FORWARD_WORK, target, undefined, target)
+    // Once whoever asked has gone the answer goes nowhere, so nobody is asked for it
+    if (asked.from !== undefined) return void launchAnswer(w, ref, asked, FORWARD_WORK, target, undefined, target)
   }
   return { ok: true, value: answer }
 }
@@ -2535,6 +2668,8 @@ const takeEvent = (w: Working, queued: Queued, item: Item & { kind: 'event' }): 
 }
 
 const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void => {
+  // The work that asked can have ended since: while this was kept, or by what the step handled before it
+  if (item.by !== undefined && !askerOf(w, item.by)) return answer(w, item.from, workEnded(item.name))
   const r = get(w.s.running, queued.ref)
   if (item.run !== undefined && (r === undefined || r.run !== item.run))
     return answer(
@@ -2670,7 +2805,7 @@ const settled = (w: Working, id: number, outcome: WorkOutcome): void => {
   if (work === undefined) return
   w.s.work = drop(w.s.work, id)
   w.s.busy--
-  crossOff(w, work.line, work.owner)
+  crossOff(w, id, work.line, work.owner)
   // Work that was dropped is only what a stop or a drain waited for, which is said as the step ends
   if (!work.flying) return
 
@@ -2958,7 +3093,7 @@ const depart = (w: Working, h: HoldEntry, s: Selection, last?: number): void => 
     forget(w, h, s)
     if (h.status === 'vacant') return
     w.s.busy--
-    crossOff(w, h.line, h.owner)
+    crossOff(w, h.id, h.line, h.owner)
     return
   }
   // Whoever is told that one which never changes is aborted or released has nothing more to be told
@@ -3061,7 +3196,7 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
         w.s.generations = put(w.s.generations, id, slot)
         status = 'acquiring'
         since = 0
-        owe(w, h.line, h.owner)
+        owe(w, id, h.line, h.owner)
         w.s.busy++
       }
       const call = {
@@ -3081,7 +3216,7 @@ const decide = (w: Working, h: HoldEntry, previous: Selection): void => {
     } else if (reservation !== undefined) {
       w.withdrawn.push(id)
       w.s.busy--
-      crossOff(w, h.line, h.owner)
+      crossOff(w, h.id, h.line, h.owner)
       status = 'vacant'
     }
     s = { ...s, reservation: undefined }
@@ -3160,36 +3295,41 @@ const holdDefect = (w: Working, ref: string, message: string): void => {
   defect(w, message, { ref })
 }
 
+/**
+ * Gives back a hold whose state was left, and then what follows it on its exit, which waited for its update. A later
+ * update may have settled first, so this goes on up to the next that is under way.
+ */
+const releaseFrom = (w: Working, first: HoldEntry): void => {
+  let item = first
+  for (;;) {
+    const { slot } = item.selection
+    if (item.status === 'updating') {
+      w.s.holds = put(w.s.holds, slot, { ...item, after: undefined })
+      break
+    }
+    w.out.push({ kind: 'release', hold: item.id, fn: item.hold.release, ...causedBy(item.retirement) })
+    w.s.holds = put(w.s.holds, slot, { ...item, status: 'releasing', after: undefined, nextRelease: undefined })
+    if (item.nextRelease === undefined) break
+    item = must(get(w.s.holds, item.nextRelease))
+  }
+}
+
 // Retain the slot across physical landings. Install the new obligation before a callback can exit.
 const landed = (w: Working, h: HoldEntry, s: Selection, status: 'vacant' | 'held'): void => {
   if (s.left && status === 'held') {
-    // Transfer the in-flight debt to release. A later update may have
-    // settled first. Issue each ready successor until the next live update.
-    let item: HoldEntry = {
+    // Transfer the in-flight debt to release.
+    const item: HoldEntry = {
       ...h,
       status: 'held',
       selection: { slot: s.slot, revision: s.revision, left: true, retiring: true },
     }
-    if (item.after !== undefined) {
-      w.s.holds = put(w.s.holds, s.slot, item)
-      return
-    }
-    for (;;) {
-      const { slot } = item.selection
-      if (item.status === 'updating') {
-        w.s.holds = put(w.s.holds, slot, { ...item, after: undefined })
-        break
-      }
-      w.out.push({ kind: 'release', hold: item.id, fn: item.hold.release, ...causedBy(item.retirement) })
-      w.s.holds = put(w.s.holds, slot, { ...item, status: 'releasing', after: undefined, nextRelease: undefined })
-      if (item.nextRelease === undefined) break
-      item = must(get(w.s.holds, item.nextRelease))
-    }
+    if (item.after !== undefined) w.s.holds = put(w.s.holds, s.slot, item)
+    else releaseFrom(w, item)
     return
   }
   w.s.busy--
   if (status === 'vacant') {
-    crossOff(w, h.line, h.owner)
+    crossOff(w, h.id, h.line, h.owner)
     if (s.left) return forget(w, h, s)
     if (s.slot !== h.id) w.s.generations = drop(w.s.generations, h.id)
   }
@@ -3210,6 +3350,7 @@ const obtained = (
 ): void => {
   const { target, cancelled } = must(s.flight)
   const blocked = (retire && !skipped) || uncertain(failed)
+  if (uncertain(failed)) giveUp(w, h, unreturned(h))
   const obsolete = cancelled || s.retiring
   if (obsolete && uncertain(failed) && !retire && follows(h.hold))
     holdDefect(w, h.ref, `${h.where}: acquiring ${h.name} failed: ${must(failed).message}`)
@@ -3261,12 +3402,14 @@ const updated = (
   const current = failed && !cancelled && !skipped && !retire && !s.left
   const success = !cancelled && !failed && !retire && !skipped
   const blocked = (retire && !skipped) || uncertain(failed)
-  if ((cancelled || s.left) && uncertain(failed) && !retire)
+  const doubted = uncertain(failed)
+  if (doubted) giveUp(w, h, unreturned(h))
+  if ((cancelled || s.left) && doubted && !retire)
     holdDefect(w, h.ref, `${h.where}: updating ${h.name} failed: ${must(failed).message}`)
   const cause = failed ?? { kind: 'failed' as const, message: 'unconfirmed lifecycle call' }
   landed(
     w,
-    h,
+    doubted ? { ...h, doubted } : h,
     {
       ...s,
       blocked,
@@ -3293,6 +3436,7 @@ const returned = (
 ): void => {
   const waiting = !s.left && !s.failure && !s.blocked && s.target !== undefined
   const blocked = !!(s.blocked || unconfirmed || failed)
+  if (unconfirmed || failed || h.doubted) giveUp(w, h, unreturned(h))
   const cause =
     failed ?? (unconfirmed ? { kind: 'failed' as const, message: 'release acknowledgement unconfirmed' } : undefined)
   landed(w, h, { ...s, retiring: false, blocked, failure: cause ? { phase: 'release', cause } : s.failure }, 'vacant')
@@ -3311,7 +3455,7 @@ const acquired = (
   malformed = false,
 ): void => {
   const hold = generation(w, id)
-  if (hold === undefined || (hold.status !== 'acquiring' && hold.status !== 'leaving')) return
+  if (hold?.status !== 'acquiring') return
 
   obtained(w, hold, hold.selection, failed, retire || (malformed && follows(hold.hold)), skipped)
 }
@@ -3380,6 +3524,68 @@ const released = (w: Working, id: number, failed: WorkFailure | undefined, uncon
   if (failed !== undefined && !unconfirmed)
     holdDefect(w, hold.ref, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`)
   returned(w, hold, hold.selection, failed, unconfirmed)
+}
+
+/**
+ * Whether something was told to end: work that was dropped or that nobody has a use for, a hold that is being given
+ * back, or an update that was superseded.
+ */
+const ending = (debt: WorkEntry | HoldEntry): boolean => {
+  if (!('hold' in debt)) return !debt.flying || debt.unwanted === true
+  const { status, selection: s } = debt
+  return !!(s.retiring || (status === 'updating' && s.flight?.cancelled))
+}
+
+/** Whether a hold was left and is not given back yet, as what comes before it on its exit is being updated still. */
+const queued = ({ status, selection: s }: HoldEntry): boolean => status === 'held' && s.left === true
+
+/**
+ * The host gave up on what it was told to end. The debt goes, and with a hold every right to acquire another in its
+ * place. Only what was told to end can be given up on.
+ */
+const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'abandoned' }>): void => {
+  const work = get(w.s.work, id)
+  if (work && ending(work)) {
+    // One that nobody has a use for is among the work of its state until it ends
+    if (work.flying) {
+      const r = current(w, work.ref)
+      const level = must(r.levels[work.depth])
+      setRunning(w, {
+        ...r,
+        levels: withLevel(r.levels, work.depth, { ...level, work: drop(level.work, id) }),
+      })
+    }
+    giveUp(w, work, `${work.where}'s ${workOf(work)}, still running`)
+    w.s.work = drop(w.s.work, id)
+    w.s.busy--
+    crossOff(w, id, work.line, work.owner)
+    return holdDefect(w, work.ref, `${work.where}: gave up on its ${workOf(work)}${ofOwner(work.owner)}: ${why}`)
+  }
+  const h = generation(w, id)
+  if (!h) return
+  const { status, selection: s } = h
+  const during = { acquiring: 'acquire', updating: 'update', releasing: 'release' } as const
+  if (status === 'vacant' || !ending(h)) return
+  if (operation !== (status === 'updating' ? must(s.flight).id : undefined)) return
+  // One that waits for what comes before it on its exit was to be released next
+  const doing = status === 'held' ? 'releasing' : status
+  giveUp(w, h, unreturned(h))
+  holdDefect(w, h.ref, `${h.where}: gave up on ${doing} ${holdOf(h)}${ofOwner(h.owner)}: ${why}`)
+  // What follows it on its exit waited for it, and now waits for what it waited for, or for nothing
+  const next = h.nextRelease === undefined ? undefined : must(get(w.s.holds, h.nextRelease))
+  if (h.after !== undefined) {
+    const prior = must(generation(w, h.after))
+    w.s.holds = put(w.s.holds, prior.selection.slot, { ...prior, nextRelease: h.nextRelease })
+    if (next) w.s.holds = put(w.s.holds, next.selection.slot, { ...next, after: h.after })
+  } else if (next) releaseFrom(w, next)
+  const waiting = !s.left && !s.failure && !s.blocked && s.target !== undefined
+  const cause = givenUp(why)
+  const failure = { phase: during[doing], cause }
+  landed(w, h, { ...s, retiring: false, blocked: true, failure }, 'vacant')
+  if (waiting && h.hold.failed) {
+    w.tracing = h.retirement ?? s.flight?.target.because
+    tellHold(w, h, cause)
+  }
 }
 
 // ---- Starting and stopping ----
@@ -3464,7 +3670,7 @@ const start = (
   return get(w.s.running, ref)?.run
 }
 
-const NO_OWNER: Owner = Object.freeze({ tops: empty<string>(), owed: 0, drains: empty<true>() })
+const NO_OWNER: Owner = Object.freeze({ tops: empty<string>(), owed: empty<true>(), drains: empty<true>() })
 
 const compileSafe = (state: Def, ref: string): Node | string => {
   try {
@@ -3501,6 +3707,10 @@ function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {
   for (let depth = r.levels.length - 1; depth >= 0; depth--) yield leave(w, r.ref, depth, true, gaveUp, order)
   endKept(w, r.ref, current(w, r.ref).kept, 'the state it was kept under was left')
   w.s.running = drop(w.s.running, r.ref)
+  if (get(w.s.under, r.run) !== undefined) {
+    w.s.departing = put(w.s.departing, r.run, r.ref)
+    w.s.departed = put(w.s.departed, r.ref, put(get(w.s.departed, r.ref) ?? empty<true>(), r.run, true))
+  }
   if (r.starter === undefined) {
     for (const above of over(r.ref)) {
       const rest = drop(must(get(w.s.above, above)), r.run)
@@ -3511,7 +3721,7 @@ function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {
     const theirs = must(get(w.s.owners, r.owner))
     const tops = drop(theirs.tops, r.run)
     w.s.owners =
-      tops.size === 0 && theirs.owed === 0 && theirs.drains.size === 0
+      tops.size === 0 && theirs.owed.size === 0 && theirs.drains.size === 0
         ? drop(w.s.owners, r.owner)
         : put(w.s.owners, r.owner, { ...theirs, tops })
   }
@@ -3520,33 +3730,30 @@ function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {
 }
 
 /**
- * A stop of the runs just stopped has begun: it waits for each that is owed something, and has finished where
- * none is. It is said when the step next says what has finished.
+ * A stop that covers `covered`, each stopped just now or before, has begun: it waits for each that is owed
+ * something, and has finished where none is. It is said when the step next says what has finished.
  */
 const stopping = (
   w: Working,
   ref: string | undefined,
-  stopped: readonly Running[],
+  covered: readonly number[],
   gaveUp: string[],
   child: boolean,
   request?: number,
 ): void => {
-  const id = ++w.s.order
-  let runs = 0
-  for (const r of stopped) {
-    if (get(w.s.under, r.run) === undefined) continue
-    w.s.waits = put(w.s.waits, r.run, id)
-    runs++
-  }
-  w.s.stopping = put(w.s.stopping, id, { ref, owner: undefined, gaveUp, request, runs, child })
-  if (runs === 0) w.finished.push(id)
+  const owed = covered.filter((run) => get(w.s.under, run) !== undefined)
+  let runs = empty<true>()
+  for (const run of owed) runs = put(runs, run, true)
+  const id = beginStop(w, { ref, owner: undefined, gaveUp, request, runs, child })
+  for (const run of owed) w.s.waits = put(w.s.waits, run, put(get(w.s.waits, run) ?? empty<true>(), id, true))
+  if (owed.length === 0) w.finished.push(id)
 }
 
 /** Stops a state its starter no longer asks for, while the starter goes on: a stop of its own, said when it ends. */
 function* stopAlone(w: Working, r: Running, order: Leaving = {}): Teardown {
   const gaveUp: string[] = []
   yield stopState(w, r, gaveUp, order)
-  stopping(w, r.ref, [r], gaveUp, true)
+  stopping(w, r.ref, [r.run], gaveUp, true)
 }
 
 const stop = (w: Working, ref: string | undefined, request: number | undefined): void => {
@@ -3566,11 +3773,16 @@ const stop = (w: Working, ref: string | undefined, request: number | undefined):
     })
     stopped.sort((a, b) => b.run - a.run)
   } else if (named !== undefined) stopped.push(named)
+  // What was stopped before this and is still owed something is waited for too: by a stop of everything, and by a stop
+  // of an address where nothing runs now. One that does run there is all that a stop of its address is for.
+  const departing = ref === undefined ? w.s.departing : named === undefined ? get(w.s.departed, ref) : undefined
+  const covered = departing === undefined ? [] : ascending(departing)
   // A stop of nothing has finished, and leaves the configuration the one it was given
-  if (stopped.length === 0) return void w.out.push(stoppedOf(ref, [], request))
+  if (stopped.length === 0 && covered.length === 0) return void w.out.push(stoppedOf(ref, [], request))
   const gaveUp: string[] = []
   for (const r of stopped) takeDown(stopState(w, r, gaveUp))
-  stopping(w, ref, stopped, gaveUp, false, request)
+  for (const r of stopped) covered.push(r.run)
+  stopping(w, ref, covered, gaveUp, false, request)
   join(w)
 }
 
@@ -3586,8 +3798,7 @@ const drainOwner = (w: Working, owner: string, request: number | undefined): voi
   }
   const theirs = get(w.s.owners, owner)
   if (theirs === undefined) return void w.out.push({ kind: 'drained', owner, gaveUp, ...tokenOf(request) })
-  const id = ++w.s.order
-  w.s.stopping = put(w.s.stopping, id, { ref: undefined, owner, gaveUp, request, runs: 0, child: false })
+  const id = beginStop(w, { ref: undefined, owner, gaveUp, request, runs: empty(), child: false })
   w.s.owners = put(w.s.owners, owner, { ...theirs, drains: put(theirs.drains, id, true) })
 }
 
@@ -3897,11 +4108,11 @@ const end = (w: Working, d: Decl, live: Live): void => {
     w.tracing = replacement ? replacement.origin : d.removals && get(d.removals, keyOf(live.key))
     takeDown(stopAlone(w, current(w, must(live.ref))))
   } else if (declaration.kind === 'follows') {
-    w.out.push({ kind: 'unfollow', follow: live.id })
+    unfollow(w, live.id)
     w.s.follows = drop(w.s.follows, live.id)
   } else {
     // A read that settled already is only forgotten
-    if (get(w.s.work, live.id)?.flying === true) dropWork(w, live.id)
+    if (get(w.s.work, live.id)?.flying === true) takeBack(w, live.id)
     // What waits for its timer or for a slot is owed nothing
     const timer = get(must(get(w.s.decls, d.place)).polls, keyOf(live.key))
     if (timer !== undefined) {
@@ -4118,13 +4329,19 @@ const view = (w: Working, follow: number, rows: unknown): void => {
   deliver(w, place, follow, 'updated', undefined, (scope) => forStep(updated)(rows, scope))
 }
 
+/** The work that made an ask, for as long as somebody has a use for it and it runs still. */
+const askerOf = (w: Working, by: number): WorkEntry | undefined => {
+  const work = get(w.s.work, by)
+  return work?.flying && !work.landed && !work.unwanted ? work : undefined
+}
+
 /** An ask arrives. One made by work nests under the asks that work answers, and is refused past the limit on depth. */
 const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
   let chain: Chain | undefined
   if (input.by !== undefined) {
     // Work is named by a number: anything else names none, and the ask ends as one made by work that has ended
-    const by = typeof input.by === 'number' ? get(w.s.work, input.by) : undefined
-    if (by === undefined || !by.flying || by.landed) return answer(w, input.from, workEnded(input.name))
+    const by = typeof input.by === 'number' ? askerOf(w, input.by) : undefined
+    if (by === undefined) return answer(w, input.from, workEnded(input.name))
     chain = by.chain
     const depth = chain === undefined ? 0 : chain.depth
     if (depth >= w.s.limits.asks) {
@@ -4177,7 +4394,10 @@ const KEYS = Object.freeze([
   'askedBy',
   'under',
   'waits',
+  'departing',
+  'departed',
   'stopping',
+  'tokens',
   'owners',
   'above',
   'decls',
@@ -4308,7 +4528,8 @@ const unsent = (w: Working): void => {
       !(output.kind === 'abort' && ids.has(output.id)) &&
       !(output.kind === 'timer' && ids.has(output.timer)) &&
       !(output.kind === 'untimer' && ids.has(output.timer)) &&
-      !(output.kind === 'acquire' && ids.has(output.hold)),
+      !(output.kind === 'acquire' && ids.has(output.hold)) &&
+      !((output.kind === 'follow' || output.kind === 'unfollow') && ids.has(output.follow)),
   )
   w.out.length = 0
   for (const output of kept) w.out.push(output)
@@ -4407,9 +4628,12 @@ const create = (setup: Setup = {}): Config =>
       timers: empty<TimerEntry>(),
       askers: empty<Asker>(),
       askedBy: empty<Asker>(),
-      under: empty<number>(),
-      waits: empty<number>(),
+      under: empty<PMap<true>>(),
+      waits: empty<PMap<true>>(),
+      departing: empty<string>(),
+      departed: empty<PMap<true>>(),
       stopping: empty<Stopping>(),
+      tokens: empty<PMap<true>>(),
       owners: empty<Owner>(),
       above: empty<PMap<string>>(),
       decls: empty<Decl>(),
@@ -4426,7 +4650,8 @@ const describe = (value: unknown): string => {
 }
 const text = (value: unknown): boolean => typeof value === 'string'
 const count = (value: unknown): boolean => typeof value === 'number'
-const token = (value: unknown): boolean => value === undefined || count(value)
+/** One that is no number is not equal to itself, and nothing asked with it could be found again. */
+const token = (value: unknown): boolean => value === undefined || (count(value) && !Number.isNaN(value))
 
 /** What each kind of input must say for a step to be taken on it. What it carries is looked at where it is used. */
 const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => boolean>>>> = Object.freeze({
@@ -4458,6 +4683,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
     via: (value) => value === undefined || Array.isArray(value),
   },
   released: { hold: count, unconfirmed: (value) => value === undefined || value === true },
+  abandoned: { id: count, operation: (value) => value === undefined || count(value), why: text },
 })
 
 const ENVELOPE_RULES = new Map(Object.entries(SAYS).map(([kind, fields]) => [kind, Object.entries(fields)]))
@@ -4759,6 +4985,9 @@ const advance = (
         !!input.skipped,
       )
       break
+    case 'abandoned':
+      abandoned(w, input)
+      break
     case 'reported':
       reported(w, input, must(eventType))
       break
@@ -4848,6 +5077,51 @@ const sizeOf = (config: Config): number => {
   return size
 }
 
+/** The work or the generation that is owed under a number. */
+const owedIn = (cfg: Cfg, id: number): WorkEntry | HoldEntry | undefined => {
+  const hold = generationIn(cfg, id)
+  return get(cfg.work, id) ?? (hold?.status === 'vacant' ? undefined : hold)
+}
+
+/** What it waits for is found from the runs it stopped, or from its owner's, and nothing else is looked at. */
+const awaited = (config: Config, request: number | Covers): readonly number[] => {
+  const { tokens, stopping, under, owners, running, departing, departed } = open(config)
+  const met = new Set<number>()
+  const debts: number[] = []
+  const todo: number[] = []
+  // A state is reached by its own run and by that of the state that started it, and is looked under once
+  const reach = (_: true, id: number | string): void => {
+    if (met.has(id as number)) return
+    met.add(id as number)
+    todo.push(id as number)
+  }
+  /** By its own run alone, and only where something is owed under it. */
+  const reachRun = ({ run, starter }: Running): void => {
+    if (starter === undefined && get(under, run) !== undefined) reach(true, run)
+  }
+  if (typeof request === 'number') {
+    each(get(tokens, request) ?? empty<true>(), (_, at) => {
+      const { owner, runs } = must(get(stopping, at))
+      each(owner === undefined ? runs : must(get(owners, owner)).owed, reach)
+    })
+  } else if ('owner' in request) each(get(owners, request.owner)?.owed ?? empty<true>(), reach)
+  else if (request.ref === undefined) {
+    each(running, reachRun)
+    each(departing, (_, run) => reach(true, run))
+  } else {
+    // As `stop` has it: one that runs there is all that a stop of its address is for, and its starter's alone to stop
+    const named = get(running, request.ref)
+    if (named !== undefined) reachRun(named)
+    else each(get(departed, request.ref) ?? empty<true>(), reach)
+  }
+  for (let id = todo.pop(); id !== undefined; id = todo.pop()) {
+    const beneath = get(under, id)
+    if (beneath === undefined) debts.push(id)
+    else each(beneath, reach)
+  }
+  return debts.sort((a, b) => a - b)
+}
+
 /** The kernel. */
 /** The state an input is for. What comes back from outside is looked up by its number, as the step would. */
 const stateOf: Kernel['stateOf'] = (config, given) => {
@@ -4884,6 +5158,8 @@ const stateOf: Kernel['stateOf'] = (config, given) => {
       const hold = generationIn(cfg, input.hold)
       return hold?.status === 'vacant' ? undefined : hold?.ref
     }
+    case 'abandoned':
+      return owedIn(cfg, input.id)?.ref
     default:
       return undefined
   }
@@ -4896,6 +5172,17 @@ export const core: Kernel = {
   read: (config, ref) => get(open(config).running, ref)?.value,
   run: (config, ref) => get(open(config).running, ref)?.run,
   stateOf,
+  owed: (config, id) => {
+    const debt = owedIn(open(config), id)
+    if (debt === undefined) return undefined
+    const { ref, where, owner } = debt
+    return Object.freeze(
+      'hold' in debt
+        ? { ref, where, owner, what: holdOf(debt), ending: ending(debt), queued: queued(debt) }
+        : { ref, where, owner, what: workOf(debt), ending: ending(debt), queued: false },
+    )
+  },
+  awaited,
   binding: (borrows, name): HoldBinding | undefined => {
     const { names, bound } = borrows as unknown as Lent
     return name in names ? get(bound, name) : undefined

@@ -28,6 +28,7 @@ import {
   type Written,
 } from '../door/index.ts'
 import type { Delivery } from '../host/delivery.ts'
+import { limitOf } from '../host/teardown.ts'
 import {
   CommitFailed,
   host,
@@ -35,11 +36,23 @@ import {
   type Clock,
   type Ports,
   type StepEnded,
+  type StopOptions,
   type Store,
+  type TeardownOptions,
   type Tie,
 } from '../host/index.ts'
 
-export { CommitFailed, type Calls, type Clock, type Shown, type StepEnded, type Store, type Tie }
+export {
+  CommitFailed,
+  type Calls,
+  type Clock,
+  type Shown,
+  type StepEnded,
+  type StopOptions,
+  type Store,
+  type TeardownOptions,
+  type Tie,
+}
 
 // ---- A handle ----
 
@@ -181,7 +194,7 @@ export interface Defect {
   readonly error?: unknown
 }
 
-export interface Options extends Pick<Ports, 'sync'> {
+export interface Options extends Pick<Ports, 'sync' | 'teardown'> {
   /** Removed. Use `volatile` for the nested transaction wrapper or supply a `store`. */
   readonly transact?: never
   /** What this system is called where its steps tie to another's. */
@@ -283,15 +296,22 @@ export interface System<N extends Net = never> {
     ): Handle<S, E, A>
   }
   /**
-   * Stops one state an input started, or all of them. It settles, with what was given up, once all is given back. A
+   * Stops one state an input started, or all of them. It settles, with what was given up, once all is given back, what
+   * an earlier stop left under way included: all of it, or what ran at that address where nothing runs there now. A
    * state another started is not taken: it is its starter's to stop.
+   *
+   * What has not ended `teardown.timeoutMs` after this was asked for, or `withinMs` where that is sooner, is given up
+   * on: a defect says so, it is listed in what this gives, and nobody knows that it ended. Whether something exclusive
+   * can be used again is for its adapter to say, and not for this list. `stop(undefined, { withinMs })` is a limit on
+   * stopping them all. It can settle in the turn in which a cleanup that returned nothing to wait for was called.
    */
   readonly stop: (
     this: NetArgsDeclared<N>,
     of?: Handle<Shape, never> & { readonly [OWNED]?: never },
+    options?: StopOptions,
   ) => Promise<readonly string[]>
-  /** Stops every state of an owner, and settles once all they had is given back. */
-  readonly drain: (this: NetArgsDeclared<N>, owner: string) => Promise<readonly string[]>
+  /** Stops every state of an owner, and settles as `stop` does once all they had is given back or given up on. */
+  readonly drain: (this: NetArgsDeclared<N>, owner: string, options?: StopOptions) => Promise<readonly string[]>
   /**
    * Sends a state an event. It settles once the step the event began has left, so what is read then is what that
    * step left or later; or once it is taken where it began no step; or once the system has closed. What is sent may
@@ -336,7 +356,10 @@ export interface System<N extends Net = never> {
   peer<K extends PeerName<N>>(this: NetArgsDeclared<N>, name: K, peer: Peer<PeerEvent<N, K>>): () => void
   /** Whether nothing is under way and no step is held back. */
   readonly idle: (this: NetArgsDeclared<N>) => boolean
-  /** Settles once nothing is in flight, nothing is held back and nothing outside is still to land. */
+  /**
+   * Settles once nothing is in flight, nothing is held back and nothing outside is still to land, but for what was
+   * given up on, each of which was reported as a defect.
+   */
   readonly settled: (this: NetArgsDeclared<N>) => Promise<void>
   /** Stops the system: what is durable leaves, the rest is dropped, and everything outside is given back. */
   readonly close: (this: NetArgsDeclared<N>, why?: string) => void
@@ -683,6 +706,10 @@ export const checkTransactionOption = (options: object): void => {
   if ('transact' in options) throw new TypeError('Options.transact was removed. Use volatile or provide a store.')
 }
 
+// Made out here, of nothing but what it calls: whatever a system gave up on can report to it for ever, and is to keep
+// nothing else of the system, nor of its options
+const defectsOf = (onDefect: Options['onDefect']) => outsideHandler((told: Defect): void => onDefect?.(told))
+
 /** Makes `system` for a kernel. */
 export const runtime = (kernel: Kernel) =>
   outsideHandler(<N extends Net = never>(options: Options): System<N> => {
@@ -690,7 +717,7 @@ export const runtime = (kernel: Kernel) =>
     const peers = new Map<string, Peer>()
     /** Each port that is attached, with how many times: it is told once, and parted when each has been taken back. */
     const attached = new Map<Port, number>()
-    const defect = (told: Defect): void => options.onDefect?.(told)
+    const defect = defectsOf(options.onDefect)
     const fault = (error: unknown, what: string): void => {
       try {
         options.onFault?.(error, what)
@@ -709,6 +736,7 @@ export const runtime = (kernel: Kernel) =>
       ...(options.name === undefined ? {} : { name: options.name }),
       ...(options.limits === undefined ? {} : { limits: options.limits }),
       ...(options.sync === undefined ? {} : { sync: options.sync }),
+      ...(options.teardown === undefined ? {} : { teardown: options.teardown }),
       outside: {
         peer: (name, event, tie) => {
           // What a state tells as a peer under the name of a state of this system is told to neither
@@ -1002,7 +1030,14 @@ export const runtime = (kernel: Kernel) =>
       child: ((of: Handle<Shape, never>, name: string, key?: string) => ({
         ref: address(of.ref, name, key),
       })) as never,
-      stop: (of) => (of !== undefined && unnamed(of.ref, () => 'stopped') ? Promise.resolve([]) : h.stop(of?.ref)),
+      stop: (of, limit) => {
+        // Nothing can have run there, so nothing is waited for. A limit that is none is an error all the same
+        if (of !== undefined && unnamed(of.ref, () => 'stopped')) {
+          limitOf(limit, 0)
+          return Promise.resolve([])
+        }
+        return h.stop(of?.ref, limit)
+      },
       drain: h.drain,
       send: (to, event) => {
         const ref = to.ref

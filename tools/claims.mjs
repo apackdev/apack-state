@@ -170,7 +170,7 @@ export const CLAIMS = [
   },
   {
     id: 'step.withdraws-what-it-ends',
-    says: 'A step never begins outside what it ends itself, and so nothing runs for it. Work it launches and then drops, by leaving the state of an answer, a `run` or a call or by a cancel or a restart, is not launched; a timer it sets and then takes back, by leaving its state, setting it again, taking it back or no longer asking for the read it polls, is not set; and what a state it enters and then leaves holds is not acquired. Neither the beginning of any of these nor its end is sent, and nothing is owed for it: an asker whose answer’s work it was is answered `abandoned`, which is no defect, since nothing of the answer is left in flight, and no `done`, expiry or acquire is ever handled for it.',
+    says: 'A step never begins outside what it ends itself, and so nothing runs for it. Work it launches and then drops, by leaving the state of an answer, a `run`, a call or a read, by a cancel or a restart, by asking anew or no longer for a read, or by ending the work that asked for an answer with no `done`, is not launched; a timer it sets and then takes back, by leaving its state, setting it again, taking it back or no longer asking for the read it polls, is not set; a view it follows and then asks for anew or no longer, or whose state it leaves, is not followed; and what a state it enters and then leaves holds is not acquired. Neither the beginning of any of these nor its end is sent, and nothing is owed for it: an asker whose answer’s work it was is answered `abandoned`, which is no defect, since nothing of the answer is left in flight, and no `done`, expiry or acquire is ever handled for it. The work of an answer whose `done` waits still is no such work: where the step that launches it ends whoever asked, it is launched and told to end.',
     from: 'review of pull request 220',
     needs: { ...BEHAVIOUR, real: 5 },
   },
@@ -487,7 +487,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.ask-ends-with-it',
-    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress.',
+    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started, and so does one whose answer waits for work and is begun by a change that ends the work that asked. One answered at once is answered, though its answer ends that work. What was asked for an answer that nobody has a use for since ends with it, however long that goes on. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress.',
     from: `${RFC} §2.4`,
     needs: BEHAVIOUR,
   },
@@ -499,7 +499,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.asks-a-peer',
-    says: 'What work asks of a peer is asked of what is outside, with the step that launched the work, and of the first system this one is joined to. It ends once: with the first answer it is told, or, where none came, given up once when the work ends, is dropped or its system closes. A peer nothing asks is unavailable.',
+    says: 'What work asks of a peer is asked of what is outside, with the step that launched the work, and of the first system this one is joined to. It ends once: with the first answer it is told, or, where none came, given up once when the work ends, is dropped or its system closes. Work that is told to end while a `done` waits for it is not dropped. A peer nothing asks is unavailable.',
     from: 'apack: a window state asks a backend system',
     needs: HOSTED,
   },
@@ -545,7 +545,7 @@ export const CLAIMS = [
   // ---- Asks and answers ----
   {
     id: 'answer.ends-once',
-    says: 'Every ask ends exactly once: answered, refused, failed, abandoned because the work that made it ended, given up with nothing sent because its asker left, or unavailable because nothing takes it.',
+    says: 'Every ask ends exactly once: answered, refused, failed, abandoned because the work that made it ended or nobody has a use for that any more, given up with nothing sent because its asker left, or unavailable because nothing takes it.',
     from: `${RFC} §2.7; ${GUARANTEES}, Handle semantics`,
     needs: PROTOCOL,
   },
@@ -563,7 +563,7 @@ export const CLAIMS = [
   },
   {
     id: 'answer.done-while-active',
-    says: 'Once `prepare` has committed, `done` runs exactly once for as long as the answering state is active, whether or not the asker is still there. An asker that leaves aborts the work’s signal and loses only the answer.',
+    says: 'Once `prepare` has committed, `done` runs exactly once for as long as the answering state is active, whether or not the asker is still there. An asker that leaves aborts the work’s signal and loses the answer. With a `done` to run, the work keeps what it asked, of a state or a peer, and may ask more; with none it is dropped, and what it asked ends with it.',
     from: `${RFC} §2.1`,
     needs: PROTOCOL,
   },
@@ -611,7 +611,7 @@ export const CLAIMS = [
   },
   {
     id: 'answer.forward',
-    says: '`forward(to)` asks a state of this system, a root or a peer the same ask, by name and arguments, and answers with its outcome: its value, or its refusal, with the kind it was refused as and what that carries. Its entry in the configuration is plain data (`{ to, ask, args }`), not functions. Beside a change in `answered`, a change that leaves the answering state is refused; leaving the state while forwarded ends the ask `abandoned`. What is neither an address, a root nor a peer is refused.',
+    says: '`forward(to)` asks a state of this system, a root or a peer the same ask, by name and arguments, and answers with its outcome: its value, or its refusal, with the kind it was refused as and what that carries. Its entry in the configuration is plain data (`{ to, ask, args }`), not functions. Beside a change in `answered`, a change that leaves the answering state is refused; leaving the state while forwarded ends the ask `abandoned`. A `done` that forwards once whoever asked has gone asks nobody, as its answer goes nowhere. What is neither an address, a root nor a peer is refused.',
     from: 'core-kernel parity, item 6; held-at-the-edge RFC §6.1',
     needs: { ...BEHAVIOUR, ...TYPES },
   },
@@ -767,7 +767,7 @@ export const CLAIMS = [
   },
   {
     id: 'held.confirmed-handoff',
-    says: 'Replacement waits for published, confirmed release. Uncertain ownership blocks automatic replacement for this declaration until exit. Late or repeated settlements cannot pay a different debt. A clean failure requires different valid arguments before retry.',
+    says: 'Replacement waits for published, confirmed release. Uncertain ownership blocks automatic replacement for this declaration until exit. Uncertain covers a teardown that was given up on. Late or repeated settlements cannot pay a different debt. A clean failure requires different valid arguments before retry.',
     from: 'docs/held-finished.md, Failure and recovery',
     needs: PROTOCOL,
   },
@@ -785,13 +785,13 @@ export const CLAIMS = [
   },
   {
     id: 'held.released-in-order',
-    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. What is still being acquired is released as it lands, in no order of its own. An outstanding update delays later releases on the same exit until it settles or skips, and a borrow delays them until it ends, as it does its own. Everything the exit lets go of is told so at once. The host preserves a published exit’s release order when the gate closes, independently of other exits.',
+    says: 'Leaving a state first aborts what it was still acquiring, in the order declared, then releases what it holds, in the order each came to be held. What is still being acquired is released as it lands, in no order of its own. An outstanding update delays later releases on the same exit until it settles, skips or is given up on, and a borrow delays them until it ends or its instance is given up on, as it does its own. Everything the exit lets go of is told so at once. The host preserves a published exit’s release order when the gate closes, independently of other exits.',
     from: 'review of pull request 195',
     needs: BEHAVIOUR,
   },
   {
     id: 'held.release-is-awaited',
-    says: 'A release is awaited, and whatever waits for its state to be gone waits for it.',
+    says: 'A release is awaited, and whatever waits for its state to be gone waits for it, until it has settled or was given up on.',
     from: `${RFC} §2.6, §11.1`,
     needs: PROTOCOL,
   },
@@ -818,6 +818,18 @@ export const CLAIMS = [
     says: 'A borrow lasts from just before its callback is called until what it returned has settled, and ends before `use` settles with the same value or error. What it returned is followed as what work returns is: every link of it outside whatever handler settles the one before. A release waits for every borrow of its instance and an update for none. The callback’s signal aborts when its work is cancelled, dropped or lands, or when the instance retires, and only retirement aborts `retiring`, once, before any borrow is waited for. Landing takes back what still waits, even while progress delays its step. Once work is cancelled or has landed it borrows nothing, which wins over an exit in the same step. Work that holds a borrow never waits for another: that rejects as `HOLD_BUSY`. Borrowing takes no step and writes nothing.',
     from: 'docs/held-finished.md, Grant or wait and Two cancellation scopes',
     needs: { model: 3, ...HOSTED },
+  },
+  {
+    id: 'held.teardown-budget',
+    says: 'What a system told to end has one deadline to end by: 10,000 ms after it was told, or `teardown.timeoutMs`. That is work that was dropped, the work of an answer with no `done` once whoever asked has gone, an acquire that was aborted, an update that was superseded, a borrow whose work has ended or whose instance retires, and a release with all it waits for. A stop or a drain gives all it waits for the deadline counted from its own request, `withinMs` after it where that is sooner. Of the deadlines that apply to one thing the earliest holds, through every phase it goes through, and nothing extends it: no later request, no phase, no close. A borrower still there `teardown.borrowGraceMs` after its instance retired, 1,000 ms or less where less is left, is reported once with its count, and is still waited for. A deadline is measured on the clock’s elapsed time, not on its wall time. Waiting for the store to be durable spends it and is not cut short by it. Work not yet begun by its deadline or by a close never begins, nor do an acquire or an update once they are told to end.',
+    from: 'docs/held-finished.md, One budget and When permission to start ends',
+    needs: { conformance: 1, model: 3, ...HOSTED, ...PACKAGE, ...PACKAGE_TYPES },
+  },
+  {
+    id: 'held.abandonment-visible',
+    says: 'What has not ended by its deadline is given up on, and is never counted as ended. A defect names its owner, its state, what it is, the phase and why, once. Every stop and every drain that waited for it lists it once in `gaveUp`, apart from the answers and writes it dropped, as it does a release that failed or could not be confirmed. What of a state was in doubt before the stop it lists as it leaves that state: first what never came to be held, as declared, and then the rest in the order each came to be held. Nothing is acquired in place of a hold that was given up on for as long as its state is there. A handle is never released while a borrow or an update still uses it: the releases behind it on its exit go on in order, and it is released once when the last user returns. A handle that arrives late is released once. What fails late is reported once, apart from the first report, or told to the work that waits for it where that is waited for itself, and nothing that ends late settles anything a second time. `settled()` resolves once everything has ended or was given up on, so a closed system reports the same as defects.',
+    from: 'docs/held-finished.md, Accounting after the deadline',
+    needs: { conformance: 1, model: 3, ...HOSTED },
   },
 
   // ---- Timers ----
@@ -1004,7 +1016,7 @@ export const CLAIMS = [
   // ---- Drain and stop ----
   {
     id: 'drain.waits-for-everything',
-    says: 'A drain of an owner ends only when every piece of work and every release under that owner has settled.',
+    says: 'A drain of an owner ends only when every piece of work and every release under that owner has settled or was given up on, or the system has closed. It lists what was given up on while it waited. What was given up on before it was asked for is owed by nobody any longer: it was a defect then, and this drain does not wait for it. It lists it only where that is a hold of a state that this drain leaves, since such a hold is in doubt for as long as its state is there.',
     from: `${RFC} §5.1, §11.1`,
     needs: PROTOCOL,
   },
@@ -1074,8 +1086,8 @@ export const CLAIMS = [
   },
   {
     id: 'host.stop-settles-its-own',
-    says: 'The promise a stop gives settles when that stop has finished, with what that stop gave up. A stop can carry a number as its token, and the kernel says it again when that stop has finished, so a stop with nothing left to stop, asked for while an earlier one of the same state or of everything still waits, settles alone. A drain does the same with its own. A stop or a drain given as an input settles nobody’s promise, whatever token it gives, and leaves the time bound of a stop somebody waits for as it is. A stop of everything and a stop of one state are told apart whatever the state’s address is, the empty one included.',
-    from: 'review of master at 1a3ca389; review of pull request 298',
+    says: 'The promise a stop gives settles when that stop has finished, with what that stop gave up. A stop can carry a number as its token, and the kernel says it again when that stop has finished, so each settles as itself, with what it gave up alone. A stop asked for while cleanup of an earlier one is still under way waits for that too: a stop of everything for all that is owed as it is taken, whoever let it go, and a stop of an address where nothing runs now for what is still departing there. A stop of what does run at its address waits for that run and no earlier one. A stop with nothing owed settles at once. A drain settles as itself with its own token. A stop or a drain given as an input settles nobody’s promise, whatever token it gives, and leaves the time bound of a stop somebody waits for as it is. A stop of everything and a stop of one state are told apart whatever the state’s address is, the empty one included.',
+    from: 'review of master at 1a3ca389; review of pull request 298; docs/held-finished.md, One budget',
     needs: BEHAVIOUR,
   },
   {
@@ -1199,7 +1211,7 @@ export const CLAIMS = [
   },
   {
     id: 'door.cleanup-waited',
-    says: 'When a drain resolves, every cleanup registered while work was running or draining has settled: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work. If delivery loses its consumer, the host reports the cleanup failure once.',
+    says: 'When a drain resolves with the system still open, and lists nothing as still running or not confirmed given back, every cleanup registered while work was running or draining has settled, but for what was given up on before that drain was asked for, which was a defect then: a short hold’s returned cleanup on release, and every cleanup work registered with `defer` before settling, run sequentially last-first with each awaited before the next, whether the work ended or was dropped. While any such cleanup is pending and has not been given up on at its deadline, a drain’s promise and `settled()` stay pending and `idle` stays `false`. A `defer` called after its work has already settled runs its cleanup at once, in order, with errors reported as defects and no unhandled rejection, and does not hold `settled()` or `idle`. A cleanup that rejects is never an unhandled rejection: a short hold’s cleanup or a dropped work’s `defer` raises a defect, and a finished work’s `defer` fails the work. If delivery loses its consumer, the host reports the cleanup failure once.',
     from: 'held-at-the-edge execution plan, row 7',
     needs: { real: 5 },
   },

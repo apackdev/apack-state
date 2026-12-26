@@ -12,6 +12,7 @@ import {
   type Explored,
   type Replayed,
   type Run,
+  type TeardownOptions,
 } from '../explore/index.ts'
 
 type AuditPeer = { readonly events: { readonly type: 'LOG'; readonly line: string } }
@@ -119,4 +120,16 @@ export const callbacksAreUnbound = (): void => {
 
   // @ts-expect-error sample requires seed and runs
   void sample(() => {}, {})
+}
+
+// holds: package.explore-one-system
+export const teardownExplore = (): void => {
+  const scenario = ({ system }: Run) => {
+    void system.stop(undefined, { withinMs: 1 })
+    return () => undefined
+  }
+  void explore(scenario, { teardown: { timeoutMs: 10 } })
+  void explore(scenario, { teardown: { timeoutMs: 10, borrowGraceMs: 0 } satisfies TeardownOptions })
+  // @ts-expect-error it is given limits, and is not merely turned on
+  void explore(scenario, { teardown: true })
 }

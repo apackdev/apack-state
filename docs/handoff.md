@@ -204,8 +204,9 @@ Each is in `docs/design.md` with its reason. The ones most worth a second look:
   declare it as the same kind with the same cardinality; a call and a timer may share a name, being read apart. The
   one exception is `legacy`'s: loads beside each other may share a name as one load and as a load for each key. The
   kernel refuses a definition that does otherwise as it starts, and the door refuses the shape.
-- **A step never begins what it ends itself** (`step.withdraws-what-it-ends`): a call, a `run`, a hold, a timer or an
-  answer's work that the same step cancels, restarts or leaves is never launched, rather than launched and aborted.
+- **A step never begins what it ends itself** (`step.withdraws-what-it-ends`): a call, a read, a view, a `run`, a hold,
+  a timer or an answer's work that the same step cancels, restarts, asks anew or leaves is never begun, rather than
+  begun and told to end. An answer whose `done` waits still is launched and aborted where that step ends whoever asked.
   An exit's call launches if its state stays.
 - `pending` lists its keys in launch order. A call-as-ask relays its answer's progress, one step per batch the host
   hands on, one per frame under a frame.

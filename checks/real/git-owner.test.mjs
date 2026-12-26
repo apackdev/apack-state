@@ -168,11 +168,17 @@ const platform = ({ startFails, checkFails, checking = async () => {}, unsubscri
   }
 }
 
-const running = async (t, start, real) => {
+const running = async (t, start, real, options = {}) => {
   const store = sqliteStore()
   const defects = []
   const steps = []
-  const sys = start({ clock, store, onDefect: ({ message }) => defects.push(message), log: (step) => steps.push(step) })
+  const sys = start({
+    clock,
+    store,
+    onDefect: ({ message }) => defects.push(message),
+    log: (step) => steps.push(step),
+    ...options,
+  })
   last(t, async () => {
     // A test that failed may not have let git go on, which the system waits for
     for (const [what, directory] of real.log) if (what === 'open') release(directory)
@@ -188,6 +194,7 @@ const running = async (t, start, real) => {
     steps,
     settled: () => sys.settled(),
     stop: (name) => sys.stop(at[name]),
+    restart: () => void (at.git = sys.start('git', states.git)),
     ask: (name, what, args = {}) => sys.ask(at[name], what, args).outcome,
     read: (name) => sys.read(at[name]),
     select: (directory) => sys.send(at.git, { type: 'SELECT', directory }),
@@ -428,6 +435,48 @@ for (const [name, start] of [
           assert.deepEqual([app.read('git').data.failure, app.defects], [null, []])
         }
       }
+  })
+
+  // holds: held.abandonment-visible
+  test(`${name}: a write that outlives its deadline lets no other repository open, and has its own closed once it ends`, async (t) => {
+    for (const between of [false, true]) {
+      const [a, b] = await Promise.all([disposable(t, true), disposable(t)])
+      const real = platform()
+      const app = await running(t, start, real, { teardown: { timeoutMs: 200, borrowGraceMs: 50 } })
+      const whats = (...of) => real.log.map(([what]) => what).filter((what) => of.includes(what))
+      app.select(a.directory)
+      await app.until('A is shown', ({ files }) => 'a.ts' in files)
+      app.stage('a.ts')
+      await a.adding()
+      if (between) app.close()
+      app.select(b.directory)
+      await until('the write is given up on', () => app.defects.some((said) => said.includes('gave up on')))
+      await until('it is said why', () => app.read('git').data.failure !== null)
+      const refused = await app.ask('code', 'STAGE', { selection: app.shown().selection, paths: ['a.ts'] })
+      assert.equal(refused.failure.kind, 'failed')
+      const still = [['open'], 1, []]
+      const now = async () => [whats('open', 'unsubscribe', 'close'), real.live.size, await b.staged()]
+      assert.deepEqual(await now(), still, 'git writes to the first still, so it is open and is the only one')
+      const last = app.shown().selection
+      app.select(a.directory)
+      // What was asked of the first is wanted still where nothing closed it between them, so this does not settle yet
+      await until('and again', () => app.shown().selection !== last && app.read('git').data.failure !== null)
+      assert.deepEqual(await now(), still, 'nor does the same directory open again')
+      a.go()
+      await until('it is closed', () => real.live.size === 0)
+      await app.settled()
+      assert.deepEqual(whats('open', 'staged', 'unsubscribe', 'close'), ['open', 'staged', 'unsubscribe', 'close'])
+      app.select(b.directory)
+      await app.settled()
+      assert.deepEqual(whats('open'), ['open'], 'nobody waited to hear that it closed, so this owner opens no other')
+      // One that is started anew does
+      await app.stop('git')
+      app.restart()
+      app.select(b.directory)
+      await until('B is open', () => whats('open').length === 2)
+      await app.settled()
+      assert.equal(app.read('git').data.failure, null)
+    }
   })
 
   test(`${name}: nothing of a session is in what is read, answered or logged`, async (t) => {

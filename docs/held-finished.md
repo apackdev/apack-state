@@ -3,8 +3,9 @@
 **Design for [RFC §6.4](rfcs/held-at-the-edge-where-next.md#64-what-is-held-finished).**
 [Row 19](plans/held-at-the-edge-execution.md#19-resource-lifetimes) settles the design. Rows 20–22 build it.
 [Row 20](plans/row-20-lifecycle.md) implements changing holds, serial updates and confirmed replacement.
-[Row 21](plans/row-21-borrowing.md) implements `use` and `Shape.holds`. [Today's runtime](design.md) keeps
-handles in the host. Bounded teardown remains design for row 22.
+[Row 21](plans/row-21-borrowing.md) implements `use` and `Shape.holds`. [Row 22](plans/row-22-teardown.md) bounds
+teardown. [Today's runtime](design.md#teardown) keeps handles in the host. The defaults below are provisional until
+apack has been run with them.
 
 A file watcher needs to change what it watches without losing events. A Git operation needs to borrow
 the repository it was prepared for, even if the user switches projects while it waits. These problems

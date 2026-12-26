@@ -143,6 +143,8 @@ test('foreign calls, callbacks and exported capabilities cross the handler bound
   const files = [
     'contract/work.ts',
     'host/index.ts',
+    'host/holding.ts',
+    'host/job.ts',
     'host/resource.ts',
     'runtime/index.ts',
     'package/index.ts',
