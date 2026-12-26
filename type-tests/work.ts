@@ -2524,6 +2524,7 @@ export const handedThing = <
 
 // What is left of a `T` after a `!`, a `??` or an `if` may still be a promise, where the limit of the `T` says so
 declare const byThingInPart: (of: Partial<User>) => Promise<User>
+declare const byThingOrText: (of: {} | string) => Promise<User>
 declare const isObject: (of: unknown) => of is object
 type HeldLeft<Perhaps, Later> = { data: { perhaps: Perhaps; later: Later }; calls: { one: 'single' } }
 // holds: work.result-is-awaited
@@ -2543,6 +2544,7 @@ export const handedWhatIsLeft = <
       either: load({ args: () => data.perhaps ?? user, work: byThing, done: () => {} }),
       part: load({ args: () => part, work: byThingInPart, done: idOf }),
       checked: load({ args: () => (typeof data.perhaps === 'object' ? data.perhaps : user), work: byAny, done: idOf }),
+      orText: load({ from: ['perhaps'], args: ({ perhaps }) => perhaps, work: byThingOrText, done: idOf }),
     }),
     calls: ({ single }) => ({ one: single({ args: () => data.perhaps!, work: byThing, done: idOf }) }),
     write: (write) => write({ done: (outcome) => void outcome.ok, work: byThing, args: (own) => own.perhaps! }),

@@ -580,15 +580,16 @@ type NotCalled = Plain | (object & { readonly call?: never; readonly apply?: nev
 type NotThenable = Plain | (object & { readonly then?: NotCalled })
 /**
  * `T` without what could be awaited. Where `T` takes any value, what is left is every value but a thenable, so a
- * step declared to give `unknown` is still refused a promise. A `{}` may be anything too, and is asked for as what
- * there is that is no promise. That is asked of all of `T` at once, and first, so that a `T & null` of a helper, which
- * is never a `{}`, is a `null` here. What is beside a `{}` is taken, and no `T` is found by it.
+ * step declared to give `unknown` is still refused a promise. A `{}` may be anything but a `null`, and so may a
+ * `{} | string`: where a `{}` fits and every text and number does, what is asked for is what there is that is no
+ * promise. That is asked of all of `T` at once, and first, so that a `T & null` of a helper, which none of that fits,
+ * is a `null` here. A `null` beside it is taken, and no `T` is found by that one.
  */
 export type Settled<T> = 0 extends 1 & T
   ? NotThenable
   : unknown extends T
     ? NotThenable
-    : Same<T & {}, {}> extends true
+    : [{} | Exclude<Plain, null | void>] extends [T & {}]
       ? Unpromised | NoInfer<Extract<T, null | void>>
       : T extends Plain
         ? T
