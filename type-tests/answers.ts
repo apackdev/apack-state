@@ -62,6 +62,22 @@ export const atOnce = [
   }),
 ]
 
+// An ask that answers a `{}` takes anything that is there, whatever fields it may have, and no promise
+declare const built: { id: string; constructor?: string }
+declare const later: Promise<number>
+// holds: answer.typed
+export const anythingThere = [
+  state<{ data: { count: number } }, never, { READ: { args: {}; answer: {} } }>()({
+    data: { count: 0 },
+    answers: { READ: () => built },
+  }),
+  state<{ data: { count: number } }, never, { READ: { args: {}; answer: {} } }>()({
+    data: { count: 0 },
+    // @ts-expect-error a promise is no answer
+    answers: { READ: () => later },
+  }),
+]
+
 // holds: data.follows-the-path
 export const movedByAnAnswer = [
   counter({

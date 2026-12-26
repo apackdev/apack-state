@@ -1263,6 +1263,7 @@ export const inPlaceWrong = lengths({
 })
 /** What it calls may be generic in what that gives, which is then what the `done` says it takes. */
 declare const getFrom: <T>(path: string) => Promise<T>
+declare const getUser: (path: string) => Promise<User>
 declare const listFrom: <T>(path: string) => Promise<T[]>
 declare const usersOf: (outcome: Outcome<User[]>) => void
 // holds: work.result-is-awaited
@@ -1512,6 +1513,8 @@ export const handedBy = <Path extends () => string, Count extends () => number>(
       one: single({ args: path, work: getFrom, done: idOf }),
       key: each({ args: path, work: getFrom, done: idOf }),
     }),
+    write: (write) => write({ args: path, work: getUser, done: idOf }),
+    run: (run) => run({ args: path, work: getUser, done: idOf }),
   }),
   state<{ data: { n: number }; calls: { one: 'single' } }>()({
     data: { n: 0 },
@@ -1519,6 +1522,10 @@ export const handedBy = <Path extends () => string, Count extends () => number>(
     loads: (load) => ({ it: load({ args: count, work: getFrom, done: idOf }) }),
     // @ts-expect-error for a call
     calls: ({ single }) => ({ one: single({ args: count, work: getFrom, done: idOf }) }),
+    // @ts-expect-error for a write
+    write: (write) => write({ args: count, work: getUser, done: idOf }),
+    // @ts-expect-error for a run
+    run: (run) => run({ args: count, work: getUser, done: idOf }),
   }),
 ]
 
@@ -2492,6 +2499,7 @@ export const handedThing = <
 
 // What is left of a `T` after a `!`, a `??` or an `if` may still be a promise, where the limit of the `T` says so
 declare const byThingInPart: (of: Partial<User>) => Promise<User>
+declare const isObject: (of: unknown) => of is object
 type HeldLeft<Perhaps, Later> = { data: { perhaps: Perhaps; later: Later }; calls: { one: 'single' } }
 // holds: work.result-is-awaited
 export const handedWhatIsLeft = <
@@ -2509,6 +2517,7 @@ export const handedWhatIsLeft = <
       sure: load({ from: ['perhaps'], args: ({ perhaps }) => perhaps!, work: byThing, done: idOf }),
       either: load({ args: () => data.perhaps ?? user, work: byThing, done: () => {} }),
       part: load({ args: () => part, work: byThingInPart, done: idOf }),
+      checked: load({ args: () => (typeof data.perhaps === 'object' ? data.perhaps : user), work: byAny, done: idOf }),
     }),
     calls: ({ single }) => ({ one: single({ args: () => data.perhaps!, work: byThing, done: idOf }) }),
     write: (write) => write({ done: (outcome) => void outcome.ok, work: byThing, args: (own) => own.perhaps! }),
@@ -2531,6 +2540,8 @@ export const handedWhatIsLeft = <
       either: load({ args: () => data.later ?? user, work: byThing, done: () => {} }),
       // @ts-expect-error nor for one of several things
       orNone: load({ args: () => (data.later ? data.later : null), work: byThing, done: () => {} }),
+      // @ts-expect-error nor for what is an object, as a promise is
+      checked: load({ args: () => (isObject(data.later) ? data.later : user), work: byThing, done: () => {} }),
     }),
     // @ts-expect-error in a call
     calls: ({ single }) => ({ one: single({ args: () => data.later!, work: byThing, done: idOf }) }),
@@ -2546,6 +2557,84 @@ export const handedWhatIsLeft = <
         work: byThing,
         done: idOf,
       }),
+  }),
+]
+
+// After a check that it is an object a `T` may still be a `null`, which is no promise, or a promise, which is an object
+// holds: work.result-is-awaited
+export const handedWhatIsObject = <Perhaps extends User | null, Later extends User | Promise<User> | null>(
+  data: { perhaps: Perhaps; later: Later },
+  user: User,
+) => [
+  state<HeldLeft<Perhaps, Later>>()({
+    data,
+    calls: ({ single }) => ({
+      one: single({
+        args: () => (typeof data.perhaps === 'object' ? data.perhaps : user),
+        work: byOwnerOrNull,
+        done: idOrNone,
+      }),
+    }),
+    run: (run) =>
+      run({
+        args: ({ perhaps }) => (typeof perhaps === 'object' ? perhaps : user),
+        work: byOwnerOrNull,
+        done: idOrNone,
+      }),
+  }),
+  state<HeldLeft<Perhaps, Later>>()({
+    data,
+    calls: ({ single }) => ({
+      // @ts-expect-error what is promised is not there yet
+      one: single({ args: () => (isObject(data.later) ? data.later : user), work: byThing, done: idOf }),
+    }),
+    run: (run) =>
+      run({
+        // @ts-expect-error for a run
+        args: ({ later }) => (typeof later === 'object' && later ? later : user),
+        work: byThing,
+        done: idOf,
+      }),
+  }),
+]
+
+// A helper's own text or list may be made of a `T`, or be anything that is an object
+declare const byUpper: (of: string) => Promise<User>
+declare const byList: (of: readonly unknown[]) => Promise<User>
+declare const byObjectIfAny: (of: object | null) => Promise<User>
+declare const promisedList: User[] & Promise<User[]>
+type HeldMade<Name extends string, Rest extends unknown[], Wide> = {
+  data: { name: Uppercase<Name>; list: [User, ...Rest]; wide: Wide }
+  calls: { one: 'single' }
+}
+// holds: work.result-is-awaited
+export const handedMade = <Name extends string, Rest extends unknown[], Wide extends object | null>(data: {
+  name: Uppercase<Name>
+  list: [User, ...Rest]
+  wide: Wide
+}) => [
+  state<HeldMade<Name, Rest, Wide>>()({
+    data,
+    loads: (load) => ({
+      name: load({ from: ['name'], args: ({ name }) => name, work: byUpper, done: idOf }),
+      nameOrNone: load({ args: () => (data.wide ? data.name : null), work: byUpper, done: idOf }),
+      list: load({ args: () => data.list, work: byList, done: idOf }),
+      wide: load({ args: () => data.wide, work: byObjectIfAny, done: idOf }),
+    }),
+    calls: ({ single }) => ({ one: single({ args: ({ list }) => list, work: byList, done: idOf }) }),
+    write: (write) => write({ args: () => (data.wide ? data.name : undefined), work: byKeyIfAny, done: idOf }),
+    run: (run) => run({ args: ({ list }) => list, work: byList, done: idOf }),
+  }),
+  state<HeldMade<Name, Rest, Wide>>()({
+    data,
+    loads: (load) => ({
+      // @ts-expect-error a list is no text
+      list: load({ args: () => data.list, work: byUpper, done: idOf }),
+      // @ts-expect-error a list that is a promise too is one
+      promised: load({ args: () => promisedList, work: byList, done: idOf }),
+    }),
+    // @ts-expect-error nor is a text a list
+    calls: ({ single }) => ({ one: single({ args: () => data.name, work: byList, done: idOf }) }),
   }),
 ]
 

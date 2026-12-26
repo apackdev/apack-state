@@ -580,8 +580,9 @@ type NotCalled = Plain | (object & { readonly call?: never; readonly apply?: nev
 type NotThenable = Plain | (object & { readonly then?: NotCalled })
 /**
  * `T` without what could be awaited. Where `T` takes any value, what is left is every value but a thenable, so a
- * step declared to give `unknown` is still refused a promise. A `{}` with no `then` would be a type that asks for no
- * field, and the compiler says of a `T` with a limit that it has nothing in common with one.
+ * step declared to give `unknown` is still refused a promise. A `{}` with no `then` asks for no field that has to be
+ * there, and the compiler says of a `T` with a limit that it has nothing in common with such a type. It does not say
+ * that of one with a table of no fields beside it.
  */
 export type Settled<T> = 0 extends 1 & T
   ? NotThenable
@@ -590,7 +591,7 @@ export type Settled<T> = 0 extends 1 & T
     : T extends Plain
       ? T
       : Same<T, {}> extends true
-        ? Unpromised
+        ? Record<never, unknown> & { readonly then?: NotCalled }
         : T & { readonly then?: NotCalled }
 /**
  * The same for what an `args` makes, which may be of a `T` of a helper. That is asked for as it is, since a field of
@@ -598,20 +599,25 @@ export type Settled<T> = 0 extends 1 & T
  * is asked by `NoPromise`. The rest is so that an `'a'` stays one. The compiler makes it any text, unless what is asked
  * for may be a text by its limit, and a `T` by itself has no limit. An `any` is not asked for as it is, for any promise
  * would pass.
+ *
+ * An `Uppercase<T>` and a `[User, ...T]` are no promise, and the compiler never settles what `Settled` asks of them. So
+ * what is plain is asked for as it is, and a list with the `length` that it has.
  */
 type SettledWhole<T> =
   Unsure<T> extends never
-    ? Settled<T>
+    ? [T] extends [Plain]
+      ? T
+      : [T] extends [{ readonly length: unknown }]
+        ? T & { readonly then?: NotCalled; readonly length: unknown }
+        : Settled<T>
     : 0 extends 1 & T
       ? NotThenable
       : T & (unknown extends T ? NotThenable : Anything)
 /**
- * That an `args` makes no promise, where what it makes has a `T` of a helper. It is asked of what is made, without the
- * `null` that this may be. Asked for one of several things, as for a `null` or what is no promise, the compiler looks
- * at the limit of a `T` alone, and lets a promise pass that is a `T` as well. A `T` that can only be nothing is asked
- * for that. Where the compiler does not know the `args` yet, as after a `done`, or one with a parameter, it is asked of
- * the `In` that it has by then. That may be a `T` with no limit, beside what the `args` makes. With a `{}` for its
- * limit it passes.
+ * That an `args` makes no promise, where what it makes has a `T` of a helper. It is asked of each thing that is made,
+ * by what the limit of the `T` says that it may be. Where the compiler does not know the `args` yet, as after a `done`,
+ * or one with a parameter, it is asked of the `In` that it has by then. That may be a `T` with no limit, beside what
+ * the `args` makes. With a `{}` for its limit it passes.
  */
 type NoPromise<In, A> =
   Unsure<In> extends never
@@ -619,19 +625,27 @@ type NoPromise<In, A> =
     : Unpromising<Makes<[A] extends [(...given: never) => unknown] ? A : () => In & {}>>
 /** What an `args` makes, as a list of one: what `MadeBy` is, with nothing left out of it. */
 type Makes<A> = A extends (...given: never) => infer Made ? [Made] : never
-type Unpromising<Made> = true extends
-  | Fitting<Made extends [infer One] ? [Beheld<One>] : never, [Unpromised]>
-  | Fitting<Made, [null | void]>
-  ? unknown
-  : never
+type Unpromising<Made> =
+  Fitting<Made extends [infer One] ? [Beheld<One>] : never, [Unpromised]> extends true ? unknown : never
 /**
- * Each thing that is made and is no `null`, as it is to be asked whether it is a promise. What is left of a `T` after
- * an `own!`, an `own ?? user` or an `if (own)` is a `T & {}`, and by its `{}` that passes for anything. So it is asked
- * as the `T`, whose limit says what it may be. The compiler finds that `T` at once in a field, and in a `T & {}` by
- * itself only once it knows the `T`.
+ * Each thing that is made, as it is to be asked whether it is a promise. A `null` is none, and is told so and not left
+ * out: the compiler does not go by the limit of a `T & null` where that comes to nothing. A `{}` and an `object` may be
+ * anything, and are let pass.
+ *
+ * What is left of a `T` after an `own!`, an `own ?? user` or an `if (own)` is a `T & {}`, and after a check that it is
+ * an `object` a `T & object`. By that second half it passes for anything. So it is asked as the `T`, whose limit says
+ * what it may be. The compiler finds that `T` at once in a field, and by itself only once it knows the `T`.
  */
-type Beheld<One> = One extends null | void ? never : Same<One, {}> extends true ? Unpromised : Whole<One>
-type Whole<One> = { made: One } extends { made: (infer T) & {} } ? T : never
+type Beheld<One> = One extends null | void
+  ? Unpromised
+  : true extends Same<One, {}> | Same<One, object>
+    ? Unpromised
+    : Whole<One>
+type Whole<One> = { made: One } extends { made: (infer Some) & {} }
+  ? { made: Some } extends { made: (infer T) & object }
+    ? T
+    : Some
+  : never
 /**
  * What there is that is no promise. It asks for a `constructor`, which any such thing has: of a type that asks for no
  * field the compiler says that a `T` with a limit that asks for none has nothing in common with it. A text has it too
@@ -1202,10 +1216,14 @@ type WorkAsFound<W> = [W] extends [never] ? W : unknown
  * signature that takes none. That one names no `In`, and the `args` would be held to what the others take.
  *
  * It is one or the other, and not an `In` or an `undefined`: work that takes nothing beside a text would be let have
- * the `undefined` of an `args` that makes either, which none of its signatures takes.
+ * the `undefined` of an `args` that makes either, which none of its signatures takes. Where it is nothing an `In` would
+ * do as well, and is there for an `args` that is a `Path extends () => string` of a helper. The compiler does not
+ * settle what that makes, and takes it only for what both of the two take.
  */
 type InOrNothing<In, W, A> =
-  Fitting<MadeBy<A>, [undefined | void]> extends Idle<W> ? undefined | void : SettledWhole<In>
+  Fitting<MadeBy<A>, [undefined | void]> extends Idle<W>
+    ? undefined | void | NoInfer<SettledWhole<In>>
+    : SettledWhole<In>
 /** `true` where each that this work may be has a signature that takes nothing. */
 type Idle<W> = [W extends unknown ? ([] extends Signatures<W>[number][0] ? never : W) : never] extends [never]
   ? true
