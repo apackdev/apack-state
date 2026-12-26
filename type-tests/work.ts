@@ -2460,6 +2460,36 @@ export const handedFieldAsIs = <
   }),
 ]
 
+// For work that takes anything but nothing, in a load, which hands on no `null` that a field may be
+declare const byThing: (of: {}) => Promise<User>
+declare const byThingIfAny: (of?: {}, scope?: { signal: unknown }) => Promise<User>
+// holds: work.result-is-awaited
+export const handedThing = <
+  Perhaps extends User | null,
+  Text extends string | undefined,
+  Later extends Promise<User> | null,
+>(data: {
+  perhaps: Perhaps
+  text: Text
+  later: Later
+}) => [
+  state<{ data: { perhaps: Perhaps; text: Text; later: Later } }>()({
+    data,
+    loads: (load) => ({
+      perhaps: load({ from: ['perhaps'], args: ({ perhaps }) => perhaps, work: byThing, done: idOf }),
+      made: load({ args: () => data.perhaps, work: byThing, done: () => {} }),
+      text: load({ from: ['text'], args: ({ text }) => text, work: byThing, done: idOf }),
+      ifAny: load({ from: ['perhaps'], args: ({ perhaps }) => perhaps, work: byThingIfAny, done: idOf }),
+      // @ts-expect-error what is promised is not there yet
+      later: load({ from: ['later'], args: ({ later }) => later, work: byThing, done: idOf }),
+      // @ts-expect-error nor for work that may be handed nothing
+      laterIfAny: load({ from: ['later'], args: ({ later }) => later, work: byThingIfAny, done: idOf }),
+    }),
+    // @ts-expect-error a run hands on the `null`
+    run: (run) => run({ args: ({ perhaps }) => perhaps, work: byThing, done: idOf }),
+  }),
+]
+
 // What is a promise as well as a `T` is a promise, and so is what a `T` may be by its limit
 declare const byObject: (of: object) => Promise<User>
 // holds: work.result-is-awaited

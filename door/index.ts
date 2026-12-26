@@ -598,10 +598,15 @@ export type Settled<T> = 0 extends 1 & T
  */
 type SettledWhole<T> =
   Unsure<T> extends never
-    ? Settled<T>
+    ? SettledKnown<T>
     : 0 extends 1 & T
       ? NotThenable
       : T & (unknown extends T ? NotThenable : Anything)
+/**
+ * What is known is asked for with no `then`. For work that takes a `{}` that would ask for no field at all, and the
+ * compiler says that a `T` with a limit has nothing in common with it, as one that may be a `null` in a load.
+ */
+type SettledKnown<T> = T extends unknown ? (Same<T, {}> extends true ? Unpromised : Settled<T>) : never
 /**
  * That an `args` makes no promise, where what it makes has a `T` of a helper. It is asked of what is made, without the
  * `null` that this may be. Asked for one of several things, as for a `null` or what is no promise, the compiler looks
