@@ -43,5 +43,13 @@ type Inside<T> = T extends unknown
       : { readonly [K in keyof T]: Inside<T[K]> }
   : never
 
+/**
+ * What a field was declared to hold, of what is read from it, and anything else as it is. In a helper with a `T` what
+ * is read stays open, and the compiler goes by all that it may come to, of which a `{}` is one for a `T & {}`. What it
+ * was declared as says more. The `{}` and the `null` are for what no field was read for, so that this has an answer
+ * there too.
+ */
+export type Declared<R> = { read: R } extends { read: Held<infer Field> | {} | null } ? Field : R
+
 /** What a field may be given: its own type, or that read from somewhere it cannot be written. */
 export type Givable<D> = { readonly [K in keyof D]: D[K] | Read<D[K]> }

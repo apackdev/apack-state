@@ -1528,6 +1528,31 @@ export const handedBy = <Path extends () => string, Count extends () => number>(
     run: (run) => run({ args: count, work: getUser, done: idOf }),
   }),
 ]
+// holds: work.result-is-awaited
+export const handedAnyBy = <Thing extends () => {}, Untold extends () => any, Later extends () => Promise<User>>(
+  thing: Thing,
+  untold: Untold,
+  later: Later,
+) => [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({ it: load({ args: thing, work: byThing, done: idOf }) }),
+    write: (write) => write({ args: thing, work: byThing, done: idOf }),
+    run: (run) => run({ done: idOf, work: byThing, args: thing }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({ it: load({ args: untold, work: byAnyKind, done: idOf }) }),
+    run: (run) => run({ args: untold, work: byAnyKind, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error what is promised is not there yet
+    loads: (load) => ({ it: load({ args: later, work: byThing, done: idOf }) }),
+    // @ts-expect-error for a run
+    run: (run) => run({ args: later, work: byThing, done: idOf }),
+  }),
+]
 
 // Or in what is in that
 declare const getNamed: <T>(from: { name: string }) => Promise<T>
@@ -2568,6 +2593,9 @@ export const handedWhatIsObject = <Perhaps extends User | null, Later extends Us
 ) => [
   state<HeldLeft<Perhaps, Later>>()({
     data,
+    loads: (load) => ({
+      it: load({ args: () => (typeof data.perhaps === 'object' ? data.perhaps : user), work: byThing, done: idOf }),
+    }),
     calls: ({ single }) => ({
       one: single({
         args: () => (typeof data.perhaps === 'object' ? data.perhaps : user),
@@ -2596,7 +2624,70 @@ export const handedWhatIsObject = <Perhaps extends User | null, Later extends Us
         done: idOf,
       }),
   }),
+  state<{ data: { later: Later } }>()({
+    data,
+    loads: (load) => ({
+      // @ts-expect-error for a load, which by a `null` asks for nothing
+      it: load({ args: () => (typeof data.later === 'object' ? data.later : user), work: byThing, done: idOf }),
+    }),
+  }),
 ]
+
+// A field may be declared as what is left of a `T`, and so may one further in
+type HeldAsLeft<Of> = {
+  data: { own: NonNullable<Of>; at: { own: NonNullable<Of> }; object: Of & object }
+  calls: { one: 'single' }
+}
+declare const byAnyKind: <Of>(of: Of) => Promise<User>
+// holds: work.result-is-awaited
+export const handedDeclaredLeft = <Perhaps extends User | null, Later extends User | Promise<User> | null>(
+  data: HeldAsLeft<Perhaps>['data'],
+  later: HeldAsLeft<Later>['data'],
+) => [
+  state<HeldAsLeft<Perhaps>>()({
+    data,
+    loads: (load) => ({
+      own: load({ from: ['own'], args: ({ own }) => own, work: byThing, done: idOf }),
+      further: load({ from: ['at'], args: ({ at }) => at.own, work: byAnyKind, done: idOf }),
+    }),
+    calls: ({ single }) => ({ one: single({ args: ({ object }) => object, work: byThing, done: idOf }) }),
+    write: (write) => write({ args: ({ own }) => own, work: byAnyKind, done: idOf }),
+    run: (run) => run({ args: ({ own }) => own, work: byThing, done: idOf }),
+  }),
+  state<HeldAsLeft<Later>>()({
+    data: later,
+    loads: (load) => ({
+      // @ts-expect-error what is promised is not there yet
+      own: load({ from: ['own'], args: ({ own }) => own, work: byThing, done: idOf }),
+      // @ts-expect-error nor further in
+      further: load({ from: ['at'], args: ({ at }) => at.own, work: byAnyKind, done: idOf }),
+    }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ args: ({ object }) => object, work: byThing, done: idOf }) }),
+    // @ts-expect-error for a write
+    write: (write) => write({ args: ({ own }) => own, work: byAnyKind, done: idOf }),
+    // @ts-expect-error for a run
+    run: (run) => run({ args: ({ own }) => own, work: byThing, done: idOf }),
+  }),
+]
+
+// What every object has may be declared as something else, and as what may be missing
+interface Built {
+  id: string
+  constructor?: string
+}
+// holds: work.result-is-awaited
+export const handedBuilt = <Own extends Built, Perhaps extends Built | null>(
+  own: Own,
+  perhaps: Perhaps,
+  byOwnOrCount: (of: Own | number) => Promise<User>,
+) =>
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({ it: load({ args: () => own, work: byOwnOrCount, done: idOf }) }),
+    write: (write) => write({ args: () => perhaps!, work: byThing, done: idOf }),
+    run: (run) => run({ args: ({ n }) => n, work: byOwnOrCount, done: idOf }),
+  })
 
 // A helper's own text or list may be made of a `T`, or be anything that is an object
 declare const byUpper: (of: string) => Promise<User>

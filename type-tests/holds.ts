@@ -288,3 +288,44 @@ export const heldInHelper = <Own extends { id: string }>(
       }),
     }),
   })
+
+// After a check that it is an object a `T` may still be a `null`. A field may be declared as what is left of a `T`
+interface User {
+  id: string
+}
+declare const byAny: (of: unknown) => Promise<Watcher>
+declare const byUserIfAny: (of: User | null) => Promise<Watcher>
+export const heldOfAHelper = <Perhaps extends User | null, Later extends User | Promise<User> | null>(
+  perhaps: Perhaps,
+  later: NonNullable<Later>,
+  user: User,
+) => [
+  state<{ data: { perhaps: Perhaps; own: NonNullable<Perhaps> } }>()({
+    data: { perhaps, own: perhaps! },
+    holds: (hold) => ({
+      checked: hold({
+        args: ({ perhaps }) => (typeof perhaps === 'object' ? perhaps : user),
+        acquire: byAny,
+        release() {},
+      }),
+      orNone: hold({
+        from: ['perhaps'],
+        args: ({ perhaps }) => (typeof perhaps === 'object' ? perhaps : user),
+        acquire: byUserIfAny,
+        release() {},
+      }),
+      own: hold({ from: ['own'], args: ({ own }) => own, acquire: byThing, update() {}, release() {} }),
+    }),
+  }),
+  state<{ data: { own: NonNullable<Later>; at: { own: NonNullable<Later> } } }>()({
+    data: { own: later, at: { own: later } },
+    holds: (hold) => ({
+      // @ts-expect-error what is promised is not there yet
+      own: hold({ args: ({ own }) => own, acquire: byThing, release() {} }),
+      // @ts-expect-error nor where it may be updated
+      updated: hold({ from: ['own'], args: ({ own }) => own, acquire: byAnything, update() {}, release() {} }),
+      // @ts-expect-error nor further in
+      further: hold({ from: ['at'], args: ({ at }) => at.own, acquire: byAny, release() {} }),
+    }),
+  }),
+]

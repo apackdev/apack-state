@@ -43,7 +43,7 @@ import {
   type Unwritten,
 } from './from.ts'
 import type { PlainDeclared } from './plain.ts'
-import type { Givable, Read } from './read.ts'
+import type { Declared, Givable, Read } from './read.ts'
 import type { Refused, Unshadowed } from './shadow.ts'
 
 export type { Read } from './read.ts'
@@ -580,18 +580,18 @@ type NotCalled = Plain | (object & { readonly call?: never; readonly apply?: nev
 type NotThenable = Plain | (object & { readonly then?: NotCalled })
 /**
  * `T` without what could be awaited. Where `T` takes any value, what is left is every value but a thenable, so a
- * step declared to give `unknown` is still refused a promise. A `{}` with no `then` asks for no field that has to be
- * there, and the compiler says of a `T` with a limit that it has nothing in common with such a type. It does not say
- * that of one with a table of no fields beside it.
+ * step declared to give `unknown` is still refused a promise. A `{}` may be anything too, and is asked for as what
+ * there is that is no promise. That is asked of all of `T` at once, and first, so that a `T & null` of a helper, which
+ * is never a `{}`, is a `null` here. What is beside a `{}` is taken, and no `T` is found by it.
  */
 export type Settled<T> = 0 extends 1 & T
   ? NotThenable
   : unknown extends T
     ? NotThenable
-    : T extends Plain
-      ? T
-      : Same<T, {}> extends true
-        ? Record<never, unknown> & { readonly then?: NotCalled }
+    : Same<T & {}, {}> extends true
+      ? Unpromised | NoInfer<Extract<T, null | void>>
+      : T extends Plain
+        ? T
         : T & { readonly then?: NotCalled }
 /**
  * The same for what an `args` makes, which may be of a `T` of a helper. That is asked for as it is, since a field of
@@ -601,7 +601,7 @@ export type Settled<T> = 0 extends 1 & T
  * would pass.
  *
  * An `Uppercase<T>` and a `[User, ...T]` are no promise, and the compiler never settles what `Settled` asks of them. So
- * what is plain is asked for as it is, and a list with the `length` that it has.
+ * what is plain is asked for as it is, and what has a `length`, as a list does, with that `length`.
  */
 type SettledWhole<T> =
   Unsure<T> extends never
@@ -618,13 +618,25 @@ type SettledWhole<T> =
  * by what the limit of the `T` says that it may be. Where the compiler does not know the `args` yet, as after a `done`,
  * or one with a parameter, it is asked of the `In` that it has by then. That may be a `T` with no limit, beside what
  * the `args` makes. With a `{}` for its limit it passes.
+ *
+ * Where the `In` is known, what the `args` gives is held to it, which is enough but where anything fits it.
  */
-type NoPromise<In, A> =
-  Unsure<In> extends never
-    ? unknown
+type NoPromise<In, A> = 0 extends 1 & In
+  ? unknown
+  : Unsure<In> extends never
+    ? Unpromising<MakesAny<In, A>>
     : Unpromising<Makes<[A] extends [(...given: never) => unknown] ? A : () => In & {}>>
 /** What an `args` makes, as a list of one: what `MadeBy` is, with nothing left out of it. */
 type Makes<A> = A extends (...given: never) => infer Made ? [Made] : never
+/**
+ * The same where a `{}` fits the `In`, as it does an `unknown` or an `object`, and a `null` where none does, which is
+ * no promise. An `args` that is a `Path` of a helper makes an `unknown` here, and is let pass: what it is limited to is
+ * held to the `In`. The two are asked at once, since the compiler answers what hangs on no `In` before there is an
+ * `args`. What is plain is left out first, as it does not say of an `Uppercase<T>` that no `{}` fits it.
+ */
+type MakesAny<In, A> = { made: Makes<A>; any: {} } extends { made: [infer Made] | {}; any: Exclude<In, Plain> }
+  ? [Made]
+  : [null]
 type Unpromising<Made> =
   Fitting<Made extends [infer One] ? [Beheld<One>] : never, [Unpromised]> extends true ? unknown : never
 /**
@@ -633,25 +645,26 @@ type Unpromising<Made> =
  * anything, and are let pass.
  *
  * What is left of a `T` after an `own!`, an `own ?? user` or an `if (own)` is a `T & {}`, and after a check that it is
- * an `object` a `T & object`. By that second half it passes for anything. So it is asked as the `T`, whose limit says
- * what it may be. The compiler finds that `T` at once in a field, and by itself only once it knows the `T`.
+ * an `object` a `T & object`. By that second half it passes for an `Unpromised`, whatever the `T` may be. So it is
+ * asked as the `T`, whose limit says what that is, and so is a field that was declared as one. The compiler finds that
+ * `T` at once in a field, and by itself only once it knows the `T`.
  */
 type Beheld<One> = One extends null | void
   ? Unpromised
   : true extends Same<One, {}> | Same<One, object>
     ? Unpromised
-    : Whole<One>
+    : Whole<Declared<One>>
 type Whole<One> = { made: One } extends { made: (infer Some) & {} }
   ? { made: Some } extends { made: (infer T) & object }
     ? T
     : Some
   : never
 /**
- * What there is that is no promise. It asks for a `constructor`, which any such thing has: of a type that asks for no
- * field the compiler says that a `T` with a limit that asks for none has nothing in common with it. A text has it too
- * and does not list it, so it is there in a `Partial` of one.
+ * What there is that is no promise. It asks for a field, since of a type that asks for none the compiler says that a
+ * `T` with a limit that asks for none has nothing in common with it. Everything there is has an `isPrototypeOf`, and
+ * unlike a `constructor` nobody declares one of their own that may be missing.
  */
-type Unpromised = { readonly then?: NotCalled; readonly constructor: unknown }
+type Unpromised = { readonly then?: NotCalled; readonly isPrototypeOf: unknown }
 /**
  * `never` for what is known, and `true` for an `any`. For a `T` of a helper it stays open, and where the compiler does
  * not know which of two things to ask for it asks for both. Of two that hang on whether this is a `never` it asks for
@@ -1218,7 +1231,8 @@ type WorkAsFound<W> = [W] extends [never] ? W : unknown
  * It is one or the other, and not an `In` or an `undefined`: work that takes nothing beside a text would be let have
  * the `undefined` of an `args` that makes either, which none of its signatures takes. Where it is nothing an `In` would
  * do as well, and is there for an `args` that is a `Path extends () => string` of a helper. The compiler does not
- * settle what that makes, and takes it only for what both of the two take.
+ * settle what that makes, and takes it only for what both of the two take. No `In` is found by that one: beside work
+ * that takes a text or nothing it would be what the `args` makes and not what the work takes.
  */
 type InOrNothing<In, W, A> =
   Fitting<MadeBy<A>, [undefined | void]> extends Idle<W>
@@ -1848,8 +1862,13 @@ interface Phases<
   readonly work: Giving<Handed<In>, OrSaid<Gives, W, Says>, ProgressOf<Q>, NetOf<R>, Lent<R, H>> &
     // Asked of what the `prepare` is written to make, as an `In` is what the ask was asked with where the compiler
     // finds none. A `done` that comes first settles what it is told by, `Made`, before the `prepare` is read. So this
-    // has a type of its own, and is not asked until that is found
-    (Hands extends [infer Input] ? Reached<W, Input, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>> : unknown)
+    // has a type of its own, and is not asked until that is found. Nor is it of work with one signature, of which
+    // `Reached` asks nothing: with a `prepare` that is a `Path` of a helper what it makes is never found
+    (true extends Several<W>
+      ? Hands extends [infer Input]
+        ? Reached<W, Input, WorkGiven<ProgressOf<Q>, NetOf<R>, Lent<R, H>>>
+        : unknown
+      : unknown)
   /** A step of its own, run while the answering state is active. */
   readonly done: (
     this: void,
@@ -2075,11 +2094,12 @@ type SelectedHold<
   In,
   Held,
   From extends HoldFields<R, H>,
+  A,
 > = {
   /** Select again on changes to these fields. An empty list selects once on entry. */
   readonly from?: From
   /** A part of a step: what it makes of the data is what acquiring is given. */
-  readonly args: HoldSelector<HoldGiven<DataAt<R, H>, From>, In>
+  readonly args: AsFound<A> & HoldSelector<HoldGiven<DataAt<R, H>, From>, In> & NoPromise<In, A>
   /** Reconfigure in place. Without this, changed arguments replace the resource. */
   readonly update?: (this: void, held: Awaited<Held>, input: NoInfer<In>, scope: HoldScope<E, I>) => unknown
 } & ([From] extends [readonly [string, ...string[]] | readonly [...string[], string]]
@@ -2105,16 +2125,16 @@ type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = 
   (hold: ShortHold<R, H, E, I>): Built<'hold'>
   // Keep an earlier acquire annotation as a source of inference and allow an
   // undefined selection when acquire comes first.
-  <In = undefined, Held = unknown, const From extends HoldFields<R, H> = undefined>(
-    hold: HoldOptions<R, H, E, I, In, Held> & SelectedHold<R, H, E, I, In, Held, From>,
+  <In = undefined, Held = unknown, const From extends HoldFields<R, H> = undefined, A = unknown>(
+    hold: HoldOptions<R, H, E, I, In, Held> & SelectedHold<R, H, E, I, In, Held, From, A>,
   ): Lending<Awaited<Held>>
   // TypeScript can check a named update before an inline selector. Try again
   // with args as the sole source of In. The temporary never fits any parameter
   // until inference finishes. Check the callback as a whole so all its overloads
   // participate, and a wide acquire parameter cannot widen the selected value.
-  <In = never, Held = unknown, const From extends HoldFields<R, H> = undefined>(
+  <In = never, Held = unknown, const From extends HoldFields<R, H> = undefined, A = unknown>(
     hold: HoldOptions<R, H, E, I, NoInfer<In>, Held> &
-      SelectedHold<R, H, E, I, In, Held, From> & { readonly update: unknown },
+      SelectedHold<R, H, E, I, In, Held, From, A> & { readonly update: unknown },
   ): Lending<Awaited<Held>>
 }
 

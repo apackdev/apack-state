@@ -78,6 +78,49 @@ export const anythingThere = [
   }),
 ]
 
+// After a check that it is an object a `T` of a helper may still be a `null`. A `prepare` may be a helper's own too
+interface User {
+  id: string
+}
+declare const byUserIfAny: (of: User | null) => Promise<User>
+declare const byText: (of: string) => Promise<User>
+declare const byCount: (of: number) => Promise<User>
+type Finds = { FIND: { args: {}; answer: User | null } }
+// holds: answer.typed
+export const answeredByAHelper = <Perhaps extends User | null, Path extends () => string>(
+  perhaps: Perhaps,
+  path: Path,
+  user: User,
+) => [
+  state<{ data: { count: number } }, never, Finds>()({
+    data: { count: 0 },
+    answers: { FIND: () => answered(typeof perhaps === 'object' ? perhaps : user) },
+  }),
+  state<{ data: { count: number } }, never, Finds>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      FIND: answer({
+        prepare: () => prepared(typeof perhaps === 'object' ? perhaps : user),
+        work: byUserIfAny,
+        done: (outcome) => (outcome.ok ? outcome.value : null),
+      }),
+    }),
+  }),
+  state<{ data: { count: number } }, never, Finds>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      FIND: answer({ prepare: path, work: byText, done: (outcome) => (outcome.ok ? outcome.value : null) }),
+    }),
+  }),
+  state<{ data: { count: number } }, never, Finds>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      // @ts-expect-error a text is no count
+      FIND: answer({ prepare: path, work: byCount, done: (outcome) => (outcome.ok ? outcome.value : null) }),
+    }),
+  }),
+]
+
 // holds: data.follows-the-path
 export const movedByAnAnswer = [
   counter({
