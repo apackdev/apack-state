@@ -1226,6 +1226,12 @@ type AsFound<T> = [T, 1] extends [T, 0] ? T : unknown
  */
 type WorkAsFound<W> = [W] extends [never] ? W : unknown
 /**
+ * The same for an `args`, which stays there once it is found, beside the `In` that it makes. By it the compiler says
+ * what `this` is in a method of what is made: by the `In` alone that could be the `false` of a load too. Where what is
+ * made is no `In` it goes, and the compiler says by the `In` what does not fit, or that the two have nothing in common.
+ */
+type ArgsAsFound<A, In> = [A] extends [never] ? unknown : [Makes<A>[0]] extends [In | null | undefined] ? A : unknown
+/**
  * What an `args` makes for work: an `In`, or nothing where it makes only that and each work that it may be has a
  * signature that takes none. That one names no `In`, and the `args` would be held to what the others take.
  *
@@ -2201,12 +2207,12 @@ type Asked<T> = Settled<T> | null | undefined | false
  * but a `null`, an `undefined` and a `false`. In what is `Asked` it would look at each of several things by itself, and
  * settle on one.
  */
-type Selecting<A, In, Given extends unknown[]> = AsFound<A> &
+type Selecting<A, In, Given extends unknown[]> = ArgsAsFound<A, In> &
   Finding<In, Given, null | undefined | false> &
   ((this: void, ...given: Given) => SettledWhole<In> | null | undefined | false) &
   NoPromise<In, A, Unpromising<MakesAny<In, A>>>
 /** The same for the `args` of a run, a write and a call, which ask for nothing by no `null` or `false`. */
-type Making<In, W, A, Given extends unknown[]> = AsFound<A> &
+type Making<In, W, A, Given extends unknown[]> = ArgsAsFound<A, In> &
   Finding<In, Given> &
   ((this: void, ...given: Given) => InOrNothing<In, W, A>) &
   NoPromise<In, A>

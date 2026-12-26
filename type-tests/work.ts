@@ -2721,6 +2721,148 @@ export const handedAfterWork = state<{ data: { n: number }; calls: { one: { sing
   }),
 })
 
+// What is made may have a method that uses `this`, which is what was made, and in a table within it that table
+declare const byTextOrThing: { (of: string): Promise<User>; (of: {}): Promise<User> }
+declare const byStopping: (of: { stop?: () => void }) => Promise<User>
+// holds: work.result-is-awaited
+export const handedThis = [
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load({
+        args: () => ({
+          up() {
+            return this.now() + 1
+          },
+          now() {
+            return 1
+          },
+        }),
+        work: byThing,
+        done: idOf,
+      }),
+      read: load({
+        from: ['n'],
+        args: ({ n }) => ({
+          n,
+          get next() {
+            return this.n + 1
+          },
+        }),
+        work: byAnyKind,
+        done: idOf,
+      }),
+      none: load({
+        from: ['n'],
+        args: ({ n }) =>
+          n
+            ? {
+                n,
+                next() {
+                  return this.n + 1
+                },
+              }
+            : null,
+        work: byThing,
+        done: idOf,
+      }),
+      left: load({
+        from: ['n'],
+        args: ({ n }) =>
+          n
+            ? {
+                n,
+                next() {
+                  return this.n + 1
+                },
+              }
+            : undefined,
+        work: byThing,
+        done: idOf,
+      }),
+      within: load({
+        args: () => ({
+          at: {
+            n: 1,
+            next() {
+              return this.n + 1
+            },
+          },
+        }),
+        work: byThing,
+        done: idOf,
+      }),
+    }),
+    calls: ({ single }) => ({
+      one: single({
+        args: () => ({
+          n: 1,
+          next() {
+            return this.n + 1
+          },
+        }),
+        work: byTextOrThing,
+        done: (of) => void of.ok,
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: () => ({
+          n: 1,
+          next() {
+            return this.n + 1
+          },
+        }),
+        work: byTextOrThing,
+        done: (of) => void of.ok,
+      }),
+    run: (run) =>
+      run({
+        args: () => ({
+          n: 1,
+          next() {
+            return this.n + 1
+          },
+        }),
+        work: byTextOrThing,
+        done: (of) => void of.ok,
+      }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      it: load({
+        args: () => ({
+          n: 1,
+          next(): number {
+            // @ts-expect-error it has no such field
+            return this.gone
+          },
+        }),
+        work: byThing,
+        done: idOf,
+      }),
+      within: load({
+        args: () => ({
+          n: 1,
+          at: {
+            next(): number {
+              // @ts-expect-error nor has the table that the method is in
+              return this.n
+            },
+          },
+        }),
+        work: byThing,
+        done: idOf,
+      }),
+      // @ts-expect-error a method that the work asks for is misspelt
+      misspelt: load({ args: () => ({ stpo: () => {} }), work: byStopping, done: idOf }),
+    }),
+    // @ts-expect-error for a run
+    run: (run) => run({ args: () => ({ stpo: () => {} }), work: byStopping, done: idOf }),
+  }),
+]
+
 // What every object has may be declared as something else, and as what may be missing
 interface Built {
   id: string
