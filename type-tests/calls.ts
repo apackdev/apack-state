@@ -136,6 +136,30 @@ const disagreeing = {
   work: (input: { readonly n: number }) => input.n,
 }
 
+declare const measured: (path: string) => Promise<number>
+declare const added: (paths: readonly string[]) => void
+const pathed = state<{ data: { n: number }; calls: { one: { single: string }; all: { many: readonly string[] } } }>()
+// A call that is built before it is returned is called with what its work takes, since nothing else says it there
+// holds: call.built-by-kind
+export const builtFirst = pathed({
+  data: { n: 0 },
+  calls: ({ single, many }) => {
+    const one = single({ work: measured, done: (outcome) => (outcome.ok ? { data: { n: outcome.value } } : undefined) })
+    const all = many({ work: added })
+    return { one, all }
+  },
+})
+// holds: call.built-by-kind
+export const builtFirstWrong = pathed({
+  data: { n: 0 },
+  // @ts-expect-error and one whose work takes many paths is not called with one
+  calls: ({ single, many }) => {
+    const one = single({ work: added })
+    const all = many({ work: added })
+    return { one, all }
+  },
+})
+
 // holds: call.built-by-kind
 export const builtByKind = [
   inNet<Typed, never>()({
@@ -671,6 +695,13 @@ declare const maybeOptions: { readonly after: number } | undefined
 declare const optionalAfter: { readonly after?: number }
 declare const untypedOptions: any
 declare const eitherOptions: { readonly after: number; readonly whenArmd?: 'ignore' } | { readonly after: number }
+declare const heldAny: {
+  after?: number | undefined
+  whenArmed?: 'restart' | 'ignore' | undefined
+  expired?: (() => any) | undefined
+}
+declare const heldOrNone: { whenArmed: 'ignore' } | undefined
+declare const heldAfter: { after: number } | undefined
 declare const eitherOrNone: { readonly whenArmd?: 'ignore' } | undefined
 
 // holds: timer.built-by-kind
@@ -714,6 +745,8 @@ export const timersBuilt = [
       optDyn: { single: 'at arm' }
       optEach: 'each'
       optNone: { single: 'at arm' }
+      optStep: { single: 'at arm' }
+      optHeld: { single: 'at arm' }
       badOptUnion: 'single'
     }
   }>()({
@@ -724,6 +757,10 @@ export const timersBuilt = [
       optDyn: single({ whenArmed: flag ? 'ignore' : 'restart' }),
       optEach: each({ after: 100, expired: flag ? ({ key }) => void key : undefined }),
       optNone: single(undefined),
+      optStep: single(flag ? { whenArmed: 'ignore', expired: ({ data }) => ({ data: { n: data.n + 1 } }) } : undefined),
+      optHeld: single(
+        flag ? { whenArmed: 'ignore', expired: ({ data }) => ({ data: { n: data.n + 1 } }) } : heldOrNone,
+      ),
       // @ts-expect-error a key that is no option is refused where expired may be left out too
       badOptUnion: single({ after: 100, whenArmd: 'ignore', expired: flag ? () => {} : undefined }),
     }),
@@ -748,6 +785,17 @@ export const timersBuilt = [
       badWhenArmedValue: { single: 'at arm' }
       badPositional: { single: 'at arm' }
       badPositionalExpired: { single: 'at arm' }
+      badSaid: 'single'
+      badSaidNone: { single: 'at arm' }
+      badSaidNothing: { single: 'at arm' }
+      badSaidMaybe: { single: 'at arm' }
+      badSaidOpen: { single: 'at arm' }
+      badSaidMissing: { single: 'at arm' }
+      badHeldAny: 'single'
+      badHeldAnyAtArm: { single: 'at arm' }
+      badStep: { single: 'at arm' }
+      badStepAfter: { single: 'at arm' }
+      badHeldAfter: { single: 'at arm' }
     }
   }>()({
     data: { n: 0 },
@@ -764,10 +812,32 @@ export const timersBuilt = [
       badAfterAlone: single({ afer: 100 }),
       // @ts-expect-error what setting it while it is set does is to restart it or to ignore it
       badWhenArmedValue: single({ whenArmed: 'reset' }),
+      // @ts-expect-error options that may or may not say how long it waits are neither
+      badHeldAny: single(heldAny),
+      // @ts-expect-error for one that each setting times too
+      badHeldAnyAtArm: single(heldAny),
       // @ts-expect-error how long it waits is given as `after`, not on its own
       badPositional: single(100),
       // @ts-expect-error and what expiring does as `expired`
       badPositionalExpired: single(() => {}),
+      // @ts-expect-error it has the `after` that a program says it has
+      badSaid: single<{ after: number }>({ whenArmed: 'ignore' }),
+      // @ts-expect-error and none where a program says that it has none
+      badSaidNone: single<{ whenArmed: 'ignore' }>({ after: 100 }),
+      // @ts-expect-error nor where it says that there are no options
+      badSaidNothing: single<undefined>({ after: 100 }),
+      // @ts-expect-error nor where it says that there may be none
+      badSaidMaybe: single<{ whenArmed: 'ignore' } | undefined>({ after: 100 }),
+      // @ts-expect-error whatever else it says may be missing
+      badSaidOpen: single<{ whenArmed?: 'ignore' | 'restart' | undefined } | undefined>({ after: 100 }),
+      // @ts-expect-error the `after` too
+      badSaidMissing: single<{ after?: undefined; whenArmed?: 'ignore'; expired?(): void } | undefined>({ after: 1 }),
+      // @ts-expect-error a step that may be given is held to its state's data
+      badStep: single(flag ? { whenArmed: 'ignore', expired: ({ data }) => ({ data: { m: data.n } }) } : undefined),
+      // @ts-expect-error and no `after` may be given beside it
+      badStepAfter: single(flag ? { after: 1, expired: ({ data }) => ({ data: { n: data.n } }) } : undefined),
+      // @ts-expect-error nor in its place
+      badHeldAfter: single(flag ? { whenArmed: 'ignore', expired: ({ data }) => ({ data }) } : heldAfter),
     }),
   }),
   state<{
@@ -878,6 +948,31 @@ export const timersBuilt = [
       // @ts-expect-error and a number on its own is no options for it either
       badPositionalFixed: single(100),
     }),
+  }),
+]
+
+// A helper may build a timer that is generic in how long it waits, or hand on the options it is given
+declare const handOn: <T>(given: T) => T
+// holds: timer.built-by-kind
+export const timersHelped = [
+  state<{ data: { n: number }; arms: { fixed: 'single'; handed: 'single'; keyed: 'each' } }>()({
+    data: { n: 0 },
+    arms: ({ single, each }) => {
+      const waiting = <Wait extends number>(wait: Wait) => single({ after: wait, expired: () => ({ data: { n: 1 } }) })
+      return {
+        fixed: waiting(100),
+        handed: single(handOn({ after: 100, expired: ({ data }) => ({ data: { n: data.n + 1 } }) })),
+        keyed: each(handOn({ after: 100, expired: ({ data }) => ({ data: { n: data.n + 1 } }) })),
+      }
+    },
+  }),
+  state<{ data: { n: number }; arms: { fixed: { single: 'at arm' } } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a timer each setting of which says how long takes no `after` from one either
+    arms: ({ single }) => {
+      const waiting = <Wait extends number>(wait: Wait) => single({ after: wait })
+      return { fixed: waiting(100) }
+    },
   }),
 ]
 

@@ -387,7 +387,7 @@ export const CLAIMS = [
   },
   {
     id: 'data.change-typed',
-    says: 'A change a step gives, from a handler, a timer’s `expired` or beside an answer, is held to the types of the fields it names, and one of another type does not compile. States beside each other may each have a field of one name and a type of its own.',
+    says: 'A change a step gives, from a handler, a `done`, a timer’s `expired` or beside an answer, is held to the types of the fields it names. One of another type does not compile. Nor does one that the compiler can see names nothing but fields its state does not have, unless the state has none or the step may give another that names one it has. One of those may compile from a handler, from `entered` or beside an answer in a helper that is generic in the shape of its state, in its events, internal ones too, or in its asks, and beside an answer where the asks are `any`. States beside each other may each have a field of one name and a type of its own.',
     from: `${LEGACY_TYPES}/starts.ts; ${LEGACY_TYPES}/arms.ts; ${LEGACY_TYPES}/answers.ts`,
     needs: TYPES,
   },
@@ -465,6 +465,12 @@ export const CLAIMS = [
     id: 'work.value-in-value-out',
     says: 'Work is given a value, a signal, a way to report progress and a way to ask another system, and gives a value back. Reading or changing its state from work does not compile.',
     from: `${RFC} §2.4, §2.6 rule 4, §11 rule 3`,
+    needs: TYPES,
+  },
+  {
+    id: 'work.result-is-awaited',
+    says: 'A promise work gives is followed to what it settles with, and so is one a borrow’s callback gives, as both are when they run. The value of an outcome, wherever a `done` is handed one, and of what `use` gives is typed so, never as a promise, and in generic code as `Awaited` of its type. Of work with several signatures it is what comes of the one that a call with its input picks, or of each that the call may pick where a type does not tell which.',
+    from: 'second review of pull request 300',
     needs: TYPES,
   },
   {

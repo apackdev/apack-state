@@ -33,6 +33,7 @@ type Svc = {
   BARE: { answer: string }
   PING: { args: {}; answer: string }
   PAGE: { args: { page?: number }; answer: string }
+  PAGE_OF: { args: { of: { page?: number } }; answer: string }
   NONE: { args: Record<string, never>; answer: string }
   BATCH: { args: { ids: string[] }; answer: number }
   FIND: { args: { id: string } | undefined; answer: number }
@@ -48,6 +49,7 @@ type Nothing = {
       bare: { rows: number }
       all: { args: {}; rows: number }
       paged: { args: { page?: number }; rows: number }
+      pagedOf: { args: { of: { page?: number } }; rows: number }
       list: { args: { ids: string[] }; rows: number }
       found: { args: { id: string } | undefined; rows: number }
       marked: { args?: { id: string }; rows: number }
@@ -125,6 +127,59 @@ export const leftOut = [
   sys.ask(svc, 'BARE'),
   sys.ask(svc, 'PING'),
   sys.ask(svc, 'PAGE'),
+]
+
+// What is written has something in common with the arguments that are declared, though each of these may be left out
+// holds: door.load-asks
+// holds: handler.net-checked
+export const nothingInCommon = [
+  nothing({
+    data,
+    follows: (follow) => ({
+      paged: follow({ feature: 'items', view: 'paged', args: () => ({ page: 1 }), updated: () => {} }),
+      // @ts-expect-error a view takes no `pgae`
+      wrong: follow({ feature: 'items', view: 'paged', args: () => ({ pgae: 1 }), updated: () => {} }),
+      within: follow({ feature: 'items', view: 'pagedOf', args: () => ({ of: { page: 1 } }), updated: () => {} }),
+      // @ts-expect-error nor one further in
+      wrongIn: follow({ feature: 'items', view: 'pagedOf', args: () => ({ of: { pgae: 1 } }), updated: () => {} }),
+      // @ts-expect-error nor a text
+      text: follow({ feature: 'items', view: 'paged', args: () => 'one', updated: () => {} }),
+    }),
+    loads: (load) => ({
+      page: load('svc', 'PAGE', { from: ['rev'], args: ({ rev }) => ({ page: rev }), done: () => {} }),
+      // @ts-expect-error nor does an ask
+      wrong: load('svc', 'PAGE', { from: ['rev'], args: ({ rev }) => ({ pgae: rev }), done: () => {} }),
+      within: load('svc', 'PAGE_OF', { args: () => ({ of: { page: 1 } }), done: () => {} }),
+      // @ts-expect-error further in
+      wrongIn: load('svc', 'PAGE_OF', { args: () => ({ of: { pgae: 1 } }), done: () => {} }),
+      // @ts-expect-error of a peer too
+      peer: load({ peer: 'remote' }, 'PAGE', { args: () => ({ pgae: 1 }), done: () => {} }),
+      // @ts-expect-error or a text
+      text: load('svc', 'PAGE', { args: () => 'one', done: () => {} }),
+    }),
+  }),
+]
+
+// A handler that goes through what gives it back is handed the key where the ask is one for each
+declare const traced: <Then extends (...of: any[]) => unknown>(then: Then) => Then
+// holds: door.load-asks
+export const givenBack = [
+  nothing({
+    data,
+    loads: (load) => ({
+      find: load('svc', 'FIND', {
+        each: 'ids',
+        args: (id) => ({ id }),
+        done: traced((_ended, { key }) => void key.length),
+      }),
+      ping: load('svc', 'PING', { each: 'ids', done: traced((_ended, { key }) => void key.length) }),
+      wrong: load('svc', 'PING', {
+        each: 'ids',
+        // @ts-expect-error a key is a text
+        done: traced((_ended, { key }) => key.toFixed()),
+      }),
+    }),
+  }),
 ]
 
 // An answer to an ask that declares no arguments is handed `{}`, typed `{}`, the value every asker hands it, so it

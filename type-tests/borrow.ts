@@ -1,6 +1,6 @@
 // What work may borrow is what its shape says is held, on the path of the state that declares it, and nothing else
 // may borrow. Nothing here runs.
-import type { BorrowError, Hold, WorkScope } from '../contract/index.ts'
+import type { BorrowError, BorrowScope, Hold, WorkScope } from '../contract/index.ts'
 import { state, type Each, type InferShape, type Work } from '../door/index.ts'
 
 interface Session {
@@ -311,3 +311,37 @@ export const privately: Hold = { acquire: () => {}, release: () => {}, private: 
 export const why = (error: BorrowError): string => (error.code === 'HOLD_FAILED' ? `${error.phase}` : error.code)
 // @ts-expect-error a refusal says why with one of its codes
 export const unknownWhy = (error: BorrowError): boolean => error.code === 'HOLD_GONE'
+
+type Item = { holds: { item: number } }
+// What a borrow gives is what its callback's promise settles with, for a callback of any result too
+// holds: work.result-is-awaited
+export const flattened = state<Item>()({
+  holds: (hold) => ({ item: hold({ acquire: () => 4, release: () => {} }) }),
+  run: (run) =>
+    run({
+      work: async (_input, { use }) => {
+        const withItem = <T>(read: (item: number) => T) => use('item', read)
+        const next = await withItem(async (item) => item + 1).then((value) => value + 1)
+        next satisfies number
+        const generic = <T>(read: (item: number) => T): Promise<Awaited<T>> => use('item', read)
+        await generic(() => 'text').then((value) => value.length)
+        // @ts-expect-error it is a number by then, and no promise of one
+        return withItem(async (item) => item + 1).then((value) => value.then((n) => n * 2))
+      },
+    }),
+})
+
+// What stands in for `use`, to time it or in a test, hands on the promise it is given
+type Lent = Parameters<Work<undefined, unknown, never, never, { item: number }>>[1]
+declare const lent: Omit<Lent, 'use'>
+declare const scope: BorrowScope
+export const timed = (given: Lent, took: () => void): Lent => ({
+  ...given,
+  use: (name, callback) => given.use(name, callback).finally(took),
+})
+export const fake: Lent = {
+  ...lent,
+  use: (_name, callback) => Promise.resolve(callback(4 as never, scope)),
+}
+// @ts-expect-error an `async` one is typed as a promise of what the callback returned, which may be a promise
+export const asynchronous: Lent['use'] = async (_name, callback) => await callback(4 as never, scope)

@@ -45,15 +45,20 @@ with the store's watermark behind. In `lifetime` it borrows as its state is left
 it, beside another borrower, and across two holds. What should happen is worked out from the published trace and not
 asked of the host. They visit 65,082 and 25,949 orders on each kernel.
 
-[The Git owner](../../exemplars/git-owner.ts) keeps a repository and its watcher as one session. It was written
-without widening the door. The session is held by neither `closed` nor `open` but by what both are in, and is nothing
-while none is selected. So one that is selected after another was closed waits for that to have closed, and nothing is
-opened after one that could not be. [Its tests](../../checks/real/git-owner.test.mjs) run it over disposable
-repositories with real Git. A filter that waits for a file holds `git add` in the middle, so a switch can come before
-dispatch, during it and after it. They read each index to see which repository a write reached. The watcher there is a
-controlled one. It does as the pinned `@apackdev/git` does where that matters: an error closes a watch, and how
-closing went is dropped. The package itself is not run here, and the exemplar's session has no queue of its own, so a
-switch inside such a queue is not tried.
+[The Git owner](../../exemplars/git-owner.ts) keeps a repository and its watcher as one session. It was written without
+widening the door. The session is held by neither `closed` nor `open` but by what both are in, and is nothing while none
+is selected. So one that is selected after another was closed waits for that to have closed, and nothing is opened after
+one that could not be. Both hold for one run of the owner. Another run of a state waits for nothing the one before it
+held, so an owner is started again only once its stop has ended with no failure to close reported. [Its
+tests](../../checks/real/git-owner.test.mjs) run it over disposable repositories with real Git. A filter that waits for
+a file holds `git add` in the middle, so a switch can come before dispatch, during it and after it. They read each index
+to see which repository a write reached. The watcher there is a controlled one. It does as the pinned `@apackdev/git`
+does where that matters: an error closes a watch, and how closing went is dropped. [Its other
+tests](../../checks/exemplars/git-owner.test.mjs) end a session whose parts fail, are late or cannot be read, over a
+table in place of Git. The package itself is not run here. The owner was run over version 0.1.0 of it from an apack
+checkout, on both kernels and with both of its ways to watch a tree: it staged where it was clicked, its watch went on
+through a check that changed what is ignored, and every watch was closed before its repository. The exemplar's session
+has no queue of its own, so a switch inside such a queue is not tried.
 
 An abort listener is written `() => void close()`. One that returns the promise of `close` has its rejection thrown by
 Node, where no caller can catch it.
@@ -98,6 +103,15 @@ Instantiations by `tsc --noEmit --extendedDiagnostics` over `type-tests/*.ts`, w
 | 6.0.3 | 2,162,987 | 2,201,087 | 2,238,183 |
 | 7.0.2 | 2,380,449 | 2,429,772 | 2,468,443 |
 
+What `use` and a `done` are typed as was fixed after this row was merged as `b7072fe0`. That has a cost of its own, with
+the type tests of that commit and then with [those it adds](../../type-tests/work.ts):
+
+| TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
+|---|---:|---:|---:|
+| 5.7.3 | 3,286,673 | 4,346,745 | 8,082,339 |
+| 6.0.3 | 2,238,100 | 2,875,718 | 5,282,829 |
+| 7.0.2 | 2,467,194 | 3,153,442 | 5,574,151 |
+
 ## What would break these guarantees
 
 Each of these was changed in a copy of the tree, and failed the check beside it.
@@ -118,7 +132,6 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
 | `held.borrow-lifetime` | Refuse nothing that waits as the first borrow begins | `work that borrows waits for nothing else, in whatever order…` |
 | `held.borrow-lifetime` | Look through what waits at every grant | The same, and `what one piece of work asks for at once costs each the same…` |
 | None, the Git owner | Hold the Git owner's session in `open` | `one that was closed is confirmed closed before the next is opened…`, and the exemplar |
-| None, the exemplars' host | Count a borrower in the exemplars' host once its callback has returned | `the host the exemplars run on counts a borrow from before its callback is called…` |
 | `held.released-in-order` | Give back whatever nobody borrows, whatever is before it | `what is borrowed or updated delays what a stop gives back after it…`, and the same for a drain and a move |
 | `held.released-in-order` | Follow nothing where what an exit names was given back already | `one that a change let go and gave back delays nothing…` |
 | `held.released-in-order` | Name a private hold that was given back unconfirmed | `one that was given back unconfirmed hides nobody's place…` |
@@ -141,7 +154,66 @@ Each of these was changed in a copy of the tree, and failed the check beside it.
   state are independent, and so are the holds each entry makes.
 - Stop a state from inside a borrow's callback, before it first waits. The host the exemplars run on counted a borrower
   once its callback had returned, so the handle was given back before its last use and its signal never aborted. The
-  system's host counts it before.
+  system's host counts it before. The host of their own also gave back a hold before one ahead of it that was still
+  borrowed, where that one was to be replaced, and read what a callback returned inside the handler that settled it.
+  They run on the system's host now.
+- Select another repository, and click a file of the first while it is still on the screen. The panel sent the click
+  with the selection it had by then, so a file of the same name was staged in the other. A click now says the selection
+  its files were shown with.
+- Give up on a watch before it has opened, then close its repository. The watch was counted only once it had opened, so
+  the repository was closed under it and the next was opened. It is counted from when it is asked for, and ended as it
+  lands. A stop that failed was forgotten, so its session was closed as if nothing had been left.
+- Ask the Git owner to stage from elsewhere than the panel, and have it fail once some of it is staged. The owner
+  raised a read and returned a refusal, which took the read back, so what was staged was not shown. The refusal is kept
+  now.
+- Let a watcher's own loop go on checking its subscription after its stop. A check was still taken, so its repository
+  was never closed, or was closed under one. None is begun once the session is closing.
+- Watch through `@apackdev/git` with a directory newly ignored. A subscription was handed on without its `check`, so
+  the watcher closed the watch and opened another, and heard nothing between.
+- Return an asynchronous callback's result from a helper generic in it. `use` and `done` were typed as giving a promise
+  of what they give, so calling `then` on it compiled and failed.
+- Give a `done` that takes something to `cancel` to work that settles with a promise that can be cancelled. That is
+  followed too, so `cancel` was called on a number. The compiler refuses it now, also where only one of the things the
+  work may settle with is such a promise, and where only one of two promises the work may give settles with one. An
+  answer that has no `done` is not held to that last, and nor is what a hold acquires. A helper that is generic in what
+  it gives is taken beside a `done` that says it, and is refused where what it gives is such a promise that it is
+  handed, as `({ job }) => job` is.
+- Give a `done` that takes `{}` to work that finds what it gives by the key its `args` hand it, where that key's is
+  `null`. The work was read with nothing put for the key, a promise passes for `{}`, and `toString` was called on
+  `null`. It is asked with what it will be handed now, so a copy of `{ name: 1 }` is no `{ name?: string }` either.
+- Give a load work that may be either of two functions, one that gives something to `cancel` and one that gives a
+  promise that can be cancelled. The compiler takes what one of the two gives for both, so `cancel` was called on a
+  number. What each gives is read out of the work now, as far as the compiler knows it as either. Where it sees the two
+  chosen between, as `flag ? job : timer`, it keeps only the one that the other passes for, in place or in a `const`,
+  and so it does with a function that returns either, as `() => (flag ? job() : timer())`. Those are still taken.
+- Say that a `done` may be handed no outcome, `(outcome?: Outcome<Profile>)`, beside work that gives a part of a profile
+  or a promise of a number. What it takes was read only of one that is an `Outcome` as it stands, so the work was held
+  to nothing and the `done` was handed `1`.
+- Misspell the field that a timer's `expired` changes. That compiled, where in a `done` it did not, and the kernel
+  refused it as it ran. It does not compile now. One still may where the state has no field, where the change does not
+  say which it names, as `{ [key]: 1 }`, and beside a right one that is written in the same place, as
+  `() => (late ? { data: { n: 1 } } : { data: { m: 1 } })`: the compiler makes the two one type. So may one from a
+  handler, from an `entered` or beside an answer in a helper that is generic in the shape of its state, in its events,
+  internal ones too, or in its asks, and one beside an answer where the asks are `any`, as before.
+- Select a directory, start the Git owner again and select it again, then click what was on the screen from before. The
+  owner counts from the beginning, so both were its first selection, and the file was staged. The panel then counted
+  what it had shown, which said nothing to the owner of a click already on its way, nor once both were started again.
+  Whoever starts an owner says which run it is now, and a selection says that too. It did so in text that a run and a
+  directory with the same text in their names could give too, and is now told apart whatever they are called.
+- Start the panel again. It showed nothing until another repository was selected, and an owner that was started again
+  left what the last one had on the screen. The panel asks as it starts, and the owner says that it has none.
+- Change files, click or check faster than a status is read. Each began the read anew, so nothing was shown until they
+  stopped. The session then read in a loop of its own, which clicks and checks still began anew, and which said nothing
+  of a read that failed while files changed. The owner has one read under way now. What asks meanwhile is remembered,
+  and one more read follows it for all of that. So one that never ends hides every change of that selection after it.
+  It holds up the next repository that is selected too, which is opened once nobody borrows the last. Nothing here says
+  so.
+- Have a repository fail to close as it is opened, then select another and close that in one turn. What said that the
+  first was open still was cleared as the second was selected, and nothing said it again, so the owner looked as if it
+  could be started again. The owner keeps that for as long as it runs, apart from what went wrong last.
+- Give `@apackdev/git` no watch. Its watcher starts all the same and logs that, so `CHECK` said that it was watched. It
+  said so too where Git's own files were watched and the tree was not. What the repository says of its watches counts
+  now, beside whether any is open.
 - Ask for one hold 2,000 times at once. Every grant looked at all that still waited, which was 2,001,000 looks.
 - Select again while a hold's acquire fails, then leave. The host recorded the failure under the generation's number,
   though the kernel says it under the slot's, and kept that record for good. The same was left behind by a `failed`

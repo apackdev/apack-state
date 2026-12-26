@@ -13,6 +13,11 @@ declare const sync: (current: number, target: number) => void
 declare function syncBoth(current: number, target: number): void
 declare function syncBoth(current: string, target: string): void
 declare const close: (current: number) => void
+declare const byAnything: <T>(of: T) => Promise<Watcher>
+declare const byCount: (count: number) => Promise<Watcher>
+declare const noteOf: <D extends { readonly note: unknown }>(data: D) => D['note']
+declare const byKind: <K extends 'all' | 'some'>(kind: K) => Promise<Watcher>
+declare const byTable: (of: { kind: 'all' | 'some' }) => Promise<Watcher>
 declare const badHeld: (current: string, target: number) => void
 declare const badInput: (current: number, target: string) => void
 declare const syncEither: (current: number | string, target: number | string) => void
@@ -79,6 +84,19 @@ export const watching = state<S, never, {}, Report>()({
       release() {},
     }),
     annotatedFirst: hold({ from: ['revision'], acquire: (n: number) => n, args: (d) => d.revision, release() {} }),
+    literal: hold({ from: ['note'], args: (_d) => 'all', acquire: byKind, release() {} }),
+    literalLast: hold({ from: ['note'], acquire: byKind, release() {}, args: (_d) => 'all' }),
+    inTable: hold({ from: ['note'], args: (_d) => ({ kind: 'all' }), acquire: byTable, release() {} }),
+    // @ts-expect-error a kind that there is not
+    notInTable: hold({ from: ['note'], args: (_d) => ({ kind: 'gone' }), acquire: byTable, release() {} }),
+    asRest: hold({ from: ['revision'], args: (...all) => all[0].revision, acquire: byCount, release() {} }),
+    // @ts-expect-error it is given the data and nothing else
+    pastRest: hold({ from: ['revision'], args: (...all) => all[1].revision, acquire: byCount, release() {} }),
+    generic: hold({ from: ['note'], args: noteOf, acquire: byAnything, release() {} }),
+    // @ts-expect-error what it selects is no number
+    genericWrong: hold({ from: ['note'], args: noteOf, acquire: byCount, release() {} }),
+    // @ts-expect-error a kind that there is not
+    noLiteral: hold({ from: ['note'], args: (_d) => 'gone', acquire: byKind, release() {} }),
     overloadedString: hold({ from: ['note'], args: (d) => d.note, acquire: (s) => s, update: syncBoth, release() {} }),
     // @ts-expect-error neither overload updates a numeric handle from a string
     mismatched: hold({ from: ['note'], args: (d) => d.note, acquire: () => 1, update: syncBoth, release() {} }),
@@ -243,3 +261,25 @@ export const raw: Hold = {
   },
   release: () => {},
 }
+
+// What a selector is given is known where the `acquire` takes a `T` of a helper. A field that is a `T` is none to the
+// compiler, and it says so of the `acquire`
+export const heldInHelper = <Own extends { id: string }>(
+  own: Own,
+  byOwn: (of: Own) => Promise<Watcher>,
+  byOwnOrCount: (of: Own | number | null) => Promise<Watcher>,
+) =>
+  state<{ data: { own: Own; n: number } }>()({
+    data: { own, n: 0 },
+    holds: (hold) => ({
+      any: hold({ args: ({ own }) => own, acquire: byAnything, release() {} }),
+      none: hold({ args: (_d) => null, acquire: byOwnOrCount, release() {} }),
+      count: hold({ from: ['n'], args: ({ n }) => n, acquire: byOwnOrCount, release() {} }),
+      own: hold({
+        args: ({ own }) => own,
+        // @ts-expect-error it may be any other `T`
+        acquire: byOwn,
+        release() {},
+      }),
+    }),
+  })
