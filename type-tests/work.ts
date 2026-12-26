@@ -2909,6 +2909,191 @@ export const handedLeftOver = <
   }),
 ]
 
+// In a helper what is made may have a `T` in it, beside a method or a getter that uses `this` or with none
+interface Linked {
+  n: number
+  next?: Linked
+}
+declare const linked: Linked
+declare const byCountWithin: (of: { at: { n: number } }) => Promise<User>
+declare const byTextOrLimitWithin: { (of: string): Promise<User>; (of: { at: { limit?: number } }): Promise<User> }
+declare const byDeeper: (of: { a: { b: { c: { d: { limit?: number } } } } }) => Promise<User>
+// holds: work.result-is-awaited
+export const handedWithin = <
+  Own extends User | null,
+  Later extends string | Promise<string> | null,
+  Works extends (of: { limit?: number }) => Promise<User>,
+>(
+  own: Own,
+  later: Later,
+  work: Works,
+) => [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load({
+        args: () => ({
+          own,
+          name() {
+            return this.own
+          },
+        }),
+        work: byThing,
+        done: idOf,
+      }),
+      read: load({
+        args: () => ({
+          own,
+          get name() {
+            return this.own
+          },
+        }),
+        work: byThing,
+        done: idOf,
+      }),
+      within: load({
+        args: () => ({
+          own,
+          at: {
+            n: 0,
+            more: 1,
+            next() {
+              return this.more
+            },
+          },
+        }),
+        work: byCountWithin,
+        done: idOf,
+      }),
+      readWithin: load({
+        args: () => ({
+          own,
+          at: {
+            n: 0,
+            more: 1,
+            get next() {
+              return this.more
+            },
+          },
+        }),
+        work: byCountWithin,
+        done: idOf,
+      }),
+      listed: load({
+        args: () => [
+          {
+            own,
+            name() {
+              return this.own
+            },
+          },
+        ],
+        work: byTextOrThing,
+        done: (outcome) => void outcome.ok,
+      }),
+      set: load({
+        args: () => ({
+          n: 0,
+          list: [1],
+          get now() {
+            return this.n
+          },
+          set now(to: number) {},
+        }),
+        work: byThing,
+        done: idOf,
+      }),
+      linked: load({ args: () => ({ linked }), work: byThing, done: idOf }),
+      any: load({
+        args: () =>
+          flag
+            ? {
+                id: 'a',
+                name() {
+                  return this.id
+                },
+              }
+            : JSON.parse('1'),
+        work: byThing,
+        done: idOf,
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: () =>
+          flag
+            ? { own }
+            : {
+                n: 0,
+                get next() {
+                  return this.n
+                },
+              },
+        work: byTextOrThing,
+        done: (outcome) => void outcome.ok,
+      }),
+    run: (run) =>
+      run({
+        args: () =>
+          flag
+            ? {
+                id: 'a',
+                name() {
+                  return this.id
+                },
+              }
+            : JSON.parse('1'),
+        work: byTextOrThing,
+        done: idOf,
+      }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a user has none of what the work asks for there
+    loads: (load) => ({ it: load({ args: () => ({ at: own! }), work: byLimitWithin, done: idOf }) }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error nor four tables deep
+    loads: (load) => ({ it: load({ args: () => ({ a: { b: { c: { d: own! } } } }), work: byDeeper, done() {} }) }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    // @ts-expect-error for a call of work with several signatures
+    calls: ({ single }) => ({ one: single({ args: () => ({ at: own! }), work: byTextOrLimitWithin, done: () => {} }) }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error for a write, also beside a method in another table
+    write: (write) => write({ args: () => ({ at: own!, in: { stop() {} } }), work: byTextOrLimitWithin, done() {} }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a promise has none of it either
+    run: (run) => run({ args: () => ({ at: later! }), work: byTextOrLimitWithin, done: () => {} }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error for work with one signature beside a method of its own too
+    run: (run) => run({ args: () => ({ at: own!, stop() {} }), work: byLimitWithin, done: () => {} }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    // @ts-expect-error work of a helper may ask for a field that is misspelt here
+    calls: ({ single }) => ({ one: single({ args: () => ({ limti: 1 }), work, done: idOf }) }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error or for a table and not for a text
+    write: (write) => write({ args: () => 'a', work, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error for a run
+    run: (run) => run({ args: () => ({ limti: 1 }), work, done: idOf }),
+  }),
+]
+
 // What every object has may be declared as something else, and as what may be missing
 interface Built {
   id: string
