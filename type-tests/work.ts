@@ -2856,10 +2856,56 @@ export const handedThis = [
         done: idOf,
       }),
       // @ts-expect-error a method that the work asks for is misspelt
-      misspelt: load({ args: () => ({ stpo: () => {} }), work: byStopping, done: idOf }),
+      misspelt: load({ args: () => ({ stpo: (): void => {} }), work: byStopping, done: idOf }),
     }),
     // @ts-expect-error for a run
     run: (run) => run({ args: () => ({ stpo: () => {} }), work: byStopping, done: idOf }),
+  }),
+]
+
+// What is made may be a function, and in a helper a field that is what is left of a `T`
+declare const byTexts: (of: readonly string[]) => Promise<User>
+declare const byLimit: (of: { limit?: number }) => Promise<User>
+declare const byLimitWithin: (of: { at: { limit?: number } }) => Promise<User>
+declare const byTextOrLimit: { (of: string): Promise<User>; (of: { limit?: number }): Promise<User> }
+// holds: work.result-is-awaited
+export const handedLeftOver = <
+  Texts extends string | string[],
+  Own extends User | null,
+  Later extends string | Promise<string> | null,
+>(
+  own: Exclude<Texts, string>,
+  user: Own,
+  later: Later,
+) => [
+  state<{ data: { own: Exclude<Texts, string> }; calls: { one: 'single' } }>()({
+    data: { own },
+    loads: (load) => ({
+      own: load({ from: ['own'], args: (d) => d.own, work: byTexts, done: idOf }),
+      makes: load({ args: () => () => 1, work: byAnyKind, done: idOf }),
+      either: load({ from: ['own'], args: (d) => (d.own.length ? () => 'a' : null), work: byAnyKind, done: idOf }),
+    }),
+    calls: ({ single }) => ({ one: single({ args: (d) => d.own, work: byTextOrThing, done: idOf }) }),
+    write: (write) => write({ args: ({ own: texts }) => texts, work: byTextOrThing, done: idOf }),
+    run: (run) => run({ args: (d) => d.own, work: byTextOrThing, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      // @ts-expect-error a user has none of what the work asks for
+      own: load({ args: () => user!, work: byLimit, done: idOf }),
+      // @ts-expect-error nor with a field that is misspelt
+      misspelt: load({ args: () => ({ ...user, limti: 1 }), work: byLimit, done: idOf }),
+    }),
+    // @ts-expect-error for a write
+    write: (write) => write({ args: () => user!, work: byTextOrLimit, done: idOf }),
+    // @ts-expect-error a promise has none of it either
+    run: (run) => run({ args: () => later!, work: byLimit, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error nor has a user in a table
+    run: (run) => run({ args: () => ({ at: user! }), work: byLimitWithin, done: idOf }),
   }),
 ]
 

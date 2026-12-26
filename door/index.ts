@@ -1226,11 +1226,33 @@ type AsFound<T> = [T, 1] extends [T, 0] ? T : unknown
  */
 type WorkAsFound<W> = [W] extends [never] ? W : unknown
 /**
- * The same for an `args`, which stays there once it is found, beside the `In` that it makes. By it the compiler says
- * what `this` is in a method of what is made: by the `In` alone that could be the `false` of a load too. Where what is
- * made is no `In` it goes, and the compiler says by the `In` what does not fit, or that the two have nothing in common.
+ * An `args` beside the `In` that it makes, which stays there once it is found. By it the compiler says what `this` is
+ * in a method of what is made. By the `In` alone that could be the `false` of a load too, and anything that is no
+ * promise while work with several signatures is asked which one is called.
+ *
+ * Beside the `args` itself the compiler says no longer that what is made has nothing in common with the `In`. So the
+ * `args` goes where what is made does not fit, and where it is a `T` of a helper, of which that is not known here. It
+ * goes for a function too: what that gives back would hang on itself.
  */
-type ArgsAsFound<A, In> = [A] extends [never] ? unknown : [Makes<A>[0]] extends [In | null | undefined] ? A : unknown
+type ArgsAsFound<A, In> = { kind: KindOf<Makes<A>[0]>; made: Makes<A>[0] } extends {
+  kind: Wanted<In>
+  made: In | null | undefined
+}
+  ? A
+  : unknown
+/**
+ * Whether what is made is `known`, or `open` as a `T` of a helper is. It is `other` for a function, and for nothing at
+ * all: that is what is made by what is no `args`, which the compiler may find in its place.
+ */
+type KindOf<Made> = [0] extends [1 & Made]
+  ? 'open'
+  : [Made] extends [never]
+    ? 'other'
+    : Extract<Made, (...given: never) => void> extends never
+      ? 'known'
+      : 'other'
+/** The kind that is wanted. It hangs on the `In`, since what hangs on none is settled before there is an `args`. */
+type Wanted<In> = [0] extends [1 & In] ? 'known' | 'open' : 'known'
 /**
  * What an `args` makes for work: an `In`, or nothing where it makes only that and each work that it may be has a
  * signature that takes none. That one names no `In`, and the `args` would be held to what the others take.
@@ -2212,7 +2234,7 @@ type Selecting<A, In, Given extends unknown[]> = ArgsAsFound<A, In> &
   ((this: void, ...given: Given) => SettledWhole<In> | null | undefined | false) &
   NoPromise<In, A, Unpromising<MakesAny<In, A>>>
 /** The same for the `args` of a run, a write and a call, which ask for nothing by no `null` or `false`. */
-type Making<In, W, A, Given extends unknown[]> = ArgsAsFound<A, In> &
+type Making<In, W, A, Given extends unknown[]> = (true extends Several<W> ? ArgsAsFound<A, In> : AsFound<A>) &
   Finding<In, Given> &
   ((this: void, ...given: Given) => InOrNothing<In, W, A>) &
   NoPromise<In, A>
