@@ -108,9 +108,9 @@ the type tests of that commit and then with [those it adds](../../type-tests/wor
 
 | TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
 |---|---:|---:|---:|
-| 5.7.3 | 3,286,673 | 4,346,745 | 8,082,339 |
-| 6.0.3 | 2,238,100 | 2,875,718 | 5,282,829 |
-| 7.0.2 | 2,467,194 | 3,153,442 | 5,574,151 |
+| 5.7.3 | 3,286,673 | 4,349,624 | 8,139,796 |
+| 6.0.3 | 2,238,100 | 2,878,606 | 5,323,387 |
+| 7.0.2 | 2,467,194 | 3,156,927 | 5,615,398 |
 
 ## What would break these guarantees
 
