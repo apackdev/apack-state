@@ -77,6 +77,13 @@ export const anythingThere = [
     answers: { READ: () => later },
   }),
 ]
+// holds: answer.typed
+export const taggedLater = <Later extends { id: string } | Promise<{ id: string }>>(later: Later & { tag: 1 }) =>
+  state<{ data: { count: number } }, never, { READ: { args: {}; answer: {} } }>()({
+    data: { count: 0 },
+    // @ts-expect-error what is tagged may be a promise
+    answers: { READ: () => later },
+  })
 
 // After a check that it is an object a `T` of a helper may still be a `null`. A `prepare` may be a helper's own too
 interface User {

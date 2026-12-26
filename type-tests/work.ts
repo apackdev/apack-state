@@ -2673,6 +2673,54 @@ export const handedDeclaredLeft = <Perhaps extends User | null, Later extends Us
   }),
 ]
 
+// A table of what a `T` has is that table, whatever the `T` is, and what is made may hold itself
+type HoldsItself = string | number | null | HoldsItself[] | { [key: string]: HoldsItself }
+declare const holdsItself: HoldsItself
+declare const logAll: (...of: unknown[]) => Promise<User>
+// holds: work.result-is-awaited
+export const handedTable = <Of>(own: Partial<Of>, texts: { [K in keyof Of]: string }) =>
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load({ args: () => own, work: byThing, done: idOf }),
+      texts: load({ args: () => texts, work: byAnyKind, done: idOf }),
+      nested: load({ args: () => holdsItself, work: logAll, done: idOf }),
+    }),
+    calls: ({ single }) => ({ one: single({ args: () => texts, work: byThing, done: idOf }) }),
+    write: (write) => write({ args: () => holdsItself, work: logAll, done: idOf }),
+    run: (run) => run({ args: () => own, work: (of: Partial<Of>) => byThing(of), done: idOf }),
+  })
+
+// What is beside a `{}` still says what a function in it is given, and what a `{}` has may be asked to be of a type
+declare const byThingOrEach: (of: {} | { each: (n: number) => void }) => Promise<User>
+declare const bySaying: (of: { toString(): string }) => Promise<User>
+// holds: work.result-is-awaited
+export const handedBesideThing = [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      each: load({ args: () => ({ each: (n) => void n.toFixed() }), work: byThingOrEach, done: idOf }),
+      says: load({ args: () => 'a text', work: bySaying, done: idOf }),
+    }),
+    run: (run) => run({ args: () => ({ each: (n) => void n.toFixed() }), work: byThingOrEach, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error it says a number
+    loads: (load) => ({ it: load({ args: () => ({ toString: () => 5 }), work: bySaying, done: idOf }) }),
+    // @ts-expect-error for a run
+    run: (run) => run({ args: () => ({ toString: () => 5 }), work: bySaying, done: idOf }),
+  }),
+]
+
+// What an `args` makes may have a function in it, also where the work is written first
+export const handedAfterWork = state<{ data: { n: number }; calls: { one: { single: number } } }>()({
+  data: { n: 0 },
+  calls: ({ single }) => ({
+    one: single({ work: (of) => byAnyKind(of), args: (n) => ({ n, stop() {} }), done: idOf }),
+  }),
+})
+
 // What every object has may be declared as something else, and as what may be missing
 interface Built {
   id: string

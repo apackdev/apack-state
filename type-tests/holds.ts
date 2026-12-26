@@ -329,3 +329,18 @@ export const heldOfAHelper = <Perhaps extends User | null, Later extends User | 
     }),
   }),
 ]
+
+// What an `args` makes may have a function in it, also where the `update` is written first
+declare const bySetting: (of: {}) => { set(of: unknown): void; close(): void }
+export const updatedFirst = state<{ data: { n: number } }>()({
+  data: { n: 0 },
+  holds: (hold) => ({
+    it: hold({
+      from: ['n'],
+      update: (watcher, of) => watcher.set(of),
+      args: ({ n }) => ({ n, stop() {} }),
+      acquire: bySetting,
+      release: (watcher) => watcher.close(),
+    }),
+  }),
+})

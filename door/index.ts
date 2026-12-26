@@ -580,19 +580,19 @@ type NotCalled = Plain | (object & { readonly call?: never; readonly apply?: nev
 type NotThenable = Plain | (object & { readonly then?: NotCalled })
 /**
  * `T` without what could be awaited. Where `T` takes any value, what is left is every value but a thenable, so a
- * step declared to give `unknown` is still refused a promise. A `{}` may be anything but a `null`, and so may a
- * `{} | string`: where a `{}` fits and every text and number does, what is asked for is what there is that is no
- * promise. That is asked of all of `T` at once, and first, so that a `T & null` of a helper, which none of that fits,
- * is a `null` here. A `null` beside it is taken, and no `T` is found by that one.
+ * step declared to give `unknown` is still refused a promise. A `{}` with no `then` asks for no field that has to be
+ * there, and the compiler says of a `T` with a limit that it has nothing in common with such a type. It does not say
+ * that of one with a table of no fields beside it. Whether it is a `{}` is asked with a `{}` beside it, which leaves
+ * nothing of a `T & null`: there the compiler has its answer, and takes a `null` for one.
  */
 export type Settled<T> = 0 extends 1 & T
   ? NotThenable
   : unknown extends T
     ? NotThenable
-    : [{} | Exclude<Plain, null | void>] extends [T & {}]
-      ? Unpromised | NoInfer<Extract<T, null | void>>
-      : T extends Plain
-        ? T
+    : T extends Plain
+      ? T
+      : Same<T & {}, {}> extends true
+        ? Record<never, unknown> & { readonly then?: NotCalled }
         : T & { readonly then?: NotCalled }
 /**
  * The same for what an `args` makes, which may be of a `T` of a helper. That is asked for as it is, since a field of
@@ -620,24 +620,24 @@ type SettledWhole<T> =
  * or one with a parameter, it is asked of the `In` that it has by then. That may be a `T` with no limit, beside what
  * the `args` makes. With a `{}` for its limit it passes.
  *
- * Where the `In` is known, what the `args` gives is held to it, which is enough but where anything fits it.
+ * Where the `In` is known, what the `args` gives is held to it, and nothing is asked but what a load and a hold ask
+ * there, `WhenKnown`.
  */
-type NoPromise<In, A> = 0 extends 1 & In
+type NoPromise<In, A, WhenKnown = unknown> = 0 extends 1 & In
   ? unknown
   : Unsure<In> extends never
-    ? Unpromising<MakesAny<In, A>>
+    ? WhenKnown
     : Unpromising<Makes<[A] extends [(...given: never) => unknown] ? A : () => In & {}>>
 /** What an `args` makes, as a list of one: what `MadeBy` is, with nothing left out of it. */
 type Makes<A> = A extends (...given: never) => infer Made ? [Made] : never
 /**
  * The same where a `{}` fits the `In`, as it does an `unknown` or an `object`, and a `null` where none does, which is
- * no promise. An `args` that is a `Path` of a helper makes an `unknown` here, and is let pass: what it is limited to is
- * held to the `In`. The two are asked at once, since the compiler answers what hangs on no `In` before there is an
- * `args`. What is plain is left out first, as it does not say of an `Uppercase<T>` that no `{}` fits it.
+ * no promise. The compiler finds such an `In` by the work of a load and the `acquire` of a hold, where in a run, a
+ * write and a call it finds what the `args` makes. An `args` that is a `Path` of a helper makes an `unknown` here, and
+ * is let pass: what it is limited to is held to the `In`. The two are asked at once, since the compiler answers what
+ * hangs on no `In` before there is an `args`.
  */
-type MakesAny<In, A> = { made: Makes<A>; any: {} } extends { made: [infer Made] | {}; any: Exclude<In, Plain> }
-  ? [Made]
-  : [null]
+type MakesAny<In, A> = { made: Makes<A>; any: {} } extends { made: [infer Made]; any: In } ? [Made] : [null]
 type Unpromising<Made> =
   Fitting<Made extends [infer One] ? [Beheld<One>] : never, [Unpromised]> extends true ? unknown : never
 /**
@@ -2085,6 +2085,13 @@ interface Selects<Data, Gives> {
   (this: void, data: Data): Gives
 }
 
+/**
+ * An `args` as it is found, that makes no promise. It is handed to what a hold takes and not written there: the
+ * compiler would then hang it on what the `args` returns, and call a function in that circular where the `update` comes
+ * first.
+ */
+type HoldAsked<In, A> = AsFound<A> & NoPromise<In, A, Unpromising<MakesAny<In, A>>>
+
 type HoldFields<R, H extends string> = readonly (keyof DataAt<R, H> & string)[] | undefined
 
 type SelectedHold<
@@ -2095,12 +2102,12 @@ type SelectedHold<
   In,
   Held,
   From extends HoldFields<R, H>,
-  A,
+  Asked,
 > = {
   /** Select again on changes to these fields. An empty list selects once on entry. */
   readonly from?: From
   /** A part of a step: what it makes of the data is what acquiring is given. */
-  readonly args: AsFound<A> & HoldSelector<HoldGiven<DataAt<R, H>, From>, In> & NoPromise<In, A>
+  readonly args: HoldSelector<HoldGiven<DataAt<R, H>, From>, In> & Asked
   /** Reconfigure in place. Without this, changed arguments replace the resource. */
   readonly update?: (this: void, held: Awaited<Held>, input: NoInfer<In>, scope: HoldScope<E, I>) => unknown
 } & ([From] extends [readonly [string, ...string[]] | readonly [...string[], string]]
@@ -2127,7 +2134,7 @@ type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = 
   // Keep an earlier acquire annotation as a source of inference and allow an
   // undefined selection when acquire comes first.
   <In = undefined, Held = unknown, const From extends HoldFields<R, H> = undefined, A = unknown>(
-    hold: HoldOptions<R, H, E, I, In, Held> & SelectedHold<R, H, E, I, In, Held, From, A>,
+    hold: HoldOptions<R, H, E, I, In, Held> & SelectedHold<R, H, E, I, In, Held, From, HoldAsked<In, A>>,
   ): Lending<Awaited<Held>>
   // TypeScript can check a named update before an inline selector. Try again
   // with args as the sole source of In. The temporary never fits any parameter
@@ -2135,7 +2142,7 @@ type HoldBuilder<R, H extends string, E extends AnyEvent, I extends AnyEvent> = 
   // participate, and a wide acquire parameter cannot widen the selected value.
   <In = never, Held = unknown, const From extends HoldFields<R, H> = undefined, A = unknown>(
     hold: HoldOptions<R, H, E, I, NoInfer<In>, Held> &
-      SelectedHold<R, H, E, I, In, Held, From, A> & { readonly update: unknown },
+      SelectedHold<R, H, E, I, In, Held, From, HoldAsked<In, A>> & { readonly update: unknown },
   ): Lending<Awaited<Held>>
 }
 
@@ -2197,7 +2204,7 @@ type Asked<T> = Settled<T> | null | undefined | false
 type Selecting<A, In, Given extends unknown[]> = AsFound<A> &
   Finding<In, Given, null | undefined | false> &
   ((this: void, ...given: Given) => SettledWhole<In> | null | undefined | false) &
-  NoPromise<In, A>
+  NoPromise<In, A, Unpromising<MakesAny<In, A>>>
 /** The same for the `args` of a run, a write and a call, which ask for nothing by no `null` or `false`. */
 type Making<In, W, A, Given extends unknown[]> = AsFound<A> &
   Finding<In, Given> &
