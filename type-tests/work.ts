@@ -2490,6 +2490,65 @@ export const handedThing = <
   }),
 ]
 
+// What is left of a `T` after a `!`, a `??` or an `if` may still be a promise, where the limit of the `T` says so
+declare const byThingInPart: (of: Partial<User>) => Promise<User>
+type HeldLeft<Perhaps, Later> = { data: { perhaps: Perhaps; later: Later }; calls: { one: 'single' } }
+// holds: work.result-is-awaited
+export const handedWhatIsLeft = <
+  Perhaps extends User | null,
+  Later extends User | Promise<User> | null,
+  Mine extends User,
+>(
+  data: { perhaps: Perhaps; later: Later },
+  user: User,
+  part: Partial<Mine>,
+) => [
+  state<HeldLeft<Perhaps, Later>>()({
+    data,
+    loads: (load) => ({
+      sure: load({ from: ['perhaps'], args: ({ perhaps }) => perhaps!, work: byThing, done: idOf }),
+      either: load({ args: () => data.perhaps ?? user, work: byThing, done: () => {} }),
+      part: load({ args: () => part, work: byThingInPart, done: idOf }),
+    }),
+    calls: ({ single }) => ({ one: single({ args: () => data.perhaps!, work: byThing, done: idOf }) }),
+    write: (write) => write({ done: (outcome) => void outcome.ok, work: byThing, args: (own) => own.perhaps! }),
+    run: (run) =>
+      run({
+        args: ({ perhaps }) => {
+          if (!perhaps) return user
+          return perhaps
+        },
+        work: byThing,
+        done: idOf,
+      }),
+  }),
+  state<HeldLeft<Perhaps, Later>>()({
+    data,
+    loads: (load) => ({
+      // @ts-expect-error what is promised is not there yet
+      sure: load({ from: ['later'], args: ({ later }) => later!, work: byThing, done: idOf }),
+      // @ts-expect-error nor beside something else
+      either: load({ args: () => data.later ?? user, work: byThing, done: () => {} }),
+      // @ts-expect-error nor for one of several things
+      orNone: load({ args: () => (data.later ? data.later : null), work: byThing, done: () => {} }),
+    }),
+    // @ts-expect-error in a call
+    calls: ({ single }) => ({ one: single({ args: () => data.later!, work: byThing, done: idOf }) }),
+    // @ts-expect-error in a write, where the `args` is last
+    write: (write) => write({ done: (outcome) => void outcome.ok, work: byThing, args: (own) => own.later! }),
+    run: (run) =>
+      run({
+        // @ts-expect-error in a run, after an `if`
+        args: ({ later }) => {
+          if (!later) return user
+          return later
+        },
+        work: byThing,
+        done: idOf,
+      }),
+  }),
+]
+
 // What is a promise as well as a `T` is a promise, and so is what a `T` may be by its limit
 declare const byObject: (of: object) => Promise<User>
 // holds: work.result-is-awaited

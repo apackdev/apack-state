@@ -580,7 +580,8 @@ type NotCalled = Plain | (object & { readonly call?: never; readonly apply?: nev
 type NotThenable = Plain | (object & { readonly then?: NotCalled })
 /**
  * `T` without what could be awaited. Where `T` takes any value, what is left is every value but a thenable, so a
- * step declared to give `unknown` is still refused a promise.
+ * step declared to give `unknown` is still refused a promise. A `{}` with no `then` would be a type that asks for no
+ * field, and the compiler says of a `T` with a limit that it has nothing in common with one.
  */
 export type Settled<T> = 0 extends 1 & T
   ? NotThenable
@@ -588,7 +589,9 @@ export type Settled<T> = 0 extends 1 & T
     ? NotThenable
     : T extends Plain
       ? T
-      : T & { readonly then?: NotCalled }
+      : Same<T, {}> extends true
+        ? Unpromised
+        : T & { readonly then?: NotCalled }
 /**
  * The same for what an `args` makes, which may be of a `T` of a helper. That is asked for as it is, since a field of
  * the data whose `T` may be a text or a `null` passes for itself, and for none of several things. That it is no promise
@@ -598,15 +601,10 @@ export type Settled<T> = 0 extends 1 & T
  */
 type SettledWhole<T> =
   Unsure<T> extends never
-    ? SettledKnown<T>
+    ? Settled<T>
     : 0 extends 1 & T
       ? NotThenable
       : T & (unknown extends T ? NotThenable : Anything)
-/**
- * What is known is asked for with no `then`. For work that takes a `{}` that would ask for no field at all, and the
- * compiler says that a `T` with a limit has nothing in common with it, as one that may be a `null` in a load.
- */
-type SettledKnown<T> = T extends unknown ? (Same<T, {}> extends true ? Unpromised : Settled<T>) : never
 /**
  * That an `args` makes no promise, where what it makes has a `T` of a helper. It is asked of what is made, without the
  * `null` that this may be. Asked for one of several things, as for a `null` or what is no promise, the compiler looks
@@ -618,8 +616,22 @@ type SettledKnown<T> = T extends unknown ? (Same<T, {}> extends true ? Unpromise
 type NoPromise<In, A> =
   Unsure<In> extends never
     ? unknown
-    : Unpromising<MadeBy<[A] extends [(...given: never) => unknown] ? A : () => In & {}, null | void>>
-type Unpromising<Made> = true extends Fitting<Made, [Unpromised]> | Fitting<Made, [null | void]> ? unknown : never
+    : Unpromising<Makes<[A] extends [(...given: never) => unknown] ? A : () => In & {}>>
+/** What an `args` makes, as a list of one: what `MadeBy` is, with nothing left out of it. */
+type Makes<A> = A extends (...given: never) => infer Made ? [Made] : never
+type Unpromising<Made> = true extends
+  | Fitting<Made extends [infer One] ? [Beheld<One>] : never, [Unpromised]>
+  | Fitting<Made, [null | void]>
+  ? unknown
+  : never
+/**
+ * Each thing that is made and is no `null`, as it is to be asked whether it is a promise. What is left of a `T` after
+ * an `own!`, an `own ?? user` or an `if (own)` is a `T & {}`, and by its `{}` that passes for anything. So it is asked
+ * as the `T`, whose limit says what it may be. The compiler finds that `T` at once in a field, and in a `T & {}` by
+ * itself only once it knows the `T`.
+ */
+type Beheld<One> = One extends null | void ? never : Same<One, {}> extends true ? Unpromised : Whole<One>
+type Whole<One> = { made: One } extends { made: (infer T) & {} } ? T : never
 /**
  * What there is that is no promise. It asks for a `constructor`, which any such thing has: of a type that asks for no
  * field the compiler says that a `T` with a limit that asks for none has nothing in common with it. A text has it too

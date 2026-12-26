@@ -14,6 +14,8 @@ declare function syncBoth(current: number, target: number): void
 declare function syncBoth(current: string, target: string): void
 declare const close: (current: number) => void
 declare const byAnything: <T>(of: T) => Promise<Watcher>
+declare const byThing: (of: {}) => number
+declare const noteLater: <Note>(data: { readonly note: Note }) => Promise<Note>
 declare const byCount: (count: number) => Promise<Watcher>
 declare const noteOf: <D extends { readonly note: unknown }>(data: D) => D['note']
 declare const byKind: <K extends 'all' | 'some'>(kind: K) => Promise<Watcher>
@@ -93,6 +95,9 @@ export const watching = state<S, never, {}, Report>()({
     // @ts-expect-error it is given the data and nothing else
     pastRest: hold({ from: ['revision'], args: (...all) => all[1].revision, acquire: byCount, release() {} }),
     generic: hold({ from: ['note'], args: noteOf, acquire: byAnything, release() {} }),
+    genericToThing: hold({ from: ['note'], args: noteOf, acquire: byThing, release() {} }),
+    // @ts-expect-error what it selects is promised
+    genericLater: hold({ from: ['note'], args: noteLater, acquire: byThing, release() {} }),
     // @ts-expect-error what it selects is no number
     genericWrong: hold({ from: ['note'], args: noteOf, acquire: byCount, release() {} }),
     // @ts-expect-error a kind that there is not
