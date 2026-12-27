@@ -28,8 +28,9 @@ interface Entry {
   readonly step: object
   readonly position: Position
 }
-// Incompatible draft versions must compose through the public function.
-const HANDLERS = Symbol.for('@apackdev/state/step-handlers/v4')
+// Installations whose drafts differ must compose through the public function.
+// The number of this key is that of DRAFTS.
+const HANDLERS = Symbol.for('@apackdev/state/step-handlers/v1')
 const handlers = globalThis as { [HANDLERS]?: WeakMap<object, Entry> }
 const entries = (handlers[HANDLERS] ??= new WeakMap<object, Entry>())
 
@@ -236,9 +237,10 @@ class Drafts implements Adapter {
     return run()
   }
 }
-// Version these tables and Inspected together. Earlier installations
-// keep completed targets and patch metadata in separate weak maps.
-const DRAFTS = Symbol.for('@apackdev/state/drafts/v6')
+// An installation reads the tables of another one that has the same keys, so
+// HANDLERS, DRAFTS and CHANGE share a number. It stays 1 until a release has
+// users: until then no two installations of different commits are in a process.
+const DRAFTS = Symbol.for('@apackdev/state/drafts/v1')
 const shared = globalThis as { [DRAFTS]?: WeakMap<object, Drafts> }
 const drafts = (shared[DRAFTS] ??= new WeakMap<object, Drafts>())
 // A saved table must still identify its own move after its handler returns.
@@ -661,7 +663,7 @@ class Inspected {
     return new Handover(payload?.result, this.#header, group ?? draftsOf(this.data))
   }
 }
-const CHANGE = Symbol.for('@apackdev/state/inspected-change/v6')
+const CHANGE = Symbol.for('@apackdev/state/inspected-change/v1')
 const registry = globalThis as { [CHANGE]?: typeof Inspected }
 const Change = (registry[CHANGE] ??= Inspected)
 export type Change = Inspected

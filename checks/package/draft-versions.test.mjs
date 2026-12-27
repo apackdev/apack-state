@@ -1,13 +1,13 @@
-// A process may load an older installation before this one. The earlier
+// A process may load an installation of another version before this one, whose
 // change class expects its draft resolution tables to have a different shape.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-test('an older installation cannot take over a direct edit', async (t) => {
-  const installed = [3, 4, 5].flatMap((version) => [
+test('an installation of another version cannot take over a direct edit', async (t) => {
+  const installed = [2, 3].flatMap((version) => [
     Symbol.for('@apackdev/state/drafts/v' + version),
     Symbol.for('@apackdev/state/inspected-change/v' + version),
-    Symbol.for('@apackdev/state/step-handlers/v' + (version - 2)),
+    Symbol.for('@apackdev/state/step-handlers/v' + version),
   ])
   const previous = installed.map((key) => globalThis[key])
   t.after(() => {
@@ -16,10 +16,10 @@ test('an older installation cannot take over a direct edit', async (t) => {
       else Reflect.deleteProperty(globalThis, key)
     }
   })
-  const legacy = () => {
+  const incompatible = () => {
     throw Error('used an incompatible draft implementation')
   }
-  for (const key of installed) globalThis[key] = { get: legacy, set: legacy, known: legacy }
+  for (const key of installed) globalThis[key] = { get: incompatible, set: incompatible, known: incompatible }
   const { state, system } = await import('../../package/index.ts')
   const { manualClock } = await import('../../package/testing.ts')
   const defects = []
