@@ -13,7 +13,7 @@ export type InvokeWork = (input: unknown, scope: WorkScope, holdFailure?: (repor
 
 // Rebuilding a definition in any compatible installation reuses the exact
 // wrapper's entry point. No per-call state belongs to the signal or result.
-const WORK = Symbol.for('@apackdev/state/work-entry/v2')
+const WORK = Symbol.for('@apackdev/state/work-entry/v1')
 const shared = globalThis as { [WORK]?: WeakMap<object, InvokeWork> }
 const entries = (shared[WORK] ??= new WeakMap<object, InvokeWork>())
 
