@@ -125,6 +125,354 @@ export function nestedLists({ nested }: Read<{ nested: NestedLists }>) {
   return { first, name, child, opaque, records, tagged, source, slot }
 }
 
+// A type may hold itself in a list, as one for JSON does, and in a tuple
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
+type Folder = { name: string; folders: Folder[]; sizes: [number, Folder[]] }
+type Frozen = { name: string } | readonly Frozen[]
+type Sum = { name: string } | [Sum, Sum]
+type Pair = { name: string } | readonly [Pair, Pair]
+type Group = { name: string } | [Group, ...Group[]]
+type Fixed = { name: string } | readonly [Fixed, ...Fixed[]]
+type Maybe = { name: string } | [Maybe, Maybe?]
+type Noted = { name: string } | (Noted[] & { readonly note?: 'a' })
+type Rule = { field: string } | ['and', Rule, Rule] | ['or', Rule, Rule] | ['not', Rule] | ['any', ...Rule[]]
+type Alike<A, B> = (<X>() => X extends A ? 1 : 2) extends <X>() => X extends B ? 1 : 2 ? true : false
+type Nested = { json: Json; list: Json[]; fixed: readonly Json[]; folder: Folder; frozen: Frozen; sum: Sum }
+
+// holds: data.read-only-through
+export function heldInItself({ list, nested }: Read<{ list: Json[]; nested: Nested }>) {
+  const whole: Json = nested.json
+  const folder: Folder = nested.folder
+  const frozen: Frozen = nested.frozen
+  const sum: Sum = nested.sum
+  nested.list.push([1, { of: null }])
+  nested.folder.sizes[1].push(folder)
+  // @ts-expect-error a list that a field holds is not changed in place
+  list.push(1)
+  // @ts-expect-error nor is one further in that was declared read-only
+  nested.fixed.push(1)
+  // @ts-expect-error a list further in takes only what it was declared to hold
+  nested.list.push(undefined)
+  // What is left until it is asked for is a list still and nothing beside it, as a mistake then says
+  const plain: Alike<typeof nested.list, (typeof nested.list)[number][]> = true
+  const listed = 'length' in nested.frozen ? nested.frozen : []
+  const fixedPlain: Alike<typeof listed, readonly (typeof listed)[number][]> = true
+  const first = nested.list[0]
+  // @ts-expect-error an entry of a table is not assigned, however far in
+  if (typeof first === 'object' && first !== null && !Array.isArray(first)) first['of'] = 1
+  // @ts-expect-error nor is a field
+  nested.folder.folders[0]!.folders[0]!.name = 'renamed'
+  // @ts-expect-error nor is a list that holds itself changed where it was declared read-only
+  if ('length' in nested.frozen) nested.frozen.push({ name: 'one' })
+  const inner = 'length' in nested.frozen ? nested.frozen[0] : undefined
+  // @ts-expect-error nor a field of what a read-only list holds
+  if (inner !== undefined && 'name' in inner) inner.name = 'renamed'
+  // @ts-expect-error nor of what a tuple holds
+  if ('length' in nested.sum && 'name' in nested.sum[1]) nested.sum[1].name = 'renamed'
+  // @ts-expect-error what is read of it is still the type that it was
+  const text: string = nested.json
+  return { whole, folder, frozen, sum, plain, fixedPlain, text }
+}
+
+type Element = string | [tag: string, attributes: unknown, children: Element[]]
+type Late = { name: string } | ['all', number, ...Late[]]
+type Red = { red: string } | Blue[]
+type Blue = { blue: string } | Red[]
+type Low = { low: string } | Mid[]
+type Mid = { mid: string } | Top[]
+type Top = { mid: string } | Top[] | Low[]
+type One = { one: string } | Two[]
+type Two = { two: string } | Three[]
+type Three = { three: string } | Four[]
+type Four = { four: string } | Five[]
+type Five = { five: string } | One[]
+type Tuples = {
+  sum: Sum
+  pair: Pair
+  group: Group
+  fixed: Fixed
+  maybe: Maybe
+  element: Element
+  late: Late
+  noted: Noted
+  rule: Rule
+  rows: [Low[][], Red[][], One[][]]
+}
+
+// holds: data.read-only-through
+export function heldInTuples({ of }: Read<{ of: Tuples }>) {
+  const whole: Omit<Tuples, 'late'> = of
+  const { sum, pair, group, fixed, maybe, noted } = of
+  if ('length' in sum) {
+    const [left, right]: [Sum, Sum] = sum
+    // @ts-expect-error what a tuple holds is as read-only where it is gone through
+    for (const each of sum) if ('name' in each) each.name = 'renamed'
+    // @ts-expect-error also by its methods
+    sum.forEach((each) => 'name' in each && (each.name = 'renamed'))
+    void [left, right]
+  }
+  if ('length' in pair) {
+    const [left] = pair
+    // @ts-expect-error a tuple is as read-only as it was declared
+    pair[0] = left
+    // @ts-expect-error and has no method to change it
+    pair.push(left)
+    const copied: Pair = [...pair]
+    // @ts-expect-error nor has it more items than it was declared with
+    void [copied, pair[2]]
+  }
+  if ('length' in group) {
+    group.push({ name: 'one' })
+    // @ts-expect-error nothing that a tuple with a rest holds can be assigned
+    if ('name' in group[0]) group[0].name = 'renamed'
+    const [, ...rest] = group
+    // @ts-expect-error nor what is in the rest
+    rest.forEach((each) => 'name' in each && (each.name = 'renamed'))
+  }
+  if ('length' in fixed) {
+    // @ts-expect-error and one that was declared read-only is not changed
+    fixed.push({ name: 'one' })
+    // @ts-expect-error nor what it holds
+    if ('name' in fixed[0]) fixed[0].name = 'renamed'
+    const [, ...rest] = fixed
+    // @ts-expect-error nor what is in its rest
+    rest.forEach((each) => 'name' in each && (each.name = 'renamed'))
+  }
+  if ('length' in maybe) {
+    const [, second]: [Maybe, Maybe?] = maybe
+    // @ts-expect-error an item that may be missing may be missing still
+    const given: Maybe = maybe[1]
+    void [second, given]
+  }
+  const count: number = 'length' in of.late ? of.late[1] : 0
+  // @ts-expect-error a tuple with a rest after two items is read, but not taken for its own type
+  const late: Late = of.late
+  const note: 'a' | undefined = 'length' in noted ? noted.note : undefined
+  // @ts-expect-error a tuple is not taken for one that holds something else
+  const other: string | [string, string] = of.sum
+  return { whole, count, late, note, other }
+}
+
+type Sized =
+  | { name: string }
+  | [Sized]
+  | readonly [Sized]
+  | [Sized, Sized]
+  | readonly [Sized, Sized]
+  | [Sized, Sized, Sized]
+  | readonly [Sized, Sized, Sized]
+  | [Sized, Sized, Sized, Sized]
+  | readonly [Sized, Sized, Sized, Sized]
+  | [Sized, Sized, Sized, Sized, Sized]
+  | readonly [Sized, Sized, Sized, Sized, Sized]
+  | [Sized, Sized, Sized, Sized, Sized, Sized]
+  | readonly [Sized, Sized, Sized, Sized, Sized, Sized]
+type Been = Read<{ at: { sized: Sized } }>['at']['sized']
+type OfLength<N> = Extract<Been, { length: N }>
+type Pushed<T> = T extends unknown[] ? 'pushed' : 'fixed'
+
+// holds: data.read-only-through
+/** A tuple of up to five items is a tuple of what is read of each, and a longer one has each at its place. */
+export const sized: [
+  Alike<OfLength<1>, [Been] | readonly [Been]>,
+  Alike<OfLength<2>, [Been, Been] | readonly [Been, Been]>,
+  Alike<OfLength<3>, [Been, Been, Been] | readonly [Been, Been, Been]>,
+  Alike<OfLength<4>, [Been, Been, Been, Been] | readonly [Been, Been, Been, Been]>,
+  Alike<OfLength<5>, [Been, Been, Been, Been, Been] | readonly [Been, Been, Been, Been, Been]>,
+  Alike<OfLength<6>[5], Been>,
+  Alike<Pushed<OfLength<6>>, 'pushed' | 'fixed'>,
+] = [true, true, true, true, true, true, true]
+export function longer(of: OfLength<6>, pushed: Extract<OfLength<6>, unknown[]>): Sized[] {
+  // @ts-expect-error what a longer one holds is as read-only by its methods
+  of.forEach((each) => 'name' in each && (each.name = 'renamed'))
+  // @ts-expect-error also where it can be added to
+  pushed.forEach((each) => 'name' in each && (each.name = 'renamed'))
+  return [of, pushed]
+}
+
+// A type with several tuples that hold it does not keep the compiler busy, though nothing here reads it
+export const ruled = state<{ data: { shown: { rule: Rule }; count: number } }>()({
+  data: { shown: { rule: ['not', { field: 'name' }] }, count: 1 },
+  run: (run) => run({ args: ({ count }) => count, work: (count) => count, done: () => {} }),
+})
+
+// One of a helper's own `T` beside lists of itself has no end that the compiler could tell
+type Nest<T> = T | Nest<T>[]
+// @ts-expect-error so it is too deep in the helper
+export const nestOf = <T extends { id: string }>(of: Read<{ at: { nest: Nest<T> } }>) => of.at.nest
+export const knownNest = (of: Read<{ at: { nest: Nest<string> } }>): Nest<string> => of.at.nest
+
+// Nor does one that is declared within a function
+export function declaredWithin() {
+  type Step = 'a' | readonly Step[][]
+  const stepOf = (of: Read<{ at: { step: Step } }>): Step => of.at.step
+  const kept = state<{ data: { step: Step } }>()({ data: { step: 'a' } })
+  void [stepOf, kept]
+}
+
+// An interface that holds another of itself, and that another, is what it was declared
+interface Grown<T> extends Array<Grown<T[]>> {
+  last: T
+}
+export const grownOf = (of: Read<{ at: { grown: Grown<string>; all: Grown<string>[] } }>): Grown<string>[] => [
+  of.at.grown,
+  ...of.at.all,
+]
+
+// One that holds a longer list of itself each time has no last one, which is told at once
+type Longer<T> = { last: T } | Longer<T[]>[]
+// @ts-expect-error so it is too deep
+export const longerOf = (of: Read<{ at: { longer: Longer<string> } }>) => of.at.longer
+// @ts-expect-error also where it is given back as what it was declared
+export const longerBack = (of: Read<{ at: { longer: Longer<number> } }>): Longer<number> => of.at.longer
+
+// Four hundred kinds of tuple, each with lists of its own, are no deeper than one
+type Digit = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9
+type Kind = `${0 | 1 | 2 | 3}${Digit}${Digit}`
+type Command = { [K in Kind]: [kind: K, at: `x${K}`[], options: `y${K}`[]] }[Kind]
+export const commandOf = (of: Read<{ at: { all: Command[] } }>): Command | undefined => of.at.all[0]
+
+type Grid<Id> = { cells: { id: Id }[][][]; loose: ({ id: Id } | {}[])[][][][] }
+
+// holds: data.read-only-through
+export function cellsOf(of: Read<{ at: Grid<number> }>) {
+  const same: Read<{ at: Grid<number> }> = of
+  // @ts-expect-error what three lists in each other hold is compared as what one holds
+  const cells: Read<Grid<string>>['cells'] = of.at.cells
+  // @ts-expect-error also where a list in them would take each of them
+  const loose: Read<Grid<string>>['loose'] = of.at.loose
+  return { same, cells, loose }
+}
+
+// Its declaration can be written, which the compiler refuses where it is too long
+export function rowsOf<T extends { id: string }>(of: Read<{ rows: T[] }>) {
+  return of.rows
+}
+
+// A helper's own rows are given back as they are, though one of their fields holds itself
+export function keepRows<T extends { json: Json }>(data: { rows: T[]; first: T }) {
+  return state<{ data: { rows: T[]; first: T } }, { type: 'KEEP' }>()({
+    data,
+    on: {
+      KEEP: (_event, { data }) => ({ data: { rows: data.rows.filter((row) => row.json !== null), first: data.first } }),
+    },
+  })
+}
+
+interface Rows<T> extends Array<T> {}
+export function flatRows<T extends { id: string }>(data: { groups: T[][]; all: T[]; page: { rows: Rows<T> } }) {
+  return state<{ data: { groups: T[][]; all: T[]; page: { rows: Rows<T> } } }, { type: 'FLAT' }>()({
+    data,
+    on: { FLAT: (_event, { data }) => ({ data: { all: data.groups.flat(), page: data.page } }) },
+  })
+}
+
+export function mixRows<T extends { json: Json }>(data: { first: T }) {
+  // @ts-expect-error a row is not what one of its fields holds
+  return state<{ data: { first: T } }, { type: 'MIX' }>()({
+    data,
+    on: { MIX: (_event, { data }) => ({ data: { first: data.first.json } }) },
+  })
+}
+
+type Saving = {
+  here: { files: { events: { type: 'SAVED'; json: Json }; asks: { SAVE: { args: { json: Json }; answer: number } } } }
+  peers: { window: { events: never; asks: { SHOW: { args: { json: Json }; answer: number } } } }
+  views: { files: { like: { args: { json: Json }; rows: number } } }
+}
+type Saved = { data: { doc: { json: Json } } }
+type SavedEvent = { type: 'SET'; json: Json } | { type: 'TELL' }
+const saved: Saved = { data: { doc: { json: [1, { of: null }] } } }
+const saving = defineNet<Saving>({ peers: { window: true } }).state<Saved, SavedEvent>()
+declare const save: (of: { json: Json }) => Promise<number>
+declare const late: () => Json
+
+// Wherever it is read it is handed on: to a change, an event, a call, an ask and a view
+// holds: data.read-only-through
+export const jsonHandedOn = [
+  saving({
+    ...saved,
+    on: {
+      SET: (event) => ({ data: { doc: { json: event.json } } }),
+      TELL: (_event, { data, tell }) => tell('files', { type: 'SAVED', json: data.doc.json }),
+    },
+  }),
+  saving({
+    ...saved,
+    on: {
+      // @ts-expect-error a value that is not one for JSON is no change
+      SET: (event) => ({ data: { doc: { json: () => event.json } } }),
+      // @ts-expect-error nor is it told
+      TELL: (_event, { data, tell }) => tell('files', { type: 'SAVED', json: () => data.doc.json }),
+    },
+  }),
+  saving({
+    ...saved,
+    loads: (load) => ({
+      own: load({ from: ['doc'], args: ({ doc }) => ({ json: doc.json }), work: save, done: () => {} }),
+      asked: load('files', 'SAVE', { from: ['doc'], args: ({ doc }) => ({ json: doc.json }), done: () => {} }),
+      shown: load({ peer: 'window' }, 'SHOW', {
+        from: ['doc'],
+        args: ({ doc }) => ({ json: doc.json }),
+        done: () => {},
+      }),
+    }),
+    follows: (follow) => ({
+      like: follow({
+        feature: 'files',
+        view: 'like',
+        from: ['doc'],
+        args: ({ doc }) => ({ json: doc.json }),
+        updated: () => {},
+      }),
+    }),
+  }),
+  saving({
+    ...saved,
+    loads: (load) => ({
+      // @ts-expect-error a value that is not one for JSON is not asked with
+      asked: load('files', 'SAVE', { from: ['doc'], args: () => ({ json: late }), done: () => {} }),
+      // @ts-expect-error nor of a peer
+      shown: load({ peer: 'window' }, 'SHOW', { args: () => ({ json: late }), done: () => {} }),
+    }),
+    follows: (follow) => ({
+      // @ts-expect-error nor is a view followed with it
+      like: follow({ feature: 'files', view: 'like', args: () => ({ json: late }), updated: () => {} }),
+    }),
+  }),
+  state<Saved & { calls: { save: 'single' } }>()({
+    ...saved,
+    calls: ({ single }) => ({
+      save: single({ args: () => saved.data.doc, work: save, done: () => {} }),
+    }),
+  }),
+  state<Saved & { calls: { save: 'single' } }>()({
+    ...saved,
+    calls: ({ single }) => ({
+      // @ts-expect-error what a call's args gives is what its work takes
+      save: single({ args: () => ({ json: late }), work: save, done: () => {} }),
+    }),
+  }),
+  state<Saved>()({
+    ...saved,
+    run: (run) => run({ args: ({ doc }) => ({ json: doc.json }), work: save, done: () => {} }),
+  }),
+  state<Saved>()({
+    ...saved,
+    // @ts-expect-error and so is what the args of a run gives
+    run: (run) => run({ args: ({ doc }) => ({ json: () => doc.json }), work: save, done: () => {} }),
+  }),
+  state<Saved, never, { PUT: { args: { json: Json }; answer: Json } }>()({
+    ...saved,
+    answers: { PUT: ({ json }, { data }) => ({ answer: [json, data.doc.json] }) },
+  }),
+  state<Saved, never, { PUT: { args: { json: Json }; answer: Json } }>()({
+    ...saved,
+    // @ts-expect-error an answer is of the type that its ask declares
+    answers: { PUT: ({ json }) => ({ answer: () => json }) },
+  }),
+]
+
 // holds: data.read-only-through
 export const handled = [
   state<Shelf, ShelfEvent>()({

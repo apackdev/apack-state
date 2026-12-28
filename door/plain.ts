@@ -6,8 +6,12 @@ import type { Refused } from './shadow.ts'
 type Whole = string | number | bigint | boolean | symbol | null | undefined
 type Bytes = ArrayBufferLike | ArrayBufferView
 
-/** Strict type identity (not structural assignability), so plain records with `name`/`message`/`stack` are not confused with `Error`. */
-export type Exact<A, B> = (<V>() => V extends A ? 1 : 2) extends <V>() => V extends B ? 1 : 2 ? true : false
+/**
+ * Strict type identity (not structural assignability), so plain records with `name`/`message`/`stack` are not confused
+ * with `Error`. The compiler compares the two functions by inferring one from the other first, which has no end for
+ * two lists that hold themselves, so `NoInfer` keeps it from doing so.
+ */
+export type Exact<A, B> = (<V>() => V extends NoInfer<A> ? 1 : 2) extends <V>() => V extends B ? 1 : 2 ? true : false
 
 /** Whether `T` is one of `Seen`, by type identity, so recursive plain types stop cleanly without a shallow depth cap. */
 type SeenIn<T, Seen> = [Seen] extends [never]
