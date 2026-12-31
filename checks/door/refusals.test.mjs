@@ -3,7 +3,8 @@
 // `type-tests/calls.ts` hold.
 //
 // It is compiled as everything here is, and what may be missing is then not what may be `undefined`. A program may be
-// compiled without that, and what it may write then is held here as well.
+// compiled without that, and what it may write then is held here as well. So is a list that is too long to write out in
+// `type-tests/beside.ts`.
 //
 //   node --test 'checks/**/*.test.mjs'
 import { deepStrictEqual as equal } from 'node:assert'
@@ -15,11 +16,14 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url))
 
-const DECLARED = `import { state, type Outcome } from '../../door/index.ts'
+const DECLARED = `import { defineNet, state, type Outcome } from '../../door/index.ts'
 type User = { id: string }
 declare const user: (id: string) => Promise<User>
 declare const userNow: () => Promise<User>
 declare const page: (of: { limit?: number }) => Promise<number>
+declare const either: boolean
+declare const pageAt: (of: { n: number }) => Promise<number>
+declare const ofKind: (of: { n: number; kind?: 'a' | 'b' }) => Promise<number>
 declare const get: <T>(path: string) => Promise<T>
 declare const copyOf: <T extends object>(input: T) => Promise<Readonly<T>>
 declare const download: () => Promise<number> & { cancel(): void }
@@ -42,6 +46,17 @@ const keyed = state<Shape & { calls: { go: 'each' } }>()
 const asked = state<Shape, never, { GET: { args: string; answer: number } }>()
 const timed = state<Shape & { arms: { t: 'single' } }>()
 const timedAtArm = state<Shape & { arms: { t: { single: 'at arm' } } }>()
+type Kind = { n: number; kind?: 'a' | 'b'; on?: true; two?: [number, number]; row?: { id: string; go?(): number } }
+type Asks = {
+  KIND: { args: Kind; answer: number }
+  NAME: { args: { kind?: string; row?: Kind['row'] }; answer: number }
+  PAGE: { args: { limit?: number }; answer: number }
+  ROWS: { args: { rows: { id: string }[] }; answer: number }
+}
+type Views = { items: { [K in keyof Asks]: { args: Asks[K]['args']; rows: number } } }
+const netted = defineNet<{ here: {}; peers: { far: { events: never; asks: Asks } }; views: Views }>({
+  peers: { far: true },
+}).state<Shape>()
 const data = { n: 0, at: '' }
 `
 
@@ -57,6 +72,12 @@ const HOLD = (options) => `of({ data, holds: (hold) => ({ it: hold(${options}) }
 const ANSWER = (options) => `asked({ data, answers: (answer) => ({ GET: answer(${options}) }) })`
 const TIMER = (options) => `timed({ data, arms: ({ single }) => ({ t: single(${options}) }) })`
 const AT_ARM = (options) => `timedAtArm({ data, arms: ({ single }) => ({ t: single(${options}) }) })`
+/** An ask of a peer and a follow of a view, each of which takes a `Kind`, by what its `args` is. */
+const PEER = (args, ask = 'KIND') =>
+  `netted({ data, loads: (load) => ({ it: load({ peer: 'far' }, '${ask}', { from: ['n'], args: ${args}, done() {} }) }) })`
+const VIEW = (args, view = 'KIND') =>
+  `netted({ data, follows: (follow) => ({ it: follow({ from: ['n'], feature: 'items', view: '${view}', args: ${args}, ` +
+  'updated() {} }) }) })'
 /** Any of these in a helper that is generic in what it has. */
 const HELPER = (program) => `void (<T,>(own: T) => ${program})`
 
@@ -82,8 +103,19 @@ const NO_OUTCOME = eachSays(
 const HANDED = 'a done is handed what a promise settles with, and never a promise'
 const NOTHING_IN_COMMON =
   "Type '{ limti: number; }' has no properties in common with type '{ limit?: number; } & { readonly then?: NotCalled; }'."
+const ONE_LACKS =
+  `Type '{ m: number; }' is not assignable to type ` +
+  `'false | ({ n: number; } & { readonly then?: NotCalled; }) | null | undefined'.`
 const CALLED = `Type '(done: () => void) => void' is not assignable to type 'NotCalled'.`
 const NOT_HANDED = (work) => `Type '${work}' is not assignable to type 'Refused<"work takes what it is handed">'.`
+const NOT_GIVEN = (args) =>
+  `Type '${args}' is not assignable to type 'Refused<"an ask or a view takes what it is given">'.`
+const TEXT_NO_NUMBER = `Type 'string' is not assignable to type 'number'.`
+const NO_KIND = `Type '"c"' is not assignable to type '"a" | "b"'.`
+/** Where the first of two functions is wrong and takes nothing, the compiler says it of the other. 5.7 takes them. */
+const SAID_OF_OTHER = NOT_GIVEN('(this: undefined, { n }: { readonly n: number; }) => { n: number; }')
+const SAID_OF_NONE = NOT_GIVEN('(this: undefined, _data: { readonly n: number; }) => {}')
+const BY_LATER = { typescript: SAID_OF_OTHER, 'typescript-6': SAID_OF_OTHER }
 const SETTLED_UNLIKE = (work) =>
   `Type '${work}' is not assignable to type 'Refused<"a done takes what its work settles with">'.`
 const NO_PROMISE = (work) => `Type '${work}' is not assignable to type 'Refused<"${HANDED}">'.`
@@ -124,6 +156,11 @@ const mistakes = [
     'a load that misspells the only field its work asks for',
     LOAD('{ args: () => ({ limti: 1 }), work: page, done: count }'),
     NOT_HANDED('(of: { limit?: number; }) => Promise<number>'),
+  ],
+  [
+    'a load whose args is either of two functions, of which the second lacks what its work asks for',
+    LOAD('{ args: either ? () => ({ n: 1 }) : () => ({ m: 1 }), work: pageAt, done: count }'),
+    ONE_LACKS,
   ],
   [
     'a load whose work is handed nothing',
@@ -184,6 +221,19 @@ const mistakes = [
     CALL('{ args: ({ n }) => ({ limti: n }), work: page, done: count }'),
     NOT_HANDED('(of: { limit?: number; }) => Promise<number>'),
   ],
+  [
+    'a load that is either of two, of which the second makes a kind that its work does not take',
+    LOAD(
+      "either ? { from: ['n'], args: () => ({ n: 1 }), work: ofKind, done: count } : " +
+        "{ from: ['n'], args: (data) => ({ n: data.n, kind: 'c' }), work: ofKind, done: count }",
+    ),
+    `Type '"c"' is not assignable to type '"a" | "b"'.`,
+  ],
+  [
+    'a call whose args is either of two functions, of which the second lacks what its work asks for',
+    CALL('{ args: either ? () => ({ n: 1 }) : () => ({ m: 1 }), work: pageAt, done: count }'),
+    `Property 'n' is missing in type '{ m: number; }' but required in type '{ n: number; }'.`,
+  ],
   ['a run that misspells it', RUN('{ args: ({ n }) => ({ limti: n }), work: page, done: count }'), NOTHING_IN_COMMON],
   [
     'a write that misspells it',
@@ -232,6 +282,28 @@ const mistakes = [
     `Type 'T' is not assignable to type 'HoldInput<T>'.`,
   ],
   ['a run whose done takes something else', RUN('{ work: userNow, done: count }'), USER_NO_NUMBER],
+  [
+    'a run whose args is either of two functions, of which the first makes something else',
+    RUN('{ args: either ? ({ at }) => ({ limit: at }) : () => ({}), work: page, done: count }'),
+    TEXT_NO_NUMBER,
+  ],
+  [
+    'a run of which the second does',
+    RUN('{ args: either ? () => ({}) : ({ at }) => ({ limit: at }), work: page, done: count }'),
+    TEXT_NO_NUMBER,
+  ],
+  [
+    'a call of which the second does',
+    CALL('{ args: either ? () => ({}) : ({ at }) => ({ limit: at }), work: page, done: count }'),
+    TEXT_NO_NUMBER,
+  ],
+  [
+    'a hold that is updated, of which the first does',
+    HOLD(
+      "{ from: ['at'], args: either ? ({ at }) => ({ limit: at }) : () => ({}), acquire: page, update() {}, release() {} }",
+    ),
+    TEXT_NO_NUMBER,
+  ],
   ['a write whose done takes something else', WRITE('{ work: userNow, done: count }'), USER_NO_NUMBER],
   ['an answer whose done takes something else', ANSWER('{ work: user, done: counts }'), USER_NO_NUMBER],
   [
@@ -255,6 +327,83 @@ const mistakes = [
     `Type 'string' is not assignable to type 'number'.`,
   ],
 ]
+
+for (const [what, asked] of [
+  ['an ask of a peer', PEER],
+  ['a follow', VIEW],
+]) {
+  const first = (made) => asked(`either ? () => ({ n: 1, ${made} }) : ({ n }) => ({ n })`)
+  mistakes.push(
+    [`${what} that makes any text for a kind`, first('kind: data.at'), BY_LATER],
+    [`${what} that makes a kind that only another of its net takes`, first("kind: 'c'"), BY_LATER],
+    [`${what} that makes a false for a true`, first('on: false'), BY_LATER],
+    [`${what} that makes a list of one for a pair`, first('two: [1]'), BY_LATER],
+    [
+      `${what} of which the first function makes another kind`,
+      asked("either ? ({ n }) => ({ n, kind: 'c' }) : () => ({ n: 1 })"),
+      NO_KIND,
+    ],
+    [`${what} of which the second does`, asked("either ? () => ({ n: 1 }) : ({ n }) => ({ n, kind: 'c' })"), NO_KIND],
+  )
+}
+
+mistakes.push([
+  'a follow of a view that needs nothing, of which the second function makes what it does not take',
+  VIEW('either ? (_data) => ({}) : () => ({ limti: 1 })', 'PAGE'),
+  { typescript: SAID_OF_NONE, 'typescript-6': SAID_OF_NONE },
+])
+
+// Beside a third the compiler drops one that makes another kind, where one that takes the data makes less
+const THREE = "either ? () => ({ n: 1, kind: 'c' }) : data.n > 1 ? ({ n }) => ({ n }) : () => null"
+for (const [name, of] of Object.entries({ 'an ask of a peer': PEER, 'a follow': VIEW })) {
+  mistakes.push([`${name} of which one of three functions makes another kind`, of(THREE), BY_LATER])
+}
+
+// Of a table within that is wrong its field is named, also beside a method that uses `this`, and never that the whole is
+// no `false`
+for (const [name, of] of Object.entries({ 'an ask of a peer': PEER, 'a follow': VIEW })) {
+  const row = 'row: { id: 1, go() { return this.id.length } }'
+  mistakes.push(
+    [`${name} with a wrong field in a table within`, of('({ n }) => ({ n, row: { id: 1 } })'), NUMBER_NO_TEXT],
+    [`${name} that needs nothing, with a method beside that`, of(`() => ({ ${row} })`, 'NAME'), NUMBER_NO_TEXT],
+    [`${name} that may make another table too`, of(`({ n }) => (n > 1 ? { n, ${row} } : { n })`), NUMBER_NO_TEXT],
+    [`${name} that may make nothing`, of(`({ n }) => n > 1 && { n, ${row} }`), NUMBER_NO_TEXT],
+    [`${name} that may make a null`, of(`({ n }) => (n > 1 ? { n, ${row} } : null)`), NUMBER_NO_TEXT],
+    [
+      `${name} of either of two functions, with a method beside that`,
+      of(`either ? () => ({ n: 1, ${row} }) : () => null`),
+      NUMBER_NO_TEXT,
+    ],
+  )
+}
+
+// A method that uses what its table has not is told so of the table as it is written
+mistakes.push([
+  'an ask with a method that uses a field which its table has not',
+  PEER("({ n }) => ({ n, row: { id: 'a', go(): number { return this.size } } })"),
+  `Property 'size' does not exist on type '{ id: string; go(): number; }'.`,
+])
+mistakes.push([
+  'an ask with a method that uses a field which only one of its rows has',
+  PEER("() => ({ rows: [{ id: 'a', size: 1 }, { id: 'b' }], go(): number { return this.rows[0]!.size } })", 'ROWS'),
+  `Property 'size' does not exist on type '{ id: string; }'.`,
+])
+
+// A misspelt name is told with those there are
+mistakes.push([
+  'a follow of a view whose name is misspelt',
+  VIEW('() => ({ n: 1 })', 'KINDS'),
+  `Type '"KINDS"' is not assignable to type '"KIND" | "NAME" | "PAGE" | "ROWS"'. Did you mean '"KIND"'?`,
+])
+
+// The compiler keeps the first, for which the second passes, once it reads a `done` that has a parameter. TypeScript 5.7
+// keeps it at once, and says nothing
+mistakes.push([
+  'an ask whose done has a parameter, of which the second function makes another kind',
+  "netted({ data, loads: (load) => ({ it: load({ peer: 'far' }, 'KIND', { from: ['n'], " +
+    "args: either ? ({ n }) => ({ n }) : () => ({ n: 1, kind: 'c' }), done: (it) => void it }) }) })",
+  BY_LATER,
+])
 
 /** The last line of each thing that one compiler says of each mistake, and what it says of anything else. */
 const saidBy = async (compiler, config) => {
@@ -285,8 +434,11 @@ const saidBy = async (compiler, config) => {
   return said
 }
 
-/** What a program compiled with `exactOptionalPropertyTypes` off may write, and with it on may not. */
-const LOOSE = `import { state, type Outcome } from '../../door/index.ts'
+/**
+ * What a program compiled with `exactOptionalPropertyTypes` off may write, and with it on may not. A method of a table
+ * beside others finds its own with it off too, where an `undefined` is one thing more that a field may be.
+ */
+const LOOSE = `import { defineNet, state, type Outcome } from '../../door/index.ts'
 type User = { id: string }
 declare const getNone: <T>() => Promise<T>
 declare const user: (id: string) => Promise<User>
@@ -301,6 +453,69 @@ export const handedNone = of({
   data: { at: '' },
   // @ts-expect-error and hand the work nothing, which is no text
   loads: (load) => ({ it: load({ args: undefined, work: user, done: users }) }),
+})
+type Args = { row?: { id: string }; rows?: { id: string }[] }
+type Net = { here: { svc: { events: never; asks: { GET: { args: Args; answer: 1 } } } }; views: {} }
+declare const either: boolean, count: () => number, tagged: { tags: string[] }
+export const rows = defineNet<Net>().state<{ data: { at: string } }>()({
+  data: { at: '' },
+  loads: (load) => ({
+    row: load('svc', 'GET', {
+      args: () => ({
+        row: either
+          ? { id: 'a', ...tagged, up(): number { return this.tags.length } }
+          : { id: 'b', tall: count(), done: either },
+      }),
+      done: () => {},
+    }),
+    within: load('svc', 'GET', {
+      args: () => ({
+        rows: [
+          either
+            ? { id: 'a', at: { of: count() } }
+            : { id: 'b', tall: count(), at: { to: count(), up(): number { return this.to } } },
+        ],
+      }),
+      done: () => {},
+    }),
+  }),
+})
+`
+
+/** Many tables beside each other, each with a method that has to find its own: rows of a list, and one of each kind. */
+const ROWS = Array.from({ length: 300 }, (_, i) => {
+  const fields = [0, 1, 2].map((field) => `f${i}_${field}: count()`).join(', ')
+  return `{ id: 'r${i}', ${fields}, up${i}(): number { return this.f${i}_0 } }`
+})
+const KINDS = Array.from({ length: 200 }, (_, i) => `{ kind: 'k${i}'; f${i}: number }`)
+const OF_KINDS = KINDS.map((_, i) => `{ kind: 'k${i}', f${i}: count(), up(): number { return this.f${i} } }`)
+const LONG = `import { defineNet } from '../../door/index.ts'
+declare const count: () => number
+type Args = { rows: { id: string }[]; kinds: (${KINDS.join(' | ')})[] }
+type Net = { here: { svc: { events: never; asks: { GET: { args: Args; answer: 1 } } } }; views: {} }
+export const long = defineNet<Net>().state<{ data: { n: number } }>()({
+  data: { n: 0 },
+  loads: (load) => ({
+    rows: load('svc', 'GET', { args: () => ({ rows: [${ROWS.join(', ')}], kinds: [] }), done: () => {} }),
+    kinds: load('svc', 'GET', { args: () => ({ rows: [], kinds: [${OF_KINDS.join(', ')}] }), done: () => {} }),
+  }),
+})
+`
+
+/**
+ * A follow whose view takes a value that holds itself in a list, as any JSON does. It stands alone: a compiler that has
+ * once found such a type too deep remembers it, and says so of the first program only.
+ */
+const HOLDS_ITSELF = `import { defineNet } from '../../door/index.ts'
+type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
+type Message = { role: string; input: Json }
+declare const message: () => Message
+type Net = { here: {}; views: { items: { get: { args: { message: Message }; rows: number } } } }
+export const held = defineNet<Net>().state<{ data: { n: number } }>()({
+  data: { n: 0 },
+  follows: (follow) => ({
+    it: follow({ feature: 'items', view: 'get', args: () => ({ message: message() }), updated: () => {} }),
+  }),
 })
 `
 
@@ -353,6 +568,31 @@ test('args that are undefined are none, where what may be missing may be undefin
   const config = written(scratch.path, LOOSE, { exactOptionalPropertyTypes: false })
   await Promise.all(
     COMPILERS.map((compiler) =>
+      t.test(compiler, async () => {
+        equal(await saidBy(compiler, config), {})
+      }),
+    ),
+  )
+})
+
+test('a list of many rows or kinds is not too deep for a compiler', async (t) => {
+  using scratch = scratchFor('long-')
+  const config = written(scratch.path, LONG)
+  await Promise.all(
+    COMPILERS.map((compiler) =>
+      t.test(compiler, async () => {
+        equal(await saidBy(compiler, config), {})
+      }),
+    ),
+  )
+})
+
+// TypeScript 7 finds a type of this kind too deep wherever `Read` goes through it, in a load and in a follow alike
+test('a value that holds itself is not too deep in what a follow makes', async (t) => {
+  using scratch = scratchFor('held-')
+  const config = written(scratch.path, HOLDS_ITSELF)
+  await Promise.all(
+    COMPILERS.filter((compiler) => compiler !== 'typescript').map((compiler) =>
       t.test(compiler, async () => {
         equal(await saidBy(compiler, config), {})
       }),

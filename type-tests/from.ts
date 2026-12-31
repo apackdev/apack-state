@@ -187,6 +187,20 @@ export const followed = [
         args: ({ ids }) => ({ ids }),
         updated: () => {},
       }),
+      outrightNull: follow<'items', 'list', 'ids'>({
+        feature: 'items',
+        view: 'list',
+        from: ['ids'],
+        args: ({ ids }) => (ids.length > 0 ? { ids } : null),
+        updated: () => {},
+      }),
+      outrightNothing: follow<'items', 'list', 'ids'>({
+        feature: 'items',
+        view: 'list',
+        from: ['ids'],
+        args: ({ ids }) => (ids.length > 0 ? { ids } : undefined),
+        updated: () => {},
+      }),
       // One asked from fields alone is given a table whatever its `from`: with none, an empty one
       undefinedFrom: follow({
         feature: 'items',

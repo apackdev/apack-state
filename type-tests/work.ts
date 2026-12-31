@@ -1471,7 +1471,7 @@ export const handedMaybe = state<{ data: { n: number }; calls: { none: 'single';
 
 // An `args` that makes what the work does not take is no `undefined`, though the work may be handed nothing
 declare const makesCount: { args: () => number; work: typeof getMaybe; done: typeof idOf }
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedCount = state<{ data: { n: number }; calls: { one: 'single' } }>()({
   data: { n: 0 },
   // @ts-expect-error a number is no path
@@ -1488,7 +1488,7 @@ interface ByKey {
 declare const pickMaybe: <K extends keyof ByKey = 'gone'>(key?: K) => Promise<ByKey[K]>
 declare const makesUser: { args: () => 'user'; work: typeof pickMaybe; done: typeof idOf }
 declare const makesGone: { args: () => 'gone'; work: typeof pickMaybe; done: typeof idOf }
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedKey = state<{ data: { n: number }; calls: { one: 'single'; none: 'single' } }>()({
   data: { n: 0 },
   loads: (load) => ({
@@ -1504,7 +1504,7 @@ export const handedKey = state<{ data: { n: number }; calls: { one: 'single'; no
 })
 
 // A helper may be generic in what makes what its work is handed
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedBy = <Path extends () => string, Count extends () => number>(path: Path, count: Count) => [
   state<{ data: { n: number }; calls: { one: 'single'; key: 'each' } }>()({
     data: { n: 0 },
@@ -1556,7 +1556,7 @@ export const handedAnyBy = <Thing extends () => {}, Untold extends () => any, La
 
 // Or in what is in that
 declare const getNamed: <T>(from: { name: string }) => Promise<T>
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedNamed = <Name extends string, Count extends number>(name: Name, count: Count) => [
   state<{ data: { n: number }; calls: { one: 'single'; key: 'each' } }>()({
     data: { n: 0 },
@@ -1751,7 +1751,7 @@ declare const byOnly: (of: typeof only) => Promise<User>
 declare const byUserKey: (key: 'user' | 'other') => Promise<User>
 declare const byLevelOne: (level: 1) => Promise<User>
 type HasOnly = { data: { only: typeof only }; calls: { one: 'single'; key: 'each' } }
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedLiteral = [
   state<HasOnly>()({
     data: { only },
@@ -2382,7 +2382,7 @@ declare const byOwnerOrName: {
   (of: User | null): Promise<User>
   (of: string): Promise<null>
 }
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedOwnField = <
   Name extends string,
   Owner extends User,
@@ -2495,7 +2495,7 @@ export const handedFieldAsIs = <
 // For work that takes anything but nothing, in a load, which hands on no `null` that a field may be
 declare const byThing: (of: {}) => Promise<User>
 declare const byThingIfAny: (of?: {}, scope?: { signal: unknown }) => Promise<User>
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedThing = <
   Perhaps extends User | null,
   Text extends string | undefined,
@@ -2527,7 +2527,7 @@ declare const byThingInPart: (of: Partial<User>) => Promise<User>
 declare const byThingOrText: (of: {} | string) => Promise<User>
 declare const isObject: (of: unknown) => of is object
 type HeldLeft<Perhaps, Later> = { data: { perhaps: Perhaps; later: Later }; calls: { one: 'single' } }
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedWhatIsLeft = <
   Perhaps extends User | null,
   Later extends User | Promise<User> | null,
@@ -2588,7 +2588,7 @@ export const handedWhatIsLeft = <
 ]
 
 // After a check that it is an object a `T` may still be a `null`, which is no promise, or a promise, which is an object
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedWhatIsObject = <Perhaps extends User | null, Later extends User | Promise<User> | null>(
   data: { perhaps: Perhaps; later: Later },
   user: User,
@@ -2641,7 +2641,7 @@ type HeldAsLeft<Of> = {
   calls: { one: 'single' }
 }
 declare const byAnyKind: <Of>(of: Of) => Promise<User>
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedDeclaredLeft = <Perhaps extends User | null, Later extends User | Promise<User> | null>(
   data: HeldAsLeft<Perhaps>['data'],
   later: HeldAsLeft<Later>['data'],
@@ -2677,7 +2677,6 @@ export const handedDeclaredLeft = <Perhaps extends User | null, Later extends Us
 type HoldsItself = string | number | null | HoldsItself[] | { [key: string]: HoldsItself }
 declare const holdsItself: HoldsItself
 declare const logAll: (...of: unknown[]) => Promise<User>
-// holds: work.result-is-awaited
 export const handedTable = <Of>(own: Partial<Of>, texts: { [K in keyof Of]: string }) =>
   state<{ data: { n: number }; calls: { one: 'single' } }>()({
     data: { n: 0 },
@@ -2694,7 +2693,7 @@ export const handedTable = <Of>(own: Partial<Of>, texts: { [K in keyof Of]: stri
 // What is beside a `{}` still says what a function in it is given, and what a `{}` has may be asked to be of a type
 declare const byThingOrEach: (of: {} | { each: (n: number) => void }) => Promise<User>
 declare const bySaying: (of: { toString(): string }) => Promise<User>
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedBesideThing = [
   state<{ data: { n: number } }>()({
     data: { n: 0 },
@@ -2724,7 +2723,7 @@ export const handedAfterWork = state<{ data: { n: number }; calls: { one: { sing
 // What is made may have a method that uses `this`, which is what was made, and in a table within it that table
 declare const byTextOrThing: { (of: string): Promise<User>; (of: {}): Promise<User> }
 declare const byStopping: (of: { stop?: () => void }) => Promise<User>
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedThis = [
   state<{ data: { n: number }; calls: { one: 'single' } }>()({
     data: { n: 0 },
@@ -2868,7 +2867,7 @@ declare const byTexts: (of: readonly string[]) => Promise<User>
 declare const byLimit: (of: { limit?: number }) => Promise<User>
 declare const byLimitWithin: (of: { at: { limit?: number } }) => Promise<User>
 declare const byTextOrLimit: { (of: string): Promise<User>; (of: { limit?: number }): Promise<User> }
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedLeftOver = <
   Texts extends string | string[],
   Own extends User | null,
@@ -2917,8 +2916,8 @@ interface Linked {
 declare const linked: Linked
 declare const byCountWithin: (of: { at: { n: number } }) => Promise<User>
 declare const byTextOrLimitWithin: { (of: string): Promise<User>; (of: { at: { limit?: number } }): Promise<User> }
-declare const byDeeper: (of: { a: { b: { c: { d: { limit?: number } } } } }) => Promise<User>
-// holds: work.result-is-awaited
+declare const byDeeper: (of: { a: { b: { c: { limit?: number } } } }) => Promise<User>
+// holds: work.handed-fits
 export const handedWithin = <
   Own extends User | null,
   Later extends string | Promise<string> | null,
@@ -3054,8 +3053,8 @@ export const handedWithin = <
   }),
   state<{ data: { n: number } }>()({
     data: { n: 0 },
-    // @ts-expect-error nor four tables deep
-    loads: (load) => ({ it: load({ args: () => ({ a: { b: { c: { d: own! } } } }), work: byDeeper, done() {} }) }),
+    // @ts-expect-error nor three tables deep
+    loads: (load) => ({ it: load({ args: () => ({ a: { b: { c: own! } } }), work: byDeeper, done() {} }) }),
   }),
   state<{ data: { n: number }; calls: { one: 'single' } }>()({
     data: { n: 0 },
@@ -3094,12 +3093,2285 @@ export const handedWithin = <
   }),
 ]
 
+// The type of what is in what is made may hang on itself, or never end
+type Seven = 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g'
+type Growing<At extends string> = { [K in `${Seven}${Seven}`]: Growing<`${At}.${K}`> }
+declare const byGrowing: { (of: string): Promise<User>; (of: { all: Growing<''> }): Promise<User> }
+declare const byLimits: { (of: string): Promise<User>; (of: { limit?: number }[]): Promise<User> }
+declare const byId: (of: { id: string }) => Promise<User>
+declare const byTextOrObject: { (of: string): Promise<User>; (of: object): Promise<User> }
+// holds: work.handed-fits
+export const handedUnasked = <
+  Own extends User | null,
+  Works extends (of: { n: number }) => Promise<User>,
+  Limit,
+  Pages extends (of: { limit?: number }) => Promise<User>,
+>(
+  own: Own,
+  work: Works,
+  pages: Pages,
+  all: Growing<''>,
+  byOwnLimit: (of: { limit?: Limit }) => Promise<User>,
+) => [
+  state<{ data: { n: number }; calls: { one: 'single'; two: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      set: load({
+        args: () => ({
+          at: {
+            n: 1,
+            get now() {
+              return this.n
+            },
+            set now(to) {},
+          },
+        }),
+        work: byThing,
+        done: idOf,
+      }),
+      spread: load({
+        args: () => ({
+          ...own!,
+          up() {
+            return this.id
+          },
+        }),
+        work: byId,
+        done: idOf,
+      }),
+      generic: load({
+        args: () => ({
+          n: 1,
+          by<Of>(of: Of) {
+            return [this.n, of] as const
+          },
+        }),
+        work: byAnyKind,
+        done: idOf,
+      }),
+      ofHelper: load({
+        args: () => ({
+          n: 1,
+          next() {
+            return this.n
+          },
+        }),
+        work,
+        done: idOf,
+      }),
+      listed: load({
+        args: () => [
+          [
+            {
+              own,
+              name() {
+                return this.own
+              },
+            },
+          ],
+        ],
+        work: byTextOrThing,
+        done: (outcome) => void outcome.ok,
+      }),
+      all: load({ args: () => ({ all }), work: byGrowing, done: idOf }),
+      whole: load({
+        args: () => ({
+          ...own!,
+          up() {
+            return this.id
+          },
+        }),
+        work: byObject,
+        done: idOf,
+      }),
+    }),
+    calls: ({ single }) => ({
+      one: single({
+        args: () => ({
+          ...own!,
+          up() {
+            return this.id
+          },
+        }),
+        work: byTextOrThing,
+        done: idOf,
+      }),
+      two: single({
+        args: () =>
+          ({
+            n: 1,
+            next() {
+              return this.n
+            },
+          }) as const,
+        work: byTextOrObject,
+        done: (outcome) => void outcome.ok,
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: () => ({
+          n: 1,
+          get now() {
+            return this.n
+          },
+          set now(to) {},
+        }),
+        work: byTextOrThing,
+        done: idOf,
+      }),
+    run: (run) =>
+      run({
+        args: () => ({
+          n: 1,
+          by<Of>(of: Of) {
+            return [this.n, of] as const
+          },
+        }),
+        work: byTextOrThing,
+        done: idOf,
+      }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a user has none of what the work asks for in a list
+    loads: (load) => ({ it: load({ args: () => [own!], work: byLimits, done: () => {} }) }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error for a run
+    run: (run) => run({ args: () => [own!], work: byLimits, done: () => {} }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error what the work asks for may be of a `T` of the helper too
+    loads: (load) => ({ it: load({ args: () => ({ limti: 1 }), work: byOwnLimit, done: () => {} }) }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error and the work a `T` itself
+    loads: (load) => ({ it: load({ args: () => ({ limti: 1 }), work: pages, done: () => {} }) }),
+  }),
+]
+
+// A `T` that fits stands beside a method that uses `this`, and one that the work asks for nothing of is refused
+declare const byLimitIfAny: (of?: { limit?: number }) => Promise<User>
+declare const byLimitOrCount: (of: { at: { limit?: number } | { n: number } }) => Promise<User>
+declare const byLimitOrOther: (of: { at: { limit?: number } } | { n: number }) => Promise<User>
+declare const byAnyOf: {
+  (of: string): Promise<User>
+  (of: ({ at: { limit?: number } } | { n: number })[]): Promise<User>
+}
+// holds: work.handed-fits
+export const handedBeside = <
+  Own extends { limit: number },
+  Other extends User | null,
+  Table extends { at: User } | null,
+>(
+  own: Own,
+  other: Other,
+  table: Table,
+  held: { at: Other & {} },
+  count: { n: number },
+) => [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      perhaps: load({
+        from: ['n'],
+        args: ({ n }) =>
+          n
+            ? {
+                at: own,
+                more: 1,
+                next() {
+                  return this.more
+                },
+              }
+            : null,
+        work: byLimitWithin,
+        done: idOf,
+      }),
+      nothing: load({
+        from: ['n'],
+        args: ({ n }) =>
+          n
+            ? {
+                at: own,
+                more: 1,
+                next() {
+                  return this.more
+                },
+              }
+            : undefined,
+        work: byLimitWithin,
+        done: idOf,
+      }),
+      generic: load({
+        args: () => ({
+          at: own,
+          more: 1,
+          by<Of>(of: Of) {
+            return [this.more, of] as const
+          },
+        }),
+        work: byLimitWithin,
+        done: idOf,
+      }),
+    }),
+    run: (run) =>
+      run({
+        args: () => [
+          { at: own },
+          {
+            n: 0,
+            more: 1,
+            by<Of>(of: Of) {
+              return [this.more, of] as const
+            },
+          },
+        ],
+        work: byAnyOf,
+        done: (outcome) => void outcome.ok,
+      }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a user has none of what the work asks for in a table of a `T`
+    loads: (load) => ({ it: load({ args: () => table!, work: byLimitWithin, done: () => {} }) }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error nor of what it asks for as one of two
+    loads: (load) => ({ it: load({ args: () => ({ at: other! }), work: byLimitOrCount, done: () => {} }) }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error nor in one of two that are made
+    loads: (load) => ({ it: load({ args: () => (flag ? held : count), work: byLimitOrOther, done: () => {} }) }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error what may be left out is asked for as well
+    loads: (load) => ({ it: load({ args: () => ({ limti: 1 }), work: byLimitIfAny, done: () => {} }) }),
+  }),
+]
+
+// What is made is held to all that the work takes, wherever that is asked for and however what is made is written
+declare const saved: () => void | Promise<User>
+declare const byNoneOrLimit: { (): Promise<User>; (of: { limit?: number }): Promise<User> }
+declare const byLimitOrNone: { (of: { limit?: number }): Promise<User>; (): Promise<User> }
+declare const byLimitGiven: { (of: string): Promise<User>; (of: { at: () => { limit?: number } }): Promise<User> }
+declare const byLimitMap: { (of: string): Promise<User>; (of: Map<string, { limit?: number }>): Promise<User> }
+declare const byDeepest: (of: { a: { b: { c: { d: { e: { limit?: number } } } } } }) => Promise<User>
+declare const user: User
+declare const paged: { readonly at: User }
+// holds: work.handed-fits
+export const handedHeldTo = [
+  state<{ data: { n: number }; calls: { one: 'single'; two: 'single'; read: 'single'; later: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      none: load({ args: () => ({ limit: 1 }), work: byNoneOrLimit, done: idOf }),
+      // @ts-expect-error a signature that takes nothing does not take what the other has nothing of
+      first: load({ args: () => ({ limti: 1 }), work: byNoneOrLimit, done: idOf }),
+      // @ts-expect-error wherever it stands
+      last: load({ args: () => ({ limti: 1 }), work: byLimitOrNone, done: idOf }),
+      // @ts-expect-error nor does it take a text
+      text: load({ args: () => 'a', work: byNoneOrLimit, done: idOf }),
+      // @ts-expect-error what cannot be written is asked for as well
+      fixed: load({ args: () => ({ at: { limti: 1 } }) as const, work: byTextOrLimitWithin, done: idOf }),
+      // @ts-expect-error and what is in as many tables as there are
+      deepest: load({ args: () => ({ a: { b: { c: { d: { e: { limti: 1 } } } } } }), work: byDeepest, done: idOf }),
+    }),
+    calls: ({ single }) => ({
+      // @ts-expect-error for a call
+      one: single({ args: () => ({ limti: 1 }), work: byNoneOrLimit, done: idOf }),
+      read: single({
+        args: () =>
+          // @ts-expect-error also beside a method that uses `this`, in what is `as const`
+          ({
+            limti: 1,
+            up() {
+              return typeof this
+            },
+          }) as const,
+        work: page,
+        done: (it) => void it.ok,
+      }),
+      // @ts-expect-error a promise that may be made is not there yet, whatever the work takes
+      later: single({ args: (_n) => saved(), work: byAny, done: idOf }),
+      // @ts-expect-error what a map has in it is asked for
+      two: single({ args: () => new Map([['a', user]]), work: byLimitMap, done: idOf }),
+    }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error for a run
+    run: (run) => run({ args: () => ({ limti: 1 }), work: byNoneOrLimit, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error for a write
+    write: (write) => write({ args: () => ({ limti: 1 }), work: byLimitOrNone, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error what a table that is only read has in it is asked for
+    run: (run) => run({ args: () => paged, work: byTextOrLimitWithin, done: idOf }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error and what a function gives
+    write: (write) => write({ args: () => ({ at: () => user }), work: byLimitGiven, done: idOf }),
+  }),
+]
+
+// What is made is read as the work takes it, beside a method that uses `this`: a text as it is, and a list as a pair.
+// It may have a field more than the work names, wherever it is, and the `done` may stand before it
+type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'
+type Rows = `${'a' | 'b' | 'c' | 'd'}${Digit}${Digit}`
+type Row = { [K in Rows]: { kind: K } & { [F in `${K}${Digit}`]: number } }[Rows]
+declare const byRow: (of: Row) => Promise<User>
+declare const byAnyKeys: (of: Record<string, any>) => Promise<User>
+declare const byTextOrAny: { (of: string): Promise<User>; (of: any): Promise<User> }
+declare const byEitherKind: (of: { kind: 'a' | 'b' }) => Promise<User>
+type EitherKind = { kind: 'a' | 'b' }
+declare const byNamedKind: (of: EitherKind) => Promise<User>
+declare const byPairIn: (of: { at: [number, string] }) => Promise<User>
+declare const byCount: (of: { n: number }) => Promise<User>
+declare const byCounting: (of: { at: { n: number; up(): number } }) => Promise<User>
+declare const byAsManyAs: <Of extends { n: number }>(of: Of) => Promise<User>
+// holds: work.handed-fits
+export const handedAsTaken = <Own extends User | null>(
+  own: Own,
+  row: Row,
+  all: Growing<''>,
+  byOwn: (of: { own: User | null }) => Promise<User>,
+) => [
+  state<{ data: { n: number }; calls: { one: 'single'; again: 'single'; two: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      row: load({ args: () => row, work: byRow, done: idOf }),
+      all: load({ args: () => all, work: byAny, done: idOf }),
+      any: load({
+        args: () => ({
+          n: 1,
+          get now() {
+            return this.n
+          },
+          set now(to) {},
+        }),
+        work: byAny,
+        done: idOf,
+      }),
+      keys: load({
+        args: () => ({
+          n: 1,
+          get now() {
+            return this.n
+          },
+          set now(to) {},
+        }),
+        work: byAnyKeys,
+        done: idOf,
+      }),
+      beside: load({
+        args: () => ({
+          own,
+          n: 1,
+          get now() {
+            return this.n
+          },
+          set now(to: number) {},
+        }),
+        work: byOwn,
+        done: idOf,
+      }),
+      kind: load({
+        args: () => ({
+          kind: 'a',
+          more: 1,
+          up() {
+            return this.more
+          },
+        }),
+        work: byEitherKind,
+        done: idOf,
+      }),
+      // So it is where the type that the work takes has a name
+      named: load({
+        args: () => ({
+          kind: 'a',
+          more: 1,
+          up() {
+            return this.more
+          },
+        }),
+        work: byNamedKind,
+        done: idOf,
+      }),
+      wrong: load({
+        args: () => ({
+          kind: 'c',
+          more: 1,
+          up() {
+            // @ts-expect-error and with it goes what `this` is
+            return this.more
+          },
+        }),
+        // @ts-expect-error it is none of the two
+        work: byEitherKind,
+        done: idOf,
+      }),
+      pair: load({
+        args: () => ({
+          at: [1, 'a'],
+          more: 1,
+          up() {
+            return this.more
+          },
+        }),
+        work: byPairIn,
+        done: idOf,
+      }),
+      in: load({
+        args: () => ({
+          at: {
+            n: 1,
+            more: 1,
+            up() {
+              return this.more
+            },
+          },
+        }),
+        work: byCounting,
+        done: idOf,
+      }),
+      perhaps: load({
+        args: () =>
+          flag && {
+            n: 1,
+            up() {
+              return this.n
+            },
+          },
+        work: byTextOrThing,
+        done: idOf,
+      }),
+      later: load({
+        done: (it) => void it.ok,
+        args: () => ({
+          n: 1,
+          up() {
+            return this.n
+          },
+        }),
+        work: byCount,
+      }),
+    }),
+    calls: ({ single }) => ({
+      one: single({
+        args: () => ({
+          kind: 'a',
+          more: 1,
+          up() {
+            return this.more
+          },
+        }),
+        work: byEitherKind,
+        done: idOf,
+      }),
+      again: single({
+        args: () => ({
+          kind: 'a',
+          more: 1,
+          up() {
+            return this.more
+          },
+        }),
+        work: byNamedKind,
+        done: idOf,
+      }),
+      two: single({
+        done: (it) => void it.ok,
+        args: () => ({
+          n: 1,
+          up() {
+            return this.n
+          },
+        }),
+        work: byCount,
+      }),
+    }),
+    write: (write) =>
+      write({
+        done: (it) => void it.ok,
+        args: () => ({
+          n: 1,
+          up() {
+            return this.n
+          },
+        }),
+        work: byAsManyAs,
+      }),
+    run: (run) =>
+      run({
+        args: () => ({
+          n: 1,
+          get now() {
+            return this.n
+          },
+          set now(to) {},
+        }),
+        work: byTextOrAny,
+        done: idOf,
+      }),
+  }),
+]
+
+// Beside types that are written out nothing is found, and the `args` is held to what they say
+// holds: work.handed-fits
+export const handedOutright = state<{
+  data: { n: number }
+  calls: { one: { single: number }; two: { single: number } }
+}>()({
+  data: { n: 0 },
+  loads: (load) => ({
+    right: load<number, User>({ args: () => 1, work: byAny, done: idOf }),
+    // @ts-expect-error it makes a promise, which an `any` does not hide
+    later: load<any, User>({ args: () => Promise.resolve(1), work: byAny, done: idOf }),
+    // @ts-expect-error it makes no number
+    wrong: load<number, User>({ args: () => 'a', work: byAny, done: idOf }),
+  }),
+  calls: ({ single }) => ({
+    // @ts-expect-error for a call
+    one: single<number, any, User>({ args: () => Promise.resolve(1), work: byAny, done: idOf }),
+    two: single<number, number, User>({ args: (n) => n, work: byAny, done: idOf }),
+  }),
+})
+
+// What is written may be either of two, each with an `args` that makes something else, and each is asked for what the
+// work takes. Neither stands for the other, nor for what work made by a helper takes
+declare const either: boolean
+declare const byAtMost: (of: { limit?: number }) => Promise<User>
+declare const noted: <Of, Gives>(work: (of: Of) => Gives) => (of: Of) => Gives
+declare const as: <Made>(made: Made) => Made
+declare const byCountTo: <Gives>(of: { n: number }) => Promise<Gives>
+// holds: work.handed-fits
+export const handedByEither = [
+  state<{ data: { n: number }; calls: { one: 'single'; two: 'single'; three: 'single'; read: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      either: load(
+        either
+          ? { args: () => ({ n: 1, a: 1 }), work: byCount, done: idOf }
+          : { args: () => ({ n: 1, b: 1 }), work: byCount, done: idOf },
+      ),
+      // Also where the `done` is read after the `args`, or the work is generic in what it gives
+      reads: load(
+        either
+          ? { args: () => ({ n: 1, a: 1 }), work: byCount, done: (it) => void it.ok }
+          : { args: () => ({ n: 1, b: 1 }), work: byCount, done: (it) => void it.ok },
+      ),
+      gone: load(
+        either
+          ? { args: () => ({ n: 1 }), work: byCountTo, done: (it) => void it.ok }
+          : { args: () => null, work: byCountTo, done: (it) => void it.ok },
+      ),
+      goneOutright: load(
+        either
+          ? { args: () => ({ n: 1 }), work: byCountTo, done: () => {} }
+          : { args: () => null, work: byCountTo, done: () => {} },
+      ),
+      from: load({
+        from: ['n'],
+        ...(either ? { args: () => ({ n: 1 }) } : { args: ({ n }: { n: number }) => ({ n, b: 1 }) }),
+        work: byCount,
+        done: idOf,
+      }),
+      wrong: load(
+        // @ts-expect-error the second makes nothing that the work asks for
+        either
+          ? { args: () => ({ limit: 1 }), work: byAtMost, done: idOf }
+          : { args: () => ({ limti: 1 }), work: byAtMost, done: idOf },
+      ),
+      // @ts-expect-error nor does this, for work made by a helper
+      noted: load({ args: () => ({ limti: 1 }), work: noted(byAtMost), done: (it) => void it.ok }),
+    }),
+    calls: ({ single }) => ({
+      one: single(
+        either
+          ? { args: () => ({ n: 1, a: 1 }), work: byCount, done: idOf }
+          : { args: () => ({ n: 1, b: 1 }), work: byCount, done: idOf },
+      ),
+      read: single(
+        either
+          ? { args: () => ({ n: 1, a: 1 }), work: byCount, done: (it) => void it.ok }
+          : { args: () => ({ n: 1, b: 1 }), work: byCount, done: (it) => void it.ok },
+      ),
+      // What the `args` makes may be made by a helper, and use `this`
+      two: single({
+        args: () =>
+          as({
+            n: 1,
+            up() {
+              return this.n
+            },
+          }),
+        work: byCount,
+        done: idOf,
+      }),
+      // @ts-expect-error for a call
+      three: single({ args: () => ({ limti: 1 }), work: noted(byAtMost), done: (it) => void it.ok }),
+    }),
+    run: (run) =>
+      run(
+        either
+          ? { args: () => ({ n: 1, a: 1 }), work: byCount, done: idOf }
+          : { args: () => ({ n: 1, b: 1 }), work: byCount, done: idOf },
+      ),
+    // @ts-expect-error in a write
+    write: (write) => write({ args: () => ({ limti: 1 }), work: noted(byAtMost), done: (it) => void it.ok }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      one: single(
+        // @ts-expect-error for a call
+        either
+          ? { args: () => ({ limit: 1 }), work: byAtMost, done: idOf }
+          : { args: () => ({ limti: 1 }), work: byAtMost, done: idOf },
+      ),
+    }),
+    // @ts-expect-error in a run
+    run: (run) => run({ args: () => ({ limti: 1 }), work: noted(byAtMost), done: (it) => void it.ok }),
+    write: (write) =>
+      write(
+        // @ts-expect-error in a write
+        either
+          ? { args: () => ({ limit: 1 }), work: byAtMost, done: idOf }
+          : { args: () => ({ limti: 1 }), work: byAtMost, done: idOf },
+      ),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    run: (run) =>
+      run(
+        either
+          ? { args: () => ({ n: 1, a: 1 }), work: byCount, done: (it) => void it.ok }
+          : { args: () => ({ n: 1, b: 1 }), work: byCount, done: (it) => void it.ok },
+      ),
+    write: (write) =>
+      write(
+        either
+          ? { args: () => ({ n: 1, a: 1 }), work: byCount, done: (it) => void it.ok }
+          : { args: () => ({ n: 1, b: 1 }), work: byCount, done: (it) => void it.ok },
+      ),
+  }),
+]
+// A helper's own `args` is held to what the work takes as well
+// holds: work.handed-fits
+export const handedByOwn = <Path extends () => string>(path: Path) =>
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    // @ts-expect-error a text has nothing that the work asks for
+    loads: (load) => ({ it: load({ args: path, work: byAtMost, done: idOf }) }),
+    // @ts-expect-error for a call
+    calls: ({ single }) => ({ one: single({ args: path, work: byAtMost, done: idOf }) }),
+    // @ts-expect-error for a run
+    run: (run) => run({ args: path, work: byAtMost, done: idOf }),
+    write: (write) => write({ args: path, work: byText, done: idOf }),
+  })
+
+// So is what is left of its own `T`, also where the work may be handed nothing
+// holds: work.handed-fits
+export const handedOwnOrNone = <T extends User | null>(own: T) =>
+  state<{ data: { n: number }; calls: { one: 'single'; two: 'single' } }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      // @ts-expect-error a `User` has nothing that the work asks for
+      one: single({ args: () => own!, work: byNoneOrLimit, done: () => {} }),
+      // @ts-expect-error whichever of the two is written first
+      two: single({ args: () => own!, work: byLimitOrNone, done: idOf }),
+    }),
+    // @ts-expect-error for a run
+    run: (run) => run({ args: () => own!, work: byLimitIfAny, done: () => {} }),
+    // @ts-expect-error for a write
+    write: (write) => write({ args: () => own!, work: byNoneOrLimit, done: idOf }),
+  })
+
+// A getter that uses `this` may be in one of two that an `args` may be, or that are written with one each
+// holds: work.handed-fits
+export const handedByGetter = [
+  state<{ data: { n: number }; calls: { one: 'single'; two: 'single' } }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      one: single(
+        either
+          ? { args: () => ({ n: 1, a: 1 }), work: byCount, done: () => {} }
+          : {
+              args: () => ({
+                n: 1,
+                get up() {
+                  return this.n
+                },
+              }),
+              work: byCount,
+              done: () => {},
+            },
+      ),
+      two: single({
+        args: either
+          ? () => ({ n: 1, a: 1 })
+          : ({ n }) => ({
+              n,
+              get up() {
+                return this.n
+              },
+            }),
+        work: byCount,
+        done: idOf,
+      }),
+    }),
+    run: (run) =>
+      run(
+        either
+          ? { args: () => ({ n: 1, a: 1 }), work: byCount, done: (it) => void it.ok }
+          : {
+              args: () => ({
+                n: 1,
+                get up() {
+                  return this.n
+                },
+              }),
+              work: byCount,
+              done: (it) => void it.ok,
+            },
+      ),
+    write: (write) =>
+      write({
+        args: either
+          ? () => ({ n: 1, a: 1 })
+          : ({ n }) => ({
+              n,
+              get up() {
+                return this.n
+              },
+            }),
+        work: byCount,
+        done: (it) => void it.ok,
+      }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    run: (run) =>
+      run({
+        args: either
+          ? () => ({ n: 1, a: 1 })
+          : () => ({
+              n: 1,
+              get up() {
+                // @ts-expect-error neither of the two has this
+                return this.gone
+              },
+            }),
+        work: byCount,
+        done: idOf,
+      }),
+  }),
+]
+
+// What the work asks for may be what that getter gives, also where the `args` and the `done` are both handed something
+declare const byUp: (of: { readonly up: number }) => Promise<User>
+declare const byOwnUp: <Of extends { readonly up: number }>(of: Of) => Promise<User>
+// holds: work.handed-fits
+export const handedWhatGetterGives = [
+  state<{ data: { n: number }; calls: { one: 'single'; wrong: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      it: load({
+        from: ['n'],
+        args: ({ n }) => ({
+          n,
+          get up() {
+            return this.n
+          },
+        }),
+        work: byUp,
+        done: (it) => void it.ok,
+      }),
+      own: load({
+        args: () => ({
+          n: 1,
+          get up() {
+            return this.n
+          },
+        }),
+        work: byOwnUp,
+        done: (it) => void it.ok,
+      }),
+      text: load({
+        from: ['n'],
+        args: ({ n }) => ({
+          n,
+          get up() {
+            return `${this.n}`
+          },
+        }),
+        // @ts-expect-error a text is no number
+        work: byUp,
+        done: (it) => void it.ok,
+      }),
+    }),
+    calls: ({ single }) => ({
+      one: single({
+        args: ({ n }) => ({
+          n,
+          get up() {
+            return this.n
+          },
+        }),
+        work: byUp,
+        done: (it) => void it.ok,
+      }),
+      wrong: single({
+        args: ({ n }) => ({
+          n,
+          get up() {
+            return `${this.n}`
+          },
+        }),
+        // @ts-expect-error for a call
+        work: byUp,
+        done: (it) => void it.ok,
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: ({ n }) => ({
+          n,
+          get up() {
+            return this.n
+          },
+        }),
+        work: byUp,
+        done: (it) => void it.ok,
+      }),
+    run: (run) =>
+      run({
+        args: ({ n }) => ({
+          n,
+          get up() {
+            return this.n
+          },
+        }),
+        work: byUp,
+        done: (it) => void it.ok,
+      }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    write: (write) =>
+      write({
+        args: ({ n }) => ({
+          n,
+          // @ts-expect-error for a write
+          get up() {
+            return `${this.n}`
+          },
+        }),
+        work: byUp,
+        done: (it) => void it.ok,
+      }),
+    run: (run) =>
+      run({
+        args: ({ n }) => ({
+          n,
+          // @ts-expect-error for a run
+          get up() {
+            return `${this.n}`
+          },
+        }),
+        work: byUp,
+        done: (it) => void it.ok,
+      }),
+  }),
+]
+
+// One `args` may give either of two, and each may use `this` for what it has itself
+// holds: work.handed-fits
+export const handedEitherMade = [
+  state<{ data: { n: number }; calls: { one: 'single'; wrong: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      it: load({
+        args: () =>
+          either
+            ? {
+                n: 1,
+                a: 1,
+                up() {
+                  return this.a
+                },
+              }
+            : ({
+                n: 1,
+                up() {
+                  return this.n
+                },
+              } as const),
+        work: byCount,
+        done: idOf,
+      }),
+      perhaps: load({
+        args: () =>
+          either &&
+          (atHand
+            ? {
+                n: 1,
+                up() {
+                  return this.n
+                },
+              }
+            : ({
+                n: 1,
+                up() {
+                  return this.n
+                },
+              } as const)),
+        work: byCount,
+        done: idOf,
+      }),
+    }),
+    calls: ({ single }) => ({
+      one: single({
+        args: () =>
+          either
+            ? {
+                n: 1,
+                a: 1,
+                up() {
+                  return this.a
+                },
+              }
+            : ({
+                n: 1,
+                up() {
+                  return this.n
+                },
+              } as const),
+        work: byCount,
+        done: idOf,
+      }),
+      wrong: single({
+        args: () =>
+          either
+            ? { n: 1, a: 1 }
+            : {
+                n: 1,
+                up(): number {
+                  // @ts-expect-error neither of the two has this
+                  return this.gone
+                },
+              },
+        work: byCount,
+        done: idOf,
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: () =>
+          either
+            ? {
+                n: 1,
+                a: 1,
+                up() {
+                  return this.a
+                },
+              }
+            : ({
+                n: 1,
+                up() {
+                  return this.n
+                },
+              } as const),
+        work: byCount,
+        done: (it) => void it.ok,
+      }),
+    run: (run) =>
+      run({
+        args: () =>
+          either
+            ? {
+                n: 1,
+                get up() {
+                  return this.n
+                },
+              }
+            : ({
+                n: 1,
+                get up() {
+                  return this.n
+                },
+              } as const),
+        work: byCount,
+        done: () => {},
+      }),
+  }),
+]
+
+// Each of the two that an `args` may be is held to what the work takes, whatever the other one is: one that gives
+// nothing of what is asked for does not hide that the other gives something else. One of them may be generic
+declare const madeBefore: <Made>(made: Made) => () => Made
+// holds: work.handed-fits
+export const handedByEach = [
+  state<{ data: { n: number }; calls: { one: 'single'; wrong: 'single' } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      it: load({
+        args: either
+          ? () => ({
+              n: 1,
+              up() {
+                return this.n
+              },
+            })
+          : madeBefore({ n: 1, a: 1 }),
+        work: byCount,
+        done: () => {},
+      }),
+      generic: load({
+        args: either ? () => ({ n: 1, a: 1 }) : <Of>(of: Of) => ({ n: 1, of }),
+        work: byCount,
+        done: () => {},
+      }),
+      misspelt: load({
+        from: ['n'],
+        // @ts-expect-error the first makes nothing that the work asks for
+        args: either ? ({ n }) => ({ limti: n }) : () => ({}),
+        work: byAtMost,
+        done: idOf,
+      }),
+    }),
+    calls: ({ single }) => ({
+      one: single({
+        args: either ? () => ({ n: 1, a: 1 }) : <Of>(of: Of) => ({ n: 1, of }),
+        work: byCount,
+        done: () => {},
+      }),
+      // @ts-expect-error for a call
+      wrong: single({ args: either ? () => ({}) : ({ n }) => ({ limti: n }), work: byAtMost, done: () => {} }),
+    }),
+    // @ts-expect-error for a write
+    write: (write) => write({ args: either ? ({ n }) => ({ limit: `${n}` }) : () => ({}), work: byAtMost, done: idOf }),
+    // @ts-expect-error for a run
+    run: (run) => run({ args: either ? ({ n }) => ({ limti: n }) : () => ({}), work: byAtMost, done: () => {} }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    write: (write) =>
+      write({
+        args: either ? () => ({ n: 1, a: 1 }) : <Of extends { n: number }>(of: Of) => of,
+        work: byCount,
+        done: idOf,
+      }),
+    run: (run) =>
+      run({
+        args: either
+          ? () => ({
+              n: 1,
+              up(): number {
+                // @ts-expect-error an `any` beside it does not hide that this is not there
+                return this.gone
+              },
+            })
+          : (): any => 1,
+        work: byCount,
+        done: () => {},
+      }),
+  }),
+]
+
+// What a helper makes of a type that nothing says is taken in a field that only one of the two makes. In one that both
+// make an unknown thing is refused, as is anything else that does not fit
+type Filled = {
+  n: number
+  seen?: Set<string>
+  tag?: string
+  said?: string | null
+  ids?: string[]
+  texts?: readonly string[]
+  sets?: Set<string>[]
+  of?: () => string
+  at?: { x: string }
+  tree?: Tree
+  on?: (of: string) => void
+  each?: (to: (one: 'a' | 'b') => void) => void
+  later?: Promise<string>
+  by?: Map<string, 'a' | 'b'>
+}
+interface Tree {
+  readonly kids: Tree[]
+  readonly up: Tree | null
+  graft(of: Tree): Tree
+}
+declare const byFilled: (of: Filled) => Promise<User>
+declare const fieldsMissing: { x?: number }
+declare const ofFilled: (of: Filled) => { close(): void }
+declare const tree: Tree
+declare const cached: <T>(key: string) => T | undefined
+declare const parsedAs: <T>(text: string) => T
+declare const emptyList: <T>() => T[]
+declare const emptyToRead: <T>() => readonly T[]
+// holds: work.handed-fits
+export const handedUnfound = [
+  state<{ data: { n: number }; calls: { one: 'single'; wrong: 'single' } }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      one: single({
+        args: either ? ({ n }) => ({ n, sets: [new Set()], of: () => parsedAs('x') }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      wrong: single({
+        // @ts-expect-error a set of numbers is no set of texts
+        args: either ? ({ n }) => ({ n, seen: new Set([1]) }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, tag: cached('tag') ?? '', at: { x: parsedAs('x') } }),
+        work: byFilled,
+        done: () => {},
+      }),
+    run: (run) =>
+      run({
+        args: either ? ({ n }) => ({ n, seen: new Set(), tag: parsedAs('x'), ids: emptyList() }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+  }),
+  state<{ data: { n: number; told: unknown }; calls: { wrong: 'single' } }>()({
+    data: { n: 0, told: 1 },
+    calls: ({ single }) => ({
+      wrong: single({
+        args: either ? ({ told }) => ({ n: told }) : () => ({ n: 1 }),
+        // @ts-expect-error what the data has may be no number
+        work: byFilled,
+        done: () => {},
+      }),
+    }),
+    write: (write) =>
+      // @ts-expect-error there is no `x` in it
+      write({ args: either ? ({ n }) => ({ n, at: {} }) : () => ({ n: 1 }), work: byFilled, done: () => {} }),
+  }),
+  // Nor does it matter what a helper finds nothing for stands beside, as an empty list. A `{}` that is written out is a
+  // table with no fields, and passes for neither a list nor a text
+  state<{
+    data: { n: number }
+    calls: {
+      one: 'single'
+      text: 'single'
+      none: 'single'
+      missing: 'single'
+      list: 'single'
+      fields: 'single'
+      numbers: 'single'
+    }
+  }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      one: single({
+        args: either ? ({ n }) => ({ n, ids: cached('ids') ?? [], at: cached('at')! }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      text: single({
+        // @ts-expect-error a table is no text
+        args: either ? ({ n }) => ({ n, tag: {} }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      none: single({
+        // @ts-expect-error also where there may be none
+        args: either ? ({ n }) => ({ n, said: either ? {} : null }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      missing: single({
+        // @ts-expect-error or where all that it has may be missing
+        args: either ? ({ n }) => ({ n, tag: fieldsMissing }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      list: single({
+        // @ts-expect-error nor a list
+        args: either ? ({ n }) => ({ n, ids: {} }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      fields: single({
+        // @ts-expect-error nor a function
+        args: either ? ({ n }) => ({ n, of: { a: 1 } }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      numbers: single({
+        // @ts-expect-error and a list of numbers is none of texts
+        args: either ? ({ n }) => ({ n, ids: [1] }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+    }),
+    holds: (hold) => ({
+      one: hold({
+        args: either
+          ? ({ n }) => ({ n, sets: cached('sets') ?? [], at: cached('at') ?? { x: 'x' } })
+          : () => ({ n: 1 }),
+        acquire: ofFilled,
+        release: () => {},
+      }),
+      // @ts-expect-error for a hold
+      wrong: hold({
+        args: either ? ({ n }) => ({ n, tag: {} }) : () => ({ n: 1 }),
+        acquire: ofFilled,
+        release: () => {},
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, seen: cached('seen') ?? new Set(), at: parsedAs('x') }),
+        work: byFilled,
+        done: () => {},
+      }),
+    // A type that hangs on itself is no trouble beside one that nothing says
+    run: (run) =>
+      run({
+        args: either ? ({ n }) => ({ n, tree, ids: parsedAs('[]') }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+  }),
+  // What a function takes is held to what it is handed, and so is what a promise is of
+  state<{
+    data: { n: number }
+    calls: { one: 'single'; later: 'single'; each: 'single'; by: 'single' }
+  }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      one: single({
+        args: either
+          ? ({ n }) => ({
+              n,
+              on: (_of: string) => {},
+              each: (to: (one: 'a' | 'b') => void) => to('a'),
+              later: Promise.resolve('x'),
+              by: new Map([['x', 'a']]),
+            })
+          : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      later: single({
+        // @ts-expect-error a promise of a number is none of a text
+        args: either ? ({ n }) => ({ n, later: Promise.resolve(1) }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      each: single({
+        // @ts-expect-error what it is handed takes no number
+        args: either ? ({ n }) => ({ n, each: (_to: (one: number) => void) => {} }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+      by: single({
+        // @ts-expect-error nor is one of numbers a map of texts
+        args: either ? ({ n }) => ({ n, by: new Map([['x', 1]]) }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+    }),
+    run: (run) =>
+      run({
+        args: either ? ({ n }) => ({ n, on: (_of: number) => {} }) : () => ({ n: 1 }),
+        // @ts-expect-error it is handed a text, for a run
+        work: byFilled,
+        done: () => {},
+      }),
+  }),
+  // A list that is only read is taken where the work reads it, and not where it may change it
+  state<{ data: { n: number; texts: readonly string[] } }>()({
+    data: { n: 0, texts: [] },
+    write: (write) =>
+      write({
+        args: either ? ({ n }) => ({ n, texts: emptyToRead() }) : () => ({ n: 1 }),
+        work: byFilled,
+        done: () => {},
+      }),
+    run: (run) =>
+      run({
+        args: either ? ({ n, texts }) => ({ n, ids: texts }) : () => ({ n: 1 }),
+        // @ts-expect-error the work may change the list
+        work: byFilled,
+        done: () => {},
+      }),
+  }),
+]
+
+// What is declared an `object` is not what a helper finds nothing for, and a table is no class
+type Opens = { n: number; ids?: string[]; wire?: new (path: string) => { close(): void } }
+declare class Wire {
+  constructor(path: string)
+  close(): void
+}
+declare const byOpens: (of: Opens) => Promise<User>
+declare const anyObject: object
+// holds: work.handed-fits
+export const handedObject = state<{
+  data: { n: number }
+  calls: { one: 'single'; object: 'single'; table: 'single' }
+}>()({
+  data: { n: 0 },
+  calls: ({ single }) => ({
+    one: single({ args: either ? ({ n }) => ({ n, wire: Wire }) : () => ({ n: 1 }), work: byOpens, done: () => {} }),
+    object: single({
+      // @ts-expect-error it may be no list
+      args: either ? ({ n }) => ({ n, ids: anyObject }) : () => ({ n: 1 }),
+      work: byOpens,
+      done: () => {},
+    }),
+    table: single({
+      // @ts-expect-error nothing can be made by it
+      args: either ? ({ n }) => ({ n, wire: { path: 'a' } }) : () => ({ n: 1 }),
+      work: byOpens,
+      done: () => {},
+    }),
+  }),
+})
+
+declare const byTextOrAtMost: { (of: string): Promise<User>; (of: { limit?: number }): Promise<User> }
+// A load asks for nothing by a `false` too, whichever of two functions makes it, and one makes no other flag
+// holds: work.handed-fits
+export const handedOrFalse = state<{ data: { n: number } }>()({
+  data: { n: 0 },
+  loads: (load) => ({
+    first: load({ from: ['n'], args: either ? ({ n }) => ({ limit: n }) : () => false, work: byAtMost, done: idOf }),
+    second: load({ from: ['n'], args: either ? () => false : ({ n }) => ({ limit: n }), work: byAtMost, done: idOf }),
+    several: load({
+      from: ['n'],
+      args: either ? ({ n }) => ({ limit: n }) : () => false,
+      work: byTextOrAtMost,
+      done: (it) => void (it.ok && it.value.id),
+    }),
+    // @ts-expect-error a `true` asks for nothing that the work takes
+    wrong: load({ from: ['n'], args: either ? ({ n }) => ({ limit: n }) : () => true, work: byAtMost, done: () => {} }),
+  }),
+})
+
+// What a follow with no net asks for a helper may make, with a `this` in it, where no type is written out for it
+// holds: work.handed-fits
+export const askedByHelper = state<{ data: { n: number } }>()({
+  data: { n: 0 },
+  follows: (follow) => ({
+    it: follow({
+      feature: 'items',
+      view: 'paged',
+      args: madeBefore({
+        n: 1,
+        up() {
+          return this.n
+        },
+      }),
+      updated: () => {},
+    }),
+    written: follow<{ n: number }>({
+      feature: 'items',
+      view: 'paged',
+      // @ts-expect-error it is no `{ n: number }`
+      args: () => ({ m: 1 }),
+      updated: () => {},
+    }),
+    later: follow({
+      feature: 'items',
+      view: 'paged',
+      // @ts-expect-error a follow is asked with no promise
+      args: madeBefore(Promise.resolve(1)),
+      updated: () => {},
+    }),
+  }),
+})
+
+// Each of two functions is handed the data, whether the other one is, has a type written to it, takes nothing or uses
+// `this`: in one `args`, and in either of two whole options, also by work that has several signatures
+declare const byFlagOrCount: { (of: boolean): Promise<User>; (of: { n: number }): Promise<User> }
+declare const anyByPage: <T>(of: { limit?: number }) => Promise<T>
+declare const countOfData: (this: void, data: { n: number }) => { n: number; b: number }
+// holds: work.handed-fits
+export const handedDataByEach = [
+  // Only the `args` may be either of two there, spread into the rest
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      one: single({
+        ...(either ? { args: ({ n }) => ({ n, a: 1 }) } : { args: () => ({ n: 1, b: 1 }) }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+    }),
+  }),
+  state<{ data: { n: number; rev: number }; calls: { one: 'single'; two: 'single'; gone: 'single' } }>()({
+    data: { n: 0, rev: 0 },
+    loads: (load) => ({
+      none: load({ from: ['n'], args: either ? (data) => ({ n: data.n }) : () => null, work: byCount, done: () => {} }),
+      typed: load({
+        from: ['n'],
+        args: either ? (data) => ({ n: data.n }) : (data: { n: number }) => ({ n: data.n, b: 1 }),
+        work: byCount,
+        done: (it) => void it.ok,
+      }),
+      typedOfTwo: load({
+        from: ['n', 'rev'],
+        args: either ? (data) => ({ n: data.n }) : (data: { n: number }) => ({ n: data.n, b: 1 }),
+        work: byCount,
+        done: (it) => void it.ok,
+      }),
+      typedGetter: load({
+        from: ['n'],
+        args: (data: { n: number }) => ({
+          n: data.n,
+          get up() {
+            return this.n
+          },
+        }),
+        work: byCount,
+        done: () => {},
+      }),
+      typedBesideThis: load({
+        from: ['n'],
+        args: either
+          ? (data: { n: number }) => ({ n: data.n })
+          : (data) => ({
+              n: data.n,
+              up() {
+                return this.n
+              },
+            }),
+        work: byCount,
+        done: () => {},
+      }),
+      typedBesideWrong: load({
+        from: ['n'],
+        args: either
+          ? (data: { n: number }) => ({ n: data.n })
+          : (data) => ({
+              n: data.n,
+              up() {
+                // @ts-expect-error neither of the two makes one
+                return this.gone
+              },
+            }),
+        work: byCount,
+        done: () => {},
+      }),
+      declared: load({
+        from: ['n'],
+        args: either ? (data) => ({ n: data.n }) : countOfData,
+        work: byCount,
+        done: () => {},
+      }),
+      whole: load(
+        either
+          ? { from: ['n'], args: (data) => ({ n: data.n }), work: byCount, done: (it) => void it.ok }
+          : { from: ['n'], args: ({ n }) => ({ n, b: 1 }), work: byCount, done: (it) => void it.ok },
+      ),
+      thisAndData: load(
+        either
+          ? {
+              from: ['n'],
+              args: (data) => ({
+                n: data.n,
+                up() {
+                  return this.n
+                },
+              }),
+              work: byCount,
+              done: (it) => void it.ok,
+            }
+          : {
+              from: ['n'],
+              args: () => ({
+                n: 1,
+                b: 1,
+                up() {
+                  return this.n
+                },
+              }),
+              work: byCount,
+              done: (it) => void it.ok,
+            },
+      ),
+      own: load({
+        from: ['n'],
+        args: either
+          ? (data: { n: number }) => ({ n: data.n, b: 1 })
+          : () => ({
+              n: 1,
+              up() {
+                return this.n
+              },
+            }),
+        work: byCount,
+        done: () => {},
+      }),
+      wrong: load({
+        from: ['n'],
+        // @ts-expect-error the data has no such field
+        args: either ? (data) => ({ n: data.m }) : () => ({ n: 1, b: 1 }),
+        work: byCount,
+        done: () => {},
+      }),
+    }),
+    calls: ({ single }) => ({
+      one: single({
+        args: either ? (data) => ({ n: data.n }) : () => ({ n: 1, b: 1 }),
+        work: byFlagOrCount,
+        done: () => {},
+      }),
+      two: single(
+        either
+          ? { args: (data) => ({ n: data.n, a: 1 }), work: byFlagOrCount, done: (it) => void it.ok }
+          : { args: (data) => ({ n: data.n, b: 1 }), work: byFlagOrCount, done: (it) => void it.ok },
+      ),
+      gone: single({
+        // @ts-expect-error for a call
+        args: either ? (data) => ({ n: data.m }) : () => ({ n: 1, b: 1 }),
+        work: byFlagOrCount,
+        done: () => {},
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: either ? (data) => ({ n: data.n }) : () => ({ n: 1, b: 1 }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+    run: (run) =>
+      run(
+        either
+          ? { args: (data) => ({ n: data.n }), work: byFlagOrCount, done: () => {} }
+          : { args: () => ({ n: 1, b: 1 }), work: byFlagOrCount, done: () => {} },
+      ),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    write: (write) =>
+      write(
+        either
+          ? {
+              args: () => ({
+                n: 1,
+                up() {
+                  return this.n
+                },
+              }),
+              work: byFlagOrCount,
+              done: (it) => void it.ok,
+            }
+          : { args: (data) => ({ n: data.n }), work: byFlagOrCount, done: (it) => void it.ok },
+      ),
+    run: (run) =>
+      run({
+        // @ts-expect-error for a run
+        args: either ? (data) => ({ n: data.m }) : () => ({ n: 1, b: 1 }),
+        work: byFlagOrCount,
+        done: () => {},
+      }),
+  }),
+]
+
+// So may a method and a getter of what one of them makes use `this`, whatever the other makes, beside a `done` that has
+// a parameter with no type: for work with one signature and for work with several
+declare const alwaysOne: () => { n: number }
+declare const alikeOfData: (data: { n: number }) => { n: number }
+declare function ofAnyThis(this: any, data: { n: number }): { n: number; b: number }
+// holds: work.handed-fits
+export const handedThisByEach = [
+  // In options that are either of two each may have a getter of its own
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      it: load(
+        either
+          ? {
+              from: ['n'],
+              args: (data: { n: number }) => ({
+                n: data.n,
+                get up() {
+                  return this.n
+                },
+              }),
+              work: byCount,
+              done: (it) => void it.ok,
+            }
+          : {
+              from: ['n'],
+              args: (data: { n: number }) => ({
+                n: data.n,
+                get down() {
+                  return this.n
+                },
+              }),
+              work: byCount,
+              done: (it) => void it.ok,
+            },
+      ),
+    }),
+  }),
+  // Each may have a method of its own, for work with several signatures too
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      it: load({
+        from: ['n'],
+        args: either
+          ? ({ n }) => ({
+              n,
+              up() {
+                return this.n
+              },
+            })
+          : ({ n }) => ({
+              n,
+              down() {
+                return this.n
+              },
+            }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+      generic: load({
+        from: ['n'],
+        args: either
+          ? ({ n }) => ({
+              limit: n,
+              up() {
+                return this.limit
+              },
+            })
+          : () => ({}),
+        work: anyByPage,
+        done: (it) => void it.ok,
+      }),
+    }),
+    run: (run) =>
+      run({
+        args: either
+          ? ({ n }) => ({
+              n,
+              up() {
+                return this.n
+              },
+            })
+          : ({ n }) => ({
+              n,
+              get down() {
+                return this.n
+              },
+            }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    run: (run) =>
+      run({
+        args: either ? (_data) => ({ limti: 1 }) : () => ({}),
+        // @ts-expect-error it names no such field, whatever it is found to give
+        work: anyByPage,
+        done: (it) => void it.ok,
+      }),
+  }),
+  // Each has a type written to its parameter there, and one makes a field that the other does not
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    run: (run) =>
+      run({
+        args: either
+          ? (data: { n: number }) => ({ n: data.n, b: 1 })
+          : (data: { n: number }) => ({
+              n: data.n,
+              get up() {
+                return this.n
+              },
+            }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+  }),
+  state<{ data: { n: number }; calls: { one: 'single' } }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      one: single({
+        args: either
+          ? ({ n }) => ({
+              n,
+              up() {
+                return this.n
+              },
+            })
+          : () => ({
+              n: 1,
+              get twice() {
+                return this.n
+              },
+            }),
+        work: byCount,
+        done: (it) => void it.ok,
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: either
+          ? (data: { n: number }) => ({
+              n: data.n,
+              up() {
+                return this.n
+              },
+            })
+          : ({ n }) => ({
+              n,
+              get twice() {
+                return this.n
+              },
+            }),
+        work: byCount,
+        done: (it) => void it.ok,
+      }),
+    run: (run) =>
+      run({
+        args: either
+          ? ({ n }) => ({
+              n,
+              up() {
+                return this.n
+              },
+            })
+          : () => ({
+              n: 1,
+              get twice() {
+                return this.n
+              },
+            }),
+        work: byCount,
+        done: (it) => void it.ok,
+      }),
+  }),
+  state<{
+    data: { n: number }
+    calls: { getter: 'single'; method: 'single'; declared: 'single'; spread: 'single'; wrong: 'single' }
+  }>()({
+    data: { n: 0 },
+    calls: ({ single }) => ({
+      getter: single({
+        args: either
+          ? ({ n }) => ({
+              n,
+              get up() {
+                return this.n
+              },
+            })
+          : () => ({ n: 1, b: 1 }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+      method: single({
+        args: either
+          ? ({ n }) => ({
+              n,
+              up() {
+                return this.n
+              },
+            })
+          : () => ({ n: 1, b: 1 }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+      declared: single({
+        args: either
+          ? ({ n }) => ({
+              n,
+              up() {
+                return this.n
+              },
+            })
+          : countOfData,
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+      spread: single({
+        ...(either ? { args: alwaysOne } : { args: alikeOfData }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+      wrong: single({
+        args: either
+          ? ({ n }) => ({
+              n,
+              up(): number {
+                // @ts-expect-error neither of the two makes one
+                return this.gone
+              },
+            })
+          : countOfData,
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: either
+          ? ({ n }) => ({
+              n,
+              get up() {
+                return this.n
+              },
+            })
+          : () => ({ n: 1, b: 1 }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+    run: (run) =>
+      run({
+        args: either
+          ? ({ n }) => ({
+              n,
+              up() {
+                return this.n
+              },
+            })
+          : countOfData,
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+  }),
+  // One of the same name in both, which uses the field that only its own function makes
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    write: (write) =>
+      write({
+        args: either
+          ? () => ({
+              n: 1,
+              up() {
+                return this.n
+              },
+            })
+          : ({ n }) => ({
+              n,
+              b: 1,
+              up() {
+                return this.b
+              },
+            }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+    run: (run) =>
+      run({
+        args: either
+          ? ({ n }) => ({
+              n,
+              b: 1,
+              up() {
+                return this.b
+              },
+            })
+          : () => ({
+              n: 1,
+              b: 1,
+              get up(): number {
+                return this.b
+              },
+            }),
+        work: byFlagOrCount,
+        done: (it) => void it.ok,
+      }),
+  }),
+  // One whose parameter has a type written to it uses what it makes itself, and not what one that takes nothing does
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load({
+        from: ['n'],
+        args: either
+          ? (data: { n: number }) => ({
+              n: data.n,
+              b: 1,
+              get twice() {
+                return this.b
+              },
+            })
+          : () => ({ n: 1, c: 1 }),
+        work: byCount,
+        done: () => {},
+      }),
+      other: load({
+        from: ['n'],
+        args: either
+          ? (data: { n: number }) => ({
+              n: data.n,
+              b: 1,
+              get twice(): number {
+                // @ts-expect-error it is the other that makes it
+                return this.c
+              },
+            })
+          : () => ({ n: 1, c: 1 }),
+        work: byCount,
+        done: () => {},
+      }),
+    }),
+  }),
+  // And the other may be a function that says its own `this` may be anything
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    run: (run) => run({ args: either ? ({ n }) => ({ n }) : ofAnyThis, work: byFlagOrCount, done: () => {} }),
+  }),
+]
+
+// Where only one of the two takes something, an `'a'`, a `1` or a pair in it is still one that the work takes, also
+// within a set or from a function, and what is of another kind is not
+type Kinded = {
+  n: number
+  kind?: 'a' | 'b'
+  of?: 1 | 2
+  on?: true
+  at?: [number, 'a' | 'b']
+  in?: { kind: 'a' | 'b' }
+  id?: string & { readonly brand: 'id' }
+  up?: () => void
+  tags?: Set<'a' | 'b'>
+  give?: (of: 'a') => 'a' | 'b'
+  first?: [number, string?]
+  only?: ReadonlySet<'a' | 'b'>
+  by?: ReadonlyMap<string, 'a' | 'b'>
+  big?: 1n | 2n
+  pairs?: [{ kind: 'a' | 'b' }, number]
+  mark?: typeof aMark
+  size?: 1 | 2
+}
+declare const otherKind: 'x' | 'y'
+declare const aMark: unique symbol
+declare const byKinded: (of: Kinded) => Promise<User>
+declare const byEitherText: (of: 'a' | 'b') => Promise<User>
+declare const byNumberOrText: (of: number | 'a') => Promise<User>
+declare const byFlagOrKinded: { (of: boolean): Promise<User>; (of: Kinded): Promise<User> }
+// holds: work.handed-fits
+export const handedLiteralByEach = [
+  // In a run of either of two whole ones too
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    run: (run) =>
+      run(
+        either
+          ? { args: () => ({ n: 1 }), work: byKinded, done: () => {} }
+          : { args: ({ n }) => ({ n, kind: 'a', first: [n] }), work: byKinded, done: () => {} },
+      ),
+  }),
+  state<{
+    data: { n: number; name: string }
+    calls: { one: 'single'; wrong: 'single'; others: 'single'; map: 'single' }
+  }>()({
+    data: { n: 0, name: '' },
+    loads: (load) => ({
+      it: load({
+        from: ['n'],
+        args: either
+          ? () => ({ n: 1 })
+          : ({ n }) => ({ n, kind: 'b', of: 2, on: true, at: [n, 'a'], in: { kind: 'a' } }),
+        work: byKinded,
+        done: () => {},
+      }),
+      within: load({
+        from: ['n'],
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, tags: new Set(['a']), give: () => 'a' }),
+        work: byKinded,
+        done: () => {},
+      }),
+      // Beside a `null` for work that takes no table
+      alone: load({
+        from: ['n'],
+        args: either ? (_data) => 'a' : (_data: { n: number }) => null,
+        work: byEitherText,
+        done: () => {},
+      }),
+      unlike: load({
+        from: ['n'],
+        // @ts-expect-error the work takes others for it
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, kind: otherKind }),
+        work: byKinded,
+        done: () => {},
+      }),
+      typed: load({
+        from: ['n'],
+        args: either ? (data: { n: number }) => ({ n: data.n, up: () => {} }) : () => ({ n: 1 }),
+        work: byKinded,
+        done: () => {},
+      }),
+      gives: load({
+        from: ['n'],
+        // @ts-expect-error nor a function that gives a number where one of two texts is asked for
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, give: () => n }),
+        work: byKinded,
+        done: () => {},
+      }),
+      // Of two whole options nothing is read as what another one says
+      whole: load(
+        // @ts-expect-error so any text is told from an `'a'` there
+        either
+          ? { from: ['n', 'name'], args: ({ n, name }) => ({ n, kind: name }), work: byKinded, done: () => {} }
+          : { from: ['n', 'name'], args: () => ({ n: 1 }), work: byKinded, done: () => {} },
+      ),
+      wholeFlag: load(
+        // @ts-expect-error and a `false` from a `true`
+        either
+          ? { from: ['n', 'name'], args: ({ n }) => ({ n, on: false }), work: byKinded, done: () => {} }
+          : { from: ['n', 'name'], args: () => ({ n: 1 }), work: byKinded, done: () => {} },
+      ),
+      text: load({
+        from: ['n'],
+        // @ts-expect-error the work takes no number for it
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, kind: n }),
+        work: byKinded,
+        done: () => {},
+      }),
+      number: load({
+        from: ['n'],
+        // @ts-expect-error nor a text for a number
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, of: 'a' }),
+        work: byKinded,
+        done: () => {},
+      }),
+      flag: load({
+        from: ['n'],
+        // @ts-expect-error nor a text for a flag
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, on: 'a' }),
+        work: byKinded,
+        done: () => {},
+      }),
+      pair: load({
+        from: ['n'],
+        // @ts-expect-error nor a list of something else
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, at: [n, true] }),
+        work: byKinded,
+        done: () => {},
+      }),
+      inner: load({
+        from: ['n'],
+        // @ts-expect-error nor anything of this within a table
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, in: { kind: n } }),
+        work: byKinded,
+        done: () => {},
+      }),
+      brand: load({
+        from: ['n'],
+        // @ts-expect-error nor a text for one with a brand
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, id: `${n}` }),
+        work: byKinded,
+        done: () => {},
+      }),
+      made: load({
+        from: ['n'],
+        // @ts-expect-error nor a number for a function
+        args: either ? () => ({ n: 1 }) : ({ n }) => ({ n, up: n }),
+        work: byKinded,
+        done: () => {},
+      }),
+    }),
+    calls: ({ single }) => ({
+      one: single({
+        args: either ? (data) => ({ n: data.n, kind: 'b' }) : () => ({ n: 1 }),
+        work: byFlagOrKinded,
+        done: () => {},
+      }),
+      wrong: single({
+        // @ts-expect-error for a call
+        args: either ? (data) => ({ n: data.n, kind: 1 }) : () => ({ n: 1 }),
+        work: byFlagOrKinded,
+        done: () => {},
+      }),
+      map: single({
+        args: either ? (data) => ({ n: data.n, by: new Map([['x', 'a']]) }) : () => ({ n: 1 }),
+        work: byKinded,
+        done: () => {},
+      }),
+      others: single({
+        args: either ? ({ n }) => ({ n, kind: 'a' }) : ({ n }) => ({ n, kind: otherKind }),
+        // @ts-expect-error for a call, by both
+        work: byKinded,
+        done: () => {},
+      }),
+    }),
+    write: (write) =>
+      write({
+        args: either
+          ? () => ({ n: 1 })
+          : (data) => ({
+              n: data.n,
+              kind: 'b',
+              on: true,
+              give: () => 'a',
+              first: [1],
+              only: new Set(['a']),
+              big: 1n,
+              pairs: [{ kind: 'a' }, 1],
+              mark: aMark,
+              size: 1,
+            }),
+        work: byKinded,
+        done: (it) => void it.ok,
+      }),
+    run: (run) =>
+      run({
+        args: either ? () => ({ n: 1 }) : (data) => ({ n: data.n, kind: 'b', on: true, give: () => 'a' }),
+        work: byFlagOrKinded,
+        done: () => {},
+      }),
+  }),
+  // In a call nothing else tells a text from an `'a'` that was read as one
+  state<{
+    data: { n: number; name: string }
+    calls: { right: 'single'; said: 'single'; text: 'single'; within: 'single'; pair: 'single' }
+  }>()({
+    data: { n: 0, name: '' },
+    calls: ({ single }) => ({
+      right: single({
+        args: either ? (data) => data.n : (_data) => 'a',
+        work: byNumberOrText,
+        done: () => {},
+      }),
+      said: single({
+        args: either ? () => ({ n: 1, other: 1 }) : ({ n }) => ({ n, kind: 'b' as const }),
+        work: byKinded,
+        done: () => {},
+      }),
+      text: single({
+        // @ts-expect-error the work takes an `'a'` and no other text
+        args: either ? (data) => data.n : (data) => data.name,
+        work: byNumberOrText,
+        done: () => {},
+      }),
+      within: single({
+        // @ts-expect-error nor any in a table
+        args: either ? () => ({ n: 1, other: 1 }) : ({ n, name }) => ({ n, kind: name }),
+        work: byKinded,
+        done: () => {},
+      }),
+      pair: single({
+        // @ts-expect-error nor a list for a pair, which may be the other way round
+        args: either ? () => ({ n: 1, other: 1 }) : ({ n }) => ({ n, at: ['a', n] }),
+        work: byKinded,
+        done: () => {},
+      }),
+    }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    write: (write) =>
+      write({
+        args: either ? () => ({ n: 1 }) : (data) => ({ n: data.n, kind: 1 }),
+        // @ts-expect-error for a write
+        work: byKinded,
+        done: () => {},
+      }),
+    run: (run) =>
+      run({
+        // @ts-expect-error a run is not left out, and it is this that is wrong with it
+        args: ({ n }) => n > 1 && { n },
+        work: byKinded,
+        done: () => {},
+      }),
+  }),
+]
+
+// A load is left out by a `false`, which may be all that its `args` gives, or stand beside something with a `this`
+declare const leftOut: false
+// holds: work.handed-fits
+export const handedOrLeftOut = state<{ data: { n: number }; calls: { one: 'single' } }>()({
+  data: { n: 0 },
+  loads: (load) => ({
+    always: load({ args: () => leftOut, work: byCount, done: idOf }),
+    perhaps: load({
+      args: () =>
+        either
+          ? {
+              n: 1,
+              a: 1,
+              up() {
+                return this.a
+              },
+            }
+          : false,
+      work: byCount,
+      done: () => {},
+    }),
+  }),
+  calls: ({ single }) => ({
+    // @ts-expect-error a call is not left out
+    one: single({ args: () => (either ? { n: 1 } : leftOut), work: byCount, done: idOf }),
+  }),
+  // @ts-expect-error and nor is a write
+  write: (write) => write({ args: () => (either ? { n: 1 } : leftOut), work: byCount, done: idOf }),
+  // @ts-expect-error or a run
+  run: (run) => run({ args: () => (either ? { n: 1 } : leftOut), work: byCount, done: idOf }),
+})
+
+// In a helper, generic work may be handed a list of the helper's own or none, and not a field that it does not name
+declare const byAtMostOf: <Of extends { limit?: number }>(of: Of) => Promise<User>
+// holds: work.handed-fits
+export const handedOwnList = <Own extends User, Perhaps extends User | null, Gone extends null>(
+  own: Own[],
+  perhaps: Perhaps,
+  gone: Gone | User,
+) => [
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    write: (write) => write({ args: () => (either ? own : null), work: byAnyKind, done: idOf }),
+    run: (run) => run({ args: () => (either ? own : null), work: byAnyKind, done: idOf }),
+    // A `null` of its own leaves a load out, and nothing of it is handed on
+    loads: (load) => ({ it: load({ args: () => gone, work: byObject, done: () => {} }) }),
+  }),
+  state<{ data: { n: number } }>()({
+    data: { n: 0 },
+    // @ts-expect-error what is spread may be none, and the rest has nothing that the work asks for
+    write: (write) => write({ args: () => ({ ...perhaps, limti: 1 }), work: byAtMostOf, done: () => {} }),
+    // @ts-expect-error for a run
+    run: (run) => run({ args: () => ({ ...perhaps, limti: 1 }), work: byAtMostOf, done: () => {} }),
+  }),
+]
+
+// What a call is given may be either of two that were written before, with work that is generic in what it gives
+const oneBefore = { args: () => ({ n: 1, a: 1 }), work: byCountTo, done: idOf }
+const otherBefore = { args: () => ({ n: 1, b: 1 }), work: byCountTo, done: idOf }
+const wrongBefore = { args: () => ({ limti: 1 }), work: byCountTo, done: idOf }
+// holds: work.handed-fits
+export const handedBefore = state<{ data: { n: number }; calls: { one: 'single'; wrong: 'single' } }>()({
+  data: { n: 0 },
+  calls: ({ single }) => ({
+    one: single(either ? oneBefore : otherBefore),
+    // @ts-expect-error the second makes nothing that the work asks for
+    wrong: single(either ? oneBefore : wrongBefore),
+  }),
+})
+
 // What every object has may be declared as something else, and as what may be missing
 interface Built {
   id: string
   constructor?: string
 }
-// holds: work.result-is-awaited
 export const handedBuilt = <Own extends Built, Perhaps extends Built | null>(
   own: Own,
   perhaps: Perhaps,
@@ -3121,7 +5393,7 @@ type HeldMade<Name extends string, Rest extends unknown[], Wide> = {
   data: { name: Uppercase<Name>; list: [User, ...Rest]; wide: Wide }
   calls: { one: 'single' }
 }
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedMade = <Name extends string, Rest extends unknown[], Wide extends object | null>(data: {
   name: Uppercase<Name>
   list: [User, ...Rest]
@@ -3154,7 +5426,7 @@ export const handedMade = <Name extends string, Rest extends unknown[], Wide ext
 
 // What is a promise as well as a `T` is a promise, and so is what a `T` may be by its limit
 declare const byObject: (of: object) => Promise<User>
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedNoPromise = <Owner extends User, Later extends Promise<string> | null, Key extends string>(
   owner: Owner,
   both: Owner & Promise<string>,
@@ -3195,7 +5467,6 @@ export const handedNoPromise = <Owner extends User, Later extends Promise<string
 ]
 
 // What can only be nothing is no promise either
-// holds: work.result-is-awaited
 export const handedOnlyNothing = <Gone extends null, Missing extends undefined, Perhaps extends User | null>(data: {
   gone: Gone
   missing: Missing
@@ -3211,7 +5482,7 @@ export const handedOnlyNothing = <Gone extends null, Missing extends undefined, 
 
 // The same where the `done` is written first, and is read before an `args` that takes the data
 declare const fetching: () => Promise<string>
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedNoPromiseLast = <Key extends string, Later extends PromiseLike<string>>(
   key: Key,
   both: Key & Promise<string>,
@@ -3266,7 +5537,7 @@ export const handedNoPromiseLast = <Key extends string, Later extends PromiseLik
 ]
 
 // What stands beside a `T` of a helper in what work takes is taken from an `args` that is given the data
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedBesideOwn = <Own, Key extends string>(
   byOwnOrNull: (of: Own | null) => Promise<User>,
   byOwnOrCount: (of: Own | number) => Promise<User>,
@@ -3303,7 +5574,7 @@ declare const memoOne: <Of, Made>(select: (of: Of) => Made) => (of: Of) => Made
 declare const retried: <Of, Gives>(work: (of: Of) => Promise<Gives>) => (of: Of) => Promise<Gives>
 declare const byPath: (path: string) => Promise<User>
 type Made = { data: { n: number; path: string; paths: string[] }; calls: { open: 'single' } }
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedByMaker = [
   // Work that is made and stands beside no `args` is given what the call is made with
   state<{ calls: { open: { single: string } } }>()({
@@ -3372,7 +5643,7 @@ export const handedByMaker = [
 
 // What an `args` makes is held to the type of the helper that the work takes, and to no wider one
 declare const quietly: (outcome: Outcome<User>) => void
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedOwn = <Owner extends User, Other extends User, Key extends string>(
   owner: Owner,
   other: Other,
@@ -3417,7 +5688,7 @@ export const handedOwn = <Owner extends User, Other extends User, Key extends st
 declare const byUserIfAny: (of: User | undefined) => Promise<null>
 declare const byCountIfAny: (of: number | void | null) => Promise<User>
 declare const countIfAny: () => number | void | null
-// holds: work.result-is-awaited
+// holds: work.handed-fits
 export const handedIfAny = <Maybe extends User | undefined>(maybe: Maybe) => [
   state<{ data: { n: number } }>()({
     data: { n: 0 },

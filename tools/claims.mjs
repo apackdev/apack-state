@@ -468,6 +468,12 @@ export const CLAIMS = [
     needs: TYPES,
   },
   {
+    id: 'work.handed-fits',
+    says: 'What an `args` makes is held to what takes it, which is work, an ask, a view or what a hold acquires: it does not compile where a field is missing or of another type, or where it has nothing of what is asked for, also in a table within it. A promise does not compile either, since nothing waits for one there. Each of several things that it may make is held to that, whether one function makes them or either of two does, and one that is right does not hide one that is wrong. What passes is what the compiler does not tell: of two functions, one that it has dropped since it passes for the other; of two tables that one function makes, a field that is misspelt in one and right in the other; in a field that only one of two functions makes, for own work and a hold, a type that it did not find or that says nothing, as an `unknown` or one with no fields, a function that asks for more fields than it is handed, as a method may, or that gives less than one with a `T` of its own has to, any text for a literal one, any number or flag for one, and any list for a pair; and in a helper, what the limit of a `T` of its own does not say.',
+    from: 'reviews of pull requests 300 and 302',
+    needs: TYPES,
+  },
+  {
     id: 'work.result-is-awaited',
     says: 'A promise work gives is followed to what it settles with, and so is one a borrow’s callback gives, as both are when they run. The value of an outcome, wherever a `done` is handed one, and of what `use` gives is typed so, never as a promise, and in generic code as `Awaited` of its type. Of work with several signatures it is what comes of the one that a call with its input picks, or of each that the call may pick where a type does not tell which.',
     from: 'second review of pull request 300',

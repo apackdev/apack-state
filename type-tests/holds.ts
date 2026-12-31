@@ -295,6 +295,7 @@ interface User {
 }
 declare const byAny: (of: unknown) => Promise<Watcher>
 declare const byUserIfAny: (of: User | null) => Promise<Watcher>
+// holds: work.handed-fits
 export const heldOfAHelper = <Perhaps extends User | null, Later extends User | Promise<User> | null>(
   perhaps: Perhaps,
   later: NonNullable<Later>,
@@ -342,5 +343,147 @@ export const updatedFirst = state<{ data: { n: number } }>()({
       acquire: bySetting,
       release: (watcher) => watcher.close(),
     }),
+  }),
+})
+
+// It may be either of two things, one of them with a method that uses `this`, and is read as acquiring takes it
+declare const chosen: boolean
+declare const byCountOrText: (of: { n: number } | { text: string }) => number
+declare const byCounted: (of: { n: number }) => number
+declare const byCounting: (of: { n: number; up(): number }) => number
+declare const byAsManyAs: <Of extends { n: number }>(of: Of) => Of
+declare const byChosenKind: (of: { kind: 'a' | 'b' }) => number
+// holds: work.handed-fits
+export const selectedWithThis = state<{ data: { n: number } }>()({
+  data: { n: 0 },
+  holds: (hold) => ({
+    either: hold({
+      args: () =>
+        chosen
+          ? {
+              n: 1,
+              up() {
+                return this.n
+              },
+            }
+          : { text: 'a' },
+      acquire: byCountOrText,
+      release() {},
+    }),
+    kind: hold({
+      args: () => ({
+        kind: 'a',
+        more: 1,
+        up() {
+          return this.more
+        },
+      }),
+      acquire: byChosenKind,
+      release() {},
+    }),
+    // Each of the two may have one, whether they are made by one function or by two
+    each: hold({
+      args: () =>
+        chosen
+          ? {
+              n: 1,
+              up() {
+                return this.n
+              },
+            }
+          : {
+              n: 1,
+              up() {
+                return this.n
+              },
+            },
+      acquire: byCounted,
+      release() {},
+    }),
+    two: hold({
+      args: chosen
+        ? () => ({
+            n: 1,
+            up() {
+              return this.n
+            },
+          })
+        : () => ({
+            n: 1,
+            up() {
+              return this.n
+            },
+          }),
+      acquire: byCounted,
+      release() {},
+    }),
+    // And acquiring may name it, or be generic itself and stand first
+    named: hold({
+      args: () => ({
+        n: 1,
+        up() {
+          return this.n
+        },
+      }),
+      acquire: byCounting,
+      release() {},
+    }),
+    generic: hold({
+      acquire: byAsManyAs,
+      release() {},
+      args: () =>
+        chosen
+          ? {
+              n: 1,
+              up() {
+                return this.n
+              },
+            }
+          : { n: 3 },
+    }),
+    // @ts-expect-error neither of the two is what acquiring takes
+    wrong: hold({ args: () => (chosen ? { n: 'a', stop() {} } : { text: 1 }), acquire: byCountOrText, release() {} }),
+  }),
+})
+
+// Of two functions each is held to what acquiring takes: one that gives nothing of it does not hide what is wrong with
+// the other
+declare const byPage: (of: { limit?: number }) => number
+declare const byPageSeen: (of: { limit?: number; seen?: Set<string> }) => number
+declare const anyObject: object
+declare const byFlagOrPage: { (of: boolean): number; (of: { limit?: number }): number }
+// holds: work.handed-fits
+export const selectedByEach = state<{ data: { n: number; path: string } }>()({
+  data: { n: 0, path: '' },
+  holds: (hold) => ({
+    right: hold({ args: chosen ? ({ n }) => ({ limit: n }) : () => ({}), acquire: byPage, release() {} }),
+    updated: hold({
+      from: ['n'],
+      args: chosen ? () => ({}) : ({ n }) => ({ limit: n }),
+      acquire: byPage,
+      update() {},
+      release() {},
+    }),
+    unfound: hold({
+      args: chosen ? ({ n }) => ({ limit: n, seen: new Set() }) : () => ({}),
+      acquire: byPageSeen,
+      release() {},
+    }),
+    // @ts-expect-error an `object` may be no set
+    object: hold({
+      args: chosen ? ({ n }) => ({ limit: n, seen: anyObject }) : () => ({}),
+      acquire: byPageSeen,
+      release() {},
+    }),
+    // @ts-expect-error acquiring names no such field in either of its forms
+    severalWrong: hold({
+      args: chosen ? ({ n }) => ({ limti: n }) : () => ({}),
+      acquire: byFlagOrPage,
+      release() {},
+    }),
+    // @ts-expect-error acquiring names no such field
+    misspelt: hold({ args: chosen ? ({ n }) => ({ limti: n }) : () => ({}), acquire: byPage, release() {} }),
+    // @ts-expect-error nor takes a text for it
+    text: hold({ args: chosen ? () => ({}) : ({ path }) => ({ limit: path }), acquire: byPage, release() {} }),
   }),
 })

@@ -104,13 +104,21 @@ Instantiations by `tsc --noEmit --extendedDiagnostics` over `type-tests/*.ts`, w
 | 7.0.2 | 2,380,449 | 2,429,772 | 2,468,443 |
 
 What `use` and a `done` are typed as was fixed after this row was merged as `b7072fe0`. That has a cost of its own, with
-the type tests of that commit and then with [those it adds](../../type-tests/work.ts):
+the type tests of that commit and then with those it adds, most of them in [`work.ts`](../../type-tests/work.ts),
+[`args.ts`](../../type-tests/args.ts), [`rows.ts`](../../type-tests/rows.ts), [`kinds.ts`](../../type-tests/kinds.ts),
+[`spread.ts`](../../type-tests/spread.ts), [`beside.ts`](../../type-tests/beside.ts),
+[`found.ts`](../../type-tests/found.ts) and [`apart.ts`](../../type-tests/apart.ts):
 
-| TypeScript | `b7072fe0` | Fixed, the same files | With what it adds |
+| TypeScript | `b7072fe0` | Fixed, the same files | With what it adds, in four groups |
 |---|---:|---:|---:|
-| 5.7.3 | 3,286,673 | 4,453,093 | 9,269,161 |
-| 6.0.3 | 2,238,100 | 2,978,623 | 6,165,919 |
-| 7.0.2 | 2,467,194 | 3,275,404 | 6,479,398 |
+| 5.7.3 | 3,286,673 | 6,386,154 | 78,339,768 |
+| 6.0.3 | 2,238,100 | 3,958,231 | 44,777,283 |
+| 7.0.2 | 2,467,194 | 4,439,386 | 46,782,866 |
+
+TypeScript 5.7 and 6.0 need more memory for all of those tests at once than Node allows them, so `npm run check`
+compiles them in four groups. The largest takes 3 GB. A system with 450 loads and 450 follows of a net with 200 asks
+and 200 views, each with an `args` that makes a literal, takes TypeScript 7.0.2 some 2.3 s, where it took 0.6 s on
+`ef0dc2c5`, and one with 45 of each 0.36 s, where it took 0.12 s.
 
 ## What would break these guarantees
 
