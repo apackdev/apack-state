@@ -3227,8 +3227,9 @@ declare const MADE: unique symbol
  * and does not go through it.
  *
  * Where nothing is made at all, the fields that it has not and another in `Whole` has are beside it. By those the
- * compiler finds which of them a method is in. A field that may hold a method is said to be no text there: a table that
- * may be either of two kinds may have the method that only one of them names.
+ * compiler finds which of them a method is in. A field that may hold a table, a list or a function is what the others
+ * ask for, as a table that may be either of two kinds may have what only one of them names. Any other is a `never`.
+ * Nothing else may be said of them: a helper whose own type nothing says takes for it all that may stand in a field.
  *
  * Where others are made it may still be made by a function that takes the data, which is read after the rest. So its
  * fields are said, by which a pair in one is found to be a pair, and a `this` of its own. A field that only the others
@@ -3251,8 +3252,8 @@ type ThisOfOne<Made, Of, All, Whole, Near, Known> =
                 Whole,
                 Exclude<FieldOf<Whole, K>, Plain>
               > extends true
-                ? undefined
-                : object
+                ? never
+                : FieldOf<Whole, K>
             }
           : unknown) &
         ([All] extends [never] ? unknown : ThisType<Of & { [K in Exclude<EveryKey<All>, keyof Of>]: never }>)
@@ -4468,7 +4469,7 @@ type ThisOfOthers<Of, Own, Asked, All, Way> =
       ? never
       : [HeldIn<Own>, Way] extends [never, 'plain']
         ? Own
-        : ThisWithin<never, HeldIn<Asked>, All, Of>
+        : ThisWithin<never, InField<Of, HeldIn<Asked>, All>, All, Of>
     : never
 /** What is asked for in a field, with a list for an `Iterable`. */
 type InField<In, Of, Made> = IsNever<In, IterableIn<Of>> extends true ? Of : ListsIn<Of, Made>
@@ -4515,6 +4516,19 @@ type OwnIn<In, Made> = IsKnown<In, Made> extends true ? never : Made
  */
 type NoneMade<Of, All> = [TableIn<All>] extends [never] ? Of : Of & { readonly [MADE]: false }
 /**
+ * A list that is asked for where none is made. Each row has the name that no table has, and may have each name that the
+ * rows in `All` have. By those the compiler does not take it for a row that is made in a list beside it. It is said
+ * beside the list, and not of each kind of row: there may be hundreds, and a list of such lists would be too much.
+ */
+type RowsNotMade<In, Of extends readonly unknown[], All> =
+  IsNever<In, Extract<Exclude<Of[number], Plain>, object>> extends true
+    ? Of
+    : Of & {
+        readonly [K in keyof Of as Extract<K, number | `${number}`>]: { readonly [MADE]: false } & {
+          readonly [Name in EveryKey<ItemOf<All>>]?: unknown
+        }
+      }
+/**
  * The same for what is no table. Where no list is made it is the one that is asked for, in which a method finds its
  * own table. It does not where an item may be a table or a list of them, so what `this` is there is said as well.
  */
@@ -4522,9 +4536,9 @@ type ThisOfOther<Made, Of, All, In, Whole = Of> = Of extends readonly unknown[]
   ? [ListIn<Made>] extends [never]
     ? IsNever<Of, Exclude<Of[number], object>> extends true
       ? [ListIn<Of[number]>] extends [never]
-        ? NoneMade<Of, All>
+        ? NoneMade<RowsNotMade<In, Of, All>, All>
         : Of & ThisOfAnyItem<Made, Of, All>
-      : NoneMade<Of, All>
+      : NoneMade<RowsNotMade<In, Of, All>, All>
     : NoneMade<
         number extends Of['length'] ? ThisOfItems<Made, Of, All, Whole> : ThisOfAnyItem<Made, Of, All, Whole>,
         All
@@ -4591,12 +4605,14 @@ type ThisOfItems<Made, Of, All, Whole> = Made extends readonly unknown[]
       : readonly [...ThisOfEachItem<Made, Of, All, ItemOf<All>, ItemsOf<Of, Whole>>, ...AllThere<ItemOf<Of>>[]]
   : ThisOfAnyItem<Made, Of, All>
 /**
- * An item that is asked for, with every field there. It stands after the places, and by a field that may be missing
- * the compiler would take it for an item that is written without that.
+ * An item that is asked for and not made, with every field there. It stands after the places, and by a field that may
+ * be missing the compiler would take it for an item that is written without that.
  */
-type AllThere<Of> = Of extends AnyCall | AnyClass | Plain | readonly unknown[]
+type AllThere<Of> = Of extends AnyCall | AnyClass | Plain
   ? Of
-  : { [K in keyof Of]-?: Exclude<Of[K], undefined> }
+  : Of extends readonly unknown[]
+    ? RowsNotMade<Of, Of, never>
+    : { [K in keyof Of]-?: Exclude<Of[K], undefined> } & { readonly [MADE]: false }
 /** What `this` is in each item that has a place, by what is asked for in that place or in any. */
 type ThisOfEachItem<Made extends readonly unknown[], Of, All, Near, Whole> = {
   [K in keyof Made]: true extends HasPlaces<Of>
