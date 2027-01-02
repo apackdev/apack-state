@@ -1,25 +1,31 @@
 /**
- * A type may hold itself in a list, and a method beside such a value reads it. Each type is met here for the first
- * time beside a method: the compiler takes one that it has worked out once already.
+ * A type may hold itself in a list, and a method beside such a value reads it. Each program that must compile has a type
+ * of its own: the compiler takes one that it has worked out once already, whatever the door does.
  */
 import { defineNet } from '../door/index.ts'
 
 type Frozen = { name: string } | readonly Frozen[]
-type Larger = { name: string; size: number } | readonly Larger[]
+type Still = { name: string } | readonly Still[]
+type LargerStill = { name: string; size: number } | readonly LargerStill[]
 type Sum = { name: string } | [Sum, Sum]
-type LargerSum = { name: string; size: number } | [LargerSum, LargerSum]
+type Total = { name: string } | [Total, Total]
+type LargerTotal = { name: string; size: number } | [LargerTotal, LargerTotal]
 type Group = { name: string } | [Group, ...Group[]]
 type Fixed = { name: string } | readonly [Fixed, ...Fixed[]]
 type Rule = { field: string } | ['and', Rule, Rule] | ['not', Rule] | ['any', ...Rule[]]
+type Filter = { field: string } | ['and', Filter, Filter] | ['not', Filter] | ['any', ...Filter[]]
+type Query = { field: string } | ['and', Query, Query] | ['not', Query] | ['any', ...Query[]]
 type Nest = string | Nest[]
 declare const held: {
   frozen: Frozen
-  larger: Larger
+  largerStill: LargerStill
   sum: Sum
-  largerSum: LargerSum
+  largerTotal: LargerTotal
   group: Group
   fixed: Fixed
   rule: Rule
+  filter: Filter
+  query: Query
   nest: Nest
 }
 const asking = <A>() =>
@@ -71,14 +77,14 @@ export const heldBesideMethods = [
       }),
     }),
   }),
-  asking<{ list: Rule[] }>()({
+  asking<{ list: Filter[] }>()({
     data: { n: 0 },
     loads: (load) => ({
       own: load('files', 'FIND', {
         args: () => ({
-          list: [held.rule, held.rule],
+          list: [held.filter, held.filter],
           put(): void {
-            this.list = [held.rule]
+            this.list = [held.filter]
           },
         }),
         done: () => {},
@@ -127,7 +133,7 @@ export const heldBesideMethods = [
       }),
     }),
   }),
-  asking<{ rows: { id: string; of: Rule }[] }>()({
+  asking<{ rows: { id: string; of: Query }[] }>()({
     data: { n: 0 },
     loads: (load) => ({
       own: load('files', 'FIND', {
@@ -135,13 +141,13 @@ export const heldBesideMethods = [
           rows: [
             {
               id: 'a',
-              of: held.rule,
+              of: held.query,
               size: 1,
               up(): number {
                 return this.size
               },
             },
-            { id: 'b', of: held.rule },
+            { id: 'b', of: held.query },
           ],
         }),
         done: () => {},
@@ -149,12 +155,12 @@ export const heldBesideMethods = [
     }),
   }),
   // One of a type that has more is taken too
-  asking<{ list: Sum[] }>()({
+  asking<{ list: Total[] }>()({
     data: { n: 0 },
     loads: (load) => ({
       own: load('files', 'FIND', {
         args: () => ({
-          list: [held.largerSum, held.largerSum],
+          list: [held.largerTotal, held.largerTotal],
           read(): unknown {
             return this.list
           },
@@ -163,12 +169,12 @@ export const heldBesideMethods = [
       }),
     }),
   }),
-  asking<{ list: Frozen[] }>()({
+  asking<{ list: Still[] }>()({
     data: { n: 0 },
     loads: (load) => ({
       own: load('files', 'FIND', {
         args: () => ({
-          list: [held.larger, held.larger],
+          list: [held.largerStill, held.largerStill],
           read(): unknown {
             return this.list
           },
