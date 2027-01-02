@@ -32,6 +32,13 @@ export interface Holding extends Instance, Timed {
   readonly kind: 'hold'
   /** The number of the generation. */
   readonly hold: number
+  /** Whose it is, as every call of its adapter says, and that alone: it leads to no host. */
+  readonly owner: symbol
+  /**
+   * What led to its end, as the last step that had to do with that said. Its adapter is told to let go within that,
+   * though nobody waits for it any longer, so that what it reports then is known to come of it.
+   */
+  causes?: readonly number[] | undefined
   readonly simulation: Simulation
   readonly reports: ReturnType<typeof revocableReport>
   update?: ReturnType<typeof revocableReport>
@@ -111,7 +118,7 @@ const whyFailed = (error: unknown): string => {
 
 /** Releases a handle that nothing waits for, once, and reports it where that fails. */
 export const releaseLate = (holding: Holding, { what, ref }: Named, tell: Tell): void => {
-  const { hold, simulation, release } = holding
+  const { hold, owner, causes, simulation, release } = holding
   const handle = usable(holding)
   // One whose update could not be read may be in use still, by whoever nobody can ask
   if (!handle) return
@@ -119,7 +126,7 @@ export const releaseLate = (holding: Holding, { what, ref }: Named, tell: Tell):
     tell(`${what} was given up on, and its release failed: ${whyFailed(error)}`, error, ref)
   resourceCall(
     'release',
-    new Invocation(Symbol(), hold),
+    new Invocation(owner, hold, hold, causes),
     undefined,
     simulation,
     () => release(handle.value),

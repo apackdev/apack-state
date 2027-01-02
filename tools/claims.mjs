@@ -767,7 +767,7 @@ export const CLAIMS = [
   // ---- What a state holds ----
   {
     id: 'held.follows-fields',
-    says: 'A changing hold selects only from its named fields, once on entry and once per changed dependency tuple at the end of a publishing step, even a halted one. Equal arguments preserve a valid target. Invalid selections and causal cycles revoke readiness until independent recovery. Feedback through entry-only holds and child starts retains its initiating cause.',
+    says: 'A changing hold selects only from its named fields, once on entry and once per changed dependency tuple at the end of a publishing step, even a halted one. Equal arguments preserve a valid target. Invalid selections and causal cycles revoke readiness until independent recovery. Feedback through entry-only holds and child starts retains its initiating cause. So does what is let go of after its deadline.',
     from: 'docs/held-finished.md, Computing one decision per affected hold',
     needs: { ...BEHAVIOUR, types: 2, exemplar: 2, real: 5 },
   },

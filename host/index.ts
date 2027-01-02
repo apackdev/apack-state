@@ -861,6 +861,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     for (const loan of holding.users ?? []) loan.abort()
   }
   const retireHold = (hold: number, holding: Holding, causes: readonly number[] | undefined): void => {
+    holding.causes = causes
     if (holding.retiring.signal.aborted) return
     new Invocation(resourceOwner, hold, hold, causes).immediate(() => retire(holding))
   }
@@ -1485,7 +1486,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
     // Its borrowers are named as it is given up on, and are not reported again
     holding.unused?.()
-    retireHold(hold, holding, undefined)
+    retireHold(hold, holding, holding.causes)
     // Told first, so that what they were told with is let go of too
     for (const loan of holding.users ?? []) {
       due.over(loan)
@@ -2057,6 +2058,7 @@ export const host = outsideHandler((ports: Ports): Host => {
             ? {
                 kind: 'hold',
                 hold,
+                owner: resourceOwner,
                 release: output.release,
                 fixed: output.fixed,
                 simulation: {},
@@ -2160,6 +2162,8 @@ export const host = outsideHandler((ports: Ports): Host => {
       case 'availability': {
         if (output.supersede !== undefined && output.supersede !== output.hold) {
           const controller = signals.get(output.supersede)
+          const holding = holdings.get(output.hold)
+          if (holding) holding.causes = output.causes
           if (controller) retireSignal(output.hold, controller, output.causes, output.supersede)
         }
         if (output.retiring) {
