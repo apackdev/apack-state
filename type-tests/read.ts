@@ -176,6 +176,7 @@ export function heldInItself({ list, nested }: Read<{ list: Json[]; nested: Nest
 
 type Element = string | [tag: string, attributes: unknown, children: Element[]]
 type Late = { name: string } | ['all', number, ...Late[]]
+type Some = { name: string } | ['some', Some?, ...Some[]]
 type Red = { red: string } | Blue[]
 type Blue = { blue: string } | Red[]
 type Low = { low: string } | Mid[]
@@ -194,6 +195,7 @@ type Tuples = {
   maybe: Maybe
   element: Element
   late: Late
+  some: Some
   noted: Noted
   rule: Rule
   rows: [Low[][], Red[][], One[][]]
@@ -201,7 +203,7 @@ type Tuples = {
 
 // holds: data.read-only-through
 export function heldInTuples({ of }: Read<{ of: Tuples }>) {
-  const whole: Omit<Tuples, 'late'> = of
+  const whole: Tuples = of
   const { sum, pair, group, fixed, maybe, noted } = of
   if ('length' in sum) {
     const [left, right]: [Sum, Sum] = sum
@@ -239,19 +241,95 @@ export function heldInTuples({ of }: Read<{ of: Tuples }>) {
     rest.forEach((each) => 'name' in each && (each.name = 'renamed'))
   }
   if ('length' in maybe) {
+    // @ts-expect-error what is in one with an item that may be missing is as read-only as in any
+    maybe.forEach((each) => typeof each === 'object' && 'name' in each && (each.name = 'renamed'))
     const [, second]: [Maybe, Maybe?] = maybe
     // @ts-expect-error an item that may be missing may be missing still
     const given: Maybe = maybe[1]
     void [second, given]
   }
   const count: number = 'length' in of.late ? of.late[1] : 0
-  // @ts-expect-error a tuple with a rest after two items is read, but not taken for its own type
   const late: Late = of.late
+  const some: Some = of.some
   const note: 'a' | undefined = 'length' in noted ? noted.note : undefined
   // @ts-expect-error a tuple is not taken for one that holds something else
   const other: string | [string, string] = of.sum
-  return { whole, count, late, note, other }
+  return { whole, count, late, some, note, other }
 }
+
+// What one that holds itself in a tuple with a rest is given is what the tuple takes, wherever its rest is
+type All = number | ['all', All, ...All[]]
+type When = number | ['if', ...When[], { otherwise: When }]
+type Last = number | readonly [...Last[], Last]
+type Any = number | ['any', Any?, ...Any[]]
+type Laws = { all: All; when: When; last: Last; any: Any; n: number }
+type Laid = { data: { at: { in: Laws } }; reports: { type: 'SET'; in: Laws } }
+const laid = state<Laid, { type: 'SET'; in: Laws }>()
+const data: Laid['data'] = { at: { in: { all: 1, when: 1, last: 1, any: 1, n: 1 } } }
+/** A change of `at.in`, by what was read there. */
+const changed = (change: (laws: Read<Laid['data']>['at']['in']) => Laws) =>
+  laid({ data, on: { SET: (_event, { data: { at } }) => ({ data: { at: { in: change(at.in) } } }) } })
+
+// holds: data.tuple-given-whole
+// holds: data.read-handed-on
+export const givenWhole = [
+  changed((laws) => laws),
+  changed((laws) => ({ ...laws, n: 2 })),
+  changed(({ all, when, last, any, n }) => ({
+    all: ['all', 1, all, all],
+    when: ['if', 1, when, { otherwise: when }],
+    last: [last, 2],
+    any: ['any', any, 1, ['any']],
+    n,
+  })),
+  laid({ data, on: { SET: (_event, { data: { at } }) => ({ data: { at: { in: { ...at.in, any: ['any', 1] } } } }) } }),
+  laid({
+    data,
+    // @ts-expect-error what is in its rest is of the rest, and not any item
+    on: { SET: (_event, { data: { at } }) => ({ data: { at: { in: { ...at.in, all: ['all', 1, 'all'] } } } }) },
+  }),
+  // @ts-expect-error what is after its rest is there
+  laid({ data, on: { SET: (_event, { data: { at } }) => ({ data: { at: { in: { ...at.in, when: ['if'] } } } }) } }),
+  laid({
+    data,
+    on: {
+      // @ts-expect-error and is the last
+      SET: (_event, { data: { at } }) => ({ data: { at: { in: { ...at.in, when: ['if', { otherwise: 1 }, 1] } } } }),
+    },
+  }),
+  // @ts-expect-error one that ends in an item is not empty
+  laid({ data, on: { SET: (_event, { data: { at } }) => ({ data: { at: { in: { ...at.in, last: [] } } } }) } }),
+  laid({
+    data,
+    // @ts-expect-error nor is what is after one that may be missing any item
+    on: { SET: (_event, { data: { at } }) => ({ data: { at: { in: { ...at.in, any: ['any', 1, 'any'] } } } }) },
+  }),
+  laid({
+    data,
+    on: { SET: (event, { raise, report, data: { at } }) => (raise(event), report({ type: 'SET', in: at.in })) },
+  }),
+]
+
+// holds: data.read-only-through
+/** One item and then a rest is read-only through, as every other. Any other tuple with a rest is as it is declared. */
+export function inTuples({ at }: Read<{ at: { group: Group } & Laws }>): [All, When, Last, Any] {
+  const { group } = at
+  // @ts-expect-error what is in the first is frozen, and said to be
+  if ('length' in group) group.forEach((each) => 'name' in each && (each.name = 'renamed'))
+  const asDeclared: Alike<[typeof at.when], [When]> = true
+  void asDeclared
+  return [at.all, at.when, at.last, at.any]
+}
+
+type Listed<T> = { v: T } | ['rows', ...Listed<T>[]]
+type Ended<T> = { v: T } | ['rows', ...Ended<T>[], 'end']
+// holds: data.tuple-given-whole
+/** A helper gives back what it read of one that holds its own `T`, but of one that is as it was declared. */
+export const helped = <T extends { id: string }>(data: { to: Listed<T>; of: Ended<T> }) => [
+  state<{ data: typeof data }, { type: 'SET' }>()({ data, on: { SET: (_, { data }) => ({ data: { to: data.to } }) } }),
+  // @ts-expect-error what is declared to hold the `T` is not what is read of it
+  state<{ data: typeof data }, { type: 'SET' }>()({ data, on: { SET: (_, { data }) => ({ data: { of: data.of } }) } }),
+]
 
 type Sized =
   | { name: string }

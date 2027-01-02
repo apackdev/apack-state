@@ -94,14 +94,26 @@ type InsideList<T> = T extends readonly (infer Item)[]
     ? Inside<Item>[]
     : Exact<T, readonly Item[]> extends true
       ? readonly Inside<Item>[]
-      : T extends readonly [infer One, ...(infer More)[]]
-        ? Exact<T, [One, ...More[]]> extends true
-          ? [Inside<One>, ...Inside<More>[]]
-          : Exact<T, readonly [One, ...More[]]> extends true
-            ? readonly [Inside<One>, ...Inside<More>[]]
-            : InsideTuple<T>
+      : number extends T['length']
+        ? InsideRest<T>
         : InsideTuple<T>
   : never
+/**
+ * A tuple with a rest. But for one of an item and then the rest it is as it was declared, with all that is in it. So it
+ * is taken where its type is and nowhere else, and what is in it is frozen but is not said to be. In a helper with a `T`
+ * of its own it is not given back: what is declared to hold the `T` is not what is read of it there. One with items
+ * after its rest is asked for first: to `Exact` it is the same as one whose rest may be any of them, and what was read
+ * as that would take a tuple that ends in none.
+ */
+type InsideRest<T extends readonly unknown[]> = T extends readonly [...unknown[], unknown]
+  ? T
+  : T extends readonly [infer One, ...(infer More)[]]
+    ? Exact<T, [One, ...More[]]> extends true
+      ? [Inside<One>, ...Inside<More>[]]
+      : Exact<T, readonly [One, ...More[]]> extends true
+        ? readonly [Inside<One>, ...Inside<More>[]]
+        : T
+    : T
 /** A tuple of up to five items, each written out for the same reason, and any other as a table. */
 type InsideTuple<T extends readonly unknown[]> = T extends [unknown]
   ? [Inside<T[0]>]
@@ -125,9 +137,9 @@ type InsideTuple<T extends readonly unknown[]> = T extends [unknown]
                     ? readonly [Inside<T[0]>, Inside<T[1]>, Inside<T[2]>, Inside<T[3]>, Inside<T[4]>]
                     : InsideTable<T>
 /**
- * Any other tuple: a table of its items beside a list of what they are. That is taken for the tuple it was made of,
- * but for one with a rest that is not after one item, and that one alone. A copy of it by `...` is a list, and an item
- * past its end is no error but any of them.
+ * A tuple of more items, or with items that may be missing: a table of its items beside a list of what they are. That
+ * is taken for the tuple it was made of, and that one alone. A copy of it by `...` is a list, and an item past its end
+ * is no error but any of them.
  */
 type InsideTable<T extends readonly unknown[]> = {
   [K in keyof T as Exclude<K, Exclude<keyof [], 'length'>>]: Inside<T[K]>
