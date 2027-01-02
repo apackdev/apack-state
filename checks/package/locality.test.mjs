@@ -265,10 +265,12 @@ test('starting a child beside 100 vs 10,000 other children checks peers by name 
     await sys.send(h, { type: 'SET', keys: [] })
     return sys
   }
-  // Measure 3 independent pairs (each pair stops fresh children so eager cleanup vs lazy pruning is tested directly)
+  // Measure 9 independent pairs (each pair stops fresh children so eager cleanup vs lazy pruning is tested directly),
+  // and take the fastest of each: what starting 25 states takes is about 1 ms, and a pause of the engine only adds to
+  // it. What an index left to be pruned takes is added in every round, so it is in the fastest too.
   const smallStarts = []
   const largeStarts = []
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 9; round++) {
     const sSys = await makeStoppedPeers(100)
     const lSys = await makeStoppedPeers(5_000)
     const startAll = (sys) => async () => {
@@ -287,8 +289,8 @@ test('starting a child beside 100 vs 10,000 other children checks peers by name 
     sSys.close()
     lSys.close()
   }
-  const smallCleanup = median(smallStarts)
-  const largeCleanup = median(largeStarts)
+  const smallCleanup = Math.min(...smallStarts)
+  const largeCleanup = Math.min(...largeStarts)
   const cleanupRatio = largeCleanup / smallCleanup
   ok(
     cleanupRatio < 3,
