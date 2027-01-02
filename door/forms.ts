@@ -225,8 +225,8 @@ interface Threw {
 
 /**
  * A list of cleanups, run one after another, last first, once. Each cleanup is awaited before the next begins.
- * One that throws or rejects does not keep the rest from running, and the first failure is handed on once all have
- * settled (never as an unhandled rejection).
+ * One that throws or rejects does not keep the rest from running, and its failure is handed on as it happens
+ * (never as an unhandled rejection), since one of the rest may never settle.
  */
 const cleanups = (
   onLateError: (error: unknown) => void,
@@ -240,14 +240,10 @@ const cleanups = (
   let ran = false
   let draining = false
   let pending: Chainable<void> | undefined
+  const failed = (error: unknown): void => onFailure({ threw: true, error })
 
-  const drainAsync = (
-    firstTarget: unknown,
-    firstThen: Then,
-    initial: Threw | undefined,
-  ): Chainable<Threw | undefined> => {
-    const box = deferredBox<Threw | undefined>()
-    let first = initial
+  const drainAsync = (firstTarget: unknown, firstThen: Then): Chainable<void> => {
+    const box = deferredBox<void>()
     draining = true
     let waiting = false
     const advance = (): void => {
@@ -256,19 +252,19 @@ const cleanups = (
         const fn = list.pop()
         if (fn === undefined) {
           draining = false
-          box.resolve(first)
+          box.resolve(undefined)
           return
         }
         let result: unknown
         try {
           result = fn()
         } catch (error) {
-          first ??= { threw: true, error }
+          failed(error)
           continue
         }
         const inspected = inspectThenable(result)
         if (inspected.kind === 'threw') {
-          first ??= { threw: true, error: inspected.error }
+          failed(inspected.error)
           continue
         }
         if (inspected.kind === 'then') {
@@ -284,7 +280,7 @@ const cleanups = (
               else syncResumed = true
             },
             (error) => {
-              first ??= { threw: true, error }
+              failed(error)
               waiting = false
               if (syncDone) advance()
               else syncResumed = true
@@ -308,7 +304,7 @@ const cleanups = (
         else syncResumed = true
       },
       (error) => {
-        first ??= { threw: true, error }
+        failed(error)
         waiting = false
         if (syncDone) advance()
         else syncResumed = true
@@ -327,35 +323,30 @@ const cleanups = (
     // (or during `drainAsync`'s synchronous `adopt`) waits until the entire drain finishes.
     const gate = deferredBox<void>()
     pending = gate.thenable
-    let first: Threw | undefined
     draining = true
     for (let fn = list.pop(); fn !== undefined; fn = list.pop()) {
       let result: unknown
       try {
         result = fn()
       } catch (error) {
-        first ??= { threw: true, error }
+        failed(error)
         continue
       }
       const inspected = inspectThenable(result)
       if (inspected.kind === 'threw') {
-        first ??= { threw: true, error: inspected.error }
+        failed(inspected.error)
         continue
       }
       if (inspected.kind === 'then') {
-        const p = drainAsync(inspected.target, inspected.fn, first)
+        const p = drainAsync(inspected.target, inspected.fn)
         p.then(
-          (failure) => {
-            if (failure) onFailure(failure)
-            gate.resolve(undefined)
-          },
+          () => gate.resolve(undefined),
           () => gate.resolve(undefined),
         )
         return
       }
     }
     draining = false
-    if (first) onFailure(first)
     if (pending === gate.thenable) pending = undefined
     gate.resolve(undefined)
   }
@@ -461,7 +452,7 @@ const checkedWork = (result: WorkReturn): WorkValue | PromiseLike<WorkValue> =>
 /**
  * Run each invocation's cleanups last first, awaiting each in turn when work ends or is dropped.
  * The first cleanup failure reaches the caller once every cleanup has settled. On a launch,
- * the host can report that failure if its outcome loses its consumer.
+ * the host can report that failure if its outcome loses its consumer, and then each that follows.
  */
 export const deferring =
   (fn: Fn): InvokeWork =>
@@ -469,13 +460,11 @@ export const deferring =
     // An asker's departure aborts the signal but may still leave done active.
     // Keep the first failure available to that outcome, whoever began the drain.
     let failure: Threw | undefined
-    let reported = false
     const report = (): void => {
       if (!failure) return
       const { error } = failure
       // An error can carry what was given back. Work that never ends would keep it, for an outcome nobody waits for
       failure = undefined
-      reported = true
       scope.defect(error)
     }
     // An abort can precede the first registration, even the launch.
@@ -483,7 +472,7 @@ export const deferring =
     // until the work and all of its pending cleanups have settled.
     let settled = false
     const failed = (threw: Threw) => {
-      if (failure || reported) return
+      if (failure) return
       failure = threw
       holdFailure?.(report)
     }

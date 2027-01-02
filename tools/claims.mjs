@@ -499,7 +499,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.ask-ends-with-it',
-    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started, and so does one whose answer waits for work and is begun by a change that ends the work that asked. One answered at once is answered, though its answer ends that work. What was asked for an answer that nobody has a use for since ends with it, however long that goes on. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress, and from whoever is called outside as the step that dropped it leaves. Until that step leaves it still runs, and can ask.',
+    says: 'When work lands or is dropped, each unanswered ask it made ends as abandoned, whether queued, postponed or started, and so does one whose answer waits for work and is begun by a change that ends the work that asked. One answered at once is answered, though its answer ends that work. What was asked for an answer that nobody has a use for since ends with it, however long that goes on. An answer already committed still waits for durability. Work cannot keep asking through a saved scope, including while its own settlement waits for final progress, and from whoever is called outside as the step that dropped it leaves. Until that step leaves, it can still ask a peer.',
     from: `${RFC} §2.4`,
     needs: BEHAVIOUR,
   },
@@ -523,7 +523,7 @@ export const CLAIMS = [
   },
   {
     id: 'work.progress-in-order',
-    says: 'Progress from work is handed over in the order it was reported. The host waits for every progress step with outputs to leave and for any cancellation from its synchronous listeners to take effect before settling the work. Progress reported after the work settled, was dropped or was told to end is ignored, though a `done` waits for it. It was dropped once the step that did so has left.',
+    says: 'Progress from work is handed over in the order it was reported. The host waits for every progress step with outputs to leave and for any cancellation from its synchronous listeners to take effect before settling the work. Progress reported after the work settled, was dropped or was told to end is ignored, though a `done` waits for it.',
     from: `${GUARANTEES}, Atomicity and delivery`,
     needs: BEHAVIOUR,
   },

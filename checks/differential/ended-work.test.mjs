@@ -1,4 +1,4 @@
-// What work may still do once a step that ended it has left, tried from each place where a host calls out as it leaves.
+// What work may still do once a step that ended it has left, tried from the places where a host calls out as it leaves.
 // Work can keep its scope, and a clock, a log, a peer, a listener or an adapter can call in, so each of them can be
 // handed what it kept.
 //
@@ -28,7 +28,7 @@ const DEEDS = {
 }
 const MAY_ASK = ['asks a peer', 'asks a state']
 
-/** Each place where a host calls out as a step that ends work leaves, and after it, by what calls it. */
+/** Where a host calls out as a step that ends work leaves, and after it, by what calls it. */
 const PLACES = [
   'the clock is read',
   'a timer is set',
@@ -44,13 +44,21 @@ const PLACES = [
   'a trace is told',
   'a view is no longer followed',
   'the work of the next state begins',
+  'a defect is reported',
+  'a scheduler is given a release',
   // By itself, once all that is over
   'nobody',
 ]
 
 const NEXT = 'the work of the next state begins'
-/** What only a step calls, and a close has none. */
-const IN_A_STEP = ['the log is told', 'a subscriber is told', 'a peer is sent an event', 'a trace is told']
+/** What a close does not call, as it has no step, and gives back without a scheduler. */
+const NOT_BY_A_CLOSE = [
+  'the log is told',
+  'a subscriber is told',
+  'a peer is sent an event',
+  'a trace is told',
+  'a scheduler is given a release',
+]
 
 /**
  * How it ends, and what it may do from then on: where `left` says so, from when its state is no longer there. `from` is
@@ -79,6 +87,7 @@ const ENDS = {
       'a timer is set',
       'a peer is told that whoever asked has gone',
       'its own signal aborts',
+      'a defect is reported',
       'nobody',
     ],
     may: [],
@@ -92,7 +101,7 @@ const ENDS = {
   },
   'the system is closed': {
     end: (h) => h.close('enough'),
-    from: PLACES.filter((place) => place !== NEXT && !IN_A_STEP.includes(place)),
+    from: PLACES.filter((place) => place !== NEXT && !NOT_BY_A_CLOSE.includes(place)),
     may: [],
   },
 }
@@ -145,11 +154,21 @@ const run = async (kernel, { by, end, left = false }, deed, place) => {
       },
     },
     onFault: (error) => faults.push(error),
+    calls: (what, _id, job, landed) => {
+      if (what === 'release') at('a scheduler is given a release')
+      const gave = job()
+      if (typeof gave?.then !== 'function') return landed({ ok: true, value: gave })
+      gave.then(
+        (value) => landed({ ok: true, value }),
+        (error) => landed({ ok: false, error }),
+      )
+    },
     outside: {
       log: () => at('the log is told'),
       peer: () => at('a peer is sent an event'),
       trace: () => at('a trace is told'),
       view: () => () => at('a view is no longer followed'),
+      defect: () => at('a defect is reported'),
       ask: (_peer, what) => (sent.push(what), () => at('a peer is told that whoever asked has gone')),
     },
   })
@@ -165,6 +184,7 @@ const run = async (kernel, { by, end, left = false }, deed, place) => {
   const other = (_input, given) => {
     void given.ask({ peer: 'far' }, 'OTHER', {})
     given.signal.addEventListener('abort', () => at('the signal of other work aborts'))
+    given.signal.addEventListener('abort', () => given.defect(new Error('told to end')))
     void given.use('pool', () => new Promise((done) => given.signal.addEventListener('abort', done))).catch(nothing)
     return never()
   }

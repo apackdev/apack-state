@@ -2807,8 +2807,8 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
 
   // holds: gate.sync-bounds
   test(`${name}: a clock that fails as a store is waited for costs a bound, and a stop ends once the store has confirmed`, async (t) => {
-    // One that throws as a timer is set may have set it all the same
-    for (const what of ['it is read', 'a timer is set', 'a timer was set'])
+    // One that throws as a timer is set may have set it all the same, or have called already
+    for (const what of ['it is read', 'a timer is set', 'a timer was set', 'a timer has called'])
       for (const when of ['as a sync is under way', 'as a stop asks for one', 'as the store confirms', 'no stop']) {
         const at = `${what}, ${when}`
         const clock = manualClock()
@@ -2828,6 +2828,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
               if (what === 'a timer is set' && purpose === 'sync') fails()
               const cancel = clock.after(ms, run)
               if (what === 'a timer was set' && purpose === 'sync') fails()
+              if (what === 'a timer has called' && purpose === 'sync' && broken) fails(run())
               return cancel
             },
           },
@@ -2888,6 +2889,30 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         const asked = what === 'it is read' ? when !== 'no stop' : ['as a stop asks for one', 'no stop'].includes(when)
         assert.deepEqual([...new Set(h.faults.map(({ message }) => message))], asked ? ['no time'] : [], at)
       }
+  })
+
+  // holds: gate.sync-bounds
+  test(`${name}: a clock that gives no way to take a timer back still bounds the wait for a store`, async (t) => {
+    const clock = manualClock()
+    const store = delayed()
+    const after = (ms, run) => void clock.after(ms, run)
+    const { h, defects } = make(kernel, t, { store: store.store, clock: { ...clock, after } })
+    h.start('s', define({ on: { GO: nothing } }))
+    await turn()
+    for (const [ms, closed] of [
+      [999, false],
+      [1, false],
+      [28_999, false],
+      [1, true],
+    ]) {
+      clock.advance(ms)
+      await turn()
+      assert.equal(h.closed(), closed)
+    }
+    assert.deepEqual(
+      defects.map((message) => message.split(' exceeded')[0]),
+      ['sync soft time bound (1000 ms)', 'sync hard time bound (30000 ms)'],
+    )
   })
 
   // holds: gate.sync-bounds
@@ -3699,6 +3724,46 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       [true, true],
       'the host and its clock',
     )
+  })
+
+  // holds: held.abandonment-visible
+  test(`${name}: a cleanup of dropped work that fails is told at once, though another never ends or one failed before it`, async (t) => {
+    const fails = (what) => () => {
+      throw new Error(what)
+    }
+    const failsLater = (what) => () => turn().then(fails(what))
+    const WAYS = {
+      'one before it that never ends': [() => new Promise(nothing), fails('it')],
+      'one before it that never ends, and one that ends': [() => new Promise(nothing), failsLater('it'), turn],
+      'nothing else': [fails('it')],
+      'one that fails after it': [failsLater('the next'), failsLater('it')],
+    }
+    for (const [how, cleanups] of Object.entries(WAYS))
+      for (const late of [false, true]) {
+        const { h, clock, defects } = make(kernel, t)
+        let scope
+        const work = (_input, given) => {
+          scope = given
+          for (const one of cleanups) given.defer(one)
+          return new Promise(nothing)
+        }
+        h.start('s', state()({ run: { work } }))
+        await enough()
+        void h.stop('s')
+        await enough()
+        const failed = (what) => `the work of s failed outside its outcome: ${what}`
+        const gaveUp = 's: gave up on its run (work 3): it did not end within 10000 ms'
+        const first = how === 'one that fails after it' ? [failed('it'), failed('the next')] : [failed('it')]
+        assert.deepEqual(defects, first, how)
+        if (late) clock.advance(10_000)
+        scope.defer(fails('another'))
+        await enough()
+        if (!late) clock.advance(10_000)
+        await enough()
+        // What is added waits for those before it, and one of them never ends
+        const another = how.includes('never ends') ? [] : [failed('another')]
+        assert.deepEqual(defects, [...first, ...(late ? [gaveUp, ...another] : [...another, gaveUp])], how)
+      }
   })
 
   // holds: held.abandonment-visible

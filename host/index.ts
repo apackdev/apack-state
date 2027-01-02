@@ -1056,30 +1056,24 @@ export const host = outsideHandler((ports: Ports): Host => {
   }
 
   /**
-   * Bounds the wait for the store, in place of what bounded it. A clock that cannot set the timer costs that bound. It
-   * can have set it all the same and call later, when the wait is over or another bounds it, so each is known from
-   * before it is set, and only the one that counts is heard.
+   * Bounds the wait for the store, in place of what bounded it. A clock that throws as it sets the timer costs that
+   * bound. It can have set it all the same and call later, when another bounds the wait or it is over, and is not heard.
    */
   const setSyncTimer = (ms: number, run: () => void, target?: number): void => {
-    const timer = { cancel: () => {} }
-    syncTimer = timer
-    const cancel = safe('timer', () =>
-      clock.after(
+    const timer: { readonly cancel: () => void } | undefined = safe('timer', () => ({
+      cancel: clock.after(
         ms,
         () =>
           turn(() => {
-            if (syncTimer !== timer || closed !== undefined) return
+            if (timer === undefined || syncTimer !== timer || closed !== undefined) return
             syncTimer = undefined
             run()
           }),
         'sync',
         target,
       ),
-    )
-    if (syncTimer !== timer) {
-      if (cancel !== undefined) safe('timer', cancel)
-    } else if (cancel === undefined) syncTimer = undefined
-    else timer.cancel = cancel
+    }))
+    syncTimer = timer
   }
 
   const armSyncTimer = (mine: { readonly target: number }): void => {
