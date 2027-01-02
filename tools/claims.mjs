@@ -357,7 +357,7 @@ export const CLAIMS = [
   },
   {
     id: 'data.read-only-through',
-    says: 'State data is read-only in handlers, scopes, snapshots, initializers, input selectors, readers and components. Object fields cannot be assigned at any depth. A list or table held directly in a field cannot be changed in place. Deeper lists retain their declared type. A generic handler can return its own rows as a change. A one-step answer receives the declared arguments. In `done`, the arguments, input and successful work result keep their declared or inferred types. All these values are frozen at runtime. Copy before editing or passing a read-only list to a `call` or `refuse` that requires a mutable one.',
+    says: 'State data is read-only in handlers, scopes, snapshots, initializers, input selectors, readers and components. Object fields cannot be assigned at any depth. A list or table held directly in a field cannot be changed in place. Deeper lists retain their declared type. A type may hold itself in a list, as one for JSON does, or in a tuple. Further in than a field, such a tuple with a rest keeps its declared type, with fields that can be assigned as far as that says, unless it is one item that is always there and then the rest. Two such types are refused, as too deep for the compiler: one of a helper’s own `T` beside lists of itself, and one that holds a longer list of itself each time. Where three lists that hold themselves are in each other, or three tuples of one length, what is read of one such type may be taken for what is read of another. A generic handler can return its own rows as a change. A one-step answer receives the declared arguments. In `done`, the arguments, input and successful work result keep their declared or inferred types. All these values are frozen at runtime. Copy before editing or passing a read-only list to a `call` or `refuse` that requires a mutable one.',
     from: 'legacy types, `Read`; held-at-the-edge RFC §5.3',
     needs: TYPES,
   },
@@ -377,6 +377,12 @@ export const CLAIMS = [
     id: 'data.not-assigned',
     says: 'A field of the data a handler or `initial` is given, and of what a reader is shown of a state, cannot be assigned: the program does not compile.',
     from: `${LEGACY_TYPES}/data.ts; ${LEGACY_TYPES}/starts.ts`,
+    needs: TYPES,
+  },
+  {
+    id: 'data.tuple-given-whole',
+    says: 'A field, or anything in one, that holds itself in a tuple is given what the tuple takes, by a change and in an event alike: each item before its rest and after it is there, in its place, and what is in the rest is of the rest. A value that its type does not take does not compile, save one that holds an object with a field too many, as in any change. What was read of it is handed on and given back, whole or beside a field that changed, whatever the layout of the tuple. In a helper with a `T` of its own, what was read of a type that holds the `T` is not taken for that type, a tuple or not, and a tuple that keeps its declared type is not given back either. What was read of another type can be taken for it where `data.read-only-through` says so.',
+    from: 'review of #305: a change could give a tuple of any of its items',
     needs: TYPES,
   },
   {
