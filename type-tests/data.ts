@@ -1,10 +1,11 @@
 // What a handler is given and what is read from a state: what cannot be assigned, what is handed on as it is, and what
 // a change and a definition hold each field to. Each refusal is under the `@ts-expect-error` that fails the build if
 // it compiles. Nothing here runs.
-import { state, defineNet } from '../door/index.ts'
+import { answered, prepared, state, defineNet, type Next, type Outcome } from '../door/index.ts'
 import type { System } from '../runtime/index.ts'
 
 declare const sys: System
+declare const flag: boolean
 
 type Shelf = { data: { items: string[]; count: number } }
 type ShelfEvent = { type: 'ASSIGN' } | { type: 'CHANGE' }
@@ -192,5 +193,149 @@ export const expired = [
     data: { n: 0 },
     // @ts-expect-error its change is checked against the state's data
     arms: ({ single }) => ({ t: single({ after: 1, expired: () => ({ data: { n: 'wrong' } }) }) }),
+  }),
+  state<{ data: { n: number }; arms: { t: 'single'; key: 'each'; later: { single: 'at arm' } } }>()({
+    data: { n: 0 },
+    arms: ({ single, each }) => ({
+      // @ts-expect-error a field the state has not
+      t: single({ after: 1, expired: () => ({ data: { m: 1 } }) }),
+      // @ts-expect-error for each key, by what the step reads
+      key: each({ after: 1, expired: ({ data }) => ({ data: { m: data.n } }) }),
+      // @ts-expect-error of a timer that is told how long as it is set
+      later: single({ expired: () => ({ data: { m: 1 } }) }),
+    }),
+  }),
+  state<{ data: { n: number }; arms: { t: { single: 'at arm' } } }>()({
+    data: { n: 0 },
+    arms: ({ single }) => ({
+      t: single(flag ? { expired: ({ data }) => ({ data: { n: data.n + 1 } }) } : { whenArmed: 'ignore' }),
+    }),
+  }),
+  // What names a field it has not is taken beside what names one it has: a compiler makes the two one type
+  state<{ data: { n: number }; arms: { t: 'single' } }>()({
+    data: { n: 0 },
+    arms: ({ single }) => ({
+      t: single({ after: 1, expired: () => (flag ? { data: { n: 1 } } : { data: { m: 1 } }) }),
+    }),
+  }),
+]
+
+// A helper may be generic in the step it is given, or in what the step gives
+// holds: data.change-typed
+export const expiring = <Gives extends { data: { n: number } }, Text extends string>(
+  step: () => Gives,
+  text: () => Text,
+) => [
+  state<{ data: { n: number }; arms: { t: 'single' } }>()({
+    data: { n: 0 },
+    arms: ({ single }) => ({ t: single({ after: 1, expired: step }) }),
+  }),
+  state<{ data: { at: string }; arms: { t: 'each' } }>()({
+    data: { at: '' },
+    arms: ({ each }) => ({ t: each({ after: 1, expired: () => ({ data: { at: text() } }) }) }),
+  }),
+]
+
+// A helper that gives a change may be generic in what its state holds, or be written for any state. So the compiler
+// takes any change where it knows of no field, and the kernel refuses it as it runs
+// holds: data.change-typed
+export const changing = <T extends object>(some: Partial<T>, whole: T): Next<{ data: T }, ''>[] => [
+  { data: some },
+  { data: whole },
+]
+// holds: data.change-typed
+export const opening = <T extends object>(some: Partial<T>): Next<{ states: { open: { data: T } } }, ''> => ({
+  at: 'open',
+  data: some,
+})
+// holds: data.change-typed
+export const changingAny = (): Next<any, ''> => ({ data: { n: 1 } })
+
+// So does what is done with what came of work, which gives nothing back where it names only what the state does not
+// have: every field of a change may be left out, so nothing else would say that it changes nothing
+const fails = (): never => {
+  throw new Error('it always does')
+}
+type CountAsks = { GET: { args: string; answer: number }; PUT: { args: string; answer: number } }
+type Counts = { data: { count: number }; calls: { go: 'single'; keyed: 'each' } }
+// holds: data.change-typed
+export const finished = [
+  state<Counts>()({
+    data: { count: 0 },
+    loads: (load) => ({
+      it: load({ work: async () => 1, done: () => ({ data: { count: 1 } }) }),
+      fails: load({ work: fails, done: () => ({ data: { count: 1 } }) }),
+      // @ts-expect-error a field the state has not
+      wrong: load({ work: async () => 1, done: () => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error where the `done` says what it takes
+      wrongSaid: load({ work: async () => 1, done: (_one: Outcome<number>) => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error with `args`
+      wrongArgs: load({ args: () => 1, work: async (n) => n, done: () => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error of work that never gives anything
+      wrongFails: load({ work: fails, done: () => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error where the `done` looks at how it failed
+      wrongFailed: load({ work: fails, done: (_failed) => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error and says that it is handed no value
+      wrongNever: load({ work: fails, done: (_failed: Outcome<never>) => ({ data: { cuont: 1 } }) }),
+    }),
+    calls: ({ single, each }) => ({
+      // @ts-expect-error a call
+      go: single({ work: async () => 1, done: () => ({ data: { cuont: 1 } }) }),
+      // @ts-expect-error a call with `args`
+      keyed: each({ args: () => 1, work: async (n) => n, done: () => ({ data: { cuont: 1 } }) }),
+    }),
+  }),
+  state<Counts>()({
+    data: { count: 0 },
+    run: (run) => run({ work: fails, done: () => ({ data: { count: 1 } }) }),
+    write: (write) => write({ work: async () => 1, done: () => ({ data: { count: 1 } }) }),
+    calls: ({ single, each }) => ({
+      go: single({ work: async () => 1, done: () => ({ data: { count: 1 } }) }),
+      // @ts-expect-error a call of work that never gives anything
+      keyed: each({ work: fails, done: (_failed) => ({ data: { cuont: 1 } }) }),
+    }),
+  }),
+  state<{ data: { count: number } }>()({
+    data: { count: 0 },
+    // @ts-expect-error a run
+    run: (run) => run({ work: async () => 1, done: () => ({ data: { cuont: 1 } }) }),
+    // @ts-expect-error a write
+    write: (write) => write({ work: async () => 1, done: () => ({ data: { cuont: 1 } }) }),
+  }),
+  state<{ data: { count: number } }>()({
+    data: { count: 0 },
+    // @ts-expect-error a run of work that never gives anything
+    run: (run) => run({ work: fails, done: (_failed) => ({ data: { cuont: 1 } }) }),
+    // @ts-expect-error a write of it
+    write: (write) => write({ args: () => 1, work: fails, done: (_failed) => ({ data: { cuont: 1 } }) }),
+  }),
+  state<{ data: { count: number } }, never, CountAsks>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      GET: answer({
+        prepare: (at) => prepared(at, { data: { count: 1 } }),
+        work: async (at) => at.length,
+        done: () => answered(1, { data: { count: 1 } }),
+      }),
+      PUT: answer({
+        // @ts-expect-error what an answer hands its work on with
+        prepare: (at) => prepared(at, { data: { cuont: 1 } }),
+        work: async (at) => at.length,
+        done: () => 1,
+      }),
+    }),
+  }),
+  state<{ data: { count: number } }, never, CountAsks>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      // @ts-expect-error and what it ends with
+      GET: answer({ work: async () => 1, done: () => answered(1, { data: { cuont: 1 } }) }),
+      PUT: answer({
+        prepare: (at) => prepared(at),
+        work: async (at) => at.length,
+        // @ts-expect-error with a `prepare` too
+        done: () => answered(1, { data: { cuont: 1 } }),
+      }),
+    }),
   }),
 ]

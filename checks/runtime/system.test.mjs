@@ -418,6 +418,12 @@ for (const [name, kernel] of kernels) {
         )
       }
     }
+    backend.sys.start('shared', answers('backend'))
+    equal(
+      await got('both', asIs({ peer: 'shared', root: 'page' })),
+      { ok: true, value: 'backend 1' },
+      'what is a peer and a root too is asked as a peer',
+    )
     // A peer, and a root, is read once, so one that reads as text and then as something else is the text it read as
     const shifting = (field, first) => {
       let reads = 0

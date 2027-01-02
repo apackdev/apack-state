@@ -102,12 +102,24 @@ if (typeProblems.length === 0) {
   const project = ts.getParsedCommandLineOfConfigFile(path.join(ROOT, 'type-tests/tsconfig.json'), {}, ts.sys)
   const { compilerOptions } = ts.readConfigFile(path.join(ROOT, 'tsconfig.base.json'), ts.sys.readFile).config
   using scratch = fs.mkdtempDisposableSync(path.join(ROOT, 'dist', 'type-tests-'))
-  const config = path.join(scratch.path, 'tsconfig.json')
   const options = { ...compilerOptions, composite: false, noEmit: true, rootDir: ROOT }
   delete options.erasableSyntaxOnly
-  fs.writeFileSync(config, JSON.stringify({ compilerOptions: options, files: project.fileNames }))
+  // In groups of like size, for TypeScript 6 would need more memory for all of them at once than Node allows it
+  const groups = Array.from({ length: 4 }, () => ({ size: 0, files: [] }))
+  const sized = project.fileNames.map((file) => ({ file, size: fs.statSync(file).size }))
+  for (const { file, size } of sized.sort((one, other) => other.size - one.size)) {
+    const least = groups.reduce((one, other) => (other.size < one.size ? other : one))
+    least.files.push(file)
+    least.size += size
+  }
+  const configs = groups.map(({ files }, at) => {
+    const config = path.join(scratch.path, `tsconfig.${at}.json`)
+    fs.writeFileSync(config, JSON.stringify({ compilerOptions: options, files }))
+    return config
+  })
   for (const compiler of ['typescript-5.7', 'typescript-6']) {
-    const errors = runStatus([path.join('node_modules', compiler, 'bin/tsc'), '-p', config])
+    const tsc = path.join('node_modules', compiler, 'bin/tsc')
+    const errors = configs.flatMap((config) => runStatus([tsc, '-p', config]))
     if (errors.length) typeProblems.push(compiler, ...errors)
   }
   typeProblems.push(...importFeatureOnlyPackage())

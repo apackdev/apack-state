@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { code, commit, owner, panel } from '../../exemplars/git-owner.ts'
+import { code, commit, marked, owner, panel } from '../../exemplars/git-owner.ts'
 import { state, system } from '../../package/index.ts'
 import { reference } from '../../reference/index.ts'
 import { runtime } from '../../runtime/index.ts'
@@ -21,7 +21,8 @@ const git = (cwd, ...args) =>
     execFile('git', args, { cwd, env }, (error, stdout) => (error ? reject(error) : resolve(stdout)))
   })
 const until = async (what, met) => {
-  for (let i = 0; i < 1000; i++) {
+  // Git takes as long as it takes, on a machine that is busy with something else too
+  for (const end = Date.now() + 30_000; Date.now() < end;) {
     if (await met()) return
     await sleep(5)
   }
@@ -72,6 +73,31 @@ const disposable = async (t, slow = false) => {
   }
 }
 
+/** A store that has each step for good only once it is flushed, so what is read stays behind what was done. */
+const behind = () => {
+  let commit = 0
+  let durable = 0
+  let told
+  return {
+    watermark: true,
+    step: (run) => (run((handler) => handler()), { kind: 'committed', commit: ++commit }),
+    committed: () => commit,
+    durable: () => durable,
+    watch: (tell) => ((told = tell), () => (told = undefined)),
+    flush: () => {
+      if (durable !== commit) told?.durable((durable = commit))
+    },
+  }
+}
+
+/** Starts the four that the exemplar is of. */
+const all = (sys, real) => ({
+  panel: sys.start('panel', panel),
+  git: sys.start('git', owner(real.git), { run: '1' }),
+  commit: sys.start('commit', commit),
+  code: sys.start('code', code),
+})
+
 /** Real git and a real watch, with what is done to them in order, and where a test says so what goes wrong. */
 const platform = ({ startFails, checkFails, checking = async () => {}, unsubscribe = async () => {} } = {}) => {
   const log = []
@@ -96,7 +122,8 @@ const platform = ({ startFails, checkFails, checking = async () => {}, unsubscri
           }
         }
         return {
-          noteChanged: (paths) => log.push(['note', ...paths]),
+          hasWatchFailed: false,
+          noteChanged: (changed) => log.push(['note', changed]),
           // One argument, as the real one has: there is nothing to stop it with
           stageFiles: async (...given) => {
             assert.equal(given.length, 1)
@@ -141,7 +168,7 @@ const platform = ({ startFails, checkFails, checking = async () => {}, unsubscri
               subscription = undefined
               void failed?.unsubscribe().catch(() => {})
             }
-            callback(error ? [] : ['a.ts'])
+            callback(error ? null : ['a.ts'])
           })
         }
         return {
@@ -181,8 +208,7 @@ const running = async (t, start, real) => {
     store.close()
     assert.equal(real.live.size, 0, 'every repository was closed')
   })
-  const states = { panel, git: owner(real.git), commit, code }
-  const at = Object.fromEntries(Object.entries(states).map(([name, one]) => [name, sys.start(name, one)]))
+  const at = all(sys, real)
   return {
     defects,
     steps,
@@ -192,8 +218,15 @@ const running = async (t, start, real) => {
     read: (name) => sys.read(at[name]),
     select: (directory) => sys.send(at.git, { type: 'SELECT', directory }),
     close: () => sys.send(at.git, { type: 'CLOSE' }),
-    stage: (...paths) => sys.send(at.panel, { type: 'STAGE', paths }),
-    shown: () => sys.read(at.panel).data,
+    /** What is clicked is of what was read last, as it is on a screen. */
+    stage: (...paths) => {
+      const { selection } = sys.read(at.panel).data
+      return sys.send(at.panel, { type: 'STAGE', selection, paths })
+    },
+    shown: () => {
+      const { selection, files, staging, error } = sys.read(at.panel).data
+      return { selection, files: marked({ files, staging }), staging: staging.length, error }
+    },
     until: (what, is) => until(what, () => is(sys.read(at.panel).data)),
   }
 }
@@ -215,7 +248,7 @@ for (const [name, start] of [
     app.select(b.directory)
     app.stage('b.ts')
     app.select(a.directory)
-    await until('the last is selected', () => app.shown().selection === 3)
+    await until('the last is selected', () => app.shown().selection === JSON.stringify(['1', 3, a.directory]))
     assert.deepEqual(app.shown().files, {}, 'nothing marked in one selection is marked in the next')
     assert.equal(real.live.size, 1, 'the first is open for as long as git writes to it')
     assert.ok(!real.log.some(([what]) => what === 'close'))
@@ -237,6 +270,55 @@ for (const [name, start] of [
     assert.deepEqual(app.defects, [])
   })
 
+  // The panel's data is ahead of the screen until its store has it for good, and the click is of what is on the screen
+  for (const [since, more] of [
+    ['nothing else', []],
+    ['another repository', ['b']],
+    ['the same one again', ['b', 'a']],
+  ])
+    test(`${name}: a click stages in the repository on the screen or in none, with ${since} selected since`, async (t) => {
+      const repositories = { a: await disposable(t), b: await disposable(t) }
+      const real = platform()
+      const store = behind()
+      const defects = []
+      // Git takes as long as it takes, and the store is flushed only as it is looked at
+      const sync = { softMs: 60_000, hardMs: 120_000 }
+      const sys = start({ clock, store, sync, onDefect: ({ message }) => defects.push(message) })
+      const shows = (what, met) => until(what, () => (store.flush(), met()))
+      last(t, async () => {
+        sys.close()
+        let ended = false
+        void sys.settled().then(() => (ended = true))
+        await shows('it is settled', () => ended)
+      })
+      const at = all(sys, real)
+      const screen = () => sys.read(at.panel)?.data
+      const click = () => {
+        const { selection } = screen()
+        void sys.send(at.panel, { type: 'STAGE', selection, paths: ['a.ts'] })
+      }
+      const select = (which) => void sys.send(at.git, { type: 'SELECT', directory: repositories[which].directory })
+      const staged = async () => [await repositories.a.staged(), await repositories.b.staged()]
+      select('a')
+      await shows('A is on the screen', () => screen()?.files['a.ts'] === false)
+      for (const which of more) select(which)
+      assert.equal(screen().selection, JSON.stringify(['1', 1, repositories.a.directory]), 'which it still is')
+      click()
+      const newest = JSON.stringify(['1', 1 + more.length, repositories[more.at(-1) ?? 'a'].directory])
+      await shows('the last is on the screen', () => screen().selection === newest && 'a.ts' in screen().files)
+      if (more.length === 0) {
+        await shows('it is staged', () => real.log.some(([what]) => what === 'staged'))
+        assert.deepEqual(await staged(), [['a.ts'], []])
+      } else {
+        assert.deepEqual([await staged(), screen().files['a.ts']], [[[], []], false], 'it is staged in neither')
+        click()
+        await shows('what is clicked now is staged', () => real.log.some(([what]) => what === 'staged'))
+        assert.deepEqual(await staged(), more.at(-1) === 'a' ? [['a.ts'], []] : [[], ['a.ts']])
+      }
+      assert.equal(real.log.filter(([what]) => what === 'stage').length, 1)
+      assert.deepEqual(defects, [])
+    })
+
   // holds: held.borrow-target
   test(`${name}: a stage taken for a repository that is replaced before it opens is refused, and begins nothing`, async (t) => {
     const [a, b] = await Promise.all([disposable(t), disposable(t)])
@@ -247,8 +329,8 @@ for (const [name, start] of [
     real.git.subscribe = async (...given) => (await opening, subscribe(...given))
     const app = await running(t, start, real)
     app.select(a.directory)
-    const asked = app.ask('code', 'STAGE', { selection: 1, paths: ['a.ts'] })
-    const again = app.ask('code', 'STAGE', { selection: 9, paths: ['a.ts'] })
+    const asked = app.ask('code', 'STAGE', { selection: JSON.stringify(['1', 1, a.directory]), paths: ['a.ts'] })
+    const again = app.ask('code', 'STAGE', { selection: JSON.stringify(['1', 9, a.directory]), paths: ['a.ts'] })
     assert.equal((await again).failure.kind, 'superseded', 'a selection it does not have is refused before any work')
     app.select(b.directory)
     const ended = await asked
@@ -331,7 +413,10 @@ for (const [name, start] of [
         await until('it is said why', () => app.read('git').data.failure?.includes('still open'))
         await app.settled()
         assert.equal(real.log.filter(([what]) => what === 'open').length, 1, 'nothing is opened in its place')
-        const refused = await app.ask('code', 'STAGE', { selection: 2, paths: ['a.ts'] })
+        const refused = await app.ask('code', 'STAGE', {
+          selection: JSON.stringify(['1', 2, b.directory]),
+          paths: ['a.ts'],
+        })
         assert.equal(refused.failure.kind, 'failed')
         assert.ok(refused.failure.message.includes('release'), refused.failure.message)
       } else {
@@ -358,7 +443,7 @@ for (const [name, start] of [
     const whats = () => real.log.map(([what]) => what)
     assert.ok(!whats().includes('unsubscribe') && !whats().includes('close'))
     end()
-    assert.deepEqual(await asked, { ok: true, value: true }, 'it ends as it did, though another was selected')
+    assert.deepEqual(await asked, { ok: true, value: false }, 'it is watched no more, though the check found nothing')
     await app.until('B is shown', ({ files }) => 'a.ts' in files)
     const order = whats().filter((what) => ['checked', 'unsubscribed', 'close', 'open'].includes(what))
     assert.deepEqual(order, ['open', 'checked', 'unsubscribed', 'close', 'open'])
@@ -398,7 +483,10 @@ for (const [name, start] of [
         app.close()
         await until('its watch is told to end', () => whats('unsubscribe').length > 0)
         assert.deepEqual(app.shown(), { selection: null, files: {}, staging: 0, error: null })
-        for (const [what, args] of [['STAGE', { selection: 1, paths: ['a.ts'] }], ['CHECK']])
+        for (const [what, args] of [
+          ['STAGE', { selection: JSON.stringify(['1', 1, a.directory]), paths: ['a.ts'] }],
+          ['CHECK'],
+        ])
           assert.equal(
             (await app.ask('git', what, args)).failure.kind,
             'unavailable',
@@ -420,7 +508,7 @@ for (const [name, start] of [
           await until('it is said why', () => app.read('git').data.failure?.includes('still open'))
           await app.settled()
           assert.deepEqual(whats('open', 'close'), ['open', 'close'], 'nothing is opened in its place')
-          assert.deepEqual([app.shown().selection, app.shown().files], [2, {}])
+          assert.deepEqual([app.shown().selection, app.shown().files], [JSON.stringify(['1', 2, b.directory]), {}])
           assert.ok(app.defects.some((text) => text.includes('still open')))
         } else {
           await app.until('B is shown', ({ files }) => 'a.ts' in files)
@@ -436,7 +524,10 @@ for (const [name, start] of [
     const app = await running(t, start, real)
     app.select(a.directory)
     await app.until('A is shown', ({ files }) => 'a.ts' in files)
-    const answers = [await app.ask('code', 'STAGE', { selection: 1, paths: ['a.ts'] }), await app.ask('git', 'CHECK')]
+    const answers = [
+      await app.ask('code', 'STAGE', { selection: JSON.stringify(['1', 1, a.directory]), paths: ['a.ts'] }),
+      await app.ask('git', 'CHECK'),
+    ]
     await app.settled()
     const seen = {
       answers,
