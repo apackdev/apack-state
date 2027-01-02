@@ -2805,6 +2805,55 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       }
   })
 
+  // holds: gate.sync-bounds
+  test(`${name}: a clock that fails as a store is waited for costs a bound, and a stop ends once the store has confirmed`, async (t) => {
+    for (const what of ['it is read', 'a timer is set'])
+      for (const when of ['as a sync is under way', 'as a stop asks for one', 'as the store confirms']) {
+        const at = `${what}, ${when}`
+        const clock = manualClock()
+        let broken = false
+        const fails = () => {
+          if (broken) throw new Error('no time')
+        }
+        const store = delayed()
+        const log = []
+        const { h, defects } = make(kernel, t, {
+          store: store.store,
+          clock: {
+            ...clock,
+            elapsed: () => (what === 'it is read' && fails(), clock.now()),
+            after: (...given) => (what === 'a timer is set' && given[2] === 'sync' && fails(), clock.after(...given)),
+          },
+        })
+        const confirmed = async () => {
+          for (let i = 0; i < 4; i++) {
+            store.publish()
+            await turn()
+          }
+        }
+        h.start(
+          's',
+          define({ holds: { a: { acquire: nothing, release: () => void log.push('release') } }, on: { GO: nothing } }),
+        )
+        await confirmed()
+        if (when === 'as a sync is under way') void h.send('s', { type: 'GO' })
+        broken = when !== 'as the store confirms'
+        const stopped = track(h.stop())
+        broken = true
+        store.publish()
+        await turn()
+        broken = false
+        await confirmed()
+        assert.deepEqual([stopped.now, log, defects, clock.pending()], [[], ['release'], [], 0], at)
+        assert.ok(
+          h.faults.every(({ message }) => message === 'no time'),
+          at,
+        )
+        if (when !== 'as a sync is under way' || what === 'it is read')
+          assert.ok(h.faults.length > 0, `${at}: and it is reported`)
+      }
+  })
+
   // holds: held.teardown-budget
   test(`${name}: a clock that fails some of the times it is read never has a deadline come sooner`, async (t) => {
     // Each of these is read as the stop is asked for, as its timer is set and as the release is called

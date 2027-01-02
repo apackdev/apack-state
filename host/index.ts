@@ -969,7 +969,11 @@ export const host = outsideHandler((ports: Ports): Host => {
   // One soft budget for all durability waits during a system stop. Time spent solely on cleanup is free.
   let stopRemaining = syncBounds.softMs
   let stopWaitingSince: number | undefined
-  const elapsed = (): number => clock.elapsed?.() ?? clock.now()
+  /**
+   * What the clock says for a deadline or a bound. One that throws as it is read is a fault, and costs what it was read
+   * for. Whoever waits is let go all the same once what it waits for has ended.
+   */
+  const reading = (): number | undefined => safe('timer', () => clock.elapsed?.() ?? clock.now())
   /** What each piece of work reported since the last frame, in the order the first of each was reported. */
   const batches = new Map<number, unknown[]>()
   /** Whether a frame has been asked for and has not yet come. */
@@ -1059,7 +1063,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       const msg = `sync hard time bound (${syncBounds.hardMs} ms) exceeded while waiting for commit ${mine.target}. Check watcher delivery, implement Store.sync or raise sync.hardMs.`
       stopBySync(msg, msg)
     }
-    const timer = {
+    const timer: { cancel: () => void } | undefined = safe('timer', () => ({
       cancel: clock.after(
         stopping ? stopRemaining : syncBounds.softMs,
         () =>
@@ -1077,9 +1081,9 @@ export const host = outsideHandler((ports: Ports): Host => {
             softTimeTripped = true
             // A paused store may still need time to finish after the warning becomes runnable.
             // Start the second interval before calling user code so reporting cannot extend it.
-            syncTimer = {
+            syncTimer = safe('timer', () => ({
               cancel: clock.after(syncBounds.hardMs - syncBounds.softMs, () => turn(onHardTimeout), 'sync'),
-            }
+            }))
             safe('defect', () =>
               outside.defect?.({
                 message: `sync soft time bound (${syncBounds.softMs} ms) exceeded while waiting for commit ${mine.target}`,
@@ -1089,13 +1093,13 @@ export const host = outsideHandler((ports: Ports): Host => {
         'sync',
         mine.target,
       ),
-    }
+    }))
     syncTimer = timer
   }
 
   const pauseSyncTimer = (): void => {
     if (stopWaitingSince !== undefined) {
-      const waited = elapsed() - stopWaitingSince
+      const waited = (reading() ?? stopWaitingSince) - stopWaitingSince
       // A custom clock that ran backwards gives no safe remaining time to carry across cleanup.
       stopRemaining = waited >= 0 ? Math.max(0, stopRemaining - waited) : 0
       stopWaitingSince = undefined
@@ -1119,7 +1123,7 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
     const target = forceAll ? leaving[leaving.length - 1]!.through : lastOutputCommit
     if (target <= received) return
-    if (stopping) stopWaitingSince ??= elapsed()
+    if (stopping) stopWaitingSince ??= reading()
     const mine = { target }
     syncAsk = mine
     armSyncTimer(mine)
@@ -1351,9 +1355,6 @@ export const host = outsideHandler((ports: Ports): Host => {
   }
 
   // ---- What was told to end, and what it has to end by ----
-
-  /** What the clock says for a deadline. One that throws as it is read is a fault, and costs what it was read for. */
-  const reading = (): number | undefined => safe('timer', elapsed)
 
   const due = deadlines<Debt>(
     reading,
@@ -2918,7 +2919,7 @@ export const host = outsideHandler((ports: Ports): Host => {
       if (ref === undefined && closed === undefined && !stopping) {
         stopping = true
         stopRemaining = syncBounds.softMs
-        stopWaitingSince = syncAsk === undefined ? undefined : elapsed()
+        stopWaitingSince = syncAsk === undefined ? undefined : reading()
       }
       const waited = waitFor({ kind: 'stop', ...(ref === undefined ? {} : { ref }) }, until)
       if (ref === undefined && closed === undefined && softTimeTripped) {
