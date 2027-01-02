@@ -3414,6 +3414,29 @@ test('package refuses non-plain values and cycles naming the path (A.6, A.11, A.
       },
     ],
     [
+      'thrown plain object holding a Map becomes { name: Thrown, message }',
+      () => {
+        throw { bad: new Map() }
+      },
+      (failure) => {
+        equal(failure.error, { name: 'Thrown', message: '[object Object]' })
+      },
+    ],
+    [
+      'Error has its name read before its cause',
+      () => {
+        let name = 'before'
+        const error = new Error('msg')
+        Object.defineProperty(error, 'name', { get: () => name })
+        Object.defineProperty(error, 'cause', { get: () => ((name = 'after'), 'c') })
+        throw error
+      },
+      (failure) => {
+        equal(failure.error.name, 'before')
+        equal(failure.error.cause, 'c')
+      },
+    ],
+    [
       'Error with numeric code',
       () => {
         throw Object.assign(new Error('http'), { code: 503 })

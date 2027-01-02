@@ -75,12 +75,12 @@ export const run = async (kernel: Kernel): Promise<void> => {
     return 2
   }
   // The system is joined at the name the window knows it by, and at no other
-  const h = host(kernel, undefined, { 'notes-pack/notes': notes })
+  const h = host(kernel, { 'notes-pack/notes': notes })
   h.start('notes-pack/editor', editor)
   await h.settled()
   equal(
     [asked, h.read('notes-pack/editor')?.data['count']],
-    [[['COUNT', undefined]], 2],
+    [[['COUNT', {}]], 2],
     'the editor loads how many notes there are, its work asking the system at its name',
   )
 

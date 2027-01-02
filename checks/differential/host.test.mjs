@@ -1912,8 +1912,10 @@ for (const [name, kernel] of kernels) {
       const got = []
       const stops = []
       let later
+      let steps = 0
       const h = host({
         kernel,
+        watch: { stepped: () => void steps++ },
         store: s.store,
         clock: s.clock,
         calls: s.calls,
@@ -1937,6 +1939,9 @@ for (const [name, kernel] of kernels) {
         }),
       )
       equal(stops, ['ended'], 'a view whose first rows end it is stopped, though it had not yet said how')
+      const before = steps
+      later()
+      equal(steps, before, 'and what it hands after is no input')
       stops.length = 0
       h.start(
         's',

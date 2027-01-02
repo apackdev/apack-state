@@ -62,6 +62,72 @@ export const atOnce = [
   }),
 ]
 
+// An ask that answers a `{}` takes anything that is there, whatever fields it may have, and no promise
+declare const built: { id: string; constructor?: string }
+declare const later: Promise<number>
+// holds: answer.typed
+export const anythingThere = [
+  state<{ data: { count: number } }, never, { READ: { args: {}; answer: {} } }>()({
+    data: { count: 0 },
+    answers: { READ: () => built },
+  }),
+  state<{ data: { count: number } }, never, { READ: { args: {}; answer: {} } }>()({
+    data: { count: 0 },
+    // @ts-expect-error a promise is no answer
+    answers: { READ: () => later },
+  }),
+]
+// holds: answer.typed
+export const taggedLater = <Later extends { id: string } | Promise<{ id: string }>>(later: Later & { tag: 1 }) =>
+  state<{ data: { count: number } }, never, { READ: { args: {}; answer: {} } }>()({
+    data: { count: 0 },
+    // @ts-expect-error what is tagged may be a promise
+    answers: { READ: () => later },
+  })
+
+// After a check that it is an object a `T` of a helper may still be a `null`. A `prepare` may be a helper's own too
+interface User {
+  id: string
+}
+declare const byUserIfAny: (of: User | null) => Promise<User>
+declare const byText: (of: string) => Promise<User>
+declare const byCount: (of: number) => Promise<User>
+type Finds = { FIND: { args: {}; answer: User | null } }
+// holds: answer.typed
+export const answeredByAHelper = <Perhaps extends User | null, Path extends () => string>(
+  perhaps: Perhaps,
+  path: Path,
+  user: User,
+) => [
+  state<{ data: { count: number } }, never, Finds>()({
+    data: { count: 0 },
+    answers: { FIND: () => answered(typeof perhaps === 'object' ? perhaps : user) },
+  }),
+  state<{ data: { count: number } }, never, Finds>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      FIND: answer({
+        prepare: () => prepared(typeof perhaps === 'object' ? perhaps : user),
+        work: byUserIfAny,
+        done: (outcome) => (outcome.ok ? outcome.value : null),
+      }),
+    }),
+  }),
+  state<{ data: { count: number } }, never, Finds>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      FIND: answer({ prepare: path, work: byText, done: (outcome) => (outcome.ok ? outcome.value : null) }),
+    }),
+  }),
+  state<{ data: { count: number } }, never, Finds>()({
+    data: { count: 0 },
+    answers: (answer) => ({
+      // @ts-expect-error a text is no count
+      FIND: answer({ prepare: path, work: byCount, done: (outcome) => (outcome.ok ? outcome.value : null) }),
+    }),
+  }),
+]
+
 // holds: data.follows-the-path
 export const movedByAnAnswer = [
   counter({

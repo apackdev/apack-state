@@ -789,9 +789,9 @@ export const asking = [
   reader({
     data: text,
     loads: (load) => ({
-      // @ts-expect-error what done is handed is the ask's answer
       text: load('files', 'READ', {
         args: () => ({ path: '' }),
+        // @ts-expect-error what done is handed is the ask's answer
         done: (ended) => (ended.ok ? { data: { rows: ended.value } } : undefined),
       }),
     }),
@@ -809,9 +809,9 @@ export const asking = [
   reader({
     data: text,
     loads: (load) => ({
-      // @ts-expect-error what progress is handed is what the ask says its answer reports
       text: load('files', 'READ', {
         args: () => ({ path: '' }),
+        // @ts-expect-error what progress is handed is what the ask says its answer reports
         progress: (update) => ({ data: { read: update } }),
         done: () => {},
       }),
@@ -1049,9 +1049,9 @@ export const formsUnbound = [
   reader({
     data: text,
     loads: (load) => ({
-      // @ts-expect-error and what a load that asks makes its arguments with
       text: load('files', 'READ', {
         from: ['path'],
+        // @ts-expect-error and what a load that asks makes its arguments with
         args(this: Bound) {
           return { path: String(this.a) }
         },
@@ -1062,9 +1062,9 @@ export const formsUnbound = [
   reader({
     data: text,
     loads: (load) => ({
-      // @ts-expect-error what it hands the ask's end
       text: load('files', 'READ', {
         args: () => ({ path: '' }),
+        // @ts-expect-error what it hands the ask's end
         done(this: Bound) {
           void this.a
         },
@@ -1074,9 +1074,9 @@ export const formsUnbound = [
   reader({
     data: text,
     loads: (load) => ({
-      // @ts-expect-error and what it hands what the answer reports
       text: load('files', 'READ', {
         args: () => ({ path: '' }),
+        // @ts-expect-error and what it hands what the answer reports
         progress(this: Bound) {
           void this.a
         },

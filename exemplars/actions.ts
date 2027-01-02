@@ -128,7 +128,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
     active: boolean
   }
   const subs: Sub[] = []
-  const h = host(kernel, undefined, {}, (feature, view, args, push) => {
+  const h = host(kernel, {}, (feature, view, args, push) => {
     const sub: Sub = { feature, view, args, push, active: true }
     subs.push(sub)
     return () => {
