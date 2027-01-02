@@ -323,6 +323,7 @@ export const run = async (kernel: Kernel): Promise<void> => {
       resolve: (name) => '/repo/' + name.replace(/^\.\//, ''),
       stat: (path) => ({ inode: path === a ? inode : 10, mtimeMs: 0, size: 1 }),
       watch: (changed) => {
+        ok(h.read('files'), 'it is acquired once the step that enters the state is kept')
         watches++
         hint = changed
         return {
@@ -347,7 +348,6 @@ export const run = async (kernel: Kernel): Promise<void> => {
   const watched = () => h.read('files')?.data['watched']
   const updates = () => h.outputs.filter((output) => output.kind === 'update').length
   h.start('files', files)
-  equal(watches, 0, 'acquisition runs outside the entering step')
   await h.turn()
   equal(added, [a], 'first sync includes paths opened on entry')
   h.send('files', { type: 'OPEN', path: 'b.ts' })

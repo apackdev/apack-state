@@ -28,8 +28,8 @@ and [row 18](../held-at-the-edge-execution.md#18-a-kernel-holds-only-what-it-mad
 [apack 1b6afd41][apack] with the installed `pkg-67142686`. This is a static census with targeted runtime
 controls. It cannot establish the behaviour of third-party packs or substitute for migration tests.
 
-[state]: https://github.com/spankyed/apack-state/tree/4d5a51db8d3d68d4794996f71dd516daedbdced3
-[apack]: https://github.com/spankyed/apack/tree/1b6afd41079c0b685e53afa3e97e6a70fb277ae6
+[state]: https://github.com/apackdev/apack-state/tree/4d5a51db8d3d68d4794996f71dd516daedbdced3
+[apack]: https://github.com/apackdev/apack/tree/1b6afd41079c0b685e53afa3e97e6a70fb277ae6
 
 ## Where the system first sees a value
 
@@ -51,7 +51,7 @@ All line numbers here refer to [host/index.ts][host]. The input kinds are in `co
 An admission, a wait before a step and a wait for publication are distinct. A wait for publication must
 never keep the original payload available for a second inspection.
 
-[host]: https://github.com/spankyed/apack-state/blob/4d5a51db8d3d68d4794996f71dd516daedbdced3/host/index.ts
+[host]: https://github.com/apackdev/apack-state/blob/4d5a51db8d3d68d4794996f71dd516daedbdced3/host/index.ts
 
 | Inbound path | Lines | First handoff and things to keep separate |
 |---|---|---|
@@ -195,7 +195,7 @@ The three claim names are in `tools/claims.mjs:1117,1409,1415`. Figures below ar
 The usual comparison uses five rounds after warmup. Cleanup uses three fresh pairs. Keep each ratio **below
 3×**. Publish actual before and after measurements in the implementation review.
 
-[cost]: https://github.com/spankyed/apack-state/blob/4d5a51db8d3d68d4794996f71dd516daedbdced3/checks/package/locality.test.mjs
+[cost]: https://github.com/apackdev/apack-state/blob/4d5a51db8d3d68d4794996f71dd516daedbdced3/checks/package/locality.test.mjs
 
 | Claim | Lines | Small and large cases |
 |---|---|---|
@@ -210,7 +210,7 @@ Node 24.16.0 and Vue 3.5.13, 18 of 24 proposed acceptance cases fail, nine per k
 both form sends, bound ordering, both directions of queued mutation, batching, revocation, handler results
 and defaults. Six controls pass. The repository suite has different expectations today.
 
-[review]: https://github.com/spankyed/apack-state/pull/265#pullrequestreview-6385118759
+[review]: https://github.com/apackdev/apack-state/pull/265#pullrequestreview-6385118759
 
 - Both kernels preserve answer and prepared aliases. A getter named `then` on a returned answer ran once
   before refusal on each kernel. Require zero such reads of caller data.
@@ -227,7 +227,7 @@ each time to a handler storing the same list. Use one live binding, a manual clo
 Warm each path with five sequential sends. Alternate direct and bound batches of ten awaited sends over seven
 rounds. These are local median wall milliseconds per send with the range of batch means. Each list has already
 been frozen by the first send. This isolates repeated sends. Measure fresh events separately for
-[issue 290](https://github.com/spankyed/apack-state/issues/290).
+[issue 290](https://github.com/apackdev/apack-state/issues/290).
 
 | Kernel | Rows | Direct, ms | Bound, ms |
 |---|---:|---:|---:|

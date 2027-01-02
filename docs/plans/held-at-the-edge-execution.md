@@ -1009,7 +1009,7 @@ This work belongs to apack. The permission change does not delay decision 10 or 
    direct kernel callers too. Preserve reservations, receipts, delivery, gate behaviour and failure channels.
 5. **In its own commit after the kernels**, integrate `runtime/` and `package/`. Replace the event pre-walk
    with mirror resolution during capture. Test real `Bound.send`, decorators, stand-ins and the packed consumer.
-   No Vue dependency in either kernel. Measure [#290](https://github.com/spankyed/apack-state/issues/290) again.
+   No Vue dependency in either kernel. Measure [#290](https://github.com/apackdev/apack-state/issues/290) again.
 
 ### Claims to hold together
 
@@ -1435,7 +1435,7 @@ place.
   the case.
 - The adapter keeps the highest number it has reported. Where it uses the read that does not sync (`admin.durable`), a
   `not_yet` for a number at or below that is not a loss. hardwood's author reports that the commit is on disk, and
-  names `crates/kernel/tests/epochs.rs` in `spankyed/hardwood`. Read that test first. A `lost` is always reported,
+  names `crates/kernel/tests/epochs.rs` in `apackdev/hardwood`. Read that test first. A `lost` is always reported,
   whatever number is kept, and a rejection of the wait is passed on as the ask's own promise rejecting: the host
   closes as a stop on it (row 16).
 - It passes the kit's cases for a store. Losing writes that were not synced needs a filesystem that drops them,

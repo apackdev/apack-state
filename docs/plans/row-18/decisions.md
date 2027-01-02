@@ -2,7 +2,7 @@
 
 **Keep the caller's values editable and give the kernel its own frozen snapshots.** This is
 [decision 10](../../rfcs/held-at-the-edge-where-next.md#58-a-kernel-holds-only-what-it-made).
-[PR 291](https://github.com/spankyed/apack-state/pull/291) stops after reducing the cost of displaying
+[PR 291](https://github.com/apackdev/apack-state/pull/291) stops after reducing the cost of displaying
 snapshots. We kept the identity records, the separate validation of editable results and the general
 draft comparison. The [measurements](measurements.md#display-costs-and-remaining-tradeoffs) explain why.
 

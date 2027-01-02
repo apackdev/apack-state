@@ -125,10 +125,10 @@ export const refused: readonly CircleCase[] = [
       initial: 'a',
       states: { a: { initial: 'x', states: { x: {}, y: {} } }, b: {} },
       loads: (load) => ({
-        // @ts-expect-error a load that asks is held alike. TypeScript 7 says the error of its last overload
         list: load('svc', 'GET', {
           from: ['page'],
           args: ({ page }) => ({ page }),
+          // @ts-expect-error a load that asks is held alike
           done: (_ended, { data }) => ({ data: { page: data.page + 1 } }),
         }),
       }),

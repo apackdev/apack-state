@@ -56,7 +56,7 @@ interface Pending {
   settle?: Settle
   refused?: { error: unknown }
 }
-const EDITS = Symbol.for('@apackdev/state/answer-edits/v2')
+const EDITS = Symbol.for('@apackdev/state/answer-edits/v1')
 const shared = globalThis as { [EDITS]?: WeakMap<object, Pending> }
 const edits = (shared[EDITS] ??= new WeakMap<object, Pending>())
 

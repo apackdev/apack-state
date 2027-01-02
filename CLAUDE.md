@@ -72,6 +72,12 @@ linter also refuses `Promise`, `async`, `Date` and `Math.random` (`.oxlintrc.jso
   outside the checkout and run `node --test 'checks/**/*.test.mjs'` there. A case earns its mark when a mutant of
   what it claims fails it.
 
+## Versions
+
+**Every version is 1 until a release has users**: the keys under which installations in one process find each other
+(`Symbol.for('@apackdev/state/…')`) and what the graph prints. A change to what one of them holds is made in place and
+raises no number. Nothing is named for a generation: say what tells two things apart.
+
 ## Commands
 
 ```bash

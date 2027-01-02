@@ -1,7 +1,7 @@
 # Held at the edge: where apack-state and the paper go next
 
 The owner adopted decisions 1 to 9 on 2026-12-10.
-The merge of [pull request 265](https://github.com/spankyed/apack-state/pull/265) adopted decision 10
+The merge of [pull request 265](https://github.com/apackdev/apack-state/pull/265) adopted decision 10
 after the [compatibility audit](../plans/row-18/audit.md).
 [Section 12](#12-what-was-decided) lists the decisions and what each costs.
 
@@ -463,7 +463,7 @@ What elmdb's version 3 gives, read on its branch `feat/elmdb-v3` (`crates/elmdb-
 together share one at the highest sequence asked for, and that the engine syncs only when asked. That was not
 read here.
 
-Two things from hardwood's author. The lines cited were found in `spankyed/hardwood` on `master`, and the test
+Two things from hardwood's author. The lines cited were found in `apackdev/hardwood` on `master`, and the test
 was not run here:
 
 - **The adapter keeps the highest number it has reported.** After a recovery, and until the first commit of the
@@ -1614,7 +1614,7 @@ list. The [delivery changes](../plans/row-18/identity.md) belong to step 8. Revi
 - `core/gate.ts`: `stop` raises no defect, a `stop` below what has left becomes a loss, and a closed gate makes
   nothing of a `lost` at or above what has left; `host/index.ts`: what `close` does;
 - pull request 239 at its head `49f27af`: `givenOf` gives the contract's symbol;
-- on elmdb's `feat/elmdb-v3`: `last_commit` gives the reading sequence inside a unit; in `spankyed/hardwood`:
+- on elmdb's `feat/elmdb-v3`: `last_commit` gives the reading sequence inside a unit; in `apackdev/hardwood`:
   `reader` recovers a poisoned session first.
 
 **Read and not run, for the corrections after this document merged:** `host/index.ts`, where `turn` queues what
