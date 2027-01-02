@@ -5,7 +5,7 @@
 // fails is undone by putting back the configuration it began with and cutting off what it added to the step's
 // outputs and queue.
 import { declarationsOf, isDeclaration } from '../contract/definition.ts'
-import { causedBy, feedback, select, uncertain, validCauses } from '../contract/selection.ts'
+import { causedBy, feedback, givenUp, select, uncertain, validCauses } from '../contract/selection.ts'
 import {
   CaptureError as Refused,
   stepping,
@@ -53,6 +53,7 @@ import {
   type Call,
   type Changed,
   type Config,
+  type Covers,
   type Data,
   type Declared,
   type Def,
@@ -146,6 +147,8 @@ interface WorkEntry {
   readonly aborted: boolean
   /** An answer's asker, until it leaves. */
   readonly from: string | undefined
+  /** Its asker has left and it has no `done`, so nobody has a use for what it gives and it was told to end. */
+  readonly unwanted?: true
   /** An answer's args, or what a call was called with. */
   readonly args: unknown
   /** What this piece of work was launched with. */
@@ -409,6 +412,8 @@ interface Cfg {
   readonly waiting: readonly Waiting[]
   readonly kept: readonly Kept[]
   readonly stopping: readonly Stopping[]
+  /** The runs that were stopped, each with where it ran, for as long as anything of theirs is still owed. */
+  readonly departing: readonly { readonly ref: string; readonly run: number }[]
   readonly decls: readonly Decl[]
   /** Reloads a halted step was asked for and did not get to. The next step does them. */
   readonly reloads: readonly Reload[]
@@ -1019,7 +1024,7 @@ function* leave(
     // What it declared ends with it, and the states it started first: they are inside it
     for (const declared of w.cfg.decls.filter((declared) => declared.entry === entry)) {
       for (const live of declared.live) {
-        if (declared.kind === 'follows') w.out.push({ kind: 'unfollow', follow: live.id })
+        if (declared.kind === 'follows') unfollow(w, live.id)
         if (declared.kind !== 'starts') continue
         const child = current(w, must(live.ref))
         yield stopping ? stopState(w, child, gaveUp, order) : stopAlone(w, child, order)
@@ -1037,6 +1042,8 @@ function* leave(
     // Oldest first: what waited for a slot is as old as the call or the read that made it
     const dropped = w.cfg.work.filter((work) => work.entry === entry && work.flying).sort((a, b) => a.id - b.id)
     for (const work of dropped) {
+      // Work dropped just now may have been what asked for it
+      if (!w.cfg.work.some((other) => other.id === work.id)) continue
       discard(w, work.id)
       abort(w, work.id)
       gone(w, (_from, by) => by === work.id, workEnded)
@@ -1078,6 +1085,10 @@ function* leave(
     const owned = w.cfg.holds.filter((hold) => hold.entry === entry)
     const opening = owned.filter((hold) => !hold.obtained).sort((a, b) => a.slot - b.slot)
     for (const hold of [...opening, ...owned.filter((hold) => hold.obtained)]) {
+      const { failure } = hold
+      // Whoever stops it is told what an earlier failure left uncertain, though nothing of it may be owed now
+      if (stopping && failure?.blocked && (failure.phase === 'release' || uncertain(failure.cause)))
+        gaveUp.push(unreturned(hold))
       // Whether what is given back after it has to wait for it. A private one given back already was never lent
       const { kind } = hold.phase
       const there = kind === 'held' || kind === 'updating' || (kind === 'releasing' && announced(hold.declared))
@@ -1654,21 +1665,22 @@ const drop = (w: Working, dropped: readonly WorkEntry[]): void => {
 }
 
 /**
- * Takes calls back. One this step launched has not left it, so it is not launched at all, and is owed nothing: what
- * a step takes back of its own is never run. One launched before is dropped.
+ * Takes calls or reads back. One this step launched has not left it, so it is not launched at all, and is owed
+ * nothing: what a step takes back of its own is never run. One launched before is dropped.
  */
 const takeBack = (w: Working, calls: readonly WorkEntry[]): void => {
   drop(w, calls)
   for (const work of calls) unlaunch(w, work.id)
 }
 
-/** Whether this step began what `id` names: launched its work, set its timer or began to acquire its hold. */
+/** Whether this step began what `id` names: its work, its timer, its hold or the view it follows. */
 const begunHere = (w: Working, id: number): boolean =>
   w.out.some(
     (output) =>
       (output.kind === 'launch' && output.work === id) ||
       (output.kind === 'timer' && output.timer === id) ||
-      (output.kind === 'acquire' && output.hold === id),
+      (output.kind === 'acquire' && output.hold === id) ||
+      (output.kind === 'follow' && output.follow === id),
   )
 
 /** Forgets dropped work this step launched: it leaves the step neither launched nor aborted, and is owed nothing. */
@@ -1676,6 +1688,12 @@ const unlaunch = (w: Working, id: number): void => {
   if (!begunHere(w, id)) return
   w.withdrawn.push(id)
   settled(w, id, { ok: true, value: undefined })
+}
+
+/** Stops following a view: one this step began to follow is neither followed nor let go. */
+const unfollow = (w: Working, id: number): void => {
+  w.out.push({ kind: 'unfollow', follow: id })
+  if (begunHere(w, id)) w.withdrawn.push(id)
 }
 
 /** Takes a timer back: one this step set is neither set nor taken back, so it never expires. */
@@ -2226,6 +2244,7 @@ const launchAnswer = (
   borrows: Bindings,
   forward?: ForwardTarget,
 ): void => {
+  const from = must(asked.from)
   const r = current(w, ref)
   const id = nextId(w)
   w.cfg = {
@@ -2245,7 +2264,7 @@ const launchAnswer = (
         owner: r.owner,
         flying: true,
         aborted: false,
-        from: asked.from,
+        from,
         args: asked.args,
         input,
         by: asked.by,
@@ -2262,9 +2281,11 @@ const launchAnswer = (
     ref,
     fn,
     input,
-    ...(asked.from === undefined ? {} : { asked: asked.from }),
+    asked: from,
     ...borrowing(borrows),
   })
+  // The change made before this can have ended the work that asked
+  if (asked.by !== undefined && !askerOf(w, asked.by)) gone(w, (_from, by) => by === asked.by, workEnded)
 }
 
 const ownData = (value: Forwarded & Checked, key: string): Checked => {
@@ -2308,7 +2329,8 @@ const conclude = (w: Working, ref: string, result: Result, asked: Asked): Outcom
   if (target !== undefined) {
     if (!current(w, ref).entered.includes(asked.entry))
       throw new Refused(`the change beside the forwarded answer to ${asked.name} left the state that answers it`)
-    return void launchAnswer(w, ref, asked, FORWARD_WORK, target, undefined, target)
+    // Once whoever asked has gone the answer goes nowhere, so nobody is asked for it
+    if (asked.from !== undefined) return void launchAnswer(w, ref, asked, FORWARD_WORK, target, undefined, target)
   }
   return { ok: true, value: answer }
 }
@@ -2388,6 +2410,8 @@ const takeEvent = (w: Working, queued: Queued, item: Item & { kind: 'event' }): 
 }
 
 const takeAsk = (w: Working, queued: Queued, item: Item & { kind: 'ask' }): void => {
+  // The work that asked can have ended since: while this was kept, or by what the step handled before it
+  if (item.by !== undefined && !askerOf(w, item.by)) return answer(w, item.from, workEnded(item.name))
   const r = w.cfg.running[queued.ref]
   if (item.run !== undefined && (r === undefined || r.run !== item.run))
     return answer(
@@ -2521,14 +2545,48 @@ const drain = (w: Working): void => {
 
 // ---- What was launched comes back ----
 
-/** Says a stop or a drain has finished, once nothing it dropped is still owed. */
+/** Whether any work or anything held of a run, or of what it started, is still owed. */
+const owes = (w: Working, run: number): boolean =>
+  w.cfg.work.some((work) => work.line.includes(run)) || w.cfg.holds.some((hold) => hold.line.includes(run))
+
+/** What is owed under the states of a run, by the runs it is owed under and whoever they belong to. */
+interface Debt {
+  readonly line: readonly number[]
+  readonly owner: string | undefined
+}
+
+/** Whether a stop or a drain waits for something: a drain for all of its owner's, a stop for what the runs it covers left. */
+const covers = (stopping: Pick<Stopping, 'owner' | 'runs'>, { line, owner }: Debt): boolean =>
+  stopping.owner === undefined ? stopping.runs.some((run) => line.includes(run)) : stopping.owner === owner
+
+/** Every stop and every drain that waits for something is told once that it was given up, or may not have ended. */
+const giveUp = (w: Working, debt: Debt, what: string): void => {
+  w.cfg = {
+    ...w.cfg,
+    stopping: w.cfg.stopping.map((stopping) =>
+      covers(stopping, debt) && !stopping.gaveUp.includes(what)
+        ? { ...stopping, gaveUp: [...stopping.gaveUp, what] }
+        : stopping,
+    ),
+  }
+}
+
+/** A piece of work within its state: by what declares it, its key and its number. */
+const workOf = ({ kind, name, key, id }: WorkEntry): string =>
+  `${kind === 'write' || kind === 'run' ? kind : `${kind} ${name}`}${key === undefined ? '' : `[${key}]`} (work ${id})`
+/** A hold within its state: by its name and which acquisition of it this is. */
+const holdOf = ({ name, id }: HoldEntry): string => `hold ${name} (generation ${id})`
+const unreturned = (hold: HoldEntry): string => `${hold.where}'s ${holdOf(hold)}, not confirmed given back`
+const ofOwner = (owner: string | undefined): string => (owner === undefined ? '' : ` of owner ${owner}`)
+
+/** Says a stop or a drain has finished, once nothing it waits for is still owed. */
 const joined = (w: Working): void => {
+  const departing = w.cfg.departing.filter(({ run }) => owes(w, run))
+  if (departing.length < w.cfg.departing.length) w.cfg = { ...w.cfg, departing }
   for (const stopping of w.cfg.stopping) {
     const { owner } = stopping
-    // A drain waits for everything of its owner's, a stop for what ran under the states it stopped
-    const under = (owed: { readonly line: readonly number[]; readonly owner: string | undefined }): boolean =>
-      owner === undefined ? stopping.runs.some((run) => owed.line.includes(run)) : owed.owner === owner
-    if (w.cfg.work.some(under) || w.cfg.holds.some(under)) continue
+    const theirs = (owed: Debt): boolean => covers(stopping, owed)
+    if (w.cfg.work.some(theirs) || w.cfg.holds.some(theirs)) continue
     if (stopping.child) w.out.push({ kind: 'ended', ref: must(stopping.ref), gaveUp: stopping.gaveUp })
     else if (owner === undefined)
       w.out.push({ kind: 'stopped', ref: stopping.ref, gaveUp: stopping.gaveUp, ...stopping.request })
@@ -2956,7 +3014,8 @@ const decideHold = (w: Working, hold: HoldEntry, last?: number): void => {
         ...(left || retiring ? { retiring: true } : {}),
       })
   }
-  if (phase.kind === 'empty' && (left || !announced(declared))) removeHold(w, next)
+  // One nothing can be said of is kept only for what its exit has to say of it
+  if (phase.kind === 'empty' && (left || (!announced(declared) && !hold.failure?.blocked))) removeHold(w, next)
   else saveHold(w, next)
 }
 
@@ -3007,6 +3066,74 @@ const tellHold = (
   )
 }
 
+/**
+ * Has what follows a hold on its exit given back, which waited for its update. A later update may already have
+ * settled, so this goes on in the exit's order up to the first handle that is still being changed.
+ */
+const releaseAfter = (w: Working, id: number): void => {
+  let prior = id
+  for (;;) {
+    const waiting = w.cfg.holds.find((item) => item.after === prior)
+    if (!waiting) break
+    decideHold(w, { ...waiting, after: undefined })
+    if (waiting.phase.kind === 'updating') break
+    prior = waiting.id
+  }
+}
+
+/** Whether work was told to end: it was dropped, or nobody has a use for it. */
+const endingWork = ({ flying, unwanted }: WorkEntry): boolean => !flying || unwanted === true
+
+/** Whether a hold is being given back, or the update under way for it was superseded. */
+const ending = ({ left, retiring, phase }: HoldEntry): boolean =>
+  left || retiring || (phase.kind === 'updating' && phase.superseded)
+
+/** Whether a hold was left and is not given back yet, as what comes before it on its exit is being updated still. */
+const queued = ({ left, phase }: HoldEntry): boolean => left && phase.kind === 'held'
+
+/**
+ * The host gave up on what it was told to end. The debt goes, and with a hold every right to acquire another in its
+ * place. Only what was told to end can be given up on.
+ */
+const abandoned = (w: Working, { id, operation, why }: Extract<Input, { kind: 'abandoned' }>): void => {
+  const work = w.cfg.work.find((work) => work.id === id)
+  if (work && endingWork(work)) {
+    w.cfg = { ...w.cfg, work: w.cfg.work.filter((other) => other.id !== id) }
+    giveUp(w, work, `${work.where}'s ${workOf(work)}, still running`)
+    return holdDefect(w, work.ref, `${work.where}: gave up on its ${workOf(work)}${ofOwner(work.owner)}: ${why}`)
+  }
+  const hold = w.cfg.holds.find((item) => item.id === id)
+  if (!hold) return
+  const { phase, left, target, declared } = hold
+  if (phase.kind === 'empty' || !ending(hold)) return
+  if (operation !== (phase.kind === 'updating' ? phase.operation : undefined)) return
+  // One that waits for what comes before it on its exit was to be released next
+  const doing = phase.kind === 'held' ? 'releasing' : phase.kind
+  giveUp(w, hold, unreturned(hold))
+  holdDefect(w, hold.ref, `${hold.where}: gave up on ${doing} ${holdOf(hold)}${ofOwner(hold.owner)}: ${why}`)
+  if (left) {
+    removeHold(w, hold)
+    // What follows it now waits for what it waited for, or for nothing
+    if (hold.after === undefined) return releaseAfter(w, id)
+    const { after } = hold
+    w.cfg = { ...w.cfg, holds: w.cfg.holds.map((item) => (item.after === id ? { ...item, after } : item)) }
+    return
+  }
+  const cause = givenUp(why)
+  const during = ({ acquiring: 'acquire', updating: 'update', releasing: 'release' } as const)[doing]
+  saveHold(w, {
+    ...hold,
+    phase: { kind: 'empty' },
+    retiring: false,
+    retirement: undefined,
+    failure: { phase: during, cause, blocked: true },
+  })
+  if (target && !hold.failure && declared.failed) {
+    w.because = hold.retirement ?? (phase.kind === 'updating' ? phase.requested.because : [])
+    tellHold(w, hold, doing, cause)
+  }
+}
+
 type HoldLanding = Extract<Input, { kind: 'acquired' | 'updated' | 'released' }>
 
 const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void => {
@@ -3019,9 +3146,11 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
     if (phase.kind !== 'releasing') return
     const unknown = input.unconfirmed || malformed
     if (failed && !unknown) holdDefect(w, ref, `${hold.where}: releasing ${hold.name} failed: ${failed.message}`)
-    if (left || !announced(hold.declared)) return removeHold(w, hold)
+    // Also what an update of it left in doubt, for whoever has come to wait for it since
+    if (failed || unknown || uncertain(hold.failure?.cause)) giveUp(w, hold, unreturned(hold))
     const cause =
       failed ?? (unknown ? { kind: 'failed' as const, message: 'release acknowledgement unconfirmed' } : undefined)
+    if (left || (!cause && !announced(hold.declared))) return removeHold(w, hold)
     const failure = cause ? { phase: 'release' as const, cause, blocked: true } : hold.failure
     saveHold(w, { ...hold, phase: { kind: 'empty' }, retiring: false, retirement: undefined, failure })
     if (cause && target && !hold.failure && hold.declared.failed) {
@@ -3057,6 +3186,7 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
       : hold.failure
   if (changing && obsolete && failed && uncertain(failed) && !fault)
     holdDefect(w, ref, `${hold.where}: ${phase.kind} ${hold.name} failed: ${failed.message}`)
+  if (uncertain(failed)) giveUp(w, hold, unreturned(hold))
   const notify = !left && !retiring && !quarantine && !skip
   const obtained = phase.kind === 'acquiring' && !skip && !failed
   let next: HoldEntry
@@ -3084,21 +3214,12 @@ const landedHold = (w: Working, input: HoldLanding, malformed: boolean): void =>
   }
   if (next.phase.kind === 'empty') next = { ...next, retirement: undefined }
   else if (next.retiring && !next.retirement) next = { ...next, retirement: phase.requested.because }
+  // It has come to be, so it takes its place among those that have before anything is made of it
+  saveHold(w, next, obtained)
   if (left || (!announced(hold.declared) && (!obtained || quarantine))) {
     decideHold(w, next)
-    // A later update may already have settled. Follow the exit order,
-    // stopping at the first handle that is still being changed.
-    if (left && phase.kind === 'updating' && hold.after === undefined) {
-      let prior = hold.id
-      for (;;) {
-        const waiting = w.cfg.holds.find((item) => item.after === prior)
-        if (!waiting) break
-        decideHold(w, { ...waiting, after: undefined })
-        if (waiting.phase.kind === 'updating') break
-        prior = waiting.id
-      }
-    }
-  } else saveHold(w, next, obtained)
+    if (left && phase.kind === 'updating' && hold.after === undefined) releaseAfter(w, hold.id)
+  }
   if (notify && (obtained || currentFailure)) {
     w.because = phase.requested.because
     tellHold(w, hold, phase.kind, failed)
@@ -3203,6 +3324,7 @@ const start = (w: Working, ref: string, state: Def, give: Fields, by: Starter, g
 function* stopState(w: Working, r: Running, gaveUp: string[], order: Leaving = {}): Teardown {
   yield leave(w, r.ref, [...r.entered].reverse().concat(r.run), true, gaveUp, order)
   setRunning(w, undefined, r.ref)
+  w.cfg = { ...w.cfg, departing: [...w.cfg.departing, { ref: r.ref, run: r.run }] }
   w.handled.push({ ref: r.ref, kind: 'stop', name: 'stop', outcome: 'ok' })
   w.changes.push({ ref: r.ref, fields: [], moved: true })
 }
@@ -3218,10 +3340,26 @@ function* stopAlone(w: Working, r: Running, order: Leaving = {}): Teardown {
 }
 
 /** The states an input started, the last started first. */
-const tops = (w: Working): Running[] =>
-  Object.values(w.cfg.running)
+const tops = (cfg: Cfg): Running[] =>
+  Object.values(cfg.running)
     .filter((r) => r.starter === undefined)
     .sort((a, b) => b.run - a.run)
+
+/**
+ * What a stop is of: the states it stops, and what was stopped before it and is still owed something. A stop of
+ * everything waits for all of that too, and one of an address does where nothing runs now. One that does run there is
+ * all that a stop of its address is for.
+ */
+const stopOf = (
+  cfg: Cfg,
+  ref: string | undefined,
+): { readonly stopped: readonly Running[]; readonly departing: Cfg['departing'] } => {
+  const named = ref === undefined ? undefined : cfg.running[ref]
+  return {
+    stopped: ref === undefined ? tops(cfg) : named === undefined ? [] : [named],
+    departing: cfg.departing.filter((one) => ref === undefined || (named === undefined && one.ref === ref)),
+  }
+}
 
 /** The token a stop or a drain was asked with, as the field that says it again, or no field. */
 const tokenOf = ({ request }: { readonly request?: number }): { readonly request?: number } =>
@@ -3237,21 +3375,20 @@ const stop = (w: Working, ref: string | undefined, request: { readonly request?:
     // The stop stopped nothing, and has finished: what a state started says `ended` when it ends, so this is not that
     return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
   }
-  const stopped = ref === undefined ? tops(w) : named === undefined ? [] : [named]
+  const { stopped, departing } = stopOf(w.cfg, ref)
   // A stop of nothing has finished, and leaves the configuration the one it was given
-  if (stopped.length === 0) return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
+  if (stopped.length === 0 && departing.length === 0)
+    return void w.out.push({ kind: 'stopped', ref, gaveUp: [], ...request })
   const gaveUp: string[] = []
   for (const r of stopped) takeDown(stopState(w, r, gaveUp))
-  w.cfg = {
-    ...w.cfg,
-    stopping: [...w.cfg.stopping, { ref, owner: undefined, runs: stopped.map((r) => r.run), gaveUp, request }],
-  }
+  const runs = [...departing, ...stopped].map((one) => one.run)
+  w.cfg = { ...w.cfg, stopping: [...w.cfg.stopping, { ref, owner: undefined, runs, gaveUp, request }] }
   joined(w)
 }
 
 /** Stops every state an owner's starts began. Until all of it is settled, a start for that owner is refused. */
 const drainOwner = (w: Working, owner: string, request: { readonly request?: number }): void => {
-  const theirs = tops(w).filter((r) => r.owner === owner)
+  const theirs = tops(w.cfg).filter((r) => r.owner === owner)
   const owed = (one: { readonly owner: string | undefined }): boolean => one.owner === owner
   // A drain of nothing has finished, and leaves the configuration the one it was given
   if (theirs.length === 0 && !w.cfg.work.some(owed) && !w.cfg.holds.some(owed)) {
@@ -3558,10 +3695,10 @@ const end = (w: Working, d: Decl, live: Live): void => {
     const replacement = d.wanted.find((item) => item.key === live.key)
     w.because = (replacement ? replacement.origin : live.removal) ?? []
     takeDown(stopAlone(w, current(w, must(live.ref))))
-  } else if (d.kind === 'follows') w.out.push({ kind: 'unfollow', follow: live.id })
+  } else if (d.kind === 'follows') unfollow(w, live.id)
   else {
     const work = w.cfg.work.filter((work) => work.id === live.id && work.flying)
-    drop(w, work)
+    takeBack(w, work)
     // What waits for a slot or for its timer is owed nothing
     const timers = w.cfg.timers.filter(
       (timer) => timer.poll && timer.entry === d.entry && timer.name === d.name && timer.key === live.key,
@@ -3706,49 +3843,71 @@ const view = (w: Working, follow: number, rows: unknown): void => {
 /**
  * Whoever made some asks is no longer there for their answers: the work of each is aborted and answers nobody, and
  * each that was kept ends. Where the asker is work that has ended, which may be running yet, each is `told` how it
- * ended; an asker that left is sent nothing.
+ * ended; an asker that left is sent nothing. Work that nobody has a use for from here on has none for what it asked in
+ * turn, so that ends with it.
  */
 const gone = (
   w: Working,
   theirs: (from: string, by: number | undefined) => boolean,
   told?: (name: string) => Outcome,
 ): void => {
+  let unwanted = endAsked(w, theirs, told)
+  // Link by link, as what was asked for an answer may have asked in turn, however long that goes on
+  while (unwanted.length > 0) unwanted = unwanted.flatMap((id) => endAsked(w, (_from, by) => by === id, workEnded))
+}
+
+/** Ends what some asker asked, and says which work nobody has a use for since. */
+const endAsked = (
+  w: Working,
+  theirs: (from: string, by: number | undefined) => boolean,
+  told: ((name: string) => Outcome) | undefined,
+): number[] => {
   const asked = (work: WorkEntry): boolean => work.from !== undefined && theirs(work.from, work.by)
+  const unwanted: number[] = []
   for (const work of w.cfg.work) {
     if (!asked(work)) continue
-    if (work.flying) {
-      const r = current(w, work.ref)
-      const def = must(defsOn(r.def, r.path)[r.entered.indexOf(work.entry)])
-      if (work.forward !== undefined || (must(own(decl(def, 'answers'), work.name)) as TwoPhase).done === undefined)
-        discard(w, work.id)
-      abort(w, work.id)
+    const r = current(w, work.ref)
+    const def = must(defsOn(r.def, r.path)[r.entered.indexOf(work.entry)])
+    if (work.forward !== undefined || (must(own(decl(def, 'answers'), work.name)) as TwoPhase).done === undefined) {
+      discard(w, work.id)
+      unwanted.push(work.id)
     }
+    abort(w, work.id)
     if (told !== undefined) answer(w, must(work.from), told(work.name))
   }
   if (w.cfg.work.some(asked)) {
-    w.cfg = { ...w.cfg, work: w.cfg.work.map((work) => (asked(work) ? { ...work, from: undefined } : work)) }
+    const left = (work: WorkEntry): WorkEntry => ({
+      ...work,
+      from: undefined,
+      ...(unwanted.includes(work.id) && { unwanted: true, flying: !begunHere(w, work.id) }),
+    })
+    w.cfg = { ...w.cfg, work: w.cfg.work.map((work) => (asked(work) ? left(work) : work)) }
   }
+  // One this step launched has not left it, so it is taken back and never runs
+  for (const id of unwanted) unlaunch(w, id)
   const kept = (kept: Kept): boolean => kept.item.kind === 'ask' && theirs(kept.item.from, kept.item.by)
-  if (!w.cfg.kept.some(kept)) return
   for (const one of w.cfg.kept.filter(kept)) {
     const name = one.item.kind === 'ask' ? one.item.name : ''
     w.out.push({ kind: 'trace', about: 'gone', line: `${one.ref}: whoever asked ${name} left while it was kept` })
     if (told !== undefined && one.item.kind === 'ask') answer(w, one.item.from, told(name))
   }
-  w.cfg = { ...w.cfg, kept: w.cfg.kept.filter((one) => !kept(one)) }
+  if (w.cfg.kept.some(kept)) w.cfg = { ...w.cfg, kept: w.cfg.kept.filter((one) => !kept(one)) }
+  return unwanted
 }
 
 /** How an ask made by work ends when the work has: given up, since nobody is left to use its answer. */
 const workEnded = (name: string): Outcome => failure('abandoned', `the work that asked ${name} has ended`)
 
+/** The work that made an ask, for as long as somebody has a use for it and it runs still. */
+const askerOf = (w: Working, by: number): WorkEntry | undefined =>
+  w.cfg.work.find((work) => work.id === by && work.flying && !work.landed && !work.unwanted)
+
 /** An ask arrives. One made by work nests under the asks that work answers, and is refused past the limit on depth. */
 const ask = (w: Working, input: Input & { kind: 'ask' }): void => {
   let chain: readonly string[] = []
   if (input.by !== undefined) {
-    const by = w.cfg.work.find((work) => work.id === input.by && work.flying && !work.landed)
-    if (by === undefined) {
-      return answer(w, input.from, workEnded(input.name))
-    }
+    const by = askerOf(w, input.by)
+    if (by === undefined) return answer(w, input.from, workEnded(input.name))
     chain = by.chain
     if (chain.length >= w.cfg.limits.asks) {
       const target = `${input.to} ${input.name}`
@@ -3811,7 +3970,8 @@ const unsent = (w: Working): void => {
       !(output.kind === 'abort' && ids.has(output.id)) &&
       !(output.kind === 'timer' && ids.has(output.timer)) &&
       !(output.kind === 'untimer' && ids.has(output.timer)) &&
-      !(output.kind === 'acquire' && ids.has(output.hold)),
+      !(output.kind === 'acquire' && ids.has(output.hold)) &&
+      !((output.kind === 'follow' || output.kind === 'unfollow') && ids.has(output.follow)),
   )
   w.out.length = 0
   for (const output of kept) w.out.push(output)
@@ -3896,6 +4056,7 @@ const create = (setup: Setup = {}): Config =>
     waiting: [],
     kept: [],
     stopping: [],
+    departing: [],
     decls: [],
     reloads: [],
   })
@@ -3907,7 +4068,8 @@ const describe = (value: unknown): string => {
 }
 const text = (value: unknown): boolean => typeof value === 'string'
 const count = (value: unknown): boolean => typeof value === 'number'
-const token = (value: unknown): boolean => value === undefined || count(value)
+/** One that is no number is not equal to itself, and nothing asked with it could be found again. */
+const token = (value: unknown): boolean => value === undefined || (count(value) && !Number.isNaN(value))
 const flag = (value: unknown): boolean => value === undefined || value === true
 
 /** What each kind of input must say for a step to be taken on it. What it carries is looked at where it is used. */
@@ -3931,6 +4093,7 @@ const SAYS: Readonly<Record<string, Readonly<Record<string, (value: unknown) => 
     via: (value) => value === undefined || Array.isArray(value),
   },
   released: { hold: count, unconfirmed: flag },
+  abandoned: { id: count, operation: (value) => value === undefined || count(value), why: text },
 }
 
 const checkEnvelope = (fields: Readonly<Record<string, unknown>>): string | undefined => {
@@ -4175,6 +4338,9 @@ const advance = (
     case 'released':
       landedHold(w, input, read.wrong !== undefined)
       break
+    case 'abandoned':
+      abandoned(w, input)
+      break
     case 'reported':
       reported(w, input, must(eventType))
       break
@@ -4252,6 +4418,41 @@ const sizeOf = (config: Config): number => {
   return size
 }
 
+/** What a stop or a drain would cover if a step took it now: as `stop` and `drainOwner` have it. */
+const wouldCover = (cfg: Cfg, of: Covers): Pick<Stopping, 'owner' | 'runs'> => {
+  if ('owner' in of) return { owner: of.owner, runs: [] }
+  const { stopped, departing } = stopOf(cfg, of.ref)
+  // One that another started is its starter's alone to stop
+  const runs = [...stopped.filter((r) => r.starter === undefined), ...departing].map(({ run }) => run)
+  return { owner: undefined, runs }
+}
+
+const owed: Kernel['owed'] = (config, id) => {
+  const { work, holds } = open(config)
+  const piece = work.find((one) => one.id === id)
+  if (piece)
+    return Object.freeze({
+      ref: piece.ref,
+      where: piece.where,
+      owner: piece.owner,
+      what: workOf(piece),
+      ending: endingWork(piece),
+      queued: false,
+    })
+  const hold = holds.find((one) => one.id === id && one.phase.kind !== 'empty')
+  return (
+    hold &&
+    Object.freeze({
+      ref: hold.ref,
+      where: hold.where,
+      owner: hold.owner,
+      what: holdOf(hold),
+      ending: ending(hold),
+      queued: queued(hold),
+    })
+  )
+}
+
 /** The state an input is for: the one it names, or the one that has what it comes back from. */
 const stateOf: Kernel['stateOf'] = (config, given) => {
   const cfg = open(config)
@@ -4291,6 +4492,8 @@ const stateOf: Kernel['stateOf'] = (config, given) => {
       const { hold: id } = input
       return cfg.holds.find((hold) => hold.id === id && hold.phase.kind !== 'empty')?.ref
     }
+    case 'abandoned':
+      return owed(config, input.id)?.ref
     default:
       return undefined
   }
@@ -4308,6 +4511,20 @@ export const reference: Kernel = {
   },
   run: (config, ref) => open(config).running[ref]?.run,
   stateOf,
+  owed,
+  awaited: (config, request) => {
+    const cfg = open(config)
+    const { stopping, work, holds } = cfg
+    const waiting =
+      typeof request === 'number'
+        ? stopping.filter((one) => one.request?.request === request)
+        : [wouldCover(cfg, request)]
+    // One that failed to be acquired is kept for what its state asks next, and is owed nothing
+    return [...work, ...holds.filter(({ phase }) => phase.kind !== 'empty')]
+      .filter((debt) => waiting.some((one) => covers(one, debt)))
+      .map(({ id }) => id)
+      .sort((a, b) => a - b)
+  },
   binding: (borrows, name) => {
     const bound = (borrows as unknown as readonly Bound[]).find((one) => one.name === name)
     return bound && Object.freeze({ slot: bound.slot, revision: bound.revision })

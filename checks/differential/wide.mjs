@@ -23,7 +23,10 @@ const spread = () => {
 const limit = spread()
 const many = Math.ceil(limit * 1.15)
 
-let config = kernel.create({ limits: { keep: many, budget: many * 2 } })
+/** How many asks deep a chain is, each made by the work of the one before: more than calls fit on the stack here. */
+const links = 1_000
+
+let config = kernel.create({ limits: { keep: many, budget: many * 2, asks: links } })
 let at = 0
 const step = (input) => {
   const stepped = kernel.step(config, { ...input, at: ++at })
@@ -53,7 +56,25 @@ const deep = (end) => {
   return depths.length
 }
 
+/** Asks that far, each by the work of the one before, and ends the first by `end`. It gives how many were told to end. */
+const chain = (end) => {
+  step({ kind: 'start', ref: 's', state: define({ answers: { SLOW: { work } } }) })
+  const works = []
+  for (let n = 0; n < links; n++) {
+    const by = n === 0 ? {} : { by: works[n - 1] }
+    const asked = step({ kind: 'ask', to: 's', name: 'SLOW', from: `q${n}`, args: {}, ...by })
+    works.push(asked.find((output) => output.kind === 'launch').work)
+  }
+  return step(end(works[0])).filter((output) => output.kind === 'abort').length
+}
+
 const programs = {
+  /** Work that lands gives up what it asked, and so what was asked for that in turn, to the end. */
+  landed: () => 1 + chain((work) => ({ kind: 'landed', work })),
+  /** So does an asker that leaves. */
+  gone: () => chain(() => ({ kind: 'asker-gone', from: 'q0' })),
+  /** So does a stop of what answers them. */
+  stopped: () => chain(() => ({ kind: 'stop', ref: 's' })),
   /** A stop takes down the state it names and all that was started under it. */
   stop: () => deep({ kind: 'stop', ref: 's' }),
   /** So does a drain of its owner. */
@@ -110,4 +131,4 @@ const got = (() => {
     return String(error)
   }
 })()
-console.log(JSON.stringify({ limit, many, levels, got }))
+console.log(JSON.stringify({ limit, many, levels, links, got }))

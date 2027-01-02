@@ -749,6 +749,33 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
   })
 
   // holds: held.borrow-lifetime
+  test(`${name}: work that one step cancels as it replaces what the work waits for is refused as dropped`, async (t) => {
+    const { h } = make(kernel, t)
+    const one = worker()
+    const never = () => new Promise(() => {})
+    h.start(
+      's',
+      define({
+        data: { n: 0 },
+        holds: { pool: { from: ['n'], args: ({ n }) => n, acquire: never, release: () => {} } },
+        calls: { one: { kind: 'single', work: one.work } },
+        on: {
+          CALL: (_event, { call }) => call('one'),
+          END: (_event, { cancel }) => (cancel('one'), { data: { n: 1 } }),
+        },
+      }),
+    )
+    h.send('s', { type: 'CALL' })
+    await turn()
+    const waits = track(one.jobs[0].scope.use('pool', () => 1))
+    await turn()
+    assert.equal(waits.now, 'waits')
+    h.send('s', { type: 'END' })
+    await turn()
+    assert.equal(waits.now, 'WORK_DROPPED', 'and not because its hold was replaced, which it had no say in any more')
+  })
+
+  // holds: held.borrow-lifetime
   test(`${name}: a log hook of the step that takes it back finds nothing to borrow, and is told of the work first`, async (t) => {
     for (const leaves of [true, false]) {
       let hook

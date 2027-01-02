@@ -5,6 +5,8 @@ import { equal, ok } from './expect.ts'
 
 const work = (): void => {}
 const OK = { ok: true } as const
+/** Each stop that has finished, as its token and how much it gave up. */
+const finishes = (outputs: readonly Output[]) => of(outputs, 'stopped').map((one) => [one.request, one.gaveUp.length])
 const running = (b: Bench): string[] => Object.keys(b.kernel.snapshot(b.config)).sort()
 const handledOf = (outputs: readonly Output[]): string[] =>
   (logOf(outputs)?.handled ?? []).map((handled) => `${handled.kind} ${handled.ref} ${handled.name} ${handled.outcome}`)
@@ -201,16 +203,28 @@ export const drain: readonly Case[] = [
         const said = (outputs: readonly Output[]) => of(outputs, 'stopped')
         const run = only(b.start(ref ?? 's', define({ run: { work } })), 'launch').work
         equal(said(stop(7)), [], 'the first waits for the work it dropped')
-        equal(said(stop(8)), [{ kind: 'stopped', ref, gaveUp: [], request: 8 }], 'the second has nothing to stop')
-        equal(said(stop()), [{ kind: 'stopped', ref, gaveUp: [] }], 'one that gives no token is said with none')
-        equal(said(b.settle(run)), [{ kind: 'stopped', ref, gaveUp: [], request: 7 }], 'and the first ends as itself')
+        equal([said(stop(8)), said(stop())], [[], []], 'and so do two that have nothing of their own to stop')
+        equal(
+          said(b.settle(run)),
+          [
+            { kind: 'stopped', ref, gaveUp: [], request: 7 },
+            { kind: 'stopped', ref, gaveUp: [], request: 8 },
+            { kind: 'stopped', ref, gaveUp: [] },
+          ],
+          'each ends as itself, in the order asked for, one that gave no token with none',
+        )
+        const { config } = b
+        equal(said(stop(9)), [{ kind: 'stopped', ref, gaveUp: [], request: 9 }], 'one with nothing owed ends at once')
+        ok(b.config === config, 'and nothing is remembered of it')
       }
-      const bad = bench(kernel).step({ kind: 'stop', request: 'x' } as never as Body)
-      equal(
-        [of(bad, 'defect').length, of(bad, 'stopped')],
-        [1, []],
-        'a token is a number, and anything else is no stop',
-      )
+      for (const request of ['x', Number.NaN]) {
+        const bad = bench(kernel).step({ kind: 'stop', request } as never as Body)
+        equal(
+          [of(bad, 'defect').length, of(bad, 'stopped')],
+          [1, []],
+          'a token is a number that is equal to itself, and anything else is no stop',
+        )
+      }
       // A stop of what another state started stops nothing, and is said to have ended with its own token too
       const b = bench(kernel)
       b.start('s', define({ starts: { kid: { state: { data: {} } } } }))
@@ -219,6 +233,108 @@ export const drain: readonly Case[] = [
         [{ kind: 'stopped', ref: 's/kid', gaveUp: [], request: 9 }],
         'so is one that was refused',
       )
+    },
+  },
+
+  // holds: host.stop-settles-its-own
+  {
+    name: 'a stop waits for what an earlier stop, drain or move left behind, and settles alone only where nothing is',
+    run: (kernel) => {
+      const asked = define({ run: { work }, answers: { SAVE: { work } } })
+      type Named = { readonly ref?: string }
+      for (const first of [{}, { ref: 's' }] as Named[]) {
+        for (const second of [{}, { ref: 's' }] as Named[]) {
+          const b = bench(kernel)
+          const stop = (of: Named, request: number) => finishes(b.step({ kind: 'stop', ...of, request }))
+          const run = only(b.start('s', asked), 'launch').work
+          const save = only(b.ask('s', 'SAVE', 'me'), 'launch').work
+          equal([stop(first, 1), stop(second, 2)], [[], []], 'both wait')
+          equal(finishes(b.settle(run)), [], 'for all of it')
+          equal(
+            finishes(b.settle(save)),
+            [
+              [1, 1],
+              [2, 0],
+            ],
+            'and what the first gave up is in its list alone',
+          )
+        }
+      }
+
+      // One started since at the address is another run, with its own to wait for
+      const b = bench(kernel)
+      const stop = (of: Named, request: number) => finishes(b.step({ kind: 'stop', ...of, request }))
+      const old = only(b.start('s', asked), 'launch').work
+      equal(stop({ ref: 's' }, 1), [], 'the first run is stopped')
+      const next = only(b.start('s', asked), 'launch').work
+      equal(stop({ ref: 's' }, 2), [], 'and the second')
+      equal([stop({ ref: 's' }, 3), stop({}, 4), stop({ ref: 't' }, 5)], [[], [], [[5, 0]]], 'nothing runs there now')
+      const later = only(b.start('s', asked), 'launch').work
+      equal(finishes(b.settle(next)), [[2, 0]], 'the stop of the second run does not wait for the first')
+      equal(
+        finishes(b.settle(old)),
+        [
+          [1, 0],
+          [3, 0],
+          [4, 0],
+        ],
+        'the two after wait for both, and for nothing started since',
+      )
+      equal([stop({ ref: 's' }, 6), finishes(b.settle(later))], [[], [[6, 0]]], 'which has a stop of its own')
+
+      // A drain of its owner and a stop wait for the same, whichever comes first
+      for (const drainFirst of [false, true]) {
+        const c = bench(kernel)
+        const work1 = only(startFor(c, 'pack', 's', asked), 'launch').work
+        const asks: Body[] = [
+          { kind: 'stop', ref: 's', request: 1 },
+          { kind: 'drain', owner: 'pack', request: 2 },
+          { kind: 'stop', request: 3 },
+        ]
+        if (drainFirst) asks.reverse()
+        equal(
+          asks.map((ask) => finishes(c.step(ask))),
+          [[], [], []],
+          'each waits for the work',
+        )
+        equal(
+          c.settle(work1).map((output) => ('request' in output ? output.request : output.kind)),
+          asks.map((ask) => ('request' in ask ? ask.request : undefined)),
+          'and they end in the order asked for',
+        )
+      }
+
+      // What a starter let go is owed too: by a stop of everything, and by one of where it ran
+      const c = bench(kernel)
+      const state = define({
+        data: { keys: ['x'] },
+        starts: { kid: { from: ['keys'], each: (data) => data['keys'] as string[], state: { run: { work } } } },
+        on: { DROP: () => ({ data: { keys: [] } }) },
+      })
+      const kid = only(c.start('p', state), 'launch').work
+      c.event('p', 'DROP')
+      equal(
+        [{ ref: 'p/kid/x' }, { ref: 'p' }, {}].map((named, at) =>
+          finishes(c.step({ kind: 'stop', ...named, request: at })),
+        ),
+        [[], [], []],
+        'the one that was let go, its starter, and everything',
+      )
+      equal(
+        c.settle(kid).map((output) => ('request' in output ? output.request : output.kind)),
+        ['ended', 0, 1, 2],
+        'all wait for its work',
+      )
+
+      // What has settled is forgotten, however often it goes on
+      const d = bench(kernel)
+      const round = (ref: string, request: number) => {
+        const left = only(d.start(ref, asked), 'launch').work
+        d.step({ kind: 'stop', ref, request })
+        d.settle(left)
+        return kernel.size(d.config)
+      }
+      equal(round('s', 1), round('t', 2), 'a run that was stopped and is owed nothing leaves nothing behind')
     },
   },
 
@@ -284,12 +400,14 @@ export const drain: readonly Case[] = [
         ],
         'and each ends as itself, one that gave no token with none',
       )
-      const bad = b.step({ kind: 'drain', owner: 'o', request: 'x' } as never as Body)
-      equal(
-        [of(bad, 'defect').length, of(bad, 'drained')],
-        [1, []],
-        'a token is a number, and anything else is no drain',
-      )
+      for (const request of ['x', Number.NaN]) {
+        const bad = b.step({ kind: 'drain', owner: 'o', request } as never as Body)
+        equal(
+          [of(bad, 'defect').length, of(bad, 'drained')],
+          [1, []],
+          'a token is a number that is equal to itself, and anything else is no drain',
+        )
+      }
     },
   },
 
@@ -511,6 +629,23 @@ export const drain: readonly Case[] = [
         startFor(b, undefined, `of-none-${owner}`, busy)
       }
       equal(of(startFor(b, 'pack', 'a', busy), 'defect'), [], 'and its owner starts again after it')
+    },
+  },
+
+  // holds: drain.waits-for-everything
+  {
+    name: 'a drain of an owner stops a state of it that runs still, though all that was owed under that has ended',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const held = { holds: { h: { acquire: work, release: work } }, on: { OUT: () => ({ at: 'out' }) } }
+      const state = define({ initial: 'in', states: { in: held, out: {} } })
+      const hold = only(startFor(b, 'pack', 's', state), 'acquire').hold
+      b.step({ kind: 'acquired', hold, outcome: OK })
+      equal(of(b.event('s', 'OUT'), 'release').length, 1, 'it gives back what it held, and runs on')
+      b.step({ kind: 'released', hold, outcome: OK })
+      const drained = b.step({ kind: 'drain', owner: 'pack', request: 1 })
+      equal(of(drained, 'drained').length, 1, 'nothing is owed, so the drain is over at once')
+      equal(b.read('s'), undefined, 'and has stopped it')
     },
   },
 

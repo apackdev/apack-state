@@ -30,3 +30,15 @@ export function revocableReport(forward: HoldScope['report'] | undefined) {
   }
   return { report, revoke }
 }
+
+/**
+ * Has an error keep nothing but its text. An engine keeps every function an error was made under until the stack is
+ * first read, and whoever is handed one can keep it for ever.
+ */
+export const detachError = (error: unknown): void => {
+  try {
+    void (error as { readonly stack?: unknown } | null | undefined)?.stack
+  } catch {
+    // What formats a stack is the program's to replace, and it can throw
+  }
+}

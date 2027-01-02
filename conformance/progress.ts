@@ -1,8 +1,8 @@
 // What work says while it runs: progress, handed over in order while the work flies, and asks of its own, which
 // end with it and are bounded in how deep they nest.
-import { define, type Outcome, type Output } from '../contract/index.ts'
+import { answered, define, prepared, type Outcome, type Output } from '../contract/index.ts'
 import { answersTo, bench, logOf, of, only, type Bench, type Case } from './bench.ts'
-import { equal } from './expect.ts'
+import { equal, ok } from './expect.ts'
 
 const kindOf = (outcome: Outcome | undefined): string =>
   outcome === undefined ? 'none' : outcome.ok ? 'ok' : outcome.failure.kind
@@ -328,6 +328,98 @@ export const progress: readonly Case[] = [
         ['abandoned'],
         'and what that work asked ends when the work does',
       )
+    },
+  },
+
+  // holds: work.ask-ends-with-it
+  {
+    name: 'an ask in the queue of a step as the work that asked ends, or whose own answer ends that work, is given up',
+    run: (kernel) => {
+      let saved = 0
+      for (const forwards of [false, true]) {
+        // SAVE is answered whatever state it is in, and its work has a done where the asker names it so
+        const answer = { prepare: () => (saved++, undefined), work: () => {} }
+        const state = define({
+          initial: 'on',
+          answers: {
+            SAVE: answer,
+            STORE: { ...answer, done: () => 'stored' },
+            // Each leaves the state whose work asked it, as it is answered
+            QUIT: { prepare: () => prepared(1, { at: 'off' }), work: () => {} },
+            CLOSE: { prepare: () => prepared(1, { at: 'off' }), work: () => {}, done: () => 'closed' },
+            NOW: () => answered('now', { at: 'off' }),
+            PASS: (_args, { forward }) => answered(forward('slow'), { at: 'off' }),
+          },
+          states: {
+            on: {
+              initial: 'busy',
+              run: { work: () => {} },
+              on: { LEAVE: () => ({ at: 'off' }), FREE: () => ({ at: 'on.free' }), BUSY: () => ({ at: 'on.busy' }) },
+              states: { busy: { postpones: ['LEAVE', 'SAVE', 'STORE'] }, free: {} },
+            },
+            off: { on: { BACK: () => ({ at: 'on' }) } },
+          },
+        })
+        const b = bench(kernel)
+        b.start('slow', slow)
+        // What the work asks is asked for it by the work of an answer nobody has a use for, once it is gone
+        b.start('asks', define({ answers: { GO: { work: () => {} } } }))
+        b.start('s', state)
+        const runOf = (outputs: readonly Output[]) => of(outputs, 'launch').find((one) => one.asked === undefined)?.work
+        let run = runOf(b.all) as number
+        const by = () => (forwards ? only(askBy(b, run, 'asks', 'GO', `go ${run}`), 'launch').work : run)
+        const again = () => (run = runOf(b.event('s', 'BACK')) as number)
+
+        for (const name of ['SAVE', 'STORE']) {
+          saved = 0
+          const asker = by()
+          b.event('s', 'LEAVE')
+          askBy(b, asker, 's', name, `${name} ${run}`)
+          const freed = b.event('s', 'FREE')
+          equal(b.read('s')?.at, 'off', `${name}: what was kept before it left the state whose work asked`)
+          equal(answersTo(freed, `${name} ${run}`).map(kindOf), ['abandoned'], `${name}: so it is given up`)
+          equal([of(freed, 'launch'), saved], [[], 0], `${name}: and nothing of it is begun`)
+          again()
+        }
+        // Kept again by the state it comes to, it would be handled in a later step
+        const waits = by()
+        askBy(b, waits, 's', 'SAVE', 'waits')
+        b.step({ kind: 'landed', work: waits })
+        equal(answersTo(b.all, 'waits').map(kindOf), ['abandoned'], 'one that is kept as its asker lands is given up')
+
+        b.event('s', 'LEAVE')
+        b.event('s', 'FREE')
+        for (const name of ['QUIT', 'CLOSE', 'PASS']) {
+          again()
+          const asker = by()
+          const from = `${name} ${run}`
+          const outputs = askBy(b, asker, 's', name, from)
+          equal(b.read('s')?.at, 'off', `${name}: its own answer left the state whose work asked`)
+          equal(answersTo(outputs, from).map(kindOf), ['abandoned'], `${name}: it is given up as any the work made`)
+          const launched = of(outputs, 'launch').map(({ work }) => work)
+          equal(
+            launched.length,
+            name === 'CLOSE' ? 1 : 0,
+            `${name}: nothing is launched for it but what a done waits for`,
+          )
+          for (const work of launched) {
+            equal(
+              of(outputs, 'abort').some(({ id }) => id === work),
+              true,
+              `${name}: which is told to end at once`,
+            )
+            equal(kernel.owed(b.config, work)?.ending, false, `${name}: and is wanted still`)
+            equal(of(b.settle(work), 'answer'), [], `${name}: though it answers nobody`)
+          }
+        }
+        // An answer given at once is given, though it ends the work that asked for it
+        again()
+        const now = askBy(b, by(), 's', 'NOW', 'now')
+        equal([b.read('s')?.at, answersTo(now, 'now').map(kindOf)], ['off', ['ok']], 'one answered at once is answered')
+        equal(of(b.all, 'defect'), [], 'nothing of this is a defect')
+        for (const { work } of of(b.all, 'launch')) b.settle(work)
+        ok(kernel.idle(b.config), 'and nothing of it is owed in the end')
+      }
     },
   },
 

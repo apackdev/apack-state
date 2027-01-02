@@ -3,6 +3,7 @@ import { execute, History } from '../contract/ownership.ts'
 import {
   answered,
   define,
+  prepared,
   type AnyEvent,
   type Config,
   type Input,
@@ -98,6 +99,171 @@ export const step: readonly Case[] = [
       equal(logOf(outputs)?.handled[0]?.outcome, 'ok', 'the handler ran')
       equal(of(outputs, 'send').length, many, 'everything it told leaves')
       equal(of(outputs, 'launch').length + of(outputs, 'abort').length, 0, 'and what it took back does not')
+    },
+  },
+
+  // holds: step.withdraws-what-it-ends
+  {
+    name: 'a read or a view that is asked anew, no longer or not at all by the step that began it is not begun',
+    run: (kernel) => {
+      // What a state starts is told of as it starts, and what it reports then is handled in the same step
+      const kid = define({ setup: ({ report }) => report({ type: 'BUMP' }) })
+      for (const [what, next, wants] of [
+        ['asked anew', { data: { n: 1 } }, [1]],
+        ['asked no longer', { data: { n: undefined } }, []],
+        ['its state left', { at: 'off' }, []],
+      ] as const) {
+        const given: unknown[] = []
+        const b = bench(kernel)
+        const args = { from: ['n'], args: ({ n }: { n?: number | undefined }) => n } as const
+        const out = b.start(
+          's',
+          define({
+            data: { n: 0 as number | undefined },
+            initial: 'on',
+            states: {
+              on: {
+                loads: {
+                  read: { ...args, work: () => {}, done: (outcome) => void given.push(outcome.ok && outcome.value) },
+                },
+                follows: { rows: { ...args, feature: 'far', view: 'rows', updated: () => {} } },
+                starts: { kid: { state: kid } },
+                on: { BUMP: () => next },
+              },
+              off: {},
+            },
+          }),
+        )
+        const launched = of(out, 'launch')
+        equal(
+          [launched.map(({ input }) => input), of(out, 'abort')],
+          [wants, []],
+          `${what}: only what it reads in the end is begun, and nothing is told to end`,
+        )
+        equal(
+          [of(out, 'follow').map((one) => one.args), of(out, 'unfollow')],
+          [wants, []],
+          `${what}: only what it follows in the end is followed, and nothing is let go`,
+        )
+        for (const { work, input } of launched) b.settle(work, { ok: true, value: input })
+        equal(given, wants, `${what}: and only that is ever given`)
+        ok(kernel.idle(b.config), `${what}: so nothing else is owed`)
+      }
+    },
+  },
+
+  // holds: step.withdraws-what-it-ends
+  // holds: work.ask-ends-with-it
+  {
+    name: 'an answer goes with the work that asked where one step leaves the state of both, or stops it, as it launches',
+    run: (kernel) => {
+      for (const how of ['left', 'stopped']) {
+        const b = bench(kernel)
+        const answers = {
+          SAVE: {
+            prepare: (_args: unknown, { raise, report }: StepScope) =>
+              how === 'left' ? raise({ type: 'LEAVE' }) : report({ type: 'DROP' }),
+            work: () => {},
+          },
+        }
+        const both = { run: { work: () => {} }, answers }
+        const kid = define({
+          initial: 'on',
+          states: { on: { ...both, on: { LEAVE: () => ({ at: 'off' }) } }, off: {} },
+        })
+        const out = b.start(
+          's',
+          define({
+            data: { has: true },
+            starts: { kid: { from: ['has'], args: ({ has }) => (has ? {} : undefined), state: kid } },
+            on: { DROP: () => ({ data: { has: false } }) },
+          }),
+        )
+        const run = only(out, 'launch').work
+        const asked = b.step({ kind: 'ask', to: 's/kid', name: 'SAVE', args: undefined, from: 'asker', by: run })
+        equal(b.read('s/kid')?.at, how === 'left' ? 'off' : undefined, `${how}: by what its own prepare asks for`)
+        equal(
+          [of(asked, 'launch'), of(asked, 'abort').map(({ id }) => id), of(asked, 'defect')],
+          [[], [run], []],
+          `${how}: what it launched is never begun, and only the work that asked is told to end`,
+        )
+        equal(
+          answersTo(asked, 'asker').map((outcome) => !outcome.ok && outcome.failure.kind),
+          ['abandoned'],
+          `${how}: its ask ends once`,
+        )
+        equal(
+          of(b.settle(run), 'ended').map(({ gaveUp }) => gaveUp),
+          how === 'left' ? [] : [[]],
+          `${how}: nor does a stop list an answer that this step had taken back already`,
+        )
+        ok(kernel.idle(b.config), `${how}: and nothing is owed but that`)
+      }
+    },
+  },
+
+  // holds: step.withdraws-what-it-ends
+  {
+    name: 'a stop lists an answer or a write that its own step launched, and not one that nobody waited for by then',
+    run: (kernel) => {
+      const work = (): void => {}
+      const drops = (_args: unknown, { report }: StepScope): void => report({ type: 'DROP' })
+      const kid = define({
+        answers: { SAVE: { prepare: drops, work }, STORE: { prepare: drops, work, done: () => 1 } },
+        run: { work },
+        on: { GO: (_event, { report }) => (report({ type: 'DROP' }), { at: 'writes' }) },
+        initial: 'on',
+        states: { on: {}, writes: { write: { work, done: work } } },
+      })
+      const parent = define({
+        data: { has: true },
+        starts: { kid: { from: ['has'], args: ({ has }) => (has ? {} : undefined), state: kid } },
+        on: { DROP: () => ({ data: { has: false } }) },
+      })
+      for (const [what, name, theirs, listed] of [
+        ['whoever asked is there still', 'SAVE', false, ["s/kid's answer SAVE"]],
+        ['whoever asked has gone', 'SAVE', true, []],
+        ['whoever asked has gone, and its done waits', 'STORE', true, ["s/kid's answer STORE"]],
+        ['a write has nobody else to say so', undefined, false, ["s/kid:writes's write"]],
+      ] as const) {
+        const b = bench(kernel)
+        const run = only(b.start('s', parent), 'launch').work
+        const out =
+          name === undefined
+            ? b.event('s/kid', 'GO')
+            : b.step({ kind: 'ask', to: 's/kid', name, args: undefined, from: 'asker', ...(theirs && { by: run }) })
+        equal([b.read('s/kid'), of(out, 'launch')], [undefined, []], `${what}: it is stopped, and nothing was begun`)
+        equal(
+          of(b.settle(run), 'ended').map(({ gaveUp }) => gaveUp),
+          [listed],
+          what,
+        )
+      }
+    },
+  },
+
+  // holds: step.withdraws-what-it-ends
+  {
+    name: 'work a step takes back leaves nothing in the state that would have run it, however often that happens',
+    run: (kernel) => {
+      const b = bench(kernel)
+      const started = b.start(
+        's',
+        define({
+          initial: 'on',
+          // The state itself answers, and is not left as the one under it that asked is
+          answers: { SAVE: { prepare: () => prepared(1, { at: 'off' }), work: () => {} } },
+          states: { on: { run: { work: () => {} } }, off: { on: { BACK: () => ({ at: 'on' }) } } },
+        }),
+      )
+      const sizes = [1, 2, 3].map((time) => {
+        const run = only(time === 1 ? started : b.event('s', 'BACK'), 'launch').work
+        const asked = b.step({ kind: 'ask', to: 's', name: 'SAVE', args: undefined, from: `asker ${time}`, by: run })
+        equal([b.read('s')?.at, of(asked, 'launch')], ['off', []], 'its work is taken back')
+        b.settle(run)
+        return kernel.size(b.config)
+      })
+      equal(sizes, [sizes[0], sizes[0], sizes[0]], 'so what is kept is the same each time')
     },
   },
 

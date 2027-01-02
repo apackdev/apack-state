@@ -1456,3 +1456,83 @@ test('explore tracks individual operations on one hold and detects pending updat
   strictEqual(repeated.error?.message, result.failure.error.message)
   await everyOrder(scenario(false))
 })
+
+// holds: package.explore-one-system
+test('time runs out for what was told to end only where a scenario says so, and then at every moment it can', async () => {
+  const lists = new Map()
+  const scenario = ({ system, schedule }) => {
+    let gaveUp
+    let released = 0
+    const s = system.start(
+      's',
+      state()({
+        holds: { h: { acquire: () => 1, release: () => (released++, schedule.work('it is released', undefined)) } },
+      }),
+    )
+    schedule.does('user', ['stops', () => void system.stop(s, { withinMs: 5 }).then((lines) => (gaveUp = lines))])
+    return () => {
+      // It may be told to stop before it was acquired
+      ok(released === 1 || (released === 0 && gaveUp.length === 0))
+      lists.set(gaveUp?.length, (lists.get(gaveUp?.length) ?? 0) + 1)
+    }
+  }
+  const expects = (defect) => defect.message.includes('gave up on releasing hold h')
+  const without = await everyOrder(scenario)
+  ok(without.complete)
+  deepStrictEqual([[...lists.keys()], without.times], [[0], [0]], 'nothing is given up on, and no time passes')
+  lists.clear()
+  const within = await everyOrder(scenario, { teardown: {}, expects })
+  ok(within.complete && within.orderings > without.orderings)
+  deepStrictEqual(
+    [[...lists.keys()].sort(), within.times],
+    [
+      [0, 1],
+      [0, 5],
+    ],
+  )
+  ok((await explore(scenario, { teardown: {} })).failure, 'and one that is given up on fails what does not expect it')
+  const none = await explore(scenario, { teardown: null })
+  strictEqual(
+    none.failure?.error.message,
+    'teardown is null, and must be an object',
+    'nor is one that is no limit taken',
+  )
+})
+
+// holds: package.explore-one-system
+test('where no scenario says that time runs out, none that passes takes an order away or does anything unasked', async () => {
+  const orders = async (ms, limit, end = (system, s, given) => system.stop(s, given)) => {
+    const seen = new Set()
+    const { complete, orderings } = await everyOrder(({ system, schedule }) => {
+      const log = []
+      const s = system.startFor(
+        'me',
+        's',
+        state()({
+          holds: { h: { acquire: () => 1, release: () => void log.push('release') } },
+          run: { work: () => void log.push('work') },
+        }),
+      )
+      schedule.does(
+        'user',
+        ['stops', () => void end(system, s, limit).then(() => log.push('stopped'))],
+        ['acts', () => log.push('act')],
+      )
+      // Something of the scenario's own, which has nothing to do with the stop
+      schedule.clock.after(ms, () => {})
+      return () => void seen.add(log.join())
+    })
+    return { complete, orderings, seen: [...seen].sort() }
+  }
+  const brief = await orders(1)
+  ok(brief.complete && brief.seen.some((order) => order.indexOf('act') < order.indexOf('release')))
+  deepStrictEqual(await orders(10_000), brief)
+  // Nor does a limit of one stop or drain, which has nothing to run out on
+  deepStrictEqual(await orders(1_000, { withinMs: 100 }), brief)
+  deepStrictEqual(await orders(1_000, { withinMs: 100 }, (system, _s, given) => system.drain('me', given)), brief)
+  // One that is no limit is an error all the same
+  await rejects(
+    everyOrder(({ system }) => void system.stop(undefined, { withinMs: -1 })),
+    /withinMs is -1/,
+  )
+})

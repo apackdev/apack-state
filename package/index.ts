@@ -92,8 +92,10 @@ export {
   type Sending,
   type Shown,
   type StepEnded,
+  type StopOptions,
   type Store,
   type System,
+  type TeardownOptions,
   type Tie,
   type ViewHost,
 } from '../runtime/index.ts'

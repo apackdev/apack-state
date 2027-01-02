@@ -89,8 +89,8 @@ after 1. 12, 13, 15, 16 and 17 land before apack moves.
 
 Pull request 284 integrated the later fixes. PR 291 implemented [row 18](row-18/decisions.md) after
 the [audit](row-18/audit.md). PRs 293 and 294 simplified the API and shared declaration processing.
-The next four PRs are [rows 19–22](#19-resource-lifetimes), in order. [Row 20](row-20-lifecycle.md) and
-[row 21](row-21-borrowing.md) each have a record of what they were checked by.
+The next four PRs are [rows 19–22](#19-resource-lifetimes), in order. [Row 20](row-20-lifecycle.md),
+[row 21](row-21-borrowing.md) and [row 22](row-22-teardown.md) each have a record of what they were checked by.
 
 **Not in this plan**, each needing a plan of its own once 1 to 8 are merged: the workspace, the manual, the rest of
 section 8, the paper, and apack's move. Four items precede the move.

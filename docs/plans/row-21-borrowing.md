@@ -2,8 +2,8 @@
 
 [Row 21](held-at-the-edge-execution.md#21-borrow-a-resource-in-work) lets work use what a state holds. [The
 design](../held-finished.md#borrowing) says what a borrow is, and [what is built](../design.md) how it is kept.
-Teardown budgets and `borrowGraceMs` are the next row's. Until then a borrow that never ends holds up the release of
-what it has.
+Teardown budgets and `borrowGraceMs` are [the next row's](row-22-teardown.md): a borrow that never ends holds up the
+release of what it has, and is waited for up to a deadline.
 
 ## Who decides what
 

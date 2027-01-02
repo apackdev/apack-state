@@ -546,6 +546,37 @@ export const asks: readonly Case[] = [
   },
 
   // holds: answer.done-while-active
+  // holds: answer.forward
+  {
+    name: 'a done that forwards once its asker has left asks nobody, and the change beside it is made',
+    run: (kernel) => {
+      const state = define({
+        data: { saved: 0 },
+        answers: {
+          SAVE: { work: () => {}, done: (_outcome, { forward }) => answered(forward('other'), { data: { saved: 1 } }) },
+          LOST: { work: () => {}, done: (_outcome, { forward }) => forward(5 as never) },
+        },
+      })
+      const b = bench(kernel)
+      b.start('other', define({ answers: { SAVE: { work: () => {} } } }))
+      b.start('s', state)
+      const work = only(b.ask('s', 'SAVE', 'leaves'), 'launch').work
+      b.step({ kind: 'asker-gone', from: 'leaves' })
+      const out = b.settle(work)
+      equal([of(out, 'launch'), of(out, 'answer')], [[], []], 'whoever would have been answered has gone')
+      equal(
+        of(out, 'trace').filter((trace) => trace.about === 'gone').length,
+        1,
+        'which is said, as it is of an answer that is a value',
+      )
+      equal([b.read('s')?.data, kernel.owed(b.config, work)], [{ saved: 1 }, undefined], 'its change is made')
+      const lost = only(b.ask('s', 'LOST', 'leaves too'), 'launch').work
+      b.step({ kind: 'asker-gone', from: 'leaves too' })
+      equal(of(b.settle(lost), 'defect').length, 1, 'what it forwards to is looked at all the same')
+    },
+  },
+
+  // holds: answer.done-while-active
   {
     name: 'an answer’s done is the one its own state declares, whatever a state above answers by that name',
     run: (kernel) => {

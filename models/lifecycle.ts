@@ -20,6 +20,8 @@ interface Operation {
   fault: boolean
   result?: Result
   terminal?: Outcome
+  /** Its time ran out, so what it does from now on changes nothing that is shown. */
+  late?: true
 }
 interface Decision {
   target: Target
@@ -48,10 +50,23 @@ export type Slot = {
   selected: Target
   visible: Decision
   host: Host
+  /** The call that was given up on, with whether its handle can still have to go back. */
+  lost?: Operation
 }
 export interface Observation {
   slot: number
-  event: 'issue' | 'invoke' | 'abort' | 'settle' | 'account' | 'fault' | 'grant' | 'ready' | 'abandon'
+  event:
+    | 'issue'
+    | 'invoke'
+    | 'abort'
+    | 'settle'
+    | 'account'
+    | 'fault'
+    | 'grant'
+    | 'ready'
+    | 'abandon'
+    | 'expire'
+    | 'return'
   generation: number
   revision: number
   kind?: Kind
@@ -254,6 +269,33 @@ export function lifecycle(record: (o: Observation) => void = () => {}) {
     return true
   }
 
+  // The time of what was told to end has come. Nothing takes its place, and what it held goes back once it can.
+  function expire(s: Slot): boolean {
+    const op = s.host.operation
+    if (!op?.started || op.terminal || (op.job.kind !== 'release' && !op.cancelled)) return false
+    const v = s.visible
+    observe(s, 'expire', op.job)
+    op.late = true
+    s.lost = op
+    delete s.host.operation
+    delete v.applied
+    v.generation = 0
+    v.retiring = false
+    v.blocked = true
+    reconcile(s)
+    return true
+  }
+
+  function returned(s: Slot, op: Operation, result: Result) {
+    const { kind, generation } = op.job
+    check(s.lost === op, 'one call was given up on twice')
+    delete s.lost
+    if (kind === 'release' || (kind === 'acquire' && result !== 'success')) return
+    check(kind === 'acquire' || s.host.handle?.generation === generation, 'the late handle is another')
+    delete s.host.handle
+    observe(s, 'return', op.job)
+  }
+
   function mutate(s: Slot, id: number) {
     const op = s.host.operation
     if (op?.job.id === id && op.job.kind === 'update' && op.started && !op.result) {
@@ -263,9 +305,10 @@ export function lifecycle(record: (o: Observation) => void = () => {}) {
 
   function settle(s: Slot, id: number, result: Result = 'success') {
     const h = s.host
-    const op = h.operation
+    const op = h.operation?.job.id === id ? h.operation : s.lost
     if (!op || op.job.id !== id || !op.started || op.result) return
     op.result = result
+    if (op.late) return returned(s, op, result)
     const { kind, generation, target } = op.job
     if (kind === 'release') delete h.handle
     else if (result === 'success') {
@@ -383,6 +426,7 @@ export function lifecycle(record: (o: Observation) => void = () => {}) {
     invoke,
     mutate,
     settle,
+    expire,
     acknowledge,
     issue,
     capture,

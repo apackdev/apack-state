@@ -22,6 +22,12 @@ const state = (updates: boolean) =>
     on: { A: () => ({ data: { value: 'A' } }), B: () => ({ data: { value: 'B' } }) },
   })
 
+/** Which end of a call fails, and which never comes in time. */
+const ENDS: readonly (readonly [fault: number, expires: number])[] = [
+  ...[-1, 0, 1, 2, 3].map((fault) => [fault, -1] as const),
+  ...[0, 1, 2, 3, 4, 5].flatMap((expires) => [-1, 0, 1].map((fault) => [fault, expires] as const)),
+]
+
 // Independently vary the number of selections before each acknowledgement. Failure at any
 // one adapter boundary must neither confer readiness nor allow an unconfirmed replacement.
 export const changing: Model['run'] = async (kernel) => {
@@ -29,8 +35,9 @@ export const changing: Model['run'] = async (kernel) => {
   for (const updates of [true, false]) {
     const def = state(updates)
     for (let schedule = 0; schedule < 81; schedule++)
-      for (let fault = -1; fault < 4; fault++) {
-        const model = lifecycle()
+      for (const [fault, expires] of ENDS) {
+        const given: string[] = []
+        const model = lifecycle(({ event }) => void (event === 'return' && given.push(event)))
         const slot = model.enter(updates)
         const b = bench(kernel)
         let call: Call | undefined,
@@ -38,7 +45,8 @@ export const changing: Model['run'] = async (kernel) => {
           turn = 0
         let moves = schedule
         let target: 'A' | 'B' = 'A'
-        const where = () => `updates=${updates}, schedule=${schedule}, failure=${fault}, turn=${turn}`
+        const where = () =>
+          `updates=${updates}, schedule=${schedule}, failure=${fault}, expires=${expires}, turn=${turn}`
         const publish = (outputs: readonly Output[]) => {
           while (model.pending()) model.publish()
           for (const output of outputs) {
@@ -60,6 +68,31 @@ export const changing: Model['run'] = async (kernel) => {
         }
         const finish = (op: Call) => {
           const id = slot.host.operation!.job.id
+          if (turn === expires) {
+            const over = model.expire(slot)
+            const outputs = b.step({
+              kind: 'abandoned',
+              id: op.hold,
+              why: 'its time ran out',
+              ...(op.kind === 'update' ? { operation: op.operation } : {}),
+            })
+            // What was not told to end has all the time it takes
+            if (over) {
+              turn++
+              call = undefined
+              const late = given.length
+              publish(outputs)
+              // It ends after all, and is asked for nothing more
+              model.settle(slot, id)
+              equal(given.length - late, op.kind === 'release' ? 0 : 1, `one release of what came late at ${where()}`)
+              return
+            }
+            equal(
+              outputs.filter(({ kind }) => kind !== 'log' && kind !== 'trace'),
+              [],
+              `nothing is given up on at ${where()}`,
+            )
+          }
           const fail = turn++ === fault
           model.settle(slot, id, fail ? 'failure' : 'success')
           model.acknowledge(slot, id)
@@ -87,7 +120,8 @@ export const changing: Model['run'] = async (kernel) => {
           ok(turn < 7, where())
           finish(call)
         }
-        equal(of(b.all, 'stopped').length, 1, where())
+        const [stopped, ...more] = of(b.all, 'stopped')
+        equal([stopped?.gaveUp.length, more.length], [slot.visible.blocked ? 1 : 0, 0], where())
         ok(kernel.idle(b.config), where())
         cases++
       }

@@ -8,7 +8,10 @@ export const later = (run: () => void): void => {
   void Promise.resolve().then(run)
 }
 
-/** Lands what a thenable settles with, in the order a native promise would and with its original receiver. */
+/**
+ * Lands what a thenable settles with, in the order a native promise would and with its original receiver. One that
+ * never settles keeps `landed` and nothing beside it.
+ */
 export const whenThere = (
   { target, fn }: { readonly target: unknown; readonly fn: Then },
   landed: (how: Landed) => void,

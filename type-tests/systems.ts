@@ -441,6 +441,30 @@ export const volatileOption = [
   system({ transact: (run: () => unknown) => run() }),
 ]
 
+// holds: held.teardown-budget
+export const teardownLimits = [
+  system({ teardown: { timeoutMs: 5_000, borrowGraceMs: 0 } }),
+  system({ teardown: {} }),
+  { timeoutMs: 1 } satisfies PkgRoot.TeardownOptions,
+  { withinMs: 1 } satisfies PkgRoot.StopOptions,
+  // @ts-expect-error a limit is a number of ms
+  system({ teardown: { timeoutMs: '5000' } }),
+  // @ts-expect-error and an unknown one is refused
+  system({ teardown: { withinMs: 1 } }),
+  sys.stop(top, { withinMs: 1_000 }),
+  // All of them, with a limit
+  sys.stop(undefined, { withinMs: 1_000 }),
+  sys.stop(top, {}) satisfies Promise<readonly string[]>,
+  sys.drain('pack', { withinMs: 1_000 }) satisfies Promise<readonly string[]>,
+  sys.drain('pack') satisfies Promise<readonly string[]>,
+  // @ts-expect-error a limit is not a state, so a stop of one thing is never one of all
+  sys.stop({ withinMs: 1_000 }),
+  // @ts-expect-error the system has the limit of all it does, and one stop its own
+  sys.stop(top, { timeoutMs: 1_000 }),
+  // @ts-expect-error nor is a bare number one
+  sys.drain('pack', 1_000),
+]
+
 // holds: gate.sync-bounds
 export const syncBoundsAndStoreTypes = [
   system({
