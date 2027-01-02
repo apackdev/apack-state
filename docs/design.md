@@ -498,10 +498,11 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   as it is read for one, or as its timer is set, costs that deadline: a fault says so, and what it was for is waited for
   as long as it takes, or until something with a deadline waits for it too. What bounds a wait for the store
   (`gate.sync-bounds`) is lost the same way, and nothing else is.
-- **What a step ends is told so before anybody outside is called.** Work can keep its scope, and a clock, a log, a peer
-  whose ask is given up, a listener and an adapter can each call in. So all that the step drops can ask, borrow and
-  report nothing before the first of them is called. `checks/differential/ended-work.test.mjs` is the table of what
-  ended work may do, and tries it from each of those places.
+- **What a step ends is told so as the step leaves, before anybody outside is called for it.** Work can keep its scope,
+  and a clock, a log, a peer whose ask is given up, a listener and an adapter can each call in. So all that the step
+  drops can ask, borrow and report nothing before the first of them is called. Until the step leaves, that work still
+  runs, as where a store confirms late: `Outside.runs` is told as the step is taken, and can still reach work that does.
+  `checks/differential/ended-work.test.mjs` is the table of what ended work may do, and tries it from each place.
 - **At the deadline each thing is looked at again.** What never began never will, and is not reported. What has ended
   and was not acknowledged is taken as it ended. A release that is called with no time left, as one that was queued or
   that waited behind a hold given up on just now, is called without its scheduler and has the turn it is called in to

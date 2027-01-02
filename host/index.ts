@@ -1055,46 +1055,60 @@ export const host = outsideHandler((ports: Ports): Host => {
     stopBySync(`sync failed: ${reason}`, `sync could not be confirmed: ${reason}`, error)
   }
 
-  const armSyncTimer = (mine: { readonly target: number }): void => {
-    if (syncTimer !== undefined) return
-    const onHardTimeout = (): void => {
-      if (closed !== undefined || syncAsk !== mine) return
-      syncTimer = undefined
-      const msg = `sync hard time bound (${syncBounds.hardMs} ms) exceeded while waiting for commit ${mine.target}. Check watcher delivery, implement Store.sync or raise sync.hardMs.`
-      stopBySync(msg, msg)
-    }
-    const timer: { cancel: () => void } | undefined = safe('timer', () => ({
-      cancel: clock.after(
-        stopping ? stopRemaining : syncBounds.softMs,
+  /**
+   * Bounds the wait for the store, in place of what bounded it. A clock that cannot set the timer costs that bound. It
+   * can have set it all the same and call later, when the wait is over or another bounds it, so each is known from
+   * before it is set, and only the one that counts is heard.
+   */
+  const setSyncTimer = (ms: number, run: () => void, target?: number): void => {
+    const timer = { cancel: () => {} }
+    syncTimer = timer
+    const cancel = safe('timer', () =>
+      clock.after(
+        ms,
         () =>
           turn(() => {
             if (syncTimer !== timer || closed !== undefined) return
             syncTimer = undefined
-            if (stopping) {
-              stopOnSoftTimeout(`stop timed out waiting for sync past ${syncBounds.softMs} ms`)
-              return
-            }
-            if (syncBounds.hardMs <= syncBounds.softMs) {
-              onHardTimeout()
-              return
-            }
-            softTimeTripped = true
-            // A paused store may still need time to finish after the warning becomes runnable.
-            // Start the second interval before calling user code so reporting cannot extend it.
-            syncTimer = safe('timer', () => ({
-              cancel: clock.after(syncBounds.hardMs - syncBounds.softMs, () => turn(onHardTimeout), 'sync'),
-            }))
-            safe('defect', () =>
-              outside.defect?.({
-                message: `sync soft time bound (${syncBounds.softMs} ms) exceeded while waiting for commit ${mine.target}`,
-              }),
-            )
+            run()
           }),
         'sync',
-        mine.target,
+        target,
       ),
-    }))
-    syncTimer = timer
+    )
+    if (syncTimer !== timer) {
+      if (cancel !== undefined) safe('timer', cancel)
+    } else if (cancel === undefined) syncTimer = undefined
+    else timer.cancel = cancel
+  }
+
+  const armSyncTimer = (mine: { readonly target: number }): void => {
+    if (syncTimer !== undefined) return
+    const onHardTimeout = (): void => {
+      if (syncAsk !== mine) return
+      const msg = `sync hard time bound (${syncBounds.hardMs} ms) exceeded while waiting for commit ${mine.target}. Check watcher delivery, implement Store.sync or raise sync.hardMs.`
+      stopBySync(msg, msg)
+    }
+    const onSoftTimeout = (): void => {
+      if (stopping) {
+        stopOnSoftTimeout(`stop timed out waiting for sync past ${syncBounds.softMs} ms`)
+        return
+      }
+      if (syncBounds.hardMs <= syncBounds.softMs) {
+        onHardTimeout()
+        return
+      }
+      softTimeTripped = true
+      // A paused store may still need time to finish after the warning becomes runnable.
+      // Start the second interval before calling user code so reporting cannot extend it.
+      setSyncTimer(syncBounds.hardMs - syncBounds.softMs, onHardTimeout)
+      safe('defect', () =>
+        outside.defect?.({
+          message: `sync soft time bound (${syncBounds.softMs} ms) exceeded while waiting for commit ${mine.target}`,
+        }),
+      )
+    }
+    setSyncTimer(stopping ? stopRemaining : syncBounds.softMs, onSoftTimeout, mine.target)
   }
 
   const pauseSyncTimer = (): void => {
@@ -1932,7 +1946,7 @@ export const host = outsideHandler((ports: Ports): Host => {
   const act = (output: Output, step: number, told?: ReadonlySet<number>): void => {
     switch (output.kind) {
       case 'publish':
-        for (const told of subscribers) safe('subscriber', () => told(output.changed))
+        for (const hear of subscribers) safe('subscriber', () => hear(output.changed))
         break
       case 'launch': {
         const controller = aborting()
@@ -2356,8 +2370,8 @@ export const host = outsideHandler((ports: Ports): Host => {
             if (item.kind === 'log') step = item.step
             else if (item.kind === 'abort' || item.kind === 'release') {
               const id = item.kind === 'abort' ? item.id : item.hold
-              // Cancelled in the same step as its hold is left, work is told that it was cancelled. What is not there yet
-              // is launched by this step
+              // Cancelled in the same step as its hold is left, work is told that it was cancelled. What is not there
+              // may be launched by this step yet
               const borrower = jobs.get(id)?.borrower
               if (borrower) loans.end(borrower)
               else if (item.kind === 'abort') (told ??= new Set()).add(id)

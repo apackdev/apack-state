@@ -471,16 +471,19 @@ export const deferring =
     let failure: Threw | undefined
     let reported = false
     const report = (): void => {
-      if (!failure || reported) return
+      if (!failure) return
+      const { error } = failure
+      // An error can carry what was given back. Work that never ends would keep it, for an outcome nobody waits for
+      failure = undefined
       reported = true
-      scope.defect(failure.error)
+      scope.defect(error)
     }
     // An abort can precede the first registration, even the launch.
     // A cleanup added after that drain still has an outcome to fail
     // until the work and all of its pending cleanups have settled.
     let settled = false
     const failed = (threw: Threw) => {
-      if (failure) return
+      if (failure || reported) return
       failure = threw
       holdFailure?.(report)
     }

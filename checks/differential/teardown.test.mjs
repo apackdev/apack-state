@@ -2807,10 +2807,12 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
 
   // holds: gate.sync-bounds
   test(`${name}: a clock that fails as a store is waited for costs a bound, and a stop ends once the store has confirmed`, async (t) => {
-    for (const what of ['it is read', 'a timer is set'])
-      for (const when of ['as a sync is under way', 'as a stop asks for one', 'as the store confirms']) {
+    // One that throws as a timer is set may have set it all the same
+    for (const what of ['it is read', 'a timer is set', 'a timer was set'])
+      for (const when of ['as a sync is under way', 'as a stop asks for one', 'as the store confirms', 'no stop']) {
         const at = `${what}, ${when}`
         const clock = manualClock()
+        const release = deferred()
         let broken = false
         const fails = () => {
           if (broken) throw new Error('no time')
@@ -2822,7 +2824,12 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           clock: {
             ...clock,
             elapsed: () => (what === 'it is read' && fails(), clock.now()),
-            after: (...given) => (what === 'a timer is set' && given[2] === 'sync' && fails(), clock.after(...given)),
+            after: (ms, run, purpose) => {
+              if (what === 'a timer is set' && purpose === 'sync') fails()
+              const cancel = clock.after(ms, run)
+              if (what === 'a timer was set' && purpose === 'sync') fails()
+              return cancel
+            },
           },
         })
         const confirmed = async () => {
@@ -2833,25 +2840,97 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         }
         h.start(
           's',
-          define({ holds: { a: { acquire: nothing, release: () => void log.push('release') } }, on: { GO: nothing } }),
+          define({
+            holds: { a: { acquire: nothing, release: () => (log.push('release'), release.promise) } },
+            on: { GO: nothing },
+            answers: { DO: { work: () => 1 } },
+          }),
         )
         await confirmed()
-        if (when === 'as a sync is under way') void h.send('s', { type: 'GO' })
+        broken = when === 'no stop'
+        if (when === 'as a sync is under way' || when === 'no stop') void h.send('s', { type: 'GO' })
         broken = when !== 'as the store confirms'
-        const stopped = track(h.stop())
+        let stopped
+        if (when !== 'no stop') stopped = track(h.stop())
+        // Some of its time is spent, and what is left is not lost with the clock
+        clock.advance(10)
         broken = true
         store.publish()
         await turn()
         broken = false
         await confirmed()
-        assert.deepEqual([stopped.now, log, defects, clock.pending()], [[], ['release'], [], 0], at)
-        assert.ok(
-          h.faults.every(({ message }) => message === 'no time'),
-          at,
-        )
-        if (when !== 'as a sync is under way' || what === 'it is read')
-          assert.ok(h.faults.length > 0, `${at}: and it is reported`)
+        // Past every bound on the store, and within the deadline of what is let go
+        for (let i = 0; i < 9; i++) {
+          clock.advance(1_000)
+          await turn()
+        }
+        assert.deepEqual([stopped?.now, h.closed()], [stopped && 'waits', false], at)
+        assert.deepEqual([log, defects], [stopped ? ['release'] : [], []], at)
+        if (!stopped) {
+          clock.advance(60_000)
+          void h.send('s', { type: 'GO' })
+          await confirmed()
+          const asked = track(h.ask('s', 'DO', {}).outcome)
+          await confirmed()
+          assert.deepEqual(asked.now, { ok: true, value: 1 }, `${at}: it takes what it is asked`)
+          stopped = track(h.stop())
+          await confirmed()
+        }
+        release.resolve()
+        await turn()
+        // That it is over is waited for too, with what is left of the time for the store
+        clock.advance(1)
+        await turn()
+        assert.deepEqual([stopped.now, h.closed()], ['waits', false], at)
+        await confirmed()
+        assert.deepEqual([stopped.now, log, defects], [[], ['release'], []], at)
+        // Nothing reads the clock where no stop waits, and a wait that has its timer sets no other
+        const asked = what === 'it is read' ? when !== 'no stop' : ['as a stop asks for one', 'no stop'].includes(when)
+        assert.deepEqual([...new Set(h.faults.map(({ message }) => message))], asked ? ['no time'] : [], at)
       }
+  })
+
+  // holds: gate.sync-bounds
+  test(`${name}: a clock that cannot set the second bound on a store costs that one, after the first has been told`, async (t) => {
+    for (const sets of [false, true]) {
+      const clock = manualClock()
+      let broken = false
+      const store = delayed()
+      const after = (ms, run, purpose) => {
+        if (!broken || sets) clock.after(ms, run)
+        if (broken && purpose === 'sync') throw new Error('no time')
+        return nothing
+      }
+      const { h, defects } = make(kernel, t, { store: store.store, clock: { ...clock, after } })
+      h.start('s', define({ on: { GO: nothing } }))
+      store.publish()
+      await turn()
+      void h.send('s', { type: 'GO' }).catch(nothing)
+      await turn()
+      broken = true
+      clock.advance(1_000)
+      broken = false
+      await turn()
+      clock.advance(60_000)
+      await turn()
+      assert.equal(h.closed(), false)
+      assert.deepEqual(
+        defects.map((message) => message.split(' exceeded')[0]),
+        ['sync soft time bound (1000 ms)'],
+      )
+      assert.deepEqual(
+        h.faults.map(({ message }) => message),
+        ['no time'],
+      )
+      store.publish()
+      await turn()
+      const stopped = track(h.stop())
+      for (let i = 0; i < 4; i++) {
+        store.publish()
+        await turn()
+      }
+      assert.deepEqual(stopped.now, [])
+    }
   })
 
   // holds: held.teardown-budget
@@ -3622,11 +3701,35 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     )
   })
 
+  // holds: held.abandonment-visible
   test(`${name}: work that never ends keeps nothing of what it said, as an error that carries what was given back`, async () => {
     setFlagsFromString('--expose-gc')
     const gc = runInNewContext('gc')
     const held = []
-    for (const how of ['a borrow fails with it', 'it is said outside an outcome']) {
+    /** What it does as it has `handle`, where `late` takes what it does once it was given up on. */
+    const WAYS = {
+      'a borrow fails with it': (handle, _scope, late) => new Promise((_, no) => late(() => no({ handle }))),
+      'it is said outside an outcome': (handle, { defect }, late) =>
+        new Promise((end) => late(() => (defect({ handle }), end()))),
+      'a cleanup fails with it as the work is told to end': (handle, { defer }, late) => {
+        defer(() => {
+          throw { handle }
+        })
+        return new Promise(late)
+      },
+      'a cleanup fails with it later': (handle, { defer }, late) =>
+        new Promise((end) => defer(() => new Promise((_, no) => late(() => (no({ handle }), end()))))),
+      'a cleanup that is added later fails with it': (handle, { defer }, late) =>
+        new Promise((end) =>
+          late(() => {
+            defer(() => {
+              throw { handle }
+            })
+            end()
+          }),
+        ),
+    }
+    for (const [how, does] of Object.entries(WAYS)) {
       const run = async () => {
         const clock = manualClock()
         const defects = []
@@ -3637,23 +3740,22 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
           ref = new WeakRef(handle)
           return handle
         }
-        let fail
+        let later
+        const late = (run) => void (later = run)
         const work = (_input, scope) => {
           const never = new Promise(nothing)
           held.push(never, scope)
-          const uses = (handle) =>
-            new Promise((end, no) => {
-              fail = () => (how === 'a borrow fails with it' ? no({ handle }) : (scope.defect({ handle }), end()))
-            })
-          scope.use('a', uses).catch(nothing)
+          scope.use('a', (handle) => does(handle, scope, late)).catch(nothing)
           return never
         }
-        h.start('s', define({ holds: { a: { acquire, release: nothing } }, run: { work } }))
+        h.start('s', state()({ holds: { a: { acquire, release: nothing } }, run: { work } }))
         await turn()
         const stopped = h.stop()
+        await turn()
         clock.advance(10_000)
         await stopped
-        fail()
+        later()
+        later = undefined
         await h.settled()
         assert.equal(defects.filter((message) => message.includes('[object Object]')).length, 1, `${how}, and once`)
         return ref
@@ -3665,7 +3767,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       }
       assert.equal(ref.deref(), undefined, how)
     }
-    assert.equal(held.length, 4)
+    assert.equal(held.length, 2 * Object.keys(WAYS).length)
   })
 
   // holds: held.teardown-budget

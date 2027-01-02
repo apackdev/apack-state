@@ -1,7 +1,8 @@
 // What ends after its deadline does what it would have done within it. A system no longer waits for it and says so, and
 // takes nothing in its place. But an adapter that lets go late reports what it reports, and what that leads to is the
 // same: the same changes, the same releases, and the same circle where an edit led to itself. So each way to end late
-// is run beside the same one in time, and one table says what comes of both.
+// is run beside the same one in time, and one table says what comes of both. Two let go of nothing in time, and are run
+// late only.
 //
 // Two holds can feed each other through what an adapter shares. `sender` follows `a` and can change `b` as it updates.
 // `target` follows `b` or is left, and as it lets go it has `receiver` report an edit of `a`. That leads back to

@@ -1,10 +1,11 @@
-// What work may still do once a step has ended it, tried from every place where a host calls out. Work can keep its
-// scope, and a clock, a log, a peer, a listener or an adapter can call in, so each of them can be handed what it kept.
+// What work may still do once a step that ended it has left, tried from each place where a host calls out as it leaves.
+// Work can keep its scope, and a clock, a log, a peer, a listener or an adapter can call in, so each of them can be
+// handed what it kept.
 //
-// What it may is one table, and every place has to give the same answer. A place that no way of ending reached is a
-// mistake here, and is said to be.
+// What it may is one table, and every place has to give the same answer. Each way of ending says which places it does
+// not reach, and has to reach every other.
 import assert from 'node:assert/strict'
-import { after, test } from 'node:test'
+import { test } from 'node:test'
 import { setImmediate as turn } from 'node:timers/promises'
 import { define, prepared } from '../../contract/index.ts'
 import { core } from '../../core/index.ts'
@@ -27,21 +28,7 @@ const DEEDS = {
 }
 const MAY_ASK = ['asks a peer', 'asks a state']
 
-/** How it ends, and what it may do from then on: where `left` says so, from when its state is no longer there. */
-const ENDS = {
-  'its state is stopped': { end: (h) => void h.stop('s', { withinMs: 10 }), left: true, may: [] },
-  'its state is stopped, and it answers': {
-    by: 'DROPPED',
-    end: (h) => void h.stop('s', { withinMs: 10 }),
-    left: true,
-    may: [],
-  },
-  'its state is left': { end: (h) => void h.send('s', { type: 'OUT' }), left: true, may: [] },
-  'who asked has gone': { by: 'DROPPED', end: (_h, asked) => asked.gone(), may: [] },
-  'who asked has gone, and a done waits': { by: 'KEPT', end: (_h, asked) => asked.gone(), may: MAY_ASK },
-  'the system is closed': { end: (h) => h.close('enough'), may: [] },
-}
-/** Every place where a host calls out, by what calls it. */
+/** Each place where a host calls out as a step that ends work leaves, and after it, by what calls it. */
 const PLACES = [
   'the clock is read',
   'a timer is set',
@@ -53,12 +40,64 @@ const PLACES = [
   'an instance is told that it retires',
   'a release is called',
   'a subscriber is told',
+  'a peer is sent an event',
+  'a trace is told',
+  'a view is no longer followed',
+  'the work of the next state begins',
   // By itself, once all that is over
   'nobody',
 ]
 
+const NEXT = 'the work of the next state begins'
+/** What only a step calls, and a close has none. */
+const IN_A_STEP = ['the log is told', 'a subscriber is told', 'a peer is sent an event', 'a trace is told']
+
+/**
+ * How it ends, and what it may do from then on: where `left` says so, from when its state is no longer there. `from` is
+ * each of `PLACES` that is reached so.
+ */
+const ENDS = {
+  'its state is stopped': {
+    end: (h) => void h.stop('s', { withinMs: 10 }),
+    left: true,
+    from: PLACES.filter((place) => place !== NEXT),
+    may: [],
+  },
+  'its state is stopped, and it answers': {
+    by: 'DROPPED',
+    end: (h) => void h.stop('s', { withinMs: 10 }),
+    left: true,
+    from: PLACES.filter((place) => place !== NEXT),
+    may: [],
+  },
+  'its state is left': { end: (h) => void h.send('s', { type: 'OUT' }), left: true, from: PLACES, may: [] },
+  'who asked has gone': {
+    by: 'DROPPED',
+    end: (_h, asked) => asked.gone(),
+    from: [
+      'the clock is read',
+      'a timer is set',
+      'a peer is told that whoever asked has gone',
+      'its own signal aborts',
+      'nobody',
+    ],
+    may: [],
+  },
+  // It is told to end, and nothing it asked or holds is given up, nor is a deadline set
+  'who asked has gone, and a done waits': {
+    by: 'KEPT',
+    end: (_h, asked) => asked.gone(),
+    from: ['its own signal aborts', 'nobody'],
+    may: MAY_ASK,
+  },
+  'the system is closed': {
+    end: (h) => h.close('enough'),
+    from: PLACES.filter((place) => place !== NEXT && !IN_A_STEP.includes(place)),
+    may: [],
+  },
+}
+
 const systems = { core, reference }
-const reached = Object.fromEntries(Object.keys(systems).map((name) => [name, new Set()]))
 
 /** Ends the work, and has it do `deed` the first time that the host calls out at `place` after that. */
 const run = async (kernel, { by, end, left = false }, deed, place) => {
@@ -108,6 +147,9 @@ const run = async (kernel, { by, end, left = false }, deed, place) => {
     onFault: (error) => faults.push(error),
     outside: {
       log: () => at('the log is told'),
+      peer: () => at('a peer is sent an event'),
+      trace: () => at('a trace is told'),
+      view: () => () => at('a view is no longer followed'),
       ask: (_peer, what) => (sent.push(what), () => at('a peer is told that whoever asked has gone')),
     },
   })
@@ -148,10 +190,15 @@ const run = async (kernel, { by, end, left = false }, deed, place) => {
             },
           },
           run: { work: by ? other : work },
+          follows: { rows: { feature: 'f', view: 'v', updated: nothing } },
           on: { OUT: () => ({ at: 'out' }) },
+          exit: ({ tell }) => {
+            tell({ peer: 'near' }, { type: 'BYE' })
+            tell('nobody', { type: 'BYE' })
+          },
           answers,
         },
-        out: {},
+        out: { run: { work: () => (at('the work of the next state begins'), never()) } },
       },
     }),
   )
@@ -179,11 +226,12 @@ for (const [name, kernel] of Object.entries(systems)) {
     // holds: held.borrow-lifetime
     // holds: work.progress-in-order
     test(`${name}: work does by its scope what it may once ${how}, whoever calls it`, async () => {
+      const reached = new Set()
       for (const deed of Object.keys(DEEDS))
         for (const place of PLACES) {
           const { result, faults } = await run(kernel, way, deed, place)
           if (!result) continue
-          reached[name].add(place)
+          reached.add(place)
           const may = way.may.includes(deed)
           assert.deepEqual(
             { ...result, faults },
@@ -197,14 +245,10 @@ for (const [name, kernel] of Object.entries(systems)) {
             `it ${deed}, called by: ${place}`,
           )
         }
+      assert.deepEqual(
+        PLACES.filter((place) => reached.has(place)),
+        way.from,
+        'it is called from each place that is reached so, and from no other',
+      )
     })
 }
-
-after(() => {
-  for (const name of Object.keys(systems))
-    assert.deepEqual(
-      PLACES.filter((place) => !reached[name].has(place)),
-      [],
-      name,
-    )
-})
