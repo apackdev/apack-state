@@ -1629,9 +1629,10 @@ export const host = outsideHandler((ports: Ports): Host => {
     }
   })
 
-  /** Work reported an update: an input now, or gathered for the next frame. */
+  /** Work reported an update: an input now, or gathered for the next frame. What was told to end reports nothing. */
   const report = (work: number, update: unknown): void => {
-    if (!live.has(work)) return
+    const by = live.get(work)
+    if (!by || by.ended) return
     const frame = ports.frame
     if (frame === undefined) return send({ kind: 'progress', work, updates: [update] })
     const batch = batches.get(work) ?? []
@@ -1925,7 +1926,8 @@ export const host = outsideHandler((ports: Ports): Host => {
     if (outstanding.settlement) settle(outstanding.settlement)
   }
 
-  const act = (output: Output, step: number): void => {
+  /** `told` is the work that the same step tells to end. */
+  const act = (output: Output, step: number, told?: ReadonlySet<number>): void => {
     switch (output.kind) {
       case 'publish':
         for (const told of subscribers) safe('subscriber', () => told(output.changed))
@@ -1937,6 +1939,8 @@ export const host = outsideHandler((ports: Ports): Host => {
         const borrower: Borrower = { work, ref: output.ref, borrows: output.borrows }
         signals.set(work, controller)
         live.set(work, borrower)
+        // A scheduler can begin it here and now, before the step comes to the end that it was told of too
+        if (told?.has(work)) loans.end(borrower)
         let asked = 0
         const job = jobOf(output, borrower, signal, {
           may: () => closed === undefined && !due.passed(job),
@@ -2177,9 +2181,7 @@ export const host = outsideHandler((ports: Ports): Host => {
         landedWork.delete(output.id)
         pendingAborts.delete(output.id)
         batches.delete(output.id)
-        // The step that tells it to end can have launched it, and then it was not there as that step was begun
         const borrower = jobs.get(output.id)?.borrower
-        if (borrower) loans.end(borrower)
         if (signal !== undefined) {
           if (retiring) retireSignal(output.id, signal, output.causes)
           else abort(signal)
@@ -2333,7 +2335,12 @@ export const host = outsideHandler((ports: Ports): Host => {
           const timedHold = (holding: Holding): void => {
             timed.push(() => endHold(holding, deadline()))
           }
+          // What the step tells to end is told so before anybody is called, as a clock, a log or a peer whose ask is
+          // given up. Each of those can call in, and work that has kept its scope could go on by it. What was dropped
+          // asks nothing more. Work told to end as its asker left keeps what it asked while a `done` waits for it
+          let told: Set<number> | undefined
           for (const id of leftStep?.discarded ?? []) {
+            live.delete(id)
             timed.push(() => {
               const by = deadline()
               const job = jobs.get(id)
@@ -2344,9 +2351,11 @@ export const host = outsideHandler((ports: Ports): Host => {
             if (item.kind === 'log') step = item.step
             else if (item.kind === 'abort' || item.kind === 'release') {
               const id = item.kind === 'abort' ? item.id : item.hold
-              // Cancelled in the same step as its hold is left, work is told that it was cancelled
-              const borrower = live.get(id)
+              // Cancelled in the same step as its hold is left, work is told that it was cancelled. What is not there yet
+              // is launched by this step
+              const borrower = jobs.get(id)?.borrower
               if (borrower) loans.end(borrower)
+              else if (item.kind === 'abort') (told ??= new Set()).add(id)
               const holding = holdings.get(id)
               revokeReports(holding)
               if (holding) {
@@ -2409,20 +2418,14 @@ export const host = outsideHandler((ports: Ports): Host => {
           }
           const pending = leftStep?.unhandled
           const fallback = pending === undefined ? undefined : cleanups.get(pending)
-          // Work told to end as its asker left keeps what it asked while a `done` waits for it, and is told no second
-          // time once nobody does. What was dropped is not live as its listeners run, so one that asks a peer then
-          // asks nothing
-          for (const id of leftStep?.discarded ?? []) {
-            live.delete(id)
-            abandon(id, ended('the work that asked was dropped'))
-          }
+          for (const id of leftStep?.discarded ?? []) abandon(id, ended('the work that asked was dropped'))
           for (const one of output.outputs) {
             watch.leaves?.(one, output.commit)
             if (fallback && one.kind === 'answer' && one.to === fallback.asker) {
               const asker = open.get(one.to)
               if (asker?.going || asker?.goneBy !== undefined) fallback.report()
             }
-            act(one, step?.number ?? 0)
+            act(one, step?.number ?? 0, told)
           }
           if (pending !== undefined) cleanups.delete(pending)
           if (leftStep?.resource) finishFailure(leftStep.resource.id, leftStep.resource.reported)

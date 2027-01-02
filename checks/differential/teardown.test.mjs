@@ -836,9 +836,12 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         const work = (_input, { ask, use, signal }) => {
           log.push('runs')
           void ask({ peer: 'far' }, 'FIRST', undefined)
+          // It can begin before its signal says so, where a scheduler runs it at once
+          const borrow = () => use('pool', () => void log.push('borrowed')).catch((error) => log.push(error.code))
+          void borrow()
           signal.addEventListener('abort', () => {
             log.push('told to end')
-            use('pool', nothing).catch((error) => log.push(error.code))
+            void borrow()
           })
           return ends.promise
         }
@@ -876,10 +879,11 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         const said = [`${how}, ${done ? 'a done' : 'no done'}`, h.read('s').at, log, settled.now]
         if (!done) assert.deepEqual(said, [said[0], 'off', [], undefined], 'nobody waits for it, so it never runs')
         else {
-          assert.deepEqual(said, [said[0], 'off', ['runs', 'FIRST', 'told to end', 'WORK_DROPPED'], 'waits'])
+          const whole = ['runs', 'FIRST', 'told to end', 'WORK_DROPPED', 'WORK_DROPPED']
+          assert.deepEqual(said, [said[0], 'off', whole, 'waits'])
           ends.resolve()
           await enough()
-          assert.deepEqual([log.slice(4), settled.now], [['FIRST given up'], undefined], 'what it asked ends with it')
+          assert.deepEqual([log.slice(5), settled.now], [['FIRST given up'], undefined], 'what it asked ends with it')
         }
         assert.deepEqual([defects, clock.pending(), h.faults], [[], 0, []], said[0])
       }
