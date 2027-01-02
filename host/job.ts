@@ -95,11 +95,12 @@ export const jobOf = (
   /**
    * What was reported of it already: what a cleanup of its own failed with, and once it was given up on, what it or a
    * borrow of its did. Each can fail with what another failed with. Of a text or a number nothing says whether it is
-   * the same failure or another that is called the same, so each of those is told.
+   * the same failure or another that is called the same, so each of those is told. An error can carry what was given
+   * back, and work that never ends keeps all that is made here, so none is kept for having been said.
    */
-  const said = new Set<unknown>()
+  const said = new WeakSet<object>()
   const heard = (error: unknown): boolean => {
-    if (Object(error) !== error) return false
+    if ((typeof error !== 'object' && typeof error !== 'function') || error === null) return false
     if (said.has(error)) return true
     said.add(error)
     // Work that is still there keeps it

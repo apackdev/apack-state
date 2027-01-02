@@ -3573,6 +3573,52 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
     )
   })
 
+  test(`${name}: work that never ends keeps nothing of what it said, as an error that carries what was given back`, async () => {
+    setFlagsFromString('--expose-gc')
+    const gc = runInNewContext('gc')
+    const held = []
+    for (const how of ['a borrow fails with it', 'it is said outside an outcome']) {
+      const run = async () => {
+        const clock = manualClock()
+        const defects = []
+        const h = host({ kernel, clock, store: atOnce(), outside: { defect: hears(defects) } })
+        let ref
+        const acquire = () => {
+          const handle = { open: true }
+          ref = new WeakRef(handle)
+          return handle
+        }
+        let fail
+        const work = (_input, scope) => {
+          const never = new Promise(nothing)
+          held.push(never, scope)
+          const uses = (handle) =>
+            new Promise((end, no) => {
+              fail = () => (how === 'a borrow fails with it' ? no({ handle }) : (scope.defect({ handle }), end()))
+            })
+          scope.use('a', uses).catch(nothing)
+          return never
+        }
+        h.start('s', define({ holds: { a: { acquire, release: nothing } }, run: { work } }))
+        await turn()
+        const stopped = h.stop()
+        clock.advance(10_000)
+        await stopped
+        fail()
+        await h.settled()
+        assert.equal(defects.filter((message) => message.includes('[object Object]')).length, 1, `${how}, and once`)
+        return ref
+      }
+      const ref = await run()
+      for (let tries = 0; tries < 10 && ref.deref(); tries++) {
+        await turn()
+        gc()
+      }
+      assert.equal(ref.deref(), undefined, how)
+    }
+    assert.equal(held.length, 4)
+  })
+
   // holds: held.teardown-budget
   test(`${name}: a clock that throws, or calls back before it returns, costs a deadline and never the system`, async (t) => {
     for (const [how, after] of [
