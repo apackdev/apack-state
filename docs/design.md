@@ -496,7 +496,12 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   timer.
 - **A deadline is measured on the clock's `elapsed()`**, and on its `now()` only where it has none. A clock that throws
   as it is read for one, or as its timer is set, costs that deadline: a fault says so, and what it was for is waited for
-  as long as it takes, or until something with a deadline waits for it too.
+  as long as it takes, or until something with a deadline waits for it too. What bounds a wait for the store
+  (`gate.sync-bounds`) is lost the same way, and nothing else is.
+- **What a step ends is told so before anybody outside is called.** Work can keep its scope, and a clock, a log, a peer
+  whose ask is given up, a listener and an adapter can each call in. So all that the step drops can ask, borrow and
+  report nothing before the first of them is called. `checks/differential/ended-work.test.mjs` is the table of what
+  ended work may do, and tries it from each of those places.
 - **At the deadline each thing is looked at again.** What never began never will, and is not reported. What has ended
   and was not acknowledged is taken as it ended. A release that is called with no time left, as one that was queued or
   that waited behind a hold given up on just now, is called without its scheduler and has the turn it is called in to
@@ -521,7 +526,8 @@ wants still has none, however long it takes, and an answer that has a `done` is 
 - **Work is launched and told to end by one step only for a `done`.** A step never begins what it ends itself
   (`step.withdraws-what-it-ends`), a read, a view and the work of an answer included. An answer whose `done` waits still
   is the one exception: its work is begun and told to end where the step that launches it ends whoever asked. It borrows
-  nothing after that, and has no deadline, as nothing has that a `done` waits for.
+  nothing and its progress is ignored, from its first line, whenever its scheduler begins it. It has no deadline, as
+  nothing has that a `done` waits for.
 - **What was given up on before a stop or a drain was asked for is owed by nobody**, so that one does not wait for it.
   A hold of a state that is there still is in doubt, and is listed by what leaves that state. Work, and a hold whose
   state was left before, are not, so a stop can give `[]` though one of those has not ended. The defect of when it was
@@ -530,6 +536,8 @@ wants still has none, however long it takes, and an answer that has a `done` is 
   released once, when the last borrow or update that has it returns, and nothing waits for that.
 - **One that waits its turn on an exit is given up on by its own limit**, though its release was not asked for yet. The
   kernel says which those are, as `queued`. Those before and after it go on in order without it.
+- **What lets go late does so within what led to its end.** An edit that an adapter reports then is known to come of
+  that, so two holds that feed each other stop at one circle then too.
 - **What comes late settles nothing.** A handle is given back once. A failure is one more defect, `… was given up on,
   and failed later: …`. So is that of an acquire which fails because it was told to end: the first report said that it
   had not ended, and this one says that it has, with nothing held. A borrow that fails late is told to its work where
