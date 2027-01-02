@@ -452,29 +452,26 @@ const checkedWork = (result: WorkReturn): WorkValue | PromiseLike<WorkValue> =>
 /**
  * Run each invocation's cleanups last first, awaiting each in turn when work ends or is dropped.
  * The first cleanup failure reaches the caller once every cleanup has settled. On a launch,
- * the host can report that failure if its outcome loses its consumer, and then each that follows.
+ * the host can report each failure if its outcome loses its consumer.
  */
 export const deferring =
   (fn: Fn): InvokeWork =>
   (input, scope, holdFailure) => {
     // An asker's departure aborts the signal but may still leave done active.
-    // Keep the first failure available to that outcome, whoever began the drain.
-    let failure: Threw | undefined
+    // Keep the failures available to that outcome, whoever began the drain.
+    let failures: Threw[] = []
     const report = (): void => {
-      if (!failure) return
-      const { error } = failure
       // An error can carry what was given back. Work that never ends would keep it, for an outcome nobody waits for
-      failure = undefined
-      scope.defect(error)
+      const all = failures
+      failures = []
+      for (const { error } of all) scope.defect(error)
     }
     // An abort can precede the first registration, even the launch.
     // A cleanup added after that drain still has an outcome to fail
     // until the work and all of its pending cleanups have settled.
     let settled = false
     const failed = (threw: Threw) => {
-      if (failure) return
-      failure = threw
-      holdFailure?.(report)
+      if (failures.push(threw) === 1) holdFailure?.(report)
     }
     const deferred = cleanups((error) => (settled ? scope.defect(error) : failed({ threw: true, error })), failed)
     const unlisten = onAbort(scope.signal, outsideHandler(deferred.run))
@@ -494,7 +491,8 @@ export const deferring =
           report()
           throw result.error
         }
-        if (failure) throw failure.error
+        const [first] = failures
+        if (first) throw first.error
         return result
       })
     }

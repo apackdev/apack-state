@@ -3732,13 +3732,20 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
       throw new Error(what)
     }
     const failsLater = (what) => () => turn().then(fails(what))
+    const never = () => new Promise(nothing)
+    // The last that is added runs first
     const WAYS = {
-      'one before it that never ends': [() => new Promise(nothing), fails('it')],
-      'one before it that never ends, and one that ends': [() => new Promise(nothing), failsLater('it'), turn],
-      'nothing else': [fails('it')],
-      'one that fails after it': [failsLater('the next'), failsLater('it')],
+      'one before it that never ends': { cleanups: [never, fails('it')], told: ['it'] },
+      'one before it that never ends, and one that ends': { cleanups: [never, failsLater('it'), turn], told: ['it'] },
+      'nothing else': { cleanups: [fails('it')], told: ['it'] },
+      'one that fails with it': { cleanups: [fails('the next'), fails('it')], told: ['it', 'the next'] },
+      'one that fails later': { cleanups: [failsLater('the next'), failsLater('it')], told: ['it', 'the next'] },
+      'one that fails at once, and later': {
+        cleanups: [fails('the last'), failsLater('the next'), fails('it')],
+        told: ['it', 'the next', 'the last'],
+      },
     }
-    for (const [how, cleanups] of Object.entries(WAYS))
+    for (const [how, { cleanups, told }] of Object.entries(WAYS))
       for (const late of [false, true]) {
         const { h, clock, defects } = make(kernel, t)
         let scope
@@ -3753,7 +3760,7 @@ for (const [name, kernel] of Object.entries({ core, reference })) {
         await enough()
         const failed = (what) => `the work of s failed outside its outcome: ${what}`
         const gaveUp = 's: gave up on its run (work 3): it did not end within 10000 ms'
-        const first = how === 'one that fails after it' ? [failed('it'), failed('the next')] : [failed('it')]
+        const first = told.map(failed)
         assert.deepEqual(defects, first, how)
         if (late) clock.advance(10_000)
         scope.defer(fails('another'))

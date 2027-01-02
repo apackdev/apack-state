@@ -1229,7 +1229,7 @@ export const CLAIMS = [
   },
   {
     id: 'door.work-defers',
-    says: 'Work is given `defer(fn)`: what it defers runs one after another, last first, each awaited before the next, and once, when the work ends or is dropped, whichever is first, and `defer` gives a way to take it back. A failing cleanup fails the work once all cleanups settle. An active `done` can still receive that failure after `gone()` aborts the signal. If the outcome is dropped, the failure becomes one defect of the state, with no unhandled rejection.',
+    says: 'Work is given `defer(fn)`: what it defers runs one after another, last first, each awaited before the next, and once, when the work ends or is dropped, whichever is first, and `defer` gives a way to take it back. A failing cleanup fails the work once all cleanups settle, with the first failure where several fail. An active `done` can still receive that failure after `gone()` aborts the signal. If the outcome is dropped, each failure of the work that the host launched becomes one defect of the state, though a cleanup after it never ends, with no unhandled rejection. What that work calls by itself has its failures told by nobody then.',
     from: `${API}, work; held-at-the-edge execution plan, row 7`,
     needs: { ...TYPES, exemplar: 2 },
   },
