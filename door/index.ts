@@ -4465,12 +4465,40 @@ type CallIn<In, Kept> = IsKnown<In, Kept> extends true ? Extract<Kept, AnyCall> 
  */
 type ThisOfOthers<Of, Own, Asked, All, Way> =
   IsNever<Of, Exclude<Asked, object | Plain>> extends true
-    ? [HeldIn<Asked>] extends [never]
+    ? [HeldBeside<Of, Own, Asked>] extends [never]
       ? never
       : [HeldIn<Own>, Way] extends [never, 'plain']
         ? Own
-        : ThisWithin<never, InField<Of, HeldIn<Asked>, All>, All, Of>
+        : ThisWithin<never, InField<Of, HeldBeside<Of, Own, Asked>, All>, All, Of>
     : never
+/**
+ * The tables and the lists that the other kinds ask for, beside what this one asks for in the same field. Where that
+ * has a table or a list of them, nothing plain is said of the others' lists: no method is in a text, and by a text in
+ * the place of a row the compiler tells no row from another. Where it has none, the lists are all there is to go by.
+ */
+type HeldBeside<Of, Own, Asked> =
+  IsNever<Of, ListsOfRows<Exclude<HeldIn<Own>, Plain>>> extends true
+    ? HeldIn<Asked>
+    : RowsAlone<Of, ListsOfRows<HeldIn<Asked>>>
+/**
+ * The same without each list that has nothing in it but texts, numbers and the like, or lists of those. What is gone
+ * through as a list is, as a `Set` or a `Map`, is one too.
+ */
+type ListsOfRows<Of, Deep extends unknown[] = []> = Of extends unknown
+  ? [ListIn<Of>] extends [never]
+    ? Of
+    : Deep['length'] extends 3
+      ? Of
+      : IsNever<Of, ListsOfRows<Exclude<ItemOf<ListIn<Of>>, Plain>, [...Deep, 0]>> extends true
+        ? never
+        : Of
+  : never
+/** The same with nothing plain in the lists that are left. What may be a `T` of a helper stays as it is. */
+type RowsAlone<In, Of, Deep extends unknown[] = []> = Of extends readonly unknown[]
+  ? Deep['length'] extends 3
+    ? Of
+    : { [K in keyof Of]: IsKnown<In, Of[K]> extends true ? RowsAlone<In, Exclude<Of[K], Plain>, [...Deep, 0]> : Of[K] }
+  : Of
 /** What is asked for in a field, with a list for an `Iterable`. */
 type InField<In, Of, Made> = IsNever<In, IterableIn<Of>> extends true ? Of : ListsIn<Of, Made>
 type IterableIn<Of> = Of extends readonly unknown[] ? never : [ListIn<Of>] extends [never] ? never : Of
@@ -4517,27 +4545,45 @@ type OwnIn<In, Made> = IsKnown<In, Made> extends true ? never : Made
 type NoneMade<Of, All> = [TableIn<All>] extends [never] ? Of : Of & { readonly [MADE]: false }
 /**
  * A list that is asked for where none is made. Each row has the name that no table has, and may have each name that the
- * rows in `All` have. By those the compiler does not take it for a row that is made in a list beside it. It is said
- * beside the list, and not of each kind of row: there may be hundreds, and a list of such lists would be too much.
+ * rows in `All` have. By those the compiler does not take it for a row that is made in a list beside it.
+ *
+ * The name that no table has comes first. The compiler asks for the names in the order in which one of the rows has
+ * them, and by any other before it the very row that is made may be left out.
+ *
+ * It is said beside the list, and not of each kind of row: there may be hundreds, and a list of such lists would be too
+ * much. In a list of texts or numbers each may have that name, as the compiler goes by none that one of all lacks.
  */
 type RowsNotMade<In, Of extends readonly unknown[], All> =
   IsNever<In, Extract<Exclude<Of[number], Plain>, object>> extends true
-    ? Of
-    : Of & {
-        readonly [K in keyof Of as Extract<K, number | `${number}`>]: { readonly [MADE]: false } & {
-          readonly [Name in EveryKey<ItemOf<All>>]?: unknown
-        }
-      }
+    ? IsNever<In, TableIn<ItemOf<All>>> extends true
+      ? Of
+      : { [K in keyof Of]: PlainMarked<Of[K]> }
+    : RowsMarked<Of, All> & Of
+/** What is said of each item of a list that nobody made. An item may be a list too, and then it is said of its rows. */
+type RowsMarked<Of, All> = {
+  readonly [K in keyof Of as Extract<K, number | `${number}`>]: { readonly [MADE]: false } & {
+    readonly [Name in EveryKey<TableIn<ItemOf<All>>>]?: unknown
+  } & ([ListIn<Of[K]>] extends [never] ? unknown : RowsMarked<ListIn<Of[K]>, ListIn<ItemOf<All>>>)
+}
+/** A text, a number or a flag that may have the name that no table has. Each that is written is still one. */
+type PlainMarked<Of> = Of extends string | number | boolean | bigint ? Of & { readonly [MADE]?: false } : Of
+/** `true` where an item of a list may be a table, and may be a list. */
+type TableOrList<Of, Item> =
+  IsNever<Of, Exclude<Item, object>> extends true
+    ? [TableIn<Item>] extends [never]
+      ? false
+      : [ListIn<Item>] extends [never]
+        ? false
+        : true
+    : false
 /**
  * The same for what is no table. Where no list is made it is the one that is asked for, in which a method finds its
  * own table. It does not where an item may be a table or a list of them, so what `this` is there is said as well.
  */
 type ThisOfOther<Made, Of, All, In, Whole = Of> = Of extends readonly unknown[]
   ? [ListIn<Made>] extends [never]
-    ? IsNever<Of, Exclude<Of[number], object>> extends true
-      ? [ListIn<Of[number]>] extends [never]
-        ? NoneMade<RowsNotMade<In, Of, All>, All>
-        : Of & ThisOfAnyItem<Made, Of, All>
+    ? true extends TableOrList<Of, Of[number]>
+      ? Of & ThisOfAnyItem<Made, Of, All>
       : NoneMade<RowsNotMade<In, Of, All>, All>
     : NoneMade<
         number extends Of['length'] ? ThisOfItems<Made, Of, All, Whole> : ThisOfAnyItem<Made, Of, All, Whole>,

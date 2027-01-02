@@ -10,6 +10,16 @@ declare const count: () => number
 declare function parsed<T>(text: string): T
 declare const now: () => Date
 declare const counts: Map<string, number>
+/** A type that holds itself. */
+type Tree = { id: string; kids?: Tree[] }
+/** Rows of two kinds, that have another type under the same name. */
+type Row = { b: string[] } | { b: number }
+type Kind = { c: string } | { c: number }
+/** A text and a number of their own kind, each of which has a name that no other has. */
+type Id = string & { readonly __id: 'user' }
+type Price = number & { readonly __price: true }
+declare const id: Id
+declare const price: Price
 type S = { data: { n: number } }
 type Net<Args> = { here: { svc: { events: never; asks: { GET: { args: Args; answer: 1 } } } }; views: {} }
 const asked = <A>() => defineNet<Net<A>>().state<S>()
@@ -2482,6 +2492,83 @@ export const functions = programs(
       }),
     }),
   }),
+  asked<{ d: Row[] } | { d: string[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: either
+          ? () => ({ d: ['x'] })
+          : () => ({
+              d: [
+                {
+                  b: ['x'],
+                  go(): string[] {
+                    return this.b
+                  },
+                },
+              ],
+            }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: string[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: either
+          ? () => ({
+              d: [
+                {
+                  b: ['x'],
+                  go(): string[] {
+                    return this.b
+                  },
+                },
+              ],
+            })
+          : () => ({ d: ['x'] }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ e: [Id, number] } | { e: Price }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: either
+          ? () => ({
+              e: [id, 1],
+              go(): [Id, number] {
+                return this.e
+              },
+            })
+          : () => ({ e: price }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ e: [Id, number] } | { e: Price }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: either
+          ? () => ({
+              e: [id, 1],
+              go(): [number, Id] {
+                // @ts-expect-error it finds its own
+                return this.e
+              },
+            })
+          : () => ({ e: price }),
+        done: () => {},
+      }),
+    }),
+  }),
 )
 
 // Either of two lists has the row
@@ -4788,6 +4875,713 @@ export const setters = programs(
       }),
     }),
   }),
+  asked<{ a: number } | { d: Row[][] } | { d: [number, ...Row[]]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? {
+                d: [
+                  1,
+                  {
+                    b: ['x'],
+                    go(): string[] {
+                      return this.b
+                    },
+                  },
+                ],
+                i: 'x',
+              }
+            : {
+                d: [
+                  [
+                    {
+                      b: ['x'],
+                      up(): void {
+                        // @ts-expect-error its own kind takes no such thing
+                        this.b = 1
+                      },
+                    },
+                  ],
+                ],
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ a: number } | { d: [number, ...Row[][]] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            1,
+            [
+              {
+                b: ['x'],
+                up(): void {
+                  // @ts-expect-error its own kind takes no such thing
+                  this.b = 1
+                },
+              },
+            ],
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: ({ b: string } | { b: number })[] } | { d: string[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              b: 'x',
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.b = 1
+              },
+            },
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: string[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              b: ['x'],
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.b = 1
+              },
+            },
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: string[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              b: ['x'],
+              up(): void {
+                this.b = ['y']
+              },
+            },
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: [string, number] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? { d: ['x', 1] }
+            : {
+                d: [
+                  {
+                    b: 1,
+                    up(): void {
+                      // @ts-expect-error its own kind takes no such thing
+                      this.b = ['x']
+                    },
+                  },
+                ],
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: (Row | string)[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            'x',
+            {
+              b: ['x'],
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.b = 1
+              },
+            },
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] | string[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              b: ['x'],
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.b = 1
+              },
+            },
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row } | { d: Row[][]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: {
+            b: ['x'],
+            up(): void {
+              // @ts-expect-error its own kind takes no such thing
+              this.b = 1
+            },
+          },
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: (string | string[])[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  up(): void {
+                    // @ts-expect-error its own kind takes no such thing
+                    this.c = 1
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: (Kind | string)[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  up(): void {
+                    // @ts-expect-error its own kind takes no such thing
+                    this.c = 1
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: [string, Kind]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  up(): void {
+                    // @ts-expect-error its own kind takes no such thing
+                    this.c = 1
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: (string | null)[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.c = 1
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: [string | null, number]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.c = 1
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: string[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.c = 1
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: string[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                up(): void {
+                  // @ts-expect-error its own kind takes no such thing
+                  this.c = 1
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: string[][]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                up(): void {
+                  // @ts-expect-error its own kind takes no such thing
+                  this.c = 1
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: (string | null)[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                up(): void {
+                  // @ts-expect-error its own kind takes no such thing
+                  this.c = 1
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: string[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  up(): void {
+                    // @ts-expect-error its own kind takes no such thing
+                    this.c = 1
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: string[][]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  up(): void {
+                    // @ts-expect-error its own kind takes no such thing
+                    this.c = 1
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[][][]; h: number } | { d: (Row | string)[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? {
+                d: [
+                  [
+                    [
+                      {
+                        b: ['x'],
+                        up(): void {
+                          // @ts-expect-error its own kind takes no such thing
+                          this.b = 1
+                        },
+                      },
+                    ],
+                  ],
+                ],
+                h: 1,
+              }
+            : {
+                d: [
+                  'x',
+                  {
+                    b: ['x'],
+                    go(): string[] {
+                      return this.b
+                    },
+                  },
+                ],
+                i: 'x',
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[][]; h: number } | { d: [string, Row]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? {
+                d: [
+                  [
+                    {
+                      b: ['x'],
+                      up(): void {
+                        // @ts-expect-error its own kind takes no such thing
+                        this.b = 1
+                      },
+                    },
+                  ],
+                ],
+                h: 1,
+              }
+            : {
+                d: [
+                  'x',
+                  {
+                    b: ['x'],
+                    go(): string[] {
+                      return this.b
+                    },
+                  },
+                ],
+                i: 'x',
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: Iterable<string>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                up(): void {
+                  // @ts-expect-error its own kind takes no such thing
+                  this.c = 1
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: Iterable<string>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.c = 1
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: Set<string>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                up(): void {
+                  // @ts-expect-error its own kind takes no such thing
+                  this.c = 1
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: Set<string>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.c = 1
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: Map<string, number>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                up(): void {
+                  // @ts-expect-error its own kind takes no such thing
+                  this.c = 1
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: Map<string, number>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              up(): void {
+                // @ts-expect-error its own kind takes no such thing
+                this.c = 1
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row; h: number } | { d: (Row | 'p' | 'q')[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: {
+            b: ['x'],
+            up(): void {
+              // @ts-expect-error its own kind takes no such thing
+              this.b = 1
+            },
+          },
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: (Row | 'p' | 'q')[]; h: number } | { d: Row[][]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                b: ['x'],
+                up(): void {
+                  // @ts-expect-error its own kind takes no such thing
+                  this.b = 1
+                },
+              },
+            ],
+          ],
+          i: 'x',
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
 )
 
 // What tells a kind may be a text, a function, a list, or a field that only it has
@@ -6250,6 +7044,800 @@ export const kinds = programs(
           go(): number {
             return this.c
           },
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: Tree[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? {
+                d: [
+                  {
+                    b: ['x'],
+                    go(): number {
+                      // @ts-expect-error it finds its own
+                      return this.b
+                    },
+                  },
+                ],
+              }
+            : {
+                d: [
+                  {
+                    id: 'x',
+                    go(): string {
+                      return this.id
+                    },
+                  },
+                ],
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[]; h: number } | { d: Tree[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? {
+                d: [
+                  {
+                    b: ['x'],
+                    go(): string[] {
+                      return this.b
+                    },
+                  },
+                ],
+                h: 1,
+              }
+            : {
+                d: [
+                  {
+                    id: 'x',
+                    go(): string {
+                      return this.id
+                    },
+                  },
+                ],
+                i: 'x',
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: ({ of: number } | { of: string })[]; h: number } | { d: Row[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? {
+                d: [
+                  {
+                    of: 1,
+                    go(): string {
+                      // @ts-expect-error it finds its own
+                      return this.of
+                    },
+                  },
+                ],
+                h: 1,
+              }
+            : {
+                d: [
+                  {
+                    b: ['x'],
+                    go(): string[] {
+                      return this.b
+                    },
+                  },
+                ],
+                i: 'x',
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: ({ b: string } | { b: number })[] } | { d: string[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              b: 'x',
+              go(): string {
+                return this.b
+              },
+            },
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ a: number } | { d: [number, ...Row[][]] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            1,
+            [
+              {
+                b: ['x'],
+                go(): string[] {
+                  return this.b
+                },
+              },
+            ],
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{
+    x: { d: ({ b: string } | { b: number })[]; h: number } | { d: ({ c: string } | { c: number })[]; i: string }
+  }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          x: flag()
+            ? {
+                d: [
+                  {
+                    b: 'x',
+                    go(): string {
+                      return this.b
+                    },
+                  },
+                ],
+                h: 1,
+              }
+            : {
+                d: [
+                  {
+                    c: 'x',
+                    go(): string {
+                      return this.c
+                    },
+                  },
+                ],
+                i: 'x',
+              },
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: string[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              b: ['x'],
+              go(): string[] {
+                return this.b
+              },
+            },
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: string[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({ own: load('svc', 'GET', { from: ['n'], args: () => ({ d: ['x'] }), done: () => {} }) }),
+  }),
+  asked<{ d: Row[] } | { d: string[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? { d: ['x'] }
+            : {
+                d: [
+                  {
+                    b: ['x'],
+                    go(): string[] {
+                      return this.b
+                    },
+                  },
+                ],
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: ('p' | 'q')[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? { d: ['p'] }
+            : {
+                d: [
+                  {
+                    b: ['x'],
+                    go(): string[] {
+                      return this.b
+                    },
+                  },
+                ],
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: boolean[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? { d: [flag()] }
+            : {
+                d: [
+                  {
+                    b: 1,
+                    go(): number {
+                      return this.b
+                    },
+                  },
+                ],
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: (string | null)[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? { d: [null, 'x'] }
+            : {
+                d: [
+                  {
+                    b: 1,
+                    go(): number {
+                      return this.b
+                    },
+                  },
+                ],
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[] } | { d: [string, number] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? { d: ['x', 1] }
+            : {
+                d: [
+                  {
+                    b: 1,
+                    go(): number {
+                      return this.b
+                    },
+                  },
+                ],
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: (Row | string)[] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            'x',
+            {
+              b: ['x'],
+              go(): string[] {
+                return this.b
+              },
+            },
+          ],
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row[][] } | { d: Tree[][] }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () =>
+          flag()
+            ? {
+                d: [
+                  [
+                    {
+                      b: ['x'],
+                      go(): number {
+                        // @ts-expect-error it finds its own
+                        return this.b
+                      },
+                    },
+                  ],
+                ],
+              }
+            : {
+                d: [
+                  [
+                    {
+                      id: 'x',
+                      go(): string {
+                        return this.id
+                      },
+                    },
+                  ],
+                ],
+              },
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row } | { d: Row[][]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: {
+            b: ['x'],
+            go(): string[] {
+              return this.b
+            },
+          },
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: (string | string[])[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  go(): string {
+                    return this.c
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: (Kind | string)[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  go(): string {
+                    return this.c
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: [string, Kind]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  go(): string {
+                    return this.c
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: (string | null)[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              go(): string {
+                return this.c
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: [string | null, number]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              go(): string {
+                return this.c
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: string[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              go(): string {
+                return this.c
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: string[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                go(): string {
+                  return this.c
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: string[][]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                go(): string {
+                  return this.c
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: (string | null)[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                go(): string {
+                  return this.c
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: string[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  go(): string {
+                    return this.c
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][][]; h: number } | { d: string[][]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              [
+                {
+                  c: 'x',
+                  go(): string {
+                    return this.c
+                  },
+                },
+              ],
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: Iterable<string>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                go(): string {
+                  return this.c
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: Iterable<string>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              go(): string {
+                return this.c
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: Set<string>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                go(): string {
+                  return this.c
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: Set<string>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              go(): string {
+                return this.c
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[][]; h: number } | { d: Map<string, number>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                c: 'x',
+                go(): string {
+                  return this.c
+                },
+              },
+            ],
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Kind[]; h: number } | { d: Map<string, number>; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            {
+              c: 'x',
+              go(): string {
+                return this.c
+              },
+            },
+          ],
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: Row; h: number } | { d: (Row | 'p' | 'q')[]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: {
+            b: ['x'],
+            go(): string[] {
+              return this.b
+            },
+          },
+          h: 1,
+        }),
+        done: () => {},
+      }),
+    }),
+  }),
+  asked<{ d: (Row | 'p' | 'q')[]; h: number } | { d: Row[][]; i: string }>()({
+    data: { n: 0 },
+    loads: (load) => ({
+      own: load('svc', 'GET', {
+        from: ['n'],
+        args: () => ({
+          d: [
+            [
+              {
+                b: ['x'],
+                go(): string[] {
+                  return this.b
+                },
+              },
+            ],
+          ],
+          i: 'x',
         }),
         done: () => {},
       }),
